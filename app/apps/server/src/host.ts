@@ -543,9 +543,10 @@ const MARK = "# Edit's command (edit) on PATH";
 export function pathLine(shell: string, dir: string, userHome: string, platform: string): { file: string; line: string } {
   const shown = dir.startsWith(`${userHome}/`) ? `$HOME/${dir.slice(userHome.length + 1)}` : dir;
   const name = shell.split("/").pop() ?? "";
-  if (name === "fish") return { file: join(userHome, ".config", "fish", "conf.d", "edit.fish"), line: `${MARK}\nfish_add_path -g "${shown}"\n` };
+  // First on PATH, not only on it: a folder already on PATH after /usr/bin left Arch's /usr/bin/edit (vi's ex) winning (#140).
+  if (name === "fish") return { file: join(userHome, ".config", "fish", "conf.d", "edit.fish"), line: `${MARK}\nfish_add_path -gm "${shown}"\n` };
   const file = name === "zsh" ? join(userHome, ".zshrc") : name === "bash" ? join(userHome, platform === "darwin" ? ".bash_profile" : ".bashrc") : join(userHome, ".profile");
-  return { file, line: `${MARK}\ncase ":$PATH:" in *":${shown}:"*) ;; *) export PATH="${shown}:$PATH" ;; esac\n` };
+  return { file, line: `${MARK}\ncase "$PATH:" in "${shown}:"*) ;; *) export PATH="${shown}:$PATH" ;; esac\n` };
 }
 
 /**
@@ -594,6 +595,15 @@ export function keepOnPath(program = fs.realpathSync(process.execPath), env: Rec
       fs.mkdirSync(parent(file)!, { recursive: true });
       fs.appendFileSync(file, `${text === "" || text.endsWith("\n") ? "" : "\n"}${line}`);
       done.push(`put ${local} on PATH in ${file}`);
+    } else {
+      // An older Edit's line (one that only added the folder when it was missing) is replaced by today's.
+      const at = text.indexOf(MARK);
+      const end = text.indexOf("\n", text.indexOf("\n", at) + 1);
+      const block = text.slice(at, end === -1 ? text.length : end + 1);
+      if (block.replace(/\n?$/, "\n") !== line) {
+        fs.writeFileSync(file, `${text.slice(0, at)}${line}${end === -1 ? "" : text.slice(end + 1)}`);
+        done.push(`put ${local} first on PATH in ${file}`);
+      }
     }
     if (shadowed) done.push(`${winner!.at} still runs instead in this terminal; new shells put ${local} first, or run: export PATH="${local}:$PATH"`);
   } else if (winner !== null && winner.real === program) {

@@ -231,7 +231,7 @@ test("edit goes on PATH: linked where a shell finds it, with one guarded PATH li
   // Not on PATH: linked in ~/.local/bin, and zsh's rc gets the line once.
   expect(keepOnPath(program, { PATH: emptyBin }, "/bin/zsh")).toBe(`linked ${local}/edit; put ${local} on PATH in ${home}/.zshrc`);
   expect(fs.realpathSync(path.join(local, "edit"))).toBe(program);
-  expect(fs.readFileSync(path.join(home, ".zshrc"), "utf8")).toContain('*) export PATH="$HOME/.local/bin:$PATH"');
+  expect(fs.readFileSync(path.join(home, ".zshrc"), "utf8")).toContain('case "$PATH:" in "$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH"');
   expect(keepOnPath(program, { PATH: emptyBin }, "/bin/zsh")).toBeNull();
   // Already reachable through a folder on PATH: nothing to do.
   expect(keepOnPath(program, { PATH: `${emptyBin}:${local}` }, "/bin/bash")).toBeNull();
@@ -242,6 +242,16 @@ test("edit goes on PATH: linked where a shell finds it, with one guarded PATH li
   const shadowed = keepOnPath(program, { PATH: `${shadow}:${local}` }, "/bin/bash");
   expect(shadowed).toContain(`${path.join(shadow, "edit")} still runs instead`);
   expect(shadowed).toContain(`export PATH="${local}:$PATH"`);
+  // An older Edit's line, which only added ~/.local/bin when it was missing (so never ahead of /usr/bin), is replaced.
+  const bashrc = path.join(home, ".bashrc");
+  const older = `# Edit's command (edit) on PATH\ncase ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac\n`;
+  fs.writeFileSync(bashrc, `alias ll='ls -l'\n${older}export EDITOR=vim\n`);
+  expect(keepOnPath(program, { PATH: `${shadow}:${local}` }, "/bin/bash")).toContain(`put ${local} first on PATH in ${bashrc}`);
+  expect(fs.readFileSync(bashrc, "utf8")).toBe(`alias ll='ls -l'\n${pathLine("/bin/bash", local, home, "linux").line}export EDITOR=vim\n`);
+  // The line it writes puts the folder first in a shell that has it later, and once only when it's first already.
+  const run = (start: string) => Bun.spawnSync(["/bin/sh", "-c", `${pathLine("/bin/sh", local, home, "linux").line}echo "$PATH"`], { env: { PATH: start, HOME: home } }).stdout.toString().trim();
+  expect(run(`/usr/bin:${local}`)).toBe(`${local}:/usr/bin:${local}`);
+  expect(run(`${local}:/usr/bin`)).toBe(`${local}:/usr/bin`);
   // Moved (Edit.app somewhere else): the link follows it; a file of someone else's is never replaced.
   const moved = path.join(home, "Other/Edit.app/Contents/Resources");
   fs.mkdirSync(moved, { recursive: true });
@@ -251,7 +261,7 @@ test("edit goes on PATH: linked where a shell finds it, with one guarded PATH li
   fs.writeFileSync(path.join(local, "edit"), "someone else's");
   expect(keepOnPath(program, { PATH: local })).toBeNull();
   expect(fs.readFileSync(path.join(local, "edit"), "utf8")).toBe("someone else's");
-  expect(pathLine("/usr/bin/fish", local, home, "linux").line).toContain('fish_add_path -g "$HOME/.local/bin"');
+  expect(pathLine("/usr/bin/fish", local, home, "linux").line).toContain('fish_add_path -gm "$HOME/.local/bin"');
   expect(pathLine("/bin/bash", "/x", home, "darwin").file).toBe(path.join(home, ".bash_profile"));
 });
 

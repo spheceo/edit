@@ -607,9 +607,16 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
   let failed: string | null = null;
   // How it's going, on the review page where its Download button will be (Sphe, Nov 8: "we need a way to see progress of
   // when we'll get the full quality download"): sent of total bytes, when, and this run's start, for the page's time left.
-  // Said now and then (a version's meta, which the page follows live), and the version never waits on it.
-  const tell = (meta: Record<string, unknown>) =>
-    version === undefined ? Promise.resolve() : reviewMutation("reviews:setMeta", { sourceId, version, meta }).then(() => undefined);
+  // Said now and then (a version's meta, which the page follows live), and the version never waits on it. Each write
+  // goes after the one before has landed (Dec 11, Officers Surprise Rookie Cop: the start's 0 of 3.9 GB, sent without
+  // waiting, landed after the file's "it's up" 1.4 s later, and the page read "Full quality 0% · paused" for good).
+  let told: Promise<unknown> = Promise.resolve();
+  const tell = (meta: Record<string, unknown>): Promise<void> => {
+    if (version === undefined) return Promise.resolve();
+    const next = told.then(() => reviewMutation("reviews:setMeta", { sourceId, version, meta })).then(() => undefined);
+    told = next.catch(() => undefined);
+    return next;
+  };
   let last = { sent: 0, total: fs.existsSync(path) ? fs.statSync(path).size : 0 };
   let toldAt = 0;
   return trace.within(span, () => withExport(path, async () => {

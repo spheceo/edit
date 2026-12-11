@@ -83,6 +83,31 @@ test("the review page is told how the full-quality upload goes, and the version 
 });
 
 
+// Dec 11, Officers Surprise Rookie Cop: the start's "0 of 3.9 GB", sent without waiting, landed after the file's "it's
+// up" (its export already in the cloud, 1.4 s in all), and the review page read "Full quality 0% · paused" for good.
+test("a slow first word to the review page still lands before the file's \"it's up\"", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "edit-full-"));
+  const file = path.join(home, "Officers.mp4");
+  fs.writeFileSync(file, "export");
+  const landed: unknown[] = [];
+  let first = true;
+  spies.push(
+    spyOn(cloud, "uploadFile").mockImplementation(async () => {}),
+    spyOn(cloud, "mutation").mockImplementation(async (_name: string, args: unknown) => {
+      const meta = (args as { meta: Record<string, unknown> }).meta;
+      if (first) {
+        first = false;
+        await Bun.sleep(50);
+      }
+      landed.push(meta.fullUpload);
+      return null as never;
+    }),
+  );
+  await fullBehind(home, "p9", "Officers", file, "edit/reviews/p9/t/full.mp4", 1);
+  expect(landed.at(-1)).toBeNull();
+  expect(landed[0]).toMatchObject({ sent: 0 });
+});
+
 test("the version not told its file is up keeps the upload waiting and tries that write again (#166)", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "edit-full-tell-"));
   const file = path.join(home, "Case.mp4");

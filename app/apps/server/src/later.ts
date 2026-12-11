@@ -14,6 +14,7 @@ import type { LaterEntry, LaterKey } from "@edit/types/later";
 import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
+import * as trelloStages from "./trello_stages.ts";
 import { ApiError, bad, json } from "./http/errors.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
 
@@ -67,6 +68,8 @@ export function routes(router: Router<App>): void {
         diag.warn("later", `done: ${body.back === true ? "move back" : "mark done"} ${body.key}: ${error instanceof Error ? error.message : String(error)}`);
         throw new ApiError(502, `Done didn't take it: ${error instanceof Error ? error.message : String(error)}`);
       }
-      return json(body.back === true ? { key: body.key, back: true } : { key: body.key, done: true });
+      // An edit marked done moves its Trello card to the board's Done or Published list, when it has one (#187).
+      const trello = body.back !== true && body.key.startsWith("edit:") ? await trelloStages.follow(context.app, body.key.slice("edit:".length), "done") : null;
+      return json(body.back === true ? { key: body.key, back: true } : { key: body.key, done: true, ...(trello === null ? {} : { trello }) });
     });
 }

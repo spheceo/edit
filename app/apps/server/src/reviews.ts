@@ -39,6 +39,7 @@ import * as channels from "./channels.ts";
 import * as cloud from "./cloud.ts";
 import * as accounts from "./accounts.ts";
 import * as diag from "./diag.ts";
+import * as trelloStages from "./trello_stages.ts";
 import * as gpuCard from "./gpu.ts";
 import * as drives from "./drives.ts";
 import * as events from "./events.ts";
@@ -1471,6 +1472,8 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
     });
     exportsChanged.hear(projectId);
     diag.info("review", `${live.project.name}: ${unchanged ? `the edit hasn't changed since v${answer.version}, so it's still v${answer.version}` : `shared v${answer.version}`} at ${answer.url}`);
+    // Its Trello card to the board's review list, when it has one (#187); never holds the share.
+    if (!unchanged) void trelloStages.follow(app, projectId, "shared");
     return published(answer.version, answer.url, carries, unchanged);
   });
 }

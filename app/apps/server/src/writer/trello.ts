@@ -90,10 +90,22 @@ export async function move(link: string, list: string): Promise<{ id: string; na
   });
   const value = (await response.json().catch(() => ({}))) as { error?: string; lists?: string[] } & Record<string, unknown>;
   if (!response.ok) {
-    const choices = Array.isArray(value.lists) && value.lists.length > 0 ? ` Its lists are: ${value.lists.join(", ")}.` : "";
-    throw new Error(`${value.error ?? `Trello refused (${response.status})`}${choices}`);
+    const lists = Array.isArray(value.lists) ? value.lists.filter((one): one is string => typeof one === "string") : [];
+    const choices = lists.length > 0 ? ` Its lists are: ${lists.join(", ")}.` : "";
+    const message = `${value.error ?? `Trello refused (${response.status})`}${choices}`;
+    throw response.status === 404 && lists.length > 0 ? new NoSuchList(message, lists) : new Error(message);
   }
   return value as { id: string; name: string; url: string; boardName: string | null; listName: string };
+}
+
+/** The card's board has no list of that name: its lists, to pick another from (trello_stages.ts). */
+export class NoSuchList extends Error {
+  constructor(
+    message: string,
+    readonly lists: string[],
+  ) {
+    super(message);
+  }
 }
 
 /** One list's cards, `raw` or `comp`, each parsed for what a script needs; `titles` are the scripts already made, lowercased. */

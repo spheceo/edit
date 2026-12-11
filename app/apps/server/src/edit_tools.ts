@@ -1171,6 +1171,9 @@ async function coverCutIn(call: ToolCall): Promise<Content[]> {
     horrorLook.textOnTop(project);
     horrorLook.soundEdges(project);
     horrorLook.groundsWithCards(project);
+    // A lesson's shot scale never takes footage past what its source holds, as in a plan (#161: 1.3–2× on soft re-uploads).
+    const capped = framing.capZooms(project);
+    if (capped.length > 0) (covered[0] as Record<string, unknown>).zoom_capped = capped.map((one) => `${one.clip} ×${one.from} → ×${one.to} (its source's resolution holds no closer)`);
     return covered;
   });
   report.smoothing_started = hooks.smoothInBackground(app, projectId, smooth);

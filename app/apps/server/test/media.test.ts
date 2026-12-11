@@ -2,6 +2,9 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 
 import * as fs from "node:fs";
 
+import { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS } from "../src/media_extensions.ts";
+import { kind } from "../src/writer/drive.ts";
+import { isFootage } from "../src/writer/storage.ts";
 import * as encoder from "../src/encoder.ts";
 import { backgroundSlots, isImagePath, isLocalCopy, isMediaPath, makeThumbs, Processor, Semaphore } from "../src/media.ts";
 import type { MediaStatus } from "../src/media.ts";
@@ -11,7 +14,8 @@ import * as failure from "../src/failure.ts";
 import * as tools from "../src/tools.ts";
 import { timing } from "../src/transcribe.ts";
 import { cleanedMarker } from "../src/music_removed.ts";
-import { fixtureHome } from "./helpers/home.ts";
+import * as posts from "../src/posts.ts";
+import { fixtureHome, scratch } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 
 const ffmpeg = Bun.which("ffmpeg");
@@ -29,6 +33,30 @@ beforeAll(() => {
 afterAll(() => {
   restore();
   mock.stop();
+});
+
+test("a post keeps its real extension and ignores unfinished streams", async () => {
+  const { dir, cleanup } = scratch("post-container");
+  try {
+    const url = "https://www.instagram.com/reel/example/";
+    const stem = `${dir}/${Bun.hash(url).toString(16)}`;
+    fs.writeFileSync(`${stem}.f137.mp4`, "video only");
+    fs.writeFileSync(`${stem}.mp4`, "");
+    fs.writeFileSync(`${stem}.WEBM`, "complete");
+    expect(await posts.download(dir, url, dir)).toEqual({ path: `${stem}.WEBM`, name: "instagram example.webm", size: 8 });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Drive and Script storage recognize every Edit recording suffix without a MIME hint", () => {
+  for (const ext of [...VIDEO_EXTENSIONS, ...AUDIO_EXTENSIONS]) {
+    const path = `camera.01.${ext.toUpperCase()}`;
+    expect(isMediaPath(path)).toBe(true);
+    expect(kind(path, "application/octet-stream")).toBe(AUDIO_EXTENSIONS.includes(ext));
+    expect(isFootage(path)).toBe(true);
+  }
+  expect(kind("clip.mxf.txt", "application/octet-stream")).toBeNull();
 });
 
 test("what imports as media", () => {

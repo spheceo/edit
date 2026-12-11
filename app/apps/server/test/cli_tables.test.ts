@@ -100,8 +100,10 @@ test("edit jobs: each time says what it is, and what ended earlier waits for --a
 test("edit footage where names this machine as the others do, its live figure", () => {
   const text = whereText({ here: { bytes: 6e8, complete: false }, where: [{ machine: thisMachine(), bytes: 9e9, complete: true, lastSeen: now }, { machine: "Siphesihle’s MacBook Air M4 with a long name", bytes: 1e9, complete: true, lastSeen: now - 60_000 }], whereError: null, pulling: null }, ROOM, now);
   const lines = fits(text);
-  expect(lines.filter((line) => line.startsWith(thisMachine().slice(0, 8)))).toHaveLength(1);
-  expect(text).toContain("0.60 GB");
+  // Two machines can share a name prefix. Only the live row should replace the stale 9 GB report.
+  expect(lines.some((line) => line.startsWith(thisMachine().slice(0, 8)) && line.includes("0.60 GB"))).toBe(true);
+  expect(text).not.toContain("9.00 GB");
+  expect(text).toContain("1.00 GB");
   expect(text).not.toMatch(/^Here/mu);
 });
 

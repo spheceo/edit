@@ -853,6 +853,33 @@ test("an export reads a cloud original from the file it was imported from while 
   }
 });
 
+test("export prep signs each original once, concurrently and in bounded groups", async () => {
+  const { store, cleanup } = home("export-sign");
+  const items = [1, 2, 3, 4, 5, 1].map((n, index) => media(`m${index}`, "/missing", {
+    has_audio: false, cloud: { source: `sha256:${n}`, original: `edit/originals/sha256/${n}/file.mp4`, proxy: "edit/proxies/file.mp4", size: 5 },
+  }));
+  const project = projectWith(items);
+  for (const item of items) project.clips.push({ id: `c${item.id}`, track: "v1", type: "video", media: item.id, start: 0, duration: 30, speed: 1, source_in: 0 } as Project["clips"][number]);
+  let active = 0;
+  let peak = 0;
+  const sign = spyOn(cloud, "presign").mockImplementation(async (key) => {
+    peak = Math.max(++active, peak);
+    await Bun.sleep(5);
+    active--;
+    return `https://example.invalid/${key}`;
+  });
+  try {
+    const [out, held] = await cloudMedia.forExport(project, 0, 30, store.cacheDir(), undefined, undefined, undefined, { picture: false });
+    held.release();
+    expect(sign).toHaveBeenCalledTimes(5);
+    expect(peak).toBe(4);
+    expect(out.media[0]!.path).toEqual(out.media[5]!.path);
+  } finally {
+    sign.mockRestore();
+    cleanup();
+  }
+});
+
 test("an export of cloud-only footage mixes from a copy of its sound: made once, shared, then fetched", async () => {
   const fixture = home("cloud-sound");
   const { dir, store, cleanup } = fixture;
@@ -872,6 +899,10 @@ test("an export of cloud-only footage mixes from a copy of its sound: made once,
     project.clips.push({ id: "c1", track: "v1", start: 0, duration: 30, type: "video", media: "m1", source_in: 0, speed: 1 } as Project["clips"][number]);
     const copyKey = cloudMedia.soundKey(original);
     expect(copyKey).toBe("edit/sound/originals/sha256/cc/footage.mp4.mov");
+    const [, silent] = await cloudMedia.forExport(project, 0, 30, cache, undefined, undefined, undefined, { audio: false });
+    expect(silent.sounds).toEqual({});
+    expect(fs.existsSync(cloudMedia.localPath(cache, copyKey))).toBe(false);
+    silent.release();
     const [, first] = await cloudMedia.forExport(project, 0, 30, cache);
     const local = first.sounds!.m1!;
     expect(local).toBe(cloudMedia.localPath(cache, copyKey));

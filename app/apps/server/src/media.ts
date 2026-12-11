@@ -10,6 +10,7 @@
 // separate AAC file, so decoding it never downloads the picture.
 
 import * as fs from "node:fs";
+import { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS } from "./media_extensions.ts";
 import { Semaphore } from "./semaphore.ts";
 
 import * as diag from "./diag.ts";
@@ -55,8 +56,7 @@ playing.onChange((now) => native().setPlaying?.(now));
 export const PEAKS_PER_SECOND = 100;
 export const THUMB_HEIGHT = 72;
 
-export const VIDEO_EXTENSIONS = ["mp4", "mov", "m4v", "mkv", "webm", "avi", "mts", "mxf"];
-export const AUDIO_EXTENSIONS = ["wav", "mp3", "m4a", "aac", "flac", "aif", "aiff", "ogg", "opus"];
+export { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS } from "./media_extensions.ts";
 /** A still image, which imports as a clip of footage (the addon keeps its own list). */
 export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
 

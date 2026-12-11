@@ -27,6 +27,7 @@ import type { App } from "../app.ts";
 import * as editCloud from "../cloud.ts";
 import * as diag from "../diag.ts";
 import { idle, inArea, runPromise, runtime } from "../effect/runtime.ts";
+import { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS } from "../media_extensions.ts";
 import { isFile, join } from "../paths.ts";
 import { keepFreeBytes } from "../storage.ts";
 import { breather } from "../thread.ts";
@@ -46,7 +47,8 @@ const IDLE_MS = 30 * 60_000;
 const EVERY_MS = 10 * 60_000;
 
 /** What counts as footage in a script's folder: video and sound, the big files. */
-export const isFootage = (name: string): boolean => ["mp4", "m4v", "mov", "mkv", "webm", "avi", "ts", "m4a", "mp3", "aac", "wav", "flac", "ogg", "opus", "part"].includes((name.split(".").pop() ?? "").toLowerCase());
+const footageExtensions = new Set([...VIDEO_EXTENSIONS, ...AUDIO_EXTENSIONS, "ts", "part"]);
+export const isFootage = (name: string): boolean => footageExtensions.has((name.split(".").pop() ?? "").toLowerCase());
 
 /** Every footage file in a script's folder, by its path inside it; `all` takes in the hidden folders and `footage/` too. */
 function footageFiles(dir: string, all = false): string[] {

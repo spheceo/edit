@@ -3479,13 +3479,13 @@ class ExportOriginals implements Originals {
 
 /** The media frames `start..end` of `project` use (pictures, sounds and the waveforms drawn from them). */
 export function usedMedia(project: Project, start: number, end: number): string[] {
-  const used: string[] = [];
+  const used = new Set<string>();
   for (const clip of project.clips) {
     if (clip.start >= end || clip.start + clip.duration <= start) continue;
     const media = clipSource(clip);
-    if (media !== null && !used.includes(media)) used.push(media);
+    if (media !== null) used.add(media);
   }
-  return used;
+  return [...used];
 }
 
 function clipSource(clip: Clip): string | null {
@@ -3513,7 +3513,7 @@ export async function forExport(
   /** Aborts any in-flight prep subprocesses or fetches immediately on cancel/preempt. */
   signal?: AbortSignal,
   /** `picture: false`: the picture is all in the chunk cache (export_farm.ts `assemble`): no stills fetched or excerpts cut, only the sound copied. */
-  options: { picture?: boolean } = {},
+  options: { picture?: boolean; audio?: boolean } = {},
 ): Promise<[Project, Originals]> {
   const stop = new AbortController();
   const isCancelled = () => stop.signal.aborted || cancelled();
@@ -3527,7 +3527,7 @@ export async function forExport(
   const originals = new ExportOriginals();
   try {
     if (isCancelled()) throw new Error("cancelled");
-    return await prepareForExport(project, start, end, cache, originals, isCancelled, onPrep, stop.signal, options.picture !== false);
+    return await prepareForExport(project, start, end, cache, originals, isCancelled, onPrep, stop.signal, options.picture !== false, options.audio !== false);
   } catch (error) {
     // What it held for the export it didn't hand over goes back to the cleaner.
     originals.release();
@@ -3548,6 +3548,7 @@ async function prepareForExport(
   onPrep: ((phase: string, ratio: number) => void) | undefined,
   signal: AbortSignal,
   picture = true,
+  audio = true,
 ): Promise<[Project, Originals]> {
   const out = structuredClone(project) as Project;
   const needed: [string, string][] = [];
@@ -3633,24 +3634,38 @@ async function prepareForExport(
   if (missingStills.length > 0) throw new Error(`the edit's pictures couldn't be fetched from the cloud (${missingStills.join(", ")}): try again`);
   needed.splice(0, needed.length, ...needed.filter(([mediaId]) => !local.has(mediaId)));
   if (needed.length === 0) return [out, originals];
-  const urls = new Map<string, string>();
-  for (const [mediaId, key] of needed) {
+  // A compilation can use the same original under many media IDs. Sign it once
+  // per attempt, in bounded groups. Drain the group before releasing any pins.
+  const unique = [...new Set(needed.map(([, key]) => key))];
+  const signed = new Map<string, string>();
+  const group = 4;
+  for (let i = 0; i < unique.length; i += group) {
     if (cancelled() || signal.aborted) throw new Error("cancelled");
-    // Long enough for any export (the relay's most for footage).
-    const url = await getUrl(key, 6 * HOUR, signal);
+    const results = await Promise.allSettled(unique.slice(i, i + group).map(async (key) => {
+      signed.set(key, await getUrl(key, 6 * HOUR, signal));
+    }));
+    if (cancelled() || signal.aborted) throw new Error("cancelled");
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+  const urls = new Map<string, string>();
+  const byId = new Map(out.media.map((item) => [item.id, item]));
+  for (const [mediaId, key] of needed) {
+    const url = signed.get(key)!;
     urls.set(mediaId, url);
-    const media = out.media.find((item) => item.id === mediaId);
+    const media = byId.get(mediaId);
     if (media !== undefined) media.path = url;
   }
   if (cancelled() || signal.aborted) throw new Error("cancelled");
   // The picture is read from excerpts cut to this machine (export_excerpts.ts),
   // made while the sound copies come. Both report in, and the card names whichever has more left.
-  const heard = needed.filter(([mediaId]) => mediaOf(project, mediaId)?.has_audio === true);
+  // Render-only workers never mix sound. Assembly still gets every sound copy it needs.
+  const heard = audio ? needed.filter(([mediaId]) => mediaOf(project, mediaId)?.has_audio === true) : [];
+  const keys = new Map(needed);
   // A local-first project's footage is read from here (its originals, else their used stretches kept: local_first_room.ts):
   // what neither holds comes from the cloud now, and the card says so in those words.
-  const fetches = localFirst.chosen(project) && exportExcerpts.cellsOf(project, start, end, new Set(urls.keys())).some((cell) => {
+  const fetches = picture && localFirst.chosen(project) && exportExcerpts.cellsOf(project, start, end, new Set(urls.keys())).some((cell) => {
     const item = mediaOf(project, cell.media);
-    const key = item === undefined ? null : exportExcerpts.cellKey(new Map(needed).get(cell.media) ?? "", item.fps, cell.index);
+    const key = item === undefined ? null : exportExcerpts.cellKey(keys.get(cell.media) ?? "", item.fps, cell.index);
     return key !== null && !isFile(localPath(cache, key));
   });
   if (fetches) diag.info("export", `${project.id}: some of its footage is neither here nor kept as used stretches: fetched from the cloud for this export`);
@@ -3668,7 +3683,7 @@ async function prepareForExport(
     lastSaid = key;
     onPrep(line.phase, line.ratio);
   };
-  const excerpts = (picture ? exportExcerpts.prepare : async () => [])(project, start, end, cache, urls, new Map(needed), cancelled, {
+  const excerpts = (picture ? exportExcerpts.prepare : async () => [])(project, start, end, cache, urls, keys, cancelled, {
     signal,
     onStep: (done, total) => {
       cut = { done, total };

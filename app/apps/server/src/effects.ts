@@ -2102,6 +2102,25 @@ export function belowNotDrawn(store: Store, project: string, name: string): stri
     .map((effect) => effect.name);
 }
 
+// A sheet can span hours. Follow dependencies at the requested moments only.
+function graphicsAt(store: Store, project: Project, frames: readonly number[]): Set<string> {
+  const shown = new Set<string>();
+  const moments = new Set(frames);
+  const names = new Map(project.media.map((item) => [item.id, item.effect]));
+  for (const clip of project.clips) {
+    if (clip.type !== "video" && clip.type !== "audio") continue;
+    const name = names.get(clip.media);
+    if (typeof name !== "string" || shown.has(name)) continue;
+    for (const frame of moments) {
+      if (clip.start <= frame && frame < clip.start + clip.duration) {
+        shown.add(name);
+        break;
+      }
+    }
+  }
+  return withDependencies(store, project, shown);
+}
+
 /**
  * The graphics an export of frames `range` needs: those with a clip in it, and the ones below any of them that draws
  * what's beneath it, whose picture is made from them wherever they are in its span.
@@ -2115,6 +2134,10 @@ function graphicsIn(store: Store, project: Project, range: readonly [number, num
     const effect = graphics.get(clip.media);
     if (effect !== undefined) wanted.add(effect);
   }
+  return withDependencies(store, project, wanted);
+}
+
+function withDependencies(store: Store, project: Project, wanted: Set<string>): Set<string> {
   // A set takes in what's added as it's walked: those below the ones below.
   for (const name of wanted) if (drawsBeneath(store, project.id, name)) for (const below of graphicsBelow(project, name)) wanted.add(below);
   return wanted;
@@ -5043,8 +5066,7 @@ function progressOf(home: string, render: Render, now = Date.now()): Progress {
 export function pendingAt(app: App, project: string, frames: readonly number[]): Progress[] {
   const live = app.store.get(project);
   if (live === null || frames.length === 0) return [];
-  const shown = new Set<string>();
-  for (const frame of frames) for (const name of graphicsIn(app.store, live.project, [frame, frame + 1])) shown.add(name);
+  const shown = graphicsAt(app.store, live.project, frames);
   const out: Progress[] = [];
   for (const effect of needed(app.store, project)) {
     if (effect.fresh || !shown.has(effect.name)) continue;
@@ -5141,7 +5163,7 @@ async function preparedFor(work: Promise<void>, limitMs: number, signal?: AbortS
  * graphics it shows: a 65-second export waited on "interview-audio (then 5
  * more)", a quarter of an hour of graphics after the part it was of (Nov 23).
  */
-export async function waitForRenders(app: App, project: string, limitMs: number, signal?: AbortSignal, range?: readonly [number, number] | null): Promise<void> {
+export async function waitForRenders(app: App, project: string, limitMs: number, signal?: AbortSignal, range?: readonly [number, number] | { frames: readonly number[] } | null): Promise<void> {
   const until = Date.now() + limitMs;
   exportWaits.set(project, (exportWaits.get(project) ?? 0) + 1);
   // Asked here: the project is worked on here, so its renders may land in it (cloud_projects.ts `asked`, #43), its lock
@@ -5171,7 +5193,9 @@ export async function waitForRenders(app: App, project: string, limitMs: number,
       // Asked again each round: its lock may have come since (an export asked as the project opened).
       if (round > 0) await askedHere(app, project);
       const live = app.store.get(project);
-      const only = range === undefined || range === null || live === null ? undefined : graphicsIn(app.store, live.project, range);
+      const only = range == null || live === null ? undefined
+        : "frames" in range ? graphicsAt(app.store, live.project, range.frames)
+        : graphicsIn(app.store, live.project, range);
       await trace.step("made ready", () => preparedFor(readyToRender(app, project, only), limitMs, signal), { silent: true, attrs: { round: round + 1 } });
       const todo = needed(app.store, project).filter((effect) => !effect.fresh && (only === undefined || only.has(effect.name)));
       if (todo.length === 0) return;

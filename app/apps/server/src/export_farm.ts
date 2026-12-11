@@ -505,7 +505,7 @@ export async function renderChunk(app: App, snapshotKey: string, chunk: PlannedC
     if (shared && (await cloud.head(chunkObject(chunk.key, snapshot.extension), signal)) !== null) return;
     const over = snapshot.watermark;
     const picture = over === undefined ? undefined : await pictureHere(cache, over, (dest) => cloud.download(over.object, dest, undefined, signal));
-    const [exported, originals] = await seams.cloudMedia.forExport(drawn(snapshot, picture), chunk.from, chunk.to, cache, () => signal.aborted, undefined, signal);
+    const [exported, originals] = await seams.cloudMedia.forExport(drawn(snapshot, picture), chunk.from, chunk.to, cache, () => signal.aborted, undefined, signal, { audio: false });
     try {
       await draw(app, snapshot, chunk, exported, originals.excerpts, file, signal);
     } finally {
@@ -730,6 +730,20 @@ async function chunksToMake(app: App, edit: Project): Promise<{ project: Project
   return { project, options, plan: planned.plan, extension: made.extension, todo };
 }
 
+// Only neighbouring chunks share a footage request. Two changes can be hours apart.
+export function* prerenderBatches<T extends { from: number; to: number }>(todo: readonly T[], limit: number): Generator<T[]> {
+  let batch: T[] = [];
+  for (const chunk of todo) {
+    const previous = batch.at(-1);
+    if (previous !== undefined && (previous.to !== chunk.from || batch.length >= limit)) {
+      yield batch;
+      batch = [];
+    }
+    batch.push(chunk);
+  }
+  if (batch.length > 0) yield batch;
+}
+
 /** One pass of the idle pre-render: the recent projects' missing chunks, a few at a time, until `stop` or the budget. */
 async function prerenderPass(app: App, stop: AbortSignal): Promise<number> {
   const cache = app.store.cacheDir();
@@ -748,15 +762,14 @@ async function prerenderPass(app: App, stop: AbortSignal): Promise<number> {
     const next = await chunksToMake(app, missingMedia.playable(app.store.home, structuredClone(live.project) as Project));
     if (next === null || next.todo.length === 0) continue;
     const project = next.project;
-    for (let at = 0; at < next.todo.length; at += prerender.batch) {
+    for (const batch of prerenderBatches(next.todo, prerender.batch)) {
       if (stop.aborted || mayPrerender(app) !== null) return made;
       // Never past the budget: what's made ahead mustn't push out what's kept.
       const held = await cacheBytes(cache);
       if (held >= chunkBudget(freeBytes(cache), held, storage.keepFreeBytes(cache)) * 0.9) return made;
-      const batch = next.todo.slice(at, at + prerender.batch);
       const from = Math.min(...batch.map((one) => one.from));
       const to = Math.max(...batch.map((one) => one.to));
-      const [exported, originals] = await seams.cloudMedia.forExport(project, from, to, cache, () => stop.aborted, undefined, stop);
+      const [exported, originals] = await seams.cloudMedia.forExport(project, from, to, cache, () => stop.aborted, undefined, stop, { audio: false });
       try {
         await runEngine(
           app,

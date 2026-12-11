@@ -103,6 +103,20 @@ test("review_motion: the sample's frames are cut off the thread, its plan is the
       // Another question of the same sample: planned once for this revision, not again.
       expect((await beating(() => review("Is the text legible?"))).error).toBeUndefined();
       expect(plan).toHaveBeenCalledTimes(1);
+      expect(render.mock.calls[0]![0].options.audio).toBe(false);
+    });
+    // Hold the reader until the next sample has begun rendering. Duplicate questions share one answer.
+    await withFfmpeg(program("ffmpeg", SLOW_FFMPEG.slice(SLOW_FFMPEG.indexOf("\n") + 1)), async () => {
+      const before = render.mock.calls.length;
+      let overlapped = false;
+      ask.mockImplementationOnce(async () => {
+        for (let tries = 0; tries < 100 && render.mock.calls.length < before + 2; tries++) await Bun.sleep(20);
+        overlapped = render.mock.calls.length === before + 2;
+        return { text: "", structured: { summary: "Smooth", issues: [] } } as unknown as claude.Answer;
+      });
+      await Promise.all([review("first"), review("second"), review("second")]);
+      expect(overlapped).toBe(true);
+      expect(render.mock.calls.length).toBe(before + 2);
     });
     // Answered before: at once, while an export runs, and without another look.
     exporting = true;

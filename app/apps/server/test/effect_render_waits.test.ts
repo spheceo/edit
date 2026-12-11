@@ -170,7 +170,10 @@ test("an export of a range waits for and starts only the graphics it shows, and 
       return Promise.reject(new Error("its page is broken"));
     }) as unknown as typeof devtools.open);
     await effects.waitForRenders(app, id, 5_000, undefined, [10_000, 10_100]);
+    // The same empty moments on either side of "later" must not start its render.
+    await effects.waitForRenders(app, id, 5_000, undefined, { frames: [19_000, 10_000] });
     expect(opened.length).toBe(0);
+    expect(effects.pendingAt(app, id, [0, 19_000]).map((one) => one.effect).sort()).toEqual(["over", "under"]);
 
     // In the range: the graphic under it goes first, and `later`, after its range, is never asked for.
     await expect(effects.waitForRenders(app, id, 5_000, undefined, [0, 400])).rejects.toThrow("The under effect didn't render");

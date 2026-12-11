@@ -10,6 +10,7 @@ import { Effect, Schema } from "effect";
 
 import * as diag from "../diag.ts";
 import { inArea, runPromise } from "../effect/runtime.ts";
+import { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS } from "../media_extensions.ts";
 import * as service from "../effect/service.ts";
 import * as endpoints from "../endpoints.ts";
 import * as ranged from "../ranged_download.ts";
@@ -17,8 +18,8 @@ import * as wake from "../wake.ts";
 
 const API = "https://www.googleapis.com/drive/v3";
 const MAX_ENTRIES = 1_000;
-const VIDEO_EXT = ["mp4", "wmv", "mov", "mkv", "avi", "m4v", "webm"];
-const AUDIO_EXT = ["mp3", "m4a", "wav", "aac", "ogg", "oga", "opus", "flac", "wma", "amr"];
+const VIDEO_EXT = [...VIDEO_EXTENSIONS, "wmv"];
+const AUDIO_EXT = [...AUDIO_EXTENSIONS, "oga", "wma", "amr"];
 const FIELDS = "id,name,mimeType,size,md5Checksum,shortcutDetails,trashed,videoMediaMetadata";
 
 /** The team's Drive sign-in, an access token good for about an hour (Edit's library, set on start). */
@@ -226,7 +227,7 @@ function claimed(file: DriveFile): number | null {
 }
 
 /** Whether a file is a recording: false for video, true for sound alone, null for neither. */
-function kind(name: string, mime: string): boolean | null {
+export function kind(name: string, mime: string): boolean | null {
   const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
   if (mime.startsWith("video/") || VIDEO_EXT.includes(ext)) return false;
   if (mime.startsWith("audio/") || AUDIO_EXT.includes(ext)) return true;

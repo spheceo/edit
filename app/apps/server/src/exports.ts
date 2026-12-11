@@ -2435,7 +2435,7 @@ export class ExportRegistry implements seams.Exports {
             let originals: seams.Originals | null = null;
             const footage = await trace.step("prepare footage", async () => {
               try {
-                return await seams.cloudMedia.forExport(reading, plan.start, plan.end, store.cacheDir(), () => running.cancelled, onPrep, running.stop.signal, running.stitch === true ? { picture: false } : {});
+                return await seams.cloudMedia.forExport(reading, plan.start, plan.end, store.cacheDir(), () => running.cancelled, onPrep, running.stop.signal, { picture: running.stitch !== true, audio: plan.audio !== false });
               } catch (error) {
                 if (!seams.isUnavailable(error)) throw error;
                 return null;

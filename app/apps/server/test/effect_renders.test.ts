@@ -561,8 +561,15 @@ test.skipIf(chrome === null)("renders take turns at a chunk's end: another proje
     expect(draws.length).toBe(2);
     expect(draws.reduce((sum, span) => sum + Number(span.attrs?.frames ?? 0), 0)).toBe(180);
     expect(draws[0]!.attrs?.seek_avg_ms).toBeGreaterThan(0);
-    // One "N at X fps" per page: as many pages as the machine draws in (2 here, 4 on CI's Macs).
-    expect(String(draws[0]!.attrs?.pages)).toMatch(/^\d+ at [\d.]+ fps(, \d+ at [\d.]+ fps)+$/u);
+    // Spare pages are optional under load. Check every page's counts against the actual draw.
+    const opened = longLine.spans.filter((span) => span.name === "open pages");
+    expect(opened).toHaveLength(draws.length);
+    for (const [index, draw] of draws.entries()) {
+      const pages = String(draw.attrs?.pages).split(", ");
+      expect(pages).toHaveLength(Number(opened[index]!.attrs?.pages));
+      for (const page of pages) expect(page).toMatch(/^\d+ at [\d.]+ fps$/u);
+      expect(pages.reduce((sum, page) => sum + Number.parseInt(page, 10), 0)).toBe(Number(draw.attrs?.frames));
+    }
     expect(longLine.spans.some((span) => span.name === "chunk drawn" && (span.n ?? 0) >= 1)).toBe(true);
     for (const name of ["open pages", "load pages", "join", "put in", "save into the project"]) expect(longLine.spans.some((span) => span.name === name)).toBe(true);
     // The card's render is under the export that waited on it, and that wait names it.
@@ -1249,6 +1256,9 @@ test.skipIf(chrome === null)("a Chrome that didn't start is started again, a ren
   const { app, cleanup, id } = hq("effects-render-starts");
   const router = buildRouter();
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
+  // Exercise Chrome's retry even on Macs where WebKit normally handles this effect.
+  const wanted = devtools.webkitHooks.wanted;
+  devtools.webkitHooks.wanted = false;
   const realStart = devtools.chromeStarts.open;
   const open = devtools.open;
   let starts = 0;
@@ -1282,6 +1292,7 @@ test.skipIf(chrome === null)("a Chrome that didn't start is started again, a ren
     expect(told).toContain("never finished in 2 s, though the page answered: it waits on something that never comes");
   } finally {
     effects.waits.seekMs = seekMs;
+    devtools.webkitHooks.wanted = wanted;
     devtools.chromeStarts.open = realStart;
     spy.mockRestore();
     await server.stop(true);

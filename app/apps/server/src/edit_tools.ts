@@ -1590,10 +1590,9 @@ export const EFFECTS_WAIT = { ms: 10 * 60_000, briefMs: 20_000 };
 async function effectsShown(app: App, projectId: string, frames: readonly number[], wait: boolean, mostMs = EFFECTS_WAIT.ms): Promise<string | null> {
   if (frames.length === 0) return null;
   if (wait && effectRenders.pendingAt(app, projectId, frames).length > 0) {
-    const range: [number, number] = [Math.min(...frames), Math.max(...frames) + 1];
     // One that fails or runs past the wait is said below, with the picture as it is.
     // Its turn's agent slot lent meanwhile (agent_slots.ts, #48).
-    await whileWaiting(projectId, () => effectRenders.waitForRenders(app, projectId, mostMs, undefined, range), "the effects' renders").catch(() => {});
+    await whileWaiting(projectId, () => effectRenders.waitForRenders(app, projectId, mostMs, undefined, { frames }), "the effects' renders").catch(() => {});
   }
   return effectRenders.pendingLine(effectRenders.pendingAt(app, projectId, frames));
 }

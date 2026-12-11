@@ -8,6 +8,7 @@
 
 import * as fs from "node:fs";
 
+import { VIDEO_EXTENSIONS } from "./media_extensions.ts";
 import { join } from "./paths.ts";
 import * as youtube from "./youtube.ts";
 import { NeedsPerson } from "./import_steps.ts";
@@ -69,14 +70,23 @@ export function nameOf(url: string): string {
 export async function download(home: string, url: string, dir: string, progress: (bytes: number, total: number | null, name: string) => void = () => {}): Promise<{ path: string; name: string; size: number }> {
   fs.mkdirSync(dir, { recursive: true });
   const key = Bun.hash(url).toString(16);
-  const found = () => fs.readdirSync(dir).find((f) => f.startsWith(`${key}.`) && /\.(mp4|mov|webm|mkv)$/u.test(f));
-  const name = `${nameOf(url)}.mp4`;
-  const had = found();
-  if (had !== undefined) {
-    const size = fs.statSync(join(dir, had)).size;
+  // yt-dlp may leave separate video and audio streams (key.f137.mp4)
+  // before merging. Only the final key.ext is a post, and its container can
+  // differ from the preferred merge format when no merge was needed.
+  const found = () => fs.readdirSync(dir).find((file) => {
+    if (!file.startsWith(`${key}.`) || !VIDEO_EXTENSIONS.includes(file.slice(key.length + 1).toLowerCase())) return false;
+    const stat = fs.statSync(join(dir, file), { throwIfNoEntry: false });
+    return stat !== undefined && stat.isFile() && stat.size > 0;
+  });
+  const result = (file: string) => {
+    const path = join(dir, file);
+    const size = fs.statSync(path).size;
+    const name = nameOf(url) + file.slice(key.length).toLowerCase();
     progress(size, size, name);
-    return { path: join(dir, had), name, size };
-  }
+    return { path, name, size };
+  };
+  const had = found();
+  if (had !== undefined) return result(had);
   const item = new URL(url).searchParams.get("img_index");
   const binary = await youtube.ytdlp(home);
   const child = Bun.spawn([binary, "--no-warnings", "--socket-timeout", "20", "-f", "bv*+ba/b", "--merge-output-format", "mp4", "--max-filesize", "800M",
@@ -92,9 +102,7 @@ export async function download(home: string, url: string, dir: string, progress:
       if (/empty media response|login required|log in|cookies/iu.test(why)) throw new NeedsPerson(`That post is only shown to someone signed in to ${siteOf(url)?.split(".")[0] ?? "the site"}. Go on without it, or give another link to the same video.`);
       throw new Error(`${nameOf(url)}: ${why}`);
     }
-    const size = fs.statSync(join(dir, got)).size;
-    progress(size, size, name);
-    return { path: join(dir, got), name, size };
+    return result(got);
   } finally {
     clearTimeout(timer);
   }

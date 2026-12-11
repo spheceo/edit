@@ -9,12 +9,18 @@ import { join } from "node:path";
 
 import type { App } from "../src/app.ts";
 import { validKey } from "../src/cloud.ts";
-import { assemble, cacheBytes, chunkFile, chunkObject, drawn, encodersHere, loadSnapshot, planChunks, portableContents, snapshotObject, trimCache } from "../src/export_farm.ts";
+import { assemble, cacheBytes, chunkFile, chunkObject, drawn, encodersHere, loadSnapshot, planChunks, portableContents, prerenderBatches, snapshotObject, trimCache } from "../src/export_farm.ts";
 import { contentOf, contentsOf, notePicture } from "../src/exports.ts";
 import { withWatermark } from "../src/channel_marks.ts";
 import { jsonForSerde } from "../src/rust.ts";
 import { freshNative, scratch as scratchHome } from "./helpers/home.ts";
 import type { Media, Project } from "../src/model.ts";
+
+test("idle rendering skips the cached hour between changed chunks and bounds each batch", () => {
+  const frames = [0, 108000, 108030, 108060].map((from) => ({ from, to: from + 30 }));
+  expect([...prerenderBatches(frames, 2)]).toEqual([frames.slice(0, 1), frames.slice(1, 3), frames.slice(3)]);
+  expect([...prerenderBatches([], 2)]).toEqual([]);
+});
 
 const ORIGINAL = "edit/originals/sha256/ab12/a b.mp4";
 const cloud = { source: "sha256:ab12", original: ORIGINAL, proxy: "edit/proxies/sha256/ab12.mp4", size: 1000 };

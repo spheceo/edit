@@ -114,12 +114,13 @@ export function cellSpan(index: number, fps: number, duration: number): { from: 
 export function cellsOf(project: Project, start: number, end: number, media: Set<string>): Cell[] {
   const fps = project.settings.fps > 0 ? project.settings.fps : 30;
   const found = new Map<string, Cell>();
+  const byId = new Map(project.media.map((item) => [item.id, item]));
   for (const clip of project.clips) {
     if (clip.type !== "video" || !media.has(clip.media)) continue;
     const from = Math.max(clip.start, start);
     const to = Math.min(clip.start + clip.duration, end);
     if (to <= from) continue;
-    const item = project.media.find((one) => one.id === clip.media);
+    const item = byId.get(clip.media);
     if (item === undefined || item.kind !== "video") continue;
     const speed = clip.speed ?? 1;
     const at = (frame: number) => (clip.source_in ?? 0) + ((frame - clip.start) / fps) * speed;

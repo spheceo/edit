@@ -29,6 +29,10 @@ import { cacheKey, watchWindow } from "../src/watch.ts";
 import { fixtureHome, type Fixture } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 
+// Tests that make and cut real footage with FFmpeg take what CI gives every test (--timeout=30000): run without it,
+// beside other files, bun's 5 s stopped them on a busy machine (#194).
+const REAL_FOOTAGE = 30_000;
+
 let mock: MockServer;
 let restore: () => void;
 
@@ -106,7 +110,7 @@ echo "EDIT-FILE $out/scene.mp4"
     if (previous === undefined) delete process.env.EDIT_YTDLP; else process.env.EDIT_YTDLP = previous;
     fixture.cleanup();
   }
-});
+}, REAL_FOOTAGE);
 
 /** A fixture whose addon "makes" a cloud proxy by copying the file (the stub has no encoder). */
 function home(name: string): Fixture & { proxies: string[] } {
@@ -1674,7 +1678,7 @@ test("an excerpt the cloud's address can't cut is cut from the original download
     keyframes.forget();
     cleanup();
   }
-});
+}, REAL_FOOTAGE);
 
 test("forExport aborts in-flight ffmpeg sound-copy and excerpt-cut subprocesses immediately on signal abort, and soundCopy bounds hung HTTP reads", async () => {
   const fixture = home("cloud-for-export-cancel");
@@ -1826,4 +1830,4 @@ test("an AVI is read from a copy downloaded here, and a file whose length the cl
   } finally {
     cleanup();
   }
-});
+}, REAL_FOOTAGE);

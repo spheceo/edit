@@ -4,11 +4,35 @@
 // Claude thread, told to carry on. While held, the scheduler does not start
 // that project's queued renders or cleans; work already running (an export,
 // a render mid-flight) finishes rather than being thrown away and paid for
-// again.
+// again. Kept in the home's `paused.json` too, so a restart doesn't quietly
+// resume what a person paused (`load` at the agents' start).
+
+import { readState, writeAtomic } from "./files.ts";
+import { join } from "./paths.ts";
+
 const held = new Set<string>();
+let file: string | null = null;
+
+/** The home's pauses, read once as the agents start: a project paused before a restart stays paused. */
+export function load(home: string | null): void {
+  if (home === null) return;
+  file = join(home, "paused.json");
+  const saved = readState(file);
+  if (Array.isArray(saved)) for (const one of saved) if (typeof one === "string" && one !== "") held.add(one);
+}
+
+function save(): void {
+  if (file === null) return;
+  try {
+    writeAtomic(file, JSON.stringify([...held].sort()));
+  } catch {
+    // Kept in memory still: a pause that couldn't be written holds until the next restart.
+  }
+}
 
 export function hold(project: string): void {
   held.add(project);
+  save();
 }
 
 const released = new Set<() => void>();
@@ -20,6 +44,7 @@ export function onRelease(listener: () => void): void {
 
 export function release(project: string): void {
   if (!held.delete(project)) return;
+  save();
   for (const listener of released) listener();
 }
 
@@ -29,4 +54,5 @@ export function paused(project: string): boolean {
 
 export function reset(): void {
   held.clear();
+  file = null;
 }

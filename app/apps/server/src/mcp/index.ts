@@ -244,9 +244,17 @@ export function agentRunning(app: App, project: string): { since: string; why: s
 
 /** Job-starting tools the agent may not restart in the same turn after a person cancelled them (#134). */
 function personCancelledJob(projectId: string, tool: string): string | null {
-  const key = tool === "clean_footage" ? jobs.keyOf("clean", projectId) : tool === "export" ? jobs.keyOf("export", projectId) : null;
+  const kind = CANCELLABLE_BY_TOOL[tool];
+  const key = kind === undefined ? null : jobs.keyOf(kind, projectId);
   return key !== null && jobs.personCancelled(key) ? key : null;
 }
+
+/** The job each job-starting tool starts: a person's cancel of that job holds the tool until they speak again (#134). */
+const CANCELLABLE_BY_TOOL: Record<string, jobs.Kind> = {
+  clean_footage: "clean",
+  export: "export",
+  share_for_review: "share",
+};
 
 /** Tools that say `agent_running` in their own answer (get_edit_context's and get_project_brief's JSON); every other tool's answer gets it as a last line. */
 const SAYS_RUNNING = new Set(["get_edit_context", "get_project_brief"]);

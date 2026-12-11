@@ -896,6 +896,19 @@ export function routes(router: Router<App>): void {
       // An export running stops now; any registered cancel handler (e.g. `clean:<project>` killing
       // its edit-ffmpeg workers, #58) runs before the job row is cleared.
       if (job.kind === "export") context.app.exports.cancel(job.project);
+      // A turn is stopped as the chat's Stop stops it, its queued messages with it (#134: the row was crossed off and
+      // the agent's heartbeat listed it again within a minute, the turn still running, while the command said
+      // "Cancelled").
+      if (job.kind === "turn") {
+        const chat = typeof job.args?.chat === "string" && job.args.chat !== "" ? job.args.chat : job.project;
+        const panel = context.app.agents as { stop?: (project: string) => Promise<number | undefined> };
+        const dropped = panel.stop === undefined ? 0 : ((await panel.stop(chat)) ?? 0);
+        jobs.cancelled(job.key);
+        jobs.end(home, job.key);
+        jobs.notePersonCancel(job.key);
+        diag.info("jobs", `${job.key} cancelled from the edit command: its turn stopped${dropped > 0 ? `, ${dropped} queued message${dropped === 1 ? "" : "s"} dropped` : ""}`);
+        return json({ cancelled: job.key, ended: false, ...(dropped > 0 ? { kept: `${dropped} queued message${dropped === 1 ? "" : "s"} dropped with it` } : {}) });
+      }
       // A wait on it (edit wait <key>) says it was cancelled, not that it ended well.
       jobs.cancelled(job.key);
       jobs.notePersonCancel(job.key);

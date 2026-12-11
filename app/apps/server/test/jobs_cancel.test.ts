@@ -68,3 +68,26 @@ test("cancelling a table job says whether it stopped it or it had already ended"
     fixture.cleanup();
   }
 });
+
+test("cancelling a turn stops it as the chat's Stop does, instead of only crossing its row off (#134)", async () => {
+  const stops: string[] = [];
+  const agents = { stop: async (project: string) => (stops.push(project), 2) };
+  const fixture = fixtureHome("jobs-cancel-turn", { services: { agents: agents as never } });
+  const router = buildRouter();
+  const call = async (body: unknown) => {
+    const response = (await respond(fixture.app, router, new Request("http://localhost:7700/api/host/jobs/cancel", { method: "POST", headers: { host: "localhost:7700", "content-type": "application/json" }, body: JSON.stringify(body) }), null))!;
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+  const id = fixture.store.create("Turning", { width: 1920, height: 1080, fps: 30 }).project.id;
+  try {
+    const key = jobs.begin(fixture.home, "turn", id, { chat: id }, "", "working");
+    const done = await call({ key });
+    expect(done.body).toMatchObject({ cancelled: key, ended: false, kept: "2 queued messages dropped with it" });
+    expect(stops).toEqual([id]);
+    expect(jobs.personCancelled(key)).toBe(true);
+    expect((await call({ key })).body).toMatchObject({ ended: true });
+  } finally {
+    jobs.clearPersonCancels(id);
+    fixture.cleanup();
+  }
+});

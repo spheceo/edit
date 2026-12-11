@@ -198,7 +198,14 @@ test("pause interrupts without losing the queue, and resume carries on in the sa
     expect(agents.withChat(project).queue.map((one) => one.text)).toEqual(["Also fix the ending"]);
     expect(asked).toHaveLength(1);
 
+    // Kept in the home too: a restart doesn't resume what a person paused (#134).
+    expect(JSON.parse(fs.readFileSync(join(home.home, "paused.json"), "utf8"))).toEqual([project]);
+    projectPause.reset();
+    projectPause.load(home.home);
+    expect(projectPause.paused(project)).toBe(true);
+
     await agents.resume(project);
+    expect(JSON.parse(fs.readFileSync(join(home.home, "paused.json"), "utf8"))).toEqual([]);
     expect(asked).toHaveLength(2);
     expect(String(asked[1]!.prompt)).toContain("You were paused while working on this request: Make it tighter");
     expect(String(asked[1]!.prompt)).toContain("Carry on from where you stopped");

@@ -574,6 +574,8 @@ export class Agents implements seams.AgentPanel {
     agentModels.use(this.dir);
     claudeUsage.use(home);
     modelChoice.use(home);
+    // A project a person paused stays paused across a restart (#134).
+    projectPause.load(this.home());
     // A turn the last run left, cut short by restarts too often to be carried on: its chat says so.
     const data = this.home();
     if (data !== null) jobs.whenGivenUp(data, "turn", (job) => this.turnLost(chatOfJob(job)));
@@ -1163,7 +1165,9 @@ export class Agents implements seams.AgentPanel {
         this.saveAuthPending();
         this.authRetried.delete(project);
         this.planHolds.delete(project);
-        jobs.clearPersonCancels(projectOf(project));
+        // Only the person's own message ends what their cancel said: Edit's automatic ones (a resume, a woken check,
+        // a background event) never let the agent start a cancelled clean or export again (#134).
+        if (!replay && !text.startsWith("(Edit, ")) jobs.clearPersonCancels(projectOf(project));
         // A review fix, Edit's follow-up to one, or the team's own message (review_guard.ts).
         reviewGuard.turnStarts(project, text);
         chat.generation = this.nextGeneration++;

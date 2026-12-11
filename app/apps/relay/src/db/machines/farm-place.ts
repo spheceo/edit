@@ -87,6 +87,8 @@ export interface MachineView {
   downloadBps?: number;
   /** Footage held here, by project: bytes. */
   footage: Record<string, number>;
+  /** Why heavy work waits there for its disk ("waiting for the disk: … needs about 20 GB free, 11 GB is"), when it does. */
+  diskShort?: string;
 }
 
 export interface TaskView {
@@ -124,6 +126,9 @@ export function ineligible(m: MachineView, t: TaskView, now: number): string | n
   if (t.encoder !== undefined && !m.encoders.includes(t.encoder)) return `${m.label} can't encode ${t.encoder}`;
   if (m.power === "battery") return `${m.label} is on battery`;
   if (needsClaude(t.kind) && (m.kind === "boat" || !m.claude)) return `${m.label} has no Claude signed in`;
+  // Short of disk for heavy work: not chosen until it has room again, unless asked for by name (#144: --anywhere kept
+  // placing an export on a Mac with 11 GB free for two hours, the reason only in the task's logs).
+  if (m.diskShort !== undefined && needsOf(t.kind) === "heavy" && t.pinned !== m.machineId) return `${m.label} is ${m.diskShort}`;
   return null;
 }
 

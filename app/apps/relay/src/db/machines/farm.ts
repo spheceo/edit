@@ -34,7 +34,7 @@ const MACHINES = "editMachines";
 const TASKS = "editTasks";
 const LOGS = "editTaskLogs";
 
-type Headroom = { power?: "mains" | "battery" | "unknown"; small?: boolean; heavy?: boolean };
+type Headroom = { power?: "mains" | "battery" | "unknown"; small?: boolean; heavy?: boolean; why?: string };
 type Speeds = { exportSpv?: number; chunkSpv?: number; downloadBps?: number };
 
 function view(m: Machine): MachineView {
@@ -60,6 +60,8 @@ function view(m: Machine): MachineView {
     ...(speeds.chunkSpv === undefined ? {} : { chunkSpv: speeds.chunkSpv }),
     ...(speeds.downloadBps === undefined ? {} : { downloadBps: speeds.downloadBps }),
     footage: Object.fromEntries((m.footage as { projects: { id: string; bytes: number }[] }).projects.map((p) => [p.id, p.bytes])),
+    // Edit's heartbeat says heavy work waits for the disk in its why (server farm/index.ts `mayHeavy`).
+    ...(headroom?.heavy === false && headroom.why?.startsWith("waiting for the disk") === true ? { diskShort: headroom.why } : {}),
   };
 }
 

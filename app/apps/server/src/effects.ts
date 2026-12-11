@@ -2468,7 +2468,7 @@ export function renderingLine(project: string, only?: ReadonlySet<string>): stri
   if (own.length === 0) return null;
   const now = own.find(underWay) ?? own[0]!;
   const ahead = holding;
-  if (!underWay(now) && ahead !== null) return ahead.project === project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind ${ahead.title}'s render`;
+  if (!underWay(now) && ahead !== null) return ahead.project === project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind the render for ${ahead.title}`;
   const more = own.length > 1 ? ` (then ${own.length - 1} more)` : "";
   return now.frames > 0 ? `rendering the ${now.name} effect · ${now.drawn} of ${now.frames} frames${more}` : `rendering the ${now.name} effect${more}`;
 }
@@ -4933,7 +4933,7 @@ export function renderState(project: string, name: string, key: string): string 
     // One render draws at a time: another's holds the place (this one's turn may come again, its frames kept).
     const ahead = holding;
     if (ahead !== null && !underWay(running)) {
-      const behind = ahead.project === project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind ${ahead.title}'s render`;
+      const behind = ahead.project === project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind the render for ${ahead.title}`;
       return running.frames > 0 ? `${behind} (${running.drawn} of ${running.frames} frames drawn)` : behind;
     }
     if (running.heldWhy !== undefined) return `held back: ${running.heldWhy}`;
@@ -5000,7 +5000,7 @@ const STALLED_MS = 10 * 60_000;
 
 function progressOf(home: string, render: Render, now = Date.now()): Progress {
   const ahead = holding;
-  const behind = ahead !== null ? (ahead.project === render.project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind ${ahead.title}'s render`) : "queued";
+  const behind = ahead !== null ? (ahead.project === render.project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind the render for ${ahead.title}`) : "queued";
   let state: string;
   let moving = false;
   if (underWay(render)) {

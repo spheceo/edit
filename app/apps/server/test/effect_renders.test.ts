@@ -97,7 +97,7 @@ test.skipIf(chrome === null)("an effect on the timeline is rendered from its cod
     }
     await going;
     expect(lines.size).toBeGreaterThan(0);
-    for (const line of lines) expect(line).toMatch(/^(rendering the bar effect( · \d+ of 60 frames)?|waiting behind .+'s render)$/);
+    for (const line of lines) expect(line).toMatch(/^(rendering the bar effect( · \d+ of 60 frames)?|waiting behind the render for .+)$/);
     expect([...lines].some((line) => / of 60 frames$/.test(line))).toBe(true);
     expect(effects.renderingLine(id)).toBeNull();
     media = app.store.get(id)!.project.media.find((one) => one.id === added.media)!;
@@ -511,7 +511,7 @@ test.skipIf(chrome === null)("renders take turns at a chunk's end: another proje
       if (!shortStarted && /^rendering the card effect/.test(effects.renderingLine(short) ?? "")) {
         shortStarted = true;
         const state = effects.renderState(long, "interview", effects.list(app.store, long)[0]!.key) ?? "";
-        expect(state).toMatch(/^waiting behind Title cards's render \(\d+ of 180 frames drawn\)$/);
+        expect(state).toMatch(/^waiting behind the render for Title cards \(\d+ of 180 frames drawn\)$/);
         longAtShort = Number(/\((\d+) of 180/.exec(state)![1]);
         expect(effects.drawing()).toEqual(["Title cards's card effect", "Welfare check's interview effect"]);
       }

@@ -4,6 +4,7 @@
 // `EDIT_FFMPEG` / `EDIT_FFPROBE` point at others.
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 
 import { Effect } from "effect";
 
@@ -273,6 +274,29 @@ export function shareCertificates(env: Record<string, string | undefined> = proc
   if (found !== undefined) env.SSL_CERT_FILE = found;
 }
 shareCertificates();
+
+/** Where a fontconfig of the system's own keeps its config: a computer with one needs nothing of Edit's. */
+const SYSTEM_FONT_CONFIGS = ["/etc/fonts/fonts.conf", "/opt/homebrew/etc/fonts/fonts.conf", "/usr/local/etc/fonts/fonts.conf"];
+
+/**
+ * The shipped static FFmpeg is built with fontconfig, which looks for its config where Homebrew or Linux keep one;
+ * a Mac with neither printed "Fontconfig error: Cannot load default config file" on every drawtext (#178), though
+ * Edit's labels name their font file. A small config naming the system's font folders is written once and every
+ * child reads it, as with the certificates above; a computer's own config, or one already set, is left as it is.
+ */
+export function shareFontConfig(env: Record<string, string | undefined> = process.env, configs = SYSTEM_FONT_CONFIGS, dir = os.tmpdir()): void {
+  if ((env.FONTCONFIG_FILE ?? "") !== "" || configs.some((file) => isFile(file))) return;
+  const file = join(dir, "edit-fonts.conf");
+  const folders = ["/System/Library/Fonts", "/Library/Fonts", join(os.homedir(), "Library", "Fonts"), "/usr/share/fonts"];
+  const text = `<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig>\n${folders.map((folder) => `  <dir>${folder}</dir>\n`).join("")}  <cachedir>${join(dir, "edit-fontconfig-cache")}</cachedir>\n</fontconfig>\n`;
+  try {
+    if (!isFile(file) || fs.readFileSync(file, "utf8") !== text) fs.writeFileSync(file, text);
+    env.FONTCONFIG_FILE = file;
+  } catch {
+    // A temporary folder that can't be written: FFmpeg says its line, as before.
+  }
+}
+shareFontConfig();
 
 /**
  * FFmpeg's input options for reading `path` over HTTPS: the system's

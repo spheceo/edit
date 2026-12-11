@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 
 import * as cloud from "../src/cloud.ts";
 import * as diag from "../src/diag.ts";
+import * as service from "../src/effect/service.ts";
 import { scratch } from "./helpers/home.ts";
 import { etagOf } from "./mocks/cloud.ts";
 import { MockServer } from "./mocks/server.ts";
@@ -61,6 +62,9 @@ test("convex_answers_become_results", () => {
   expect(failure({ status: "error", errorMessage: "[Request ID: 3f2a] Server Error\nUncaught Error: That name is taken.\n    at handler (../convex/edit.ts:12:9)" }).message).toBe("That name is taken.");
   // Prod's Convex hides a function's own message: nothing technical is shown for it.
   expect(failure({ status: "error", errorMessage: "[Request ID: 5b3e] Server Error" }).message).toBe("Edit's cloud had a problem. Try again in a moment.");
+  // That bare Server Error is a hiccup asked again (#164); one with our own words is a refusal, said at once.
+  expect(service.isTemporary(failure({ status: "error", errorMessage: "[Request ID: 5b3e] Server Error" }))).toBe(true);
+  expect(service.isTemporary(failure({ status: "error", errorMessage: "[Request ID: 3f2a] Server Error\nUncaught Error: That name is taken." }))).toBe(false);
   expect(cloud.ConvexFailure.relay("Convex: no channel gta.").message).toBe("no channel gta.");
   expect(plain.code).toBeNull();
   // A ConvexError keeps its code and data (Edit's `conflict`, `locked`, …).

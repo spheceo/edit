@@ -1956,9 +1956,18 @@ service.kinds({
     const failure = error as ConvexFailure;
     if (failure.kind === "unreachable") return failure.paused ? "later" : "temporary";
     if (failure.kind === "relay") return failure.status === null ? "permanent" : service.kindOfStatus(failure.status);
-    return failure.code === "conflict" || failure.code === "locked" ? "later" : "permanent";
+    if (failure.code === "conflict" || failure.code === "locked") return "later";
+    // Convex's bare "[Request ID: …] Server Error" (no ConvexError code, no words of our own): an internal hiccup
+    // whose transaction rolled back, so asking again is safe and usually lands (#164: a review's setMeta failed once
+    // and the whole share with it). A refusal of our own carries a code or words and stays permanent.
+    return failure.code === null && opaque(failure.said) ? "temporary" : "permanent";
   },
 });
+
+/** Whether Convex said nothing but its own "Server Error" (prod hides a thrown Error's message this way). */
+export function opaque(said: string): boolean {
+  return readable(said) === readable("");
+}
 
 /** Convex's answer: a value, or its error with `errorData` (a ConvexError's code and message). */
 export const ConvexAnswer = Schema.Union([

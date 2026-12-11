@@ -10,6 +10,9 @@ import * as gpu from "../src/gpu.ts";
 
 const saved = { ...gpu.hooks };
 const probeMs = gpu.timing.probeMs;
+// A freshly written shell fixture can take 300 ms to start on macOS. Leave
+// time for its first instruction, still well below the 5 s bound on a hung probe.
+const fixtureProbeMs = process.platform === "darwin" ? 1_000 : 200;
 let dir = "";
 const children: ReturnType<typeof Bun.spawn>[] = [];
 
@@ -89,7 +92,7 @@ test("tests, a Mac and a card without NVENC: nothing counted, and nothing on NVI
 });
 
 test("an nvidia-smi that doesn't answer in time marks the card down; new work goes to the CPU; an answer marks it up", async () => {
-  gpu.timing.probeMs = 200;
+  gpu.timing.probeMs = fixtureProbeMs;
   const hung = smi("exec sleep 30");
   const changes: (gpu.Down | null)[] = [];
   const stop = gpu.onChange((now) => changes.push(now));
@@ -118,12 +121,12 @@ test("an nvidia-smi that doesn't answer in time marks the card down; new work go
 });
 
 test("one nvidia-smi on the machine at a time: one still running past its end marks the card down, and none is started beside it", async () => {
-  gpu.timing.probeMs = 200;
+  gpu.timing.probeMs = fixtureProbeMs;
   const asked = smi("echo 37");
-  // Another Edit's, stuck (a process in the driver never ends): its pid alive, started a second ago.
+  // Another Edit's, stuck (a process in the driver never ends): its pid alive, started before the probe deadline.
   const stuck = Bun.spawn(["sleep", "30"]);
   children.push(stuck);
-  const since = Date.now() - 1_000;
+  const since = Date.now() - fixtureProbeMs - 1_000;
   fs.writeFileSync(join(dir, "probe"), `${stuck.pid} ${since}`);
   expect(await gpu.ask(["--query-gpu=utilization.gpu"])).toBeNull();
   expect(await gpu.ask(["--query-gpu=utilization.gpu"])).toBeNull();

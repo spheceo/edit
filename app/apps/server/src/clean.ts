@@ -187,6 +187,22 @@ export function selectorRefusal(options: CleanRemoveOptions, detections: readonl
   return null;
 }
 
+/**
+ * A selector that can't name anything whatever is found ("none", a typo), or null: a kind (subs, text, logo,
+ * moving_logo), an id (subs2, custom1, or a hand box's own id), a hash (4 hex, or s/c and 3 hex for a hand box) or
+ * `boxes`. Checked before any work, so `--only none` no longer runs to 25% before it's refused (#168).
+ */
+export function selectorShapeRefusal(options: CleanRemoveOptions): string | null {
+  const own = new Set((options.custom_regions ?? []).map((region) => region.id?.trim().toLowerCase()).filter((id): id is string => typeof id === "string" && id !== ""));
+  const named = [...(options.only ?? []), ...(options.keep ?? []), ...(options.overrides ?? []).map(([selector]) => selector), ...(options.range_overrides ?? []).flatMap((range) => (range.selector == null ? [] : [range.selector]))];
+  for (const selector of named) {
+    const s = selector.trim().toLowerCase();
+    if (s === BOXES_SELECTOR || own.has(s) || /^(?:logo|moving_logo|subs|text|custom)\d*$/u.test(s) || /^(?:[0-9a-f]{3,8}|[sc][0-9a-f]{3})$/u.test(s)) continue;
+    return `'${selector}' isn't a selector: use a kind (subs, text, logo, moving_logo), an id from edit clean detect (subs2, logo1), a hash, or boxes`;
+  }
+  return null;
+}
+
 /** The detections `options` selects, exactly as the engine's only/keep filtering (`boxes` selects no detection by itself). */
 export function selectedDetections(options: CleanRemoveOptions, detections: readonly CleanDetection[]): CleanDetection[] {
   return detections.filter((one) => {
@@ -1278,6 +1294,17 @@ export async function cleanProjectMedia(
       throw new Error(`can't carry on the clean: ${original.name} has no saved settings from before the restart. Ask for the clean again with the settings to use.`);
     }
     plan[original.id] = mergeOptions(saved, initial);
+  }
+  // Selectors are checked for the whole job before any of it runs (#168): their shape always, and against each
+  // footage's saved detections where there are some (what the run will use), so a stale id refuses file 2 here
+  // rather than after file 1 is cleaned.
+  for (const original of targets) {
+    const options = plan[original.id]!;
+    const shape = selectorShapeRefusal(options);
+    if (shape !== null) throw new Error(shape);
+    const detections = readState(statePathOf(app, original))?.detections;
+    const refused = detections === undefined ? null : selectorRefusal(options, detections);
+    if (refused !== null) throw new Error(`${original.name}: ${refused}`);
   }
   const done: string[] = [...(carried?.done ?? [])];
   const passes = new Map<string, number>(Object.entries(carried?.passes ?? {}));

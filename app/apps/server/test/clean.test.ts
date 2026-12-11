@@ -14,6 +14,7 @@ import {
   parseRangeSpec,
   parseTimeSpec,
   selectorRefusal,
+  selectorShapeRefusal,
   trackedBlurNotes,
   usedRanges,
   verificationTimes,
@@ -84,6 +85,10 @@ test("clean selectors are validated before work, with boxes naming manual region
   expect(selectorRefusal({ only: ["boxes"] }, detections)).toContain("none were given");
   expect(selectorRefusal({ only: ["boxes"], custom_regions: [{ bbox: [0.1, 0.1, 0.2, 0.2] }] }, detections)).toBeNull();
   expect(selectorRefusal({ only: ["logo1"] }, detections)).toBeNull();
+  // A word that can't be a selector is refused before any file is detected or cleaned.
+  expect(selectorShapeRefusal({ only: ["none"] })).toContain("'none' isn't a selector");
+  expect(selectorShapeRefusal({ only: ["subs2", "boxes", "a3f9", "c001", "my-box"], keep: ["moving_logo"], custom_regions: [{ bbox: [0, 0, 1, 1], id: "my-box" }] })).toBeNull();
+  expect(selectorShapeRefusal({ overrides: [["watermark", "smooth"]] })).toContain("'watermark'");
 });
 
 test("preview ranges and verification sample times are the stretch asked", () => {

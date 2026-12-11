@@ -443,14 +443,24 @@ async function pull(prefix: string, mac: string, asked: number, dir: string, now
       if (time !== null && time >= from && object.key.endsWith(ending)) keys.push(object.key);
     }
   }
-  const out: string[] = [];
-  for (const key of keys.sort()) {
-    const path = join(dir, key.slice(key.lastIndexOf("/") + 1));
-    if ((await fs.promises.stat(path).catch(() => null)) === null) await cloud.download(key, path);
-    out.push(path);
-  }
+  // Fetched PULL_AT_ONCE at a time, oldest first in the answer: a day is ~288 five-minute chunks, and one after another
+  // they took over two minutes (#193: `remote.ts logs <mac> since=24h` ran past the shell's 120 s).
+  const sorted = keys.sort();
+  const out = sorted.map((key) => join(dir, key.slice(key.lastIndexOf("/") + 1)));
+  let next = 0;
+  const worker = async () => {
+    while (next < sorted.length) {
+      const index = next++;
+      const path = out[index]!;
+      if ((await fs.promises.stat(path).catch(() => null)) === null) await cloud.download(sorted[index]!, path);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PULL_AT_ONCE, sorted.length) }, worker));
   return out;
 }
+
+/** Sent chunks fetched at once by `pull`. */
+const PULL_AT_ONCE = 16;
 
 /** A sent chunk or crash file, read back: its `# ` lines, its time zone (minutes east of UTC, null when unsaid) and the rest. */
 export function readSent(path: string): { notes: string[]; tz: number | null; lines: string[] } {

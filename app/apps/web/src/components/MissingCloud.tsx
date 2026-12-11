@@ -24,7 +24,24 @@ import { Button, ConfirmDialog, escapeCloses, IconButton } from "./ui";
  * `asked`: only the person can put it right, so Retry now is worth pressing. `link`: a script's file the import laid
  * out without (its parts black), which another link fills; `path` is its file, `why` what stopped it.
  */
-export type MissingItem = { id: string; name: string; asked?: boolean; link?: true; path?: string; why?: string };
+export type MissingItem = { id: string; name: string; asked?: boolean; link?: true; path?: string; why?: string; same?: true };
+
+/** A failure another link can put right: the file not shared, gone from where it was, private or refused there. */
+const LINK_TROUBLE = /shar|access|permission|private|deleted|trash|removed|unavailable|not found|can't find|no longer|sign in|signed in|age.restricted|copyright|\b40[34]\b/iu;
+
+/**
+ * A file's line in plain words (#191: the master check's raw error, the name twice, and "Use another link" for a link
+ * that was fine): what can be done, and the link's answer only where a link is what's wrong.
+ */
+export function fileLine(item: MissingItem): { words: string; link: boolean } {
+  if (item.same === true) return { words: "It can't be brought in as it is, so its parts stay black.", link: false };
+  const why = item.why ?? "";
+  if (LINK_TROUBLE.test(why)) {
+    const problem = explain(why, "download this file");
+    return { words: problem.known ? problem.fix || problem.title : "Its link can't be read from here: another link to the same video fills its parts.", link: true };
+  }
+  return { words: "Edit keeps trying to bring it in; its parts are black until then.", link: false };
+}
 
 /** "1 recording didn't come in: CH03.avi", "2 files didn't come in: a.mp4 and b.mp4". */
 export function missingWords(items: MissingItem[], one = "recording", many = `${one}s`): string {
@@ -59,7 +76,10 @@ export function MissingCloud({
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState<"retry" | "without" | null>(null);
   const box = useRef<HTMLDivElement>(null);
-  const line = missingWords(items, noun);
+  // With a line for each file below, the names aren't said twice (#191).
+  const perFile = onLink !== undefined && items.some((item) => item.link === true);
+  const line = perFile && items.length > 1 ? `${items.length} ${noun}s didn't come in` : missingWords(items, noun);
+  const retry = items.some((item) => item.asked === true && item.same !== true);
   const it = items.length === 1 ? "it" : "them";
   useEffect(() => {
     if (!open || asking) return;
@@ -109,7 +129,7 @@ export function MissingCloud({
               <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setAsking(true)}>
                 {without(it)}
               </Button>
-              {items.some((item) => item.asked === true) && (
+              {retry && (
                 <Button size="sm" variant="subtle" busy={busy === "retry"} disabled={busy !== null} onClick={() => void run("retry", onRetry)}>
                   Retry now
                 </Button>
@@ -142,7 +162,7 @@ function OtherLink({ item, named, onLink }: { item: MissingItem; named: boolean;
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  const fix = explain(item.why ?? "", "download this file").fix;
+  const said = fileLine(item);
   const use = () => {
     setBusy(true);
     setFailed(null);
@@ -155,9 +175,9 @@ function OtherLink({ item, named, onLink }: { item: MissingItem; named: boolean;
     <div className="mt-2">
       <p className="leading-snug text-muted break-words">
         {named && <span className="text-fg">{item.name}: </span>}
-        {fix || "Its parts are black in the edit."}
+        {said.words}
       </p>
-      {open ? (
+      {!said.link ? null : open ? (
         <form
           className="mt-1.5 flex gap-1.5"
           onSubmit={(event) => {

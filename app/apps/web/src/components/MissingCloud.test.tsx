@@ -77,6 +77,22 @@ describe("MissingCloud", () => {
     expect(document.querySelector("input")).toBeNull();
   });
 
+  it("a file whose failure is the same every time, or isn't its link's, is said plainly: no raw error, no other link, no Retry (#191)", () => {
+    const keep = (it: "it" | "them") => `Keep ${it === "it" ? "its" : "their"} parts black`;
+    const items = [
+      { id: "file:A", name: "Axon_Body_4_Video_2025-05-01_1412_X6039AB2Y.ts", path: "A", asked: true as const, link: true as const, why: "its master isn't what it came from: its length is 308.475 where the source's is 308.352", same: true as const },
+      { id: "file:B", name: "Axon_Body_4_Video_2025-05-01_1420_X6039AB2Y.ts", path: "B", asked: true as const, link: true as const, why: "the connection dropped" },
+    ];
+    mount(<MissingCloud items={items} noun="file" onRetry={async () => {}} onWithout={async () => {}} without={keep} outcome={writeOutcome} onLink={async () => {}} />);
+    const note = document.querySelector("[role=status]")!;
+    expect(note.textContent).toContain("2 files didn't come in");
+    // Each name once, on its own line.
+    expect(note.textContent!.split("Axon_Body_4_Video_2025-05-01_1412_X6039AB2Y.ts").length - 1).toBe(1);
+    expect(note.textContent).not.toContain("308.475");
+    expect(note.textContent).toContain("It can't be brought in as it is");
+    expect([...note.querySelectorAll("button")].map((button) => button.textContent?.trim())).toEqual(["Keep their parts black", "Retry now"]);
+  });
+
   it("Retry now asks again; a click away hides the note and the cloud brings it back", async () => {
     const onRetry = vi.fn(async () => {});
     mount(<MissingCloud items={[{ id: "r2", name: "CH03.avi", asked: true }]} onRetry={onRetry} onWithout={async () => {}} without={writeWithout} outcome={writeOutcome} />);

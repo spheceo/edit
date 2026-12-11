@@ -71,5 +71,6 @@ export interface EditMissing {
    * from this machine with no cloud copy), so Retry is worth pressing. `link`: a script's file the import laid out
    * without by itself (its id `file:<file>`, `why` it didn't come), its parts black: another link fills them.
    */
-  missing: { id: string; name: string; path: string; asked?: boolean; link?: true; why?: string }[];
+  /** `same`: its failure would be the same every time (#191): not tried again, and no Retry is offered for it. */
+  missing: { id: string; name: string; path: string; asked?: boolean; link?: true; why?: string; same?: true }[];
 }

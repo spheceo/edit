@@ -212,7 +212,9 @@ export async function tryAgain(app: App, id: string): Promise<EditMissing> {
   if (live === null) throw new ApiError(404, "no such project");
   // A script's files laid out without, each from its own link again (shared since, put back), in the background.
   const script = await import("./script.ts");
-  for (const one of script.unansweredFiles(live.project)) {
+  // One that fails the same way every time isn't run again (#191: JJ's 6-minute master check, 5 or 6 runs, the same
+  // answer each): another link is its only way in.
+  for (const one of script.unansweredFiles(live.project).filter((file) => !sameEveryTime(file.why))) {
     await script.refill(app, id, one.file, null, true).catch((error: unknown) => diag.warn("cloud", `${id}: ${one.name} wasn't tried again: ${diag.messageOf(error)}`));
   }
   const listed = jobs.get(app.store.home, keyOf(id));
@@ -273,13 +275,18 @@ export async function state(app: App, id: string, follow = true): Promise<EditMi
   const { unansweredFiles } = await import("./script.ts");
   const gone = unansweredFiles(live.project);
   // Tried by itself while anything is missing, the ones gone on without too: they play again once they're back. A
-  // script's file laid out without the same: its black parts fill once it comes.
-  if (follow && (missing.length > 0 || gone.length > 0 || (await missingOf(app.store.home, live.project, true)).missing.length > 0)) keepTrying(app, id);
+  // script's file laid out without the same: its black parts fill once it comes. One the same every time isn't.
+  if (follow && (missing.length > 0 || gone.some((one) => !sameEveryTime(one.why)) || (await missingOf(app.store.home, live.project, true)).missing.length > 0)) keepTrying(app, id);
   // A file gone from this machine with no cloud copy is the person's to put back; a cloud proxy Edit fetches again itself.
   const local = new Set(missingMedia(live.project).map((media) => media.id));
   // A script's file the import laid out without by itself: the person's to answer, with another link or Retry now.
-  const files = gone.map((one) => ({ id: `${FILE}${one.file}`, name: one.name, path: one.file, asked: true as const, link: true as const, why: one.why }));
+  const files = gone.map((one) => ({ id: `${FILE}${one.file}`, name: one.name, path: one.file, asked: true as const, link: true as const, why: one.why, ...(sameEveryTime(one.why) ? { same: true as const } : {}) }));
   return { used, missing: [...missing.map((media) => ({ id: media.id, name: media.name, path: media.path, ...(local.has(media.id) ? { asked: true } : {}) })), ...files] };
+}
+
+/** A file's failure that would be the same if tried again (failure.ts `broken`): not tried, and no Retry offered. */
+function sameEveryTime(why: string): boolean {
+  return failure.kindOf(why) === "broken";
 }
 
 /** The id of a script's file in the missing list (`state`), beside the media's own. */

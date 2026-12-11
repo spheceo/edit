@@ -284,7 +284,8 @@ export async function place(app: App, id: string, given: string[] | null, only?:
 export async function generate(app: App, id: string, missingOnly = false): Promise<Json> {
   // A hold never pays for voice, whoever reaches this (an import, a reset, the agent). The agent's
   // generate_voiceover drafts the lines and clears the hold only once a later turn approves them (#133).
-  if (narrationHold.held(app.store.home, id)) return { media: [], narration_held: true };
+  const current = app.store.get(id);
+  if (current !== null ? narrationHold.heldFor(app.store.home, current.project) !== null : narrationHold.held(app.store.home, id)) return { media: [], narration_held: true };
   if (missingOnly) {
     let active = recoveries.get(app);
     if (!active) { active = new Map(); recoveries.set(app, active); }
@@ -361,6 +362,8 @@ async function generateMissing(app: App, id: string): Promise<Json> {
 export async function generateCase(app: App, id: string, request: string): Promise<Json> {
   const live = app.store.get(id);
   if (!live) throw new Error("no such project");
+  // An inserted case's lines wait for the same yes as the rest of the narration (#133).
+  if (narrationHold.heldFor(app.store.home, live.project) !== null) return { media: [], narration_held: true };
   const blocks = caseNarration(live.project, request);
   if (!blocks.length) return { media: [] };
   const targets = blocks.flatMap((block) => block.clip ? [block.clip] : []);

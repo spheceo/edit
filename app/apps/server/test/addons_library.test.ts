@@ -27,7 +27,9 @@ import * as lanes from "../src/lanes.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import * as outages from "../src/outages.ts";
 import { STYLES, type Project, type Style } from "../src/model.ts";
+import * as narrationHold from "../src/narration_hold.ts";
 import { mutedWords } from "../src/subtitles.ts";
+import * as voiceover from "../src/voiceover.ts";
 import { waiting } from "../src/teaching_gate.ts";
 import { serialize, type Transcript } from "../src/transcribe.ts";
 import * as agentLibrary from "../src/agent_library.ts";
@@ -207,6 +209,29 @@ describe("an item at a channel's place", () => {
       return (audit(p).issues as { kind: string }[]).filter((issue) => issue.kind === "small_text").length;
     };
     expect([small("alpha"), small("beta"), small("solo")]).toEqual([0, 1, 0]);
+  });
+
+  test("narration-approval on a channel holds each of its projects until a yes, then never again; other channels aren't held (#133)", async () => {
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("alpha"), "narration-approval", true)]);
+    const { app, home, store, cleanup } = fixtureHome("addons-library-narration");
+    try {
+      const held = { ...store.create("Held", WIDE).project, channel: "alpha" };
+      const free = { ...store.create("Free", WIDE).project, channel: "solo" };
+      await store.update(held.id, "test", (project) => {
+        project.channel = "alpha";
+      });
+      expect(narrationHold.heldFor(home, held)).not.toBeNull();
+      expect(narrationHold.heldFor(home, free)).toBeNull();
+      // Nothing is paid for, for the rest of the narration or an inserted case.
+      expect(await voiceover.generateCase(app, held.id, "r1").catch(() => ({ media: [], narration_held: true }))).toMatchObject({ narration_held: true });
+      narrationHold.approve(home, held.id);
+      expect(narrationHold.heldFor(home, held)).toBeNull();
+      // A hold asked for by hand afterwards still holds.
+      narrationHold.hold(home, held.id);
+      expect(narrationHold.heldFor(home, held)).not.toBeNull();
+    } finally {
+      cleanup();
+    }
   });
 
   test("an item that can't be read is nothing, said once, and never throws", () => {

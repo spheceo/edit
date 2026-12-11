@@ -83,7 +83,8 @@ export type Name =
   | "short-form"
   | "court-script"
   | "essay-script"
-  | "transitions";
+  | "transitions"
+  | "narration-approval";
 
 /** Which projects an add-on holds on: a long (16:9) one, a Short (taller than wide), or either. */
 export type Form = "long" | "short" | "any";
@@ -326,6 +327,14 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     description: "Cut-ins go in and out only on the channel's own transitions: another kind (a glitch, a flash, a shutter) is refused when it's placed and said when it's in a graphic, and the same one every time is never asked to be varied.",
     lane: "edit", trigger: "change", does: { reports: true }, form: "any",
     settings: { kinds: { default: [], words: `the kinds this channel uses, a list of ${TRANSITION_KINDS.join(", ")} (empty: any)`, check: (value) => Array.isArray(value) && value.every((one) => (TRANSITION_KINDS as readonly unknown[]).includes(one)) } },
+    styles: [],
+  },
+  // narration_hold.ts `heldFor`: voiceover.ts generate and generateCase, script_tools.ts generate_voiceover. Off until a
+  // channel sets it (#133: a turn voiced 8 cut-ins, and 30 lines a video on cards of links, before anyone said yes).
+  "narration-approval": {
+    title: "Narration waits for a yes",
+    description: "Edit never pays to voice a project's narration until the person has seen the lines: the agent drafts them, ends its turn and asks, and voices them once they say yes.",
+    lane: "edit", trigger: "tool", does: { reports: true }, form: "any", settings: {},
     styles: [],
   },
 };

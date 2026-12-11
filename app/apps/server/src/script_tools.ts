@@ -317,10 +317,10 @@ registerTool("skip_footage", async ({ app, args, projectId }) => {
 });
 
 registerTool("generate_voiceover", async ({ app, projectId }) => {
-  const hold = narrationHold.get(app.store.home, projectId);
+  const live = app.store.get(projectId);
+  if (live === null) throw new Error("no such project");
+  const hold = narrationHold.heldFor(app.store.home, live.project);
   if (hold !== null) {
-    const live = app.store.get(projectId);
-    if (live === null) throw new Error("no such project");
     const lines = (live.project.script?.blocks ?? []).flatMap((block) => (block.kind === "narration" && trim(block.text) !== "" ? [trim(block.text)] : []));
     // Only the person's own messages count: Edit's automatic ones (a resume, a background event) never approve the lines.
     const turn = (((app.agents as { turn?: (project: string) => { entries: readonly { kind?: string; by?: string; text?: string }[] } }).turn?.(projectId)?.entries) ?? []).filter((entry) => entry.kind === "user" && entry.by !== "edit" && !(entry.text ?? "").startsWith("(Edit, ")).length;
@@ -330,7 +330,7 @@ registerTool("generate_voiceover", async ({ app, projectId }) => {
       narrationHold.drafted(app.store.home, projectId, turn, lines);
       return text(`Narration is held for approval: no voice has been paid for. Drafted lines:\n${lines.map((line, index) => `${index + 1}. ${line}`).join("\n")}\nEnd your turn now and put these lines before the person for approval. If they approve, a later turn can call generate_voiceover again.`);
     }
-    narrationHold.clear(app.store.home, projectId);
+    narrationHold.approve(app.store.home, projectId);
   }
   const done = await diag.timeAsync("voiceover", "generate missing voice-overs", () => voiceover.generate(app, projectId, true));
   return text(stableStringify(done));
@@ -588,7 +588,8 @@ export function routes(router: Router<App>): void {
     const id = context.params.id ?? "";
     projectOr404(context.app, id);
     const given = await readJson<{ hold?: unknown }>(context);
-    if (given?.hold === false) narrationHold.clear(context.app.store.home, id);
+    // Let go by hand is a yes: a channel that holds narration doesn't hold this project again.
+    if (given?.hold === false) narrationHold.approve(context.app.store.home, id);
     else narrationHold.hold(context.app.store.home, id);
     return sortedJson({ ok: true, hold: given?.hold !== false });
   });

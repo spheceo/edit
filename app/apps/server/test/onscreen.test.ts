@@ -224,20 +224,12 @@ const cover = (id: string, box: { x: number; y: number; width: number; height: n
     blur: { radius: 35, ...box, feather: 12, shape: "ellipse", ...(purpose === undefined ? {} : { purpose }) }, opacity: 1,
   }) as Clip;
 
-test("a child-sized face uncovered is flagged; a logo cover never counts, a child-purpose cover does", () => {
-  // At source 100–101 s: a face only 5% of the frame high, treated as a possible child by the conservative heuristic.
+test("a small face left visible is never flagged: a face is blurred only when the person asks (Dec 11)", () => {
+  // At source 100–101 s: a face only 5% of the frame high, once flagged as a "possible child".
   addon({}, [], { faces: { 200: [[0.45, 0.3, 0.5, 0.35]], 201: [[0.45, 0.3, 0.5, 0.35]] } });
   const p = project([video("c1", 0, 300, 100)]);
   p.tracks.push({ ...p.tracks[0]!, id: "v2" });
-  const childFlags = (one: Project) => issues(one).issues.filter((issue) => (issue as { kind: string }).kind === "child_uncovered");
-  expect(childFlags(p)).toMatchObject([{ kind: "child_uncovered", clip: "c1", start: 0 }]);
-
-  // A watermark/logo blur over the same spot is never mistaken for the child's cover.
-  p.clips.push(cover("logo", { x: -48, y: -189, width: 120, height: 80 }, "Logo blur · uploader"));
-  expect(childFlags(p)).toHaveLength(1);
-  const logo = p.clips.find((one) => one.id === "logo")!;
-  if (logo.type === "adjustment") logo.blur!.purpose = "child";
-  expect(childFlags(p)).toEqual([]);
+  expect(issues(p).issues.filter((issue) => /child|adult/u.test((issue as { kind: string }).kind))).toEqual([]);
 });
 
 test("an adult-sized face under a logo or overwide cover is flagged; a tight face-purpose cover isn't", () => {

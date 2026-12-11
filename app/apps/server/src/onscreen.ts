@@ -5,10 +5,11 @@
 // Old comp's Ava and Lola tapes showed theirs under ours, two subtitles at
 // once), B-roll shots that run across a cut in their footage (`broll_crosses_cut`:
 // seats.ts's cuts) and, in a courtroom video, one camera picture cut up into
-// short shots (`broll_recut`). The face cache also feeds the cover audit:
-// a very small face left visible is `child_uncovered`, a prominent one hidden
-// by a logo/label or room-sized cover is `adult_covered` (the detector gives
-// boxes only, so the age split is the conservative size heuristic below). A
+// short shots (`broll_recut`). The face cache also feeds the cover audit: a
+// prominent face hidden by a logo/label or room-sized cover is `adult_covered`.
+// Nothing flags a face for being left visible: a face is blurred only when the
+// person asks for that person (Dec 11; a small-face "possible child" flag had
+// the agent refuse to take blurs off people the user said were adults). A
 // one-frame-a-second scan finds the source's own flat neutral censor boxes
 // (`source_censor`) so they can be replaced with a tracked blur, and lost
 // stretches `track_region` saves on a clip are flagged as `track_lost`.
@@ -556,18 +557,9 @@ function footageTransformAt(clip: VideoClip, frame: number): { x: number; y: num
   return { x: keyed("x", base.x ?? 0), y: keyed("y", base.y ?? 0), scale: keyed("scale", base.scale ?? 1), rotation: keyed("rotation", base.rotation ?? 0) };
 }
 
-/**
- * The detector doesn't tell age. The audit stays conservative with what a
- * picture can say: a very small face, or one clearly small beside a full-size
- * face in the same shot, is treated as a possible child; a prominent face is
- * treated as an adult. Ambiguous middle sizes are left alone.
- */
-function faceAge(face: FrameBox, everyone: FrameBox[], frameHeight: number): "child" | "adult" | null {
-  const height = face[3] - face[1];
-  const tallest = Math.max(...everyone.map((one) => one[3] - one[1]));
-  if (height <= frameHeight * 0.075 || (tallest >= frameHeight * 0.12 && height <= tallest * 0.65)) return "child";
-  if (height >= frameHeight * 0.12) return "adult";
-  return null;
+/** A face big enough to be a person the shot is about: one a logo/label or overwide cover shouldn't hide. */
+function prominent(face: FrameBox, frameHeight: number): boolean {
+  return face[3] - face[1] >= frameHeight * 0.12;
 }
 
 /**
@@ -700,13 +692,9 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
         });
       }
     }
-    // Faces: a possible child left visible is a publish-stopper; an adult
-    // hidden by a logo/label or room-sized cover is usually a misplaced blur.
-    // The age split is only the conservative size heuristic in faceAge.
+    // Faces: a prominent one hidden by a logo/label or room-sized cover is usually a misplaced blur.
     const faceCache = facesOf(media);
     const censors = censorsOf(media) ?? {};
-    let childAt: number | null = null;
-    let childSamples = 0;
     let adultAt: number | null = null;
     let adultSamples = 0;
     type CensorRun = { start: number; end: number; box: [number, number, number, number] };
@@ -771,33 +759,15 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
         for (const index of [Math.floor(second * faces.RATE), Math.floor(second * faces.RATE) + 1]) {
           const seen = faceCache.get(index) ?? [];
           if (seen.length === 0) continue;
-          const inFrame = seen.map((face) => faces.inFrame(size, transform, frameSize, face));
-          for (const face of inFrame) {
-            const age = faceAge(face, inFrame, project.settings.height);
-            if (age === null) continue;
-            const sourceCovered = censorBox !== null && coveredShare(face, censorBox) >= 0.55;
-            const cover = faceCover(project, blurs, face, frame);
-            if (age === "child" && !sourceCovered && !cover.covered) {
-              childAt ??= frame;
-              childSamples++;
-            } else if (age === "adult" && cover.suspicious) {
-              adultAt ??= frame;
-              adultSamples++;
-            }
+          for (const face of seen.map((one) => faces.inFrame(size, transform, frameSize, one))) {
+            if (!prominent(face, project.settings.height) || !faceCover(project, blurs, face, frame).suspicious) continue;
+            adultAt ??= frame;
+            adultSamples++;
           }
         }
       }
     }
     closeCensor();
-    if (childAt !== null) {
-      out.push({
-        kind: "child_uncovered",
-        clip: clip.id,
-        start: childAt,
-        samples: childSamples,
-        fix: "a small/child-sized face is visible: cover it with a tracked blur whose purpose is child or face (a logo or label cover never counts), then check every frame it moves through",
-      });
-    }
     if (adultAt !== null) {
       out.push({
         kind: "adult_covered",

@@ -31,7 +31,10 @@
 //
 // A script rewritten wholesale (most of its clips new: a rebuild) leaves the
 // edit as it is and says so (`outOfStep`): a finished edit isn't remade under
-// anyone; resetting the edit makes it follow the script again.
+// anyone; resetting the edit makes it follow the script again. The other way
+// too: an edit that no longer holds most of its script (or any of its cut-ins)
+// never takes them out of the script (#189); `edit script versions` and
+// `edit script restore` bring back a script's earlier cut.
 
 import * as fs from "node:fs";
 import { soundSourceId } from "./music_removed.ts";
@@ -402,6 +405,18 @@ export function applyToScript(project: Project, script: Script, link: EditLink):
   return changed;
 }
 
+/** What the edit took out of the script when that's most of it (or every cut-in), said as "N of M clips"; null when it's an edit's ordinary change. */
+export function removedBy(before: Script, after: Script): string | null {
+  const total = before.clips.length;
+  const removed = total - after.clips.length;
+  const cutIns = before.clips.filter(isCutIn).length;
+  const cutInsLeft = after.clips.filter(isCutIn).length;
+  const most = total >= 4 && removed / total > REWRITTEN;
+  const everyCutIn = cutIns >= 3 && cutInsLeft === 0;
+  if (!most && !everyCutIn) return null;
+  return `${removed} of ${total} clips${cutIns > cutInsLeft ? `, ${cutIns - cutInsLeft} of ${cutIns} cut-ins` : ""} gone from it`;
+}
+
 /** The two as they agree now: the script's clips and, for each, the edit's side. */
 function agreed(project: Project, script: Script, link: EditLink): EditLink {
   const { outOfStep: _gone, ...rest } = link;
@@ -537,6 +552,15 @@ export async function fromEdit(app: App, projectId: string): Promise<void> {
   if (!applyToScript(live.project, script, link)) {
     // Nothing of the script's changed, but clips laid out since are now known.
     if (link.clips.some((kept) => kept.edit === undefined && editSide(live.project, kept.id) !== null)) keepLink(dir, agreed(live.project, script, link));
+    return;
+  }
+  // An edit that no longer holds most of its script (one made before Writer finished, then rebuilt from the whole
+  // footage: #189, 95 clips and 41 cut-ins wiped) never takes the script with it; the two stop following each other.
+  const taken = removedBy(before, script);
+  if (taken !== null) {
+    const reason = `The edit no longer holds most of its script (${taken}), so the script wasn't changed to match it: it keeps its cut.`;
+    diag.warn("script", `${projectId}: ${reason}`);
+    keepLink(dir, { ...link, outOfStep: reason });
     return;
   }
   script.edit = agreed(live.project, script, link);

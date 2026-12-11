@@ -6,7 +6,7 @@ import type { Project } from "../src/model.ts";
 import { findAddon, useNative, wrap, type Native } from "../src/native/index.ts";
 import { clipEnd, cutTime } from "../src/project.ts";
 import { layOut } from "../src/script.ts";
-import { applyToEdit, applyToScript, changesOf, editSide, linkOf, syncComments } from "../src/script_sync.ts";
+import { applyToEdit, applyToScript, changesOf, editSide, linkOf, removedBy, syncComments } from "../src/script_sync.ts";
 import { toParsed, type WriterScript } from "../src/writer_handoff.ts";
 import { applyBringBack } from "../src/music_removal.ts";
 import { cleanedMarker } from "../src/music_removed.ts";
@@ -260,4 +260,15 @@ describe.skipIf(real === null)("a script and its edit, kept in step", () => {
     expect([change.removed, change.trimmed, change.reworded, change.added]).toEqual([[], [], [], []]);
     expect(applyToScript(project, given, given.edit!)).toBe(false);
   });
+});
+
+test("an edit that no longer holds most of its script, or any of its cut-ins, never takes them out of it (#189)", () => {
+  const long = { ...script(), clips: Array.from({ length: 10 }, (_, i) => (i % 3 === 1 ? { id: `n${i}`, kind: "cut-in" as const, startMs: 0, endMs: 3_000, narration: `Line ${i}.` } : { id: `c${i}`, startMs: i * 10_000, endMs: i * 10_000 + 5_000 })) } as Script;
+  const keep = (ids: (id: string) => boolean) => ({ ...long, clips: long.clips.filter((clip) => ids(clip.id)) }) as Script;
+  // A clip or two deleted in the edit: an ordinary change.
+  expect(removedBy(long, keep((id) => id !== "c0" && id !== "c2"))).toBeNull();
+  // Six of ten gone: refused.
+  expect(removedBy(long, keep((id) => ["c0", "n1", "c2", "c3"].includes(id)))).toBe("6 of 10 clips, 2 of 3 cut-ins gone from it");
+  // Every cut-in gone, the ranges kept (an edit that wrote its own narration): refused too.
+  expect(removedBy(long, keep((id) => id.startsWith("c")))).toBe("3 of 10 clips, 3 of 3 cut-ins gone from it");
 });

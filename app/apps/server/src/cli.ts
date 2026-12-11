@@ -75,6 +75,9 @@ USAGE
                           Start a Writer script; it builds as it's imported
   edit script build <id|link> [--note <note>] [--no-review] [--wait]
                           Start or retry a Writer script's build
+  edit script versions <id|link>  A Writer script's saved versions: who made each and what changed
+  edit script restore <id|link> <version>
+                          Save that version as the script again (it's kept as a new version)
   edit card <trello-card-url> [--move <list name>]
                           A Trello card: board, list, labels, links, channel, script/project
   edit render <id|link> [--effect <name>] [--force] [--wait]

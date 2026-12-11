@@ -8,6 +8,9 @@
 //   edit script share <id|link> [--wait]                 publish a new version to the review link
 //   edit script new <url…> [--channel <name>] [--title <title>] [--note <note>] [--wait]   start one from footage or a Trello card
 //   edit script build <id|link> [--note <note>] [--no-review] [--wait]     start or retry its build
+//   edit script versions <id|link>                       its saved versions, newest first: who made each and what changed
+//   edit script restore <id|link> <version>              saves that version as the script again (itself a new version);
+//                                                        how a cut wiped by an edit synced back over it comes back (#189)
 
 import { ago, api, channelNames, channelWords, checkFlags, clip, flags, resolveWriterScript, table, wantHelp, width, type WriterScriptRef } from "./cli_client.ts";
 import { duration, waitAndSay } from "./cli_wait.ts";
@@ -24,7 +27,9 @@ export const SCRIPT_USAGE = `usage:
   edit script build <id|review link> [--note <note>] [--no-review] [--wait] [--timeout 8h] [--notify] [--json]
   edit script revise <id|review link> "<request>" [--wait] [--timeout 1h] [--notify] [--json]
   edit script proposals <id|review link> [accept|reject] [<pid>…] [--json]
-  edit script share <id|review link> [--wait] [--timeout 1h] [--notify] [--json]`;
+  edit script share <id|review link> [--wait] [--timeout 1h] [--notify] [--json]
+  edit script versions <id|review link> [--json]
+  edit script restore <id|review link> <version> [--json]`;
 
 interface Proposal {
   id: string;
@@ -102,6 +107,23 @@ export function scriptsTable(scripts: readonly WriterScriptRef[], room = width()
     room,
     ["id", "changed", "review"],
   );
+}
+
+interface ScriptVersion {
+  id: string;
+  at: number;
+  author: string;
+  summary: string;
+  restored?: number;
+}
+
+const AUTHORS: Record<string, string> = { you: "the producer", claude: "Writer", edit: "the edit", before: "as it was", kept: "kept" };
+
+/** `edit script versions`: newest first, a line each, with the command that brings one back. */
+export function versionsText(versions: readonly ScriptVersion[], short: string, room = width()): string {
+  if (versions.length === 0) return "No saved versions yet";
+  const rows = [...versions].sort((a, b) => b.at - a.at).map((one) => ({ version: one.id, changed: ago(one.at), by: AUTHORS[one.author] ?? one.author, what: one.summary }));
+  return `${table(rows, ["version", "changed", "by", "what"], ["what"], room)}\nBring one back: edit script restore ${short} <version>`;
 }
 
 /** Formats pending proposals with before → after and the accept command. */
@@ -309,6 +331,36 @@ export async function run(args: string[]): Promise<void> {
       given.json
         ? JSON.stringify({ script: found.id, action, count: chosen.length, revision: updated.revision, remaining: (updated.proposals ?? []).length }, null, 2)
         : `${found.title} (${found.short}): ${action === "accept" ? "accepted" : "rejected"} ${chosen.length} proposal${chosen.length === 1 ? "" : "s"} (rev ${updated.revision}; ${(updated.proposals ?? []).length} left)`,
+    );
+    return;
+  }
+
+  if (first === "versions") {
+    checkFlags(given, [], SCRIPT_USAGE);
+    const [ref] = more;
+    if (ref === undefined || more.length > 1) throw new Error("usage: edit script versions <id|review link>");
+    const found = await resolveWriterScript(ref);
+    const versions = await api<ScriptVersion[]>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}/versions`);
+    console.log(given.json ? JSON.stringify({ script: found.id, versions }, null, 2) : `${found.title} (${found.short})\n${versionsText(versions, found.short)}`);
+    return;
+  }
+
+  if (first === "restore") {
+    checkFlags(given, [], SCRIPT_USAGE);
+    const [ref, version] = more;
+    if (ref === undefined || version === undefined || more.length > 2) throw new Error("usage: edit script restore <id|review link> <version>");
+    const found = await resolveWriterScript(ref);
+    const [detail, versions] = await Promise.all([
+      api<ScriptDetail>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}`),
+      api<ScriptVersion[]>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}/versions`),
+    ]);
+    const chosen = versions.find((one) => one.id === version);
+    if (chosen === undefined) throw new Error(`${found.title} (${found.short}) has no version ${version}. See them with: edit script versions ${found.short}`);
+    const restored = await api<ScriptDetail>("POST", `/api/writer/scripts/${encodeURIComponent(found.id)}/versions/${encodeURIComponent(version)}/restore`, { revision: detail.revision });
+    console.log(
+      given.json
+        ? JSON.stringify({ script: found.id, restored: version, revision: restored.revision, clips: (restored.clips ?? []).length }, null, 2)
+        : `${found.title} (${found.short}): restored the version saved ${ago(chosen.at)} ago (${(restored.clips ?? []).length} clips, rev ${restored.revision})`,
     );
     return;
   }

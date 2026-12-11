@@ -12,7 +12,7 @@ import * as nodePath from "node:path";
 import { listKey, trelloMove } from "../../relay/src/trello.ts";
 import { HELP, projectsTable, startsServer } from "../src/cli.ts";
 import { scriptForCard, sourceIsCard } from "../src/cli_card.ts";
-import { needsFirstBuild, scriptsTable } from "../src/cli_script.ts";
+import { needsFirstBuild, scriptsTable, versionsText } from "../src/cli_script.ts";
 import type { TrelloCardForScript } from "../src/cli_writer_start.ts";
 import type { WriterScriptRef } from "../src/cli_client.ts";
 import * as autoEdit from "../src/writer_auto_edit.ts";
@@ -130,4 +130,23 @@ test("new Writer CLI commands are in help and classified for starting Edit", () 
   expect(startsServer("done", ["abc"])).toBe(true);
   expect(startsServer("card", ["https://trello.com/c/abc123"])).toBe(false);
   expect(startsServer("card", ["https://trello.com/c/abc123", "--move", "done"])).toBe(true);
+});
+
+test("edit script versions lists newest first, says who made each, and how to bring one back (#189)", () => {
+  const now = Date.now();
+  const text = versionsText(
+    [
+      { id: "v1", at: now - 3_600_000, author: "claude", summary: "197 clips, 41 cut-ins" },
+      { id: "v2", at: now - 60_000, author: "edit", summary: "95 clips removed · 41 cut-ins removed" },
+    ],
+    "7iwsd",
+    200,
+  );
+  const lines = text.split("\n");
+  expect(lines[1]).toContain("v2");
+  expect(lines[1]).toContain("the edit");
+  expect(lines[2]).toContain("Writer");
+  expect(lines.at(-1)).toBe("Bring one back: edit script restore 7iwsd <version>");
+  expect(HELP).toContain("edit script restore <id|link> <version>");
+  expect(versionsText([], "x")).toBe("No saved versions yet");
 });

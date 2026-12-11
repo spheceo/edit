@@ -395,7 +395,48 @@ export function foreignGraphicIssues(
   return issues;
 }
 
-/** Both content checks, for the audit. */
+/** The type sizes a graphic's code sets in pixels: CSS `font-size: 13px` and script `fontSize = "13px"` / `font = "600 13px …"`. */
+export function effectFontSizes(source: string): number[] {
+  const sizes: number[] = [];
+  for (const match of source.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px/giu)) sizes.push(Number(match[1]));
+  for (const match of source.matchAll(/fontSize\s*[:=]\s*["'`]?(\d+(?:\.\d+)?)px/gu)) sizes.push(Number(match[1]));
+  for (const match of source.matchAll(/\bfont\s*[:=]\s*["'`](?:[a-z]+\s+|\d{3}\s+)*(\d+(?:\.\d+)?)px/giu)) sizes.push(Number(match[1]));
+  return sizes.filter((size) => size > 0);
+}
+
+/**
+ * A graphic whose code sets type under 20 px at 1080p (its page is drawn at the project's size): the same floor
+ * `small_text` holds text clips to, for words drawn inside a graphic (#177: a library case-notes plate's 13 px tag).
+ */
+export function effectSmallTextIssues(project: Project, effectPage: EffectPage): Issue[] {
+  const scale1080 = project.settings.height / 1080;
+  const issues: Issue[] = [];
+  const seen = new Set<string>();
+  for (const clip of [...project.clips].sort((a, b) => a.start - b.start)) {
+    if (clip.type !== "video") continue;
+    const effect = mediaOf(project, clip.media)?.effect;
+    if (typeof effect !== "string" || seen.has(effect)) continue;
+    seen.add(effect);
+    const source = effectPage(effect);
+    if (source === null) continue;
+    const sizes = effectFontSizes(source).map((size) => size / scale1080);
+    if (sizes.length === 0) continue;
+    const smallest = Math.min(...sizes);
+    if (smallest >= 20) continue;
+    issues.push({
+      kind: "effect_small_text",
+      clip: clip.id,
+      effect,
+      start: clip.start,
+      size: Math.round(smallest * 10) / 10,
+      at_least: 20,
+      fix: "this graphic sets type smaller than 20 px at 1080p, unreadable on a phone: make that text at least 20 px in its code (or remove it if it isn't meant to be read)",
+    });
+  }
+  return issues;
+}
+
+/** The content checks, for the audit. */
 export function contentIssues(project: Project, effectPage: EffectPage, app: App | null = null, heard: Map<string, Transcript> | null = null): Issue[] {
-  return [...chargeWordingIssues(project, effectPage), ...foreignGraphicIssues(project, effectPage, app, heard)];
+  return [...chargeWordingIssues(project, effectPage), ...foreignGraphicIssues(project, effectPage, app, heard), ...effectSmallTextIssues(project, effectPage)];
 }

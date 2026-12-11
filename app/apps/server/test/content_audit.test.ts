@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { chargeWordingIssues, foreignGraphicIssues, properCandidates, stringsInEffect, warmForeignNames } from "../src/content_audit.ts";
+import { chargeWordingIssues, effectFontSizes, effectSmallTextIssues, foreignGraphicIssues, properCandidates, stringsInEffect, warmForeignNames } from "../src/content_audit.ts";
 import { musicMissingIssues, musicPassages, musicRestartIssues } from "../src/music_audit.ts";
 import { clip, media, project } from "./helpers/model.ts";
 import { fixtureHome, write } from "./helpers/home.ts";
@@ -140,4 +140,16 @@ test("silence under narration, a premature restart, and continuous passages are 
   const passages = musicPassages(p);
   expect(passages.length).toBe(1);
   expect(passages[0]!.clips.map((one) => one.id)).toEqual(["piece1", "piece2", "piece3", "piece4"]);
+});
+
+test("a graphic whose code sets type under 20 px at 1080p is flagged with its smallest size (#177)", () => {
+  expect(effectFontSizes(`.tag { font-size: 13px } h1{font-size:64px}`)).toEqual([13, 64]);
+  expect(effectFontSizes(`ctx.font = "600 18px Inter"; el.style.fontSize = "24px";`)).toEqual([24, 18]);
+  const p = project("small-type");
+  p.media.push(media({ id: "m1", name: "case-notes", path: "/x.png", kind: "video", duration: 8, effect: "case-notes" }));
+  p.clips.push(clip({ id: "g", type: "video", track: "v2", start: 30, duration: 240, media: "m1" }));
+  const issues = effectSmallTextIssues(p, () => `<style>.plate .tag { font-size: 13px } .plate h2 { font-size: 48px }</style>`);
+  expect(issues).toHaveLength(1);
+  expect(issues[0]).toMatchObject({ kind: "effect_small_text", clip: "g", effect: "case-notes", size: 13, at_least: 20 });
+  expect(effectSmallTextIssues(p, () => `<style>h2 { font-size: 48px }</style>`)).toEqual([]);
 });

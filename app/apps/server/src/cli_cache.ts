@@ -192,7 +192,10 @@ export function cacheStatusLine(cache: CacheNow): string {
 }
 
 export function cleanText(done: Cleaned, project: string | null): string {
-  const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${done.files} file${done.files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null || (done.held?.length ?? 0) > 0 ? "" : `; ${done.kept}`}`;
+  // Bytes can be freed with no whole file gone (a file cut to its used stretches, a folder's leftovers): said as
+  // what was freed, never "0 files: 65 MB freed" (#177).
+  const count = done.files === 0 ? (done.bytes === 0 ? " nothing" : "") : ` ${done.files} file${done.files === 1 ? "" : "s"}`;
+  const freed = `${project === null ? "Cleaned" : `${project}: let go of`}${count}${done.files === 0 && done.bytes === 0 ? "" : `: ${size(done.bytes)} freed`}${done.kept === null || (done.held?.length ?? 0) > 0 ? "" : `; ${done.kept}`}`;
   const held = heldText(done.held ?? []);
   const view = done.view;
   const room = `${size(view.free)} free on the cache's disk, Edit keeps ${size(view.keepFree)} free`;

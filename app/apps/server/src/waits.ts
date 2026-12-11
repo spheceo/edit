@@ -197,14 +197,14 @@ function taskOutcome(task: Task): Outcome {
   if (task.state === "cancelled") return { state: "failed", line: `${task.kind} ${task.shortId} was cancelled`, data };
   // An agent's turn: its line (turn_status.ts), no fraction (#44); a farm machine on an older build still says 10%.
   if (task.state === "running" && task.kind === "agent") return { state: "pending", line: `${task.kind} ${task.shortId} on ${task.machine ?? "?"}: ${agentStep(task)}`, data };
-  if (task.state === "running") return { state: "pending", line: `${task.kind} ${task.shortId} on ${task.machine ?? "?"}: ${Math.round(task.progress * 100)}%${task.step ? ` ${task.step}` : ""}${eta(task)}`, data: { ...data, progress: task.progress } };
+  if (task.state === "running") return { state: "pending", line: `${task.kind} ${task.shortId} on ${task.machine ?? "?"}: ${Math.round(task.progress * 100)}%${task.step ? ` ${progress.withoutShare(task.step)}` : ""}${eta(task)}`, data: { ...data, progress: task.progress } };
   return { state: "pending", line: `${task.kind} ${task.shortId} ${task.state === "placed" ? `next on ${task.machine ?? "?"}` : (task.why ?? "waiting for a machine")}`, data };
 }
 
 /** " · about 6 min left", at its pace since it started; "" before there's enough to tell. */
 function eta(task: Task): string {
-  const left = task.state === "running" && task.kind !== "agent" ? progress.leftAtPace(task.progress, task.startedAt) : null;
-  return left === null ? "" : ` · ${progress.about(left)} left`;
+  const words = task.state === "running" && task.kind !== "agent" ? progress.leftWords(task.progress, task.startedAt) : "";
+  return words === "" ? "" : ` · ${words}`;
 }
 
 /** The newest of a project's tasks of a kind, on the farm or run here (farm/here.ts), when it's still going or ended near when the wait began. */

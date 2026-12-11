@@ -24,18 +24,35 @@ export function planItem(subject: string): { plan: string; item: string } | null
   return found === null ? null : { plan: found[1]!.trim(), item: found[2]! };
 }
 
-/** The issue a message ends by naming ("(#127)" or "(#127, #128)"), or null. The first is its group. */
-export function issueRef(subject: string): string | null {
-  const found = /\((?:#\d+(?:,\s*)?)+\)\s*$/.exec(subject);
-  return found === null ? null : (/#\d+/.exec(found[0])?.[0] ?? null);
+/** The issues' tail a message ends with: "(#127)", "(#127, #128)", "(#133 #134)" or "(#175) (#184)" (#177). */
+const ISSUES_TAIL = /(?:\s*\((?:#\d+[,\s]*)+\))+\s*$/;
+
+/** Every issue a message ends by naming, in order; empty when it names none. */
+export function issueRefs(subject: string): string[] {
+  const found = ISSUES_TAIL.exec(subject);
+  return found === null ? [] : [...new Set(found[0].match(/#\d+/g) ?? [])];
 }
 
-/** What a commit is grouped under: its plan item when it has one, else its issue. */
-export function groupOf(subject: string): { key: string; strip: RegExp } | null {
+/** The first issue a message ends by naming, or null. */
+export function issueRef(subject: string): string | null {
+  return issueRefs(subject)[0] ?? null;
+}
+
+/**
+ * What a commit is grouped under: its plan item when it has one, else each issue it names, so a fix for several
+ * issues is found under every one of them (#177: "(#133 #134)" was filed under "others").
+ */
+export function groupsOf(subject: string): { keys: string[]; strip: RegExp } | null {
   const plan = planItem(subject);
-  if (plan !== null) return { key: `${plan.plan}, item ${plan.item}`, strip: /\s*\([^()]*item [A-Z]\)\s*$/ };
-  const issue = issueRef(subject);
-  return issue === null ? null : { key: issue, strip: /\s*\((?:#\d+(?:,\s*)?)+\)\s*$/ };
+  if (plan !== null) return { keys: [`${plan.plan}, item ${plan.item}`], strip: /\s*\([^()]*item [A-Z]\)\s*$/ };
+  const issues = issueRefs(subject);
+  return issues.length === 0 ? null : { keys: issues, strip: ISSUES_TAIL };
+}
+
+/** What a commit is grouped under first. */
+export function groupOf(subject: string): { key: string; strip: RegExp } | null {
+  const found = groupsOf(subject);
+  return found === null ? null : { key: found.keys[0]!, strip: found.strip };
 }
 
 export interface Change {
@@ -47,14 +64,16 @@ export function notes(previous: string, changes: Change[], forced: string): stri
   const groups = new Map<string, { title: string; clauses: string[] }>();
   const others: string[] = [];
   for (const { subject } of changes) {
-    const found = groupOf(subject);
+    const found = groupsOf(subject);
     if (found === null) {
       others.push(firstClause(subject));
       continue;
     }
-    const group = groups.get(found.key) ?? { title: found.key, clauses: [] };
-    group.clauses.push(firstClause(subject.replace(found.strip, "")));
-    groups.set(found.key, group);
+    for (const key of found.keys) {
+      const group = groups.get(key) ?? { title: key, clauses: [] };
+      group.clauses.push(firstClause(subject.replace(found.strip, "")));
+      groups.set(key, group);
+    }
   }
   const since = previous === "" ? "" : ` since ${previous}`;
   const count = `${changes.length} change${changes.length === 1 ? "" : "s"}${since}`;
@@ -62,7 +81,7 @@ export function notes(previous: string, changes: Change[], forced: string): stri
   if (others.length > 0) parts.push(`${others.length} other${others.length === 1 ? "" : "s"}`);
   const first = changes.length === 0 ? "Nothing changed since the build before." : `**${count}:** ${parts.join(", ")}.`;
   // The second line: the newest change of each group, then the others, as far as a line goes.
-  const picks = [...[...groups.values()].map((group) => group.clauses[0]!), ...others];
+  const picks = [...new Set([...groups.values()].map((group) => group.clauses[0]!)), ...others];
   let second = "";
   for (const [index, pick] of picks.entries()) {
     const next = second === "" ? pick : `${second}; ${pick}`;

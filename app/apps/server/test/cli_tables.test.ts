@@ -130,3 +130,13 @@ test("edit jobs: an archive row shows its file's name, not its whole path; --jso
   expect(jobKeyShown(key)).toBe("archive:p1:a-very-long-project-name-final-for-review.mp4");
   expect(jobKeyShown("export:p1")).toBe("export:p1");
 });
+
+test("a task's line says its share once and says almost done rather than a time that stops moving (#177)", async () => {
+  const { leftWords, withoutShare } = await import("../src/progress.ts");
+  expect(withoutShare("uploading 2.1 GB of 2.1 GB (96%)")).toBe("uploading 2.1 GB of 2.1 GB");
+  expect(withoutShare("drawing frames")).toBe("drawing frames");
+  const now = 1_000_000;
+  expect(leftWords(0.96, now - 480_000, now)).toBe("almost done");
+  expect(leftWords(0.5, now - 240_000, now)).toBe("about 4 min left");
+  expect(leftWords(0.01, now - 1000, now)).toBe("");
+});

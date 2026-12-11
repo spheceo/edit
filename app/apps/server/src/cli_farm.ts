@@ -26,7 +26,7 @@ import * as fs from "node:fs";
 
 import { bringExport, shareOf } from "./cli_make.ts";
 import { tell, waitAndSay, waitOn } from "./cli_wait.ts";
-import { about, leftAtPace } from "./progress.ts";
+import { leftWords, withoutShare } from "./progress.ts";
 import { agentStep } from "./turn_status.ts";
 
 /** How often `-f` and `--wait` look again. */
@@ -98,8 +98,8 @@ export function where(t: Task): string {
 
 /** " · 6 min left", at its pace since it started (progress.ts); "" before it can tell. */
 function left(t: Task): string {
-  const ms = leftAtPace(t.progress, t.startedAt);
-  return ms === null ? "" : ` · ${about(ms).replace(/^about /u, "")} left`;
+  const words = leftWords(t.progress, t.startedAt);
+  return words === "" ? "" : ` · ${words.replace(/^about /u, "")}`;
 }
 
 /**
@@ -108,7 +108,7 @@ function left(t: Task): string {
  */
 export function progressWords(t: Task, most = 30): string {
   if (t.kind === "agent") return agentStep(t);
-  return `${pct(t.progress)}${t.step ? ` ${t.step.slice(0, most)}` : ""}${left(t)}`;
+  return `${pct(t.progress)}${t.step ? ` ${withoutShare(t.step).slice(0, most)}` : ""}${left(t)}`;
 }
 
 export function taskRows(tasks: Task[]): Record<string, unknown>[] {

@@ -155,6 +155,22 @@ export function leftAtPace(fraction: number, startedMs: number | null, now = Dat
   return ((now - startedMs) * (1 - fraction)) / fraction;
 }
 
+/**
+ * A task's time left at its pace, as said after its share: "about 3 min left", or "almost done" once under 30 s,
+ * where a pace estimate stops meaning anything (#177: the last few percent of an upload sat at "about 20 s left" for
+ * minutes, its share not moving while the clock did); "" before it can tell.
+ */
+export function leftWords(fraction: number, startedMs: number | null, now = Date.now()): string {
+  const ms = leftAtPace(fraction, startedMs, now);
+  if (ms === null) return "";
+  return ms < 30_000 ? "almost done" : `${about(ms)} left`;
+}
+
+/** A step's words without its own trailing share ("2.1 GB of 2.1 GB (96%)"), for a line that says the share already (#177). */
+export function withoutShare(step: string): string {
+  return step.replace(/\s*\(\d{1,3}%\)\s*$/u, "");
+}
+
 /** "about 40 s", "about 3 min". */
 export function about(ms: number): string {
   if (ms < 60_000) return `about ${Math.max(5, Math.round(ms / 5000) * 5)} s`;

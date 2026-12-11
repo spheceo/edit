@@ -885,7 +885,9 @@ test("edit cache says what the cache holds by area and by project, each project'
     const { cleanText, duration } = await import("../src/cli_cache.ts");
     const short = { ...done.view, free: 5.6e9, projects: done.view.projects.map((one) => ({ ...one, bytes: one.bytes * 1e6, copies: one.copies * 1e6 })) };
     const said = cleanText({ files: 0, bytes: 0, kept: null, view: short }, null);
-    expect(said).toContain("Cleaned 0 files: 0 B freed · 5.6 GB free on the cache's disk, Edit keeps 15 GB free");
+    expect(said).toContain("Cleaned nothing · 5.6 GB free on the cache's disk, Edit keeps 15 GB free");
+    // Bytes freed with no whole file gone read as what was freed, never "0 files: 65 MB freed" (#177).
+    expect(cleanText({ files: 0, bytes: 65e6, kept: null, view: short }, null)).toContain("Cleaned: 65 MB freed ·");
     expect(said).toContain("What's still here, and why:");
     expect(said).toMatch(/5\.0 GB +saved here in the last 3 days \(an agent's turn or the farm's\), not opened: goes when room is short, after idle projects \(its originals once R2 has them\) \(1 project\)/u);
     expect(cleanText({ files: 0, bytes: 0, kept: null, view: { ...short, free: 20e9 } }, null)).toContain("nothing needed to go");

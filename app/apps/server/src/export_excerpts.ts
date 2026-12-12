@@ -38,6 +38,7 @@ import { PLAYBACK_ROUTE } from "./cloud_playback.ts";
 import type { ExportExcerpt } from "./native/index.ts";
 import { extension, isFile, join } from "./paths.ts";
 import * as tools from "./tools.ts";
+import * as trace from "./trace.ts";
 
 /**
  * The object a URL reads, as the engine names it (crates/edit-engine/src/util.rs
@@ -211,8 +212,37 @@ export async function cut(url: string, from: number, to: number, out: string, si
 /** Excerpts an export is reading: the cache's cleaner leaves them (cache_cleanup.ts); one registry for every file an export holds (file_pins.ts). */
 export { pin, pinned } from "./file_pins.ts";
 
+// Media IDs and signed URLs can differ across jobs reading the same frames.
+// Share the probe and cut by destination and exact span. A cancelled waiter
+// leaves immediately. If the writer cancels, a remaining reader takes over.
+type CellFile = { path: string; seconds: number; how: "here" | "cut" | "shared"; bytes: number };
+const preparing = new Map<string, { work: Promise<CellFile | null>; signal: AbortSignal }>();
+
+async function sharedCell(cache: string, key: string, source: string | (() => Promise<string>), cell: Cell, signal: AbortSignal): Promise<CellFile | null> {
+  const id = JSON.stringify([localPath(cache, key), cell.from, cell.to]);
+  while (!signal.aborted) {
+    const owner = preparing.get(id);
+    if (!owner) {
+      const work = cellFile(cache, key, source, cell, signal).finally(() => preparing.delete(id));
+      preparing.set(id, { work, signal });
+      return work;
+    }
+    const stopped = Promise.withResolvers<null>();
+    const cancel = () => stopped.resolve(null);
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      const file = await Promise.race([owner.work, stopped.promise]);
+      if (file) return { ...file, how: "shared" };
+      if (!owner.signal.aborted) return null;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+  return null;
+}
+
 /** One cell as a local file and the seconds it holds: this Mac's copy, or cut now from `source`. Null when it can't be had. */
-async function cellFile(cache: string, key: string, source: string | (() => Promise<string>), cell: Cell, signal: AbortSignal): Promise<{ path: string; seconds: number; how: "here" | "cut" } | null> {
+async function cellFile(cache: string, key: string, source: string | (() => Promise<string>), cell: Cell, signal: AbortSignal): Promise<CellFile | null> {
   if (signal.aborted) return null;
   const local = localPath(cache, key);
   const wanted = cell.to - cell.from;
@@ -226,7 +256,7 @@ async function cellFile(cache: string, key: string, source: string | (() => Prom
     }
     const seconds = await lengthOf(local, wanted, signal);
     if (signal.aborted) return null;
-    if (typeof seconds === "number") return { path: local, seconds, how: "here" };
+    if (typeof seconds === "number") return { path: local, seconds, how: "here", bytes: 0 };
     diag.warn("export", `the excerpt ${key} here won't do (${seconds}); cut again`);
     fs.rmSync(local, { force: true });
   }
@@ -235,7 +265,12 @@ async function cellFile(cache: string, key: string, source: string | (() => Prom
     // Where it's cut from, had only now (a URL signed only for a cell not here yet).
     const url = typeof source === "string" ? source : await source();
     if (signal.aborted) return null;
-    await cut(url, cell.from, cell.to, scratch, signal);
+    const bytes = await trace.step("cut export cell", async () => {
+      await cut(url, cell.from, cell.to, scratch, signal);
+      const size = (await fs.promises.stat(scratch)).size;
+      trace.attrs({ bytes: size });
+      return size;
+    }, { attrs: { cell: Bun.hash(key).toString(16), remote: tools.isUrl(url) }, quiet: true });
     if (signal.aborted) return null;
     const seconds = await lengthOf(scratch, wanted, signal);
     if (signal.aborted) return null;
@@ -245,7 +280,7 @@ async function cellFile(cache: string, key: string, source: string | (() => Prom
     }
     fs.mkdirSync(local.slice(0, local.lastIndexOf("/")), { recursive: true });
     fs.renameSync(scratch, local);
-    return { path: local, seconds, how: "cut" };
+    return { path: local, seconds, how: "cut", bytes };
   } catch (error) {
     if (signal.aborted) return null;
     diag.warn("export", `cutting an excerpt of ${key}: ${diag.scrub(diag.messageOf(error))}; that stretch is read from the cloud`);
@@ -289,7 +324,7 @@ export async function prepare(
   options.onStep?.(0, cells.length);
   let finished = 0;
   const slots = new Semaphore(Math.max(1, Math.min(options.atOnce ?? AT_ONCE, AT_ONCE)));
-  const counts = { here: 0, cut: 0, failed: 0 };
+  const counts = { here: 0, cut: 0, shared: 0, failed: 0, bytes: 0 };
   // A cancel ends the cuts under way, not just the ones not started.
   const stop = new AbortController();
   const onAbort = () => stop.abort();
@@ -341,7 +376,7 @@ export async function prepare(
           const reads = options.reads;
           const viewed = (read: string): string => (options.behindViewer === true ? behind(read) : read);
           const source = reads === undefined ? viewed(url) : async () => viewed((await reads(cell.media)) ?? url);
-          const file = await cellFile(cache, key, source, cell, stop.signal);
+          const file = await sharedCell(cache, key, source, cell, stop.signal);
           if (file === null) {
             counts.failed += 1;
             return null;
@@ -356,6 +391,7 @@ export async function prepare(
             return null;
           }
           counts[file.how] += 1;
+          if (file.how === "cut") counts.bytes += file.bytes;
           return { object: objectOf(url), from: cell.from, to: last ? TO_THE_END : cell.to, path: file.path };
         } finally {
           if (!stop.signal.aborted && !cancelled()) count();
@@ -364,6 +400,7 @@ export async function prepare(
       }),
     );
   } finally {
+    trace.current()?.add("excerptHits", counts.here).add("excerptCuts", counts.cut).add("excerptShared", counts.shared).add("excerptBytes", counts.bytes).add("excerptFailed", counts.failed);
     clearInterval(watch);
     options.signal?.removeEventListener("abort", onAbort);
   }
@@ -371,7 +408,7 @@ export async function prepare(
   const excerpts = made.filter((one): one is ExportExcerpt => one !== null);
   diag.info(
     "export",
-    `${project.id}: ${excerpts.length} of ${cells.length} excerpts of ${urls.size} cloud originals ready in ${diag.human(performance.now() - began)} (${counts.here} here, ${counts.cut} cut now${counts.failed > 0 ? `, ${counts.failed} read from the cloud instead` : ""})`,
+    `${project.id}: ${excerpts.length} of ${cells.length} excerpts of ${urls.size} cloud originals ready in ${diag.human(performance.now() - began)} (${counts.here} here, ${counts.shared} shared, ${counts.cut} cut now, ${counts.bytes} bytes written${counts.failed > 0 ? `, ${counts.failed} read from the cloud instead` : ""})`,
   );
   return excerpts;
 }

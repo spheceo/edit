@@ -18,7 +18,9 @@
 //     that render in the language. Made from one version of the effect's code (its render's key): a change to the
 //     effect makes the copy again. Rendered as the language is made, so an English export never waits for them;
 //   - every earlier video of the team's that the edit plays (Dec 9: Rookie Cop's last 72 minutes are "Cops Discover
-//     Fellow Officer…", downloaded from YouTube as `<its title> [<id>].mp4`), found by its title as one project's name:
+//     Fellow Officer…", downloaded from YouTube as `<its title> [<id>].mp4`), found by its title as one project's name
+//     (`titleKey`: yt-dlp's look-alike characters aside), or, retitled on YouTube since, as the one project as long as it
+//     when the video is on one of the team's channels (`retitled`):
 //     that project is made in the language too, exported from its start to as far as this edit plays it, and the
 //     clips play that export. Only what's played counts down the line: an earlier video inside it is exported only as
 //     far as the part of it that's played reaches (Rookie Cop plays 72 minutes of "Cops Discover", which plays 118 of
@@ -745,6 +747,66 @@ export function titleOf(file: string): string {
   return trim(file.replace(/\.[a-z0-9]{2,4}$/iu, "").replace(/\s*\[[\w-]{11}\]$/u, ""));
 }
 
+/**
+ * A title as compared with a project's name: yt-dlp writes a file's `* ? : " < > |` as their full-width look-alikes and
+ * `/ \` as `⧸ ⧹` (Dec 12: "Predator Teacher Thinks He Got Away With Making AI N＊des of Students" is the project "…AI
+ * N*des…"), curly quotes are straight ones, and case and spacing don't count.
+ */
+export function titleKey(title: string): string {
+  return title.normalize("NFKC").replace(/⧸/gu, "/").replace(/⧹/gu, "\\").replace(/[“”]/gu, '"').replace(/[‘’]/gu, "'").replace(/\s+/gu, " ").trim().toLowerCase();
+}
+
+/** The YouTube id a download's file name carries (`<title> [<id>].mp4`), else null. */
+export function downloadId(file: string): string | null {
+  return /\[([\w-]{11})\]\.[a-z0-9]{2,4}$/iu.exec(file)?.[1] ?? null;
+}
+
+/** Of projects' edits (id → seconds), the one as long as a file of `seconds` (the same cut: a few frames off), else null: none, or two alike. */
+export function onlyAsLong(lengths: ReadonlyMap<string, number>, seconds: number): string | null {
+  const same = [...lengths].filter(([, length]) => Math.abs(length - seconds) <= 2);
+  return same.length === 1 ? same[0]![0] : null;
+}
+
+/** Whose channel each downloaded video is on, asked once: a share asks again for each language and each export. */
+const channelOf = new Map<string, string>();
+
+/**
+ * An earlier video retitled on YouTube once it was up (Dec 12: the compilation "Republican Senator Lures Teen Boy To
+ * Motel Room For Paid Meetup" is the team's project "Republican Chairman Realizes Cops Caught Him Meeting 17-Year-Old For
+ * Paid S*x"): no project has its title, so the one whose edit is as long as the file is it, only when the video is on one
+ * of the team's channels (raw footage of another channel's as long as some edit by chance is left alone).
+ */
+async function retitled(app: App, project: Project, media: Media): Promise<string[]> {
+  const video = downloadId(media.name);
+  if (video === null) return [];
+  const ours = new Set((await (await import("./channels.ts")).list(true)).flatMap((one) => (one.youtubeId === null ? [] : [one.youtubeId])));
+  if (ours.size === 0) return [];
+  let channel = channelOf.get(video);
+  if (channel === undefined) {
+    const youtube = await import("./youtube.ts");
+    try {
+      const asked = await youtube.ask(app.store.home, video, ["--skip-download", "--no-warnings", "--print", "channel_id"], ["proxy", "straight"], (one) => one.code === 0, { area: "languages", sparing: true, timeoutMs: 30_000 });
+      channel = asked.stdout.trim();
+      channelOf.set(video, channel);
+    } catch (error) {
+      diag.warn("languages", `"${titleOf(media.name)}": whose video it is couldn't be asked: ${diag.messageOf(error)}`);
+      return [];
+    }
+  }
+  if (!ours.has(channel)) return [];
+  const lengths = new Map<string, number>();
+  for (const one of app.store.visible()) if (one.fps > 0) lengths.set(one.id, one.duration_frames / one.fps);
+  const listed = (await (await import("./cloud_projects.ts")).list(app)) as { projects?: { id: string; summary?: { durationFrames?: unknown; fps?: unknown } | null }[] };
+  for (const item of listed.projects ?? []) {
+    const [frames, rate] = [item.summary?.durationFrames, item.summary?.fps];
+    if (!lengths.has(item.id) && typeof frames === "number" && typeof rate === "number" && rate > 0) lengths.set(item.id, frames / rate);
+  }
+  lengths.delete(project.id);
+  const found = onlyAsLong(lengths, media.duration);
+  if (found !== null) diag.info("languages", `"${titleOf(media.name)}" is retitled: its project is ${found}, as long as it and on our channel`);
+  return found === null ? [] : [found];
+}
+
 /** How long an earlier video's export in a language may take (two hours of edit took 25 minutes here). */
 const EARLIER_EXPORT_MS = 3 * 60 * 60_000;
 
@@ -767,13 +829,13 @@ async function earlierVideos(app: App, project: Project, code: string, left: str
   const named = new Map<string, string[]>();
   for (const row of (await host.projects(app, false)).sort((a, b) => (b.modified_ms ?? 0) - (a.modified_ms ?? 0))) {
     if (row.id === project.id) continue;
-    named.set(row.name, [...(named.get(row.name) ?? []), row.id]);
+    named.set(titleKey(row.name), [...(named.get(titleKey(row.name)) ?? []), row.id]);
   }
   const entries = new Map<string, InLanguage>();
   for (const [mediaId, clips] of byMedia) {
     const media = mediaOf(project, mediaId)!;
     const title = titleOf(media.name);
-    const ids = named.get(title) ?? [];
+    const ids = named.get(titleKey(title)) ?? (await retitled(app, project, media));
     if (ids.length === 0) continue;
     try {
       const made = await earlierIn(app, project, ids, media, clips, code, signal, until);

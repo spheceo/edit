@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { inFrame, madeOf, oneLabelEach, pathIn, playedTo, shiftFor, spread, titleOf, tooWide, wrapped } from "../src/languages.ts";
+import { downloadId, inFrame, madeOf, oneLabelEach, onlyAsLong, pathIn, playedTo, shiftFor, spread, titleKey, titleOf, tooWide, wrapped } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -113,6 +113,25 @@ test("an earlier video's file says its project's name: a YouTube download's id a
   expect(titleOf("Mom Leaves 5 Kids [a-b_c123456].webm")).toBe("Mom Leaves 5 Kids");
   // Brackets that aren't a YouTube id stay.
   expect(titleOf("Interview [part 2].mov")).toBe("Interview [part 2]");
+});
+
+test("an earlier video's title is its project's name through yt-dlp's look-alike characters, curly quotes, case and spacing", () => {
+  // Dec 12: Science Teacher played "Predator Teacher Thinks He Got Away With Making AI N＊des of Students [7ytTAFENduk].mp4".
+  expect(titleKey(titleOf("Predator Teacher Thinks He Got Away With Making AI N＊des of Students [7ytTAFENduk].mp4"))).toBe(titleKey("Predator Teacher Thinks He Got Away With Making AI N*des of Students"));
+  expect(titleKey("Who Did It？ Mom： ＂Not Me＂ ｜ Part 1⧸2")).toBe(titleKey('Who Did It? Mom: "Not Me" | Part 1/2'));
+  expect(titleKey("“Grieving” Husband  Has No Idea")).toBe(titleKey('"grieving" husband has no idea'));
+  expect(titleKey("Cops Surprise Young Trooper")).not.toBe(titleKey("Cops Surprise Young Troopers"));
+});
+
+test("a retitled earlier video is the one project as long as its file: a few frames off is the same cut, two alike or none is nobody", () => {
+  expect(downloadId("Republican Senator Lures Teen Boy To Motel Room For Paid Meetup [IFkPBcLK3RU].mp4")).toBe("IFkPBcLK3RU");
+  expect(downloadId("Interview [part 2].mov")).toBeNull();
+  // Dec 12: Cops Lure played 5898.63 s of it; "Republican Chairman…" is 5898.5 s, "Grieving Husband…" 5864.1 s.
+  const lengths = new Map([["chairman", 5898.5], ["grieving", 5864.1], ["teacher", 4558.8]]);
+  expect(onlyAsLong(lengths, 5898.63)).toBe("chairman");
+  // Edited 3.6 s shorter since it went up: not the same cut.
+  expect(onlyAsLong(lengths, 4562.4)).toBeNull();
+  expect(onlyAsLong(new Map([...lengths, ["copy", 5899.4]]), 5898.63)).toBeNull();
 });
 
 test("a typed note's line starts where its English did: a left-aligned text, placed by its middle, moves by half its growth at its scale, and every x it takes moves alike", () => {

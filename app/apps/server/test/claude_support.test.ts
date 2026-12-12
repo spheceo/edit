@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as claude from "../src/claude.ts";
 import * as planLimit from "../src/plan_limit.ts";
@@ -223,4 +223,15 @@ test("sign-in links are limited to Claude authorization pages and reports remove
   expect(loginUrl("https://claude.ai.evil.example/oauth/authorize")).toBeNull();
   expect(loginUrl("https://claude.ai/oauth/authorize?state=abc")).toBe("https://claude.ai/oauth/authorize?state=abc");
   expect(safeDetail("sk-ant-test-secret Bearer secret https://claude.ai/oauth?code=private")).toBe("<redacted> Bearer <redacted> <url>");
+});
+
+test("Claude signed out after setup passed: the panel is asked to sign in, never left on \"Getting Claude ready\" (Dec 12)", async () => {
+  const home = fixtureHome("claude-signed-out");
+  const agents = home.app.agents as Agents;
+  const check = spyOn(claude, "checkClaude").mockResolvedValue({ provider: "claude", ready: false, state: "logged_out", error: "Claude Code isn't signed in." });
+  try {
+    expect(["idle", "ready"]).toContain(agents.claudeSupport.status().phase);
+    expect(await agents.status()).toMatchObject({ ready: false, state: "needs_login" });
+    expect(agents.claudeSupport.status().phase).toBe("needs_login");
+  } finally { check.mockRestore(); agents.shutdown(); home.cleanup(); }
 });

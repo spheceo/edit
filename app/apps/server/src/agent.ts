@@ -737,6 +737,13 @@ export class Agents implements seams.AgentPanel {
     if (cached !== null) return cached;
     const status = sorted(await claude.checkClaude());
     if ((status as { ready?: unknown }).ready === true) this.ready = [now, status];
+    else if ((status as { state?: unknown }).state === "logged_out") {
+      // Signed out since setup last passed (an expired sign-in, Dec 12): setup says so, so the panel offers Sign in
+      // rather than "Getting Claude ready" for good (its card shows only for a setup phase).
+      this.claudeSupport.authenticationFailed();
+      const setup = this.claudeSupport.status();
+      if (setup.phase === "needs_login") return { provider: "claude", ready: false, state: setup.phase, error: setup.error, support: setup };
+    }
     return status;
   }
 

@@ -466,8 +466,12 @@ jobs:
   # nightly or a release deploys, from its own tag, the live relay
   # (edit-relay; `just dev` and agents use edit-relay-dev). Its secrets stay
   # in Infisical prod `/edit-relay` and reach the Worker by hand
-  # (`bun scripts/push-secrets.ts --env prod --yes`). Edit stopped using
-  # Modal on Nov 3: nothing is deployed there.
+  # (`bun scripts/push-secrets.ts --env prod --yes`). Its D1 migrations are
+  # applied first, so code never goes live ahead of the columns it writes
+  # (Dec 12: reviewNotes.language shipped in nightly-127 without 0006, and
+  # every review note failed until it was applied by hand); a migration
+  # that fails stops the deploy. Edit stopped using Modal on Nov 3: nothing
+  # is deployed there.
   cloud:
     needs: publish
     # Explicit, or a job skipped further up (linux-check, on a nightly) skips this too: the live relay went out with
@@ -491,4 +495,6 @@ jobs:
             exit 0
           fi
           bun install --frozen-lockfile
-          cd apps/relay && npx wrangler deploy --env=""
+          cd apps/relay
+          npx wrangler d1 migrations apply edit --remote --env=""
+          npx wrangler deploy --env=""

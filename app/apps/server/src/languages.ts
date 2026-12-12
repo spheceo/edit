@@ -41,7 +41,7 @@ import type { App } from "./app.ts";
 import { voiceOf } from "./channels.ts";
 import * as diag from "./diag.ts";
 import * as notices from "./notices.ts";
-import { FRAME_SCALE, noteRoom } from "./desktop_screen.ts";
+import { FRAME_SCALE, labelRoom, noteRoom } from "./desktop_screen.ts";
 import * as effects from "./effects.ts";
 import { copyFile, ioMessage } from "./files.ts";
 import { importPaths } from "./import.ts";
@@ -235,14 +235,15 @@ function widthOf(text: string, clip: TextClip): number {
  * wrap (`roomsIn`), else as wide as the widest English note on screen with it, so a note with room to grow keeps its
  * words (asking every note that grew to shrink cut "Sección de Víctimas Especiales" to "Secc. Víct. Especiales"). Dec 10: one go, an answer kept when it was
  * narrower before its scale but still wider after, left Rookie Cop's "Forderung oder Annahme von Bestechung" and "baja
- * en condiciones no honorables" over Notepad's edge.
+ * en condiciones no honorables" over Notepad's edge. A picture's label is fitted to its window the same way (Dec 12: Cops
+ * Lure's German "(Bezirksstaatsanwalt von Berkshire Timothy Shugrue)" ran past both sides of its Photo Viewer).
  */
 async function tighter(code: string, clips: Clip[], answers: Map<string, { text: string; label?: string }>, room: (clip: TextClip) => number | undefined, signal?: AbortSignal): Promise<void> {
   const system = [
     rules(code),
     "",
-    "Each item is a typed note in a window on screen (a line starting \"- \"), translated too long: the window is only as wide as its English.",
-    "Say each again so it's no longer than `at_most_characters`, meaning exactly what it says (a legal term stays the legal term), with its leading \"- \" and its line breaks. Drop a filler word or take a shorter word; never abbreviate a word that isn't abbreviated in the English, and never leave a word in English.",
+    "Each item is a typed note in a window on screen (a line starting \"- \") or a picture's label in one (in brackets), translated too long: the window is only as wide as it is.",
+    "Say each again so it's no longer than `at_most_characters`, meaning exactly what it says (a legal term stays the legal term, a person's name stays whole), with its leading \"- \" or its brackets and its line breaks. Drop a filler word or take a shorter word; never abbreviate a word that isn't abbreviated in the English, and never leave a word in English.",
     "Answer every item by its `n`, with `text`.",
   ].join("\n");
   const schema = { type: "object", properties: { items: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, text: { type: "string" } }, required: ["n", "text"] } } }, required: ["items"] };
@@ -302,11 +303,12 @@ async function fitted(app: App, id: string, code: string, signal?: AbortSignal):
 
 /** The typed notes in `answers` wider than their window (see `tighter`), by their words: the window's width and theirs. */
 export function tooWide(clips: Clip[], answers: Map<string, { text: string }>, measure: (text: string, clip: TextClip) => number, room: (clip: TextClip) => number | undefined = () => undefined): Map<string, { clip: TextClip; english: number; now: number }> {
-  // Only notes: a title or a date card has the room it needs.
+  // Only notes and a picture's label in its window (its room known): a title or a date card has the room it needs.
   const notes = clips.filter((clip): clip is TextClip => clip.type === "text" && (clip.style.align ?? "center") !== "center" && clip.style.font === "Geist" && clip.text.trimStart().startsWith("- "));
+  const labels = clips.filter((clip): clip is TextClip => clip.type === "text" && (clip.name ?? "").endsWith(" label") && !notes.includes(clip as TextClip) && room(clip as TextClip) !== undefined);
   const widths = new Map(notes.map((clip) => [clip.id, measure(clip.text, clip) * clip.transform.scale]));
   const wide = new Map<string, { clip: TextClip; english: number; now: number }>();
-  for (const clip of notes) {
+  for (const clip of [...notes, ...labels]) {
     const key = saysNow(clip)!;
     const said = answers.get(key);
     if (said === undefined || wide.has(key)) continue;
@@ -327,11 +329,14 @@ export function tooWide(clips: Clip[], answers: Map<string, { text: string }>, m
  */
 export function roomsIn(project: Project): (clip: TextClip) => number | undefined {
   const k = Math.min(project.settings.width / 1920, project.settings.height / 1080);
-  const windows = project.clips.filter((clip): clip is Extract<Clip, { type: "video" }> => clip.type === "video" && (clip.name ?? "").endsWith(" · Notepad"));
+  const windows = project.clips.filter((clip): clip is Extract<Clip, { type: "video" }> => clip.type === "video" && / · Desktop · [^·]+$/u.test(clip.name ?? ""));
   return (clip) => {
-    const window = windows.find((one) => (clip.name ?? "").startsWith(`${one.name} note`) && one.start < clip.start + clip.duration && clip.start < one.start + one.duration);
+    const name = clip.name ?? "";
+    const window = windows.find((one) => (name.startsWith(`${one.name} note`) || name === `${one.name} label`) && one.start < clip.start + clip.duration && clip.start < one.start + one.duration);
     const drawn = window === undefined ? undefined : native().desktopWindowOf(mediaOf(project, window.media)?.name ?? "");
-    return drawn === null || drawn === undefined || drawn.kind !== "notepad" ? undefined : noteRoom(drawn.width, k);
+    if (drawn === null || drawn === undefined) return undefined;
+    if (name.endsWith(" label")) return labelRoom(drawn.width, k, project.style === "horror" && drawn.kind === "photo_viewer");
+    return drawn.kind === "notepad" ? noteRoom(drawn.width, k) : undefined;
   };
 }
 

@@ -86,6 +86,8 @@ const NOTE_SIZE = 40;
 const NOTE_LINE = 1.4;
 const NOTE_PAD = 18;
 const NOTE_GAP = 10;
+/** A picture's label ("(Berkshire DA Timothy Shugrue)"): this far in from its content's left edge (1080p pixels). */
+const LABEL_IN = 14;
 
 /** Footage on the timeline: what a desktop opens from or closes into. */
 export interface Footage {
@@ -303,6 +305,14 @@ const SLOTS: [number, number][] = [
 /** How wide a Notepad's notes wrap in a window `drawn` pixels wide as its frame file is drawn (`FRAME_SCALE` times its layout's), at `k`: what `layout` wraps them to. */
 export function noteRoom(drawn: number, k: number): number {
   return drawn / FRAME_SCALE - 2 * INSET * k - 2 * NOTE_PAD * k;
+}
+
+/**
+ * How wide a picture's label may be in a window `drawn` pixels wide as its frame file is drawn, at `k`: its content as
+ * wide as `layout` makes it, less the label's margin each side (`paint`: horror's Paint, its toolbox on the left).
+ */
+export function labelRoom(drawn: number, k: number, paint = false): number {
+  return drawn / FRAME_SCALE - ((paint ? PAINT_LEFT : INSET) + INSET) * k - 2 * LABEL_IN * k;
 }
 
 /** Lays the windows out (sizes from their content, places as asked or spread over the desktop), then moves them apart so none overlaps another. */
@@ -918,7 +928,7 @@ export function build(project: Project, spec: Spec, art: Art): Record<string, un
         start: spec.start + from,
         duration: total - from,
         style: { font: "Geist", weight: 500, size, color: [1, 1, 1, 1], align: "left", glow: { enabled: false }, background: { color: [0, 0, 0, 1], opacity: 0.6, pad_x: 8 * k, pad_y: 4 * k } },
-        ...keysFor(x + 14 * k + lw / 2, y + h - 12 * k - lh / 2, 1, index, from),
+        ...keysFor(x + LABEL_IN * k + lw / 2, y + h - 12 * k - lh / 2, 1, index, from),
       });
     }
   }

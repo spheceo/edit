@@ -6,6 +6,7 @@ import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
 import { downloadId, inFrame, madeOf, oneLabelEach, onlyAsLong, pathIn, playedTo, shiftFor, spread, titleKey, titleOf, tooWide, wrapped } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
+import { labelRoom } from "../src/desktop_screen.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
 
@@ -225,6 +226,22 @@ test("a typed note is too wide only past its window: its Notepad's wrap, else th
   // Its Notepad's wrap, when known, is the window: room for the lone note, none for the first.
   const room = (clip: Clip) => (clip.id === "c" ? 40 : clip.id === "a" ? 30 : undefined);
   expect([...tooWide(clips, answers, (text) => text.length, room).values()].map((one) => one.clip.id)).toEqual(["a"]);
+});
+
+test("a picture's label is too wide past its window's room, at the window's zoom; a label with no window known is left alone", () => {
+  // Dec 12, Cops Lure: "(Berkshire DA Timothy Shugrue)" in a 922 px Photo Viewer frame (461 px on screen) at 0.73.
+  const label = (id: string, words: string) => ({ id, type: "text", name: `Cut-in 11 · Desktop · Photo Viewer${id === "lost" ? " 2" : ""} label`, start: 0, duration: 100, text: words, transform: { scale: 0.73 }, style: { align: "left", font: "Geist" } }) as unknown as Clip;
+  const clips = [label("da", "(Berkshire DA Timothy Shugrue)"), label("lost", "(Auburn Police Department)")];
+  const answers = new Map<string, { text: string }>([
+    [saysNow(clips[0]!)!, { text: "(Bezirksstaatsanwalt von Berkshire Timothy Shugrue)" }],
+    [saysNow(clips[1]!)!, { text: "(Polizeibehörde von Auburn, Massachusetts, USA)" }],
+  ]);
+  expect(labelRoom(922, 1)).toBe(461 - 20 - 28);
+  const room = (clip: Clip) => (clip.id === "da" ? labelRoom(922, 1) : undefined);
+  // 10 px a letter: 51 letters are 510 px, past 413.
+  const wide = tooWide(clips, answers, (text) => text.length * 10, room);
+  expect([...wide.values()].map((one) => one.clip.id)).toEqual(["da"]);
+  expect(wide.get(saysNow(clips[0]!)!)).toMatchObject({ english: 413 * 0.73, now: 510 * 0.73 });
 });
 
 test("an earlier video's export is named by its edit in the language, not by what the store works out on a save", () => {

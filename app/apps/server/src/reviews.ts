@@ -595,8 +595,8 @@ export const fullUpload = { waitMs: (attempt: number): number => Math.min(attemp
  * Predator Teacher: Edit restarted on JJ's Mac with 0.7 of v3's 4.9 GB up, and
  * nothing sent the rest, so the Download button found no file).
  */
-export function fullBehind(home: string, projectId: string, name: string, path: string, key: string, version?: number, sourceId = projectId): Promise<void> {
-  const job = jobs.begin(home, "full", projectId, { name, path, key, ...(version === undefined ? {} : { version }), ...(sourceId === projectId ? {} : { sourceId }) }, key);
+export function fullBehind(home: string, projectId: string, name: string, path: string, key: string, version?: number, sourceId = projectId, language?: string): Promise<void> {
+  const job = jobs.begin(home, "full", projectId, { name, path, key, ...(version === undefined ? {} : { version }), ...(sourceId === projectId ? {} : { sourceId }), ...(language === undefined ? {} : { language }) }, key);
   // A job of its own in the timings (trace.ts), under the share that published its version when one did.
   const span = trace.job("upload", "full-quality file", { key: job, subject: projectId, title: name, ...(version === undefined ? {} : { attrs: { version } }) });
   let moved = false;
@@ -613,7 +613,9 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
   let told: Promise<unknown> = Promise.resolve();
   const tell = (meta: Record<string, unknown>): Promise<void> => {
     if (version === undefined) return Promise.resolve();
-    const next = told.then(() => reviewMutation("reviews:setMeta", { sourceId, version, meta })).then(() => undefined);
+    // Another language's file: only its key, in that language's entry (`languageFull`); the page's progress is the version's own file's.
+    if (language !== undefined && meta.fullKey === undefined) return Promise.resolve();
+    const next = told.then(() => (language === undefined ? reviewMutation("reviews:setMeta", { sourceId, version, meta }) : languageFull(sourceId, version, language, key))).then(() => undefined);
     told = next.catch(() => undefined);
     return next;
   };
@@ -744,6 +746,46 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
 }
 
 
+/**
+ * A version's languages with `code`'s full-quality file named (`fullKey`), for that language's Download on the page
+ * (Dec 12, Sphe: "make sure the full quality download files are in the review links for all languages"): the entry
+ * whose review copy sits beside `key` (`<export>/<code>/`), so a version put up again since, its files elsewhere, is
+ * left alone. "same" when it's named already; null when the version has no such entry any more.
+ */
+export function withLanguageFull(languages: unknown, code: string, key: string): Record<string, unknown>[] | "same" | null {
+  if (!Array.isArray(languages)) return null;
+  const folder = key.slice(0, key.lastIndexOf("/") + 1);
+  const at = languages.findIndex((entry) => {
+    const one = entry as Record<string, unknown> | null;
+    return typeof one?.code === "string" && one.code.toLowerCase() === code.toLowerCase() && one.original !== true && typeof one.key === "string" && one.key.startsWith(folder);
+  });
+  if (at < 0) return null;
+  const entry = languages[at] as Record<string, unknown>;
+  if (entry.fullKey === key) return "same";
+  return languages.map((one, index) => (index === at ? { ...entry, fullKey: key } : (one as Record<string, unknown>)));
+}
+
+/** One version's language entries written at a time, each over the last (setMeta replaces `languages` whole). */
+const languageWrites = new Map<string, Promise<unknown>>();
+
+/** Names `code`'s full-quality file in version `version`'s entry for it, read fresh from the review: its other languages' files kept as they are. */
+function languageFull(sourceId: string, version: number, code: string, key: string): Promise<void> {
+  const at = `${sourceId}|${version}`;
+  const next = (languageWrites.get(at) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+    const review = (await cloud.query("reviews:get", { sourceId })) as { versions?: { n?: unknown; deleted?: unknown; meta?: Record<string, unknown> | null }[] } | null;
+    const row = (review?.versions ?? []).find((one) => one.n === version && one.deleted !== true);
+    const languages = withLanguageFull(row?.meta?.languages, code, key);
+    if (languages === "same") return;
+    if (languages === null) {
+      diag.warn("review", `${sourceId}: v${version} has no ${languageName(code)} beside ${key} any more, so its full-quality file isn't named`);
+      return;
+    }
+    await reviewMutation("reviews:setMeta", { sourceId, version, meta: { languages } });
+  });
+  languageWrites.set(at, next);
+  return next;
+}
+
 /** Whether a review's full-quality file has nothing left to be sent from: not on this computer, and no cloud copy to fetch it back from. */
 export function fullGone(home: string, path: string): boolean {
   return !fs.existsSync(path) && cloudKeyFor(home, path) === null;
@@ -756,8 +798,8 @@ export function fullGone(home: string, path: string): boolean {
  * deleted meanwhile because it was archived and the disk short, never came; no Download, one line in the log).
  */
 export function resumeFull(home: string, job: jobs.Job): Promise<void> {
-  const { name, path, key, version, sourceId } = job.args as { name: string; path: string; key: string; version?: number; sourceId?: string };
-  return fullBehind(home, job.project, name, path, key, version, sourceId);
+  const { name, path, key, version, sourceId, language } = job.args as { name: string; path: string; key: string; version?: number; sourceId?: string; language?: string };
+  return fullBehind(home, job.project, name, path, key, version, sourceId, language);
 }
 
 /** Refused before a share is listed: no cloud, one under way, its link being deleted. */
@@ -1405,6 +1447,8 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       jobs.step(home, key, shareJob(home, projectId)?.step ?? "publishing", { translated: { ...(argsOf(home, projectId).translated ?? {}), [code]: entry } });
     }
     const translated = argsOf(home, projectId).translated ?? {};
+    // Each other language's export, for its full-quality file once the version is up (read now: the share's row is handed off then).
+    const exportedIn = argsOf(home, projectId).inLanguages ?? {};
     const inLanguages = others.length === 0 ? {} : { languages: [{ code: own, original: true }, ...others.map((code) => translated[code]!)] };
     // What the page shows beside the video: its transcript, chapters, the
     // censoring, a waveform and the files' details (Fields), and the clips
@@ -1430,6 +1474,12 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       );
       events.publish("review", replaced ? `v${version} is replaced on the link: ${url}` : `v${version} is on the link: ${url}`, { project: projectId, data: { url, version, ...(replaced ? { replaced: true } : {}) } });
       void fullBehind(home, projectId, live.project.name, chosen.path, fullKey, version, publishSource);
+      // Each other language's export goes up behind it as that language's Download (`languageFull`), copied inside
+      // the cloud from its own archive when it has one.
+      for (const code of others) {
+        const exported = exportedIn[code];
+        if (exported !== undefined) void fullBehind(home, projectId, `${live.project.name} (${languageName(code)})`, exported, fullKeyOf(`${prefix}/${code}`, exported), version, publishSource, code);
+      }
       // The notes whose fixes this version carries read as fixed on the review now, whoever asked for the share.
       markCarried(app, projectId, version, taken);
       return { url, version };

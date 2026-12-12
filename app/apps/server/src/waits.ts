@@ -545,7 +545,9 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       if (task?.state === "failed" || task?.state === "cancelled") return taskOutcome(task);
       const share = jobs.get(home, reviews.shareKey(project));
       if (share !== undefined && jobs.live(share) && share.state !== "waiting") return { state: "pending", line: `the review isn't up yet: ${reviews.shareNow(home, project).line ?? share.step ?? "sharing"}` };
-      const full = jobs.list(home, "full").filter((one) => one.project === project).sort((a, b) => b.started_ms - a.started_ms)[0];
+      // Every language's file, each its own row (reviews.ts `fullBehind`): one still going is what's waited on.
+      const fulls = jobs.list(home, "full").filter((one) => one.project === project).sort((a, b) => b.started_ms - a.started_ms);
+      const full = fulls.find((one) => jobs.live(one)) ?? fulls[0];
       const stop = stalled(full, "the full-quality upload") ?? stalled(share?.state === "waiting" ? share : undefined, "the share");
       if (stop !== null) return stop;
       if (full !== undefined && jobs.live(full)) {

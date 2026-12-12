@@ -9,7 +9,7 @@ import * as path from "node:path";
 
 import * as cloud from "../src/cloud.ts";
 import * as jobs from "../src/jobs.ts";
-import { fullBehind, fullUpload, resumeFull } from "../src/reviews.ts";
+import { fullBehind, fullUpload, resumeFull, withLanguageFull } from "../src/reviews.ts";
 
 const spies: { mockRestore(): void }[] = [];
 // Nothing up yet (fullBehind asks the cloud first).
@@ -297,3 +297,50 @@ test("its cloud copy on record but not there any more: said once on the review a
   expect((told.at(-1)!.fullUpload as { failed: string }).failed).toContain("Share again");
   expect(listed(home)).toEqual([]);
 }, 20_000);
+
+// Dec 12, Sphe: "make sure the full quality download files are in the review links for all languages": only the
+// version's own language had a Download; each other one had just its 720p review copy.
+test("another language's file is named in its own entry, read fresh, its other languages' files kept, and no progress said for it", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "edit-full-lang-"));
+  const es = path.join(home, "Case (Español).mp4");
+  const de = path.join(home, "Case (Deutsch).mp4");
+  fs.writeFileSync(es, "export");
+  fs.writeFileSync(de, "export");
+  let languages: Record<string, unknown>[] = [
+    { code: "en", original: true },
+    { code: "es", key: "edit/reviews/p7/t/es/video.mp4", posterKey: "edit/reviews/p7/t/es/poster.jpg" },
+    { code: "de", key: "edit/reviews/p7/t/de/video.mp4" },
+  ];
+  const told: Record<string, unknown>[] = [];
+  spies.push(
+    spyOn(cloud, "uploadFile").mockImplementation(async (_from: string, _key: string, progress?: (done: number, total: number) => void) => {
+      progress?.(6, 6);
+    }),
+    spyOn(cloud, "query").mockImplementation(async () => ({ versions: [{ n: 2, meta: { share: "s", languages } }] }) as never),
+    spyOn(cloud, "mutation").mockImplementation(async (_name: string, args: unknown) => {
+      const meta = (args as { meta: Record<string, unknown> }).meta;
+      told.push(meta);
+      await Bun.sleep(5);
+      if (Array.isArray(meta.languages)) languages = meta.languages as Record<string, unknown>[];
+      return null as never;
+    }),
+  );
+  await Promise.all([
+    fullBehind(home, "p7", "Case (Español)", es, "edit/reviews/p7/t/es/full.mp4", 2, "p7", "es"),
+    fullBehind(home, "p7", "Case (Deutsch)", de, "edit/reviews/p7/t/de/full.mp4", 2, "p7", "de"),
+  ]);
+  expect(told.every((meta) => Object.keys(meta).join() === "languages")).toBe(true);
+  expect(languages).toEqual([
+    { code: "en", original: true },
+    { code: "es", key: "edit/reviews/p7/t/es/video.mp4", posterKey: "edit/reviews/p7/t/es/poster.jpg", fullKey: "edit/reviews/p7/t/es/full.mp4" },
+    { code: "de", key: "edit/reviews/p7/t/de/video.mp4", fullKey: "edit/reviews/p7/t/de/full.mp4" },
+  ]);
+  expect(jobs.list(home, "full")).toEqual([]);
+});
+
+test("a language's file is named only beside its own review copy: a version put up again since is left alone", () => {
+  const languages = [{ code: "en", original: true }, { code: "es", key: "edit/reviews/p7/new/es/video.mp4" }];
+  expect(withLanguageFull(languages, "es", "edit/reviews/p7/old/es/full.mp4")).toBeNull();
+  expect(withLanguageFull(languages, "en", "edit/reviews/p7/new/en/full.mp4")).toBeNull();
+  expect(withLanguageFull([{ code: "es", key: "edit/reviews/p7/new/es/video.mp4", fullKey: "edit/reviews/p7/new/es/full.mp4" }], "es", "edit/reviews/p7/new/es/full.mp4")).toBe("same");
+});

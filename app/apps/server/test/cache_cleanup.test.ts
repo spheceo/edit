@@ -1530,3 +1530,28 @@ test("a project whose only job is waiting is not held as work running, and edit 
     cleanup();
   }
 });
+
+test("only old playback and excerpt scratch files whose writer is gone are reclaimable", () => {
+  const { app, store, cleanup } = fixtureHome("abandoned-render");
+  const cache = store.cacheDir();
+  const partial = (id: string, pid = 99999999) => `${cache}/playback/${id}.mp4.${pid}-${id}.playback.partial.mp4`;
+  const abandoned = [partial("lost"), partial("lost") + ".sound.m4a", `${cache}/cloud/tmp/cell-99999999-abcdef12.mov`];
+  const kept = [partial("current", process.pid), partial("held"), partial("fresh"), partial("read"), partial("other").replace("-other.", "-wrong."), `${cache}/cloud/tmp/cell-${process.pid}-abcdef12.mp4`, `${cache}/playback/complete.mp4`];
+  const unpin = pin([partial("held")]);
+  try {
+    const old = Date.now() / 1000 - 36 * 3600;
+    for (const file of [...abandoned, ...kept]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "123");
+      if (file !== partial("fresh") && !file.endsWith("/complete.mp4")) fs.utimesSync(file, file === partial("read") ? new Date() : old, old);
+    }
+    expect(cleanCache(app, true)).toMatchObject({ bytes: 9, kinds: { abandoned: 9 } });
+    expect(abandoned.every((file) => fs.existsSync(file))).toBe(true);
+    expect(cleanCache(app, false).bytes).toBe(9);
+    expect(abandoned.some((file) => fs.existsSync(file))).toBe(false);
+    expect(kept.every((file) => fs.existsSync(file))).toBe(true);
+  } finally {
+    unpin();
+    cleanup();
+  }
+});

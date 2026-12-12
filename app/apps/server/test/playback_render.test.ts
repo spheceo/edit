@@ -231,7 +231,7 @@ test("a person's Export takes smooth playback's place at once, even from a rende
     for (let tries = 0; renders.filter((one) => one === `${id}.playback`).length < 2 && tries < 400; tries++) await Bun.sleep(5);
     expect(renders.filter((one) => one === `${id}.playback`).length).toBe(2);
   } finally {
-    playback.request(app, store.create("elsewhere", { width: 64, height: 36, fps: 30 }).project.id);
+    playback.resetForTests();
     await Bun.sleep(150);
     Object.assign(stall, was.stall);
     Object.assign(abandon, was.abandon);
@@ -374,7 +374,7 @@ test("a viewer's ask waits behind a render someone else is watching, and stops o
     for (let tries = 0; renders.length < 3 && tries < 400; tries++) await Bun.sleep(5);
     expect(cancelled).toEqual([`${a}.playback`, `${b}.playback`]);
   } finally {
-    playback.request(app, store.create("elsewhere", { width: 64, height: 36, fps: 30 }).project.id);
+    playback.resetForTests();
     await Bun.sleep(100);
     Object.assign(playback.hooks, was);
     render.mockRestore();

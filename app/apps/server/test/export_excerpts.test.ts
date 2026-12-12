@@ -6,6 +6,7 @@ import { behind, CELL, cellKey, cellSpan, cellsOf, cut, cutTiming, objectOf, pin
 import { StoodStill } from "../src/failure.ts";
 import type { Project } from "../src/model.ts";
 import * as tools from "../src/tools.ts";
+import * as trace from "../src/trace.ts";
 import { scratch } from "./helpers/home.ts";
 
 function project(clips: unknown[]): Project {
@@ -56,7 +57,9 @@ test("cells are cut from the original, picture copied, kept in the cache, and fo
     const cache = `${dir}/cache`;
     const urls = new Map([["m", source]]);
     const originals = new Map([["m", "edit/originals/sha256/abc/source.mp4"]]);
-    const first = await prepare(edit, 0, 300, cache, urls, originals);
+    const job = trace.job("export", "test excerpt accounting");
+    const first = await trace.within(job, () => prepare(edit, 0, 300, cache, urls, originals)).finally(() => job.end());
+    expect(job.snapshot().attrs).toMatchObject({ excerptHits: 0, excerptCuts: 2, excerptBytes: first.reduce((sum, item) => sum + fs.statSync(item.path).size, 0) });
     // 25–35 s: cells 0 and 1.
     expect(first.map((one) => [one.from, one.to])).toEqual([[0, 30], [30, 60]]);
     // The last cell of an original reaches on past its end.
@@ -179,6 +182,49 @@ test("an excerpt cut over HTTP that stalls is stopped by cutTiming.stillMs inste
   } finally {
     cutTiming.stillMs = prevStill;
     void server.stop(true);
+    cleanup();
+  }
+});
+
+test("overlapping jobs cut once, waiters can leave, and a cancelled writer hands off", async () => {
+  const { dir, cleanup } = scratch("shared-cells");
+  try {
+    const source = `${dir}/source.mp4`;
+    await tools.run([tools.ffmpeg(), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30", "-t", "2", "-c:v", "libx264", source]);
+    const edit = project([{ type: "video", media: "a", start: 0, duration: 30 }]);
+    edit.media[0]!.duration = 2;
+    const urls = new Map([["a", source]]);
+    const keys = new Map([["a", "edit/originals/drive/example/source.mp4"]]);
+    for (const handoff of [false, true]) {
+      const cache = `${dir}/${handoff}`;
+      let reads = 0;
+      const gate = Promise.withResolvers<void>();
+      const readsFrom = async () => {
+        reads++;
+        await gate.promise;
+        return source;
+      };
+      const run = (signal?: AbortSignal) => prepare(edit, 0, 30, cache, urls, keys, () => false, { reads: readsFrom, ...(signal ? { signal } : {}) });
+      const owner = new AbortController();
+      const waiter = new AbortController();
+      const first = run(owner.signal);
+      const second = run();
+      const leaving = run(waiter.signal);
+      await Promise.resolve();
+      waiter.abort();
+      await expect(leaving).rejects.toThrow("cancelled");
+      if (handoff) owner.abort();
+      gate.resolve();
+      if (handoff) await expect(first).rejects.toThrow("cancelled");
+      else expect(await first).toEqual(await second);
+      const result = await second;
+      expect(result).toHaveLength(1);
+      expect(reads).toBe(handoff ? 2 : 1);
+      fs.unlinkSync(result[0]!.path);
+      expect(await run()).toEqual(result);
+      expect(reads).toBe(handoff ? 3 : 2);
+    }
+  } finally {
     cleanup();
   }
 });

@@ -423,6 +423,18 @@ const REBUILT = /^(preview|thumbs|peaks|loudness|censor|light|clean-chunks)/;
 /** A write that never finished. */
 const PARTIAL = /\.partial([.-]|$)|\.sb-[0-9a-f]+-/;
 const DAY = 24 * 3600 * 1000;
+
+// render.rs partial_path and export_excerpts.ts scratch files carry their writer's PID.
+// A reused PID or an inconclusive check leaves the file for another pass.
+function writerGone(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
 /** Recently touched: maybe in use right now. */
 const RECENT = 2 * DAY;
 /** A cloud copy this new may be uploading or playing. */
@@ -1466,7 +1478,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
   const report: CleanReport = { folders: 0, files: 0, bytes: 0, removed: [] };
   const gone = new Set<string>();
   const seen = new Set<string>();
-  const remove = function* (path: string): Steps<void> {
+  const remove = function* (path: string, abandoned?: fs.Stats): Steps<void> {
     yield BREATH;
     // An export reading it, or about to (its footage, an effect's render, the last export it copies its chunks from:
     // file_pins.ts): left for the next pass. A gentle pass takes a file seconds after it chose it, so an upload
@@ -1482,15 +1494,17 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
       if (!dryRun) ledger.forget(path);
       return;
     }
+    // A gentle pass can yield between checking a dead writer and taking its file.
+    if (abandoned && (stampOf(stat) !== stampOf(abandoned) || stat.atimeMs !== abandoned.atimeMs)) return;
     const bytes = yield* sizeOf(path, seen, stat);
-    const kind = ledger.get(path)?.kind ?? "other";
+    const kind = abandoned ? "abandoned" : ledger.get(path)?.kind ?? "other";
     if (!dryRun) {
       // Asked once more right before it goes (the size of a big folder is a walk of it, breaths and all).
       if (pinned(path)) {
         limits.why?.set(path, "an export or an upload is reading it: goes once it's done");
         return;
       }
-      const error = yield* rmOf(path, true);
+      const error = yield* rmOf(path, abandoned === undefined);
       if (error !== null) {
         diag.warn("cache", `couldn't remove ${path}: ${diag.messageOf(error)}`);
         limits.why?.set(path, `couldn't be removed: ${diag.messageOf(error)}`);
@@ -1564,6 +1578,19 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
       }
     }
   }
+  // A cancelled render may never be requested again, so the engine's next-export
+  // cleanup alone misses it. Only take Edit's paired output and project names.
+  const playback = join(cache, "playback");
+  if ((yield* lstatOf(playback))?.isDirectory()) {
+    for (const name of yield* namesIn(playback)) {
+      yield BREATH;
+      const match = /^([A-Za-z0-9_-]+)\.mp4\.(\d+)-(.+)\.playback\.partial\.mp4(?:\.sound\.m4a)?$/.exec(name);
+      if (!match || match[3]!.replace(/[^A-Za-z0-9_-]/g, "_") !== match[1]) continue;
+      const path = join(playback, name);
+      const stat = yield* lstatOf(path);
+      if (stat?.isFile() && now - Math.max(stat.mtimeMs, stat.atimeMs) >= DAY && writerGone(Number(match[2])) && !uploadingNow(path)) yield* remove(path, stat);
+    }
+  }
   // Half-written cloud copies (a sound excerpt's `.partial.mov`, a proxy's `.partial`) a stopped write left under
   // `cloud/`: eviction passes over a write that may be going, and nothing else looked there, so one from Nov 4 sat in
   // `cloud/sound` for weeks. Gone a day after it was last written, unless something uploads it. Blocks aren't looked
@@ -1578,7 +1605,11 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
         if (stat === null) continue;
         if (stat.isDirectory()) {
           if (!(at === join(cache, "cloud") && name === "blocks")) stack.push(path);
-        } else if (stat.isFile() && PARTIAL.test(name) && now - stat.mtimeMs >= DAY && !uploadingNow(path) && !pinned(path)) yield* remove(path);
+        } else if (stat.isFile() && now - stat.mtimeMs >= DAY) {
+          const cell = at === join(cache, "cloud", "tmp") && /^cell-(\d+)-[a-f0-9]{8}\.(?:mp4|mov)$/.exec(name);
+          if (cell && now - stat.atimeMs >= DAY && writerGone(Number(cell[1])) && !uploadingNow(path)) yield* remove(path, stat);
+          else if (PARTIAL.test(name) && !uploadingNow(path) && !pinned(path)) yield* remove(path);
+        }
       }
     }
   }

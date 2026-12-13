@@ -405,27 +405,7 @@ export async function main(args: string[]): Promise<void> {
       return;
     }
     case "remote": {
-      const given = args[1];
-      const onDevice = ["update", "update-when-idle", "diagnostics", "resume", "unstick", "restart", "history", "probe"];
-      if (!given || !["enable", "devices", ...onDevice].includes(given) || (onDevice.includes(given) && !args[2]) || ((given === "resume" || given === "probe") && !args[3])) fail("use edit remote enable|devices|update|update-when-idle|diagnostics|unstick|restart|history [device-id], or edit remote resume|probe <device-id> <project-or-script-id>");
-      // unstick, restart, update-when-idle and probe go as a resume of a reserved target (remote_actions.ts).
-      // Read before args[3] is rewritten below: `--port N` there was lost, and the request went to :7700 (Nov 2).
-      const at = port();
-      const action = given === "unstick" || given === "restart" || given === "update-when-idle" || given === "probe" ? "resume" : given;
-      if (given === "probe") args[3] = `probe-${args[3]}`;
-      else if (action !== given) args[3] = given;
-      try {
-        const response = await fetch(`http://127.0.0.1:${at}/api/remote-support`, {
-          method: "POST", headers: apiHeaders({ "content-type": "application/json" }, home(), at),
-          body: JSON.stringify({ action, ...(["update", "diagnostics", "resume", "history"].includes(action) ? { device: args[2] } : {}), ...(action === "resume" ? { project: args[3] } : {}) }),
-          signal: AbortSignal.timeout(30000),
-        });
-        const value = await response.json() as { error?: unknown } | RemoteDevice[];
-        if (!response.ok) fail(!Array.isArray(value) && typeof value.error === "string" ? value.error : "remote support request failed");
-        if (given === "devices" && !args.includes("--json") && Array.isArray(value)) console.log(remoteDevicesTable(value));
-        else console.log(JSON.stringify(value, null, 2));
-      } catch (error) { fail(diag.messageOf(error)); }
-      return;
+      fail("use `bun apps/server/scripts/remote.ts` (direct Cloudflare Tunnel remote access)");
     }
     case "cloud":
       if (args[1] === "backfill") {

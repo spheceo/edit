@@ -32,7 +32,7 @@ import * as jobs from "./jobs.ts";
 import { join } from "./paths.ts";
 import * as progress from "./progress.ts";
 import * as projectState from "./project_state.ts";
-import { requireLocalCli } from "./remote_support.ts";
+import { THE_MACHINE } from "./machine.ts";
 import * as reviews from "./reviews.ts";
 import type { AgentPanel } from "./seams.ts";
 import { turnStatus, workingLine } from "./turn_status.ts";
@@ -920,6 +920,15 @@ export function resetForTests(): void {
   signedIn = null;
   if (watchTimer !== null) clearInterval(watchTimer);
   watchTimer = null;
+}
+
+/** Loopback CLI check: blocks proxied/browser requests on desktop-only routes. */
+function requireLocalCli(context: RouteContext<App>): void {
+  const loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(context.peerAddress ?? "");
+  const proxied = [...context.request.headers.keys()].some((name) => name === "forwarded" || name.startsWith("x-forwarded-") || name.startsWith("tailscale-"));
+  if (!loopback || proxied || context.request.headers.has("origin") || context.request.headers.has("sec-fetch-site")) {
+    throw new ApiError(403, `Use the local CLI on ${THE_MACHINE} running this Edit.`);
+  }
 }
 
 export function routes(router: Router<App>): void {

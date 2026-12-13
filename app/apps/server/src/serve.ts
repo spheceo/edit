@@ -81,7 +81,6 @@ import * as houseWordsPass from "./house_words_pass.ts";
 import * as agentSessions from "./agent_sessions.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import * as exportAhead from "./export_ahead.ts";
-import * as remoteAsk from "./remote_ask.ts";
 import * as reviews from "./reviews.ts";
 import * as retryAfterUpdate from "./retry_after_update.ts";
 import { warm as warmRife } from "./rife.ts";
@@ -674,7 +673,6 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   // promise. It stopped the server, and Edit.app's window keeps no stderr, so nothing said why.
   process.on("uncaughtException", (error) => diag.error("server", `uncaught failure: ${diag.messageOf(error)}${error.stack ? `\n${error.stack}` : ""}`));
   const router = phase("the routes", () => buildRouter());
-  remoteAsk.useRouter(router);
   const servers: Server<unknown>[] = [];
   phase("listening", () => {
     for (const address of bindAddresses(host, port)) {

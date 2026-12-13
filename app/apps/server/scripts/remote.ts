@@ -1,43 +1,22 @@
-// Reaching the team's Macs from this one (Sphe, Nov 4: "give yourself as MUCH
-// control and info as needed to be able to diagnose issues that come up on
-// other people's Macs"): through the team's relay (its remote support calls,
-// `/v1/machines/call`: machines_line.ts; never Convex itself), as the
-// admin signed in to a data folder here (`--home`, ~/.edit-dev by default),
-// with no Edit running. A Mac is named as its report names it (a part of
-// "mathiass-macbook-pro" will do). Questions are read-only (remote_ask.ts);
-// the commands that change something say so.
+// Reaching the team's computers directly through their Cloudflare Tunnels
+// (tunnel.ts + relay /v1/devices/all), plus offline cloud logs/reports/crashes.
 //
-//   bun apps/server/scripts/remote.ts devices                    every Mac: build, last report, id
-//   bun apps/server/scripts/remote.ts latest [mac]                its latest report and how old it is (or every Mac's first lines)
-//   bun apps/server/scripts/remote.ts logs <mac> [since=2h] [grep=re] [level=warn|error] [area=x] [job=id] [lines=500]   its log, sent every 5 min: works with the Mac off
-//     (the same as `edit logs --mac <mac>`; `edit timeline --mac` and `edit timings --mac` read its timings)
-//   bun apps/server/scripts/remote.ts crashes <mac> [days=7]      its crashes and the times Edit stopped without quitting
-//   bun apps/server/scripts/remote.ts ask <mac> <question…>       read-only: help, log, system, ps, net, work, project, ls, file, get
-//   bun apps/server/scripts/remote.ts diagnostics <mac>           a fresh full report
-//   bun apps/server/scripts/remote.ts probe <mac> <id>            one import's whole error and its files
-//   bun apps/server/scripts/remote.ts history <mac>               the commands sent to it and how they went
-//   bun apps/server/scripts/remote.ts reports [days]              the team's sent problem reports
-//   changes something: unstick | restart | update-when-idle | update <mac>, resume <mac> <id>
-//
-// Full control (Sphe, Nov 15; a build with remote_control.ts; everything that changes something shows on their screen):
-//   bun apps/server/scripts/remote.ts help <mac> <why…>           a dialog over their Edit: who's working on it, why, each step live
-//   bun apps/server/scripts/remote.ts help <mac> end [words…]     closes it ("All done. You can carry on." unless given)
-//   bun apps/server/scripts/remote.ts say <mac> <words…>          a line on their screen
-//   bun apps/server/scripts/remote.ts call <mac> <METHOD> </api/…> [json]   any of Edit's own routes, as their Mac
-//   bun apps/server/scripts/remote.ts agent <mac> <project> <prompt…>       a message to that project's agent, as you
-//   bun apps/server/scripts/remote.ts sh <mac> <command…> [--seconds 60]    a shell there (output scrubbed)
-//   bun apps/server/scripts/remote.ts restart <mac> --now [--hold agents,exports,imports]   now, whatever runs; held work waits for release
-//   bun apps/server/scripts/remote.ts update <mac> --now [--hold …]          the newest build now, the same way
-//   bun apps/server/scripts/remote.ts hold <mac> <agents,exports,imports|all|kinds>  /  release <mac>   /  open <mac>
-//   A question longer than ~85 characters goes as a run by itself. --minutes N: how long a run waits for the Mac (10, at most 60).
-//
-// Answers are printed and kept in /tmp/edit-remote/. `--dev` asks dev's devices instead (the dev server here).
+//   bun apps/server/scripts/remote.ts devices                                 all Macs: build, online, hostname
+//   bun apps/server/scripts/remote.ts latest [mac]                            offline latest report (works with Mac off)
+//   bun apps/server/scripts/remote.ts logs <mac> [since=2h] [grep=re] [level=warn|error] [area=x] [job=id] [lines=500]
+//   bun apps/server/scripts/remote.ts crashes <mac> [days=7]                  macOS crash reports & unexpected stops
+//   bun apps/server/scripts/remote.ts reports [days]                          agent-filed error reports
+//   bun apps/server/scripts/remote.ts diagnostics <mac>                       live full diagnostics over tunnel
+//   bun apps/server/scripts/remote.ts live-logs <mac> [since=2h] [grep=re]    live log slice over tunnel
+//   bun apps/server/scripts/remote.ts call <mac> <METHOD> </api/…> [json]     direct HTTPS call to any Edit route
+//   bun apps/server/scripts/remote.ts unstick | restart [--now] [--hold …] | update [--hold …] | update-when-idle <mac>
+//   bun apps/server/scripts/remote.ts resume <mac> <id> | hold <mac> <kinds> | release <mac> | open <mac> | say <mac> <msg…>
+//   bun apps/server/scripts/remote.ts sh <mac> <command…> [--seconds 60]
 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-// The team's relay (prod), whatever this shell points dev at; `--dev`: dev's (the dev server on :7700 is a device there).
 const DEV_RELAY = "https://edit-relay-dev.sphe-g-personal.workers.dev";
 if (process.argv.includes("--dev")) {
   process.argv.splice(process.argv.indexOf("--dev"), 1);
@@ -46,17 +25,11 @@ if (process.argv.includes("--dev")) {
   delete process.env.EDIT_RELAY_URL;
 }
 
-// The server's modules in the order the server loads them (cli.ts is its entry; importing it starts nothing): started
-// from accounts.ts, reviews.ts ran before busy.ts had finished and the script died on start (Nov 11, "Cannot access
-// 'others' before initialization").
 await import("../src/cli.ts");
 const accounts = await import("../src/accounts.ts");
 const cloud = await import("../src/cloud.ts");
 const problemReports = await import("../src/problem_reports.ts");
 const relay = await import("../src/relay.ts");
-const machines = await import("../src/machines_line.ts");
-const { encodeAsk } = await import("../src/remote_ask.ts");
-const { duration, parse } = await import("../src/remote_ask.ts");
 const lastRun = await import("../src/last_run.ts");
 const logShip = await import("../src/log_ship.ts");
 const logRead = await import("../src/log_read.ts");
@@ -73,10 +46,8 @@ const flag = (name: string, fallback: string) => {
   return value;
 };
 const home = flag("--home", path.join(os.homedir(), ".edit-dev"));
-const waitSeconds = Number(flag("--wait", "180"));
 const holdFlag = flag("--hold", "");
 const shSeconds = Number(flag("--seconds", "60"));
-const runMinutes = Number(flag("--minutes", "10"));
 const nowFlag = argv.includes("--now");
 if (nowFlag) argv.splice(argv.indexOf("--now"), 1);
 const [command = "help", ...rest] = argv;
@@ -95,48 +66,71 @@ await accounts.renew(home);
 const status = accounts.status() as { signed_in?: boolean; admin?: boolean; person?: { email?: string } | null };
 if (status.signed_in !== true) fail(`nobody is signed in to ${home}: sign in to Edit there (or give --home)`);
 if (status.admin !== true) fail(`${status.person?.email ?? "this sign-in"} isn't an admin`);
+const token = accounts.accessToken();
+if (!token) fail("no access token after renew");
 
-// The relay now and then doesn't answer one call (Nov 4, dev's: a 30 s hang, then fine): a call that couldn't reach it is asked again.
-async function asked<T>(kind: "query" | "mutation", name: string, args: Record<string, unknown>): Promise<T> {
-  for (let tries = 1; ; tries++) {
-    try {
-      return await machines.call<T>(relay.url(), "support", kind, name, args, 15_000);
-    } catch (error) {
-      // A mutation that may have arrived isn't sent twice; nor is anything the store itself refused.
-      if (tries >= 3 || kind === "mutation" || error instanceof machines.StoreSaid) throw error;
-      console.error(`remote: the relay didn't answer (${error instanceof Error ? error.message : String(error)}); asking again`);
-    }
-  }
-}
-
-interface Device {
-  deviceId: string;
-  label: string;
-  build: string;
-  enabled: boolean;
-  updatedAt: number;
+interface TunnelDevice {
+  machine: string;
+  name: string;
+  hostname: string;
+  persistent: boolean;
+  build: string | null;
+  online: boolean | null;
+  seenAt: number;
+  email?: string | null;
 }
 
 const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "mac";
-
-/** Every Mac's latest report: its sender and when it came (a Mac sends one at least hourly while Edit is open). */
-async function latestReports(): Promise<Map<string, { from: string; sent: string; path: string }>> {
-  const out = new Map<string, { from: string; sent: string; path: string }>();
-  for (const one of await problemReports.latest(path.join(OUT, "home"))) out.set(slug(one.mac), { from: one.from, sent: one.sent, path: one.path });
-  return out;
-}
-
 const ago = (iso: string | number) => {
   const ms = Date.now() - (typeof iso === "number" ? iso : Date.parse(iso));
   if (!Number.isFinite(ms)) return "never";
   return ms < 3_600_000 ? `${Math.round(ms / 60_000)} min ago` : ms < 172_800_000 ? `${(ms / 3_600_000).toFixed(1)} h ago` : `${Math.round(ms / 86_400_000)} days ago`;
 };
 
-async function devices(): Promise<Device[]> {
-  return (await asked<Device[]>("query", "devices", {})).sort((a, b) => b.updatedAt - a.updatedAt);
+function parseOpts(words: string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const word of words) {
+    const eq = word.indexOf("=");
+    if (eq > 0) out.set(word.slice(0, eq), word.slice(eq + 1));
+  }
+  return out;
 }
 
-/** The Mac `name` names as its reports are kept (`logs`, `crashes`): the one whose latest report's name is it or has it, needing no remote support call. */
+async function devices(): Promise<TunnelDevice[]> {
+  const res = await fetch(`${relay.url()}/v1/devices/all`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20_000) });
+  if (!res.ok) fail(`/v1/devices/all answered ${res.status}: ${await res.text()}`);
+  const data = (await res.json()) as { devices: TunnelDevice[] };
+  return data.devices ?? [];
+}
+
+async function find(name: string | undefined): Promise<TunnelDevice> {
+  if (name === undefined) fail("name a Mac (devices lists them)");
+  const all = await devices();
+  const wanted = name.toLowerCase();
+  const exact = all.filter((one) => one.machine === name || slug(one.name) === slug(name));
+  const found = exact.length > 0 ? exact : all.filter((one) => one.name.toLowerCase().includes(wanted) || (one.email ?? "").toLowerCase().includes(wanted) || one.machine.startsWith(name));
+  if (found.length === 0) fail(`no Mac matches "${name}": ${all.map((one) => one.name).join(", ") || "none"}`);
+  if (found.length > 1) fail(`"${name}" matches multiple Macs: ${found.map((one) => `${one.name} (${one.email ?? one.machine})`).join(", ")}`);
+  return found[0]!;
+}
+
+async function tunnelFetch(device: TunnelDevice, route: string, init: RequestInit = {}): Promise<Response> {
+  const url = `https://${device.hostname}${route.startsWith("/") ? route : `/${route}`}`;
+  const res = await fetch(url, {
+    ...init,
+    headers: { authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
+    signal: AbortSignal.timeout(Math.max(30_000, (shSeconds + 15) * 1000)),
+  });
+  if (!res.ok) fail(`${device.name} (${url}) answered ${res.status}: ${await res.text()}`);
+  return res;
+}
+
+async function latestReports(): Promise<Map<string, { from: string; sent: string; path: string }>> {
+  const out = new Map<string, { from: string; sent: string; path: string }>();
+  for (const one of await problemReports.latest(path.join(OUT, "home"))) out.set(slug(one.mac), { from: one.from, sent: one.sent, path: one.path });
+  return out;
+}
+
 async function sentFrom(name: string | undefined): Promise<string> {
   if (name === undefined) fail("name a Mac (latest lists them)");
   const macs = (await cloud.list("edit/reports/latest/")).map((one) => one.key.slice("edit/reports/latest/".length).replace(/\.txt$/u, ""));
@@ -146,71 +140,14 @@ async function sentFrom(name: string | undefined): Promise<string> {
   return found[0] ?? wanted;
 }
 
-/** The Mac `name` names: its id, its label or a part of it; the latest started of those that share it. */
-async function find(name: string | undefined): Promise<Device> {
-  if (name === undefined) fail("name a Mac (devices lists them)");
-  const all = await devices();
-  const wanted = name.toLowerCase();
-  const exact = all.filter((one) => one.deviceId === name || slug(one.label) === slug(name));
-  const found = exact.length > 0 ? exact : all.filter((one) => one.label.toLowerCase().includes(wanted) || one.deviceId.startsWith(name));
-  const labels = new Set(found.map((one) => slug(one.label)));
-  if (found.length === 0) fail(`no Mac is called ${name}: ${[...new Set(all.map((one) => one.label))].join(", ")}`);
-  if (labels.size > 1) fail(`${name} could be ${[...labels].join(" or ")}`);
-  return found[0]!;
-}
-
-/** Sends a command and waits for its outcome; the outcome's words. A `run`'s target is its request (remote_control.ts). */
-async function send(device: Device, kind: "update" | "diagnostics" | "resume" | "run", target?: string): Promise<string> {
-  const commandId = crypto.randomUUID();
-  if (kind === "update") await asked("mutation", "requestUpdate", { deviceId: device.deviceId, commandId });
-  else if (kind === "run") await asked("mutation", "requestRun", { deviceId: device.deviceId, commandId, payload: target ?? "{}", minutes: runMinutes });
-  else await asked("mutation", "requestAction", { deviceId: device.deviceId, commandId, kind, ...(target ? { projectId: target } : {}) });
-  const began = Date.now();
-  let last = "";
-  while (Date.now() - began < waitSeconds * 1000) {
-    const history = await asked<{ commandId: string; state: string; detail?: string }[]>("query", "history", { deviceId: device.deviceId });
-    const ours = history.find((one) => one.commandId === commandId);
-    if (ours !== undefined && ours.state !== last) {
-      last = ours.state;
-      if (ours.state === "claimed") console.error(`remote: ${device.label} took it (${Math.round((Date.now() - began) / 1000)} s)`);
-    }
-    if (ours?.state === "complete") return ours.detail ?? "";
-    if (ours?.state === "failed") fail(`${device.label}: ${ours.detail ?? "failed"}`);
-    await Bun.sleep(2000);
-  }
-  const reports = await latestReports();
-  const seen = reports.get(slug(device.label));
-  fail(`${device.label} didn't ${last === "claimed" ? "finish" : "take"} it in ${waitSeconds} s: is Edit open there? Its last report came ${seen ? ago(seen.sent) : "never"}. The command waits 10 minutes (history shows it).`);
-}
-
-/** Prints what an outcome points at (a report it sent up), else the outcome itself. */
-async function show(device: Device, detail: string): Promise<void> {
-  const key = /edit\/reports\/[^\s]+\.txt/.exec(detail)?.[0];
-  if (key === undefined) {
-    console.log(detail);
-    return;
-  }
-  const local = path.join(OUT, `${slug(device.label)}-${Date.now()}.txt`);
-  for (let tries = 1; ; tries++) {
-    try {
-      await cloud.download(key, local);
-      break;
-    } catch (error) {
-      if (tries >= 3) throw new Error(`the answer is at ${key}, but it couldn't be fetched: ${error instanceof Error ? error.message : String(error)}`);
-      console.error("remote: fetching the answer failed; asking again");
-    }
-  }
-  console.log(fs.readFileSync(local, "utf8"));
-  console.error(`remote: kept in ${local}`);
-}
-
 try {
   switch (command) {
     case "devices": {
-      const reports = await latestReports();
-      for (const one of await devices()) {
-        const report = reports.get(slug(one.label));
-        console.log(`${one.label.padEnd(30)} ${one.build.padEnd(12)} started ${ago(one.updatedAt).padEnd(12)} last report ${report ? ago(report.sent) : "never"}${report ? ` (${report.from})` : ""}  ${one.enabled ? "" : "[off] "}${one.deviceId}`);
+      const [list, reports] = await Promise.all([devices(), latestReports()]);
+      for (const one of list) {
+        const report = reports.get(slug(one.name));
+        const state = one.online === true ? "online " : one.online === false ? "offline" : "unknown";
+        console.log(`${one.name.padEnd(28)} ${state}  ${(one.build ?? "-").padEnd(10)} seen ${ago(one.seenAt).padEnd(11)} ${one.hostname}${one.email ? `  (${one.email})` : ""}${report ? `  report ${ago(report.sent)}` : ""}`);
       }
       break;
     }
@@ -225,89 +162,74 @@ try {
       } else {
         const one = [...reports].find(([mac]) => mac.includes(slug(rest[0]!)));
         if (one === undefined) fail(`no latest report from ${rest[0]}: ${[...reports.keys()].join(", ")}`);
-        // Sent every 10 minutes while Edit is open: older than that, it's off or closed (or a build from before Nov 15, hourly).
         console.log(`(sent ${ago(one[1].sent)}, ${one[1].sent})\n`);
         console.log(fs.readFileSync(one[1].path, "utf8"));
       }
       break;
     }
-    case "ask": {
-      const device = await find(rest[0]);
-      const question = rest.slice(1).join(" ") || "help";
-      // Too long to ride on a resume's target: a run carries any length (a build with remote_control.ts).
-      let target: string | null = null;
-      try {
-        target = encodeAsk(question);
-      } catch {
-        target = null;
-      }
-      await show(device, target !== null ? await send(device, "resume", target) : await send(device, "run", JSON.stringify({ do: "ask", question })));
-      break;
-    }
-    case "help":
-    case "say":
-    case "call":
-    case "agent":
-    case "sh":
-    case "hold":
-    case "release":
-    case "open": {
-      const device = await find(rest[0]);
-      const words = rest.slice(1);
-      let request: Record<string, unknown>;
-      if (command === "help") request = words[0] === "end" ? { do: "help-end", message: words.slice(1).join(" ") } : { do: "help", message: words.join(" ") };
-      else if (command === "say") request = { do: "say", message: words.join(" ") };
-      else if (command === "call") {
-        const [method, route, body] = words;
-        if (method === undefined || route === undefined) fail("call <mac> <METHOD> </api/…> [json]");
-        request = { do: "call", method, path: route, ...(body === undefined ? {} : { body: JSON.parse(body) as unknown }) };
-      } else if (command === "agent") {
-        if (words.length < 2) fail("agent <mac> <project> <prompt…>");
-        request = { do: "agent", project: words[0], prompt: words.slice(1).join(" ") };
-      } else if (command === "sh") request = { do: "sh", command: words.join(" "), seconds: shSeconds };
-      else if (command === "hold") request = { do: "hold", what: words };
-      else request = { do: command };
-      await show(device, await send(device, "run", JSON.stringify(request)));
-      break;
-    }
     case "diagnostics": {
       const device = await find(rest[0]);
-      await show(device, await send(device, "diagnostics"));
+      const text = await (await tunnelFetch(device, "/remote/diagnostics")).text();
+      const kept = path.join(OUT, `${slug(device.name)}-${Date.now()}.txt`);
+      fs.writeFileSync(kept, text);
+      console.log(text);
+      console.error(`remote: kept in ${kept}`);
       break;
     }
-    case "probe":
-    case "resume": {
+    case "live-logs": {
       const device = await find(rest[0]);
-      if (rest[1] === undefined) fail(`${command} needs a project or script id`);
-      await show(device, await send(device, "resume", command === "probe" ? `probe-${rest[1]}` : rest[1]));
+      const opts = parseOpts(rest.slice(1));
+      const params = new URLSearchParams();
+      for (const [k, v] of opts) params.set(k, v);
+      const data = (await (await tunnelFetch(device, `/remote/logs?${params}`)).json()) as { matched: number; lines: string[] };
+      console.log(data.lines.join("\n"));
+      console.error(`remote: ${data.matched} matched (${data.lines.length} shown)`);
+      break;
+    }
+    case "call": {
+      const device = await find(rest[0]);
+      const [method, route, body] = rest.slice(1);
+      if (!method || !route) fail("call <mac> <METHOD> </api/…> [json]");
+      const res = await tunnelFetch(device, route, {
+        method: method.toUpperCase(),
+        ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body }),
+      });
+      console.log(await res.text());
       break;
     }
     case "unstick":
     case "restart":
+    case "update":
     case "update-when-idle":
-    case "update": {
+    case "resume":
+    case "hold":
+    case "release":
+    case "open":
+    case "say":
+    case "sh": {
       const device = await find(rest[0]);
-      // --now (or --hold): whatever runs, through remote_control.ts; everything carries on after it but what's held.
-      if ((command === "restart" || command === "update") && (nowFlag || holdFlag !== "")) {
-        console.log(await send(device, "run", JSON.stringify({ do: command, ...(holdFlag === "" ? {} : { hold: holdFlag.split(",") }) })));
-        break;
+      const words = rest.slice(1);
+      const payload: Record<string, unknown> = { do: command };
+      if (command === "resume") payload.project = words[0];
+      else if (command === "hold") payload.what = words;
+      else if (command === "say") payload.message = words.join(" ");
+      else if (command === "sh") Object.assign(payload, { command: words.join(" "), seconds: shSeconds });
+      else if (command === "restart" || command === "update") {
+        if (nowFlag) payload.now = true;
+        if (holdFlag !== "") payload.hold = holdFlag.split(",");
       }
-      console.log(command === "update" ? await send(device, "update") : await send(device, "resume", command));
-      break;
-    }
-    case "history": {
-      const device = await find(rest[0]);
-      const history = await asked<{ commandId: string; kind: string; projectId?: string; state: string; detail?: string; createdAt: number }[]>("query", "history", { deviceId: device.deviceId });
-      for (const one of history) console.log(`${new Date(one.createdAt).toISOString()} ${one.kind}${one.projectId ? ` ${one.projectId.slice(0, 40)}` : ""} · ${one.state}${one.detail ? ` · ${one.detail.slice(0, 200)}` : ""}`);
+      const res = await tunnelFetch(device, "/remote/admin", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+      const data = (await res.json()) as { detail?: string; output?: string; code?: number };
+      if (data.output !== undefined) console.log(data.output);
+      else console.log(data.detail ?? JSON.stringify(data));
       break;
     }
     case "logs": {
       const mac = await sentFrom(rest[0]);
-      const { options } = parse(`logs ${rest.slice(1).join(" ")}`);
+      const options = parseOpts(rest.slice(1));
       const job = options.get("job");
-      const since = duration(options.get("since") ?? (job === undefined ? "2h" : "30d"));
+      const since = logRead.duration(options.get("since") ?? (job === undefined ? "2h" : "30d"));
       if (since === null) fail(`since=${options.get("since")} isn't a time: 30m, 2h, 1d`);
-      // The reading is the server's (log_read.ts), as `edit logs --mac` does it.
       const picked = await logRead.logs(home, {
         from: Date.now() - since,
         mac,
@@ -323,14 +245,13 @@ try {
     }
     case "crashes": {
       const mac = await sentFrom(rest[0]);
-      const days = Number(parse(`crashes ${rest.slice(1).join(" ")}`).options.get("days") ?? 7);
+      const days = Number(parseOpts(rest.slice(1)).get("days") ?? 7);
       const paths = await logShip.pullCrashes(mac, Number.isFinite(days) && days > 0 ? days : 7, path.join(OUT, "crashes", mac));
       if (paths.length === 0) console.log(`no crash or unexpected stop from ${mac} in ${days} days`);
       for (const file of paths) {
         const sent = logShip.readSent(file);
         const plain = file.replace(/\.gz$/u, "");
         fs.writeFileSync(plain, `${sent.lines.join("\n")}\n`);
-        // A crash report is pages of JSON: what stopped it; the whole report is kept.
         const body = file.endsWith(".ips.gz") ? (lastRun.crashSummary(sent.lines.join("\n")) ?? "a crash report this can't read") : sent.lines.join("\n");
         console.log(`== ${new Date(logShip.keyTime(file) ?? 0).toISOString()} · ${path.basename(plain)} (${plain})\n${body}\n`);
       }

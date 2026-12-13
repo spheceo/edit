@@ -223,6 +223,13 @@ test("the door lets in only the person signed in here: no token, a bad one or so
   expect((await knock({ cookie: "edit_remote=made-up" }))!.status).toBe(401);
   // A session can't make another.
   expect((await knock({ cookie: session }, "/remote/session", "POST"))!.status).toBe(401);
+  // A non-admin owner cannot hit admin-only endpoints.
+  expect((await knock({ authorization: "Bearer mine" }, "/remote/diagnostics"))!.status).toBe(403);
+  expect((await knock({ authorization: "Bearer mine" }, "/remote/admin", "POST"))!.status).toBe(403);
+  // An admin on another account can reach this computer through the tunnel (both API routes and /remote/*).
+  trustForTests("admin-tok", "person-admin", true);
+  expect(await knock({ authorization: "Bearer admin-tok" })).toBeNull();
+  expect((await knock({ authorization: "Bearer admin-tok" }, "/remote/hello"))!.status).toBe(200);
 });
 
 test("one Edit per computer and relay holds the tunnel: prod's before dev's before any other, and a gone holder's is taken", () => {

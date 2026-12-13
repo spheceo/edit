@@ -59,22 +59,6 @@ import * as writerJobs from "./writer/jobs.ts";
 import * as writerStore from "./writer/store.ts";
 import { THIS_MACHINE } from "./machine.ts";
 
-/** The kinds this build carries out (Convex sends an older build only updates); `run` is remote_control.ts's. */
-export const KINDS = ["update", "diagnostics", "resume", "run"] as const;
-export type Kind = (typeof KINDS)[number];
-
-/**
- * Actions that ride on a resume's target: the database knows update,
- * diagnostics and resume, and these words are never a project's (`p<ms>-<n>`)
- * or a script's (a UUID) id, so they needed no deploy of the database. A
- * build from before them answers "There's no project unstick" and changes
- * nothing.
- */
-export const UNSTICK = "unstick";
-export const RESTART = "restart";
-export const IDLE_UPDATE = "update-when-idle";
-export const PROBE = "probe-";
-
 /** Idle: nobody has used the window this long (presence.ts); every kind of work carries on after an update. */
 export const IDLE_MS = 20 * 60_000;
 
@@ -448,12 +432,6 @@ export async function report(app: App, why = "Diagnostics asked for by an admin 
  * again. What happened, in a line.
  */
 export async function resume(app: App, projectId: string): Promise<string> {
-  if (projectId === UNSTICK) return unstick(app);
-  if (projectId === RESTART) return restart(app);
-  if (projectId === IDLE_UPDATE) return updateWhenIdle(app);
-  if (projectId.startsWith(PROBE)) return probe(app, projectId.slice(PROBE.length));
-  // An admin's question (remote_ask.ts): answered and sent up, nothing changed.
-  if (projectId.startsWith("ask-")) return (await import("./remote_ask.ts")).answer(app, projectId);
   const live = app.store.get(projectId);
   if (live === null && writerStore.idOk(projectId) && writerStore.ids(writerStore.dataDir(app.store.home)).includes(projectId)) return resumeScript(app, projectId);
   if (live === null) throw new Error(`There's no project or script ${projectId} on ${THIS_MACHINE}.`);
@@ -620,62 +598,4 @@ export function watchIdle(app: App, install: () => Promise<unknown> = () => app.
   };
   // A look that throws is said, never left unhandled (a test's Mac with no updater threw into whatever ran a minute later).
   setInterval(() => void look().catch((error: unknown) => diag.warn("remote", `update when idle: ${diag.messageOf(error)}`)), 60_000).unref?.();
-}
-
-// ---------------------------------------------------------------------------
-// Probe one import
-
-/** One import's whole error, its source files' streams and a decode of their sound, sent as a report; the report's key. */
-export async function probe(app: App, id: string, send: typeof problemReports.send = problemReports.send): Promise<string> {
-  const lines: string[] = [`Probe of ${id}, asked for by an admin (edit remote probe), on ${app.machine}, Edit ${BUILD}.`, ""];
-  const files: string[] = [];
-  const data = writerStore.dataDir(app.store.home);
-  if (writerStore.idOk(id) && writerStore.ids(data).includes(id)) {
-    const dir = writerStore.scriptDir(data, id);
-    const found = writerStore.read(dir);
-    lines.push(`Script "${found.title}": ${found.status} at ${found.stage} (${found.progress}%), source ${found.sourceKind} ${found.sourceUrl.split("\n").join(" ")}`);
-    lines.push(`Its error, whole: ${found.error ?? "none"}`, "");
-    const walk = (folder: string) => {
-      if (!fs.existsSync(folder)) return;
-      for (const name of fs.readdirSync(folder)) {
-        const path = join(folder, name);
-        if (fs.statSync(path).isDirectory()) walk(path);
-        else if (/\.(mp4|mov|m4v|mkv|m4a|mp3|wav|webm|ts)$/iu.test(name)) files.push(path);
-      }
-    };
-    for (const sub of ["drive", "compilation", "pieces"]) walk(join(dir, sub));
-    if (fs.existsSync(writerStore.proxyPath(dir))) files.push(writerStore.proxyPath(dir));
-    if (found.originalPath && fs.existsSync(found.originalPath) && !files.includes(found.originalPath)) files.push(found.originalPath);
-  } else {
-    const live = app.store.get(id);
-    if (live === null) throw new Error(`There's no project or script ${id} on ${THIS_MACHINE}.`);
-    lines.push(`Project "${live.project.name}"`, "");
-    for (const media of live.project.media) if (fs.existsSync(media.path)) files.push(media.path);
-  }
-  const ffmpeg = (await import("./tools.ts")).ffmpeg();
-  const ffprobe = (await import("./tools.ts")).ffprobe();
-  for (const file of files.slice(0, 20)) {
-    const size = fs.statSync(file).size;
-    lines.push(`== ${file} (${(size / 1e6).toFixed(1)} MB)`);
-    const streams = await ran([ffprobe, "-v", "error", "-show_entries", "stream=index,codec_type,codec_name,profile,channels,sample_rate,duration,nb_frames:format=duration", "-of", "compact", file], 60_000);
-    lines.push(streams.stdout.trim() || `ffprobe: ${streams.stderr.trim().slice(0, 400)}`);
-    // The sound decoded through, as transcription reads it: how many errors, and the first of them.
-    const decoded = await ran([ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-i", file, "-map", "0:a:0?", "-f", "null", "-"], 15 * 60_000);
-    const errors = decoded.stderr.split("\n").filter((line) => line.trim() !== "");
-    lines.push(`sound decoded: exit ${decoded.code}, ${errors.length} error lines${errors.length > 0 ? `; the first: ${errors.slice(0, 12).join(" | ")}` : ""}`, "");
-  }
-  if (files.length === 0) lines.push(`No footage of its own on ${THIS_MACHINE}.`);
-  const { key } = await send(app.store.home, app.machine, diag.scrub(lines.join("\n")));
-  diag.info("remote", `probe ${id}: sent ${key}`);
-  return `Sent: ${key}`;
-}
-
-/** A program run without holding up the server, ended after `ms`. */
-async function ran(cmd: string[], ms: number): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  const child = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-  const timer = setTimeout(() => child.kill(), ms);
-  const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  const code = await child.exited;
-  clearTimeout(timer);
-  return { code, stdout, stderr };
 }

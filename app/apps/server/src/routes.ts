@@ -19,7 +19,6 @@ import * as remoteActions from "./remote_actions.ts";
 import * as youtube from "./youtube.ts";
 import * as youtubeSignIn from "./youtube_signin.ts";
 import * as problemReports from "./problem_reports.ts";
-import * as remoteControl from "./remote_control.ts";
 import { cloudKeyFor, deleteExport, exportCloudKey, listExports, recordOf, timelineHash } from "./exports.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
@@ -92,7 +91,6 @@ import * as background from "./background.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import { BUILD } from "./version.ts";
 import { jsonForSerde } from "./rust.ts";
-import * as remoteSupport from "./remote_support.ts";
 import * as waits from "./waits.ts";
 import * as languages from "./languages.ts";
 
@@ -137,9 +135,7 @@ export function buildRouter(): Router<App> {
   reset.routes(router);
   accounts.routes(router);
   logRead.routes(router);
-  remoteSupport.routes(router);
   waits.routes(router);
-  remoteControl.routes(router);
   windowFocus.routes(router);
   // The `edit` command's: status, stop, open, projects with short ids, jobs, cache (host.ts).
   hostMode.routes(router);

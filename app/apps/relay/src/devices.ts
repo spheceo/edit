@@ -71,6 +71,8 @@ export interface Device {
   /** When its Edit last asked for the tunnel (it does as it starts, and when host mode changes). */
   seenAt: number;
   createdAt: number;
+  sub?: string;
+  email?: string | null;
 }
 
 /** A computer as the phone is told of it. */
@@ -85,6 +87,9 @@ export interface Listed {
   online: boolean | null;
   seenAt: number;
   offlineSince: number | null;
+  /** Present in GET /v1/devices/all for admins. */
+  sub?: string;
+  email?: string | null;
 }
 
 export async function devicesRoute(request: Request, url: URL, env: DevicesEnv): Promise<Response> {
@@ -94,8 +99,18 @@ export async function devicesRoute(request: Request, url: URL, env: DevicesEnv):
   if (found.kind !== "person") return json(401, { error: "Sign in to Edit." });
   if (env.DEVICES === undefined || cloudflareOf(env) === null) return json(503, { error: "Reaching computers from afar isn't set up on this relay yet." });
   if (env.CLOUD_BURST !== undefined && !(await env.CLOUD_BURST.limit({ key: `devices:${burstKey(request, found)}` })).success) return json(429, { error: "Too many requests at once; try again in a minute." });
+  const headers = {
+    "x-edit-sub": found.sub,
+    ...(found.email ? { "x-edit-email": found.email } : {}),
+    "content-type": "application/json",
+  };
+  if (url.pathname === "/v1/devices/all") {
+    if (request.method !== "GET") return json(405, { error: "GET /v1/devices/all" });
+    if (!found.admin) return json(403, { error: "Admins only." });
+    const team = env.DEVICES.get(env.DEVICES.idFromName("__team__"));
+    return team.fetch(new Request("https://devices/list", { headers }));
+  }
   const person = env.DEVICES.get(env.DEVICES.idFromName(found.sub));
-  const headers = { "x-edit-sub": found.sub, "content-type": "application/json" };
   if (url.pathname === "/v1/devices/tunnel") {
     if (request.method !== "POST") return json(405, { error: "POST JSON to /v1/devices/tunnel" });
     let body: unknown;
@@ -264,9 +279,19 @@ export class Devices {
     if (sub === "" || cf === null) return json(400, { error: "Through the relay's /v1/devices only." });
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/tunnel" && request.method === "POST") return await this.tunnel(cf, sub, (await request.json()) as Record<string, unknown>);
+      if (url.pathname === "/tunnel" && request.method === "POST") return await this.tunnel(cf, sub, request.headers.get("x-edit-email"), (await request.json()) as Record<string, unknown>);
       if (url.pathname === "/list") return json(200, { devices: await this.list(cf) });
-      if (url.pathname === "/forget" && request.method === "DELETE") return await this.forget(cf, url.searchParams.get("machine") ?? "");
+      if (url.pathname === "/forget" && request.method === "DELETE") return await this.forget(cf, sub, url.searchParams.get("machine") ?? "");
+      if (url.pathname === "/index-put" && request.method === "POST") {
+        const device = (await request.json()) as Device;
+        await this.state.storage.put(`${KEY}${device.sub ?? sub}:${device.machine}`, device);
+        return json(200, { ok: true });
+      }
+      if (url.pathname === "/index-del" && request.method === "DELETE") {
+        const target = url.searchParams.get("key") ?? "";
+        if (target !== "") await this.state.storage.delete(`${KEY}${target}`);
+        return json(200, { ok: true });
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`devices: ${message}`);
@@ -275,7 +300,7 @@ export class Devices {
     return json(404, { error: "not found" });
   }
 
-  private async tunnel(cf: Cloudflare, sub: string, body: Record<string, unknown>): Promise<Response> {
+  private async tunnel(cf: Cloudflare, sub: string, email: string | null, body: Record<string, unknown>): Promise<Response> {
     const machine = typeof body.machine === "string" && MACHINE.test(body.machine) ? body.machine : null;
     const port = typeof body.port === "number" && Number.isInteger(body.port) && body.port > 0 && body.port < 65536 ? body.port : null;
     if (machine === null) return json(400, { error: "machine is 8 to 64 letters, digits, - or _." });
@@ -310,9 +335,16 @@ export class Devices {
         model: text(body.model, 80) ?? kept?.model ?? null,
         seenAt: now,
         createdAt: kept?.createdAt ?? now,
+        sub,
+        email: email ?? kept?.email ?? null,
       };
       await this.state.storage.put(KEY + machine, device);
       this.statuses.delete(tunnel);
+      if (this.env.DEVICES !== undefined) {
+        await this.env.DEVICES.get(this.env.DEVICES.idFromName("__team__"))
+          .fetch(new Request("https://devices/index-put", { method: "POST", headers: { "x-edit-sub": sub, "content-type": "application/json" }, body: JSON.stringify(device) }))
+          .catch(() => undefined);
+      }
       return json(200, { hostname, token });
     });
   }
@@ -336,6 +368,8 @@ export class Devices {
           online,
           seenAt: device.seenAt,
           offlineSince: online === false && Number.isFinite(inactive) ? inactive : null,
+          ...(device.sub ? { sub: device.sub } : {}),
+          ...(device.email !== undefined ? { email: device.email } : {}),
         };
       })
       .sort((a, b) => Number(b.online === true) - Number(a.online === true) || b.seenAt - a.seenAt);
@@ -358,7 +392,7 @@ export class Devices {
     }
   }
 
-  private async forget(cf: Cloudflare, machine: string): Promise<Response> {
+  private async forget(cf: Cloudflare, sub: string, machine: string): Promise<Response> {
     if (!MACHINE.test(machine)) return json(400, { error: "machine is 8 to 64 letters, digits, - or _." });
     return this.serial(machine, async () => {
       const kept = await this.state.storage.get<Device>(KEY + machine);
@@ -366,6 +400,11 @@ export class Devices {
       await forgetTunnel(cf, kept.tunnel, kept.hostname);
       await this.state.storage.delete(KEY + machine);
       this.statuses.delete(kept.tunnel);
+      if (this.env.DEVICES !== undefined) {
+        await this.env.DEVICES.get(this.env.DEVICES.idFromName("__team__"))
+          .fetch(new Request(`https://devices/index-del?key=${encodeURIComponent(`${sub}:${machine}`)}`, { method: "DELETE", headers: { "x-edit-sub": sub } }))
+          .catch(() => undefined);
+      }
       return json(200, { forgotten: machine });
     });
   }

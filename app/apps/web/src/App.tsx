@@ -12,7 +12,6 @@ import { ThumbnailScreen } from "./thumbnails/page";
 import { SignInGate } from "./components/SignInScreen";
 import { Toasts } from "./components/Toasts";
 import { ImageViewer } from "./components/ImageViewer";
-import { RemoteHelp } from "./components/RemoteHelp";
 import { useConnection } from "./lib/api";
 import { watchPresence } from "./lib/presence";
 import { watchNotices } from "./lib/notices";
@@ -69,7 +68,6 @@ export function App() {
       </AnimatePresence>
       <ServerDown />
       <Toasts />
-      <RemoteHelp />
       <AppDialogs />
       <ImageViewer />
       <ContextMenuHost />

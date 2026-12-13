@@ -28,6 +28,7 @@
 // PATH. It runs as this server's child, so a quit or an update's restart ends it with the rest (serve.ts
 // `endLeftovers`); one left by a crash is ended by its pid file as the next starts.
 
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -41,10 +42,16 @@ import * as diag from "./diag.ts";
 import { defaultHome, hostOn, reach } from "./host.ts";
 import { listen } from "./http/server.ts";
 import type { Router } from "./http/router.ts";
+import * as jobs from "./jobs.ts";
+import * as logRead from "./log_read.ts";
 import * as machine from "./machine.ts";
 import { join, parent } from "./paths.ts";
 import * as relay from "./relay.ts";
+import * as remoteActions from "./remote_actions.ts";
+import { breather } from "./thread.ts";
+import { restartSelf } from "./update.ts";
 import { BUILD } from "./version.ts";
+import * as windowFocus from "./window_focus.ts";
 
 /** The release fetched, and each platform's file and SHA-256 (github.com/cloudflare/cloudflared, 2026.11.2). */
 export const CLOUDFLARED = {
@@ -449,12 +456,19 @@ function releaseLock(file = lockFile()): void {
 
 // ---- The door: who may come in ----------
 
+interface VerifiedCaller {
+  sub: string;
+  admin: boolean;
+  name?: string;
+  email?: string;
+}
+
 let keys: JWTVerifyGetKey | null = null;
 let keysFrom = "";
 /** Tokens checked lately: the person they named, until when. */
-const checked = new Map<string, { sub: string; until: number }>();
+const checked = new Map<string, VerifiedCaller & { until: number }>();
 /** Web views' sessions: the person, until when. */
-const sessions = new Map<string, { sub: string; until: number }>();
+const sessions = new Map<string, VerifiedCaller & { until: number }>();
 
 function keySet(): JWTVerifyGetKey {
   const issuer = accounts.accountsUrl();
@@ -466,15 +480,22 @@ function keySet(): JWTVerifyGetKey {
 }
 
 /** The person an accounts access token names, once its signature, issuer, audience and expiry are good; else null. */
-async function personOf(token: string, now = Date.now()): Promise<string | null> {
+async function personOf(token: string, now = Date.now()): Promise<VerifiedCaller | null> {
   const kept = checked.get(token);
-  if (kept !== undefined && kept.until > now) return kept.sub;
+  if (kept !== undefined && kept.until > now) return kept;
   try {
-    const { payload } = await jwtVerify(token, keySet(), { issuer: accounts.accountsUrl(), audience: "edit", clockTolerance: 60 });
+    const { payload } = await jwtVerify(token, keySet(), { issuer: accounts.accountsUrl(), audience: "edit", clockTolerance: 60, algorithms: ["RS256"] });
     if (typeof payload.sub !== "string" || payload.sub === "") return null;
     if (checked.size > 256) checked.clear();
-    checked.set(token, { sub: payload.sub, until: Math.min(now + CHECKED_MS, (payload.exp ?? 0) * 1000 + 60_000) });
-    return payload.sub;
+    const caller: VerifiedCaller & { until: number } = {
+      sub: payload.sub,
+      admin: payload.admin === true,
+      ...(typeof payload.name === "string" && payload.name !== "" ? { name: payload.name } : {}),
+      ...(typeof payload.email === "string" && payload.email !== "" ? { email: payload.email } : {}),
+      until: Math.min(now + CHECKED_MS, (payload.exp ?? 0) * 1000 + 60_000),
+    };
+    checked.set(token, caller);
+    return caller;
   } catch {
     return null;
   }
@@ -491,19 +512,143 @@ function cookieOf(header: string | null, name: string): string | null {
 const refuse = (status: number, error: string) => Response.json({ error }, { status, headers: { "cache-control": "no-store" } });
 
 /** Who's knocking: the person their bearer token or session cookie names, or null. */
-async function knocking(request: Request): Promise<{ sub: string; by: "token" | "session" } | null> {
+async function knocking(request: Request): Promise<(VerifiedCaller & { by: "token" | "session" }) | null> {
   const bearer = /^Bearer\s+(\S+)$/iu.exec(request.headers.get("authorization") ?? "")?.[1];
   if (bearer !== undefined) {
-    const sub = await personOf(bearer);
-    return sub === null ? null : { sub, by: "token" };
+    const found = await personOf(bearer);
+    return found === null ? null : { ...found, by: "token" };
   }
   const session = cookieOf(request.headers.get("cookie"), SESSION_COOKIE);
   if (session !== null) {
     const kept = sessions.get(session);
-    if (kept !== undefined && kept.until > Date.now()) return { sub: kept.sub, by: "session" };
+    if (kept !== undefined && kept.until > Date.now()) return { ...kept, by: "session" };
     sessions.delete(session ?? "");
   }
   return null;
+}
+
+const HOLD_GROUPS: Record<string, jobs.Kind[]> = {
+  agents: ["turn", "fix", "idea", "thumbnail", "writer"],
+  exports: ["export", "archive", "share", "full"],
+  imports: ["case", "drive", "footage", "script", "upload"],
+};
+const ALL_HOLD_KINDS: jobs.Kind[] = ["export", "archive", "drive", "smooth", "watch", "upload", "map", "case", "full", "share", "fix", "turn", "idea", "thumbnail", "playback", "script", "footage", "writer"];
+
+function holdKindsOf(names: readonly string[]): jobs.Kind[] {
+  const out = new Set<jobs.Kind>();
+  for (const raw of names.flatMap((one) => one.split(",")).map((one) => one.trim().toLowerCase()).filter(Boolean)) {
+    if (raw === "all") for (const kind of ALL_HOLD_KINDS) out.add(kind);
+    else if (HOLD_GROUPS[raw] !== undefined) for (const kind of HOLD_GROUPS[raw]) out.add(kind);
+    else if ((ALL_HOLD_KINDS as string[]).includes(raw)) out.add(raw as jobs.Kind);
+    else throw new Error(`"${raw}" isn't work Edit can hold (agents, exports, imports, all, or a job kind)`);
+  }
+  return [...out];
+}
+
+function runShell(command: string, seconds = 60): Promise<{ code: number | null; output: string }> {
+  const timeoutMs = Math.max(1, Math.min(600, seconds)) * 1000;
+  return new Promise((resolve) => {
+    const child = spawn("/bin/sh", ["-c", command], { env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    const take = (chunk: Buffer) => {
+      if (bytes >= 1_000_000) return;
+      const room = 1_000_000 - bytes;
+      chunks.push(chunk.length > room ? chunk.subarray(0, room) : chunk);
+      bytes += Math.min(chunk.length, room);
+    };
+    child.stdout.on("data", take);
+    child.stderr.on("data", take);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, timeoutMs);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      const text = diag.scrub(Buffer.concat(chunks).toString("utf8"));
+      resolve({ code, output: timedOut ? `${text}\n[timed out after ${Math.round(timeoutMs / 1000)} s]` : text });
+    });
+  });
+}
+
+async function handleAdmin(app: App, by: string, body: Record<string, unknown>): Promise<Response> {
+  const action = typeof body.do === "string" ? body.do : "";
+  const tell = (text: string) => app.store.emit({ type: "remote-say", by, text });
+  try {
+    switch (action) {
+      case "unstick": {
+        const detail = await remoteActions.unstick(app);
+        tell(`Unstuck: ${detail}`);
+        return Response.json({ ok: true, detail }, { headers: { "cache-control": "no-store" } });
+      }
+      case "resume": {
+        const target = typeof body.project === "string" ? body.project.trim() : "";
+        if (target === "") return refuse(400, "resume needs project (project or script id)");
+        const detail = await remoteActions.resume(app, target);
+        tell(`Resumed: ${detail}`);
+        return Response.json({ ok: true, detail }, { headers: { "cache-control": "no-store" } });
+      }
+      case "restart": {
+        if (Array.isArray(body.hold) && body.hold.length > 0) jobs.hold(app.store.home, holdKindsOf(body.hold.map(String)));
+        if (body.now === true) {
+          tell("Restarting Edit now.");
+          diag.info("tunnel", `admin ${by}: restarting now`);
+          setTimeout(() => void restartSelf(), 1_500).unref?.();
+          return Response.json({ ok: true, detail: "restarting in 1.5 s" }, { headers: { "cache-control": "no-store" } });
+        }
+        const detail = remoteActions.restart(app);
+        tell("Restarting Edit.");
+        return Response.json({ ok: true, detail }, { headers: { "cache-control": "no-store" } });
+      }
+      case "update": {
+        if (Array.isArray(body.hold) && body.hold.length > 0) jobs.hold(app.store.home, holdKindsOf(body.hold.map(String)));
+        tell("Installing the latest Edit update.");
+        diag.info("tunnel", `admin ${by}: installing update`);
+        await app.updater.install();
+        return Response.json({ ok: true, detail: "update installed" }, { headers: { "cache-control": "no-store" } });
+      }
+      case "update-when-idle": {
+        const detail = remoteActions.updateWhenIdle(app);
+        return Response.json({ ok: true, detail }, { headers: { "cache-control": "no-store" } });
+      }
+      case "hold": {
+        const kinds = holdKindsOf(Array.isArray(body.what) ? body.what.map(String) : []);
+        if (kinds.length === 0) return refuse(400, "hold needs what (agents, exports, imports, all, or job kinds)");
+        jobs.hold(app.store.home, kinds);
+        const detail = `holding ${kinds.join(", ")}`;
+        tell(`Held ${kinds.join(", ")}`);
+        return Response.json({ ok: true, detail }, { headers: { "cache-control": "no-store" } });
+      }
+      case "release": {
+        jobs.release(app.store.home);
+        tell("Released held work.");
+        return Response.json({ ok: true, detail: "released held work" }, { headers: { "cache-control": "no-store" } });
+      }
+      case "say": {
+        const message = typeof body.message === "string" ? body.message.trim() : "";
+        if (message === "") return refuse(400, "say needs message");
+        tell(message);
+        return Response.json({ ok: true, detail: "shown" }, { headers: { "cache-control": "no-store" } });
+      }
+      case "open": {
+        windowFocus.focus();
+        return Response.json({ ok: true, detail: "opened" }, { headers: { "cache-control": "no-store" } });
+      }
+      case "sh": {
+        const command = typeof body.command === "string" ? body.command : "";
+        if (command.trim() === "") return refuse(400, "sh needs command");
+        const seconds = typeof body.seconds === "number" ? body.seconds : 60;
+        diag.info("tunnel", `admin ${by}: sh ${command.slice(0, 120)}`);
+        const res = await runShell(command, seconds);
+        return Response.json({ ok: res.code === 0, code: res.code, output: res.output }, { headers: { "cache-control": "no-store" } });
+      }
+      default:
+        return refuse(400, `unknown admin action "${action}"`);
+    }
+  } catch (error) {
+    return refuse(400, diag.messageOf(error));
+  }
 }
 
 /** Every request through the tunnel: answered here (a refusal, `/remote/*`), or null to let it in. */
@@ -512,8 +657,9 @@ export async function door(request: Request): Promise<Response | null> {
   if (owner === null) return refuse(503, "Nobody is signed in to Edit on this computer.");
   const who = await knocking(request);
   if (who === null) return refuse(401, "Sign in to Edit to reach this computer.");
-  if (who.sub !== owner) return refuse(403, "This computer's Edit is signed in to someone else.");
-  const path = new URL(request.url).pathname;
+  if (who.sub !== owner && !who.admin) return refuse(403, "This computer's Edit is signed in to someone else.");
+  const url = new URL(request.url);
+  const path = url.pathname;
   if (path === "/remote/hello" && request.method === "GET") {
     const app = tunnel.app;
     const { kind, model } = await machine.hardware();
@@ -525,12 +671,48 @@ export async function door(request: Request): Promise<Response | null> {
   if (path === "/remote/session" && request.method === "POST") {
     if (who.by !== "token") return refuse(401, "A session is made with the access token.");
     const id = randomBytes(32).toString("base64url");
-    sessions.set(id, { sub: who.sub, until: Date.now() + SESSION_MS });
+    sessions.set(id, { sub: who.sub, admin: who.admin, name: who.name, email: who.email, until: Date.now() + SESSION_MS });
     for (const [key, one] of sessions) if (one.until <= Date.now()) sessions.delete(key);
     return Response.json(
       { ok: true, expires_in: SESSION_MS / 1000 },
       { headers: { "set-cookie": `${SESSION_COOKIE}=${id}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_MS / 1000}`, "cache-control": "no-store" } },
     );
+  }
+  if (path === "/remote/diagnostics" && request.method === "GET") {
+    if (!who.admin) return refuse(403, "Admins only.");
+    const app = tunnel.app;
+    if (app === null) return refuse(503, "Edit is starting.");
+    const text = diag.scrub(await remoteActions.report(app));
+    return new Response(text, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+  }
+  if (path === "/remote/logs" && request.method === "GET") {
+    if (!who.admin) return refuse(403, "Admins only.");
+    const app = tunnel.app;
+    if (app === null) return refuse(503, "Edit is starting.");
+    const since = url.searchParams.get("since");
+    const ms = since ? logRead.duration(since) : 2 * 3_600_000;
+    const limit = Math.max(1, Math.min(2000, Number(url.searchParams.get("lines") ?? "200") || 200));
+    const picked = await logRead.logs(app.store.home, {
+      from: Date.now() - (ms ?? 2 * 3_600_000),
+      ...(url.searchParams.get("grep") ? { grep: url.searchParams.get("grep")! } : {}),
+      ...(url.searchParams.get("level") ? { level: url.searchParams.get("level")! as "warn" | "error" } : {}),
+      ...(url.searchParams.get("area") ? { area: url.searchParams.get("area")! } : {}),
+      ...(url.searchParams.get("job") ? { job: url.searchParams.get("job")! } : {}),
+      limit,
+    }, breather());
+    return Response.json({ ...picked, lines: picked.lines.map(diag.scrub) }, { headers: { "cache-control": "no-store" } });
+  }
+  if (path === "/remote/admin" && request.method === "POST") {
+    if (!who.admin) return refuse(403, "Admins only.");
+    const app = tunnel.app;
+    if (app === null) return refuse(503, "Edit is starting.");
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return refuse(400, "Send a JSON object.");
+    }
+    return handleAdmin(app, who.name ?? who.email ?? "Admin", body);
   }
   if (path.startsWith("/remote/")) return refuse(404, "not found");
   return null;
@@ -553,6 +735,6 @@ export function resetForTests(): void {
 }
 
 /** Tests: a token taken as this person's without asking the accounts site. */
-export function trustForTests(token: string, sub: string): void {
-  checked.set(token, { sub, until: Date.now() + CHECKED_MS });
+export function trustForTests(token: string, sub: string, admin = false): void {
+  checked.set(token, { sub, admin, until: Date.now() + CHECKED_MS });
 }

@@ -8,8 +8,7 @@ import type { Script } from "@edit/types/writer";
 import type { App } from "../src/app.ts";
 import * as presence from "../src/presence.ts";
 import * as jobs from "../src/jobs.ts";
-import { attention, busyWith, disk, IDLE_MS, idleNow, lastUsed, problems, probe, RESTART, resume, UNSTICK, updateWhenIdle } from "../src/remote_actions.ts";
-import * as problemReports from "../src/problem_reports.ts";
+import { attention, busyWith, disk, IDLE_MS, idleNow, lastUsed, problems, restart, resume, unstick, updateWhenIdle } from "../src/remote_actions.ts";
 import * as store from "../src/writer/store.ts";
 import { THIS_MACHINE } from "../src/machine.ts";
 
@@ -56,11 +55,11 @@ describe("remote support's other actions", () => {
     const free = disk.free;
     disk.free = () => 100e9;
     try {
-      expect(await resume(quiet(), UNSTICK)).toBe("nothing was stuck");
+      expect(await unstick(quiet())).toBe("nothing was stuck");
     } finally {
       disk.free = free;
     }
-    await expect(resume(quiet(true), RESTART)).rejects.toThrow("Not restarted: an export would be cut off");
+    expect(() => restart(quiet(true))).toThrow("Not restarted: an export would be cut off");
   });
 
   test("a job given up after restarts needs attention, and unstick starts it again", async () => {
@@ -71,7 +70,7 @@ describe("remote support's other actions", () => {
     const free = disk.free;
     disk.free = () => 100e9;
     try {
-      expect(await resume(app, UNSTICK)).toBe("job export:p1: started again");
+      expect(await unstick(app)).toBe("job export:p1: started again");
     } finally {
       disk.free = free;
     }
@@ -85,7 +84,7 @@ describe("remote support's other actions", () => {
     // A footage import (Edit's own) was missed by the remote restart before Nov 1, though an update waited for it.
     Object.assign(app.scripts, { running: () => true });
     expect(busyWith(app)).toEqual(["a footage import"]);
-    await expect(resume(app, RESTART)).rejects.toThrow("Not restarted: a footage import would be cut off");
+    expect(() => restart(app)).toThrow("Not restarted: a footage import would be cut off");
     Object.assign(app.scripts, { running: () => false });
     Object.assign(app, { agents: { hasRunningTurns: () => true, runningProjects: () => ["p1"] } });
     expect(busyWith(app)).toEqual(["an agent turn"]);
@@ -136,21 +135,6 @@ describe("update when idle, and probing an import (Nov 1)", () => {
     const app = mac();
     expect(updateWhenIdle(app)).toContain("will update once idle");
     expect(fs.existsSync(join(app.store.home, "update-when-idle.json"))).toBe(true);
-  });
-
-  test.skipIf(Bun.which("ffmpeg") === null)("a probe reports a script's whole error and decodes the sound of its footage", async () => {
-    const [app, id] = home({ status: "error", stage: "transcribing", error: "could not extract audio: [aac] channel element 0.0 duplicate (and 6328 more lines)", sourceKind: "drive", sourceUrl: "https://drive.google.com/drive/folders/x" });
-    (app as unknown as { machine: string }).machine = "Test Mac";
-    const dir = store.scriptDir(store.dataDir(app.store.home), id);
-    fs.mkdirSync(join(dir, "drive"), { recursive: true });
-    expect(Bun.spawnSync(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac", join(dir, "drive", "00-rec.m4a")]).exitCode).toBe(0);
-    let sent = "";
-    const send: typeof problemReports.send = async (_home, _machine, report) => ((sent = report), { key: "edit/reports/x.txt" });
-    expect(await probe(app, id, send)).toBe("Sent: edit/reports/x.txt");
-    expect(sent).toContain("channel element 0.0 duplicate (and 6328 more lines)");
-    expect(sent).toContain("00-rec.m4a");
-    expect(sent).toContain("codec_type=audio");
-    expect(sent).toContain("sound decoded: exit 0, 0 error lines");
   });
 });
 

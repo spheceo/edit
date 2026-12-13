@@ -747,11 +747,11 @@ export async function start(app: App): Promise<void> {
   } finally {
     restoring = false;
   }
-  // Signed-in team devices register automatically; saved disables stay off. A trial server
-  // (EDIT_TRIALS=1) is this Mac's second Edit, never a device of its own.
+  // Keep offline diagnostics and cloud logs shipping on signed-in machines (skipped on trial servers).
   if (process.env.EDIT_TRIALS !== "1") {
-    const remote = await import("./remote_support.ts");
-    remote.start(app);
+    const actions = await import("./remote_actions.ts");
+    actions.keepLatest(app);
+    actions.watchIdle(app);
   }
   if (state.person !== null) diag.info("accounts", `signed in as ${state.person.email.split("@")[0]}`);
   if (headless) void codesOnTerminal(app);

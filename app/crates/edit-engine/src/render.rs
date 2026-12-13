@@ -1154,7 +1154,8 @@ impl VideoReader {
         }
         self.frame.resize(self.source.bytes(), 0);
         let mut want = target(self);
-        let mut backed_off = false;
+        // How far the next look back goes when nothing comes (`back_off` below).
+        let mut back = 1.0;
         while !self.eof && self.next_index <= want {
             let Some((child, stdout)) = self.child.as_mut() else {
                 break;
@@ -1179,16 +1180,19 @@ impl VideoReader {
                     break;
                 }
                 // Asked for its very end (an 8.0 s map's frame at 8.0 s, a
-                // look_at_media sample at a clip's last instant): the seek
-                // lands past the last frame and nothing comes. Start a second
-                // earlier and hold the last frame there is.
+                // look_at_media sample at a clip's last instant), or past it
+                // (Dec 13, Predator Teacher: two b-roll clips set at their
+                // footage's last frame ran 3.4 s on past it, and every export
+                // of the edit failed where a chunk began inside one): the seek
+                // lands past the last frame and nothing comes. Start earlier,
+                // twice as far each time, and hold the last frame there is.
                 Err(error)
                     if error.kind() == std::io::ErrorKind::UnexpectedEof
-                        && !backed_off
+                        && back <= 64.0
                         && self.start > 0.0 =>
                 {
-                    backed_off = true;
-                    let earlier = (self.start - 1.0).max(0.0);
+                    let earlier = (self.start - back).max(0.0);
+                    back *= 2.0;
                     self.restart(earlier)?;
                     want = target(self);
                 }
@@ -7186,7 +7190,8 @@ mod tests {
         }))
         .unwrap();
         let source = Source::new(&media, path.clone(), (64, 36), Order::Rgba);
-        for time in [2.0, 2.05, 1.99] {
+        // And well past it: a clip set at the footage's end, running on.
+        for time in [2.0, 2.05, 1.99, 3.4, 5.5] {
             #[allow(unused_mut)]
             let mut reader = VideoReader::open(source.clone());
             #[cfg(target_os = "macos")]

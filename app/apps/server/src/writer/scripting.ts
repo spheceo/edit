@@ -195,6 +195,8 @@ export async function buildOnce(app: App, data: string, id: string, note: string
     script.kind = kind;
     store.write(dir, script);
   }
+  void prepareForEdit(app, dir, script, job.signal)
+    .catch((error) => diag.warn("writer", `Preparing the scheduled edit: ${diag.messageOf(error)}`));
   // Names for the voices, then the news about the case. Neither is needed to write the script, so neither can stop it.
   if (Object.keys(script.speakers ?? {}).length === 0) {
     job.stage("Naming the speakers");
@@ -601,4 +603,21 @@ export async function reviseCommentary(data: string, dir: string, given: Script,
     chat.add(dir, "editor", answer, done.costUsd);
     return [answer, done.costUsd];
   });
+}
+
+// Use only originals already here. A Writer proxy would give the wrong logo coordinates.
+async function prepareForEdit(app: App, dir: string, script: Script, signal: AbortSignal): Promise<void> {
+  const { waiting } = await import("../writer_auto_edit.ts");
+  const stop = () => signal.aborted || !waiting(app.store.home, script.id)?.start;
+  if (stop()) return;
+  const { partSources } = await import("./parts.ts");
+  const { sharedHere, originalKey } = await import("./handoff.ts");
+  const { localPath } = await import("../cloud_media.ts");
+  const { prepareOriginals } = await import("../clean.ts");
+  const paths = partSources(dir, script).flatMap((part) => {
+    if (!part) return [];
+    const [source, name] = part;
+    return [sharedHere(dir, source)?.path ?? localPath(app.store.cacheDir(), originalKey(source, name))];
+  });
+  await prepareOriginals(paths, stop);
 }

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
-import { cleanProjectMedia, cleanThrough, detectProjectMedia, follow, playedUncleaned } from "../src/clean.ts";
+import { detectFile, prepareOriginals, cleanProjectMedia, cleanThrough, detectProjectMedia, follow, playedUncleaned } from "../src/clean.ts";
 import { chunkProgress, get, keyOf } from "../src/jobs.ts";
 import * as tools from "../src/tools.ts";
 import { buildRouter } from "../src/routes.ts";
@@ -248,4 +248,33 @@ test("footage played past where its clean covered, or cut in from its original s
   expect(playedUncleaned(project)).toEqual(["m"]);
   project.clips.splice(2, 1, clip({ id: "o", track: "v", start: 120, duration: 60, type: "video", media: "m", source_in: 1 }));
   expect(playedUncleaned(project)).toEqual(["m"]);
+});
+
+test("scheduled edits scan only local originals and share in-flight work with the agent", async () => {
+  const f = fixtureHome("prepare-originals");
+  const path = f.dir + "/source.mp4";
+  write(path, "");
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  f.native.cleanDetect = async (file: string) => {
+    seen.push(file);
+    entered.resolve();
+    await release.promise;
+    return { detections: [], width: 64, height: 36, fps: 30, duration: 1 };
+  };
+  try {
+    await prepareOriginals([path], () => true);
+    expect(seen).toEqual([]);
+    const warm = prepareOriginals([path + ".missing", path, path], () => false);
+    await entered.promise;
+    const requested = detectFile(path);
+    release.resolve();
+    await warm;
+    expect((await requested).width).toBe(64);
+    expect(seen).toEqual([path]);
+  } finally {
+    release.resolve();
+    f.cleanup();
+  }
 });

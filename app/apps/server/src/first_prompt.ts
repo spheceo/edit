@@ -59,6 +59,7 @@ export function waitingAll(app: App): { project: string; text: string; at: numbe
     .sort((a, b) => a.at - b.at);
 }
 
+const preparing = new Set<string>();
 let sending = false;
 /** The projects whose message is said to wait for their channel's teaching (once each, not every 5 s). */
 const untaughtSaid = new Set<string>();
@@ -77,6 +78,13 @@ export async function sendReady(app: App): Promise<void> {
         continue;
       }
       const job = app.scripts.get(project);
+      const key = `${app.store.home}:${project}`;
+      if (job?.state !== "voicing") preparing.delete(key);
+      else if (!preparing.has(key)) {
+        preparing.add(key);
+        void import("./clean.ts").then(({ prepareVoicing }) => prepareVoicing(app, live.project))
+          .catch((error) => diag.warn("agent", `Preparing footage: ${diag.messageOf(error)}`));
+      }
       // Still importing, or waiting on the person (a file it couldn't get, a failure): not yet.
       if (job !== null && job.state !== "done") continue;
       if (live.project.script !== undefined && live.project.script !== null && !seams.script.laidOut(live.project)) continue;
@@ -128,6 +136,7 @@ export async function sendReady(app: App): Promise<void> {
 const waits = new Map<string, trace.Span>();
 
 function forget(app: App, project: string): void {
+  preparing.delete(`${app.store.home}:${project}`);
   held.delete(project);
   waits.get(project)?.end("cancelled", "the message went without its turn");
   waits.delete(project);

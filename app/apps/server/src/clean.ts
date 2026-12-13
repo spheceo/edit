@@ -108,6 +108,8 @@ import {
   type CleanSmoothOptions,
 } from "./native/index.ts";
 import { join } from "./paths.ts";
+import * as playing from "./playing.ts";
+import { Semaphore } from "./semaphore.ts";
 import * as progress from "./progress.ts";
 import { clipEnd, fps, mediaOf, reusedMedia } from "./project.ts";
 import { stableStringify } from "./stable.ts";
@@ -404,11 +406,46 @@ export function writeState(sourcePath: string, state: CleanState): void {
 // ---------------------------------------------------------------------------
 // Standalone file operations (shared by `edit clean` CLI and project cleaning)
 
+// Only scheduled edits get a head start. Scan one local original at a time,
+// never apply a mask, and share the actual scan with a foreground request.
+const ahead = new Semaphore(1);
+const scans = new Map<string, Promise<CleanDetectOutput>>();
+
+export async function prepareOriginals(paths: string[], stop: () => boolean): Promise<void> {
+  for (const path of new Set(paths)) {
+    if (stop()) return;
+    try {
+      await ahead.with(async () => {
+        if (stop() || !await Bun.file(path).exists() || !await playing.whenIdle(stop)) return;
+        const key = statePath(path) ?? path;
+        if (readState(path) || scans.has(key)) return;
+        const scan = detectFile(path);
+        scans.set(key, scan);
+        try {
+          await scan;
+        } finally {
+          scans.delete(key);
+        }
+      });
+    } catch (error) {
+      diag.warn("clean", `Preparing an original for the edit: ${diag.messageOf(error)}`);
+    }
+  }
+}
+
+export async function prepareVoicing(app: App, project: Project): Promise<void> {
+  const footage = targetProjectMedia(project);
+  app.media.warmForAgent(footage);
+  await prepareOriginals(footage.map((m) => statePathOf(app, m)), () => app.scripts.get(project.id)?.state !== "voicing");
+}
+
 export async function detectFile(
   path: string,
   opts: { force?: boolean; jobKey?: string; onProgress?: (p: number) => void } = {},
 ): Promise<CleanDetectOutput> {
   if (!opts.force) {
+    const pending = scans.get(statePath(path) ?? path);
+    if (pending) return pending;
     const cached = readState(path);
     if (cached !== null) {
       return {

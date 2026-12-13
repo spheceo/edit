@@ -558,7 +558,7 @@ export class Processor {
 
   /**
    * What only the agent's work needs of a project's footage, started when an
-   * agent first asks for its edit context (get_edit_context), never on opening
+   * agent first asks for edit context or its queued edit starts voicing, never on opening
    * or importing it (kenobi, Nov 17: opening Cops Found 3 Bodies on an M1 began
    * 73 burned-in subtitle reads and 46 censor checks beside a cold play, the load
    * at 16.7 on 8 cores): each video's censored stretches (the light preview's

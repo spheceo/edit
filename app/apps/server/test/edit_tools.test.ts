@@ -820,6 +820,21 @@ test("a bundled sound lands its hit on each time asked, never on A1", async () =
   expect(fs.existsSync(`${fixture!.home}/sfx`)).toBe(true);
 });
 
+test("batch accepts Edit's qualified tool names and still enforces batch restrictions", async () => {
+  const { app, id } = setUp("tools-qualified");
+  const result = await tool(app, "batch", {
+    calls: [
+      { tool: "mcp__edit__add_clip", args: { clip: { type: "text", text: "Hi", start: 0, duration: 30 } } },
+      { tool: "mcp__edit__set_keyframes", args: { clip_id: "$1", param: "opacity", keyframes: [{ frame: 0, value: 0 }] } },
+      { tool: "mcp__edit__export" },
+    ],
+  });
+  expect(result.isError).toBe(true);
+  expect(result.content[1]!.text).toContain("set opacity keyframes on " + projectOf(app, id).clips[0]!.id);
+  expect(result.content[2]!.text).toContain("export can't run in a batch");
+  expect(await refused(app, "batch", { calls: [{ tool: "mcp__other__add_clip" }] })).toContain("unknown tool");
+});
+
 test("a batch runs calls in order, fills in $N, and stops at the first failure", async () => {
   const { app, id } = setUp("tools-batch");
   const result = await tool(app, "batch", {

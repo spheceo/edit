@@ -3410,7 +3410,9 @@ export async function runBatch(app: App, args: Args, scope: string | null, calle
   let failures = 0;
   const ran = new Set<number>();
   const specOf = (index: number) => objectOf(calls[index]);
-  const toolOf = (index: number) => str(specOf(index).tool) ?? "";
+  // Claude may use Edit's full MCP name inside a batch. Normalize before
+  // both scheduling and dispatch so the same restrictions always apply.
+  const toolOf = (index: number) => (str(specOf(index).tool) ?? "").replace(/^mcp__edit__/u, "");
   const runOne = (index: number, refs: (string | null)[]): Promise<Outcome> => {
     const spec = specOf(index);
     const name = toolOf(index);

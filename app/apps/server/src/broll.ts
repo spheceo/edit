@@ -26,7 +26,6 @@ import type { Clip, Media, Probe, Project, VideoClip } from "./model.ts";
 import { drawing, gpuChecked, headlessBinary, headlessCommand, headlessEnv } from "./chrome_devtools.ts";
 import { canonical, fileName, fileStem, isFile, join, withExtension } from "./paths.ts";
 import * as progress from "./progress.ts";
-import { repinPlaceLabels } from "./graphics.ts";
 import { clipMedia, clipOf, fps as fpsOf, freshId, mediaOf } from "./project.ts";
 import * as relay from "./relay.ts";
 import { compareStrings, display, fixed, serdeParse, trim } from "./rust.ts";
@@ -1537,9 +1536,7 @@ async function swapMedia(app: App, projectId: string, first: string, out: string
   const standIn = [canonical(first), canonical(waitOf(first))].find((path) => live?.project.media.some((media) => media.path === path));
   if (live === null || standIn === undefined) return;
   const [, replaced] = await app.store.update(projectId, "agent", (project) => {
-    const media = project.media.find((one) => one.path === standIn);
     if (!replaceMediaPath(project, standIn, outPath, probe)) return false;
-    if (media !== undefined) repinPlaceLabels(project, media.id);
     return true;
   });
   if (replaced) {

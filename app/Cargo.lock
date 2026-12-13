@@ -999,7 +999,6 @@ dependencies = [
 name = "edit-engine"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
  "cc",
  "ebur128",
  "edit-clean",

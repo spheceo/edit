@@ -15,7 +15,6 @@ mod behind;
 pub mod censor;
 pub mod chunks;
 pub mod clean;
-pub mod desktop;
 pub mod excerpts;
 pub mod export;
 #[cfg(not(target_os = "macos"))]

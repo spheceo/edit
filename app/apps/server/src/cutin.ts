@@ -10,8 +10,6 @@ import { clipFrom } from "./clips.ts";
 import * as fs from "node:fs";
 import * as diag from "./diag.ts";
 import * as tools from "./tools.ts";
-import * as commentaryGraphics from "./commentary_graphics.ts";
-import * as screen from "./desktop_screen.ts";
 import * as framing from "./framing.ts";
 import type { Project } from "./model.ts";
 import { addTrack, clipEnd, clipOf, fps as fpsOf, freshId, mediaOf } from "./project.ts";
@@ -426,7 +424,7 @@ export async function openingGlimpseIssues(project: Project, scan: typeof openin
   return out;
 }
 
-export function cover(project: Project, given: Record<string, unknown>, art: screen.Art | null = null): [Record<string, unknown>, string[]] {
+export function cover(project: Project, given: Record<string, unknown>): [Record<string, unknown>, string[]] {
   let args: Args;
   try {
     args = readStruct(ARGS, given) as unknown as Args;
@@ -436,7 +434,8 @@ export function cover(project: Project, given: Record<string, unknown>, art: scr
   }
   if (args.shots.length === 0) throw new Error("give at least one shot");
   args.shots.forEach((shot, index) => {
-    if (shot.media === null && shot.desktop === null) throw new Error(`shot ${index + 1}: media (footage or a picture) or desktop (a Windows screen)`);
+    if (shot.desktop !== null) throw new Error(`shot ${index + 1}: V1 desktop screens are retired; use a V2 coded effect (make_effect) instead`);
+    if (shot.media === null) throw new Error(`shot ${index + 1}: media (footage or a picture)`);
   });
   // One zoom across the whole cut-in, whatever the shots say: a push-in
   // restarting on every shot read as a beat (the team: "zoomed out to zoomed
@@ -536,50 +535,32 @@ export function cover(project: Project, given: Record<string, unknown>, art: scr
   // Which track each shot is on: a new one after each dissolve.
   const onUpper: boolean[] = [];
   args.shots.forEach((_, index) => onUpper.push(index === 0 ? false : extend[index - 1]! > 0 ? !onUpper[index - 1] : onUpper[index - 1]!));
-  // Which shots are Windows screens (a desktop, or a picture in a Photo Viewer on one).
-  // Horror keeps its XP desktop for a video the story is about ("only… occasionally, mainly for showing
-  // YouTube footage"): a picture there is its Animation 5 (horrorPicture), not a Photo Viewer.
-  const horror = project.style === "horror";
-  const isPicture = args.shots.map((shot) => horror && shot.desktop === null && shot.media !== null && mediaOf(project, shot.media)?.kind === "image");
-  const isScreen = args.shots.map((shot, index) => !isPicture[index] && (shot.desktop !== null || (shot.media !== null && mediaOf(project, shot.media)?.kind === "image")));
-  // The B-roll look over the footage shots (never over a desktop, which keeps
-  // its colour): one adjustment per run of footage, fading in and out at every
-  // edge, the cut-in's own too. Its vignette snapped on and off at each cut-in's
+  // The B-roll look over the footage shots: one adjustment fading in and out at
+  // the cut-in's start and end. Its vignette snapped on and off at each cut-in's
   // start and end (Dec 5, #103: 82 vignettes in zegcy and czs45's first edits,
   // the team's "it just abruptly cuts out the vignette" from Oct 21 again).
   let look: string | null = null;
-  // Horror's analog look is Edit's, over the whole video (commentary_look): no second grade per cut-in.
   if (args.look && project.style !== "horror") {
     const track = freeAbove(project, upperTrack, cut.start, cut.end);
     const fade = Math.round(8 * (fps / 30));
-    let index = 0;
-    while (index < spans.length) {
-      if (isScreen[index]) {
-        index++;
-        continue;
-      }
-      let last = index;
-      while (last + 1 < spans.length && !isScreen[last + 1]) last++;
-      const [from, to] = [spans[index]![0], spans[last]![1]];
-      const id = freshId(project, "c");
-      project.clips.push(
-        clipOfFields({
-          id,
-          track,
-          start: from,
-          duration: to - from,
-          color: "blue",
-          name: `${prefix}B-roll look`,
-          type: "adjustment",
-          grade: { exposure: 0, contrast: 0, saturation: -0.6, temperature: 0, vignette: 0.3 },
-          fade_in: Math.min(fade, Math.floor((to - from) / 4)),
-          fade_out: Math.min(fade, Math.floor((to - from) / 4)),
-          opacity: 1,
-        }),
-      );
-      look ??= id;
-      index = last + 1;
-    }
+    const [from, to] = [spans[0]![0], spans[spans.length - 1]![1]];
+    const id = freshId(project, "c");
+    project.clips.push(
+      clipOfFields({
+        id,
+        track,
+        start: from,
+        duration: to - from,
+        color: "blue",
+        name: `${prefix}B-roll look`,
+        type: "adjustment",
+        grade: { exposure: 0, contrast: 0, saturation: -0.6, temperature: 0, vignette: 0.3 },
+        fade_in: Math.min(fade, Math.floor((to - from) / 4)),
+        fade_out: Math.min(fade, Math.floor((to - from) / 4)),
+        opacity: 1,
+      }),
+    );
+    look = id;
   }
   // The footage's zoom at a frame of the cut-in.
   const zoomAt = (frame: number) => pushFrom + ((pushTo - pushFrom) * (frame - cut.start)) / Math.max(cut.end - cut.start - 1, 1);
@@ -588,45 +569,6 @@ export function cover(project: Project, given: Record<string, unknown>, art: scr
   const smooth: string[] = [];
   args.shots.forEach((shot, index) => {
     const [start, end] = spans[index]!;
-    // A Windows screen: the desktop asked for, or a picture in a Photo Viewer
-    // on one (a picture is never bare B-roll). It opens from the footage
-    // before it, zooming out of a Video Player playing on from there.
-    if (isPicture[index]) {
-      placed.push({ name: shot.name ?? `shot ${index + 1}`, picture: horrorPicture(project, shot.media!, start, end, prefix), start: start / fps, end: end / fps });
-      return;
-    }
-    if (isScreen[index]) {
-      const asked = shot.desktop ?? { windows: [{ app: "photo_viewer", media: shot.media, label: shot.label }] };
-      // Read first, so a window the plan got wrong says what's wrong with it (Nov 9).
-      let spec = screen.readSpec(project, asked, start, end, `${prefix}Desktop · `, `shot ${index + 1}: `);
-      if (art === null) throw new Error(`shot ${index + 1}: the desktop's pictures weren't prepared (run it through apply_edit_plan)`);
-      if (asked.open !== false) {
-        // What plays after it: the next shot, else the footage after the cut-in.
-        const after = args.shots[index + 1];
-        const next =
-          after !== undefined && !isScreen[index + 1] && after.media !== null
-            ? { media: after.media, source_in: after.source_in, speed: Math.min(Math.max(after.speed ?? 0.8, 0.05), 20), zoom: (after.scale ?? 1) * zoomAt(end) }
-            : index === args.shots.length - 1
-              ? screen.footageAt(project, end, false, (name) => name.startsWith(prefix))
-              : null;
-        const before = args.shots[index - 1];
-        const previous =
-          index > 0 && before !== undefined && !isScreen[index - 1] && before.media !== null
-            ? {
-                media: before.media,
-                source_in: before.source_in + ((start - spans[index - 1]![0]) / fps) * Math.min(Math.max(before.speed ?? 0.8, 0.05), 20),
-                speed: Math.min(Math.max(before.speed ?? 0.8, 0.05), 20),
-                zoom: (before.scale ?? 1) * zoomAt(start - 1),
-              }
-            : index === 0
-              ? screen.footageBefore(project, start, (name) => name.startsWith(prefix))
-              : null;
-        spec = screen.openFrom(spec, previous, next);
-      }
-      const built = screen.build(project, spec, art);
-      placed.push({ name: shot.name ?? `shot ${index + 1}`, desktop: built, start: start / fps, end: end / fps });
-      return;
-    }
     const media = mediaOf(project, shot.media!);
     if (media === undefined) throw new Error(`shot ${index + 1}: no media ${shot.media}`);
     if (media.kind === "audio") throw new Error(`shot ${index + 1}: ${shot.media} is audio`);
@@ -757,17 +699,4 @@ export function cover(project: Project, given: Record<string, unknown>, art: scr
     voiceover,
   };
   return [report, smooth];
-}
-
-/**
- * Horror's picture shot (its guide's Animation 5: "Images slide up using
- * position keyframes, with Gaussian blur keyframes applied to the movement.
- * Each image has a white outline with a glow effect and a drop shadow").
- */
-function horrorPicture(project: Project, media: string, start: number, end: number, prefix: string): string[] {
-  // The card stands over a blurred, darkened copy of the picture itself (nothing plays under a cut-in's shot).
-  const shown = commentaryGraphics.card(project, { media, start, end, photo: true, backdrop: false });
-  // Named for its cut-in, so covering it again replaces them.
-  for (const id of shown.clips as string[]) { const clip = project.clips.find((c) => c.id === id); if (clip !== undefined) clip.name = `${prefix}${clip.name ?? ""}`; }
-  return shown.clips as string[];
 }

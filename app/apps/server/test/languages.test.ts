@@ -6,7 +6,6 @@ import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
 import { downloadId, inFrame, madeOf, oneLabelEach, onlyAsLong, pathIn, playedTo, shiftFor, spread, titleKey, titleOf, tooWide, wrapped } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
-import { labelRoom } from "../src/desktop_screen.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
 
@@ -236,8 +235,7 @@ test("a picture's label is too wide past its window's room, at the window's zoom
     [saysNow(clips[0]!)!, { text: "(Bezirksstaatsanwalt von Berkshire Timothy Shugrue)" }],
     [saysNow(clips[1]!)!, { text: "(Polizeibehörde von Auburn, Massachusetts, USA)" }],
   ]);
-  expect(labelRoom(922, 1)).toBe(461 - 20 - 28);
-  const room = (clip: Clip) => (clip.id === "da" ? labelRoom(922, 1) : undefined);
+  const room = (clip: Clip) => (clip.id === "da" ? 413 : undefined);
   // 10 px a letter: 51 letters are 510 px, past 413.
   const wide = tooWide(clips, answers, (text) => text.length * 10, room);
   expect([...wide.values()].map((one) => one.clip.id)).toEqual(["da"]);

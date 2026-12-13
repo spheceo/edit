@@ -163,15 +163,6 @@ describe("analysis", () => {
     ).rejects.toThrow("no box to track");
   });
 
-  test("the desktop profile's pictures are drawn once into <home>/graphics", async () => {
-    const files = await native.desktopFiles(960, 540, "Photo Viewer", "Notepad");
-    expect(files.length).toBe(3);
-    for (const file of files) {
-      expect(file.startsWith(join(home, "graphics"))).toBe(true);
-      expect(existsSync(file)).toBe(true);
-    }
-  });
-
   test("censor checks start with nothing read", () => {
     const project = {
       version: 1,

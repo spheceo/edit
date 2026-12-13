@@ -533,15 +533,6 @@ export function createStub(): Stub {
     async seatsScenes() {
       notInStub("seatsScenes");
     },
-    async desktopFiles() {
-      notInStub("desktopFiles");
-    },
-    async desktopWindow() {
-      notInStub("desktopWindow");
-    },
-    desktopWindowOf() {
-      return null;
-    },
     textBlock(text, px, _weight, lineHeight) {
       // No font metrics here: a character-count estimate (Geist's average
       // advance is about half its size), lines × px × line height tall.

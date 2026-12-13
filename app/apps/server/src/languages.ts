@@ -41,14 +41,13 @@ import type { App } from "./app.ts";
 import { voiceOf } from "./channels.ts";
 import * as diag from "./diag.ts";
 import * as notices from "./notices.ts";
-import { FRAME_SCALE, labelRoom, noteRoom } from "./desktop_screen.ts";
 import * as effects from "./effects.ts";
 import { copyFile, ioMessage } from "./files.ts";
 import { importPaths } from "./import.ts";
 import type { Clip, Media, Project } from "./model.ts";
 import { registerTool, text } from "./mcp/registry.ts";
-import { native, type WindowWords } from "./native/index.ts";
-import { fileName, isFile, join } from "./paths.ts";
+import { native } from "./native/index.ts";
+import { isFile, join } from "./paths.ts";
 import { safeName } from "./library.ts";
 import { clipOf, duration, fps as fpsOf, mediaOf } from "./project.ts";
 import { round, trim } from "./rust.ts";
@@ -160,7 +159,6 @@ async function translateNow(app: App, id: string, code: string, signal?: AbortSi
   report.texts = await keep(app, id, code, words);
   await fitted(app, id, code, signal);
   await placed(app, id, code);
-  report.windows = await keep(app, id, code, await diag.timeAsync("languages", `draw desktop windows in ${code}`, () => windows(app, project, code, signal)));
   report.effects = await keep(app, id, code, await diag.timeAsync("languages", `coded effects in ${code}`, () => codedEffects(app, project, code, report.left, signal)));
   report.earlier = await keep(app, id, code, await diag.timeAsync("languages", `earlier videos in ${code}`, () => earlierVideos(app, project, code, report.left, signal, until)));
 
@@ -321,23 +319,9 @@ export function tooWide(clips: Clip[], answers: Map<string, { text: string }>, m
   return wide;
 }
 
-/**
- * Each typed note's room in `project`: its Notepad's wrap, from the window's frame file it's named after ("Cut-in 4 ·
- * Desktop · Notepad note 1" in "Cut-in 4 · Desktop · Notepad"), which is drawn the same width whatever its notes
- * say (Dec 10: guessed from the widest English note, a lone short one, "- Acting Sgt. Justin Winger", was cut to
- * "J. Winger" with room to spare).
- */
-export function roomsIn(project: Project): (clip: TextClip) => number | undefined {
-  const k = Math.min(project.settings.width / 1920, project.settings.height / 1080);
-  const windows = project.clips.filter((clip): clip is Extract<Clip, { type: "video" }> => clip.type === "video" && / · Desktop · [^·]+$/u.test(clip.name ?? ""));
-  return (clip) => {
-    const name = clip.name ?? "";
-    const window = windows.find((one) => (name.startsWith(`${one.name} note`) || name === `${one.name} label`) && one.start < clip.start + clip.duration && clip.start < one.start + one.duration);
-    const drawn = window === undefined ? undefined : native().desktopWindowOf(mediaOf(project, window.media)?.name ?? "");
-    if (drawn === null || drawn === undefined) return undefined;
-    if (name.endsWith(" label")) return labelRoom(drawn.width, k, project.style === "horror" && drawn.kind === "photo_viewer");
-    return drawn.kind === "notepad" ? noteRoom(drawn.width, k) : undefined;
-  };
+/** Note wrap room (V1 desktop windows are retired; returns undefined so notes fall back to the English width). */
+export function roomsIn(_project: Project): (clip: TextClip) => number | undefined {
+  return () => undefined;
 }
 
 /** The speakers' labels kept in `code`, by their English (the most kept, a hand-set one over all). */
@@ -553,64 +537,6 @@ export function inFrame(clip: TextClip, english: number, now: number, shift: num
   if (middle - reach < left - half) return left - half + reach - x;
   if (middle + reach > half - right) return half - right - reach - x;
   return shift;
-}
-
-/** The desktop windows' frames on the timeline not yet drawn in `code`: each window's words translated, its frame drawn with them, as entries by clip id. */
-async function windows(app: App, project: Project, code: string, signal?: AbortSignal): Promise<Map<string, InLanguage>> {
-  const language = project.languages?.[code];
-  const shown: { clip: Clip; media: string; kind: string; width: number; height: number; words: WindowWords }[] = [];
-  for (const clip of project.clips) {
-    if (clip.type !== "video") continue;
-    const media = mediaOf(project, clip.media);
-    if (media === undefined || typeof media.effect === "string" || upToDate(clip, language?.clips[clip.id], media)) continue;
-    const drawn = native().desktopWindowOf(media.name) ?? native().desktopWindowOf(fileName(media.path) ?? "");
-    if (drawn !== null) shown.push({ clip, media: clip.media, ...drawn });
-  }
-  if (shown.length === 0) return new Map();
-  // Each kind's words once: a window says the same in every clip.
-  const kinds = [...new Map(shown.map((one) => [one.kind, one.words])).entries()];
-  const system = [
-    rules(code),
-    "",
-    "Each item is a window on a computer screen shown in the video: its title and its menus.",
-    `Say each as ${languageName(code)} Windows says it, as a viewer would see it on a ${languageName(code)} computer: the menus as that Windows names them (File, Edit, View, Help…), a program's name as its ${languageName(code)} version is called (Notepad, Paint, Internet Explorer), a generic title ("File Viewer", "Photo Viewer", "Video Player") translated plainly.`,
-    "Answer every item by its `n`, with `title` and `menus` (as many menus as it had, in the same order).",
-  ].join("\n");
-  const schema = {
-    type: "object",
-    properties: {
-      items: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, title: { type: "string" }, menus: { type: "array", items: { type: "string" } } }, required: ["n", "title", "menus"] } },
-    },
-    required: ["items"],
-  };
-  const items = kinds.map(([, words], n) => ({ n, title: words.title, menus: words.menus }));
-  const answer = await claude.structured(claude.OPUS, system, schema, JSON.stringify({ items }), signal, `Claude opus translating desktop windows into ${code}`);
-  const said = new Map<string, WindowWords>();
-  for (const item of (answer.items ?? []) as { n?: number; title?: string; menus?: unknown }[]) {
-    const kind = typeof item.n === "number" ? kinds[item.n] : undefined;
-    if (kind === undefined || typeof item.title !== "string" || item.title.trim() === "") continue;
-    const menus = Array.isArray(item.menus) && item.menus.length === kind[1].menus.length && item.menus.every((one) => typeof one === "string") ? (item.menus as string[]) : kind[1].menus;
-    said.set(kind[0], { title: item.title.trim(), menus });
-  }
-  // Drawn at the scale apply_edit_plan drew the English ones (edit_tools.ts's desktop pictures).
-  const { width, height } = project.settings;
-  const scale = Math.min(width / 1920, height / 1080) * FRAME_SCALE;
-  const files = new Map<string, string>();
-  for (const one of shown) {
-    const words = said.get(one.kind);
-    const key = `${one.kind} ${one.width} ${one.height}`;
-    if (words !== undefined && !files.has(key)) files.set(key, await native().desktopWindow(one.kind, one.width, one.height, scale, words));
-  }
-  if (files.size === 0) return new Map();
-  await importPaths(app, project.id, [...new Set(files.values())], false, "agent");
-  const media = app.store.get(project.id)?.project.media ?? [];
-  const entries = new Map<string, InLanguage>();
-  for (const one of shown) {
-    const file = files.get(`${one.kind} ${one.width} ${one.height}`);
-    const made = file === undefined ? undefined : media.find((own) => own.path === file || own.name === fileName(file));
-    if (made !== undefined) entries.set(one.clip.id, { from: one.media, media: made.id });
-  }
-  return entries;
 }
 
 /** How long making a language waits for its effects' English renders, as an export does (routes.ts READY_WAIT_MS). */

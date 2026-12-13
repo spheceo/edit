@@ -12,7 +12,6 @@ import { inLanguage, ORIGINAL } from "@edit/types/languages";
 import { defaultExportPath } from "./export_folder.ts";
 import * as fs from "node:fs";
 import { cleanedInfo } from "./music_removed.ts";
-import type { Measured } from "./graphics.ts";
 
 import type { App } from "./app.ts";
 import * as agentLibrary from "./agent_library.ts";
@@ -29,7 +28,6 @@ import * as commentaryAudit from "./commentary_audit.ts";
 import * as contentAudit from "./content_audit.ts";
 import * as musicAudit from "./music_audit.ts";
 import { unusedNoteLinks } from "./note_links.ts";
-import { FRAME_SCALE, frameKey as screenFrameKey } from "./desktop_screen.ts";
 import * as diag from "./diag.ts";
 import * as houseEffects from "./house_effects.ts";
 import * as librarySounds from "./library_sounds.ts";
@@ -40,7 +38,6 @@ import { footageLabel, unansweredFiles } from "./script.ts";
 import * as editPlan from "./edit_plan.ts";
 import * as footageLevels from "./footage_levels.ts";
 import * as framing from "./framing.ts";
-import * as tools from "./tools.ts";
 import * as clean from "./clean.ts";
 import * as stills from "./stills.ts";
 import * as onscreen from "./onscreen.ts";
@@ -53,7 +50,6 @@ import type { Entry } from "./agent.ts";
 import { personSaid, squash } from "./map_source.ts";
 import { houseMedia, houseMediaSaved, importPaths } from "./import.ts";
 import * as ears from "./ears.ts";
-import * as horrorLook from "./horror_look.ts";
 import * as markers from "./markers.ts";
 import * as takeVoice from "./take_voice.ts";
 import { agentRunning, call, ORIGIN } from "./mcp/index.ts";
@@ -1170,12 +1166,6 @@ async function coverCutIn(call: ToolCall): Promise<Content[]> {
   }
   const [, [report, smooth]] = await app.store.update(projectId, ORIGIN, (project) => {
     const covered = cutin.cover(project, args);
-    // Horror: tall reels over their own blurred copy, as after a plan.
-    horrorLook.fillReels(project);
-    horrorLook.mosaicCensors(project);
-    horrorLook.textOnTop(project);
-    horrorLook.soundEdges(project);
-    horrorLook.groundsWithCards(project);
     // A lesson's shot scale never takes footage past what its source holds, as in a plan (#161: 1.3–2× on soft re-uploads).
     const capped = framing.capZooms(project);
     if (capped.length > 0) (covered[0] as Record<string, unknown>).zoom_capped = capped.map((one) => `${one.clip} ×${one.from} → ×${one.to} (its source's resolution holds no closer)`);
@@ -3765,29 +3755,9 @@ function wordsAtFits(title: Args): boolean {
   );
 }
 
-/**
- * What a map's render measured, read by its file's name from this project's maps folder: a cloud project's map points
- * at its cloud copy once it's up, away from the JSON beside the render (E3, Nov 1: place_label refused a map made here).
- * A slowed copy (`map-<key>-0.78x-….mp4`) is the same map played longer.
- */
-export function mapMeasuredHere(app: App, project: Project, mediaId: string): Measured | null {
-  const media = project.media.find((one) => one.id === mediaId);
-  const named = /^map-(\w+?)(?:-wait)?(?:-first\.jpg|-(\d+(?:\.\d+)?)x-\w+\.mp4|\.mp4)$/u.exec(media?.name ?? "");
-  if (media === undefined || named === null) return null;
-  const maps = join(app.store.uploadsDir(project.id), "maps");
-  for (const file of [`map-${named[1]}.json`, `map-${named[1]}-first.json`]) {
-    try {
-      return { info: serdeParse(fs.readFileSync(join(maps, file), "utf8")), stretch: named[2] !== undefined ? 1 / Number(named[2]) : 1 };
-    } catch {
-      // The next, or none.
-    }
-  }
-  return null;
-}
-
 export async function planAssets(app: App, project: Project, operations: Json[]): Promise<[editPlan.Assets, seams.Made[]]> {
   const needs = editPlan.needs(operations, project);
-  const assets: editPlan.Assets = { shutter: null, mapMeasured: (mediaId) => mapMeasuredHere(app, project, mediaId) };
+  const assets: editPlan.Assets = { shutter: null };
   const made: seams.Made[] = [];
   const home = app.store.home;
   if (needs.shutter) {
@@ -3813,25 +3783,6 @@ export async function planAssets(app: App, project: Project, operations: Json[])
     }
     assets.shutter = { media: mediaId, hit: sound.hit, volume_db: f32(volume) };
   }
-  if (needs.screens !== undefined && needs.screens.length > 0) {
-    const { width, height } = project.settings;
-    const k = Math.min(width / 1920, height / 1080);
-    // Horror's desktop is an XP one (its guide's Animation 1): a drawn hill, the windows of that era.
-    const xp = project.style === "horror";
-    const wallpaper = await diag.timeOnAsync("agent", "desktop: wallpaper", "", async () => (xp ? horrorLook.xpWallpaper(home) : desktopWallpaper(home, width, height)));
-    const frames = await diag.timeOnAsync("agent", "desktop: draw windows", "", () =>
-      Promise.all(needs.screens!.map(([app, w, h]) => native().desktopWindow(app === "file_viewer" || !xp ? app : `xp_${app}`, w, h, k * FRAME_SCALE))),
-    );
-    const [ids, fresh] = await houseMedia(app, project, [wallpaper, ...frames]);
-    made.push(...fresh);
-    const [wall, ...frameIds] = ids;
-    if (wall === undefined || frameIds.length !== frames.length) throw new Error("desktop pictures");
-    const keyed: Record<string, string> = {};
-    needs.screens.forEach(([kind, w, h], index) => {
-      keyed[screenFrameKey(kind, w, h)] = frameIds[index]!;
-    });
-    assets.screen = { wallpaper: wall, frames: keyed };
-  }
   if (needs.ears !== undefined) {
     const sides: Record<string, ears.Side | null> = {};
     for (const [mediaId, spans] of Object.entries(needs.ears)) {
@@ -3841,43 +3792,7 @@ export async function planAssets(app: App, project: Project, operations: Json[])
     }
     assets.sides = sides;
   }
-  const [retro, aged] = await horrorLook.retroScreenshots(app, project, operations as Record<string, unknown>[]);
-  made.push(...(await horrorLook.drawnIcons(app, project, operations as Record<string, unknown>[])));
-  made.push(...(await horrorLook.scrollingPages(app, project, operations as Record<string, unknown>[])));
-  if (aged.length > 0 || Object.keys(retro).length > 0) {
-    assets.retro = retro;
-    made.push(...aged);
-  }
   return [assets, made];
-}
-
-/** The team's Windows wallpaper on their Drive (Oct 20): fetched once, never shipped in the app. */
-const WALLPAPER_DRIVE_ID = "1wIrgBepgL3_kwp-rZbflZCLVupLUixqQ";
-
-/**
- * The Windows screen's wallpaper as a PNG in `<home>/graphics/`: the team's,
- * downloaded from their Drive the first time; when that can't be had, the
- * profile's drawn lookalike.
- */
-async function desktopWallpaper(home: string, width: number, height: number): Promise<string> {
-  const dir = join(home, "graphics");
-  const png = join(dir, `desktop-wallpaper-drive-${WALLPAPER_DRIVE_ID}.png`);
-  if (fs.existsSync(png)) return png;
-  fs.mkdirSync(dir, { recursive: true });
-  const raw = join(dir, `.wallpaper-${process.pid}.download`);
-  try {
-    await tools.run(["curl", "-sfL", "--proto", "=https", "--max-time", "60", "-o", raw, `https://drive.google.com/uc?export=download&id=${WALLPAPER_DRIVE_ID}`]);
-    const partial = join(dir, `.wallpaper-${process.pid}.png`);
-    await tools.run([tools.ffmpeg(), "-v", "error", "-nostdin", "-y", "-i", raw, "-frames:v", "1", partial]);
-    fs.renameSync(partial, png);
-    return png;
-  } catch (error) {
-    diag.warn("agent", `desktop wallpaper from Drive: ${diag.messageOf(error)}; using the drawn one`);
-    const [drawn] = await native().desktopFiles(width, height, "Photo Viewer", "Notepad");
-    return drawn;
-  } finally {
-    fs.rmSync(raw, { force: true });
-  }
 }
 
 // ---------------------------------------------------------------------------

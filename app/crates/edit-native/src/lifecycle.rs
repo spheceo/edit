@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use edit_engine::log::{Level, Sink};
@@ -101,6 +100,7 @@ impl Sink for ToJs {
 #[napi(object, object_to_js = false)]
 pub struct InitOptions {
     /// The data folder (`~/.edit`).
+    #[allow(dead_code)]
     pub home: String,
     /// The media cache (`<home>/cache`).
     pub cache_dir: String,
@@ -110,21 +110,12 @@ pub struct InitOptions {
     pub log: LogFn,
 }
 
-static HOME: OnceLock<PathBuf> = OnceLock::new();
-
-/// The data folder `init` gave.
-pub(crate) fn home() -> Result<PathBuf, String> {
-    HOME.get()
-        .cloned()
-        .ok_or_else(|| "the native engine isn't initialised (call init first)".to_owned())
-}
-
 /// Sets the engine up: FFmpeg, the cache, and where its log lines go. Call
 /// once, before anything else.
 #[napi]
 pub fn init(options: InitOptions) -> napi::Result<()> {
     let InitOptions {
-        home,
+        home: _,
         cache_dir,
         ffmpeg,
         ffprobe,
@@ -135,7 +126,6 @@ pub fn init(options: InitOptions) -> napi::Result<()> {
     edit_engine::log::use_sink(Box::new(ToJs(log)));
     edit_engine::util::use_tools(ffmpeg.into(), ffprobe.into());
     edit_engine::util::use_cache_dir(cache_dir.into());
-    let _ = HOME.set(PathBuf::from(home));
     Ok(())
 }
 

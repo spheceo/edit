@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 
 import { apply, applyWith, audit, BOARD_MARKER, BOARD_SHUTTER, hooks, needs, type Assets } from "../src/edit_plan.ts";
-import { frameKey } from "../src/desktop_screen.ts";
 import { frames } from "../src/markers.ts";
 import type { Project, TextClip, VideoClip } from "../src/model.ts";
 import { native } from "../src/native/index.ts";
@@ -53,25 +52,6 @@ test("a_clip_left_over_another_goes_onto_its_own_track_above", () => {
   expect(order.indexOf(moved.track)).toBe(order.indexOf("v1") + 1);
   expect(p.clips.find((one) => one.id === second)!.track).toBe("v1");
   valid(p);
-});
-
-test("a_pause_holds_the_frame_before_with_its_words_typed_small", () => {
-  const p = project("plan");
-  p.media.push(media({ id: "m1", name: "room", path: "/r.mp4", kind: "video", duration: 600, width: 720, height: 480, has_audio: false }));
-  apply(p, [{ op: "add", clip: { type: "video", track: "v1", start: 0, duration: 300, media: "m1", source_in: 10, transform: { x: 0, y: 0, scale: 1.3, rotation: 0 } } }]);
-  apply(p, [{ op: "pause", start: 120, end: 210, text: "June 2013" }]);
-  const held = p.clips.find((one) => one.name === "Pause") as VideoClip;
-  // The frame before 120 (119): 10 s in + 119 frames at 30 fps.
-  expect(held.source_in).toBeCloseTo(10 + 119 / 30, 3);
-  expect(held.speed).toBe(0.05);
-  // The push-in stops at what the 720×480 source holds (×1.368), not at the uncapped 1.3 × 1.08 (#161).
-  expect(held.keyframes!.scale!.at(-1)!.value).toBeCloseTo(1.368, 3);
-  const words = p.clips.find((one) => one.name === "Pause · words") as TextClip;
-  expect(words.text).toBe("June 2013");
-  expect(words.transform.x).toBeLessThan(0);
-  expect(words.transform.y).toBeGreaterThan(0);
-  valid(p);
-  expect(() => apply(p, [{ op: "pause", start: 400, end: 480 }])).toThrow("no footage on the timeline at frame 399");
 });
 
 test("a_picture_popping_up_without_a_sound_is_flagged", () => {
@@ -172,28 +152,11 @@ test("a_persons_photo_in_cut_in_after_cut_in_is_flagged", () => {
   expect(kinds(p, "face_overused").length).toBe(0);
 });
 
-test("an_interrogation_countdown_runs_from_the_date", () => {
-  // Jones JJ, 20-Year-Old (Oct 31): "It should start from the point where we say the date… and it should say 'interrogation starts in'".
-  const late = project("plan");
-  late.style = "interrogation";
-  late.media.push(footage());
-  apply(late, [
-    { op: "add", clip: { type: "video", track: "v1", media: "m1", source_in: 0, start: 0, duration: 900 } },
-    { op: "date_title", text: "March 16, 2024", place: "Austin, Texas", start: 60, end: 200 },
-    { op: "countdown", start: 450, end: 600 },
-  ]);
-  expect(kinds(late, "countdown_late").length).toBe(1);
-  const right = project("plan");
-  right.style = "interrogation";
-  right.media.push(footage());
-  apply(right, [
-    { op: "add", clip: { type: "video", track: "v1", media: "m1", source_in: 0, start: 0, duration: 900 } },
-    { op: "date_title", text: "March 16, 2024", place: "Austin, Texas", start: 60, end: 200 },
-    { op: "countdown", start: 60, end: 600 },
-  ]);
-  expect(kinds(right, "countdown_late").length).toBe(0);
-  apply(right, [{ op: "countdown", start: 60, end: 600, label: "Interrogation resumes in" }]);
-  expect(kinds(right, "countdown_late").length).toBe(1);
+test("retired_v1_graphics_ops_point_to_v2_effects", () => {
+  const p = project("plan");
+  for (const op of ["desktop", "file_viewer", "date_title", "countdown", "pause", "title_collage", "place_label", "commentary_card"]) {
+    expect(() => apply(p, [{ op }])).toThrow(/retired.*make_effect/);
+  }
 });
 
 test("a_new_picture_after_the_last_page_is_flagged", () => {
@@ -462,149 +425,6 @@ test("an_evidence_board_marks_each_photo_and_lands_a_shutter_on_it", () => {
   expect(needs([{ op: "evidence_board", shutters: false }])).toEqual({ shutter: false });
 });
 
-test("a desktop whose first note is said as it starts opens on its windows, not zooming out of the footage first", () => {
-  // Mom & Teen's notes came up 1–3 s after their words while the camera zoomed out of the player.
-  const p = project("plan");
-  p.media.push(media({ id: "room", name: "room.mp4", path: "/room.mp4", kind: "video", duration: 600, width: 1280, height: 720, has_audio: true }));
-  p.media.push(media({ id: "next", name: "next.mp4", path: "/next.mp4", kind: "video", duration: 600, width: 1280, height: 720, has_audio: true }));
-  p.media.push(media({ id: "wall", name: "wall", path: "/wall.png", kind: "image", duration: 30, width: 1344, height: 752 }));
-  p.clips.push(clip({ id: "foot", track: "v1", start: 0, duration: 300, type: "video", media: "room", source_in: 10 }));
-  p.clips.push(clip({ id: "after", track: "v1", start: 600, duration: 300, type: "video", media: "next", source_in: 50 }));
-  const op = { op: "desktop", start: 300, end: 600, windows: [{ app: "notepad", at: 300, lines: ["Mom lay on the mattress"], line_at: [306] }] };
-  const frames: Record<string, string> = {};
-  needs([op], p).screens!.forEach(([app, w, h], index) => {
-    p.media.push(media({ id: `f${index}`, name: app, path: `/${app}${index}.png`, kind: "image", duration: 30, width: w, height: h }));
-    frames[frameKey(app, w, h)] = `f${index}`;
-  });
-  const result = applyWith(p, [op], { shutter: null, screen: { wallpaper: "wall", frames } }).results[0] as Record<string, unknown>;
-  expect((result.camera as Record<string, unknown>).opens_from_footage).toBe(false);
-  expect(result.lines_at).toEqual([308]);
-  expect(p.clips.some((own) => own.name?.startsWith("Desktop · Video Player") === true)).toBe(false);
-});
-
-test("a_desktop_opens_from_the_footage_types_its_notes_and_ends_back_in_that_player_on_the_next_footage", () => {
-  const p = project("plan");
-  p.media.push(media({ id: "room", name: "room.mp4", path: "/room.mp4", kind: "video", duration: 600, width: 1280, height: 720, has_audio: true }));
-  p.media.push(media({ id: "next", name: "next.mp4", path: "/next.mp4", kind: "video", duration: 600, width: 1280, height: 720, has_audio: true }));
-  p.media.push(media({ id: "mug", name: "mug", path: "/mug.png", kind: "image", duration: 30, width: 634, height: 730 }));
-  p.media.push(media({ id: "wall", name: "wall", path: "/wall.png", kind: "image", duration: 30, width: 1344, height: 752 }));
-  p.clips.push(clip({ id: "foot", track: "v1", start: 0, duration: 300, type: "video", media: "room", source_in: 10 }));
-  p.clips.push(clip({ id: "after", track: "v1", start: 600, duration: 300, type: "video", media: "next", source_in: 50 }));
-  const op = {
-    op: "desktop",
-    start: 300,
-    end: 600,
-    windows: [
-      { app: "photo_viewer", media: "mug", at: 330, label: "actual image" },
-      { app: "notepad", at: 380, lines: ["Charged with murder", "Held without bail"], line_at: [400, 450] },
-    ],
-  };
-  const sizes = needs([op], p).screens!;
-  expect(sizes.map(([app]) => app).sort()).toEqual(["notepad", "photo_viewer", "video_player"]);
-  const frames: Record<string, string> = {};
-  sizes.forEach(([app, w, h], index) => {
-    p.media.push(media({ id: `f${index}`, name: app, path: `/${app}${index}.png`, kind: "image", duration: 30, width: w, height: h }));
-    frames[frameKey(app, w, h)] = `f${index}`;
-  });
-  // The tape before carries an uploader's logo top right (watermarks.ts found it).
-  const logos = { room: [{ text: "Code Blue Cam logo", box: [0.88, 0.02, 0.97, 0.12] as [number, number, number, number] }] };
-  const applied = applyWith(p, [op], { shutter: null, screen: { wallpaper: "wall", frames, marks: logos } });
-  const result = applied.results[0] as Record<string, unknown>;
-  const camera = result.camera as Record<string, unknown>;
-  expect([camera.opens_from_footage, camera.ends_in_footage]).toEqual([true, true]);
-  // It's blurred where the player plays that tape, moving with the camera; the next tape has none.
-  const blurs = p.clips.filter((own) => own.name === "Desktop · Video Player · mark blur");
-  expect(blurs.length).toBe(1);
-  const blur = blurs[0]!;
-  expect(blur.type === "adjustment" && blur.blur?.shape).toBe("rect");
-  expect(blur.type === "adjustment" ? blur.blur?.purpose : undefined).toBe("logo");
-  expect(new Set((blur.keyframes?.["blur.x"] ?? []).map((key) => Math.round(key.value))).size).toBeGreaterThan(2);
-  expect((blur.keyframes?.["blur.width"] ?? []).length).toBeGreaterThan(0);
-  // One Video Player: the footage before (10 s + 300 frames = 20 s), then, while it's off screen, the footage after, ending where it starts (50 s).
-  const before = p.clips.find((own) => own.name === "Desktop · Video Player · room.mp4") as VideoClip;
-  const after = p.clips.find((own) => own.name === "Desktop · Video Player · next.mp4") as VideoClip;
-  expect(Math.round(before.source_in)).toBe(20);
-  expect(Math.abs(after.source_in + ((after.duration / 30) * after.speed) - 50)).toBeLessThan(0.05);
-  expect(after.start + after.duration).toBe(600);
-  // The photo waits for the zoom out of the footage (hurried for it: it's due a second in), then pops in.
-  expect(p.clips.find((own) => own.name === "Desktop · Photo Viewer · mug")!.start).toBeGreaterThanOrEqual(330);
-  expect(p.clips.find((own) => own.name === "Desktop · Photo Viewer · mug")!.start).toBeLessThan(340);
-  expect(result.lines_at).toEqual([400, 450]);
-  // The notes type on, and the windows and lines are marked for their sounds.
-  const notes = p.clips.filter((own) => own.name?.startsWith("Desktop · Notepad note") === true) as TextClip[];
-  expect(notes.map((own) => own.text)).toEqual(["- Charged with murder", "- Held without bail"]);
-  expect(notes[0]!.animation.preset).toBe("typewriter");
-  const marks = (p.markers ?? []).map((marker) => `${marker.name}@${marker.frame}`);
-  expect(marks).toContain("desktop line@450");
-  // No window overlaps another.
-  const windows = result.windows as { centre: [number, number]; width: number }[];
-  expect(windows.length).toBe(3);
-  // One camera over the whole screen: the wallpaper moves with it too (Oct 30), and always covers the frame, its edge never in view (Oct 29).
-  const wall = p.clips.find((own) => own.name === "Desktop · wallpaper")!;
-  expect((wall.keyframes?.x ?? []).length).toBeGreaterThan(1);
-  if (wall.type !== "video") throw new Error("the wallpaper is a picture");
-  const { width: W, height: H } = p.settings;
-  const fitted = Math.min(W / 1344, H / 752);
-  for (let frame = 0; frame < wall.duration; frame += 5) {
-    const at = (key: "x" | "y" | "scale") => sample(wall.keyframes?.[key] ?? [], frame) ?? wall.transform[key];
-    const [halfW, halfH] = [(1344 * fitted * at("scale")) / 2, (752 * fitted * at("scale")) / 2];
-    expect(halfW - Math.abs(at("x"))).toBeGreaterThanOrEqual(W / 2 - 1);
-    expect(halfH - Math.abs(at("y"))).toBeGreaterThanOrEqual(H / 2 - 1);
-  }
-  // The notes stay put in their Notepad on every frame, the camera zooming out of the footage and back into the next
-  // (the team: "the text flies out when we zoom in or out or move around"): never off by a fraction of a pixel.
-  const pad = p.clips.find((own) => own.name === "Desktop · Notepad")!;
-  const at = (own: (typeof p.clips)[number], key: "x" | "y" | "scale", frame: number) => sample(own.keyframes?.[key] ?? [], frame - own.start) ?? (own as TextClip).transform[key];
-  let drift = 0;
-  for (const note of notes) {
-    let first: [number, number] | null = null;
-    for (let frame = note.start; frame < note.start + note.duration; frame++) {
-      const scale = at(pad, "scale", frame);
-      const local: [number, number] = [(at(note, "x", frame) - at(pad, "x", frame)) / scale, (at(note, "y", frame) - at(pad, "y", frame)) / scale];
-      first ??= local;
-      drift = Math.max(drift, Math.hypot(local[0] - first[0], local[1] - first[1]) * scale);
-    }
-  }
-  expect(drift).toBeLessThan(0.1);
-  // Only the keys the camera's curve needs.
-  const keys = p.clips.filter((own) => own.name?.startsWith("Desktop ·") === true).reduce((sum, own) => sum + Object.values(own.keyframes ?? {}).reduce((n, list) => n + list.length, 0), 0);
-  expect(keys).toBeLessThan(900);
-  valid(p);
-  // The same picture twice in one desktop is refused; the old picture graphics are retired.
-  expect(() => applyWith(p, [{ ...op, windows: [op.windows[0], { ...op.windows[0], at: 400 }] }], { shutter: null, screen: { wallpaper: "wall", frames } })).toThrow(/two windows/);
-  expect(() => applyWith(p, [{ op: "desktop_profile", start: 0, duration: 90, media: "mug", lines: ["x"] }], { shutter: null })).toThrow(/retired/);
-});
-
-test("desktop windows named together open at least a second apart", () => {
-  // JJ: "dangerous to have two things appear at the same time when they are across the screen".
-  const p = project("plan");
-  p.media.push(media({ id: "room", name: "room.mp4", path: "/room.mp4", kind: "video", duration: 600, width: 1280, height: 720, has_audio: true }));
-  p.media.push(media({ id: "mug", name: "mug", path: "/mug.png", kind: "image", duration: 30, width: 634, height: 730 }));
-  p.media.push(media({ id: "home", name: "home", path: "/home.png", kind: "image", duration: 30, width: 1200, height: 800 }));
-  p.media.push(media({ id: "wall", name: "wall", path: "/wall.png", kind: "image", duration: 30, width: 1344, height: 752 }));
-  p.clips.push(clip({ id: "foot", track: "v1", start: 0, duration: 300, type: "video", media: "room", source_in: 10 }));
-  const op = {
-    op: "desktop",
-    start: 300,
-    end: 600,
-    windows: [
-      { app: "photo_viewer", media: "mug", at: 310 },
-      { app: "photo_viewer", media: "home", at: 312 },
-      { app: "notepad", at: 315, lines: ["Charged with murder"] },
-    ],
-  };
-  const frames: Record<string, string> = {};
-  needs([op], p).screens!.forEach(([app, w, h], index) => {
-    p.media.push(media({ id: `f${index}`, name: app, path: `/${app}${index}.png`, kind: "image", duration: 30, width: w, height: h }));
-    frames[frameKey(app, w, h)] = `f${index}`;
-  });
-  applyWith(p, [op], { shutter: null, screen: { wallpaper: "wall", frames } });
-  const opens = ["Desktop · Photo Viewer · mug", "Desktop · Photo Viewer · home", "Desktop · Notepad"].map((name) => p.clips.find((own) => own.name === name)!.start);
-  expect(opens[1]! - opens[0]!).toBeGreaterThanOrEqual(30);
-  expect(opens[2]! - opens[1]!).toBeGreaterThanOrEqual(30);
-  valid(p);
-});
-
 test("review_notes_on_screen_are_flagged", () => {
   const p = project("plan");
   apply(p, [
@@ -712,33 +532,6 @@ test("a line subtitled under a second of black is flagged; a fade to black and a
   expect(kinds(p, "line_under_black").map((issue) => [issue.text, issue.start, issue.end])).toEqual([["Stephanie, here's the situation.", 103, 130]]);
 });
 
-test("a_compilation_title_card_frames_its_photos_in_two_rows_around_the_title", () => {
-  const p = project("plan");
-  for (let index = 1; index <= 5; index++) {
-    // Portraits and landscapes alike: each cropped to the same box.
-    const [width, height] = index % 2 === 0 ? [800, 1200] : [1920, 1080];
-    p.media.push(media({ id: `m${index}`, name: "photo", path: `/p${index}.jpg`, kind: "image", duration: 30, width, height }));
-  }
-  apply(p, [{ op: "title_collage", title: "When cocky attorneys taunted judges…", photos: ["m1", "m2", "m3", "m4", "m5"], start: 0, end: 150 }]);
-  const photos = p.clips.filter((clip) => (clip.name ?? "").startsWith("Title card · photo"));
-  expect(photos.length).toBe(5);
-  const ys = photos.map((clip) => (clip.type === "video" ? Math.round(clip.transform.y) : 0));
-  expect(ys.filter((y) => y < 0).length).toBe(3);
-  expect(ys.filter((y) => y > 0).length).toBe(2);
-  for (const clip of photos) {
-    if (clip.type !== "video") continue;
-    expect(clip.frame).toBeTruthy();
-    // Every photo shows the same box: its width at full scale is ~25% of the frame.
-    const own = p.media.find((one) => one.id === clip.media)!;
-    const fit = Math.min(1920 / own.width, 1080 / own.height);
-    const shown = own.width * fit * clip.transform.scale * (1 - clip.crop!.left - clip.crop!.right);
-    expect(Math.abs(shown - 0.245 * 1920)).toBeLessThan(1);
-  }
-  const title = clipNamed(p, "Title card · title");
-  expect(title.type === "text" && title.style.uppercase).toBe(true);
-  expect(() => apply(p, [{ op: "title_collage", title: "When…", photos: ["m1"], start: 0, end: 150 }])).toThrow("2 to 6");
-});
-
 test("unresolved_reference_and_bad_final_state_fail", () => {
   const p = project("plan");
   expect(() => apply(p, [{ op: "delete", select: { ids: [{ $ref: "missing" }] } }])).toThrow(
@@ -825,30 +618,24 @@ test("one_plan_commits_once_and_stale_retry_cannot_duplicate_it", async () => {
 test("the_reference_effects_build_valid_clips", () => {
   const p = project("plan");
   p.media.push(media({ id: "room", name: "room.mp4", path: "/room.mp4", kind: "video", duration: 600, width: 1280, height: 720, has_audio: true }));
-  p.media.push(media({ id: "mug", name: "mug", path: "/mug.png", kind: "image", duration: 30, width: 634, height: 730 }));
   p.clips.push(clip({ id: "foot", track: "v1", start: 0, duration: 900, type: "video", media: "room", source_in: 10 }));
   p.clips.push(clip({ id: "sub", track: "v2", start: 620, duration: 60, type: "text", name: "Subtitle · Caller", text: "We're really concerned about him" }));
-  const viewer = { op: "file_viewer", media: "mug", start: 500, end: 600, x: 300, y: -200, name: "Larry Scott" };
-  const [, w, h] = needs([viewer], p).screens![0]!;
-  p.media.push(media({ id: "fv", name: "fv", path: "/graphics/fv.png", kind: "image", duration: 30, width: w, height: h }));
   const applied = applyWith(
     p,
     [
       { op: "film_look", start: 0, end: 120, tag: "actual photo", soft_edges: true },
       { op: "red_quote", text: "Nobody's seen her", start: 150, end: 260, face: [-200, 100] },
       { op: "annotate", start: 300, end: 450, tag: "actual photo", notes: [{ text: "excess blood", at: 320, point: [0, 50] }, { text: "signs of trauma", at: 360, point: [100, 150] }] },
-      viewer,
       { op: "call", start: 600, end: 720, color: "blue" },
     ],
-    { shutter: null, screen: { wallpaper: "fv", frames: { [frameKey("file_viewer", w, h)]: "fv" } } },
+    { shutter: null },
   );
-  expect(applied.results.length).toBe(5);
+  expect(applied.results.length).toBe(4);
   expect(p.clips.some((own) => own.type === "text" && own.text === "[ACTUAL PHOTO]")).toBe(true);
   // The film look's grain and scan lines survive the clip reader.
   const look = p.clips.find((own) => own.name === "Film look");
   expect(look?.type === "adjustment" && (look.grade.grain ?? 0) > 0 && (look.grade.scanlines ?? 0) > 0).toBe(true);
   expect(p.clips.some((own) => own.type === "text" && own.text === "“Nobody's seen her”")).toBe(true);
-  expect(p.clips.some((own) => own.type === "text" && own.text === "LARRY SCOTT")).toBe(true);
   expect(p.clips.some((own) => own.type === "waveform")).toBe(true);
   expect(p.clips.find((own) => own.id === "sub")!.name).toBe("Call words");
   valid(p);
@@ -944,22 +731,6 @@ test("two pop-ups opening together are flagged; a second apart they aren't", () 
   expect(together.map((issue) => issue.clips)).toEqual([["a", "b"]]);
 });
 
-test("a_tall_file_viewer_stays_on_screen", async () => {
-  // Loop 7's holdout: a portrait photo's window at y -194 ran its title strip ~95 px off the top.
-  const { fileViewerSize } = await import("../src/looks.ts");
-  const p = project("plan");
-  p.media.push(media({ id: "tall", name: "tall", path: "/tall.png", kind: "image", duration: 30, width: 1076, height: 1766 }));
-  const viewer = { op: "file_viewer", media: "tall", start: 0, end: 120, x: 345.6, y: -194.4, width: 0.3, name: "Christian" };
-  const [, w, h] = needs([viewer], p).screens![0]!;
-  p.media.push(media({ id: "fv", name: "fv", path: "/graphics/fv.png", kind: "image", duration: 30, width: w, height: h }));
-  applyWith(p, [viewer], { shutter: null, screen: { wallpaper: "fv", frames: { [frameKey("file_viewer", w, h)]: "fv" } } });
-  const window = p.clips.find((own) => own.name === "File Viewer")!;
-  const size = fileViewerSize(p, p.media[0]!, 0.3);
-  const ys = window.keyframes!.y!.map((key) => key.value);
-  expect(Math.min(...ys) - size.h / 2).toBeGreaterThanOrEqual(-540);
-  expect(Math.max(...ys) + size.h / 2).toBeLessThanOrEqual(540);
-});
-
 test("a_box_blur_over_a_card_sliding_in_moves_with_it_and_stops_at_its_edges", () => {
   // N3on v3: the stream chat's blur sat still while its card slid up and drifted.
   const p = project("plan");
@@ -996,80 +767,6 @@ test("a_box_blur_over_a_card_sliding_in_moves_with_it_and_stops_at_its_edges", (
   const none = apply(still, [{ op: "add", clip: { type: "adjustment", track: "new", start: 0, duration: 120, blur: { radius: 30, x: -250, y: 200, width: 200, height: 200 } } }]);
   expect(none.bound).toEqual([]);
   expect(still.clips.find((one) => one.type === "adjustment")!.parent).toBeUndefined();
-});
-
-test("horror's desktop shows what the story's people saw: a page in Internet Explorer, an email, a chat, a forum and a dialog box", () => {
-  // The horror Doc of Nov 8, Animation 1: "retro Internet Explorer window opening his blog post… slow scroll",
-  // "retro email window (Outlook Express style), new message from 'Jonathan'", "messenger window, typewriter messages
-  // one by one", "retro forum window", "Windows XP dialog box: 'Message blocked'".
-  const p = project("plan");
-  p.style = "horror";
-  p.media.push(media({ id: "page", name: "blog.png", path: "/blog.png", kind: "image", duration: 30, width: 1920, height: 4200 }));
-  p.media.push(media({ id: "scroll", name: "Scroll · page.mp4", path: "/scroll.mp4", kind: "video", duration: 15, width: 1280, height: 800, has_audio: false }));
-  p.media.push(media({ id: "wall", name: "wall", path: "/wall.png", kind: "image", duration: 30, width: 1344, height: 752 }));
-  const op = {
-    op: "desktop",
-    start: 0,
-    end: 900,
-    open: false,
-    windows: [
-      { app: "browser", media: "page", url: "https://note.com/crisp_ibis3548/n/n6157a5766807", at: 0 },
-      { app: "email", at: 120, lines: ["From: Jonathan", "Subject: Modeling gig", "It's actually an adult video."] },
-      { app: "messenger", at: 300, lines: ["Reference: It's true.", "Reference: The videos go overseas."] },
-      { app: "forum", at: 480, lines: ["anon123: found her name"] },
-      { app: "dialog", at: 660, lines: ["Message blocked"] },
-    ],
-  };
-  const sizes = needs([op], p).screens!;
-  expect(sizes.map(([app]) => app).sort()).toEqual(["browser", "dialog", "email", "forum", "messenger"]);
-  const frames: Record<string, string> = {};
-  sizes.forEach(([app, w, h], index) => {
-    p.media.push(media({ id: `f${index}`, name: app, path: `/${app}${index}.png`, kind: "image", duration: 30, width: w, height: h }));
-    frames[frameKey(app, w, h)] = `f${index}`;
-  });
-  const result = applyWith(p, [structuredClone(op)], { shutter: null, screen: { wallpaper: "wall", frames } }).results[0] as Record<string, unknown>;
-  const named = (prefix: string) => p.clips.filter((own) => own.name?.startsWith(`Desktop · ${prefix}`) === true);
-  // The page from its top, cut at the window's bottom; its address in the bar.
-  const page = named("Internet Explorer · blog.png")[0] as VideoClip;
-  expect(page.crop?.top).toBe(0);
-  expect(page.crop?.bottom ?? 0).toBeGreaterThan(0.5);
-  expect((named("Internet Explorer address")[0] as TextClip).text).toBe("https://note.com/crisp_ibis3548/n/n6157a5766807");
-  // The email's header in bold, its words flush (no Notepad dashes), typed on.
-  const email = named("Email line") as TextClip[];
-  expect(email.map((own) => own.text)).toEqual(["From: Jonathan", "Subject: Modeling gig", "It's actually an adult video."]);
-  expect(email.map((own) => own.style.weight)).toEqual([700, 700, 400]);
-  expect(email[0]!.animation.preset).toBe("typewriter");
-  expect((named("Messenger line") as TextClip[]).map((own) => own.text)).toEqual(["Reference: It's true.", "Reference: The videos go overseas."]);
-  expect((named("Forum line")[0] as TextClip).text).toBe("anon123: found her name");
-  expect((named("Dialog line")[0] as TextClip).text).toBe("Message blocked");
-  expect((result.windows as unknown[]).length).toBe(5);
-
-  // A scrolling page (its video made by horror_look.scrollingPages) is paced to the window: 15 s over its 30 s.
-  const q = project("plan");
-  q.style = "horror";
-  q.media.push(...p.media);
-  const scrolling = { op: "desktop", start: 0, end: 900, open: false, windows: [{ app: "browser", media: "scroll", scroll: true, at: 0 }] };
-  const qFrames: Record<string, string> = {};
-  needs([scrolling], q).screens!.forEach(([app, w, h], index) => {
-    q.media.push(media({ id: `g${index}`, name: app, path: `/${app}g${index}.png`, kind: "image", duration: 30, width: w, height: h }));
-    qFrames[frameKey(app, w, h)] = `g${index}`;
-  });
-  applyWith(q, [scrolling], { shutter: null, screen: { wallpaper: "wall", frames: qFrames } });
-  const scrolled = q.clips.find((own) => own.name === "Desktop · Internet Explorer · Scroll · page.mp4") as VideoClip;
-  expect(scrolled.speed).toBeCloseTo(0.5, 2);
-  // A first window a few frames in opens with the desktop: no bare wallpaper flashing (Nov 9, 21:21: at start + 3).
-  const r = project("plan");
-  r.style = "horror";
-  r.media.push(...q.media);
-  applyWith(r, [{ ...scrolling, start: 100, end: 1000, windows: [{ app: "browser", media: "scroll", scroll: true, at: 103 }] }], { shutter: null, screen: { wallpaper: "wall", frames: qFrames } });
-  expect(r.clips.find((own) => own.name === "Desktop · Internet Explorer · Scroll · page.mp4")!.start).toBe(100);
-  // A window the plan got wrong says so, not that the desktop's pictures weren't prepared (its sizes never asked for).
-  const wide = { ...op, windows: [{ app: "forum", at: 0, lines: ["a: b"], width: 0.7 }] };
-  expect(needs([wide], p).screens).toBeUndefined();
-  expect(() => applyWith(project("plan"), [wide], { shutter: null })).toThrow(/width is a share of the frame's width/);
-  // A dialog takes one or two lines; an email at most eight.
-  expect(() => needs([{ ...op, windows: [{ app: "dialog", lines: [] }] }], p)).not.toThrow();
-  expect(() => applyWith(project("plan"), [{ op: "desktop", start: 0, end: 300, windows: [{ app: "dialog", lines: ["a", "b", "c"] }] }], { shutter: null, screen: { wallpaper: "wall", frames } })).toThrow(/1 or 2 lines/);
 });
 
 // Dec 5, #77: every plan packed the whole edit down, so the B-roll the agent had just read on one track was on another

@@ -11,22 +11,17 @@
 //   picture ("mapping out what we see").
 // - `call`: a 911 call or voicemail: a glowing waveform over the picture
 //   darkened, the caller's words under it ("911 call").
-// - `file_viewer`: the references' floating window ("File Viewer", a thin
-//   dark frame) holding a photo or footage over a map or a scene, a name in
-//   monospace on it, popping in and drifting slowly ("Map").
 
 import { clipFrom } from "./clips.ts";
-import { FRAME_SCALE, frameKey } from "./desktop_screen.ts";
 import * as markers from "./markers.ts";
-import type { Media, Project } from "./model.ts";
+import type { Project } from "./model.ts";
 import { native } from "./native/index.ts";
-import { addTrack, clipEnd, fps as fpsOf, freshId, mediaOf, trackOf } from "./project.ts";
+import { addTrack, fps as fpsOf, freshId, trackOf } from "./project.ts";
 import { trim } from "./rust.ts";
 import { SerdeError } from "./serde.ts";
 
 type Args = Record<string, unknown>;
 
-const num = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 const int = (value: unknown): number | null => (typeof value === "number" && Number.isInteger(value) ? value : null);
 const str = (value: unknown): string | null => (typeof value === "string" && trim(value) !== "" ? trim(value) : null);
 
@@ -306,115 +301,4 @@ export function call(project: Project, args: Args): Record<string, unknown> {
     words.push(clip.id);
   });
   return { clips: made, call_words: words };
-}
-
-/** The File Viewer's frame at 1080p: its top strip and border (desktop.rs). */
-const FILE_STRIP = 22;
-const FILE_BORDER = 3;
-
-/** A File Viewer's size on screen (w, h) and its content area, for a picture or footage `media` `width` (share of the frame) wide. */
-export function fileViewerSize(project: Project, media: Media, width: number): { w: number; h: number; content: [number, number] } {
-  const { width: W, height: H } = project.settings;
-  const k = H / 1080;
-  const w = Math.round(width * W);
-  const cw = w - 2 * FILE_BORDER * k;
-  const aspect = Math.min(Math.max(media.width / Math.max(media.height, 1), 0.62), 1.9);
-  const ch = cw / aspect;
-  return { w, h: Math.round(ch + (FILE_STRIP + FILE_BORDER) * k), content: [cw, ch] };
-}
-
-/** The frames file_viewer ops need drawn ([w, h] as drawn). */
-export function fileViewerFrames(project: Project, args: Args): [number, number] | null {
-  const media = typeof args.media === "string" ? mediaOf(project, args.media) : undefined;
-  if (media === undefined) return null;
-  const { w, h } = fileViewerSize(project, media, Math.min(Math.max(num(args.width) ?? 0.28, 0.12), 0.6));
-  return [Math.round(w * FRAME_SCALE), Math.round(h * FRAME_SCALE)];
-}
-
-/**
- * `{"op":"file_viewer","media":"m4","start":F,"end":F,"x":X,"y":Y,"width":0.28,"name":"LARRY SCOTT"}`:
- * the references' floating window over a map or a scene: a photo (or footage
- * from source_in) in a thin dark "File Viewer" frame centred at x, y
- * (project pixels from the centre), `width` a share of the frame, the name
- * in white monospace on its bottom edge; it eases in from a little smaller
- * and drifts slowly upward while it's up, then fades.
- */
-export function fileViewer(project: Project, args: Args, frames: Record<string, string>): Record<string, unknown> {
-  const [start, end] = span(args, "file_viewer", 30);
-  const { width: W, height: H } = project.settings;
-  const k = H / 1080;
-  const media = typeof args.media === "string" ? mediaOf(project, args.media) : undefined;
-  if (media === undefined || media.kind === "audio") throw new Error("file_viewer needs media: a picture or footage");
-  const width = Math.min(Math.max(num(args.width) ?? 0.28, 0.12), 0.6);
-  const { w, h, content } = fileViewerSize(project, media, width);
-  const drawn = [Math.round(w * FRAME_SCALE), Math.round(h * FRAME_SCALE)] as const;
-  const frameMedia = mediaOf(project, frames[frameKey("file_viewer", drawn[0], drawn[1])] ?? "");
-  if (frameMedia === undefined) throw new Error("file_viewer's frame wasn't prepared (run it through apply_edit_plan)");
-  // The whole window stays on screen, its drift up included: a tall portrait
-  // photo at the default height ran its title strip ~95 px off the top (loop
-  // 7's holdout, Christian's File Viewer at 0:12).
-  const margin = 0.03 * H;
-  const keepIn = (at: number, half: number, size: number, low: number) => (half * 2 >= size - 2 * margin ? 0 : Math.min(Math.max(at, -size / 2 + margin + half + low), size / 2 - margin - half));
-  const cx = keepIn(num(args.x) ?? 0.18 * W, w / 2, W, 0);
-  const cy = keepIn(num(args.y) ?? -0.18 * H, h / 2, H, 0.015 * H);
-  const total = end - start;
-  const made: string[] = [];
-  const add = adder(project, made, "file_viewer");
-  const fit = (m: Media) => Math.min(W / Math.max(m.width, 1), H / Math.max(m.height, 1)) * Math.max(m.width, 1);
-  // Easing in from 92% over 16 frames, drifting up 1.5% of the height across it.
-  const keys = (x: number, y: number, scale: number) => {
-    const pop = Math.min(16, total - 1);
-    const rise = 0.015 * H;
-    return {
-      transform: { x: cx + (x - cx) * 0.92, y: cy + (y - cy) * 0.92, scale: scale * 0.92 },
-      keyframes: {
-        x: [{ frame: 0, value: cx + (x - cx) * 0.92, ease: "out" }, { frame: pop, value: x, ease: "linear" }],
-        y: [{ frame: 0, value: cy + (y - cy) * 0.92, ease: "out" }, { frame: pop, value: y, ease: "linear" }, { frame: total - 1, value: y - rise, ease: "linear" }],
-        scale: [{ frame: 0, value: scale * 0.92, ease: "out" }, { frame: pop, value: scale, ease: "linear" }],
-      },
-    };
-  };
-  const common = { start, duration: total, fade_in: 10, fade_out: 8 };
-  add({ type: "video", name: "File Viewer", media: frameMedia.id, source_in: 0, frame: { width: 0, shadow: 0.6 }, ...common, ...keys(cx, cy, w / fit(frameMedia)) });
-  // The picture fills the content area (a little cropped at most).
-  const [cw, ch] = content;
-  const contentY = cy - h / 2 + FILE_STRIP * k + ch / 2;
-  const aspect = media.width / Math.max(media.height, 1);
-  let crop: Args = {};
-  let shownW = cw;
-  if (aspect > cw / ch) {
-    const side = (1 - cw / ch / aspect) / 2;
-    crop = { left: side, right: side };
-    shownW = ch * aspect;
-  } else {
-    const side = (1 - aspect / (cw / ch)) / 2;
-    crop = { top: side, bottom: side };
-  }
-  add({
-    type: "video",
-    name: `File Viewer · ${media.name}`,
-    media: media.id,
-    source_in: media.kind === "video" ? Math.max(num(args.source_in) ?? 0, 0) : 0,
-    crop,
-    ...(media.kind === "image" ? { frame: { width: 0, shadow: 0 } } : {}),
-    ...common,
-    ...keys(cx, contentY, shownW / fit(media)),
-  });
-  const name = str(args.name);
-  if (name !== null) {
-    const size = 24 * k;
-    const [bw, bh] = native().textBlock(name.toUpperCase(), size, 600, 1.2);
-    const nx = cx + cw / 2 - 14 * k - bw / 2;
-    const ny = cy + h / 2 - FILE_BORDER * k - 14 * k - bh / 2;
-    add({
-      type: "text",
-      name: `File Viewer name · ${name}`,
-      text: name.toUpperCase(),
-      ...common,
-      style: { font: "Geist Mono", weight: 600, size, color: [1, 1, 1, 1], align: "left", glow: { enabled: true, color: [0, 0, 0, 1], radius: 14 * k, strength: 0.7 } },
-      ...keys(nx, ny, 1),
-    });
-  }
-  markers.addTimeline(project, start, "desktop window opens", "File Viewer");
-  return { clips: made, until: clipEnd(project.clips.find((clip) => clip.id === made[0])!) };
 }

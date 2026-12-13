@@ -17,7 +17,6 @@ import { styleOf, useChannelsForTests, type Channel } from "../src/channels.ts";
 import { apply, audit, hooks } from "../src/edit_plan.ts";
 import { desktopsSparse, introLong, introWithoutArrest, windowsUnderused } from "../src/edit_tools.ts";
 import { interrogationIssues } from "../src/framing.ts";
-import { fillReels, groundsWithCards, mosaicCensors, soundEdges, textOnTop } from "../src/horror_look.ts";
 import { isEssay, NARRATION, STYLES, type Project, type Style } from "../src/model.ts";
 import { narrationOf } from "../src/script.ts";
 import { styleTerms } from "../src/subtitles.ts";
@@ -90,11 +89,6 @@ const RESTATED: Restated[] = [
   { site: "edit_tools.ts editContext: chapters", file: "edit_tools.ts", text: "...(isEssay(p.style) ? { chapters: commentaryAudit.outline(p) } : {}),", today: (s) => isEssay(s), names: ["essay-checks"] },
   { site: "edit_review.ts narrationInFootage: none", file: "edit_review.ts", text: 'if (isEssay(project.style) || project.style === "shorts") return [];', today: (s) => isEssay(s) || s === "shorts", names: ["essay-checks", "short-form"] },
   // Slice 4.
-  { site: "horror_look.ts fillReels", file: "horror_look.ts", text: 'const fresh = (prefix: string) => freshId(project, prefix);\n  if (project.style !== "horror") return;', today: (s) => s === "horror", names: ["horror-look"] },
-  { site: "horror_look.ts mosaicCensors", file: "horror_look.ts", text: 'export function mosaicCensors(project: Project): void {\n  if (project.style !== "horror") return;', today: (s) => s === "horror", names: ["horror-look"] },
-  { site: "horror_look.ts textOnTop", file: "horror_look.ts", text: 'export function textOnTop(project: Project): void {\n  if (project.style !== "horror") return;', today: (s) => s === "horror", names: ["horror-look"] },
-  { site: "horror_look.ts soundEdges", file: "horror_look.ts", text: 'export function soundEdges(project: Project): void {\n  if (project.style !== "horror") return;', today: (s) => s === "horror", names: ["horror-look"] },
-  { site: "horror_look.ts groundsWithCards", file: "horror_look.ts", text: 'export function groundsWithCards(project: Project): void {\n  if (project.style !== "horror") return;', today: (s) => s === "horror", names: ["horror-look"] },
   // Reached only inside the essay's audit, so on a channel it takes essay-checks too.
   { site: "commentary_audit.ts pacing: horror's checks", file: "commentary_audit.ts", text: 'if (p.style === "horror") {', today: (s) => s === "horror", names: ["horror-look"] },
   { site: "commentary_sources.ts capture_evidence: the page whole", file: "commentary_sources.ts", text: 'const around = app.store.get(projectId)?.project.style === "horror";', today: (s) => s === "horror", names: ["horror-look"] },
@@ -187,52 +181,6 @@ const LIVE: { site: string; name: addons.Name; trips: Probe }[] = [
     // On a wide frame: short_not_vertical comes only from a Short's checks.
     site: "edit_plan.ts audit: a Short's checks", name: "short-form",
     trips: (p) => (audit(p).issues as { kind: string }[]).some((issue) => issue.kind === "short_not_vertical"),
-  },
-  {
-    site: "horror_look.ts fillReels", name: "horror-look",
-    trips: (p) => {
-      p.media.push({ id: "reel", path: "/reel.mp4", name: "reel.mp4", kind: "video", duration: 30, width: 1080, height: 1920, fps: 30, has_audio: false } as Project["media"][number]);
-      p.clips.push({ id: "r", type: "video", track: p.tracks[0]!.id, start: 0, duration: 90, media: "reel", source_in: 0, speed: 1, name: "Reel", transform: { scale: 1, x: 0, y: 0 }, keyframes: {} } as unknown as Project["clips"][number]);
-      const before = p.clips.length;
-      fillReels(p);
-      return p.clips.length > before;
-    },
-  },
-  {
-    site: "horror_look.ts mosaicCensors", name: "horror-look",
-    trips: (p) => {
-      const blur = { radius: 20, width: 200, height: 200 } as { radius: number; width: number; height: number; mosaic?: number };
-      p.clips.push({ id: "b", type: "adjustment", track: p.tracks[1]!.id, start: 0, duration: 30, name: "Censor", blur, keyframes: {} } as unknown as Project["clips"][number]);
-      mosaicCensors(p);
-      return (blur.mosaic ?? 0) > 0;
-    },
-  },
-  {
-    site: "horror_look.ts textOnTop", name: "horror-look",
-    trips: (p) => {
-      p.clips.push({ id: "t", type: "text", track: p.tracks[0]!.id, start: 0, duration: 30, name: "Horror · title", text: "x" } as unknown as Project["clips"][number]);
-      p.clips.push({ id: "v", type: "video", track: p.tracks[1]!.id, start: 0, duration: 30, media: "m", name: "Footage" } as unknown as Project["clips"][number]);
-      const track = p.clips[0]!.track;
-      textOnTop(p);
-      return p.clips[0]!.track !== track;
-    },
-  },
-  {
-    site: "horror_look.ts soundEdges", name: "horror-look",
-    trips: (p) => {
-      const clip = { id: "vo", type: "audio", track: p.tracks[3]!.id, start: 0, duration: 90, media: "n", source_in: 0, speed: 1, volume_db: 0, name: "Voice-over", fade_in: 0, fade_out: 0, keyframes: {} };
-      p.clips.push(clip as unknown as Project["clips"][number]);
-      soundEdges(p);
-      return clip.fade_out > 0;
-    },
-  },
-  {
-    site: "horror_look.ts groundsWithCards", name: "horror-look",
-    trips: (p) => {
-      p.clips.push({ id: "g", type: "video", track: p.tracks[0]!.id, start: 0, duration: 30, media: "m", name: "Horror · card ground" } as unknown as Project["clips"][number]);
-      groundsWithCards(p);
-      return p.clips.length === 0;
-    },
   },
 ];
 

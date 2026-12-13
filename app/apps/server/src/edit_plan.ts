@@ -3,22 +3,16 @@
 // invalid plans save nothing. Its `audit` is the mechanical review the agent
 // gets back instead of rendering for everything.
 
-import * as horrorLook from "./horror_look.ts";
 import { clipFrom, keyframesFrom } from "./clips.ts";
 import * as cutin from "./cutin.ts";
-import * as screen from "./desktop_screen.ts";
-import * as horrorGraphics from "./horror_graphics.ts";
 import * as framing from "./framing.ts";
 import * as vignettes from "./vignettes.ts";
 import * as transitions from "./transitions.ts";
 import { textOffFrame } from "./text_frame.ts";
 import * as looks from "./looks.ts";
 import * as faces from "./faces.ts";
-import * as graphics from "./graphics.ts";
-import * as commentaryGraphics from "./commentary_graphics.ts";
 import * as commentaryAudit from "./commentary_audit.ts";
 import * as shortsAudit from "./shorts.ts";
-import * as intro from "./intro_graphics.ts";
 import * as typing from "./typing_sounds.ts";
 import * as markers from "./markers.ts";
 import type { Clip, Keyframe, Media, Project, SoundChannel } from "./model.ts";
@@ -89,12 +83,6 @@ export interface Applied {
 export interface Assets {
   /** The bundled camera shutter, for evidence boards. */
   shutter: Shutter | null;
-  /** The Windows screen's wallpaper and window frames (desktop ops, cover_cut_in desktop and picture shots). */
-  screen?: screen.Art | null;
-  /** What a map's render measured, by its media (place_label given no track): its JSON is kept by the render's file name, which a cloud copy's path no longer is. */
-  mapMeasured?: (mediaId: string) => graphics.Measured | null;
-  /** Horror: each screenshot's retro copy, by the original's media id (horror_look.ts). */
-  retro?: Record<string, string>;
   /** both_ears: the side each source's sound is on ("both": split between them; null: both carry it already), by media id (ears.ts). */
   sides?: Record<string, "left" | "right" | "both" | null>;
 }
@@ -110,36 +98,14 @@ export interface Shutter {
 /** What a plan's operations need brought in first. */
 export interface Needs {
   shutter: boolean;
-  /** Window frames the Windows screens need drawn ([app, width, height]); the wallpaper with them. */
-  screens?: [screen.AppKind, number, number][];
   /** both_ears without a side: the sources to measure, by media id, and the stretches their clips play ([from, seconds]). */
   ears?: Record<string, [number, number][]>;
 }
 
 export function needs(operations: Json[], project: Project | null = null): Needs {
   const out: Needs = { shutter: false };
-  const sizes: [screen.AppKind, number, number][] = [];
-  const want = (given: Args, open: boolean) => {
-    if (project === null) return;
-    for (const size of screenSizes(project, given, open)) {
-      if (!sizes.some(([app, w, h]) => app === size[0] && w === size[1] && h === size[2])) sizes.push(size);
-    }
-  };
   for (const raw of operations) {
     const operation = objectOf(raw);
-    if (operation.op === "desktop") want(operation, operation.open !== false);
-    if (operation.op === "cover_cut_in" && Array.isArray(operation.shots)) {
-      for (const shot of operation.shots.map(objectOf)) {
-        if (typeof shot.desktop === "object" && shot.desktop !== null) want(objectOf(shot.desktop), objectOf(shot.desktop).open !== false);
-        else if (project !== null && project.style !== "horror" && typeof shot.media === "string" && mediaOf(project, shot.media)?.kind === "image") {
-          want({ windows: [{ app: "photo_viewer", media: shot.media }] }, true);
-        }
-      }
-    }
-    if (operation.op === "file_viewer" && project !== null) {
-      const drawn = looks.fileViewerFrames(project, operation);
-      if (drawn !== null && !sizes.some(([app, w, h]) => app === "file_viewer" && w === drawn[0] && h === drawn[1])) sizes.push(["file_viewer", drawn[0], drawn[1]]);
-    }
     if (operation.op === "evidence_board" && operation.shutters !== false) out.shutter = true;
     if (operation.op === "both_ears" && project !== null && (operation.side === undefined || operation.side === null)) {
       let clips: Clip[] = [];
@@ -156,25 +122,7 @@ export function needs(operations: Json[], project: Project | null = null): Needs
       }
     }
   }
-  if (sizes.length > 0) out.screens = sizes;
   return out;
-}
-
-/**
- * The window frames a desktop asks for (read leniently: a bad window is the
- * op's own error to give), with the opening Video Player's when it opens
- * from the footage before it.
- */
-function screenSizes(project: Project, given: Args, open: boolean): [screen.AppKind, number, number][] {
-  let spec: screen.Spec;
-  try {
-    const windows = (Array.isArray(given.windows) ? given.windows : []).map((window) => ({ ...objectOf(window), at: 1 }));
-    spec = screen.readSpec(project, { ...given, windows }, 1, 1_000_000, "");
-  } catch {
-    return [];
-  }
-  if (open) spec = screen.openFrom(spec, { media: "", source_in: 0, speed: 1, zoom: 1 });
-  return screen.frameSizes(project, spec);
 }
 
 const objectOf = (value: unknown): Args =>
@@ -217,12 +165,6 @@ export function applyWith(project: Project, operations: Json[], assets: Assets):
     }
     results.push(result);
   });
-  // Horror: every tall reel shown full frame stands over its own blurred copy (horror_look.ts).
-  horrorLook.fillReels(project);
-  horrorLook.mosaicCensors(project);
-  horrorLook.textOnTop(project);
-  horrorLook.soundEdges(project);
-  horrorLook.groundsWithCards(project);
   // Text placed or relabelled (a quote, a caption's speaker): one colour per
   // person across the video, as add_subtitles leaves it.
   if (
@@ -501,7 +443,7 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
       return { clips: ids };
     }
     case "cover_cut_in": {
-      const [report, pending] = cutin.cover(project, args, assets.screen ?? null);
+      const [report, pending] = cutin.cover(project, args);
       smooth.push(...pending);
       return report;
     }
@@ -513,22 +455,6 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
       return transition(project, args);
     case "evidence_board":
       return evidenceBoard(project, args, assets.shutter);
-    case "desktop": {
-      const start = int(args.start);
-      if (start === null) throw new Error("desktop needs start (frames)");
-      const end = int(args.end) ?? (int(args.duration) === null ? null : start + int(args.duration)!);
-      if (end === null) throw new Error("desktop needs end or duration (frames)");
-      // Read first: a window the plan got wrong (a width over 0.6, Nov 9) leaves its pictures unprepared, and its
-      // own error is what to say, not "weren't prepared".
-      let spec = screen.readSpec(project, args, start, end, "Desktop · ");
-      if (assets.screen === undefined || assets.screen === null) throw new Error("desktop's pictures weren't prepared (run it through apply_edit_plan)");
-      const skip = (name: string) => name.startsWith("Desktop · ");
-      if (args.open !== false) spec = screen.openFrom(spec, screen.footageBefore(project, start, skip), screen.footageAt(project, end, false, skip));
-      const built = screen.build(project, spec, assets.screen);
-      // Horror's desktop under the guide's "grid-like overlay", as its screenshots are.
-      if (project.style === "horror") horrorLook.desktopLines(project, start, end);
-      return built;
-    }
     case "film_look":
       return looks.filmLook(project, args);
     case "fill_frame":
@@ -552,74 +478,42 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
       return looks.annotate(project, args);
     case "call":
       return looks.call(project, args);
-    case "file_viewer": {
-      if (assets.screen === undefined || assets.screen === null) throw new Error("file_viewer's frame wasn't prepared (run it through apply_edit_plan)");
-      return looks.fileViewer(project, args, assets.screen.frames);
-    }
-    // Retired (the team, Oct 20: "abandon any sort of other way of displaying
-    // images and evidence… lean toward this Windows-style thing"): pictures
-    // go on the Windows screen, evidence on an evidence board.
+    // V1 hardcoded graphics ops — retired in favor of V2 coded effects (make_effect).
+    case "desktop":
+    case "file_viewer":
     case "desktop_profile":
     case "evidence_card":
     case "photo_inset":
     case "map_pin":
     case "split_screen":
-      throw new Error(`${op} is retired: show pictures on the Windows screen (op desktop, or a desktop shot or picture shot in cover_cut_in), evidence on an evidence board`);
     case "date_title":
-      return graphics.dateTitle(project, args);
     case "commentary_text":
-      return commentaryGraphics.text(project, args);
     case "commentary_card":
-      return commentaryGraphics.card(project, args, assets.retro);
     case "commentary_chapter":
-      return commentaryGraphics.chapter(project, args);
     case "commentary_look":
-      return commentaryGraphics.narrationLook(project, args);
     case "commentary_profile":
-      return commentaryGraphics.profile(project, args);
     case "commentary_youtube":
-      return commentaryGraphics.youtube(project, args);
     case "commentary_youtube_list":
-      return commentaryGraphics.youtubeList(project, args);
     case "commentary_player":
-      return commentaryGraphics.player(project, args);
     case "commentary_counter":
-      return commentaryGraphics.counter(project, args);
     case "commentary_location":
-      return commentaryGraphics.location(project, args);
     case "commentary_icon":
-      return commentaryGraphics.icon(project, args);
     case "commentary_slide":
-      return commentaryGraphics.slide(project, args);
     case "commentary_label":
-      return commentaryGraphics.label(project, args);
     case "commentary_bumper":
-      return commentaryGraphics.bumper(project, args);
     case "commentary_punch":
-      return commentaryGraphics.punch(project, args);
     case "commentary_leak":
-      return commentaryGraphics.leak(project, args);
     case "commentary_lens":
-      if (project.style !== "horror") throw new Error("commentary_lens is horror's (its guide's CC Lens)");
-      return horrorGraphics.lens(project, args);
     case "intro_captions":
-      return intro.introCaptions(project, args);
     case "countdown":
-      return intro.countdown(project, args);
     case "fast_forward":
-      return intro.fastForward(project, args);
     case "pause":
-      return intro.pause(project, args);
     case "disclaimer":
-      return intro.disclaimer(project, args);
     case "text_slam":
-      return intro.textSlam(project, args);
     case "timeline_bar":
-      return intro.timelineBar(project, args);
     case "title_collage":
-      return graphics.titleCollage(project, args);
     case "place_label":
-      return graphics.placeLabel(project, args, assets.mapMeasured);
+      throw new Error(`${op} is retired: V1 hardcoded graphics were removed in favor of V2 coded effects (use make_effect)`);
     case "markers":
       return markers.edit(project, args);
     case "both_ears":
@@ -630,7 +524,7 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
         throw new Error(`unknown op ${op}: it's a transition, {"op": "transition", "kind": "${op}", "at": <frame>}`);
       }
       throw new Error(
-        `unknown op ${op}; use add, update, delete, keyframes, cover_cut_in, desktop, file_viewer, film_look, fill_frame, blur_bars, ease_vignettes, red_quote, annotate, call, transition, evidence_board, evidence_card, date_title, place_label, title_collage, desktop_profile, intro_captions, photo_inset, countdown, map_pin, split_screen, fast_forward, disclaimer, text_slam, timeline_bar, markers, both_ears, tidy_tracks`,
+        `unknown op ${op}; use add, update, delete, keyframes, cover_cut_in, film_look, fill_frame, blur_bars, ease_vignettes, red_quote, annotate, call, transition, evidence_board, markers, both_ears, tidy_tracks`,
       );
   }
 }
@@ -1933,9 +1827,6 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
     }
     if (copies.length > 0) issues.push({ kind: "stacked_copies", clips: copies.slice(0, 12), count: copies.length, fix: "delete these: each is an exact copy of a clip already there at the same frames" });
   }
-  // A found photo or still as plain B-roll (letterboxed, often): pictures go
-  // on screen only inside a designed graphic (an evidence card or board).
-  issues.push(...graphics.bareStills(project));
   // Footage or a photo with black bars round it.
   issues.push(...framing.letterboxedIssues(project));
   // Footage scaled closer than its resolution holds (#67).
@@ -1947,8 +1838,6 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
     const moved = seams.subtitles.movedSubtitles(project);
     if (moved.length > 0) issues.push({ kind: "subtitle_moved", count: moved.length, clips: moved.slice(0, 12), fix: "place_subtitles puts them all back at the bottom middle (the rest of the video's subtitles never move)" });
   }
-  // The date in a box or glowing: it's white with a drop shadow only.
-  issues.push(...graphics.dateDrift(project));
   // A subtitle or intro caption on someone's face (faces found so far).
   issues.push(...(hooks.textOnFaces(project) as Record<string, unknown>[]));
   // A window or inset over a face.

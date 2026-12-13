@@ -301,87 +301,22 @@ pub async fn seats_scenes(gray: Buffer) -> napi::Result<Scenes> {
     .await
 }
 
-/// The desktop profile's pictures for a `width` × `height` frame, drawn into
-/// `<home>/graphics/` if missing: [wallpaper, photo viewer, notepad].
-#[napi(ts_return_type = "Promise<[string, string, string]>")]
-pub async fn desktop_files(
-    width: u32,
-    height: u32,
-    photo_title: String,
-    notepad_title: String,
-) -> napi::Result<Vec<String>> {
-    crate::blocking("drawing the desktop", move || {
-        let home = crate::lifecycle::home()?;
-        let files =
-            edit_engine::desktop::files(&home, width, height, &photo_title, &notepad_title)?;
-        Ok(files
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect())
-    })
-    .await
-}
-
-/// The words a desktop window's frame is drawn with: its title and menus.
-#[napi(object)]
-pub struct WindowWords {
-    pub title: String,
-    pub menus: Vec<String>,
-}
-
-/// A frame `desktop_window` drew, from its file name: its kind, size and the words it says.
-#[napi(object)]
-pub struct DrawnWindow {
-    pub kind: String,
-    pub width: u32,
-    pub height: u32,
-    pub words: WindowWords,
-}
-
-/// A desktop window's frame (`kind`: photo_viewer, notepad or video_player)
-/// `width` × `height` pixels at scale `scale`, drawn into `<home>/graphics/`
-/// if missing: its path. `words`: its title and menus in another language.
-#[napi]
-pub async fn desktop_window(
-    kind: String,
-    width: u32,
-    height: u32,
-    scale: f64,
-    words: Option<WindowWords>,
-) -> napi::Result<String> {
-    crate::blocking("drawing a desktop window", move || {
-        let home = crate::lifecycle::home()?;
-        let words = words.map(|words| edit_engine::desktop::Words {
-            title: words.title,
-            menus: words.menus,
-        });
-        let path =
-            edit_engine::desktop::window_file(&home, &kind, width, height, scale, words.as_ref())?;
-        Ok(path.to_string_lossy().into_owned())
-    })
-    .await
-}
-
-/// What a desktop window's frame file (`name`, as `desktop_window` named it) is, or null for any other file.
-#[napi]
-pub fn desktop_window_of(name: String) -> Option<DrawnWindow> {
-    let (kind, width, height) = edit_engine::desktop::window_of(&name)?;
-    let words = edit_engine::desktop::window_words(&kind)?;
-    Some(DrawnWindow {
-        kind,
-        width,
-        height,
-        words: WindowWords {
-            title: words.title,
-            menus: words.menus,
-        },
+fn bundled_fonts() -> &'static edit_render::text::FontBook {
+    static BOOK: std::sync::OnceLock<edit_render::text::FontBook> = std::sync::OnceLock::new();
+    BOOK.get_or_init(|| {
+        let mut book = edit_render::text::FontBook::default();
+        for (family, weight, file) in edit_render::text::BUNDLED_FONTS {
+            if let Some(bytes) = edit_render::text::bundled_font_bytes(file) {
+                let _ = book.add(family, *weight, bytes);
+            }
+        }
+        book
     })
 }
 
 /// The laid-out size [width, height] of `text` in Geist (or `family`) at `px`,
-/// as the renderer lays it out (the desktop profile's Notepad lines);
-/// `tracking`, `max_width` and `family` as a text clip's style has them (a
-/// translation's words).
+/// as the renderer lays it out; `tracking`, `max_width` and `family` as a text
+/// clip's style has them (used for measuring translated captions/titles).
 #[napi(ts_return_type = "[number, number]")]
 pub fn text_block(
     text: String,
@@ -393,16 +328,29 @@ pub fn text_block(
     family: Option<String>,
 ) -> napi::Result<Vec<f64>> {
     crate::sync("measuring text", || {
+        static STILL: std::sync::OnceLock<edit_core::TextAnimation> = std::sync::OnceLock::new();
         let weight = u16::try_from(weight).map_err(|_| format!("weight {weight} is too big"))?;
-        let (width, height) = edit_engine::desktop::text_block_wrapped(
-            &text,
-            family.as_deref().unwrap_or("Geist"),
-            px,
+        let mut cache = edit_render::text::GlyphCache::default();
+        let spec = edit_render::text::TextSpec {
+            text: &text,
+            align: edit_core::TextAlign::Left,
+            family: family.as_deref().unwrap_or("Geist"),
             weight,
-            line_height,
-            tracking.unwrap_or(0.0),
-            max_width,
-        );
+            px: px as f32,
+            color: edit_core::Rgba([1.0; 4]),
+            tracking: tracking.unwrap_or(0.0) as f32,
+            line_height: line_height as f32,
+            animation: STILL.get_or_init(edit_core::TextAnimation::default),
+            local_frame: 0.0,
+            shown_glyphs: None,
+            pad: 2.0,
+            max_width: max_width.map(|width| width as f32),
+            label: None,
+        };
+        let (width, height) = edit_render::text::rasterize(bundled_fonts(), &mut cache, &spec)
+            .map_or((0.0, 0.0), |image| {
+                (f64::from(image.block[0]), f64::from(image.block[1]))
+            });
         Ok(vec![width, height])
     })
 }

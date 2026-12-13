@@ -12,7 +12,6 @@ import * as addons from "../src/addons.ts";
 import { issues as essayIssues } from "../src/commentary_audit.ts";
 import { hooks } from "../src/edit_plan.ts";
 import { windowsUnderused } from "../src/edit_tools.ts";
-import { fillReels } from "../src/horror_look.ts";
 import type { Project } from "../src/model.ts";
 import { issues as shortIssues } from "../src/shorts.ts";
 import * as agentLibrary from "../src/agent_library.ts";
@@ -109,14 +108,6 @@ describe("horror (the Analog horror add-on)", () => {
     p.media.push(media({ id: "m-dip", name: "v1-dip", kind: "video", path: "/v1-dip.mp4", duration: 2, width: 1920, height: 1080, effect: "v1-dip", effect_key: "k" }));
     p.clips.push(clip({ id: "d1", type: "video", media: "m-dip", track: "v2", start: 720, duration: 40, source_in: 0 }), clip({ id: "d2", type: "video", media: "m-dip", track: "v2", start: 850, duration: 40, source_in: 0 }));
     expect(found(p, "horror_repeated_clip")).toEqual([]);
-  });
-
-  test("a channel's Short: its graphics are tall and no reel to put over a blurred copy", () => {
-    const p = channelProject("ch-horror", 10, TALL);
-    place(p, "card", "v1-picture-card", "v2", 0, 120);
-    const before = JSON.stringify(p.clips);
-    fillReels(p);
-    expect(JSON.stringify(p.clips)).toBe(before);
   });
 });
 

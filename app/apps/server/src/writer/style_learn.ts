@@ -46,7 +46,7 @@ import * as youtubeResearch from "../youtube_research.ts";
 import * as youtubeWords from "../youtube_words.ts";
 import * as chat from "./chat.ts";
 import * as claude from "./claude.ts";
-import * as commentary from "./commentary.ts";
+import { fetchSource } from "./fetch_source.ts";
 import * as finder from "./finder.ts";
 import { checkStopped, type Job, type Outcome } from "./jobs.ts";
 import * as links from "./links.ts";
@@ -561,7 +561,7 @@ async function readAll(home: string, references: readonly Reference[], job: Job)
             reads[at + offset] = read;
             cost += spent;
           } else if (reference.kind === "page") {
-            const [name, text] = await commentary.fetchSource(reference.url);
+            const [name, text] = await fetchSource(reference.url);
             if (text.trim().length < 200) throw new Error("there's next to nothing on it");
             const [kept, cut] = upTo(text.trim(), MOST_PASTED);
             if (cut) missed.push(`"${name}" is longer than ${MOST_PASTED.toLocaleString("en-US")} characters: only its start was learned from.`);

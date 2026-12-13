@@ -14,7 +14,6 @@ import { join } from "../paths.ts";
 import { BUILD } from "../version.ts";
 import { isCutIn } from "./blocks.ts";
 import * as chat from "./chat.ts";
-import { draftWords } from "./paragraphs.ts";
 import { partLinks } from "./parts.ts";
 
 /** Script mode's data folder in Edit's home. */
@@ -197,7 +196,7 @@ export function summary(script: Script, dir?: string): Summary {
     ...(script.firstBuild ? { firstBuild: true } : {}),
     ...(script.builtAt !== undefined ? { builtAt: script.builtAt } : {}),
     ...(script.status === "error" && script.stuckOn === BUILD ? { retryHelps: false as const } : {}),
-    draftWords: script.commentary?.draft ? draftWords(script.commentary.draft) : 0,
+    draftWords: 0,
     compilation: script.compilation ?? false,
     // Said either way once the folder's read (null: its last run finished), so the cloud's row shows it was looked at.
     ...(dir === undefined ? {} : { runFailed: failed }),

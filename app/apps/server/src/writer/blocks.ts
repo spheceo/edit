@@ -5,12 +5,10 @@
 // section headings and its paragraphs. Offsets are UTF-16 units, as the
 // review page counts them.
 
-import type { Clip, Draft, Paragraph, Part, Script } from "@edit/types/writer";
+import type { Clip, Part, Script } from "@edit/types/writer";
 
 import { splitWhitespace } from "../rust.ts";
-import { citeLine, liveMarks, noteLines, paragraphText, WORDS_PER_MINUTE } from "./paragraphs.ts";
-
-export { paragraphText };
+import { WORDS_PER_MINUTE } from "./paragraphs.ts";
 
 export interface Popup {
   who: string;
@@ -85,7 +83,6 @@ export function editLines(notes: Iterable<string>): string[] {
 const CONTEXT_WORDS = 25;
 
 export function blocksOf(script: Script): Block[] {
-  if (script.commentary) return script.commentary.draft ? commentaryBlocks(script.commentary.draft) : [];
   return footageBlocks(script);
 }
 
@@ -166,84 +163,6 @@ function footageBlocks(script: Script): Block[] {
   });
 }
 
-function commentaryBlocks(draft: Draft): Block[] {
-  const out: Block[] = [];
-  // The team's layout (and the Doc's): the first section's heading, the montage line under it, then its paragraphs.
-  let montage: Block | null =
-    draft.open.length === 0
-      ? null
-      : {
-          id: "open",
-          kind: "montage",
-          text: draft.open.map(citeLine).join("\n"),
-          durationMs: draft.open.reduce((sum, cite) => sum + Math.max(0, cite.endMs - cite.startMs), 0),
-        };
-  const takeMontage = () => {
-    if (montage !== null) out.push(montage);
-    montage = null;
-  };
-  if (draft.sections.every((section) => section.paragraphs.length === 0)) takeMontage();
-  for (const section of draft.sections) {
-    const first = section.paragraphs[0];
-    if (first !== undefined) {
-      out.push({ id: `${first.id ?? ""}:heading`, kind: "heading", text: section.heading });
-      takeMontage();
-    }
-    for (const paragraph of section.paragraphs) {
-      const words = paragraph.pieces.flatMap((piece) => (piece.kind === "say" ? [piece.text] : [])).join(" ");
-      const clips = paragraph.pieces.reduce((sum, piece) => sum + (piece.kind === "clip" ? Math.max(0, piece.endMs - piece.startMs) : 0), 0);
-      const read = readMs(words);
-      const editNotes = editorLines(paragraph.note === undefined ? [] : [paragraph.note]);
-      const editMarks = marksOf(paragraph);
-      out.push({
-        id: paragraph.id ?? "",
-        kind: "paragraph",
-        text: paragraphText(paragraph),
-        readMs: read,
-        durationMs: read + clips,
-        ...(editNotes.length ? { editNotes } : {}),
-        ...(editMarks.length ? { editMarks } : {}),
-      });
-    }
-  }
-  return out;
-}
-
-/** Where in a paragraph's block text each of its marked notes is (its lines are `editNotes` in order). */
-export function marksOf(paragraph: Paragraph): EditMark[] {
-  const lines = noteLines(paragraph);
-  const spans = pieceSpans(paragraph);
-  return liveMarks(paragraph).flatMap(([mark, [piece, start, end]]): EditMark[] => {
-    const one = paragraph.pieces[piece];
-    if (one?.kind !== "say") return [];
-    const note = lines.indexOf(mark.line.trim());
-    if (note < 0) return [];
-    const at = spans[piece]![0];
-    const popup = mark.quote
-      ? {
-          who: mark.quote.who,
-          words: mark.quote.said.quote.trim(),
-          video: mark.quote.said.video,
-          ...(mark.quote.said.link ? { link: mark.quote.said.link } : {}),
-          startMs: mark.quote.said.startMs,
-          endMs: mark.quote.said.endMs,
-        }
-      : undefined;
-    return [{ note, start: at + start, end: at + end, quote: one.text.slice(start, end), ...(popup ? { popup } : {}) }];
-  });
-}
-
-/** A paragraph's pieces with their spans in its block text (each on its own line). */
-export function pieceSpans(paragraph: Paragraph): [number, number][] {
-  let at = 0;
-  return paragraph.pieces.map((piece) => {
-    const length = (piece.kind === "say" ? piece.text : citeLine(piece)).length;
-    const span: [number, number] = [at, at + length];
-    at += length + 1;
-    return span;
-  });
-}
-
 /** A place in the script to jump to, for the review page's outline rail. */
 export interface Mark {
   blockId: string;
@@ -252,18 +171,9 @@ export interface Mark {
   kind: string;
 }
 
-/** Where the script's parts begin: a commentary's sections; a footage script's opening, each case or recording, its ending. */
+/** Where the script's parts begin: opening, each case or recording, ending. */
 export function outline(script: Script, blocks: Block[]): Mark[] {
   const mark = (blockId: string, title: string, kind: string): Mark => ({ blockId, title, kind });
-  if (script.commentary) {
-    const headed = blocks.some((block) => block.kind === "heading");
-    return blocks.flatMap((block) => {
-      // The montage belongs to the first section, under its heading, as in the Doc.
-      if (block.kind === "montage" && !headed) return [mark(block.id, "Montage", "section")];
-      if (block.kind === "heading") return [mark(block.id, block.text, "section")];
-      return [];
-    });
-  }
   const out: Mark[] = [];
   const first = script.clips[0];
   if (first !== undefined) out.push(mark(first.id, "Opening", "section"));

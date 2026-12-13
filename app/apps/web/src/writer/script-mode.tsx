@@ -4,7 +4,6 @@ import { ConfirmHost } from "./confirm";
 import { Loader } from "../components/Logo";
 import { ProjectPreparation } from "../components/ProjectPreparation";
 import { closeScriptLock, getProgress, getScript, message, openScriptLock, takeOverScript } from "./api";
-import { CommentaryEditor } from "./commentary-view";
 import { Editor } from "./editor";
 import { Icon, startToastTimer } from "./ui";
 import { LitStyle } from "./comments";
@@ -249,8 +248,6 @@ export function ScriptMode() {
           acceptScript(fresh);
           setPrepared(scriptId);
         }} />
-      ) : opened?.commentary ? (
-        <CommentaryEditor key={opened.id} script={opened} onChange={setOpen} onBack={home} />
       ) : opened ? (
         <Editor key={opened.id} script={opened} onChange={setOpen} onBack={home} />
       ) : (

@@ -1,4 +1,4 @@
-import type { Adding, BuildStatus, ChatTurn, DocComment, DocFile, Choice, Draft, Feedback, Finds, Focus, LearnStep, Lesson, Pacing, Kind, Research, ReviewApproval, ReviewBlock, ReviewNote, ImportProgress, Role, Script, Snapshot, Summary, Version, VideoCheck, Footage, TrelloCard } from "./types";
+import type { BuildStatus, ChatTurn, DocComment, DocFile, Choice, Focus, Kind, Research, ReviewApproval, ReviewBlock, ReviewNote, ImportProgress, Script, Snapshot, Summary, Version, VideoCheck, Footage, TrelloCard } from "./types";
 import type { CutSource } from "@edit/types/script_cut";
 import { byPerson } from "../lib/api";
 import { kindOf, postFile, type Accept, type ChatFile, type Uploader } from "../lib/chatFiles";
@@ -110,17 +110,6 @@ export const uploadsOf = (files: readonly ChatFile[]): string[] => files.flatMap
 export const importReuses = (id: string, urls: string[] = []) =>
   http<BuildStatus>(`/api/writer/scripts/${id}/reuses`, json({ urls }));
 
-/** Searches YouTube for the clips a commentary brief needs; followed as a build is. */
-export const findClips = (id: string) =>
-  http<BuildStatus>(`/api/writer/scripts/${id}/finds`, json({}));
-
-export const getFinds = (id: string) =>
-  http<Finds | null>(`/api/writer/scripts/${id}/finds`);
-
-/** Starts the feedback over from the notes on the script's review page. */
-export const pullFeedback = (id: string) =>
-  http<Feedback>(`/api/writer/scripts/${id}/feedback`, json({}));
-
 /** What a note from Writer says beyond its text: the words it's on, its intent, a suggestion's new words. */
 export type NoteDetails = { anchor?: { kind: "text"; blockId: string; start: number; end: number; quote: string }; intent?: string; replacement?: string };
 
@@ -153,31 +142,6 @@ export const scriptAudit = (id: string) =>
 /** Deletes a note left from Writer (never a reviewer's), with its replies. */
 export const deleteReviewNote = (id: string, noteId: string) =>
   http<void>(`/api/writer/scripts/${id}/review/notes/${noteId}`, { method: "DELETE" });
-
-export const getFeedback = (id: string) =>
-  http<Feedback | null>(`/api/writer/scripts/${id}/feedback`);
-
-export const setFeedbackItem = (id: string, item: string, change: { skip?: boolean; note?: string }) =>
-  http<Feedback>(`/api/writer/scripts/${id}/feedback/items/${item}`, { ...json(change), method: "PUT" });
-
-/** Saves the lesson, and says what in it still points at the script. */
-export const setLesson = (id: string, lesson: string) =>
-  http<{ feedback: Feedback; leaks: string[] }>(`/api/writer/scripts/${id}/feedback/lesson`, { ...json({ lesson }), method: "PUT" });
-
-export const startLearning = (id: string, step: LearnStep) =>
-  http<BuildStatus>(`/api/writer/scripts/${id}/feedback/steps`, json(step));
-
-export const keepLesson = (id: string) =>
-  http<Lesson[]>(`/api/writer/scripts/${id}/feedback/keep`, json({}));
-
-export const getLessons = () => (http<Lesson[]>("/api/writer/lessons"));
-
-export const forgetLesson = (lesson: string) =>
-  http<Lesson[]>(`/api/writer/lessons/${lesson}`, { method: "DELETE" });
-
-/** The frames the clip search looked at for one clip. */
-export const framesUrl = (id: string, frames: string) =>
-  `/api/writer/scripts/${id}/finds/frames/${frames.split("/").pop()}`;
 
 /** The script's conversation with the editor. */
 /** The producer's answer to Claude asking to start over: accepted, the built script goes (the transcript and research stay). */
@@ -227,24 +191,6 @@ export const buildStatus = (id: string) =>
 /** A commentary project, its links read in as sources (the first is the brief); `channel`: a channel's (Edit V2, Nov 21). */
 export const createCommentary = (title: string, links: string[], channel?: string) =>
   http<Script>("/api/writer/scripts/commentary", json({ title, links, ...byPerson(), ...(channel ? { channel } : {}) }));
-
-export const addSource = (id: string, adding: Adding, role: Role) =>
-  http<Script>(`/api/writer/scripts/${id}/sources`, json({ adding, role }));
-
-export const setPacing = (id: string, pacing: Pacing) =>
-  http<Script>(`/api/writer/scripts/${id}/pacing`, { ...json({ pacing }), method: "PUT" });
-
-export const updateSource = (id: string, source: string, change: { role?: Role; title?: string }) =>
-  http<Script>(`/api/writer/scripts/${id}/sources/${source}`, { ...json(change), method: "PUT" });
-
-export const removeSource = (id: string, source: string) =>
-  http<Script>(`/api/writer/scripts/${id}/sources/${source}`, { method: "DELETE" });
-
-export const sourceText = (id: string, source: string) =>
-  http<string>(`/api/writer/scripts/${id}/sources/${source}`);
-
-export const saveDraft = (id: string, revision: number, draft: Draft) =>
-  http<Script>(`/api/writer/scripts/${id}/draft`, { ...json({ revision, draft }), method: "PUT" });
 
 /** A new Google Doc from the script (a Word file in base64), as Repack exports. */
 export const exportDoc = (id: string, draft: boolean, docx: string) =>

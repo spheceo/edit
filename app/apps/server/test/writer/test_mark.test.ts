@@ -9,7 +9,6 @@ import { join } from "node:path";
 
 import type { Script } from "@edit/types/writer";
 
-import * as commentary from "../../src/writer/commentary.ts";
 import * as store from "../../src/writer/store.ts";
 
 const ID = "5c2f2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
@@ -48,15 +47,4 @@ test("only a script this computer has is marked; a real one never gets a file", 
   store.writeTest(dir, false);
   expect(fs.existsSync(join(dir, store.TEST_FILE))).toBe(false);
   expect(() => store.writeTest(store.scriptDir(data, "9b1f2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"), true)).toThrow("isn't on this computer");
-});
-
-test("a commentary is a test script unless a person started it", async () => {
-  const data = fs.mkdtempSync(join(os.tmpdir(), "edit-test-mark-"));
-  const trial = await commentary.create(data, "Skills check", [], undefined, { test: true, channel: "drinsanity" });
-  const real = await commentary.create(data, "Real Crimes Behind Adult Videos", [], undefined);
-  expect(store.readTest(store.scriptDir(data, trial.id)).test).toBe(true);
-  // The channel it was made for goes with it.
-  expect(trial.channel).toBe("drinsanity");
-  expect(real.channel).toBeUndefined();
-  expect(store.readTest(store.scriptDir(data, real.id)).test).toBe(false);
 });

@@ -18,12 +18,10 @@
 import type { Script } from "@edit/types/writer";
 
 import * as diag from "../diag.ts";
-import { blocksOf, changed, editNote, marksOf, noteAnchor, pieceSpans, wordSpans, type Block, type Range, type Side } from "./blocks.ts";
+import { blocksOf, changed, editNote, noteAnchor, wordSpans, type Block, type Range, type Side } from "./blocks.ts";
 import * as chat from "./chat.ts";
-import * as commentary from "./commentary.ts";
 import { checkClips } from "./edits.ts";
 import * as jobs from "./jobs.ts";
-import { noteLines } from "./paragraphs.ts";
 import * as reviews from "./reviews.ts";
 import { apply, type Edit } from "./revise.ts";
 import { peaksOf, reviseWith } from "./scripting.ts";
@@ -390,31 +388,10 @@ function short(given: string): string {
 /** Whether the script's cut, spelling or text changed (a revision is counted even when Claude made no edit). */
 const differs = (before: Script, after: Script): boolean => JSON.stringify([before.clips, before.corrections ?? {}, before.commentary?.draft ?? null]) !== JSON.stringify([after.clips, after.corrections ?? {}, after.commentary?.draft ?? null]);
 
-/** Where notes for the editor changed (an "edit:" note added): a commentary note's words when it's on some, else the whole block. */
+/** Where notes for the editor changed (an "edit:" note added). */
 function noted(before: Script, after: Script): Range[] {
-  const old = before.commentary?.draft;
-  const fresh = after.commentary?.draft;
   const found = blocksOf(after);
   const whole = (id: string): Range[] => found.filter((block) => block.id === id).map((block) => ({ blockId: id, start: 0, end: block.text.length }));
-  if (old && fresh) {
-    const out: Range[] = [];
-    for (const paragraph of fresh.sections.flatMap((section) => section.paragraphs)) {
-      const kept = old.sections.flatMap((section) => section.paragraphs).find((other) => other.id === paragraph.id);
-      if (kept === undefined) continue;
-      const had = noteLines(kept);
-      const now = noteLines(paragraph);
-      const added = now.flatMap((line, index) => (had.includes(line) ? [] : [index]));
-      if (added.length === 0 && now.length === had.length) continue;
-      const marks = marksOf(paragraph);
-      if (added.length === 0) out.push(...whole(paragraph.id!));
-      for (const index of added) {
-        const mark = marks.find((one) => one.note === index);
-        if (mark) out.push({ blockId: paragraph.id!, start: mark.start, end: mark.end });
-        else out.push(...whole(paragraph.id!));
-      }
-    }
-    return out.filter((range, at) => at === 0 || JSON.stringify(range) !== JSON.stringify(out[at - 1]));
-  }
   const notesOf = (script: Script) => new Map(script.clips.map((clip) => [clip.id, (clip.notes ?? []).map((one) => one.text).join("\n")]));
   const kept = notesOf(before);
   return [...notesOf(after)].filter(([id, text]) => kept.has(id) && kept.get(id) !== text).flatMap(([id]) => whole(id));
@@ -488,23 +465,8 @@ function closeGap(text: string): string {
   return out.trim();
 }
 
-/** The narration a suggestion may edit (a commentary paragraph's piece, a heading, a cut-in): read it and write it back, with the offset it starts at. */
-function narrationAt(out: Script, block: string, start: number, end: number): { text: string; from: number; set: (text: string) => void } | null {
-  const draft = out.commentary?.draft;
-  if (draft) {
-    if (block.endsWith(":heading")) {
-      const first = block.slice(0, -":heading".length);
-      const section = draft.sections.find((one) => one.paragraphs[0]?.id === first);
-      return section ? { text: section.heading, from: 0, set: (text) => (section.heading = text) } : null;
-    }
-    const paragraph = draft.sections.flatMap((section) => section.paragraphs).find((one) => one.id === block);
-    if (!paragraph) return null;
-    const spans = pieceSpans(paragraph);
-    const index = spans.findIndex(([from, to]) => start >= from && end <= to);
-    const piece = paragraph.pieces[index];
-    if (index < 0 || piece?.kind !== "say") return null;
-    return { text: piece.text, from: spans[index]![0], set: (text) => (piece.text = text) };
-  }
+/** The narration a suggestion may edit (a cut-in): read it and write it back, with the offset it starts at. */
+function narrationAt(out: Script, block: string, _start: number, _end: number): { text: string; from: number; set: (text: string) => void } | null {
   const clip = out.clips.find((one) => one.id === block && one.kind === "cut-in");
   return clip ? { text: clip.narration ?? "", from: 0, set: (text) => (clip.narration = text) } : null;
 }
@@ -651,14 +613,6 @@ export function editorNote(script: Script, note: reviews.Note): [Script, string]
   const block = typeof anchor?.blockId === "string" ? anchor.blockId : null;
   if (block === null) return null;
   const out = structuredClone(script);
-  if (out.commentary?.draft) {
-    const id = block.replace(/:heading$/, "");
-    const paragraph = out.commentary.draft.sections.flatMap((section) => section.paragraphs).find((one) => one.id === id);
-    if (!paragraph) return null;
-    // On the words the reviewer chose, as the page shows the note.
-    commentary.addNote(paragraph, text, typeof anchor?.quote === "string" ? anchor.quote : "");
-    return [out, `Added for the editor: "${text}".`];
-  }
   // On the item it's about, a cut-in's narration too, on the reviewer's words: the editor does it there.
   const clip = out.clips.find((one) => one.id === block);
   if (clip === undefined) return null;

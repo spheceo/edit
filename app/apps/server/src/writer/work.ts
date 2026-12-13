@@ -11,15 +11,12 @@ import type { App } from "../app.ts";
 import * as diag from "../diag.ts";
 import * as durable from "../jobs.ts";
 import * as archive from "./archive.ts";
-import * as feedback from "./feedback.ts";
 import * as fixing from "./fixing.ts";
 import * as finder from "./finder.ts";
-import * as footage from "./footage.ts";
 import * as imports from "./imports.ts";
 import * as jobs from "./jobs.ts";
 import * as links from "./links.ts";
 import * as reuse from "./reuse.ts";
-import * as scout from "./scout.ts";
 import * as scripting from "./scripting.ts";
 import * as store from "./store.ts";
 import * as styleLearn from "./style_learn.ts";
@@ -40,10 +37,6 @@ export function runFor(app: App, id: string, work: jobs.Work): (job: jobs.Job) =
       return (job) => styleLearn.learn(app, data, id, work, job);
     case "reuse":
       return (job) => reuse.importReused(app, data, id, work.urls, job);
-    case "find":
-      return (job) => scout.find(app, data, id, job);
-    case "learn":
-      return (job) => feedback.run(data, id, work.step, job);
     case "review":
       return (job) => fixing.run(data, id, work.notes, job);
     case "restore":
@@ -54,17 +47,15 @@ export function runFor(app: App, id: string, work: jobs.Work): (job: jobs.Job) =
       return (job) => scripting.exactOnce(app, data, id, job);
     case "transcribe":
       return (job) => imports.complete(app, data, id, job);
+    default:
+      throw new Error(`retired job kind: ${(work as { kind: string }).kind}`);
   }
 }
 
-/** Jobs that only bring footage or words back: nothing of a commentary's clips changes. */
-const ONLY_FOOTAGE: readonly jobs.Work["kind"][] = ["restore", "speakers", "transcribe"];
-
-/** Starts `work` on script `id` as a job (refused while one runs); a commentary's clip footage comes down after it. */
+/** Starts `work` on script `id` as a job (refused while one runs). */
 export function begin(app: App, id: string, title: string, work: jobs.Work, starting: jobs.Starting = {}): BuildStatus {
   const data = store.dataDir(app.store.home);
-  const after = ONLY_FOOTAGE.includes(work.kind) ? undefined : () => void footage.now(app, data, id);
-  return jobs.start(data, id, title, work, runFor(app, id, work), after, starting);
+  return jobs.start(data, id, title, work, runFor(app, id, work), undefined, starting);
 }
 
 /**

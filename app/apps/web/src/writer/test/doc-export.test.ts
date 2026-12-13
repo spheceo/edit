@@ -1,8 +1,7 @@
 import { expect, test } from "vitest";
 import "./matchers";
-import { at, blurSpans, boundary, commentaryContent, footageContent, scriptText } from "../doc-export";
-import { scriptDocx } from "../docx";
-import type { Draft, Script } from "../types";
+import { at, blurSpans, boundary, footageContent, scriptText } from "../doc-export";
+import type { Script } from "../types";
 
 const words = [
   { id: "w0", text: "Did", startMs: 1_000, endMs: 1_200, speaker: "A" },
@@ -121,39 +120,6 @@ test("censors what the channel censors, only in commentary", () => {
   expect(blurSpans("He nearly died.", true)).toEqual([[10, 14]]);
 });
 
-test("exports the commentary script with short cues and editor comments", () => {
-  const draft: Draft = {
-    open: [],
-    sections: [
-      {
-        heading: "Intro",
-        paragraphs: [
-          {
-            pieces: [
-              { kind: "say", text: "Watch this…" },
-              { kind: "clip", source: "S2", video: "Exams (uncut)", link: "https://youtu.be/x", startMs: 6_000, endMs: 19_000, quote: "Exams are like judgment day", verify: "Check the voice" },
-            ],
-            note: "Show both versions.",
-          },
-        ],
-      },
-    ],
-    checks: ["Confirm the date."],
-    report: "",
-    writtenAt: 0,
-  };
-  const content = commentaryContent("Title", draft, []);
-  expect(content.text).toStartWith("Intro\nWatch this… (0:06-0:19)\n");
-  expect(content.text).not.toContain("Checks before recording:");
-  expect(content.text).not.toContain(" · Exams (uncut)");
-  const texts = content.notes.map((note) => note.text);
-  expect(texts).toContain("Exams (uncut)\n“Exams are like judgment day”\nVerify: Check the voice");
-  expect(texts).toContain("For editor: Show both versions.");
-  const bytes = scriptDocx(content, "GeniusScriptwriter10", new Date(0).toISOString());
-  expect(bytes[0]).toBe(0x50);
-  expect(bytes[1]).toBe(0x4b);
-});
-
 test("puts the producer's comments on a timestamp into the Doc there", () => {
   const noted = {
     ...script,
@@ -217,35 +183,4 @@ test("a reused case's footage opens the video linked to its own video, never lis
   expect(content.text).toContain("Assets:\n-\tFootage 1\n-\tFootage 2\n\n");
   expect(content.text).toContain("(0:05‑0:08)");
   expect(content.styles.filter((style) => style.url).map((style) => style.url)).toContain(`${old}?t=5`);
-});
-
-test("a commentary note sits on the words it's about, and a quote pop-up goes to Edit as an edit: note", () => {
-  const said = { source: "S1", video: "Stream", startMs: 130_000, endMs: 134_000, quote: "I want a Lambo." };
-  const draft: Draft = {
-    open: [],
-    sections: [
-      {
-        heading: "Intro",
-        paragraphs: [
-          {
-            pieces: [{ kind: "say", text: "  He wanted a car. He said it himself: I want a Lambo. Then he went quiet." }],
-            note: "Show: the dealership photo.\nQuote pop-up (typewriter): “I want a Lambo.” (Him, Stream 2:10-2:14)\nTense music from here.",
-            marks: [
-              { line: "Show: the dealership photo.", on: "He wanted a car." },
-              { line: "Quote pop-up (typewriter): “I want a Lambo.” (Him, Stream 2:10-2:14)", on: "I want a Lambo.", quote: { who: "Him", said } },
-            ],
-          },
-        ],
-      },
-    ],
-    checks: [],
-    report: "",
-    writtenAt: 0,
-  };
-  const content = commentaryContent("Title", draft, []);
-  const notes = content.notes.map((note) => [content.text.slice(note.start - 1, note.end - 1), note.text]);
-  expect(notes).toContainEqual(["He wanted a car.", "For editor: Show: the dealership photo."]);
-  expect(notes).toContainEqual(["I want a Lambo.", "edit: Quote pop-up (typewriter): “I want a Lambo.” (Him, Stream 2:10-2:14)"]);
-  // The line on no words stays on the paragraph's first words.
-  expect(notes.find(([, text]) => text.includes("Tense music"))?.[1]).toBe("For editor: Tense music from here.");
 });

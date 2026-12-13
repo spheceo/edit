@@ -15,7 +15,7 @@ import { isFile, join } from "../paths.ts";
 import { videoId } from "../youtube.ts";
 import * as chat from "./chat.ts";
 import * as claude from "./claude.ts";
-import { fetchSource } from "./commentary.ts";
+import { fetchSource } from "./fetch_source.ts";
 import * as drive from "./drive.ts";
 import { fetchVideo, readTurns } from "./imports.ts";
 import { checkStopped, type Job, type Outcome } from "./jobs.ts";

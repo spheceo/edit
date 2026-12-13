@@ -61,13 +61,11 @@ beforeEach(() => {
   fs.rmSync(store.dataDir(home), { recursive: true, force: true });
 });
 
-test("a preview on this Mac is answered with its file and what's in it, a commentary's clip footage and a script's own file too", async () => {
+test("a preview on this Mac is answered with its file and what's in it, and a script's own file too", async () => {
   const dir = script(ID);
   fs.copyFileSync(clip, store.proxyPath(dir));
-  fs.mkdirSync(join(dir, "footage"));
-  fs.copyFileSync(clip, join(dir, "footage", "yt-abc-0.mp4"));
   fs.copyFileSync(clip, join(dir, "found (1).mp4"));
-  const srcs = [proxyOf(ID), `/api/writer/scripts/${ID}/footage/yt-abc-0.mp4`, `/api/writer/scripts/${ID}/files/${encodeURIComponent("found (1).mp4")}`];
+  const srcs = [proxyOf(ID), `/api/writer/scripts/${ID}/files/${encodeURIComponent("found (1).mp4")}`];
   const answer = await windowSources(app, srcs, () => true);
   expect(answer.coming).toEqual([]);
   expect(answer.cache).toBe(join(home, "cache"));
@@ -76,8 +74,7 @@ test("a preview on this Mac is answered with its file and what's in it, a commen
   expect(proxy).toMatchObject({ path: store.proxyPath(dir), width: 320, height: 180, fps: 30, sound: true });
   expect(proxy.durationMs).toBeGreaterThan(1_900);
   expect(proxy.durationMs).toBeLessThan(2_200);
-  expect(answer.sources[srcs[1]!]!.path).toBe(join(dir, "footage", "yt-abc-0.mp4"));
-  expect(answer.sources[srcs[2]!]!.path).toBe(join(dir, "found (1).mp4"));
+  expect(answer.sources[srcs[1]!]!.path).toBe(join(dir, "found (1).mp4"));
 });
 
 test("a preview only in the cloud is answered at once with this server's stream of it, so the window plays it from the first picture; it comes down behind the ask when there's room, once, and its file is answered when it's here", async () => {

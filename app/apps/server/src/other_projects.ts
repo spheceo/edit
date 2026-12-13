@@ -19,7 +19,6 @@ import type { Store } from "./store.ts";
 import * as can from "./writer/can.ts";
 import * as writerChat from "./writer/chat.ts";
 import * as claude from "./writer/claude.ts";
-import { planWithIds } from "./writer/commentary.ts";
 import { ASKED as REVIEW_FIX } from "./writer/fixing.ts";
 import { formatOfScript } from "./writer/plan.ts";
 import { current } from "./writer/revise.ts";
@@ -243,13 +242,8 @@ function chatText(exchanges: Exchange[], agent: string, most: number): string {
   return `What the person asked for in its chat, oldest first, each with the answer it got:\n\n${parts.reverse().join("\n\n")}`;
 }
 
-/** The script as it stands: a footage script's timeline, or a commentary's plan. */
+/** The script as it stands. */
 function scriptText(script: Script, most: number): string {
-  if (script.commentary !== undefined) {
-    const draft = script.commentary.draft;
-    if (!draft) return "Nothing is written in it yet.";
-    return `THE SCRIPT, as a plan\n${JSON.stringify(planWithIds(draft), null, 2)}`;
-  }
   if (script.clips.length === 0) return "Nothing is laid out in it yet.";
   // Every word of each clip, which moments were kept being as much the style as the narration; too long for that,
   // each clip's first and last words; and still too long, its times alone, so every cut-in, clip and note still comes.

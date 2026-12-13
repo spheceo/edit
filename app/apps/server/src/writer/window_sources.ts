@@ -30,7 +30,6 @@ import * as diag from "../diag.ts";
 import { native } from "../native/index.ts";
 import { isFile, join } from "../paths.ts";
 import * as cloud from "./cloud.ts";
-import * as footage from "./footage.ts";
 import * as storage from "./storage.ts";
 import * as store from "./store.ts";
 
@@ -91,16 +90,12 @@ function fileOf(data: string, src: string): { id: string; path: string; preview:
   } catch {
     return null;
   }
-  const found = /^\/api\/writer\/scripts\/([^/]+)\/(proxy|files\/[^/]+|footage\/[^/]+)$/u.exec(path);
+  const found = /^\/api\/writer\/scripts\/([^/]+)\/(proxy|files\/[^/]+)$/u.exec(path);
   if (found === null || !store.idOk(found[1]!)) return null;
   const [id, rest] = [found[1]!, found[2]!];
   const dir = store.scriptDir(data, id);
   if (rest === "proxy") return { id, path: store.proxyPath(dir), preview: true };
   const name = rest.slice(rest.indexOf("/") + 1);
-  if (rest.startsWith("footage/")) {
-    const clip = footage.file(dir, name);
-    return clip === null ? null : { id, path: clip, preview: false };
-  }
   return /^[\w .()-]+$/u.test(name) && !name.startsWith(".") ? { id, path: join(dir, name), preview: false } : null;
 }
 

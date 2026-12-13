@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 
 import * as addons from "../addons.ts";
 import * as channels from "../channels.ts";
-import type { Adding, BuildStatus, Choice, Clip, Draft, Focus, Kind, LearnStep, Pacing, Role, Script } from "@edit/types/writer";
+import type { BuildStatus, Choice, Clip, Focus, Kind, Script } from "@edit/types/writer";
 
 import type { App } from "../app.ts";
 import * as diag from "../diag.ts";
@@ -14,7 +14,6 @@ import { ApiError, bad, json, notFound } from "../http/errors.ts";
 import { serveFile } from "../http/files.ts";
 import { readJson, type RouteContext, type Router } from "../http/router.ts";
 import { isFile, join } from "../paths.ts";
-import { creator } from "../accounts.ts";
 import * as projectCloud from "../cloud.ts";
 import { CHOOSE, destination, linkedChannel, MOVED, READY } from "../prepare_channel.ts";
 import { validId } from "../store.ts";
@@ -24,28 +23,22 @@ import * as can from "./can.ts";
 import * as chat from "./chat.ts";
 import * as cloud from "./cloud.ts";
 import * as locks from "./locks.ts";
-import * as commentary from "./commentary.ts";
 import { blocksOf } from "./blocks.ts";
 import * as activity from "./activity.ts";
 import * as archive from "./archive.ts";
 import * as docs from "./docs.ts";
 import * as edits from "./edits.ts";
-import * as feedback from "./feedback.ts";
-import { lessons } from "./lessons.ts";
 import { projectFor } from "../writer_handoff.ts";
 import * as autoEdit from "../writer_auto_edit.ts";
-import * as footage from "./footage.ts";
 import * as imports from "./imports.ts";
 import * as jobs from "./jobs.ts";
 import * as finder from "./finder.ts";
 import * as links from "./links.ts";
 import * as reuse from "./reuse.ts";
 import * as reviews from "./reviews.ts";
-import * as scout from "./scout.ts";
 import { pageCount } from "./pages.ts";
 import { audit } from "./plan.ts";
 import * as scripting from "./scripting.ts";
-import { readText } from "./sources.ts";
 import * as store from "./store.ts";
 import * as styleLearn from "./style_learn.ts";
 import * as missing from "./missing.ts";
@@ -165,10 +158,7 @@ function footageOf(data: string, script: Script, text: string, files: unknown): 
   return { urls, ...(attached.length > 0 ? { files: attached } : {}) };
 }
 
-/** Refused while Claude works on the script: `what` says what waits. */
-function notWhileWriting(scriptId: string, what = "Claude is still working on this script."): void {
-  if (jobs.running(scriptId)) throw bad(what);
-}
+/** Refused while Claude works on the script. */
 
 async function prepareScript(context: Context) {
   const { app } = context;
@@ -537,113 +527,6 @@ export function routes(router: Router<App>): void {
         return docs.docComments(dataOf(context.app), id(context), context.params.doc ?? "");
       }),
     )
-    // Finding a commentary's clips on YouTube from its brief.
-    .post("/api/writer/scripts/{id}/finds", (context) =>
-      answer(() => {
-        const script = readFor(dataOf(context.app), id(context));
-        if (!script.commentary) throw new Error("Clips are found for a commentary script.");
-        if (!script.commentary.sources.some((source) => source.role === "brief")) throw new Error("Add the producer's brief first: the search starts from it.");
-        return startJob(context.app, id(context), { kind: "find" });
-      }),
-    )
-    .get("/api/writer/scripts/{id}/finds", (context) =>
-      answer(() => {
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        return scout.load(store.scriptDir(data, id(context)));
-      }),
-    )
-    .get("/api/writer/scripts/{id}/finds/frames/{name}", (context) => {
-      const data = dataOf(context.app);
-      checkFor(data, id(context));
-      const name = context.params.name ?? "";
-      if (!/^frames-\d+\.jpg$/.test(name)) throw notFound("No such frames.");
-      const path = join(store.scriptDir(data, id(context)), "finds", "frames", name);
-      if (!isFile(path)) throw notFound("No such frames.");
-      return serveFile(context.request, path);
-    })
-    // Teaching commentary builds from a review's notes: pull them, test a lesson in rounds, keep it.
-    .post("/api/writer/scripts/{id}/feedback", (context) =>
-      answer(async () => {
-        can.require(can.LESSONS);
-        checkFor(dataOf(context.app), id(context));
-        notWhileWriting(id(context));
-        return feedback.pull(dataOf(context.app), id(context));
-      }),
-    )
-    .get("/api/writer/scripts/{id}/feedback", (context) =>
-      answer(() => {
-        can.require(can.LESSONS);
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        return feedback.load(store.scriptDir(data, id(context)));
-      }),
-    )
-    .put("/api/writer/scripts/{id}/feedback/items/{item}", async (context) => {
-      const given = await body<{ skip?: boolean; note?: string }>(context);
-      return answer(() => {
-        can.require(can.LESSONS);
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        notWhileWriting(id(context));
-        return feedback.setItem(store.scriptDir(data, id(context)), context.params.item ?? "", given.skip ?? null, given.note ?? null);
-      });
-    })
-    .put("/api/writer/scripts/{id}/feedback/lesson", async (context) => {
-      const given = await body<{ lesson?: string }>(context);
-      return answer(() => {
-        can.require(can.LESSONS);
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        notWhileWriting(id(context));
-        const [saved, leaks] = feedback.setLesson(store.scriptDir(data, id(context)), String(given.lesson ?? ""));
-        return { feedback: saved, leaks };
-      });
-    })
-    .post("/api/writer/scripts/{id}/feedback/steps", async (context) => {
-      const step = await body<LearnStep>(context);
-      return answer(() => {
-        can.require(can.LESSONS);
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        feedback.ready(store.scriptDir(data, id(context)), step);
-        return startJob(context.app, id(context), { kind: "learn", step });
-      });
-    })
-    .post("/api/writer/scripts/{id}/feedback/keep", (context) =>
-      answer(() => {
-        can.require(can.LESSONS);
-        checkFor(dataOf(context.app), id(context));
-        notWhileWriting(id(context));
-        return feedback.keep(dataOf(context.app), id(context));
-      }),
-    )
-    .get("/api/writer/lessons", ({ app }) =>
-      answer(() => {
-        can.require(can.LESSONS);
-        return lessons(dataOf(app));
-      }),
-    )
-    .delete("/api/writer/lessons/{lesson}", (context) =>
-      answer(() => {
-        can.require(can.LESSONS);
-        return feedback.forget(dataOf(context.app), context.params.lesson ?? "");
-      }),
-    )
-    // A commentary's clip footage, as Split plays it.
-    .get("/api/writer/scripts/{id}/footage", (context) =>
-      answer(() => {
-        checkFor(dataOf(context.app), id(context));
-        return footage.now(context.app, dataOf(context.app), id(context));
-      }),
-    )
-    .get("/api/writer/scripts/{id}/footage/{name}", (context) => {
-      const data = dataOf(context.app);
-      checkFor(data, id(context));
-      const path = footage.file(store.scriptDir(data, id(context)), context.params.name ?? "");
-      if (path === null) throw notFound("No such clip.");
-      return serveFile(context.request, path);
-    })
     // With the imports waiting in the job table to try again by themselves, each saying when.
     // This Edit's own home, never one learned at start (Nov 21: a progress ask before Script mode started read no table).
     .get("/api/writer/progress", ({ app }) => json(imports.progress(app.store.home).filter((one) => seesScript(dataOf(app), one.id))))
@@ -770,76 +653,10 @@ export function routes(router: Router<App>): void {
       answer(() => {
         const data = dataOf(context.app);
         const script = readFor(data, id(context));
-        if (script.commentary) {
-          const [measures, flags] = commentary.checks(store.scriptDir(data, id(context)), script);
-          return { measures, flags };
-        }
         // A footage script's Letter pages, as its Doc lays them out (a compilation runs 6 to 7).
         return { measures: null, pages: pageCount(script, script.clips), flags: audit(script) };
       }),
     )
-    // Commentary projects: the sources a script is written from, its pacing and its written draft.
-    .post("/api/writer/scripts/commentary", async (context) => {
-      const given = await body<{ title?: string; links?: string[]; person?: boolean; channel?: string }>(context);
-      return answer(async () => {
-        // On a channel (Nov 21: commentary's home is the InternetJanitor channel) the channel is all it takes.
-        const made = await madeOf(context.app, given, "commentary");
-        can.requireCommentary(made.channel);
-        const data = dataOf(context.app);
-        return detail(data, await commentary.create(data, String(given.title ?? ""), Array.isArray(given.links) ? given.links.map(String) : [], creator() ?? undefined, made));
-      });
-    })
-    .post("/api/writer/scripts/{id}/sources", async (context) => {
-      const given = await body<{ adding: Adding; role: Role }>(context);
-      return answer(async () => {
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        notWhileWriting(id(context), "Claude is writing this script. Add sources once it's done.");
-        return detail(data, await commentary.add(data, id(context), given.adding, given.role));
-      });
-    })
-    .get("/api/writer/scripts/{id}/sources/{source}", (context) =>
-      answer(() => {
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        return readText(store.scriptDir(data, id(context)), context.params.source ?? "");
-      }),
-    )
-    .put("/api/writer/scripts/{id}/sources/{source}", async (context) => {
-      const given = await body<{ role?: Role; title?: string }>(context);
-      return answer(() => {
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        return detail(data, commentary.updateSource(data, id(context), context.params.source ?? "", given.role ?? null, given.title ?? null));
-      });
-    })
-    .delete("/api/writer/scripts/{id}/sources/{source}", (context) =>
-      answer(() => {
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        notWhileWriting(id(context), "Claude is writing this script. Remove sources once it's done.");
-        return detail(data, commentary.removeSource(data, id(context), context.params.source ?? ""));
-      }),
-    )
-    .put("/api/writer/scripts/{id}/pacing", async (context) => {
-      const given = await body<{ pacing: Pacing }>(context);
-      return answer(() => {
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        notWhileWriting(id(context));
-        if (given.pacing !== "channel" && given.pacing !== "documentary") throw new Error("Pace it as the channel or as a documentary.");
-        return detail(data, commentary.setPacing(data, id(context), given.pacing));
-      });
-    })
-    .put("/api/writer/scripts/{id}/draft", async (context) => {
-      const given = await body<{ revision: number; draft: Draft }>(context);
-      return answer(() => {
-        const data = dataOf(context.app);
-        checkFor(data, id(context));
-        notWhileWriting(id(context), "Claude is writing this script.");
-        return detail(data, commentary.saveDraft(data, id(context), Number(given.revision), given.draft));
-      });
-    })
     // What Edit.app's window player reads the page's recordings from (window_sources.ts): only scripts this person may see.
     .post("/api/writer/window-sources", async (context) => {
       const given = await body<{ srcs?: unknown }>(context);

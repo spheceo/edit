@@ -10,8 +10,6 @@ import * as lanes from "../lanes.ts";
 import type { Clip, Focus, Note, Proposal, Research, Script, Word } from "@edit/types/writer";
 
 import { editNote, isCutIn, noteAnchor } from "./blocks.ts";
-// commentary.ts reads it from here, which keeps the order fixing.ts and this module load in.
-export { editNote };
 import * as claude from "./claude.ts";
 import * as formats from "./formats.ts";
 import type { Format } from "./formats.ts";
@@ -57,7 +55,7 @@ export function systemPrompt(script: Script, _format: Format, tools: boolean): s
   return `${HEAD}\n${EDGES}\n${REVISE_EDITS}${tools ? `\n${TOOLS_NOTE}` : ""}${rule}\nProject title: ${script.title}${lanes.section(script.channel, "script", teach, script.style ?? null)}`;
 }
 
-const SCHEMA = {
+const schema = () => ({
   type: "object",
   additionalProperties: false,
   properties: {
@@ -95,7 +93,7 @@ const SCHEMA = {
     feedback: FEEDBACK_SCHEMA,
   },
   required: ["edits", "answer"],
-};
+});
 
 /** One edit as Claude sends it. */
 export type Edit = Record<string, unknown>;
@@ -713,7 +711,7 @@ export async function revise(script: Script, request: string, focus: Focus, chat
   const writes = direct ? "\n\nThis pass writes every edit straight into the script, rewrites of saved narration included (no proposals): say what you changed." : "";
   const prompt = `${current(script, format)}\n\n${earlier}${seen(script, focus)}The producer asks: ${asked}${writes}`;
   const pick = claude.revision();
-  const ask = (text: string, resume: string | null) => claude.askPatiently({ model: pick.model, effort: pick.effort, system, prompt: text, schema: SCHEMA, label: `${pick.label} revising${resume ? " (repair turn)" : ""}`, ...(tools ? { tools: tools.url } : {}), ...(resume ? { resume } : {}), ...(signal ? { signal } : {}) });
+  const ask = (text: string, resume: string | null) => claude.askPatiently({ model: pick.model, effort: pick.effort, system, prompt: text, schema: schema(), label: `${pick.label} revising${resume ? " (repair turn)" : ""}`, ...(tools ? { tools: tools.url } : {}), ...(resume ? { resume } : {}), ...(signal ? { signal } : {}) });
   let turn = await ask(prompt, null);
   let cost = turn.costUsd;
   for (let repairs = 0; ; repairs++) {

@@ -18,7 +18,7 @@ import * as cloudStorage from "../cloud.ts";
 import * as diag from "../diag.ts";
 import * as channels from "../channels.ts";
 import * as lanes from "../lanes.ts";
-import * as commentary from "../writer/commentary.ts";
+import { fetchSource } from "../writer/fetch_source.ts";
 import * as jobs from "../jobs.ts";
 import * as runLease from "../run_lease.ts";
 import * as modelChoice from "../model_choice.ts";
@@ -722,7 +722,7 @@ async function competitorsOf(channel: string): Promise<string> {
   const docs: string[] = [];
   for (const link of [...new Set(written.match(/https:\/\/docs\.google\.com\/document\/d\/[\w-]+[^\s)]*/gu) ?? [])].slice(0, 3)) {
     try {
-      const [name, text] = await commentary.fetchSource(link);
+      const [name, text] = await fetchSource(link);
       docs.push(`## ${name}\n${[...text.trim()].slice(0, 20_000).join("")}`);
     } catch (error) {
       docs.push(`## ${link}\n(This Doc couldn't be read: ${diag.messageOf(error)}. Say so to the person.)`);

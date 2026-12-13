@@ -55,7 +55,6 @@ import * as relay from "../relay.ts";
 import * as teamFeed from "../team_feed.ts";
 import { importing } from "./imports.ts";
 import * as jobs from "./jobs.ts";
-import { changeShelf, hooks as lessonHooks, merge, readShelf, type Shelf } from "./lessons.ts";
 import * as store from "./store.ts";
 import * as versions from "./versions.ts";
 import { ANOTHER_MACHINE, THIS_MACHINE } from "../machine.ts";
@@ -74,7 +73,6 @@ const PREFIX = "writer/scripts";
 const SLOW_BYTES_PER_MS = 50;
 const BACKOFF_FIRST = 30_000;
 const BACKOFF_MAX = 3_600_000;
-const LESSONS_KEY = "writer/lessons.json";
 /** Whether a script body has its cut written: any cut-in (an unbuilt script is its recordings whole). */
 function builtIn(body: Uint8Array): boolean {
   try {
@@ -776,7 +774,6 @@ const holder = (): string => displayName(lockHolder).slice(0, 120);
 const syncing = (data: string) =>
   Effect.gen(function* () {
     let lastPull = 0;
-    let lastLessons = 0;
     for (;;) {
       yield* idle(TICK_MS);
       if (!relay.cloudEnabled()) {
@@ -784,12 +781,9 @@ const syncing = (data: string) =>
         continue;
       }
       status.enabled = true;
-      // With the team's feed live (team_feed.ts) the list is read on a teammate's change (`syncSoon`) and at its
-      // reconciliation rate; the lessons (R2, not the feed's) keep PULL_EVERY_MS.
       const pull = pullNow || teamFeed.due("scripts", PULL_EVERY_MS, lastPull);
-      const lessons = pull || Date.now() - lastLessons >= PULL_EVERY_MS;
       const was = status.state;
-      const ran = yield* Effect.tryPromise(() => tick(data, pull, lessons)).pipe(Effect.result);
+      const ran = yield* Effect.tryPromise(() => tick(data, pull)).pipe(Effect.result);
       // A round that asked the cloud nothing (no pull, nothing to send) can't say the cloud is back: offline stays
       // offline until a round that asked gets through (the Mac's bad-day run, Nov 21: "offline", then "back in sync"
       // three seconds later, every 30 s of a two-minute drop).
@@ -808,13 +802,11 @@ const syncing = (data: string) =>
         lastPull = Date.now();
         pullNow = false;
       }
-      if (lessons) lastLessons = Date.now();
     }
   }).pipe(inArea("writer"));
 
 /** Starts syncing in the background, for as long as Edit runs; `holderLabel` holds the scripts' locks (cloud_projects' holder). */
 export function start(data: string, holderLabel?: string): void {
-  lessonHooks.changed = syncSoon;
   teamFeed.on("scripts", syncSoon);
   if (holderLabel !== undefined) lockHolder = holderLabel;
   locks.start(data, busy);
@@ -1252,16 +1244,16 @@ export function resetFootageForTests(): void {
  * A round that throws lets go of the ledger in hand: what it changed and hadn't saved is dropped, as when each round
  * read the file afresh.
  */
-async function tick(data: string, pull: boolean, lessons = pull): Promise<number> {
+async function tick(data: string, pull: boolean): Promise<number> {
   try {
-    return await round(data, pull, lessons);
+    return await round(data, pull);
   } catch (error) {
     seen = null;
     throw error;
   }
 }
 
-async function round(data: string, pull: boolean, lessons = pull): Promise<number> {
+async function round(data: string, pull: boolean): Promise<number> {
   noteThread(`Script mode's cloud round${pull ? " (with a pull)" : ""}`);
   const ledger = ledgerNow(data);
   const save = () => saveLedger(data, ledger);
@@ -1423,7 +1415,6 @@ async function round(data: string, pull: boolean, lessons = pull): Promise<numbe
     }
     left--;
   }
-  if (lessons) await syncLessons(data);
   // Footage still going up keeps the sync "syncing"; its lane runs beside the rounds, never inside one.
   waiting += footageLeft(data);
   sendFootage(data);
@@ -1437,28 +1428,6 @@ async function round(data: string, pull: boolean, lessons = pull): Promise<numbe
 
 /** One round with a pull, for tests. */
 export const syncOnceForTests = (data: string): Promise<number> => tick(data, true);
-
-/** Merges the kept lessons both ways: this Mac's and the cloud's, each lesson by its id, and one forgotten anywhere gone everywhere. */
-async function syncLessons(data: string): Promise<void> {
-  const remote = await fetchBytes(LESSONS_KEY);
-  let theirs: Shelf | null = null;
-  try {
-    theirs = remote === null ? null : (JSON.parse(new TextDecoder().decode(remote)) as Shelf);
-  } catch {
-    theirs = null;
-  }
-  const here = readShelf(data);
-  const merged = merge(here, { lessons: theirs?.lessons ?? [], forgotten: theirs?.forgotten ?? [] });
-  if (JSON.stringify(merged) !== JSON.stringify(here)) changeShelf(data, (shelf) => Object.assign(shelf, merged));
-  if (theirs === null || JSON.stringify(merged) !== JSON.stringify({ lessons: theirs.lessons ?? [], forgotten: theirs.forgotten ?? [] })) {
-    try {
-      await uploadBytes(LESSONS_KEY, JSON.stringify(merged, null, 2));
-    } catch (error) {
-      // Only someone who may teach writes the shared lessons: the rest keep the merge here.
-      if (!/can't|403/.test(diag.messageOf(error))) throw error;
-    }
-  }
-}
 
 /** A pulled body with the cloud's `createdBy` in it, when the cloud has one and the body says otherwise. */
 export function withCreator(body: Uint8Array, createdBy: unknown): Uint8Array {

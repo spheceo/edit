@@ -29,10 +29,7 @@ import * as relay from "../relay.ts";
 import * as teamFeed from "../team_feed.ts";
 import { blocksOf, outline, targetMs, type Block, type Range } from "./blocks.ts";
 import * as cloud from "./cloud.ts";
-import * as commentary from "./commentary.ts";
-import * as footage from "./footage.ts";
 import * as jobs from "./jobs.ts";
-import { ensureIds } from "./paragraphs.ts";
 import { audit } from "./plan.ts";
 import * as store from "./store.ts";
 
@@ -381,12 +378,8 @@ async function previewInCloud(data: string, id: string, dir: string, script: Scr
 }
 
 /** A commentary's paragraphs get the ids notes anchor to; refused when there's nothing to share. */
-function shareable(dir: string, script: Script): Block[] {
+function shareable(_dir: string, script: Script): Block[] {
   if (script.status !== "ready") throw new ShareRefused("Share a script once its import has finished.");
-  if (script.commentary) {
-    if (!script.commentary.draft) throw new ShareRefused("Write the script before sharing it.");
-    if (ensureIds(script.commentary.draft)) store.write(dir, script);
-  }
   const found = blocksOf(script);
   if (found.length === 0) throw new ShareRefused("There's nothing in the script to share yet.");
   return found;
@@ -691,7 +684,7 @@ export function startShare(app: App, data: string, id: string): Promise<Script> 
 }
 
 /** Shares the next version, also from inside the fix that made it (still the script's running job). */
-export async function shareNext(app: App, data: string, id: string): Promise<Script> {
+export async function shareNext(_app: App, data: string, id: string): Promise<Script> {
   const dir = store.scriptDir(data, id);
   const script = store.read(dir);
   titleShare(id, script.title);
@@ -738,7 +731,7 @@ export async function shareNext(app: App, data: string, id: string): Promise<Scr
   const version = typeof value.version === "number" ? Math.trunc(value.version) : 1;
   diag.info("writer", `${jobs.named(id, script.title)}: shared as v${version} (${found.length} blocks) at ${value.url}`);
   // What the team would flag, said where a share by the fixing computer is seen.
-  const flags = script.commentary ? commentary.checks(dir, script)[1] : audit(script);
+  const flags = audit(script);
   if (flags.length > 0) diag.warn("writer", `${jobs.named(id, script.title)}: v${version} shared with ${flags.length} things the team would flag: ${flags.map((flag) => [...flag].slice(0, 160).join("")).join(" | ")}`);
   const now = store.read(dir);
   now.review = { reviewId: value.reviewId, token: typeof value.token === "string" ? value.token : "", url: value.url, version, revision: script.revision, sharedAt: Date.now() };
@@ -749,14 +742,12 @@ export async function shareNext(app: App, data: string, id: string): Promise<Scr
     // A version shared after an approval is the next round, unapproved.
     delete known.approved[id];
   });
-  // A commentary's review page plays its clips from stretches put up beside it.
-  if (now.commentary) footage.soon(app, data, id);
   pollSoon();
   return now;
 }
 
 /** Makes the script as it is now the review's only version, v1, on the same link (`reviews:compress`): later versions go, every note moves onto v1. */
-export async function compress(app: App, data: string, id: string): Promise<Script> {
+export async function compress(_app: App, data: string, id: string): Promise<Script> {
   if (jobs.running(id)) throw new Error("Claude is still working on this script. Make it v1 when that's done.");
   const dir = store.scriptDir(data, id);
   const script = store.read(dir);
@@ -779,7 +770,6 @@ export async function compress(app: App, data: string, id: string): Promise<Scri
   now.review = { ...link, version: 1, revision: script.revision, sharedAt: Date.now() };
   store.write(dir, now);
   keepShared(dir, 1, found);
-  if (now.commentary) footage.soon(app, data, id);
   change(data, (known) => void delete known.approved[id]);
   pollSoon();
   return now;

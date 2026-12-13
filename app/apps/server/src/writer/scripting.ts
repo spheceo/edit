@@ -20,18 +20,17 @@ import * as casefiles from "./casefiles.ts";
 import * as chat from "./chat.ts";
 import * as house from "./house.ts";
 import * as cloud from "./cloud.ts";
-import * as commentary from "./commentary.ts";
+import { fetchSource } from "./fetch_source.ts";
 import { checkClips } from "./edits.ts";
 import * as exact from "./exact.ts";
 import { afterCredit, creditBack, footageFor, footagePath, soon as hearSoon, unsigned } from "./exact_after.ts";
 import { checkStopped, type Job, type Outcome, named } from "./jobs.ts";
 import * as lessonNote from "./lesson_note.ts";
-import { lessonsText } from "./lessons.ts";
 import * as media from "./media.ts";
 import * as missingFootage from "./missing.ts";
 import { caseNames } from "./names.ts";
 import { nameVoices } from "./naming.ts";
-import { clock, ensureIds } from "./paragraphs.ts";
+import { clock } from "./paragraphs.ts";
 import { compile, isTaught, type Plan } from "./plan.ts";
 import * as research from "./research.ts";
 import * as reuse from "./reuse.ts";
@@ -190,7 +189,6 @@ export async function buildOnce(app: App, data: string, id: string, note: string
   }
   const brought = await bringAsked(store.read(dir), note, job);
   let script = await styleNamed(dir, store.read(dir), note);
-  if (script.commentary) return buildCommentary(data, dir, script, note, job);
   if (kind !== undefined && kind !== script.kind) {
     script.kind = kind;
     store.write(dir, script);
@@ -344,7 +342,7 @@ export async function withNoteDocs(note: string, found: Research, id: string, ti
   const articles = [...found.articles];
   for (const link of links) {
     try {
-      const [name, text] = await commentary.fetchSource(link);
+      const [name, text] = await fetchSource(link);
       articles.push({ title: `${REFERENCE}: ${name}`, outlet: "A Doc the producer's note links to (follow the note on what to take from it)", published: null, url: link, summary: [...text.trim()].slice(0, 20_000).join(""), facts: [] });
     } catch (error) {
       diag.warn("writer", `${named(id, title)}: the note's Doc ${link} couldn't be read: ${diag.messageOf(error)}`);
@@ -405,20 +403,6 @@ export async function buildAndReview(app: App, data: string, id: string, note: s
     diag.warn("writer", `${named(id, store.read(store.scriptDir(data, id)).title)}: the fresh read didn't finish: ${diag.messageOf(error)}`);
     return [report, cost];
   }
-}
-
-/** A commentary is written from its sources alone: no speakers to name or case to research. */
-async function buildCommentary(data: string, dir: string, script: Script, note: string, job: Job): Promise<Outcome> {
-  job.stage("Writing the script");
-  const built = await commentary.build(dir, script, note, lessonsText(data), job.signal);
-  checkStopped(job);
-  // Sources added or renamed during the build stay; the script is replaced.
-  const now = store.read(dir);
-  const before = structuredClone(now);
-  if (now.commentary) now.commentary.draft = built.draft;
-  now.builtAt ??= Date.now();
-  save(dir, before, now);
-  return [built.report, built.costUsd];
 }
 
 /**
@@ -520,7 +504,6 @@ async function withTools<T extends Outcome>(data: string, id: string, turn: fixi
 export async function reviseWith(data: string, id: string, request: string, said: string, focus: Focus, direct: boolean, job: Job, turn?: fixing.Turn): Promise<Outcome> {
   const dir = store.scriptDir(data, id);
   let script = store.read(dir);
-  if (script.commentary) return reviseCommentary(data, dir, script, request, said, job, turn);
   if (!script.clips.some((clip) => clip.kind === "cut-in")) throw new Error("Build the script first; then ask for changes.");
   const earlier = chat.recent(dir);
   if (!job.asked) chat.asked(dir, said, job.resumed);
@@ -569,39 +552,6 @@ export async function reviseWith(data: string, id: string, request: string, said
     // Footage it brought in is heard exactly after it's done, its cuts moved onto those times a moment later (exact_after.ts).
     hearSoon(data, id);
     return [answer + pending, done.costUsd];
-  });
-}
-
-/** A change to a written commentary: Opus edits the paragraphs the request is about and nothing else, written straight in (undo and the versions bring back what was there). */
-export async function reviseCommentary(data: string, dir: string, given: Script, request: string, said: string, job: Job, turn?: fixing.Turn): Promise<Outcome> {
-  // Edits name paragraphs by id: a script never shared gets them now.
-  const script = structuredClone(given);
-  if (script.commentary?.draft && ensureIds(script.commentary.draft)) store.write(dir, script);
-  if (!job.asked) chat.asked(dir, said, job.resumed);
-  return withTools(data, script.id, turn, async (tools, settle) => {
-    let done: commentary.Revised;
-    try {
-      done = await commentary.revise(dir, script, request, lessonsText(data), job.signal, tools);
-    } catch (error) {
-      failed(dir, job, error);
-    }
-    checkStopped(job);
-    const noted = await lessonNote.keep(script, done.lesson, data);
-    if (done.startOver) {
-      chat.askReset(dir, done.answer + noted, done.costUsd);
-      return [done.answer + noted, done.costUsd];
-    }
-    const now = store.read(dir);
-    if (now.revision !== script.revision) failed(dir, job, new Error(CHANGED));
-    const before = structuredClone(now);
-    if (now.commentary && JSON.stringify(now.commentary.draft) !== JSON.stringify(done.draft)) {
-      now.commentary.draft = done.draft;
-      save(dir, before, now);
-    }
-    const open = await settle(before, done.feedback);
-    const answer = done.answer + noted + open;
-    chat.add(dir, "editor", answer, done.costUsd);
-    return [answer, done.costUsd];
   });
 }
 

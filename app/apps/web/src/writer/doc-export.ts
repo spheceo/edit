@@ -1,8 +1,7 @@
-import { blocks, clipRange, clock, duration, heading, isCutIn, keptMs, partAt } from "./clips";
-import { isClip, liveMarks, noteLines, totalLine } from "./commentary";
+import { blocks, clipRange, duration, heading, isCutIn, keptMs, partAt } from "./clips";
 import type { DocContent } from "./docx";
 import { noteRange } from "./notes";
-import type { Cite, Clip, Draft, Script, Source, Word } from "./types";
+import type { Clip, Script, Word } from "./types";
 
 /** The name on the notes Writer writes on a Doc, as Repack signs its own. */
 export const COMMENT_AUTHOR = "GeniusScriptwriter10";
@@ -213,90 +212,12 @@ export function footageContent(script: Script, copy = false): DocContent {
   return content;
 }
 
-function cueNote(cite: Cite) {
-  const quote = cite.quote.trim();
-  const words = quote ? `“${quote.length > 400 ? `${quote.slice(0, 400)}…` : quote}”` : "Confirm speech and context by ear.";
-  const verify = cite.verify?.replace(/^Inherited edit reference from S\d+\. Speech was not transcribed in the supplied script; /, "");
-  return `${cite.video}\n${words}${verify ? `\nVerify: ${verify}` : ""}`;
-}
-
-/**
- * A commentary script in the channel's Doc layout: each section's
- * bold heading, the montage, paragraphs with their clips inline (each linked
- * and noted with its words and what to verify), the editor notes and words to
- * censor as comments, then the total time. Source inventories and recording
- * checklists stay in the Writer project, outside the script body.
- */
-export function commentaryContent(_title: string, draft: Draft, _sources: Source[]): DocContent {
-  const { content, at: here, append, note } = writer();
-  content.layout = { fontSizePt: 11, headingSizePt: 13, paragraphSpacePt: 12, page: "A4" };
-  const clip = (cite: Cite) => {
-    const start = here();
-    append("(");
-    const times = `${clock(cite.startMs)}-${clock(cite.endMs)}`;
-    append(times, cite.link ? { url: at(cite.link, cite.startMs) } : undefined);
-    append(")");
-    note(start, here(), cueNote(cite));
-  };
-  draft.sections.forEach((section, index) => {
-    append(`${section.heading.replace(/^(\d+\.) /, "$1\t")}\n`, { bold: true });
-    if (index === 0 && draft.open.length) {
-      draft.open.forEach((cite, position) => {
-        if (position) append(" + ");
-        clip(cite);
-      });
-      append("\n");
-    }
-    for (const paragraph of section.paragraphs) {
-      const start = here();
-      const said: [number, number][] = [];
-      // Where each narration piece starts in the Doc, less what trimming took off its front.
-      const pieceAt = new Map<number, number>();
-      for (const [position, piece] of paragraph.pieces.entries()) {
-        if (position) append(isClip(piece) && isClip(paragraph.pieces[position - 1]) ? " + " : " ");
-        if (isClip(piece)) {
-          clip(piece);
-          continue;
-        }
-        const text = piece.text.trim();
-        const from = here();
-        pieceAt.set(position, from - (piece.text.length - piece.text.trimStart().length));
-        for (const [a, b] of blurSpans(text, true)) note(from + a, from + b, CENSOR_NOTE);
-        append(text);
-        said.push([from, here()]);
-      }
-      // Each note on the words it's about; a quote pop-up as an edit: note, which Edit's agent carries out.
-      const marked = new Set<number>();
-      for (const { mark, piece, start: a, end: b, line } of liveMarks(paragraph)) {
-        const at = pieceAt.get(piece);
-        if (at === undefined) continue;
-        marked.add(line);
-        note(at + a, at + b, mark.quote ? `edit: ${mark.line.trim()}` : `For editor: ${mark.line.trim()}`);
-      }
-      // The rest sit on the paragraph's first words, as a comment.
-      const rest = noteLines(paragraph).filter((_, index) => !marked.has(index));
-      if (rest.length) {
-        const [a, b] = said[0] ?? [start, here()];
-        note(a, b, `For editor: ${rest.join("\n")}`);
-      }
-      append("\n");
-    }
-  });
-  append(`\n${totalLine(draft)}\n`);
-  return content;
-}
-
-/** The Doc's content for any script. */
+/** The Doc's content for a script. */
 export function docContent(script: Script): DocContent {
-  const draft = script.commentary?.draft;
-  if (script.commentary) {
-    if (!draft) throw new Error("Write the script before exporting it.");
-    return commentaryContent(script.title, draft, script.commentary.sources);
-  }
   return footageContent(script);
 }
 
 /** The script as text, laid out as its Doc is, for the clipboard. */
 export function scriptText(script: Script) {
-  return script.commentary ? docContent(script).text : footageContent(script, true).text;
+  return footageContent(script, true).text;
 }

@@ -23,6 +23,8 @@ import type { App } from "../app.ts";
 import * as diag from "../diag.ts";
 import * as relay from "../relay.ts";
 import { join } from "../paths.ts";
+import * as editYoutube from "../youtube.ts";
+import * as youtubeWords from "../youtube_words.ts";
 import * as chat from "./chat.ts";
 import * as claude from "./claude.ts";
 import { checkStopped, type Job, type Outcome } from "./jobs.ts";
@@ -30,9 +32,91 @@ import * as links from "./links.ts";
 import { caseNames } from "./names.ts";
 import { clock, parseTime } from "./paragraphs.ts";
 import * as research from "./research.ts";
-import * as scout from "./scout.ts";
 import { buildAndReview, reviseWith, scriptFreshEyes } from "./scripting.ts";
 import * as store from "./store.ts";
+
+/** One timed line of a video's YouTube captions. */
+export interface Line {
+  ms: number;
+  text: string;
+}
+
+const MAX_CAPTION_WORDS = 50_000;
+const lastLine = (error: unknown): string =>
+  (diag.messageOf(error).split("\n").reverse().find((line) => line.trim() !== "") ?? "yt-dlp failed").slice(0, 200);
+
+async function searchYtDlp(app: App, query: string): Promise<Hit[]> {
+  const said = (await editYoutube.ask(app.store.home, `ytsearch${RESULTS_PER_QUERY}:${query}`, ["--flat-playlist", "--dump-single-json", "--no-warnings"], ["proxy", "straight"], (one) => one.code === 0, { area: "writer", sparing: true, timeoutMs: 90_000 })).stdout;
+  let found: { entries?: Record<string, unknown>[] };
+  try {
+    found = JSON.parse(said.trim()) as typeof found;
+  } catch {
+    throw new Error("YouTube's answer couldn't be read.");
+  }
+  return (found.entries ?? [])
+    .filter((entry) => entry.live_status !== "is_live" && entry.live_status !== "is_upcoming")
+    .flatMap((entry) => {
+      if (typeof entry.id !== "string" || typeof entry.duration !== "number") return [];
+      return [{ id: entry.id, title: [...(typeof entry.title === "string" ? entry.title : "")].slice(0, 180).join(""), channel: typeof entry.channel === "string" ? entry.channel : typeof entry.uploader === "string" ? entry.uploader : "", durationMs: Math.trunc(entry.duration * 1000) }];
+    });
+}
+
+/** A video's English captions as timed lines, cached under `dir`. */
+export async function captionsOf(app: App, video: string, dir: string): Promise<Line[]> {
+  const kept = () => fs.readdirSync(dir).filter((name) => name.startsWith(`${video}.`) && name.endsWith(".json3")).sort()[0];
+  if (kept() === undefined) {
+    const chosen = await youtubeWords.track(app.store.home, video, youtubeWords.USES.clips).catch((error: unknown) => {
+      throw new Error(lastLine(error));
+    });
+    if (chosen === null) throw new Error("It has no English captions.");
+    fs.writeFileSync(join(dir, `${video}.${chosen.language}.json3`), JSON.stringify(chosen.value));
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(fs.readFileSync(join(dir, kept()!), "utf8"));
+  } catch {
+    throw new Error("Its captions couldn't be read.");
+  }
+  const lines = captionLines(value as { events?: { tStartMs?: number; segs?: { utf8?: string; tOffsetMs?: number }[] }[] });
+  if (lines.length === 0) throw new Error("Its captions are empty.");
+  return lines;
+}
+
+function captionLines(value: { events?: { tStartMs?: number; segs?: { utf8?: string; tOffsetMs?: number }[] }[] }): Line[] {
+  const words: [number, string, boolean][] = [];
+  let turn = false;
+  for (const event of value.events ?? []) {
+    if (!event.segs) continue;
+    const start = event.tStartMs ?? 0;
+    for (const seg of event.segs) {
+      const at = start + (seg.tOffsetMs ?? 0);
+      for (const word of (seg.utf8 ?? "").replaceAll("\u00a0", " ").split(/\s+/).filter((one) => one !== "")) {
+        if (word === ">>") {
+          turn = true;
+          continue;
+        }
+        words.push([at, word, turn]);
+        turn = false;
+      }
+    }
+  }
+  const lines: Line[] = [];
+  let current: [number, string[]] | null = null;
+  const close = () => {
+    if (current !== null && current[1].length > 0) lines.push({ ms: current[0], text: current[1].join(" ") });
+    current = null;
+  };
+  for (const [at, word, turnFlag] of words.slice(0, MAX_CAPTION_WORDS)) {
+    if (turnFlag) close();
+    current ??= [at, turnFlag ? [">>"] : []];
+    current[1].push(word);
+    const count = current[1].filter((one) => one !== ">>").length;
+    const ends = /[.?!]$/.test(word.replace(/["')\]]+$/, ""));
+    if ((ends && count >= 6) || count >= 25) close();
+  }
+  close();
+  return lines;
+}
 
 /** What the agent calls this in its log and the chat's trace. */
 export const TOOL = "find_footage";
@@ -121,7 +205,7 @@ export interface Reading {
 /** Stand-ins for tests: YouTube, its captions, Claude and the adding. */
 export const hooks = {
   search: (app: App, query: string): Promise<Hit[]> => searchYouTube(app, query),
-  captions: (app: App, id: string, dir: string): Promise<scout.Line[]> => scout.captionsOf(app, id, dir),
+  captions: (app: App, id: string, dir: string): Promise<Line[]> => captionsOf(app, id, dir),
   ask: (question: claude.Question): Promise<claude.Answer> => claude.askPatiently(question),
   add: links.addVideos,
 };
@@ -142,7 +226,7 @@ async function searchYouTube(app: App, query: string): Promise<Hit[]> {
       diag.warn("writer", `${TOOL}: YouTube's Data API didn't search (${diag.messageOf(error)}); yt-dlp searches instead`);
     }
   }
-  return scout.search(app, query);
+  return searchYtDlp(app, query);
 }
 
 /** The words a title is matched on, lowercased. */
@@ -410,7 +494,7 @@ const READ_SCHEMA = {
 };
 
 /** Timed lines that fit `chars`: every line kept, each cut shorter when they don't (a whole trial day's run to hours). */
-export function fitted(lines: scout.Line[], chars = CAPTION_CHARS): string {
+export function fitted(lines: Line[], chars = CAPTION_CHARS): string {
   const full = lines.map((line) => `[${clock(line.ms)}] ${line.text}`);
   if (full.join("\n").length <= chars) return full.join("\n");
   const each = Math.max(Math.floor(chars / Math.max(lines.length, 1)) - 12, 20);
@@ -420,7 +504,7 @@ export function fitted(lines: scout.Line[], chars = CAPTION_CHARS): string {
 }
 
 async function readOne(app: App, cache: string, script: Script, names: string[], plan: Plan, video: Candidate, signal: AbortSignal): Promise<[Reading, number]> {
-  let lines: scout.Line[];
+  let lines: Line[];
   try {
     lines = await hooks.captions(app, video.id, cache);
   } catch (error) {

@@ -567,6 +567,25 @@ test("the edit context keeps to its budget, saying how many clips it left out", 
   expect(narrow.clips_cut).toBeUndefined();
 });
 
+test("a batch keeps the plan's last read for checking a subsequent hand edit", async () => {
+  const { app, id } = setUp("tools-batch-plan");
+  await app.store.update(id, "test", (project) => {
+    project.clips.push(clip({ id: "t1", type: "text", track: project.tracks[0]!.id, start: 0, duration: 30, text: "first" }));
+  });
+  const { rev } = JSON.parse(await said(app, "get_edit_context"));
+  const calls = Array.from({ length: 6 }, (_, i) => ({
+    tool: "add_clip", args: { clip: { type: "text", text: "Title", start: 60 + 60 * i, duration: 30 } },
+  }));
+  expect((await tool(app, "batch", { calls })).isError).toBeFalsy();
+  await byHand(app, id, (project) => { project.clips[0]!.duration = 20; });
+  const operations = [{ op: "update", select: { ids: ["t1"] }, patch: { duration: 40 } }];
+  expect(await refused(app, "apply_edit_plan", { base_rev: rev, operations })).toContain("clips t1 changed");
+  const separate = [{ op: "add", clip: { type: "text", text: "End", start: 500, duration: 30 } }];
+  expect(JSON.parse(await said(app, "apply_edit_plan", { base_rev: rev, operations: separate })).saved).toBe(true);
+  expect(projectOf(app, id).clips[0]!.duration).toBe(20);
+  expect(projectOf(app, id).clips).toHaveLength(8);
+});
+
 test("a plan on a revision the agent was shown still saves over background media changes, never over a changed clip", async () => {
   const { app, id } = setUp("tools-plan-rebase");
   await app.store.update(id, "test", (project) => {

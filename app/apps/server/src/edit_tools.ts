@@ -543,7 +543,7 @@ async function getEditContext({ app, args, projectId, caller }: ToolCall): Promi
   app.media.warmForAgent(first.media.filter((one) => one.effect_key === undefined && !ours.has(one.id)));
   // Its narration takes' voices, looked for once where none was kept (take_voice.ts, #45).
   await takeVoice.fill(app, projectId);
-  const shown = showAgent(live(app, projectId));
+  const shown = showAgent(live(app, projectId), true);
   const audit = await auditedGently(app, shown.project, shown.rev);
   const context = editContext(app, shown, args, audit);
   const requiredIntroSounds = await librarySounds.requiredIntroSounds(shown.project).catch(() => []);
@@ -563,7 +563,7 @@ async function getEditContext({ app, args, projectId, caller }: ToolCall): Promi
  * each of those turned the agent's plan into a "revision conflict" it had to
  * read the whole context again for (19 in two days of full edits).
  */
-const seen = new Map<string, Live[]>();
+const seen = new Map<string, (Live & { read?: boolean })[]>();
 const SEEN_KEPT = 3;
 
 // Every agent tool's write is checked against the last of these (store.ts
@@ -577,9 +577,9 @@ agentView.background = (id, before, after) => {
   seen.set(
     id,
     kept.map((one) => {
-      if (one.project === before) return { rev: one.rev, project: after };
+      if (one.project === before) return { ...one, project: after };
       try {
-        return { rev: one.rev, project: patches.apply(one.project, (change ??= patches.diff(before, after))) };
+        return { ...one, project: patches.apply(one.project, (change ??= patches.diff(before, after))) };
       } catch {
         // It doesn't fit what the agent read (a list reordered since): left as it was, and checked as before.
         return one;
@@ -589,11 +589,14 @@ agentView.background = (id, before, after) => {
 };
 
 /** `found`, noted as shown to the agent. */
-function showAgent(found: Live): Live {
+function showAgent(found: Live, read = false): Live {
   const id = found.project.id;
   const kept = (seen.get(id) ?? []).filter((one) => one.rev !== found.rev);
-  kept.push(found);
-  seen.set(id, kept.slice(-SEEN_KEPT));
+  // A batch may save dozens of times without telling the agent any of
+  // those revisions. Keep its latest explicit read for conflict checking.
+  kept.push({ ...found, read });
+  if (kept.length > SEEN_KEPT) kept.splice(kept.findLastIndex((one) => one.read) === 0 ? 1 : 0, 1);
+  seen.set(id, kept);
   return found;
 }
 
@@ -864,7 +867,7 @@ export function scopedAudit(audit: Args, span: [number, number] | null, fps: num
 
 async function reviewEdit({ app, args, projectId }: ToolCall): Promise<Content[]> {
   const frames = reviewFrames(args.frames);
-  const found = showAgent(live(app, projectId));
+  const found = showAgent(live(app, projectId), true);
   const report = {
     rev: found.rev,
     audit: await auditedGently(app, found.project, found.rev),
@@ -882,7 +885,7 @@ async function reviewEdit({ app, args, projectId }: ToolCall): Promise<Content[]
  * says where to carry on. `start` / `end` (seconds) narrow the clips to a span.
  */
 function getProject({ app, args, projectId }: ToolCall): Content[] {
-  const found = showAgent(live(app, projectId));
+  const found = showAgent(live(app, projectId), true);
   const project = found.project;
   const labels: Record<string, string | null> = {};
   for (const track of project.tracks) labels[track.id] = trackLabel(project, track.id);

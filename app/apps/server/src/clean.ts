@@ -1234,18 +1234,6 @@ export function drainCleanQueue(app: App, projectId: string): void {
   void (async () => {
     const live = app.store.get(projectId);
     if (live === null) throw new Error("no such project");
-    const farm = await import("./clean_farm.ts");
-    if (farm.farmed(app, next)) {
-      const targets = targetProjectMedia(live.project, next.request.media);
-      const options = targets.map((media) => ({ media: media.id, options: mergeOptions(readState(statePathOf(app, media))?.options, next.request) }));
-      try {
-        await farm.sendClean(app, projectId, next.ticket, options, next.request.chunkSeconds, { on: next.on, anywhere: next.anywhere });
-      } finally {
-        // Its row (begun by the send, even one that then failed) carries the rest of the queue on.
-        if (jobs.get(app.store.home, key)?.args.ticket === next.ticket) jobs.patch(app.store.home, key, { queue: rest, ended: previous, ...(previous.length > 0 ? { previous: previous.at(-1) } : {}) });
-      }
-      return;
-    }
     await cleanProjectMedia(app, projectId, next.request, undefined, next.ticket, undefined, rest, previous);
     skip(null);
   })().catch((error: unknown) => {
@@ -2134,23 +2122,13 @@ export function routes(router: Router<App>): void {
     const id = context.params.id ?? "";
     const live = context.app.store.get(id);
     if (!live) throw notFound("no such project");
-    const { on, anywhere, ...args } = await readJson<CleanProjectArgs & { on?: string; anywhere?: boolean }>(context);
+    const { on: _on, anywhere: _anywhere, ...args } = await readJson<CleanProjectArgs & { on?: string; anywhere?: boolean }>(context);
     const key = jobs.keyOf("clean", id);
     const ticket = crypto.randomUUID();
-    if (queueClean(context.app, id, args, ticket, { ...(on !== undefined ? { on } : {}), ...(anywhere ? { anywhere: true } : {}) })) return json({ key, ticket, queued: true });
+    if (queueClean(context.app, id, args, ticket)) return json({ key, ticket, queued: true });
     const targets = targetProjectMedia(live.project, args.media);
     if (!targets.length) return json({ key, items: [] });
     const options = targets.map((m) => ({ media: m.id, options: mergeOptions(readState(statePathOf(context.app, m))?.options, args) }));
-    // `--on <machine>` / `--anywhere`: cleaned on the farm, imported here as it ends (clean_farm.ts); the same job and ticket.
-    const farm = await import("./clean_farm.ts");
-    if (farm.farmed(context.app, { on, anywhere })) {
-      try {
-        const sent = await farm.sendClean(context.app, id, ticket, options, args.chunkSeconds, { on, anywhere });
-        return json({ key, ticket, options, task: sent });
-      } catch (error) {
-        failed(error);
-      }
-    }
     // cleanProjectMedia records its terminal outcome in the jobs ledger.
     void cleanProjectMedia(context.app, id, args, undefined, ticket).catch((error) => diag.warn("clean", diag.messageOf(error)));
     return json({ key, ticket, options });

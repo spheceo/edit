@@ -67,13 +67,9 @@ export function stateLines(state: State, tasks: readonly ProjectTask[] = [], pad
   return lines;
 }
 
-/** The farm's tasks (none when the farm can't be read: it's never what a project's state waits on). */
+/** Render farm was retired; kept as an empty list so callers don't hit a dead endpoint. */
 export async function farmTasks(): Promise<ProjectTask[]> {
-  try {
-    return await api<ProjectTask[]>("GET", "/api/farm/tasks");
-  } catch {
-    return [];
-  }
+  return [];
 }
 
 /**

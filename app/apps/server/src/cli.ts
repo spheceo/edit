@@ -452,16 +452,51 @@ export async function main(args: string[]): Promise<void> {
     case "footage": try { await footageCli(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "clean": try { await (await import("./cli_clean.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "cache": try { await (await import("./cli_cache.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
-    // A boat cluster's worker renders one chunk from its job's URLs, signed out (export_farm.ts `renderJobCli`).
-    case "render-chunk": try { await (await import("./export_farm.ts")).renderJobCli(args[1], home()); } catch (error) { fail(diag.messageOf(error)); } return;
-    case "export":
-    case "do":
-    case "tasks":
-    case "task":
-    case "machines":
-    case "machine":
-    case "on":
-      return (await import("./cli_farm.ts")).run(args);
+    case "export": {
+      const parsed = flags(args.slice(1));
+      const id = parsed.rest[0];
+      if (!id) fail("Usage: edit export <project> [--review] [--wait]");
+      try {
+        const found = await resolveProject(id);
+        if (parsed.has("review")) {
+          const res = await api<{ started?: boolean; url?: string }>("POST", `/api/projects/${encodeURIComponent(found.id)}/share`, { ...(parsed.get("into") ? { into: parsed.get("into") } : {}) });
+          if (parsed.json) console.log(JSON.stringify(res, null, 2));
+          else console.log(res.url ?? `Sharing ${found.name} (${found.shortId}) for review.`);
+          if (parsed.has("wait")) await (await import("./cli_wait.ts")).run(["review", found.id]);
+        } else {
+          const res = await api<{ started?: boolean; path?: string }>("POST", `/api/projects/${encodeURIComponent(found.id)}/export`, {});
+          if (parsed.json) console.log(JSON.stringify(res, null, 2));
+          else console.log(res.path ?? `Exporting ${found.name} (${found.shortId}).`);
+          if (parsed.has("wait")) await (await import("./cli_wait.ts")).run(["export", found.id]);
+        }
+      } catch (error) { fail(diag.messageOf(error)); }
+      return;
+    }
+    case "do": {
+      const parsed = flags(args.slice(1));
+      const id = parsed.rest[0];
+      const said = parsed.rest.slice(1).join(" ");
+      if (!id || !said) fail("Usage: edit do <project> <instruction> [--budget <usd>] [--model <name>] [--effort <level>] [--wait]");
+      try {
+        const found = await resolveProject(id);
+        const prompt = said === "-" ? await Bun.stdin.text() : parsed.rest.length === 2 && said.startsWith("@") ? fs.readFileSync(said.slice(1), "utf8") : said;
+        if (parsed.has("hold-narration")) await api("POST", `/api/projects/${encodeURIComponent(found.id)}/narration-hold`, { hold: true });
+        const turn: Record<string, unknown> = { prompt };
+        const budget = parsed.get("budget");
+        if (budget !== undefined) {
+          const amount = Number(budget.replace(/^\$/u, ""));
+          if (!Number.isFinite(amount) || amount < 5) fail("--budget is US dollars (at least $5).");
+          turn.budget_usd = amount;
+        }
+        if (parsed.get("model") !== undefined) turn.model = parsed.get("model");
+        if (parsed.get("effort") !== undefined) turn.effort = parsed.get("effort");
+        const res = await api<Record<string, unknown>>("POST", `/api/projects/${encodeURIComponent(found.id)}/agent/send`, turn);
+        if (parsed.json) console.log(JSON.stringify(res, null, 2));
+        else console.log(`Started agent turn on ${found.name} (${found.shortId}).`);
+        if (parsed.has("wait")) await (await import("./cli_wait.ts")).run(["agent", found.id]);
+      } catch (error) { fail(diag.messageOf(error)); }
+      return;
+    }
     case "support":
       try { console.log(await runSupport(args.slice(1))); }
       catch (error) { fail(diag.messageOf(error)); }

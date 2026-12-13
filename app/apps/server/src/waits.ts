@@ -24,8 +24,6 @@ import * as diag from "./diag.ts";
 import * as effects from "./effects.ts";
 import * as events from "./events.ts";
 import * as exportSteps from "./export_steps.ts";
-import { taskHere, tasksHere } from "./farm/here.ts";
-import { backendFor } from "./farm/routes.ts";
 import * as firstPrompt from "./first_prompt.ts";
 import { readState, writeAtomic } from "./files.ts";
 import { ApiError, bad, json } from "./http/errors.ts";
@@ -37,7 +35,7 @@ import * as projectState from "./project_state.ts";
 import { requireLocalCli } from "./remote_support.ts";
 import * as reviews from "./reviews.ts";
 import type { AgentPanel } from "./seams.ts";
-import { agentStep, turnStatus, workingLine } from "./turn_status.ts";
+import { turnStatus, workingLine } from "./turn_status.ts";
 import { BUILD } from "./version.ts";
 import * as writerImports from "./writer/imports.ts";
 import * as writerJobs from "./writer/jobs.ts";
@@ -82,165 +80,10 @@ export const timing = {
   beatMs: 15_000,
   /** How often the watches held here are looked at. */
   watchMs: 10_000,
-  /** How long the farm's tasks may take to first answer before "nothing to wait on" is believed. */
-  farmFirstMs: 20_000,
 };
 
 /** Work that ended this long before the wait began still counts as the one waited on (`edit export` then `edit wait`). */
 const RECENT_MS = 10 * 60_000;
-
-// ---------------------------------------------------------------- the farm's tasks
-
-export type Task = {
-  taskId: string;
-  shortId: string;
-  kind: string;
-  projectId: string | null;
-  projectName: string | null;
-  what: string;
-  state: string;
-  machine: string | null;
-  progress: number;
-  step: string | null;
-  why: string | null;
-  error: string | null;
-  attempts: number;
-  createdAt: number;
-  startedAt: number | null;
-  endedAt: number | null;
-  result?: string | null;
-};
-
-const ENDED = new Set(["done", "failed", "cancelled"]);
-
-/** The farm's tasks (yours), live from Convex while anyone listens or waits; null until it first answers. */
-const farm = { tasks: null as Task[] | null, stop: null as (() => void) | null, since: 0, wanted: 0, failedAt: 0, error: null as string | null };
-
-/** The tasks as last heard, starting to follow them when nothing does. */
-function farmTasks(app: App): Task[] | null {
-  farm.wanted = Date.now();
-  if (farm.stop === null && Date.now() - farm.failedAt > 60_000) follow(app);
-  return farm.tasks;
-}
-
-function follow(app: App): void {
-  farm.since = Date.now();
-  try {
-    farm.stop = backendFor.make(app).watch<Task[]>(
-      "tasks",
-      {},
-      (tasks) => {
-        const before = farm.tasks;
-        farm.tasks = Array.isArray(tasks) ? tasks : [];
-        farm.error = null;
-        if (before !== null) for (const task of farm.tasks) told(task, before.find((one) => one.taskId === task.taskId));
-      },
-      (error) => unfollow(error.message),
-    );
-  } catch (error) {
-    unfollow(diag.messageOf(error));
-  }
-}
-
-function unfollow(error: string | null): void {
-  const stop = farm.stop;
-  farm.stop = null;
-  farm.tasks = null;
-  if (error !== null) {
-    farm.failedAt = Date.now();
-    if (farm.error !== error) diag.warn("events", `following the farm's tasks: ${error}`);
-    farm.error = error;
-  }
-  try {
-    stop?.();
-  } catch {
-    // Already ended.
-  }
-}
-
-/** A task's change, said on the stream: its state, a retry, a move, its progress by tenths. */
-function told(task: Task, was: Task | undefined): void {
-  const project = task.projectId;
-  const data = { task: task.taskId, short: task.shortId, kind: task.kind, state: task.state };
-  const name = `${task.kind} ${task.shortId}`;
-  if (was === undefined) return void events.publish("task", `${name} ${task.state}${task.machine ? ` on ${task.machine}` : ""}: ${task.what}`, { project, data });
-  if (was.state !== task.state) {
-    const severity = task.state === "failed" ? "error" : task.state === "cancelled" || (was.state === "running" && task.state === "queued") ? "warn" : "info";
-    const words = task.state === "failed" ? `failed: ${task.error ?? "?"}` : task.state === "done" ? `done${resultWords(task) ? `: ${resultWords(task)}` : ""}` : task.state === "queued" && was.state === "running" ? `back in the queue${task.why ? `: ${task.why}` : ""}` : `${task.state}${task.machine ? ` on ${task.machine}` : ""}`;
-    return void events.publish("task", `${name} ${words}`, { project, severity, data });
-  }
-  if (task.attempts > was.attempts) return void events.publish("task", `${name} tried again (try ${task.attempts + 1})${task.error ? `: ${task.error}` : ""}`, { project, severity: "warn", data });
-  if (task.machine !== was.machine && task.machine !== null) return void events.publish("task", `${name} moved to ${task.machine}`, { project, severity: "warn", data });
-  if (task.state === "running") events.progress("task", task.taskId, project, task.progress, `${name} ${Math.round(task.progress * 100)}%${task.step ? ` ${task.step}` : ""}`, data);
-}
-
-/** What a done task made, in words: its link, its file, what it said. */
-function resultWords(task: Task): string {
-  const result = resultOf(task);
-  return [result.url, typeof result.version === "number" ? `v${result.version}` : undefined, result.path, result.said].filter((one) => typeof one === "string" && one !== "").join(" ");
-}
-
-function resultOf(task: Task): Record<string, unknown> {
-  try {
-    const value = JSON.parse(task.result ?? "null") as unknown;
-    return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
-}
-
-/** A task as a wait reads it. */
-function taskOutcome(task: Task): Outcome {
-  const data = { task: task.taskId, short: task.shortId, ...resultOf(task) };
-  if (task.state === "done") return { state: "done", line: resultWords(task) || `${task.kind} ${task.shortId} done`, data };
-  if (task.state === "failed") return { state: "failed", line: `${task.kind} ${task.shortId} failed: ${task.error ?? "?"}`, data };
-  if (task.state === "cancelled") return { state: "failed", line: `${task.kind} ${task.shortId} was cancelled`, data };
-  // An agent's turn: its line (turn_status.ts), no fraction (#44); a farm machine on an older build still says 10%.
-  if (task.state === "running" && task.kind === "agent") return { state: "pending", line: `${task.kind} ${task.shortId} on ${task.machine ?? "?"}: ${agentStep(task)}`, data };
-  if (task.state === "running") return { state: "pending", line: `${task.kind} ${task.shortId} on ${task.machine ?? "?"}: ${Math.round(task.progress * 100)}%${task.step ? ` ${progress.withoutShare(task.step)}` : ""}${eta(task)}`, data: { ...data, progress: task.progress } };
-  return { state: "pending", line: `${task.kind} ${task.shortId} ${task.state === "placed" ? `next on ${task.machine ?? "?"}` : (task.why ?? "waiting for a machine")}`, data };
-}
-
-/** " · about 6 min left", at its pace since it started; "" before there's enough to tell. */
-function eta(task: Task): string {
-  const words = task.state === "running" && task.kind !== "agent" ? progress.leftWords(task.progress, task.startedAt) : "";
-  return words === "" ? "" : ` · ${words}`;
-}
-
-/** The newest of a project's tasks of a kind, on the farm or run here (farm/here.ts), when it's still going or ended near when the wait began. */
-function latestTask(app: App, kind: string, project: string, since: number): Task | null {
-  const tasks = [...tasksHere(), ...(farmTasks(app) ?? [])];
-  const found = tasks.filter((task) => task.kind === kind && task.projectId === project).sort((a, b) => b.createdAt - a.createdAt)[0];
-  if (found === undefined) return null;
-  return !ENDED.has(found.state) || (found.endedAt ?? 0) >= since - RECENT_MS ? found : null;
-}
-
-/** Whether the farm hasn't answered yet, so "nothing running" may only be not knowing yet. */
-function farmUnheard(): boolean {
-  return farm.tasks === null && farm.stop !== null && Date.now() - farm.since < timing.farmFirstMs;
-}
-
-/** One task, by id or short id: the list's, else asked (at most every 10 s). */
-const asked = new Map<string, { at: number; task: Task | null; error: string | null }>();
-async function oneTask(app: App, ref: string): Promise<Task | null> {
-  const here = taskHere(ref);
-  if (here !== null) return here;
-  const listed = (farmTasks(app) ?? []).find((task) => task.taskId === ref || task.shortId === ref || (ref.length >= 3 && task.shortId.startsWith(ref)));
-  if (listed !== undefined) return listed;
-  const was = asked.get(ref);
-  if (was !== undefined && Date.now() - was.at < 10_000) {
-    if (was.error !== null) throw new Error(was.error);
-    return was.task;
-  }
-  try {
-    const task = await backendFor.make(app).query<Task | null>("task", { task: ref });
-    asked.set(ref, { at: Date.now(), task, error: null });
-    return task;
-  } catch (error) {
-    asked.set(ref, { at: Date.now(), task: null, error: diag.messageOf(error) });
-    throw error;
-  }
-}
 
 // ---------------------------------------------------------------- checks
 
@@ -493,8 +336,6 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       return outcome;
     }
     case "export": {
-      const task = latestTask(app, "export", project, spec.since);
-      if (task !== null) return taskOutcome(task);
       // A failure from before the wait began (by more than RECENT_MS) isn't this export's, as for a share below.
       const job = jobs.get(home, jobs.keyOf("export", project));
       const stop = stalled(job, "the export");
@@ -515,11 +356,9 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
         if (row.state === "done") return { state: "done", line: row.path, data: { path: row.path } };
         return { state: "failed", line: row.state === "cancelled" ? "the export was cancelled" : `the export failed: ${row.error ?? "?"}` };
       }
-      return farmUnheard() ? { state: "pending", line: "looking at the farm's tasks" } : { state: "none", line: "no export of it is running or just ended (edit export starts one)" };
+      return { state: "none", line: "no export of it is running or just ended (edit export starts one)" };
     }
     case "review": {
-      const task = latestTask(app, "review", project, spec.since);
-      if (task !== null) return taskOutcome(task);
       const job = jobs.get(home, reviews.shareKey(project));
       const stop = stalled(job, "the share");
       if (stop !== null && !(job?.state === "failed" && job.updated_ms < spec.since - RECENT_MS)) return stop;
@@ -537,12 +376,9 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
         const said = reviews.shareSaid(published?.replaced === true ? { replace: true } : published?.unchanged === true ? { unchanged: true } : undefined);
         return { state: "done", line: `${shared?.url ?? "on the link"}${version === undefined ? "" : ` v${version} ${said}`}`, data: { url: shared?.url ?? null, version: version ?? null, said, ...(published?.replaced === true ? { replaced: true } : {}) } };
       }
-      return farmUnheard() ? { state: "pending", line: "looking at the farm's tasks" } : { state: "none", line: "no share of it is running or just ended (edit export --review starts one)" };
+      return { state: "none", line: "no share of it is running or just ended (edit export --review starts one)" };
     }
     case "full": {
-      const task = latestTask(app, "review", project, spec.since);
-      if (task !== null && !ENDED.has(task.state)) return { state: "pending", line: `the review isn't up yet: ${taskOutcome(task).line}` };
-      if (task?.state === "failed" || task?.state === "cancelled") return taskOutcome(task);
       const share = jobs.get(home, reviews.shareKey(project));
       if (share !== undefined && jobs.live(share) && share.state !== "waiting") return { state: "pending", line: `the review isn't up yet: ${reviews.shareNow(home, project).line ?? share.step ?? "sharing"}` };
       // Every language's file, each its own row (reviews.ts `fullBehind`): one still going is what's waited on.
@@ -559,8 +395,6 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
           ...(moving !== undefined && moving.total > 0 ? { data: { progress: moving.done / moving.total } } : {}),
         };
       }
-      // A review task just sent may not be heard yet: the version up now would read as the one waited on.
-      if (farmUnheard()) return { state: "pending", line: "looking at the farm's tasks" };
       // The review page's own word, wherever the share ran: its newest version's file named, or why it isn't.
       const { versions, url } = await cloudVersions(project);
       const newest = (versions ?? []).filter((one) => one.deleted !== true).sort((a, b) => b.n - a.n)[0];
@@ -573,18 +407,11 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       return { state: "pending", line: `v${newest.n}'s full-quality file isn't up yet` };
     }
     case "task": {
-      const task = await oneTask(app, spec.task ?? "");
-      if (task === null) return { state: "none", line: `no task ${spec.task ?? ""} (edit tasks lists them)` };
-      return taskOutcome(task);
+      return { state: "none", line: `no task ${spec.task ?? ""} (render farm retired)` };
     }
     case "agent": {
-      const task = latestTask(app, "agent", project, spec.since);
-      if (task !== null && !ENDED.has(task.state)) return taskOutcome(task);
       const turn = turnNow(app, project, spec.since);
       if (turn.state === "pending") return turn;
-      if (task !== null) return taskOutcome(task);
-      // An `edit do` just sent may not be heard yet: the turn that ended before it would read as the one waited on.
-      if (farmUnheard()) return { state: "pending", line: "looking at the farm's tasks" };
       // A new project's first message still to go (its import, or an agent slot): its turn is the one to come.
       const first = firstPrompt.waitingAll(app).find((one) => one.project === project);
       if (first !== undefined) return { state: "pending", line: first.why === null ? "its first message waits for its import" : `its first message waits for an agent slot: ${first.why}` };
@@ -822,22 +649,16 @@ function events_(context: RouteContext<App>): Response {
   const project = context.query.get("project") || null;
   const since = Number(context.query.get("since") ?? "") || Date.now() - 10 * 60_000;
   const live = context.query.get("follow") === "1";
-  const app = context.app;
   return stream((send, close) => {
     for (const event of events.recent(since, project)) send({ event });
     if (!live) {
       close();
       return () => {};
     }
-    // The farm's tasks said while someone listens.
-    farmTasks(app);
-    const following = setInterval(() => farmTasks(app), 30_000);
-    following.unref?.();
     const stop = events.subscribe((event) => {
       if (events.matches(event, project)) send({ event });
     });
     return () => {
-      clearInterval(following);
       stop();
     };
   });
@@ -1086,39 +907,19 @@ export function attach(app: App): void {
   if (watchTimer !== null) clearInterval(watchTimer);
   watchTimer = setInterval(() => {
     const watches = readWatches(app.store.home);
-    if (watches.length > 0) {
-      if (watches.some((watch) => ["export", "review", "full", "task", "agent"].includes(watch.spec.what))) farmTasks(app);
-      void lookAtWatches(app);
-    }
-    // Nobody listening or waiting for two minutes: the farm's tasks aren't followed.
-    if (farm.stop !== null && Date.now() - farm.wanted > 120_000 && events.listening() <= 1) unfollow(null);
+    if (watches.length > 0) void lookAtWatches(app);
   }, timing.watchMs);
   watchTimer.unref?.();
 }
 
 /** For tests: forget what was followed and said. */
 export function resetForTests(): void {
-  unfollow(null);
-  farm.failedAt = 0;
-  farm.error = null;
-  asked.clear();
   versionsSeen.clear();
   lastExport.clear();
   lastHolder.clear();
   signedIn = null;
   if (watchTimer !== null) clearInterval(watchTimer);
   watchTimer = null;
-}
-
-/** For tests: the farm's tasks as if Convex had answered. */
-export function farmForTests(tasks: Task[] | null): void {
-  const before = farm.tasks;
-  farm.tasks = tasks;
-  // null: followed but not heard from yet (`farmUnheard`).
-  if (tasks === null) farm.since = Date.now();
-  if (before !== null && tasks !== null) for (const task of tasks) told(task, before.find((one) => one.taskId === task.taskId));
-  farm.stop ??= () => {};
-  farm.wanted = Date.now();
 }
 
 export function routes(router: Router<App>): void {

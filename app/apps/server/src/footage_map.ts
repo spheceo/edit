@@ -207,7 +207,6 @@ async function heldNow(app: App): Promise<Held> {
 /** For tests: nothing kept. */
 export function reset(): void {
   heldCache = null;
-  listed = null;
   saved.clear();
   pulling.clear();
 }
@@ -269,31 +268,10 @@ export interface MachineRow {
   tasks?: string[];
 }
 
-/**
- * The signed-in person's machines as the farm's Convex has them (`editFarm:machines`), each with the footage summary
- * its last heartbeat sent (farm/index.ts `beatArgs`: a list of the projects it holds most of). Tests set `list`.
- */
+/** Hook for tests; render farm was retired so no remote machine list is queried. */
 export const machinesHook = {
-  list: async (home: string): Promise<MachineRow[]> => {
-    // One read serves a whole `edit projects` listing (a project each asks), for 10 s.
-    if (listed !== null && Date.now() - listed.at < 10_000) return listed.rows;
-    const { farm } = await import("./farm/backend.ts");
-    type Row = { machineId: string; name: string; kind?: "own" | "boat"; status?: string; lastSeen: number; footage?: { totalBytes: number; projects: { id: string; bytes: number; complete: boolean }[] } | null; running?: { shortId: string }[] };
-    const rows = await farm(home).query<Row[]>("machines", {});
-    const out = rows.map((row) => ({
-      machineId: row.machineId,
-      label: row.name,
-      kind: row.kind,
-      status: row.status,
-      lastSeen: row.lastSeen,
-      footage: row.footage ? { totalBytes: row.footage.totalBytes, projects: Object.fromEntries(row.footage.projects.map((p) => [p.id, { bytes: p.bytes, complete: p.complete }])) } as Held : null,
-      tasks: (row.running ?? []).map((t) => t.shortId),
-    }));
-    listed = { at: Date.now(), rows: out };
-    return out;
-  },
+  list: async (_home: string): Promise<MachineRow[]> => [],
 };
-let listed: { at: number; rows: MachineRow[] } | null = null;
 
 /** The machines holding some of project `projectId`'s footage, the most first; a machine that's down or kicked isn't one. */
 export async function footageWhere(projectId: string, home: string): Promise<Where[]> {

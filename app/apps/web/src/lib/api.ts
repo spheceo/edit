@@ -246,27 +246,6 @@ export interface BackgroundLine {
   unit?: string;
 }
 
-
-/** A task on the farm (the server's /api/farm/tasks, Convex's editFarm:tasks): yours, chunks folded into their export. */
-export interface FarmTask {
-  taskId: string;
-  shortId: string;
-  kind: "agent" | "export" | "export-chunk" | "review" | "clean" | "frames" | "clip" | "thumb" | "command";
-  projectId: string | null;
-  projectName: string | null;
-  what: string;
-  state: "queued" | "placed" | "running" | "done" | "failed" | "cancelled";
-  machine: string | null;
-  progress: number;
-  step: string | null;
-  why: string | null;
-  error: string | null;
-  createdAt: number;
-  endedAt: number | null;
-  chunks: { total: number; done: number; running: number; machines: number } | null;
-  result?: string | null;
-}
-
 export const api = {
   projects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/projects"),
   /** Home's New project: a person's (`byPerson`). */
@@ -357,9 +336,6 @@ export const api = {
   /** Deletes one of them (its file too); the list after. */
   deleteExport: (id: string, path: string) => request<ExportRecord[]>("POST", `/api/projects/${id}/exports/delete`, { path }),
   cancelExport: (id: string) => request<{ cancelled: boolean }>("POST", `/api/projects/${id}/export/cancel`),
-  farmTasks: () => request<FarmTask[]>("GET", "/api/farm/tasks"),
-  cancelFarmTask: (id: string) => request<{ state: string }>("POST", `/api/farm/tasks/${id}/cancel`),
-  retryFarmTask: (id: string) => request<{ state: string }>("POST", `/api/farm/tasks/${id}/retry`),
   /** Exports the edit's marked stretches (the agent's set_ranges) to this computer: a video each, or one of them joined (ranges.ts). */
   exportRanges: (id: string, mode: RangesMode, options: ExportOptions, watermark: string | null) =>
     request<RangesBatch>("POST", `/api/projects/${id}/export-ranges`, { mode, options, watermark }),

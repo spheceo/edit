@@ -12,31 +12,19 @@ import { changed, steadyWords } from "../src/cli_events.ts";
 import { duration, EXIT, firstNonzero, jobKeyOf, joined, keyQuery, out, thenEnv, timing as waitTiming, waitOn } from "../src/cli_wait.ts";
 import * as effects from "../src/effects.ts";
 import * as events from "../src/events.ts";
-import { backendFor } from "../src/farm/routes.ts";
 import { Router } from "../src/http/router.ts";
 import * as jobs from "../src/jobs.ts";
 import * as waits from "../src/waits.ts";
 
 let home: string;
-const savedBackend = backendFor.make;
 
 beforeEach(() => {
   home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "edit-events-")));
   events.resetForTests();
   waits.resetForTests();
-  // Never Convex: the farm's tasks are the test's.
-  backendFor.make = () => ({
-    query: () => Promise.reject(new Error("no farm in tests")),
-    mutation: () => Promise.reject(new Error("no farm in tests")),
-    watch: (_name, _args, _onValue, onError) => {
-      onError(new Error("no farm in tests"));
-      return () => {};
-    },
-  });
 });
 
 afterEach(() => {
-  backendFor.make = savedBackend;
   waits.resetForTests();
   fs.rmSync(home, { recursive: true, force: true });
 });
@@ -155,7 +143,6 @@ test("the job table says its waits and failures on the stream as they happen", (
 
 test("a wait ends as failed at once when its work stalls waiting on something it can't get, or fails", async () => {
   const app = appWith([{ id: "p1", state: "running", progress: 0.85, path: "/x.mp4", updated_ms: Date.now() }]);
-  waits.farmForTests([]);
   const since = Date.now();
   expect((await waits.check(app, { what: "export", project: "p1", since })).state).toBe("pending");
   const key = jobs.begin(home, "export", "p1", {});
@@ -171,7 +158,6 @@ test("a wait ends as failed at once when its work stalls waiting on something it
 });
 
 test("edit wait export: a failed export from before the wait isn't this one's, and doesn't end it", async () => {
-  waits.farmForTests([]);
   const key = jobs.begin(home, "export", "p1", {});
   jobs.settle(home, key, "failed", { error: "yesterday's disk was full" });
   // The wait began well after that failure (by more than the ten minutes a just-ended export counts for).
@@ -220,22 +206,14 @@ test("edit wait <key>: a key edit jobs lists goes to its own wait, a prefix of o
   expect(() => jobKeyOf("share", keys)).toThrow('"share" matches share:p1-2, share:p1-3');
 });
 
-test("edit wait agent: waits while the farm hasn't answered, and a turn from before the wait isn't the one waited on", async () => {
+test("edit wait agent: a turn from before the wait isn't the one waited on", async () => {
   const since = Date.now();
   let entries: { kind: string; at?: number; text?: string }[] = [
     { kind: "user", at: since - 3 * 3600_000, text: "Tighten the intro" },
     { kind: "assistant", at: since - 3 * 3600_000, text: "Tightened." },
   ];
   const app = { ...appWith(), agents: { turn: () => ({ running: false, entries }) } } as unknown as App;
-  // `edit do` just sent its task; the farm hasn't answered yet.
-  waits.farmForTests(null);
-  expect(await waits.check(app, { what: "agent", project: "p1", since })).toEqual({ state: "pending", line: "looking at the farm's tasks" });
-  // Heard, its task placed: it waits on that.
-  const task = { taskId: "t1", shortId: "ag12c", kind: "agent", projectId: "p1", projectName: "Boyfriends", what: "Now the outro", state: "placed", machine: "kenobi", progress: 0, step: null, why: null, error: null, attempts: 0, createdAt: since, startedAt: null, endedAt: null };
-  waits.farmForTests([task]);
-  expect((await waits.check(app, { what: "agent", project: "p1", since })).state).toBe("pending");
-  // No task and only a turn from hours ago: nothing to wait on, never done.
-  waits.farmForTests([]);
+  // Only a turn from hours ago: nothing to wait on, never done.
   expect((await waits.check(app, { what: "agent", project: "p1", since })).state).toBe("none");
   // A turn that ended just now is the one waited on.
   entries = [
@@ -245,29 +223,10 @@ test("edit wait agent: waits while the farm hasn't answered, and a turn from bef
   expect(await waits.check(app, { what: "agent", project: "p1", since })).toMatchObject({ state: "done", line: "the agent's turn ended: Outro tightened." });
 });
 
-test("a farm task is followed to its end, and its changes are said on the stream (a retry, a failure)", async () => {
-  const app = appWith();
-  const task = { taskId: "t1", shortId: "ab12c", kind: "review", projectId: "p1", projectName: "Boyfriends", what: "review link", state: "running", machine: "kenobi", progress: 0.5, step: "exporting", why: null, error: null, attempts: 0, createdAt: Date.now(), startedAt: Date.now() - 60_000, endedAt: null };
-  waits.farmForTests([task]);
-  const running = await waits.check(app, { what: "task", task: "ab12c", since: Date.now() });
-  expect(running.state).toBe("pending");
-  expect(running.line).toContain("review ab12c on kenobi: 50% exporting · about 1 min left");
-  // The review's full-quality file isn't up while its review task runs.
-  expect((await waits.check(app, { what: "full", project: "p1", since: Date.now() })).line).toStartWith("the review isn't up yet");
-  waits.farmForTests([{ ...task, attempts: 1 }]);
-  waits.farmForTests([{ ...task, attempts: 1, state: "failed", error: "the share failed: disk full", endedAt: Date.now() }]);
-  expect(events.recent(0).map((one) => `${one.severity} ${one.text}`)).toEqual(["warn review ab12c tried again (try 2)", "error review ab12c failed: the share failed: disk full"]);
-  const failed = await waits.check(app, { what: "review", project: "p1", since: Date.now() });
-  expect(failed).toMatchObject({ state: "failed", line: "review ab12c failed: the share failed: disk full" });
-  waits.farmForTests([{ ...task, state: "done", progress: 1, endedAt: Date.now(), result: JSON.stringify({ url: "https://feedback.example/r/abc", version: 3 }) }]);
-  expect(await waits.check(app, { what: "review", project: "p1", since: Date.now() })).toMatchObject({ state: "done", line: "https://feedback.example/r/abc v3", data: { url: "https://feedback.example/r/abc", version: 3 } });
-});
-
 test("/api/wait streams the state as it changes, the warnings on its project at once, then one end line", async () => {
   waits.timing.lookMs = 20;
   const rows = [{ id: "p1", state: "running", progress: 0.4, path: "/x.mp4", updated_ms: Date.now() }];
   const app = appWith(rows);
-  waits.farmForTests([]);
   const router = new Router<App>();
   waits.routes(router);
   const found = router.match("GET", "/api/wait");
@@ -309,7 +268,6 @@ test("/api/wait streams the state as it changes, the warnings on its project at 
 test("a watch held by the server ends with an event once its work is done, and is let go", async () => {
   const rows: Row[] = [{ id: "p1", state: "running", progress: 0.4, path: "/x.mp4", updated_ms: Date.now() }];
   const app = appWith(rows);
-  waits.farmForTests([]);
   const router = new Router<App>();
   waits.routes(router);
   const add = router.match("POST", "/api/watches");

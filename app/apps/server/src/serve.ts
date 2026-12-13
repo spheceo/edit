@@ -24,7 +24,6 @@ import { createApp, hostname, type App } from "./app.ts";
 import { pauseForExports, setListening, smoothsFast } from "./broll.ts";
 import { makeRoomAsync, startCleaning } from "./cache_cleanup.ts";
 import * as clean from "./clean.ts";
-import { startBoat } from "./farm/boat.ts";
 import * as cloud from "./cloud.ts";
 import { setSmoothByDefault } from "./cutin.ts";
 import * as diag from "./diag.ts";
@@ -82,8 +81,6 @@ import * as houseWordsPass from "./house_words_pass.ts";
 import * as agentSessions from "./agent_sessions.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import * as exportAhead from "./export_ahead.ts";
-import * as exportFarm from "./export_farm.ts";
-import * as farm from "./farm/index.ts";
 import * as remoteAsk from "./remote_ask.ts";
 import * as reviews from "./reviews.ts";
 import * as retryAfterUpdate from "./retry_after_update.ts";
@@ -534,8 +531,6 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     // The cache kept by each project's state; a project with an effect rendering, or an export waiting on one, is in work.
     busy.registerProjectWork((id) => effects.renderingLine(id) !== null || effects.waitingHere(id));
     phase("cache cleaning", () => startCleaning(app));
-    // The farm's boat.dev machines, on the one machine set up to drive them (farm/boat.ts).
-    startBoat(app);
     exportRoom.make = (wanted) => makeRoomAsync(app, wanted).then(() => {});
     seams.broll.stopLeftoverMaps?.();
     // Tools register here; the subtitles' and captions' register as their modules load (through seams).
@@ -598,13 +593,10 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     optional("effect renders", () => void effectCloud.start(app));
     // Exports made ahead: once a project's edits rest, its next share's export is made in the background, so the share reuses it.
     if (!trials) optional("export ahead", () => exportAhead.start(app));
-    if (!trials) optional("the chunk cache and the idle pre-render", () => exportFarm.start(app));
     // Originals still going up from here, noted before the cache's cleaner runs, so their local copies are kept.
     optional("uploads going up", () => seams.cloudMedia.noteOriginalsGoingUp(app.store.home));
     // Projects archived on Repack: their big files freed here, and restores asked for done.
     if (!trials) optional("archive", () => archive.start(app));
-    // The farm (farm/): this machine takes tasks from the person's queue, on a prod Edit only.
-    optional("farm", () => farm.start(app));
     // Script mode: Writer's scripts on this Mac brought in once, and its background work.
     optional("writer", () => writer.start(app, { trials }));
     // Ideas: runs this Mac had going when it stopped, marked stopped in the cloud.
@@ -644,7 +636,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
       try {
         // Edits' and scripts' locks let go together, inside the quit budget; the log's last lines go up beside them (at most 3 s).
         // The timings held for their next write go first, so they leave with the log (trace.ts).
-        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), trace.flush().then(() => logShip.finish()), farm.shutdown(), events.drained()]);
+        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), trace.flush().then(() => logShip.finish()), events.drained()]);
       } catch (error) {
         if (!seams.isUnavailable(error)) diag.warn("cloud", `on the way out: ${diag.messageOf(error)}`);
       }
@@ -668,7 +660,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     if (imports > 0) diag.info("update", `${imports} script import(s) stopped before restarting: they carry on after it`);
     jobs.freeze();
     // Saves pushed and locks let go, within the quit's budget.
-    await Promise.race([Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), farm.shutdown(), events.drained()]).catch(() => undefined), Bun.sleep(TIMING.QUIT_BUDGET)]);
+    await Promise.race([Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), events.drained()]).catch(() => undefined), Bun.sleep(TIMING.QUIT_BUDGET)]);
     // Every program this run started stops before the new run starts its own on the same files.
     const stopped = await stopChildren();
     if (stopped.length > 0) diag.info("update", `stopped ${stopped.length} process(es) before restarting (${[...new Set(stopped)].join(", ")}): their work carries on after it`);
@@ -934,8 +926,7 @@ async function resumeJobs(app: App): Promise<void> {
       void reviews.resumeFull(app.store.home, job).catch(settleBehind(app.store.home, job.key, "review", `${job.project}: its full-quality file`, () => reviews.fullGone(app.store.home, path)));
     },
     share: (job) => reviews.resumeShareJob(app, job),
-    // A clean sent to the farm (`edit clean --on/--anywhere`): its task followed again, its cleaned copies imported as it ends.
-    clean: async (job) => (await import("./clean_farm.ts")).resume(app, job),
+    clean: (job) => clean.resumeHere(app, job),
     fix: (job) => reviews.resumeFix(app, job),
     turn: (job) => {
       if (app.agents.resumeTurn === undefined) throw new jobs.Gone("no agent panel here");

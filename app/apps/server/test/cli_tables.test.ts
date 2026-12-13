@@ -5,7 +5,6 @@ import { expect, test } from "bun:test";
 
 import { channelWords, jobKeyShown, jobsTable, projectsOnChannel, projectsTable, shownJobs } from "../src/cli.ts";
 import { clipMiddle, table, thisMachine } from "../src/cli_client.ts";
-import { machinesTable, tasksTable, type Machine, type Task } from "../src/cli_farm.ts";
 import { whereText } from "../src/cli_footage.ts";
 import { scriptsTable } from "../src/cli_script.ts";
 import { viewText } from "../src/cli_cache.ts";
@@ -55,26 +54,9 @@ test("edit project names its channel with its id; edit projects --channel takes 
   expect(() => ids("Bodycam Weekly")).toThrow(/no channel is called Bodycam Weekly: Female Felons/u);
 });
 
-test("edit jobs, tasks and machines fit 80 columns", () => {
+test("edit jobs fits 80 columns", () => {
   const jobs = [{ key: "export:p1795378824613-3315:with-a-long-tail", short: "kofvg", kind: "export", state: "running", step: "rendering chunks of the long middle stretch", updated_ms: now, progress: 0.42, eta_s: 400, why: "waiting for room on the disk, 12 GB short of what it needs" }];
   fits(jobsTable(jobs, ROOM));
-  const task: Task = {
-    taskId: "t1", shortId: "r7gms", kind: "agent", projectId: "p1", projectName: LONG, what: "Please take this edit from its first pass to a finished cut with every note", state: "running",
-    machine: "Siphesihle’s MacBook Air M4", pinned: null, progress: 0.3, step: "looking at the cut-ins one by one and fixing what's off", why: null, error: null, attempts: 1, owner: "Sphe",
-    createdAt: now, startedAt: now - 60_000, endedAt: null, chunks: null, place: "1st on Siphesihle’s MacBook Air M4", turn: { model: "opus", effort: "high", budget_usd: 5, spent_usd: 0.84 },
-  };
-  const lines = fits(tasksTable([task, { ...task, shortId: "l6ihm", kind: "review", state: "failed", error: "the share's upload stopped: the network went away for too long" }], ROOM));
-  expect(lines[1]).toMatch(/^r7gms +agent/u);
-  const machine: Machine = {
-    machineId: "m123456789abcdef",
-    name: "Siphesihle’s MacBook Air M4", owner: "Sphe", mine: true, status: "up", kind: "mac", build: "nightly-110", platform: "darwin", cores: 10, memoryBytes: 16e9, gpu: null, encoders: ["hw-videotoolbox", "sw-x264"], claude: true, lastSeen: now,
-    headroom: { idleSeconds: 600, userActive: false, load: 2.2, trend: "flat", availableBytes: 11e9, memory: "low", power: "battery" },
-    footage: { totalBytes: 24e9, projects: [] }, running: [{ shortId: "r7gms", kind: "export", what: "Export", progress: 0.5 }],
-  };
-  const shown = fits(machinesTable([machine, { ...machine, name: "Siphesihle’s MacBook Air", status: "down" }], ROOM)).join("\n");
-  // Two machines whose names differ at their ends stay told apart.
-  expect(shown).toContain("Air M4");
-  expect(shown).toContain("m1234567");
   expect(clipMiddle("Siphesihle’s MacBook Air M4", 12)).toBe("Siphes…ir M4");
 });
 

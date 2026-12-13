@@ -6,8 +6,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 
-import { resume as resumeClean } from "../src/clean_farm.ts";
-import { chunkDirOf, cleanNeed, cleanProjectMedia, cleanRefusal, sourceFolder, type CleanProjectItemResult } from "../src/clean.ts";
+import { chunkDirOf, cleanNeed, cleanProjectMedia, cleanRefusal, resumeHere as resumeClean, sourceFolder, type CleanProjectItemResult } from "../src/clean.ts";
 import { Answered } from "../src/cli_client.ts";
 import { followClean, RESTART_WAIT_MS, type CleanStatus } from "../src/cli_clean.ts";
 import { cleanCache } from "../src/cache_cleanup.ts";

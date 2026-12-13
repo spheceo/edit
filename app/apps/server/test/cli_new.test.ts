@@ -6,7 +6,6 @@ import * as nodePath from "node:path";
 
 import { target } from "../src/cli_client.ts";
 import { clock, isOpen, noteLine, saidLine } from "../src/cli_feedback.ts";
-import { turnFlags } from "../src/cli_farm.ts";
 import { channelNamed, defaultChannel, run as editNew, START, type Channel } from "../src/cli_new.ts";
 import { stateLines, type State } from "../src/cli_project.ts";
 import { parseTime, run as stills, timeName } from "../src/cli_stills.ts";
@@ -79,15 +78,6 @@ test("edit feedback done says how the note stands in words, not the tool's JSON"
   expect(saidLine(said)).toBe("s57abc: fixed in the edit; not on the review yet (changed: 0.00–3.00s)");
   expect(saidLine(JSON.stringify({ changed: [], note: "s57abc", status: "fixed", warning: "nothing you changed" }))).toBe("s57abc: fixed\nnothing you changed");
   expect(saidLine("left s57abc open, saying why on the review")).toBe("left s57abc open, saying why on the review");
-});
-
-test("edit do's --budget is US dollars and --model is passed on as given", () => {
-  const given = (values: Record<string, string>) => ({ get: (name: string) => values[name] });
-  expect(turnFlags(given({ budget: "$12.50", model: "opus" }))).toEqual({ budget: 12.5, model: "opus" });
-  expect(turnFlags(given({}))).toEqual({});
-  expect(() => turnFlags(given({ budget: "lots" }))).toThrow("--budget is US dollars");
-  expect(() => turnFlags(given({ budget: "3" }))).toThrow("at least $5");
-  expect(turnFlags(given({ budget: "5" }))).toEqual({ budget: 5 });
 });
 
 test("a project's state reads as lines: its import, agent, lock, renders, export, farm tasks, waits and questions", () => {

@@ -10,7 +10,6 @@
 import { afterEach, expect, test } from "bun:test";
 
 import * as headroom from "../src/headroom.ts";
-import { chunkBudget } from "../src/export_farm.ts";
 import { expectedBytes, exportNeed, reviewBytes, roomFor, roomShort } from "../src/exports.ts";
 import * as localFirst from "../src/local_first.ts";
 import * as memory from "../src/memory.ts";
@@ -223,25 +222,6 @@ test("memory on the team's machines: ok, low or tight by what's available now, a
   console.log(lines.join("\n"));
 });
 
-// Nov 30: the chunk cache (export_farm.ts) is a quarter of the room over what Edit keeps free, at most 8 GB: a cache,
-// never room taken from footage.
-test("on the team's Macs: what the chunk cache may hold, and more room never holds less", () => {
-  const lines: string[] = [];
-  for (const mac of MACS) {
-    const budget = chunkBudget(mac.free, 0);
-    expect([mac.who, budget <= Math.max(0, mac.free - 15 * GB)]).toEqual([mac.who, true]);
-    lines.push(`${mac.who}: has ${mac.free / GB} GB free; the chunk cache may hold ${(budget / GB).toFixed(1)} GB`);
-  }
-  expect(chunkBudget(17 * GB, 0)).toBeCloseTo(0.5 * GB, -6);
-  expect(chunkBudget(10 * GB, 0)).toBe(0);
-  let before = 0;
-  for (let free = 0; free <= 150 * GB; free += GB) {
-    const now = chunkBudget(free, 0);
-    expect(now >= before).toBe(true);
-    before = now;
-  }
-  console.log(lines.join("\n"));
-});
 
 // #37, Dec 1: an export's room, one sum at its start and as it begins (exports.ts `exportNeed`), on the team's Macs and
 // on kenobi that evening (5.6 GB free, then 7.9 after 1.8 GB was freed by hand): a 47-minute share at 1080p, high,

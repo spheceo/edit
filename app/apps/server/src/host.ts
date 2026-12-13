@@ -50,7 +50,6 @@ import { join, parent } from "./paths.ts";
 import * as progress from "./progress.ts";
 import * as scheduler from "./scheduler.ts";
 import { turnsRunning } from "./agent_slots.ts";
-import { tasksHere } from "./farm/here.ts";
 import { shortId } from "./short_id.ts";
 import { diskHooks as storageDisk, keepFreeBytes, ledger } from "./storage.ts";
 import { appBundle, compiled } from "./update.ts";
@@ -836,12 +835,6 @@ function waitingRows(app: App): jobs.Shown[] {
     out.push({ key: `agent:${one.project}:first-message`, kind: "agent", project: one.project, state: "waiting", step: "its first message waits for an agent slot", why: one.why, updated_ms: now });
   }
   for (const project of memory) out.push({ key: `agent:${project}:memory`, kind: "agent", project, state: "waiting", step: "an agent turn waits for memory", why: "memory is short here", updated_ms: now });
-  for (const task of tasksHere()) {
-    if (task.state !== "running") continue;
-    const waiting = task.step !== null && /\bwaiting\b/iu.test(task.step);
-    if (!waiting) continue;
-    out.push({ key: `task:${task.taskId}`, kind: "task", project: task.projectId, state: "waiting", step: task.step ?? task.what, ...(task.why === null || task.why === "" ? {} : { why: task.why }), updated_ms: now });
-  }
   return out;
 }
 

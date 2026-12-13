@@ -2,16 +2,12 @@ import { afterEach, expect, test } from "bun:test";
 
 import { takeSlot } from "../src/agent_slots.ts";
 import type { App } from "../src/app.ts";
-import { places, type QueueTask } from "../src/farm/queue.ts";
-import { backendFor } from "../src/farm/routes.ts";
 import { agentStep, lastLine, turnStatus, waitsNow, whileWaiting, workingLine } from "../src/turn_status.ts";
 import * as waits from "../src/waits.ts";
 
 const MIN = 60_000;
-const savedBackend = backendFor.make;
 
 afterEach(() => {
-  backendFor.make = savedBackend;
   waits.resetForTests();
 });
 
@@ -40,9 +36,7 @@ test("a running turn says how long it has run, whether it waits on renders, and 
   expect(turnStatus(app, "p2")).toEqual({ running: false, since: null, last: null, waiting: false });
   // Long words cut to a line, markdown left out.
   expect(lastLine(`**${"word ".repeat(40)}**`)).toHaveLength(90);
-  // edit wait agent says the same line (no farm here: the test's own, with no tasks).
-  backendFor.make = () => ({ query: () => Promise.reject(new Error("no farm")), mutation: () => Promise.reject(new Error("no farm")), watch: () => () => {} });
-  waits.farmForTests([]);
+  // edit wait agent says the same line.
   expect(await waits.check(app, { what: "agent", project: "p1", since: now })).toMatchObject({ state: "pending", line: "the agent is working · 34 min so far · last: “Now the music:”" });
 });
 
@@ -51,9 +45,6 @@ test("an agent task reads its machine's line; one from a build before #44 (a fix
   expect(agentStep({ step: "working · 3 min so far · last: “Cut the intro.”", startedAt: now - 9 * MIN }, now)).toBe("working · 3 min so far · last: “Cut the intro.”");
   expect(agentStep({ step: "the agent is working", startedAt: now - 9 * MIN }, now)).toBe("working · 9 min so far");
   expect(agentStep({ step: "waiting for an agent slot: 1 agent turn running here, the most this machine runs at once", startedAt: now - 2 * MIN }, now)).toStartWith("waiting for an agent slot");
-  // edit tasks guesses no end for a running turn, whatever fraction an older build sends.
-  const turn: QueueTask = { shortId: "ukvo6", kind: "agent", state: "running", machine: "kenobi", progress: 0.1, createdAt: now - 20 * MIN, startedAt: now - 20 * MIN, endedAt: null, why: null };
-  expect(places([turn], [], now).get("ukvo6")).toMatchObject({ startsIn: 0, doneIn: null });
 });
 
 test("a turn waiting on renders lends its slot: one more turn may start, at most one lent per slot, never while memory is short (#48)", async () => {

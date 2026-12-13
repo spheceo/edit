@@ -93,7 +93,6 @@ import * as effectCloud from "./effect_cloud.ts";
 import { BUILD } from "./version.ts";
 import { jsonForSerde } from "./rust.ts";
 import * as remoteSupport from "./remote_support.ts";
-import * as farm from "./farm/routes.ts";
 import * as waits from "./waits.ts";
 import * as languages from "./languages.ts";
 
@@ -139,7 +138,6 @@ export function buildRouter(): Router<App> {
   accounts.routes(router);
   logRead.routes(router);
   remoteSupport.routes(router);
-  farm.routes(router);
   waits.routes(router);
   remoteControl.routes(router);
   windowFocus.routes(router);

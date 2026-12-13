@@ -25,7 +25,6 @@ import { cancelScriptShare } from "../writer/api";
 import { ChannelAvatar } from "./Channels";
 import { loadExportFolder, openExportFolder, useExportFolder } from "./ExportFolder";
 import { ExportSteps } from "./ExportSteps";
-import { FarmTasks } from "./FarmTasks";
 import { FolderPicker } from "./FolderBrowser";
 import { ProblemView } from "./ProblemView";
 import { Button, cx, DialogTitle, Modal } from "./ui";
@@ -322,7 +321,6 @@ export function ExportsView({ channelOf, onViewed }: { channelOf: (project: stri
   const older = (files?.length ?? 0) - fresh.length;
   return (
     <div className="-mx-4 -mt-3 flex flex-col">
-      <FarmTasks />
       {going.length > 0 && (
         <section>
           <div className="flex items-center gap-1.5 border-t border-line px-4 pt-4 pb-2 text-[13px] font-medium text-muted">

@@ -2259,14 +2259,9 @@ function archivedExports(app: App, wanted: number): number {
   }
 }
 
-/** The farm's chunk cache kept to its budget (export_farm.ts `trimCache`: none while the disk is short of what Edit keeps free); bytes freed. */
-async function trimChunkCache(cache: string, took: (path: string, bytes: number) => void = () => {}): Promise<number> {
-  try {
-    return await (await import("./export_farm.ts")).trimCache(cache, null, Date.now(), took);
-  } catch (error) {
-    diag.warn("cache", `the chunk cache: ${diag.messageOf(error)}`);
-    return 0;
-  }
+/** Unused since the render farm was retired; kept as a zero-op helper. */
+async function trimChunkCache(_cache: string, _took: (path: string, bytes: number) => void = () => {}): Promise<number> {
+  return 0;
 }
 
 /** The edits marked done on Home (none when Later can't be reached: ordered by when they were worked on alone). */

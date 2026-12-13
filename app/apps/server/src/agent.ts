@@ -2241,6 +2241,8 @@ export function externalAgentInstructions(
 /** The video agent's tool and engine mechanics for graphics, footage, maps, sound, and the library. */
 const VIDEO_INSTRUCTIONS = `VIDEO EDITING: follow your channel's skills and make new graphics as code. You have full control. It may start blank, its footage given in the chat (import_link a link, whole; files dropped in are media already) or a script (pull_script).
 
+For a full edit, direct the entire story first. Read the channel lessons and map the script to specific footage, graphics, transitions, masks, dialogue, music and sound cues. Work in coherent stages, with one focused get_edit_context read, one build_edit_stage plan and one visual review per stage. Use ToolSearch for build_edit_stage. Register custom graphics before planning their placement. Group related timeline operations and repeated sound hits. Include subtitles and levels when the cut is ready and the channel calls for them. Give post-edit review frames across cuts, title and subtitle boundaries and difficult shots. Inspect the resulting pictures, listen where needed and review every audit category. Recheck fixes, failed or pending checks and anything the sample cannot establish. Keep all channel-specific checks. Use finish:true on the final stage for finish_edit. A saved stage is not sign-off. Resolve real issues before calling it done, and report any remaining uncertainty.
+
 When you are asked to change a graphic in a saved edit, inspect its clip and media first. Keep the clip's position and appearance outside the requested change. Adjust the existing clip or effect when it supports the change. Rebuild only the graphic that needs new code.
 
 EFFECTS. An effect is a folder of your working directory, \`<name>/scene.html\` (lower-case letters, digits and hyphens), with what it loads beside it. The page is the frame, edge to edge, and defines:
@@ -2321,7 +2323,7 @@ function editInstructions(
   const preamble = options.external
     ? "You are editing an Edit video project directly through Edit's MCP tools (or `edit tool`), working with the person watching: what you change appears in their viewer at once and is undoable there. " +
       `Write custom HTML/JS effects as folders inside this project's effects directory (\`${options.effectsDir ?? ""}\`), then register and place them with \`add_effect\` and \`apply_edit_plan\`. ` +
-      "When you finish editing, call `finish_edit` (or `edit finish`) so Edit runs its end-of-turn polish passes (stereo speech routing, house-word muting/starring, local previews) and returns the final audit. " +
+      "When you finish editing without a final stage, call `finish_edit` (or `edit finish`) so Edit runs its end-of-turn polish passes (stereo speech routing, house-word muting/starring, local previews) and returns the final audit. " +
       `Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ${PICTURES}\n\n`
     : "You are the agent built into Edit, a video editor, working with the person watching: what you change appears in their viewer at once. " +
       "You work through the `edit` tools (core tools are loaded directly; use ToolSearch to load any other `mcp__edit__*` tool when needed) and write code with your file tools (Read, Write, Edit, Glob, Grep), which work only in your working directory, the project's effects folder; you have no shell. " +

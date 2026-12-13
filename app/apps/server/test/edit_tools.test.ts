@@ -1413,3 +1413,32 @@ test("the audit of a revision is run once while it holds, and again for a new re
     auditHooks.now = clock;
   }
 });
+
+test("a planned stage saves related changes together and returns the resulting audit and pictures", async () => {
+  const { app, id, fixture } = setUp("stage");
+  const drawn: number[][] = [];
+  fixture.native.renderFrames = async ({ frames }) => {
+    drawn.push(frames);
+    return [{ data: Buffer.from("sheet"), width: 80, height: 60, mime: "image/png" }];
+  };
+  const operations = [0, 30].map((start) => ({ op: "add", clip: { type: "text", start, duration: 30, text: "Title" } }));
+  const args = { base_rev: 1, operations, review_frames: [0, 29, 30, 59] };
+  const result = await tool(app, "build_edit_stage", args);
+  expect(result.isError, result.content[0]?.text).toBe(false);
+  expect(drawn).toEqual([[0, 29, 30, 59]]);
+  expect(app.store.get(id)!.rev).toBe(2);
+  expect(result.content.some((item) => item.text?.includes("review_edit:") && item.text.includes("audit"))).toBe(true);
+  expect(result.content.some((item) => item.type === "image")).toBe(true);
+  expect(await refused(app, "build_edit_stage", args)).toContain("base_rev");
+  expect(projectOf(app, id).clips).toHaveLength(2);
+});
+
+test("a stage rejects cross-project arguments and preserves the plan's all-or-nothing validation", async () => {
+  const { app, id } = setUp("stage-guard");
+  const args = { base_rev: 1, review_frames: [0], operations: [{ op: "add", clip: { type: "text", text: "Title", start: 0, duration: 30 } }] };
+  expect(await refused(app, "build_edit_stage", { ...args, levels: { project_id: "elsewhere" } })).toContain("this project");
+  expect(await refused(app, "build_edit_stage", { ...args, operations: [...args.operations, { op: "bad" }] })).toContain("unknown op");
+  expect(projectOf(app, id).clips).toHaveLength(0);
+  expect(await refused(app, "build_edit_stage", { ...args, review_frames: [60] })).toContain("visual review");
+  expect(projectOf(app, id).clips).toHaveLength(1);
+});

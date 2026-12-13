@@ -54,6 +54,70 @@
     "name": "get_project_brief"
   },
   {
+    "description": "Build and review a stage in order. Timeline operations save atomically. Each later pass saves separately. On failure check what landed and retry only unfinished steps. Always inspect the sheet and audit, including pending checks. Use this after choosing shots and registering graphics.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        },
+        "base_rev": {
+          "type": "integer"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "apply_edit_plan operations in timeline frames, including cover_cut_in, graphics, transitions and keyframes."
+        },
+        "masks": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "One media_masks argument object per source. Include every existing mask to retain."
+        },
+        "subtitles": {
+          "type": "object",
+          "description": "add_subtitles arguments. Fills missing lines only."
+        },
+        "levels": {
+          "type": "object",
+          "description": "level_footage arguments. Only untouched clips."
+        },
+        "sounds": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "add_from_library argument objects in placement order. Combine repeated hits with times or frames."
+        },
+        "finish": {
+          "type": "boolean",
+          "description": "Run finish_edit with stereo and house-word passes before the final visual review."
+        },
+        "review_frames": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 24,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": "Post-edit timeline frames spanning the creative choices, cuts and boundaries to review together."
+        }
+      },
+      "required": [
+        "base_rev",
+        "review_frames"
+      ],
+      "additionalProperties": false
+    },
+    "name": "build_edit_stage"
+  },
+  {
     "description": "Run Edit's end-of-turn polish passes on the project (route one-sided speech to both ears, mute house words in footage/narration and star them on screen, warm local previews) and return the final mechanical audit. Call once when finishing an editing session from an external MCP client or CLI.",
     "inputSchema": {
       "properties": {

@@ -7,6 +7,7 @@
 // store, so the open UI updates live. Agents read their text: change it
 // with care.
 
+import { buildEditStage } from "./edit_stage.ts";
 import { inLanguage, ORIGINAL } from "@edit/types/languages";
 import { defaultExportPath } from "./export_folder.ts";
 import * as fs from "node:fs";
@@ -304,6 +305,7 @@ function imageContent(picture: EncodedImage, caption: string): Content[] {
 const TOOLS: [string, (call: ToolCall) => Promise<Content[]> | Content[]][] = [
   ["get_project_brief", getProjectBrief],
   ["finish_edit", finishEdit],
+  ["build_edit_stage", buildEditStage],
   ["get_edit_context", getEditContext],
   ["apply_edit_plan", applyEditPlan],
   ["review_edit", reviewEdit],
@@ -469,9 +471,9 @@ export async function buildProjectBrief(app: App, projectId: string, includeSkil
     workflow: [
       "1. Call get_edit_context to inspect base_rev, tracks, media, script blocks, script comments, and current audit issues.",
       "2. Call read_skill for any channel skill relevant to the part of the edit you are about to work on (or pass include_skills: true to get_project_brief).",
-      "3. Make timeline edits with apply_edit_plan, add_effect (after writing <name>/scene.html inside effects_dir), update_clips, and specialized tools.",
-      "4. Inspect frames with render_frame, contact_sheet, or look_at_effect after changes.",
-      "5. Call finish_edit when done so Edit runs stereo speech routing, house-word muting/starring, local preview warming, and returns the final mechanical audit.",
+      "3. Plan the full story. Register custom effects with add_effect, then use build_edit_stage for each stage with one focused context read and one plan. Use apply_edit_plan for individual revisions.",
+      "4. Inspect the returned sheet across cuts, graphics and subtitle boundaries. Resolve audit findings and verify fixes, including audio and any pending checks.",
+      "5. Use finish:true in the final stage or call finish_edit when done so Edit runs stereo speech routing, house-word muting/starring, local preview warming, and returns the final mechanical audit.",
     ],
   };
 }
@@ -3372,6 +3374,7 @@ export function clipRow(p: Project, clip: Clip): string {
 
 /** Tools that can't go in a batch: they take long, or run batches themselves. */
 const SLOW = [
+  "build_edit_stage",
   "batch",
   "caption_speakers",
   "add_subtitles",

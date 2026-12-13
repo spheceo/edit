@@ -20,6 +20,7 @@
 // The loudness half (`loudness`, `levels`, `gainTo`, `footageLoudness`) is
 // arithmetic over the addon's analysis of each file (`loudnessSpans`).
 
+import { limited } from "./limited.ts";
 import * as fs from "node:fs";
 
 import * as accounts from "./accounts.ts";
@@ -368,6 +369,22 @@ function trimStartMatches(text: string, prefix: string): string {
   let out = text;
   while (prefix !== "" && out.startsWith(prefix)) out = out.slice(prefix.length);
   return out;
+}
+
+/** Fetch a stage's distinct sounds before its first change. Mixing and
+ * placement still use add_from_library's hit, loudness and overlap rules. */
+export async function prepareSounds(app: App, ids: string[]): Promise<void> {
+  const library = app.library as Library;
+  const unique = [...new Set(ids)];
+  let listing = await library.list(false);
+  if (unique.some((id) => !find(listing, id))) listing = await library.list(true);
+  const sounds = unique.map((id) => {
+    const sound = find(listing, id);
+    if (!sound) throw new Error(`no sound ${id} in the library`);
+    return sound;
+  });
+  const results = await limited(sounds, 3, (sound) => library.file(app.store.home, sound));
+  for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
 /**

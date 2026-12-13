@@ -59,7 +59,7 @@ export function hidingFrames(project: Project, clip: Clip): [number, number][] {
   return out;
 }
 
-/** A still rect blur (not tracked, not a face's): what blur_marks replaces and blur_off_shot judges. */
+/** A still rect blur (not tracked, not a face's): what blur_off_shot judges. */
 export function stillRect(clip: Clip): clip is AdjustmentClip {
   if (clip.type !== "adjustment" || (clip.blur?.radius ?? 0) <= 0 || clip.blur?.shape !== "rect") return false;
   const keys = clip.keyframes ?? {};

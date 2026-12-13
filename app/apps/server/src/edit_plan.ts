@@ -533,6 +533,8 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
       return looks.filmLook(project, args);
     case "fill_frame":
       return framing.fillFrame(project, args);
+    case "blur_marks":
+      throw new Error("blur_marks was retired. For recurring source marks use the separate media_masks tool with measured source boxes and times. Keep wanted masks when replacing the list.");
     case "blur_bars":
       return framing.blurBars(project, args);
     case "ease_vignettes":

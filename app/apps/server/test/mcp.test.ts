@@ -211,3 +211,10 @@ test("stableStringify sorts keys at every depth, as serde_json's maps", () => {
   expect(stableStringify({ b: [], a: {} }, 2)).toBe('{\n  "a": {},\n  "b": []\n}');
   expect(stableStringify({ a: undefined, b: [undefined] })).toBe('{"b":[null]}');
 });
+
+test("edit plans point recurring source marks to the separate mask tool", () => {
+  const plan = TOOLS.find((tool) => tool.name === "apply_edit_plan")!;
+  expect(JSON.stringify(plan)).not.toContain("blur_marks");
+  expect(plan.description).toContain("media_masks");
+  expect(TOOLS.some((tool) => tool.name === "media_masks")).toBe(true);
+});

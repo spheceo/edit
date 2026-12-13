@@ -373,9 +373,10 @@ function trimStartMatches(text: string, prefix: string): string {
 /**
  * Downloads a library sound and adds it to the project's media (once). A
  * short sound effect comes with a "hit" marker on its loudest moment, for
- * lining it up on a cut.
+ * lining it up on a cut. Return the downloaded path for measurement even
+ * when sync has already pointed the project at its cloud preview.
  */
-export async function importSound(app: App, project: string, soundId: string, origin: string): Promise<[string, Sound]> {
+export async function importSound(app: App, project: string, soundId: string, origin: string): Promise<[string, Sound, string]> {
   const library = app.library as Library;
   const listing = await library.list(false);
   let sound = find(listing, soundId);
@@ -416,7 +417,7 @@ export async function importSound(app: App, project: string, soundId: string, or
       }
     });
   }
-  return [mediaId, shown(sound)];
+  return [mediaId, shown(sound), path];
 }
 
 export { importSound as import };

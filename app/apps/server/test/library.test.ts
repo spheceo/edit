@@ -152,6 +152,30 @@ test("curl answers with the status and body, and a Drive refusal is worded for t
   expect(library.driveError(404, "")).toBe("Google Drive can't find the sound library folder (or that file).");
 });
 
+test("a library sound is measured locally even when the project switches to a cloud preview during import", async () => {
+  driveFolders();
+  const { app, cleanup, native, home } = fixtureHome("library-local");
+  try {
+    const project = app.store.create("p", { width: 1920, height: 1080, fps: 30 }).project.id;
+    native.probe = async () => ({ kind: "audio", duration: 1.5, width: 0, height: 0, fps: 0, has_audio: true });
+    native.loudestMoment = async () => {
+      await app.store.update(project, "cloud", (p) => { p.media[0]!.path = "http://127.0.0.1:7710/api/cloud/preview?key=boom"; });
+      return 0.25;
+    };
+    let measured = "";
+    native.loudnessSpans = async (path, spans) => {
+      measured = path;
+      return spans.map(() => ({ integrated: -30, loudest: -18, peak: -6 }));
+    };
+    const reply = await dispatch(app, { id: 1, method: "tools/call", params: { name: "add_from_library", arguments: { id: "boom", times: [2], loudness: -20 } } }, null) as { result: { isError: boolean } };
+    expect(reply.result.isError).toBe(false);
+    expect(app.store.get(project)!.project.media[0]!.path).toContain("/api/cloud/preview");
+    expect(measured).toBe(`${home}/library/sfx/001122334455/Boom.wav`);
+  } finally {
+    cleanup();
+  }
+});
+
 test("add_from_library downloads once, marks a short effect's hit and places it at its loudness", async () => {
   driveFolders();
   const { app, cleanup, native, home } = fixtureHome("library-add");

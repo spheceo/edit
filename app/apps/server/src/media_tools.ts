@@ -100,7 +100,7 @@ async function addFromLibrary({ app, args, projectId }: ToolCall): Promise<Conte
   const soundId = typeof args.id === "string" ? args.id : null;
   if (soundId === null) throw new Error("id is required");
   const times = seams.editing.soundTimes(app.store, projectId, args);
-  const [mediaId, sound] = await library.importSound(app, projectId, soundId, ORIGIN);
+  const [mediaId, sound, localPath] = await library.importSound(app, projectId, soundId, ORIGIN);
   const given = num(args.seconds);
   let seconds = given !== null && given > 0.0 ? given : null;
   const leadGiven = num(args.lead);
@@ -156,7 +156,7 @@ async function addFromLibrary({ app, args, projectId }: ToolCall): Promise<Conte
     const hit = (media.markers ?? []).find((marker) => marker.name === seams.sfx.HIT)?.time ?? 0.0;
     const from = seconds !== null && hit > 0.0 ? Math.max(hit - (lead ?? seconds / 2.0), 0.0) : 0.0;
     const length = Math.min(seconds ?? media.duration, media.duration - from);
-    const measured = await library.loudness(media.path, from, length);
+    const measured = await library.loudness(localPath, from, length);
     // Never boost a near-silent stretch into noise.
     volumeDb = Math.min(Math.max(target - measured, -40.0), 12.0);
     level += `; it measures ${fixed(measured, 1)} LUFS, so volume ${signed(volumeDb, 1)} dB puts it at ${fixed(measured + volumeDb, 1)} LUFS`;

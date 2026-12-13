@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as captions from "../src/captions_core.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { recover } from "../src/recovery.ts";
 import { layOut } from "../src/script.ts";
@@ -57,4 +58,40 @@ test("narration recovery distinguishes bare import cards from designed, deleted 
     expect(narrationRecovery(store.get(id)!.project).map((line) => line.state)).toEqual(["missing", "review", "review", "review", "review"]);
     await expect(recover({ store } as never, "no-such-project", false)).rejects.toThrow("no such project");
   } finally { cleanup(); }
+});
+
+test("recovery overlaps four missing transcripts, preserves order and retries only on request", async () => {
+  const { app, store, dir, cleanup } = fixtureHome("recover-many");
+  let active = 0;
+  let peak = 0;
+  const hear = spyOn(captions, "transcriptOf").mockImplementation(async (_, source) => {
+    peak = Math.max(peak, ++active);
+    await Bun.sleep(source.id === "m0" ? 40 : 10);
+    active--;
+    if (source.id === "m0" || source.id === "m2") throw new Error("unavailable");
+    return captions.parseTranscript(JSON.stringify({ model: "youtube-captions", words: [] }));
+  });
+  try {
+    const id = store.create("Six files", { width: 1920, height: 1080, fps: 30 }).project.id;
+    await store.update(id, "test", (project) => {
+      for (let i = 0; i < 6; i++) {
+        const path = `${dir}/${i}.mp4`;
+        write(path, "source");
+        project.media.push(media({ id: "m" + i, name: "File " + i, path, kind: "video", duration: 20, has_audio: true }));
+        project.clips.push(clip({ id: "a" + i, track: "a4", type: "audio", media: "m" + i, start: i * 300, duration: 300 }));
+      }
+    });
+    await recover(app, id, false);
+    expect(hear).not.toHaveBeenCalled();
+    const result = await recover(app, id, true);
+    expect(hear).toHaveBeenCalledTimes(6);
+    expect(peak).toBe(4);
+    expect(result).toMatchObject({
+      failures: [{ media: "m0" }, { media: "m2" }],
+      transcripts: ["missing", "ready", "missing", "ready", "ready", "ready"].map((state, index) => ({ media: "m" + index, state })),
+    });
+  } finally {
+    hear.mockRestore();
+    cleanup();
+  }
 });

@@ -1,6 +1,7 @@
 // Recovery is separate from import/re-cut: the current edit is the source of
 // truth. No layout, alignment, reset or stage is repeated by this tool.
-import * as fs from "node:fs";
+import { readFile } from "node:fs/promises";
+import { limited } from "./limited.ts";
 import type { App } from "./app.ts";
 import { parseTranscript, transcriptOf } from "./captions_core.ts";
 import * as diag from "./diag.ts";
@@ -18,14 +19,20 @@ export async function recover(app: App, id: string, prepare: boolean): Promise<u
   const footage = project.media.filter((media) => used.has(media.id) && media.has_audio && !reused.has(media.id));
   const transcripts = new Map<string, Transcript>();
   const failures: { media?: string; step: string; error: string }[] = [];
-  for (const media of footage) {
-    try { transcripts.set(media.id, parseTranscript(fs.readFileSync(app.media.paths(media.path).transcript, "utf8"))); }
-    catch {
-      if (!prepare) continue;
-      try { transcripts.set(media.id, await transcriptOf(app, media, project)); }
-      catch (error) { failures.push({ media: media.id, step: "transcript", error: diag.messageOf(error) }); }
+  // Prepare independent sources together, with the same bound as watchFootage.
+  // Report missing words and failures in input order even if a later file finishes first.
+  const results = await limited(footage, 4, async (media) => {
+    try {
+      return parseTranscript(await readFile(app.media.paths(media.path).transcript, "utf8"));
+    } catch {
+      return prepare ? transcriptOf(app, media, project) : null;
     }
-  }
+  });
+  results.forEach((result, index) => {
+    const media = footage[index]!.id;
+    if (result.status === "rejected") failures.push({ media, step: "transcript", error: diag.messageOf(result.reason) });
+    else if (result.value !== null) transcripts.set(media, result.value);
+  });
   if (prepare && project.script) {
     try { await generate(app, id, true); }
     catch (error) { failures.push({ step: "voice-over", error: diag.messageOf(error) }); }

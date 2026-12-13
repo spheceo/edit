@@ -6,6 +6,7 @@ import { createApp, type App } from "../src/app.ts";
 import { agentCalls, Store } from "../src/store.ts";
 import { hooks as planHooks } from "../src/edit_plan.ts";
 import { addedClip, AUDIT_KEPT_MS, AUDIT_PENDING_MS, auditedGently, auditHooks, cachedTranscripts, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, placeSound, registerEditingTools, resolveRefs } from "../src/edit_tools.ts";
+import { compactReport } from "../src/edit_stage.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { unregistered } from "../src/mcp/registry.ts";
 import type { Project } from "../src/model.ts";
@@ -1431,6 +1432,11 @@ test("a planned stage saves related changes together and returns the resulting a
   expect(result.content.some((item) => item.type === "image")).toBe(true);
   expect(await refused(app, "build_edit_stage", args)).toContain("base_rev");
   expect(projectOf(app, id).clips).toHaveLength(2);
+  const review = await tool(app, "build_edit_stage", { base_rev: 1, finish: true, review_frames: [0, 59] });
+  expect(review.isError, review.content[0]?.text).toBe(false);
+  expect(review.content[0]?.text).toContain("current revision 2");
+  expect(review.content.some((item) => item.text?.includes("finish_edit:"))).toBe(true);
+  expect(projectOf(app, id).clips).toHaveLength(2);
 });
 
 test("a stage rejects cross-project arguments and preserves the plan's all-or-nothing validation", async () => {
@@ -1441,4 +1447,16 @@ test("a stage rejects cross-project arguments and preserves the plan's all-or-no
   expect(projectOf(app, id).clips).toHaveLength(0);
   expect(await refused(app, "build_edit_stage", { ...args, review_frames: [60] })).toContain("visual review");
   expect(projectOf(app, id).clips).toHaveLength(1);
+});
+
+test("stage audit tables keep every warning, precise frame, suggested fix and pending check", () => {
+  const issues = Array.from({ length: 50 }, (_, at) => ({ kind: "music_loud", at, clip: "c" + at, fix: "adjust level", db: at / 3 }));
+  const report = JSON.stringify({ audit: { issues, picture_check_pending: ["a"] } });
+  const compact = compactReport(report);
+  expect(compact.length).toBeLessThan(report.length);
+  const { audit } = JSON.parse(compact);
+  expect(audit.picture_check_pending).toEqual(["a"]);
+  expect(audit.issue_count).toBe(issues.length);
+  const [{ common, columns, rows }] = audit.issue_tables;
+  expect(rows.map((row: unknown[]) => ({ ...common, ...Object.fromEntries(row.map((v, i) => [columns[i], v])) }))).toEqual(issues);
 });

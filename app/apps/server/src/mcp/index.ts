@@ -320,6 +320,8 @@ export async function call(
   scope: string | null,
   signal?: AbortSignal,
   caller: Caller = IN_APP,
+  // The enclosing stage owns the timeout and saves the pictures once.
+  withinStage = false,
 ): Promise<Content[]> {
   const registered = handlerFor(name);
   // A long tool's run is shared by every call asking the same (`once`): one caller going doesn't stop it for the rest.
@@ -362,7 +364,7 @@ export async function call(
       // What's kept in the library from here notes this project (#42), when it's a project here.
       const run = () => callers.run(caller, () => agentCalls.run(state, () => registered.handler({ app, args: given, projectId, scope, caller, ...ends })));
       const kept = live === null ? run() : agentLibrary.keptFrom.run({ id: projectId, name: live.project.name }, run);
-      const content = withPictureFiles(join(app.store.cacheDir(), TOOL_PICTURES), projectId, await kept);
+      const content = withinStage ? await kept : withPictureFiles(join(app.store.cacheDir(), TOOL_PICTURES), projectId, await kept);
       return swapNote === "" ? content : [...content, { type: "text", text: `(${swapNote})` }];
     } catch (error) {
       if (swapNote === "" || isBug(error) || !(error instanceof Error)) throw error;
@@ -372,7 +374,7 @@ export async function call(
       state.active = false;
     }
   };
-  if (!LONG.has(name)) return asAgent();
+  if (withinStage || !LONG.has(name)) return asAgent();
   return once(`${projectId}|${name}|${stableStringify({ ...given, project_id: null })}`, name, asAgent);
 }
 
@@ -407,7 +409,7 @@ function withPictureFiles(root: string, projectId: string, content: Content[]): 
  * repeat joins the run in progress, a run past `answerAfterMs` answers that
  * it's still working, and the result waits for the next call to collect it.
  */
-const LONG = new Set(["caption_speakers", "mute_house_words", "transcribe", "add_subtitles", "repack_subtitles", "import_broll", "import_link", "share_for_review"]);
+const LONG = new Set(["build_edit_stage", "caption_speakers", "mute_house_words", "transcribe", "add_subtitles", "repack_subtitles", "import_broll", "import_link", "share_for_review"]);
 
 /** What the agent does while a pasted link comes in (links.ts): the person hears how it's going, in a line each time. */
 const linkMeanwhile =

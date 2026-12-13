@@ -89,3 +89,28 @@ test("a logo or label blur over a detected face, or over our own graphic underne
     cleanup();
   }
 });
+
+test("blur checks read only overlapping sources once per audit, including missing detections", () => {
+  const { store, native, cleanup } = fixtureHome("blur-reads");
+  try {
+    const project = structuredClone(store.createAs("Cuffed", "bodycam", SETTINGS).project) as Project;
+    const reads: string[] = [];
+    native.facesCached = (path) => {
+      reads.push(path);
+      return reads.length === 1 ? null : { 0: [[0.45, 0.3, 0.55, 0.45]] };
+    };
+    for (const id of ["before", "under"]) {
+      project.media.push({ id, name: id, path: "/" + id, kind: "video", duration: 60, width: 1920, height: 1080, fps: 30, has_audio: true });
+    }
+    for (const start of [0, 60, 90]) {
+      project.clips.push(clip({ id: "v" + start, type: "video", track: project.tracks[0]!.id, start, duration: start === 0 ? 60 : 30, media: start === 0 ? "before" : "under", source_in: 0, speed: 1 }));
+    }
+    project.clips.push(blur(project, "mark", 60, { x: 0, y: -54, width: 260, height: 220 }));
+    expect(blurSizeIssues(project)).toEqual([]);
+    expect(reads).toEqual(["/under"]);
+    expect(blurSizeIssues(project)).toMatchObject([{ kind: "blur_over_face", over: "v60" }]);
+    expect(reads).toEqual(["/under", "/under"]);
+  } finally {
+    cleanup();
+  }
+});

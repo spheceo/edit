@@ -240,6 +240,9 @@ export function blurSizeIssues(project: Project): BlurIssue[] {
   const coverClips = project.clips.filter(
     (clip) => clip.type === "adjustment" && shown(project, clip) && ["logo", "label"].includes(blurPurpose(clip) ?? ""),
   );
+  // Each source can span hundreds of cuts. Decode its face data once per
+  // audit, only for overlapping footage. The next audit sees new detections.
+  const bySource = new Map<string, faces.Faces | null>();
   for (const cover of coverClips) {
     const level = trackLevel(project, cover.track);
     let faceFound = false;
@@ -247,11 +250,12 @@ export function blurSizeIssues(project: Project): BlurIssue[] {
       if (faceFound || footage.type !== "video" || !shown(project, footage) || trackLevel(project, footage.track) >= level) continue;
       const media = mediaOf(project, footage.media);
       if (media === undefined || media.kind !== "video") continue;
-      const cache = faces.cached(media.path);
-      if (cache === null) continue;
       const start = Math.max(cover.start, footage.start);
       const end = Math.min(clipEnd(cover), clipEnd(footage));
       if (end <= start) continue;
+      if (!bySource.has(media.path)) bySource.set(media.path, faces.cached(media.path));
+      const cache = bySource.get(media.path);
+      if (!cache) continue;
       const sourceAt = (frame: number) => footage.source_in + ((frame - footage.start) / fps) * footage.speed;
       const first = Math.max(0, Math.floor(sourceAt(start) * faces.RATE));
       const last = Math.ceil(sourceAt(end) * faces.RATE);

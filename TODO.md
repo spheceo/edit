@@ -4,6 +4,8 @@ The one list of work that isn't done. An item is deleted from this file when it'
 
 ## The in-app agent
 
+- **Editing speed and quality** — Re-run the same frozen 911 Calls script and lessons on both builds through the same quality review. Check translated dialogue, source masks, B-roll length and intro subtitle coverage in the first pass. Measure the time spent rechecking flagged material and waiting for footage analysis.
+
 - **Trello cards on the shared Raw Channels board (#104)**: once the relay is deployed with board/list names (the next nightly), check a pasted Daily Interrogation card on a shared-board list picks its channel, including one remembered from an earlier pick.
 
 ## Real-Mac & live checks (no code)

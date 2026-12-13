@@ -26,7 +26,7 @@ export const relayPortCtx = (db: D1, files?: FileStore, effects?: PortCtx["effec
   ...(effects === undefined ? {} : { effects }),
 });
 
-export function d1Backend(db: D1, convex: Backend | null, files?: FileStore): Backend {
+export function d1Backend(db: D1, files?: FileStore): Backend {
   /** A port's value as the relay itself; its refusal or a missing port as `StoreUnreachable`. */
   async function call(kind: string, path: string, args: Record<string, unknown>, ctx = relayPortCtx(db, files), internal = false): Promise<unknown> {
     const answer = await answerOf(path, kind, ctx, args, { internal });
@@ -41,13 +41,11 @@ export function d1Backend(db: D1, convex: Backend | null, files?: FileStore): Ba
       return null;
     }
   };
-  const viaConvex = () => {
-    if (convex === null) throw new StoreUnreachable("The farm and remote support aren't on D1 yet, and Convex isn't configured on this relay.");
-    return convex;
-  };
   return {
-    machines: (area, kind, name, args, token) => viaConvex().machines(area, kind, name, args, token),
-    session: (auth) => viaConvex().session(auth),
+    machines: () => Promise.reject(new StoreUnreachable("Machines calls run on the Machines Durable Object.")),
+    session: () => {
+      throw new StoreUnreachable("Machines sessions run on the Machines Durable Object.");
+    },
     async project(projectId) {
       const value = await call("query", "edit:getProject", { projectId });
       return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;

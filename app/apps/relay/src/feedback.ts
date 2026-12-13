@@ -28,13 +28,9 @@
 // `RECONCILE_MS` for a notice lost on the way. On Convex it holds Convex's own subscription. An object follows a flip
 // on its next socket, message, notice or alarm, moving every followed value to the new store.
 
-import { ConvexClient } from "convex/browser";
-import { withoutToken } from "./backend/convex";
-import { makeFunctionReference } from "convex/server";
 import { decodeJwt } from "jose";
 
 import { caller, cutOff, issuer, KeysUnread, uncheckable, type AuthEnv } from "./auth";
-import { backendView, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace, type Reads } from "./db/backend";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type PortIdentity } from "./db/port-kit";
 import { answerOf } from "./db/ports";
@@ -44,22 +40,15 @@ import { tellChanged } from "./changes";
 type Namespace = { idFromName(name: string): unknown; get(id: unknown): { fetch(request: Request): Promise<Response> } };
 
 export interface FeedbackEnv extends AuthEnv {
-  CONVEX_URL?: string;
+  /** Shared secret sent by feedback.spheceo.com in `x-feedback-service`. */
   CONVEX_SERVICE_TOKEN?: string;
-  /** "1" while the database moves (cloud.ts `convexPaused`): writes and reads wait. */
-  CONVEX_PAUSED?: string;
   /** The `Review` objects, one per link. */
   REVIEWS?: Namespace;
   /** The `Machines` object (machines.ts): told the topics a write on D1 changed (db/topics.ts). */
   MACHINES?: Namespace;
-  /** The environment's D1 database: the store once the backend state is "d1". */
+  /** The environment's D1 database. */
   DB?: D1;
-  /** The backend state's Durable Object (db/backend.ts): convex, frozen or d1. */
-  BACKEND?: BackendNamespace;
 }
-
-/** What the site's writes are told while the store moves (the backend state is frozen): try again shortly. */
-const MOVING = "Reviews are moving to their new home: try again in a minute.";
 
 /** The site's service token, on every call the site makes here. */
 export const SERVICE_HEADER = "x-feedback-service";
@@ -78,8 +67,6 @@ export const CALLS: Record<string, { kind: "query" | "mutation"; person: boolean
 /** What a page may follow live: the review and one version's meta. */
 const LIVE = new Set(["page", "version"]);
 
-/** The longest a call to the store may take before the site is told to try again. */
-const CALL_MS = 20_000;
 /** A review link, as the site's are (`reviewStore.ts` tokens): anything longer isn't one. */
 const MAX_LINK = 200;
 
@@ -124,12 +111,11 @@ async function reviewerOf(request: Request, env: FeedbackEnv): Promise<Reviewer 
 /** `/v1/feedback/*`: the site's calls and its pages' live sockets. */
 export async function feedback(request: Request, url: URL, env: FeedbackEnv): Promise<Response> {
   const route = url.pathname.slice("/v1/".length);
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return json(503, { error: "Reviews are not configured on the relay yet." });
+  if (!env.CONVEX_SERVICE_TOKEN || env.DB === undefined) return json(503, { error: "Reviews are not configured on the relay yet." });
   if (!same(request.headers.get(SERVICE_HEADER) ?? "", env.CONVEX_SERVICE_TOKEN)) {
     console.log(JSON.stringify({ route, refused: 403 }));
     return json(403, { error: "Only the review site calls this." });
   }
-  if (env.CONVEX_PAUSED === "1") return json(503, { error: "Reviews are moving to their new home: try again in a minute." });
   if (url.pathname === "/v1/feedback/call") {
     if (request.method !== "POST") return json(405, { error: "POST a call." });
     return call(request, env, route, url.origin);
@@ -164,48 +150,16 @@ async function call(request: Request, env: FeedbackEnv, route: string, origin: s
   }
   console.log(JSON.stringify({ route, name, ...(reviewer ? { who: reviewer.sub } : {}) }));
   const { token: _sent, ...args } = (body.args ?? {}) as Record<string, unknown>;
-  // Writes wait while frozen; reads come from the store it was frozen from (D1, on the way back).
-  const { state, reads } = await backendView(env);
-  if (state === "frozen" && kind === "mutation") return json(503, { error: MOVING });
-  if (reads === "d1") {
-    if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
-    // The reviewer signs a person's write as their token did Convex's; the site's own calls are nobody's.
-    const ctx = livePortCtx(env.DB, origin, reviewer?.identity, issuer(env));
-    let answered: Record<string, unknown>;
-    try {
-      answered = await answerOf(`reviewPage:${name}`, kind, ctx, args);
-    } catch (error) {
-      return json(502, { error: `D1: ${error instanceof Error ? error.message : String(error)}` });
-    }
-    await tellChanged(env, ctx.notices);
-    return json(200, answered);
-  }
-  let answer: Response;
+  if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+  const ctx = livePortCtx(env.DB, origin, reviewer?.identity, issuer(env));
+  let answered: Record<string, unknown>;
   try {
-    answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...(reviewer ? { authorization: `Bearer ${reviewer.token}` } : {}) },
-      body: JSON.stringify({ path: `reviewPage:${name}`, args: { ...args, token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-      signal: AbortSignal.timeout(CALL_MS),
-    });
+    answered = await answerOf(`reviewPage:${name}`, kind, ctx, args);
   } catch (error) {
-    return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
+    return json(502, { error: `D1: ${error instanceof Error ? error.message : String(error)}` });
   }
-  const text = await answer.text();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    parsed = undefined;
-  }
-  if (isObject(parsed) && parsed.status === "success") return json(200, { status: "success", value: parsed.value ?? null });
-  if (fencedAnswer(parsed)) return json(503, { error: PAUSED_MESSAGE });
-  if (isObject(parsed) && parsed.status === "error") {
-    // Without the service token: Convex quotes every argument back when it refuses one (backend/convex.ts `withoutToken`).
-    return json(200, { status: "error", errorMessage: withoutToken(String(parsed.errorMessage ?? "unknown error").trim(), env), ...(parsed.errorData !== undefined ? { errorData: parsed.errorData } : {}) });
-  }
-  const message = isObject(parsed) && parsed.code ? `${String(parsed.code)}: ${String(parsed.message ?? "")}` : text.slice(0, 500) || `HTTP ${answer.status}`;
-  return json(answer.ok ? 502 : answer.status, { error: withoutToken(`Convex: ${message}`, env) });
+  await tellChanged(env, ctx.notices);
+  return json(200, answered);
 }
 
 async function live(request: Request, url: URL, env: FeedbackEnv, route: string): Promise<Response> {
@@ -291,8 +245,6 @@ export type Runtime = {
   upgraded(client: unknown): Response;
   /** A request the runtime answers itself, without waking the object (`WebSocketRequestResponsePair`). */
   autoResponse(request: string, response: string): unknown;
-  /** Convex's own subscription. */
-  convex(url: string, token: string): Source;
 };
 
 /** What a page sends every 25 s (its live.ts: `JSON.stringify({type: "ping"})`), and what it's answered: by the runtime, the object asleep. */
@@ -353,19 +305,6 @@ function claimAt(value: unknown, now: number): number | null {
   return next;
 }
 
-/** Convex's own subscription, as the site: one client per review while anyone has it open. */
-export function convexSource(url: string, token: string): Source {
-  const client = new ConvexClient(url, { unsavedChangesWarning: false });
-  return {
-    watch(name, args, value, failed) {
-      return client.onUpdate(makeFunctionReference<"query">(`reviewPage:${name}`), { ...args, token }, value, (error) => failed(withoutToken(error.message, { CONVEX_SERVICE_TOKEN: token })));
-    },
-    close() {
-      void client.close();
-    },
-  };
-}
-
 declare const WebSocketPair: { new (): { 0: unknown; 1: Socket } };
 declare const WebSocketRequestResponsePair: { new (request: string, response: string): unknown };
 const workers: Runtime = {
@@ -376,29 +315,12 @@ const workers: Runtime = {
   },
   upgraded: (client) => new Response(null, { status: 101, webSocket: client } as ResponseInit),
   autoResponse: (request, response) => new WebSocketRequestResponsePair(request, response),
-  convex: convexSource,
 };
 
-/**
- * One review link's live pages (`REVIEWS.idFromName(link)`), on the WebSocket Hibernation API: the runtime holds the
- * sockets and answers pings, so between a page's messages, the relay's notices and the alarm, the object sleeps and
- * costs nothing. Woken, it rebuilds who's here and what they follow from the sockets' attachments; the values it
- * read are gone with the sleep, so a page subscribing then is read for at once.
- *
- * On D1 nothing polls: a value is read on subscribe (unless already held), after every write that changed the review
- * (`tellReviews`), when a claim on screen lapses, and every `RECONCILE_MS` for a notice lost on the way; each read
- * goes only to the pages it's news to. One alarm, at the next deadline, does the time-driven work: a socket's renewal
- * (4001), and every `SWEEP_MS` the quiet (4000) and the cut off (4003). On Convex (the way back, until Dec 20) the
- * object holds Convex's subscription, which keeps it awake as before. A flip of the backend state, seen on any
- * wake, moves every followed value to the other store.
- */
 export class Review {
   /** Who's here: rebuilt from the sockets' attachments on the first event after waking (null until then). */
   private seats: Map<Socket, Seat> | null = null;
   private watches = new Map<string, Watch>();
-  /** Where values come from, as the backend state's reads say (`backendView`); null until it's been read since waking. */
-  private store: Reads | null = null;
-  private convex: Source | null = null;
   private due: Due | null = null;
   private work = new Set<Promise<void>>();
 
@@ -421,16 +343,13 @@ export class Review {
     if (new URL(request.url).pathname === "/changed") {
       if (link === "" || request.method !== "POST") return json(400, { error: "Through tellReviews only." });
       if (this.room().size === 0) return new Response(null, { status: 204 });
-      await this.follow();
-      if (this.store === "d1") for (const key of this.followed()) this.pull(key);
+      for (const key of this.followed()) this.pull(key);
       return new Response(null, { status: 204 });
     }
     const sub = request.headers.get("x-review-sub") ?? "";
     if (link === "" || sub === "" || (request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") return json(400, { error: "Through /v1/feedback/live only." });
     const seats = this.room();
-    await this.follow();
-    if (this.store === "convex" && (!this.env.CONVEX_URL || !this.env.CONVEX_SERVICE_TOKEN)) return json(503, { error: "Reviews are not configured on the relay yet." });
-    if (this.store === "d1" && this.env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+    if (this.env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
     const now = this.runtime.now();
     const viewer: Viewer = { sub, iat: Number(request.headers.get("x-review-iat") ?? 0), exp: Number(request.headers.get("x-review-exp") ?? 0) };
     const [client, server] = this.runtime.pair();
@@ -466,8 +385,6 @@ export class Review {
     }
     if (typeof message.id !== "string" || message.id.length > 100) return this.keep(socket, seat);
     const id = message.id;
-    // Woken by this message: the store as it is now (on Convex, its subscriptions open again).
-    await this.follow();
     if (!this.room().has(socket)) return;
     if (message.type === "unsub") {
       this.unsubscribe(seat, id);
@@ -501,10 +418,8 @@ export class Review {
       entry[2] = `!${hashOf(watch.failed)}`;
       this.send(socket, JSON.stringify({ type: "error", id, message: watch.failed }));
     } else {
-      // Not sent anything yet: the read under way (or the subscription's first value) reaches it.
       entry[2] = "";
-      if (this.store !== "d1") this.watch(key);
-      else if (watch?.reading !== true) this.pull(key);
+      if (watch?.reading !== true) this.pull(key);
     }
     this.keep(socket, seat);
   }
@@ -528,7 +443,6 @@ export class Review {
   async alarm(): Promise<void> {
     const seats = this.room();
     if (seats.size === 0) return;
-    await this.follow();
     const now = this.runtime.now();
     for (const [socket, seat] of [...seats]) {
       if (renewAt(seat) <= now) await this.kick(socket, 4001, "renew");
@@ -550,7 +464,7 @@ export class Review {
     const reconcile = due.reconcile <= now;
     const lapsed = due.claim !== null && due.claim <= now;
     if (reconcile || lapsed) {
-      if (this.store === "d1") for (const key of this.followed()) if (reconcile || key === "page") this.pull(key);
+      for (const key of this.followed()) if (reconcile || key === "page") this.pull(key);
       this.due = { reconcile: reconcile ? now + RECONCILE_MS : due.reconcile, claim: lapsed ? null : due.claim };
       await this.state.storage.put("due", this.due);
     }
@@ -595,42 +509,6 @@ export class Review {
     return watch;
   }
 
-  /**
-   * The store as the backend state's reads say now (A2: frozen from D1 still reads D1). A flip moves every followed
-   * value: Convex's subscription opened for each, or each read from D1. The first look after waking only opens
-   * Convex's (D1's values are read when they're needed).
-   */
-  private async follow(): Promise<void> {
-    const reads = (await backendView(this.env)).reads;
-    if (reads === this.store) return;
-    const flipped = this.store !== null;
-    this.store = reads;
-    this.convex?.close();
-    this.convex = null;
-    for (const watch of this.watches.values()) watch.stop?.();
-    this.watches.clear();
-    for (const key of this.followed()) {
-      if (reads === "convex") this.watch(key);
-      else if (flipped) this.pull(key);
-    }
-  }
-
-  /** Convex: the value's subscription, opened once and shared by every page following it. */
-  private watch(key: string): void {
-    const watch = this.watchOf(key);
-    if (watch.stop !== null) return;
-    const { CONVEX_URL: url, CONVEX_SERVICE_TOKEN: token } = this.env;
-    if (!url || !token) return this.deliver(key, watch, { failed: "Reviews are not configured on the relay yet." });
-    this.convex ??= this.runtime.convex(url, token);
-    const { name, args } = this.query(key);
-    watch.stop = this.convex.watch(
-      name,
-      args,
-      (value) => this.deliver(key, watch, { value }),
-      (failed) => this.deliver(key, watch, { failed }),
-    );
-  }
-
   /** D1: the value read now; told again while reading, it's read once more after (never two reads of one value at once). */
   private pull(key: string): void {
     const watch = this.watchOf(key);
@@ -652,7 +530,7 @@ export class Review {
           } catch (error) {
             answer = { status: "error", errorMessage: `D1: ${error instanceof Error ? error.message : String(error)}` };
           }
-          if (this.store !== "d1" || this.watches.get(key) !== watch) return;
+          if (this.watches.get(key) !== watch) return;
           if (answer.status === "success") this.deliver(key, watch, { value: answer.value ?? null });
           else this.deliver(key, watch, { failed: String(answer.errorMessage ?? "unknown error") });
         } while (watch.again);
@@ -680,7 +558,7 @@ export class Review {
       }
       if (changed && this.room().has(socket)) this.keep(socket, seat);
     }
-    if (key === "page" && "value" in read && this.store === "d1") this.track(this.claimLapses(claimAt(read.value, this.runtime.now())));
+    if (key === "page" && "value" in read) this.track(this.claimLapses(claimAt(read.value, this.runtime.now())));
   }
 
   /** When the page on screen shows a claim, the alarm comes when it lapses, so the page shows it lapsed. */
@@ -743,8 +621,6 @@ export class Review {
     }
     for (const [, key] of seat.s) this.release(key);
     if (seats.size === 0) {
-      this.convex?.close();
-      this.convex = null;
       this.watches.clear();
       await this.state.storage.deleteAlarm();
     }

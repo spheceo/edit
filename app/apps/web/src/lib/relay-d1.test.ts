@@ -4,18 +4,13 @@
 // bodies' upload URL as Edit speaks it, and the generic R2 routes refusing bodies. D1 and R2 are Cloudflare's own
 // local runtime (Miniflare, apps/relay/src/db/local.ts).
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { bodyRefused } from "../../../relay/src/authz";
 import { backendOf } from "../../../relay/src/backend/index";
-import { forgetProjects, PAUSED_MESSAGE, sweepUploads } from "../../../relay/src/cloud";
-import { Backend, backendState, backendView, forgetBackend, STATE_MS, UNREAD_MS, type BackendNamespace, type Kept } from "../../../relay/src/db/backend";
+import { forgetProjects, sweepUploads } from "../../../relay/src/cloud";
 import { attach, attachRefusal, ATTACH_MS, bodyKey, ORPHAN_MS, storedBody, sweepBodies, UPLOAD_MS, uploadUrl, type BodyStore } from "../../../relay/src/db/bodies";
 import { differences, float, read, stringify } from "../../../relay/src/db/cjson";
 import { afterChange, type D1 } from "../../../relay/src/db/d1";
@@ -23,14 +18,11 @@ import { TRIES } from "../../../relay/src/db/occ";
 import { decode, encode, newId } from "../../../relay/src/db/ids";
 import { local, type Local } from "../../../relay/src/db/local";
 import type { PortCtx } from "../../../relay/src/db/port-kit";
-import { answerOf, missingPorts } from "../../../relay/src/db/ports";
+import { answerOf } from "../../../relay/src/db/ports";
 import { lineOf, rowOf } from "../../../relay/src/db/rows";
 import relay, { type Env } from "../../../relay/src/index";
-import { forwardedFunctions } from "../../../relay/src/db/forwarded";
-import { deltaCopy } from "../../../../scripts/d1/delta";
-import { diff, load } from "../../../../scripts/d1/load";
-import { compare, fromLog, fromTables } from "../../../../scripts/d1/reverse";
-import { readSnapshot, sha256 } from "../../../../scripts/d1/snapshot";
+
+const sha256 = async (bytes: Uint8Array): Promise<string> => Buffer.from(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes))).toString("base64");
 
 let PERSON = "";
 let ADMIN = "";
@@ -142,217 +134,9 @@ describe("D1: the schema and its change log", () => {
   });
 });
 
-describe("the snapshot loader and the way back", () => {
-  let dir = "";
-  let d1: Local;
-  const storageId = encode(STORAGE, bytesOf(8));
-  const projectId = encode(PROJECTS, bytesOf(9));
-  const bytes = new TextEncoder().encode('{"clips":[1.0,2]}');
+const R2_ENV = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "AKID", R2_SECRET_ACCESS_KEY: "SECRET", R2_BUCKET: "bucket" };
 
-  beforeAll(async () => {
-    dir = mkdtempSync(join(tmpdir(), "edit-d1-test-"));
-    const write = (name: string, lines: string[]) => {
-      mkdirSync(join(dir, name), { recursive: true });
-      writeFileSync(join(dir, name, "documents.jsonl"), lines.map((line) => `${line}\n`).join(""));
-    };
-    write("_tables", ['{"name":"editProjects","id":10014}', '{"name":"editSeen","id":10035}', '{"name":"editLater","id":10016}', '{"name":"editTaskLogs","id":10039}']);
-    write("_storage", [`{"_id":"${storageId}","_creationTime":1795336931637.6914,"sha256":"${await sha256(bytes)}","size":${bytes.length},"contentType":"application/json","internalId":"98c2c7fd-e717-486a-bb0e-0e55de955181"}`]);
-    writeFileSync(join(dir, "_storage", `${storageId}.json`), bytes);
-    write("editProjects", [`{"_creationTime":1795330243882.3545,"_id":"${projectId}","body":"${storageId}","bodySize":17.0,"createdBy":{"name":"Some One","sub":"person-t"},"name":"A cut","projectId":"p1","rev":67.0,"summary":{"n":[1,2.5,-0.0],"o":{"deep":true},"s":"é\\u0000"},"updatedAt":1795349607053.0,"updatedBy":"person-t"}`]);
-    write("editSeen", [
-      `{"_creationTime":1795349610615.3196,"_id":"${encode(SEEN, bytesOf(10))}","at":1795355240154.0,"key":"edit:p1","sub":"person-t"}`,
-      `{"_creationTime":1795349610616.0,"_id":"${encode(SEEN, bytesOf(11))}","at":5e-324,"key":"idea:i1","sub":"person-t"}`,
-    ]);
-    write("editLater", [`{"_creationTime":1795349610617.25,"_id":"${encode(LATER, bytesOf(12))}","at":1.0,"by":{"sub":"person-t"},"done":false,"key":"edit:p1"}`]);
-    write("editTaskLogs", [`{"_creationTime":1795349610618.5,"_id":"${encode(10039, bytesOf(13))}","at":1795349610618.0,"line":"exported","machine":"m1","taskId":"t1"}`]);
-    d1 = await local();
-  }, 60_000);
-  afterAll(async () => {
-    await d1?.dispose();
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("loads a snapshot, and nothing but the snapshot comes back: field by field, number type by type, byte by byte", async () => {
-    const snapshot = readSnapshot(dir);
-    const counts = await load(snapshot, d1);
-    expect(counts).toMatchObject({ editProjects: 1, editSeen: 2, editLater: 1, editTaskLogs: 1, _storage: 1, _tables: 5 });
-    expect(await diff(snapshot, d1)).toEqual([]);
-    expect((await d1.db.prepare('SELECT "number" FROM "_tables" WHERE "name" = ?').bind("_storage").first<{ number: number }>())?.number).toBe(STORAGE);
-    expect((await d1.machines.prepare('SELECT count(*) AS n FROM "editTaskLogs"').first<{ n: number }>())?.n).toBe(1);
-    // The body's bytes on R2 under its opaque key.
-    expect(new Uint8Array(await (await d1.r2.get(bodyKey(storageId)))!.arrayBuffer())).toEqual(bytes);
-    // The way back, from the change log and from the tables: the snapshot again.
-    expect(await compare(snapshot, await fromLog(d1))).toEqual([]);
-    expect(await compare(snapshot, await fromTables(d1))).toEqual([]);
-    // It fills only an empty database.
-    await expect(load(snapshot, d1)).rejects.toThrow(/already has rows/);
-  });
-
-  it("catches a changed value, a changed number type and changed bytes; the log still gives the database as it was", async () => {
-    const snapshot = readSnapshot(dir);
-    const until = (await d1.db.prepare('SELECT max("seq") AS seq FROM "_changes"').first<{ seq: number }>())!.seq;
-    await d1.db.prepare('UPDATE "editProjects" SET "rev" = 68 WHERE "_id" = ?').bind(projectId).run();
-    await d1.db.prepare('UPDATE "editSeen" SET "_creationTime" = 1795349610615.25 WHERE "key" = ?').bind("edit:p1").run();
-    await d1.db.prepare(`UPDATE "editProjects" SET "summary" = '{"n":[1,2.5,0],"o":{"deep":true},"s":"é\\u0000"}' WHERE "_id" = ?`).bind(projectId).run();
-    const found = await diff(snapshot, d1);
-    expect(found).toEqual(expect.arrayContaining([`editProjects ${projectId} .rev: 67 vs 68`, `editProjects ${projectId} .summary.n[2]: float vs int`]));
-    expect(found.some((one) => one.includes("._creationTime"))).toBe(true);
-    expect((await compare(snapshot, await fromTables(d1))).length).toBe(found.length);
-    expect(await compare(snapshot, await fromLog(d1, until))).toEqual([]);
-    await d1.r2.put(bodyKey(storageId), new TextEncoder().encode('{"clips":[1.0,3]}'));
-    expect(await diff(snapshot, d1)).toEqual(expect.arrayContaining([expect.stringContaining(`_storage ${storageId}`)]));
-  });
-
-  it("the switch's delta copy brings a later snapshot over the pre-copy: added, changed, deleted, a new file and table, with an empty diff after and the change log agreeing", async () => {
-    const target = await local();
-    try {
-      const before = readSnapshot(dir);
-      await load(before, target);
-      // After the fence: rev 68 and a new summary, one Seen gone, a new Later, a new stored file, the fence's own table
-      // (never loaded), and a table Convex made since.
-      const after = readSnapshot(dir);
-      const newFile = encode(STORAGE, bytesOf(20));
-      const newBytes = new TextEncoder().encode('{"clips":[3]}');
-      const later = dir + "-after";
-      mkdirSync(join(later, "_storage"), { recursive: true });
-      writeFileSync(join(later, "_storage", `${newFile}.json`), newBytes);
-      after.files = [...after.files, { id: newFile, line: `{"_id":"${newFile}","_creationTime":1795336931700.5,"sha256":"${await sha256(newBytes)}","size":${newBytes.length},"contentType":"application/json","internalId":"98c2c7fd-e717-486a-bb0e-0e55de955182"}`, blob: join(later, "_storage", `${newFile}.json`) }];
-      after.tables.set("editProjects", after.tables.get("editProjects")!.map((line) => line.replace('"rev":67.0', '"rev":68.0').replace(`"body":"${storageId}"`, `"body":"${newFile}"`)));
-      after.tables.set("editSeen", after.tables.get("editSeen")!.slice(1));
-      after.tables.set("editLater", [...after.tables.get("editLater")!, `{"_creationTime":1795349610619.0,"_id":"${encode(LATER, bytesOf(21))}","at":2.0,"by":{"sub":"person-u"},"done":true,"key":"edit:p2"}`]);
-      after.numbers = [...after.numbers, '{"name":"fence","id":10040}'];
-      const delta = await deltaCopy(after, target);
-      expect(delta).toMatchObject({ inserted: 2, updated: 1, deleted: 1, files: 1, numbers: 1 });
-      expect(await diff(after, target)).toEqual([]);
-      expect(await compare(after, await fromLog(target))).toEqual([]);
-      // The old body's bytes stay; nothing else changes on a second run.
-      expect(await target.r2.get(bodyKey(storageId))).not.toBeNull();
-      expect(await deltaCopy(after, target)).toMatchObject({ inserted: 0, updated: 0, deleted: 0, files: 0, numbers: 0 });
-      rmSync(later, { recursive: true, force: true });
-    } finally {
-      await target.dispose();
-    }
-  }, 60_000);
-
-  it("loads nothing when a value wouldn't come back the same", async () => {
-    const other = await local();
-    try {
-      const snapshot = readSnapshot(dir);
-      snapshot.tables.set("editSeen", [`{"_creationTime":1.5,"_id":"${encode(SEEN, bytesOf(14))}","at":7,"key":"edit:p1","sub":"person-t"}`]);
-      await expect(load(snapshot, other)).rejects.toThrow(/at: int, the schema says float/);
-      expect((await other.db.prepare('SELECT count(*) AS n FROM "_changes"').first<{ n: number }>())?.n).toBe(0);
-    } finally {
-      await other.dispose();
-    }
-  }, 60_000);
-});
-
-/** A Backend object over a map, as the namespace the relay is bound to. */
-function backendObject() {
-  const values = new Map<string, unknown>();
-  const object = new Backend({ storage: { get: async <T,>(key: string) => structuredClone(values.get(key)) as T | undefined, put: async (key: string, value: unknown) => void values.set(key, structuredClone(value)) } });
-  const namespace: BackendNamespace = { idFromName: () => "backend", get: () => object };
-  return { object, namespace };
-}
-
-const flip = (object: Backend, from: string, to: string, missing: string[] = []) => object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "person-a", at: 1000, missing }) }));
-
-describe("the backend state", () => {
-  afterEach(() => forgetBackend());
-
-  it("is convex until flipped, and only along the switch's steps, from the state it's in", async () => {
-    const { object, namespace } = backendObject();
-    expect(await backendState({})).toBe("convex");
-    expect(await backendState({ BACKEND: namespace })).toBe("convex");
-    expect((await flip(object, "convex", "d1")).status).toBe(409);
-    expect((await flip(object, "frozen", "convex")).status).toBe(409);
-    expect((await flip(object, "convex", "frozen")).status).toBe(200);
-    expect((await flip(object, "frozen", "d1", ["edit:getProject"])).status).toBe(409);
-    expect((await flip(object, "frozen", "d1")).status).toBe(200);
-    expect((await flip(object, "d1", "convex")).status).toBe(409);
-    expect((await flip(object, "d1", "frozen")).status).toBe(200);
-    const kept = (await (await object.fetch(new Request("https://backend/state"))).json()) as Kept;
-    expect(kept).toMatchObject({ state: "frozen", by: "person-a" });
-    expect(kept.history.map((one) => `${one.from}>${one.to}`)).toEqual(["convex>frozen", "frozen>d1", "d1>frozen"]);
-    expect((await object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from: "frozen", to: "mongo", by: "x", at: 1 }) }))).status).toBe(400);
-  });
-
-  const broken: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async () => { throw new Error("object down"); } }) };
-
-  it("is read at most once per STATE_MS by each isolate; a cold isolate that can't read it is frozen, reading D1, never convex", async () => {
-    const { object, namespace } = backendObject();
-    expect(await backendState({ BACKEND: namespace }, 10_000)).toBe("convex");
-    await flip(object, "convex", "frozen");
-    expect(await backendState({ BACKEND: namespace }, 10_000 + STATE_MS - 1)).toBe("convex");
-    expect(await backendState({ BACKEND: namespace }, 10_000 + STATE_MS)).toBe("frozen");
-    forgetBackend();
-    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(await backendView({ BACKEND: broken }, 20_000)).toEqual({ state: "frozen", reads: "d1", unread: true });
-    // An object that answers with something that isn't a state is unread too.
-    forgetBackend();
-    const odd: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async () => Response.json({ state: "mongo", history: [] }) }) };
-    expect(await backendView({ BACKEND: odd }, 20_000)).toEqual({ state: "frozen", reads: "d1", unread: true });
-    // Asked again UNREAD_MS later, not STATE_MS: an object back up is read at once.
-    expect(await backendView({ BACKEND: namespace }, 20_000 + UNREAD_MS - 1)).toMatchObject({ unread: true });
-    expect(await backendView({ BACKEND: namespace }, 20_000 + UNREAD_MS)).toEqual({ state: "frozen", reads: "convex" });
-    quiet.mockRestore();
-  });
-
-  it("an object that can't be read once the copy expired freezes writes, and reads stay where this isolate last read", async () => {
-    const { object, namespace } = backendObject();
-    await flip(object, "convex", "frozen");
-    expect(await backendView({ BACKEND: namespace }, 10_000)).toEqual({ state: "frozen", reads: "convex" });
-    await flip(object, "frozen", "d1");
-    expect(await backendView({ BACKEND: namespace }, 10_000 + STATE_MS)).toEqual({ state: "d1", reads: "d1" });
-    // After the switch, a hiccup mustn't send anything back to a Convex that stopped at it, nor write past a flip unseen.
-    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(await backendView({ BACKEND: broken }, 10_000 + 2 * STATE_MS - 1)).toEqual({ state: "d1", reads: "d1" });
-    expect(await backendView({ BACKEND: broken }, 10_000 + 2 * STATE_MS)).toEqual({ state: "frozen", reads: "d1", unread: true });
-    expect(await backendView({ BACKEND: namespace }, 10_000 + 2 * STATE_MS + UNREAD_MS)).toEqual({ state: "d1", reads: "d1" });
-    // The way back: frozen from d1 reads D1 while Convex is loaded, until it's convex again.
-    await flip(object, "d1", "frozen");
-    expect(await backendView({ BACKEND: namespace }, 10_000 + 4 * STATE_MS)).toEqual({ state: "frozen", reads: "d1" });
-    expect(await backendView({ BACKEND: broken }, 10_000 + 5 * STATE_MS)).toEqual({ state: "frozen", reads: "d1", unread: true });
-    await flip(object, "frozen", "convex");
-    expect(await backendView({ BACKEND: namespace }, 10_000 + 6 * STATE_MS)).toEqual({ state: "convex", reads: "convex" });
-    // Back on Convex, an unread object keeps reads on Convex (the store this isolate last read) and still freezes writes.
-    expect(await backendView({ BACKEND: broken }, 10_000 + 7 * STATE_MS)).toEqual({ state: "frozen", reads: "convex", unread: true });
-    quiet.mockRestore();
-  });
-
-  it("is read and flipped by an admin only, through /v1/admin/backend, which says when the flip has settled", async () => {
-    const { namespace } = backendObject();
-    const env = { BACKEND: namespace } as unknown as Env;
-    const call = (token: string | null, body?: unknown) =>
-      relay.fetch(new Request("https://relay.test/v1/admin/backend", { method: body === undefined ? "GET" : "POST", headers: token === null ? {} : { authorization: `Bearer ${token}` }, body: body === undefined ? undefined : JSON.stringify(body) }), env);
-    expect((await call(null)).status).toBe(401);
-    expect((await call(PERSON)).status).toBe(403);
-    expect((await call(PERSON, { from: "convex", to: "frozen" })).status).toBe(403);
-    const read = (await (await call(ADMIN)).json()) as Kept & { missing: string[]; settledAt: number | null };
-    expect(read).toMatchObject({ state: "convex", settledAt: null });
-    // Every function the relay forwards must have a port before the backend may be d1: all of them have.
-    expect(read.missing).toEqual(missingPorts(forwardedFunctions()));
-    expect(read.missing).toEqual([]);
-    for (const ported of ["edit:markSeen", "edit:commitProject", "edit:acquireLock", "edit:getProject"]) expect(read.missing).not.toContain(ported);
-    const before = Date.now();
-    const frozen = await call(ADMIN, { from: "convex", to: "frozen" });
-    expect(frozen.status).toBe(200);
-    const body = (await frozen.json()) as Kept & { settledAt: number };
-    expect(body.state).toBe("frozen");
-    expect(body.by).toBe("person-a");
-    expect(body.settledAt - (body.since ?? 0)).toBe(STATE_MS);
-    expect(body.since).toBeGreaterThanOrEqual(before);
-    // Every function ported: frozen may go on to d1, and a flip from a state it isn't in changes nothing.
-    expect((await call(ADMIN, { from: "convex", to: "frozen" })).status).toBe(409);
-    expect((await call(ADMIN, { from: "frozen", to: "d1" })).status).toBe(200);
-    expect((await call(ADMIN, { from: "frozen", to: "d1" })).status).toBe(409);
-    expect((await relay.fetch(new Request("https://relay.test/v1/admin/backend", { headers: { authorization: `Bearer ${ADMIN}` } }), {} as Env)).status).toBe(503);
-  });
-});
-
-const R2_ENV = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "AKID", R2_SECRET_ACCESS_KEY: "SECRET", R2_BUCKET: "bucket", CONVEX_URL: "https://example.convex.cloud/", CONVEX_SERVICE_TOKEN: "service-token" };
-
-describe("the relay by backend state", () => {
+describe("the relay on D1", () => {
   let d1: Local;
   beforeAll(async () => {
     d1 = await local();
@@ -361,126 +145,11 @@ describe("the relay by backend state", () => {
   afterAll(() => d1?.dispose());
   afterEach(() => {
     vi.unstubAllGlobals();
-    forgetBackend();
   });
 
-  const withState = async (state: "convex" | "frozen" | "d1") => {
-    const { object, namespace } = backendObject();
-    if (state !== "convex") await flip(object, "convex", "frozen");
-    if (state === "d1") await flip(object, "frozen", "d1");
-    return { ...R2_ENV, BACKEND: namespace, DB: d1.db } as unknown as Env;
-  };
+  const withState = async (_state?: string) => ({ ...R2_ENV, DB: d1.db }) as unknown as Env;
   const convexCall = (env: Env, kind: string, path: string, args: Record<string, unknown> = {}, token = PERSON) =>
     relay.fetch(new Request("https://relay.test/v1/cloud/convex", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ kind, path, args }) }), env);
-
-  it("while convex, sends every call to Convex as before", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: { key: "edit:p1", at: 1 } }));
-    vi.stubGlobal("fetch", upstream);
-    const env = await withState("convex");
-    const answer = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:p1" });
-    expect(await answer.json()).toEqual({ status: "success", value: { key: "edit:p1", at: 1 } });
-    expect(upstream).toHaveBeenCalledTimes(1);
-    // D1's upload route isn't there, its database bound or not.
-    const url = await uploadUrl({ db: d1.db, now: Date.now, random: (n) => crypto.getRandomValues(new Uint8Array(n)), origin: "https://relay.test" }, "person-t");
-    expect((await relay.fetch(new Request(url, { method: "POST", body: "{}" }), env)).status).toBe(404);
-    expect(upstream).toHaveBeenCalledTimes(1);
-  });
-
-  it("while frozen, tells every write the cloud is moving and still reads from Convex", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: [] }));
-    vi.stubGlobal("fetch", upstream);
-    const env = await withState("frozen");
-    const write = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:p1" });
-    expect(write.status).toBe(503);
-    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
-    expect(upstream).not.toHaveBeenCalled();
-    const query = await convexCall(env, "query", "edit:listSeen");
-    expect(await query.json()).toEqual({ status: "success", value: [] });
-    expect(upstream).toHaveBeenCalledTimes(1);
-  });
-
-  it("Convex's own fence (accounts' convex/fence.ts `moving`) is told as the relay's freeze, a 503 every build backs off on", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "error", errorMessage: "Uncaught ConvexError: moving", errorData: { code: "moving", message: PAUSED_MESSAGE } }));
-    vi.stubGlobal("fetch", upstream);
-    const env = await withState("convex");
-    const write = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:p1" });
-    expect(write.status).toBe(503);
-    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
-    // Any other refusal is still the function's own answer.
-    upstream.mockImplementation(async () => Response.json({ status: "error", errorMessage: "locked", errorData: { code: "locked", message: "Held" } }));
-    expect(await (await convexCall(env, "mutation", "edit:markSeen", { key: "edit:p1" })).json()).toMatchObject({ status: "error", errorData: { code: "locked" } });
-  });
-
-  it("a cold isolate that can't read the backend state tells every write the cloud is moving and reads from D1, never Convex", async () => {
-    const upstream = vi.fn();
-    vi.stubGlobal("fetch", upstream);
-    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
-    await d1.db.prepare('DELETE FROM "editSeen"').run();
-    const broken: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async () => { throw new Error("object down"); } }) };
-    const env = { ...R2_ENV, BACKEND: broken, DB: d1.db } as unknown as Env;
-    const write = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:cold" });
-    expect(write.status).toBe(503);
-    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
-    const seen = (await (await convexCall(env, "query", "edit:listSeen")).json()) as { status: string; value: unknown[] };
-    expect(seen).toEqual({ status: "success", value: [] });
-    expect(await d1.db.prepare('SELECT count(*) AS n FROM "editSeen"').first<{ n: number }>()).toEqual({ n: 0 });
-    // The farm's route doesn't guess a state to tell the Machines object: it waits too.
-    const machines = await relay.fetch(new Request("https://relay.test/v1/machines/call", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${PERSON}` }, body: JSON.stringify({ area: "farm", kind: "query", name: "list", args: {} }) }), env);
-    expect(machines.status).toBe(503);
-    expect(await machines.json()).toEqual({ error: PAUSED_MESSAGE });
-    expect(upstream).not.toHaveBeenCalled();
-    quiet.mockRestore();
-  });
-
-  it("on D1, an isolate whose copy expired while the object can't be read tells writes the cloud is moving, then writes again once it reads", async () => {
-    const upstream = vi.fn();
-    vi.stubGlobal("fetch", upstream);
-    const { object } = backendObject();
-    await flip(object, "convex", "frozen");
-    await flip(object, "frozen", "d1");
-    let down = false;
-    const flaky: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async (request: Request) => { if (down) throw new Error("object down"); return object.fetch(request); } }) };
-    const env = { ...R2_ENV, BACKEND: flaky, DB: d1.db } as unknown as Env;
-    const at = vi.spyOn(Date, "now");
-    at.mockReturnValue(1_000_000);
-    expect((await (await convexCall(env, "mutation", "edit:markSeen", { key: "edit:before" })).json()) as { status: string }).toMatchObject({ status: "success" });
-    down = true;
-    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
-    at.mockReturnValue(1_000_000 + STATE_MS);
-    const write = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:during" });
-    expect(write.status).toBe(503);
-    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
-    const seen = (await (await convexCall(env, "query", "edit:listSeen")).json()) as { status: string; value: { key: string }[] };
-    expect(seen.value.map((one) => one.key)).toEqual(["edit:before"]);
-    down = false;
-    at.mockReturnValue(1_000_000 + STATE_MS + UNREAD_MS);
-    expect((await (await convexCall(env, "mutation", "edit:markSeen", { key: "edit:after" })).json()) as { status: string }).toMatchObject({ status: "success" });
-    expect(upstream).not.toHaveBeenCalled();
-    at.mockRestore();
-    quiet.mockRestore();
-    await d1.db.prepare('DELETE FROM "editSeen"').run();
-  });
-
-  it("frozen on the way back (d1 → frozen), reads from D1 and tells every write the cloud is moving, never calling Convex", async () => {
-    const upstream = vi.fn();
-    vi.stubGlobal("fetch", upstream);
-    const { object, namespace } = backendObject();
-    await flip(object, "convex", "frozen");
-    await flip(object, "frozen", "d1");
-    const env = { ...R2_ENV, BACKEND: namespace, DB: d1.db } as unknown as Env;
-    const marked = (await (await convexCall(env, "mutation", "edit:markSeen", { key: "edit:way-back" })).json()) as { status: string; value: { key: string; at: number } };
-    expect(marked.status).toBe("success");
-    await flip(object, "d1", "frozen");
-    forgetBackend();
-    const write = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:p2" });
-    expect(write.status).toBe(503);
-    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
-    const seen = (await (await convexCall(env, "query", "edit:listSeen")).json()) as { status: string; value: { key: string }[] };
-    expect(seen.status).toBe("success");
-    expect(seen.value.map((one) => one.key)).toContain("edit:way-back");
-    expect(upstream).not.toHaveBeenCalled();
-    await d1.db.prepare('DELETE FROM "editSeen"').run();
-  });
 
   it("on d1, answers from the ports in Convex's shape, refusals and bad arguments included, and never calls Convex", async () => {
     const upstream = vi.fn();
@@ -640,7 +309,6 @@ describe("projects, locks and bodies on D1", () => {
   afterAll(() => d1?.dispose());
   afterEach(() => {
     vi.unstubAllGlobals();
-    forgetBackend();
     forgetProjects();
   });
 
@@ -664,14 +332,7 @@ describe("projects, locks and bodies on D1", () => {
     }));
     return { objects, convex };
   };
-  const onBackend = async (state: "convex" | "d1") => {
-    const { object, namespace } = backendObject();
-    if (state === "d1") {
-      await flip(object, "convex", "frozen");
-      await flip(object, "frozen", "d1");
-    }
-    return { ...R2_ENV, BACKEND: namespace, DB: d1.db } as unknown as Env;
-  };
+  const onBackend = async (_state?: string) => ({ ...R2_ENV, DB: d1.db }) as unknown as Env;
   type Answer = { status: string; value?: Record<string, unknown> & { token?: string; rev?: number; bodyUrl?: string }; errorData?: Record<string, unknown> };
   const call = async (env: Env, path: string, args: Record<string, unknown>, token = PERSON) => {
     const kind = /:(get|list)/.test(path) ? "query" : "mutation";
@@ -767,13 +428,8 @@ describe("projects, locks and bodies on D1", () => {
     expect(cards.map((card) => (card as { projectId: string }).projectId)).toContain("mine");
     expect(await backendOf(env as never)!.project("mine")).toMatchObject({ projectId: "mine", summary: { style: "bodycam" }, rev: 1 });
     expect(convex).not.toHaveBeenCalled();
-    // On Convex, the same read goes to Convex.
-    forgetBackend();
-    await backendOf((await onBackend("convex")) as never)!.project("mine");
-    expect(convex).toHaveBeenCalledTimes(1);
     // The sweep is internal: no client reaches it, from a port or through the relay.
     expect(await answerOf("edit:sweepUploads", "mutation", { db: d1.db, now: Date.now, random: (n) => new Uint8Array(n), origin: "" }, {})).toMatchObject({ errorMessage: expect.stringContaining("Could not find public function") });
-    forgetBackend();
     expect((await call(env, "edit:sweepUploads", {})).code).toBe(403);
   });
 
@@ -823,8 +479,6 @@ describe("projects, locks and bodies on D1", () => {
     const old = encode(STORAGE, bytesOf(80));
     await d1.db.prepare('INSERT INTO "_storage" ("_id", "_creationTime", "sha256", "size", "contentType", "internalId", "key", "uploadedBy", "projectId", "attachedAt") VALUES (?, ?, ?, 2, ?, ?, ?, ?, NULL, NULL)').bind(old, Date.now() - ORPHAN_MS - 1, "x", "application/json", "uuid-80", bodyKey(old), "person-t").run();
     objects.set(bodyKey(old), "{}");
-    expect(await sweepUploads((await onBackend("convex")) as never)).toBeNull();
-    forgetBackend();
     const swept = await sweepUploads((await onBackend("d1")) as never);
     expect(swept?.removed).toBeGreaterThanOrEqual(1);
     expect(await storedBody(d1.db, old)).toBeNull();

@@ -70,7 +70,7 @@ export function relayInWorkerd(bundle: string): Miniflare {
     convertV4MiniflareOptions({
       modules: [{ type: "ESModule", path: "index.js", contents: bundle }],
       compatibilityDate: "2026-09-07",
-      durableObjects: { MACHINES: { className: "Machines", useSQLite: true }, BACKEND: { className: "Backend", useSQLite: true } },
+      durableObjects: { MACHINES: { className: "Machines", useSQLite: true } },
       d1Databases: { DB: "DB" },
     }),
   );

@@ -10,8 +10,6 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
-import { PAUSED_MESSAGE } from "../../../relay/src/cloud";
-import { Backend, forgetBackend, type BackendNamespace } from "../../../relay/src/db/backend";
 import type { D1, D1Statement } from "../../../relay/src/db/d1";
 import { local, type Local } from "../../../relay/src/db/local";
 import { livePortCtx, type PortIdentity } from "../../../relay/src/db/port-kit";
@@ -46,14 +44,6 @@ afterAll(() => {
   vi.restoreAllMocks();
 });
 
-function backendObject() {
-  const values = new Map<string, unknown>();
-  const object = new Backend({ storage: { get: async <T,>(key: string) => structuredClone(values.get(key)) as T | undefined, put: async (key: string, value: unknown) => void values.set(key, structuredClone(value)) } });
-  const namespace: BackendNamespace = { idFromName: () => "backend", get: () => object };
-  return { object, namespace };
-}
-const flip = (object: Backend, from: string, to: string) => object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "person-a", at: 1000, missing: [] }) }));
-
 /** The `Review` objects, as the relay tells them: each notice's link and route. */
 function reviewObjects() {
   const told: { link: string | null; path: string; method: string }[] = [];
@@ -79,16 +69,11 @@ describe("reviews on D1, through the relay", () => {
   afterAll(() => d1?.dispose());
   afterEach(() => {
     vi.unstubAllGlobals();
-    forgetBackend();
   });
 
-  const withState = async (state: "convex" | "frozen" | "d1" | "frozen-from-d1") => {
-    const { object, namespace } = backendObject();
-    if (state !== "convex") await flip(object, "convex", "frozen");
-    if (state === "d1" || state === "frozen-from-d1") await flip(object, "frozen", "d1");
-    if (state === "frozen-from-d1") await flip(object, "d1", "frozen");
+  const withState = async (_state?: string) => {
     const reviews = reviewObjects();
-    const env = { CONVEX_URL: "https://example.convex.cloud/", CONVEX_SERVICE_TOKEN: SERVICE, BACKEND: namespace, DB: d1.db, REVIEWS: reviews.namespace } as unknown as Env;
+    const env = { CONVEX_SERVICE_TOKEN: SERVICE, DB: d1.db, REVIEWS: reviews.namespace } as unknown as Env;
     return { env, told: reviews.told };
   };
   const editCall = (env: Env, kind: string, path: string, args: Record<string, unknown>) =>
@@ -159,36 +144,6 @@ describe("reviews on D1, through the relay", () => {
     // The port itself: an identity from another issuer than the relay's is nobody's.
     const elsewhere: PortIdentity = { issuer: ISSUER, subject: "person-r", app_id: "feedback", name: "Ria" };
     await expect(answerOf("reviewPage:note", "mutation", { ...livePortCtx(d1.db, "", elsewhere, REHEARSAL) }, { link: shared.token, text: "No", general: true })).resolves.toMatchObject({ status: "error", errorData: { code: "signin" } });
-  });
-
-  it("while frozen, the site's writes wait and its reads still come from Convex; while convex, all of it is Convex's", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: { access: "open", notes: [] } }));
-    vi.stubGlobal("fetch", upstream);
-    const frozen = await withState("frozen");
-    const write = await siteCall(frozen.env, "note", { link: "L", text: "hi", general: true }, RIA);
-    expect(write.status).toBe(503);
-    expect(await (await editCall(frozen.env, "mutation", "reviews:note", { sourceId: "p1", version: 1, text: "x" })).json()).toEqual({ error: PAUSED_MESSAGE });
-    expect(upstream).not.toHaveBeenCalled();
-    expect(await (await siteCall(frozen.env, "page", { link: "L" })).json()).toEqual({ status: "success", value: { access: "open", notes: [] } });
-    expect(upstream).toHaveBeenCalledTimes(1);
-    forgetBackend();
-    const convex = await withState("convex");
-    expect((await siteCall(convex.env, "note", { link: "L", text: "hi", general: true }, RIA)).status).toBe(200);
-    expect(upstream).toHaveBeenCalledTimes(2);
-    expect(convex.told).toEqual([]);
-  });
-
-  it("frozen on the way back (d1 → frozen), the site's reads come from D1, never Convex, and its writes wait", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: { access: "open", title: "Convex's", notes: [] } }));
-    vi.stubGlobal("fetch", upstream);
-    const d1State = await withState("d1");
-    const { value: shared } = (await (await publish(d1State.env, "p-way-back")).json()) as { value: { token: string } };
-    forgetBackend();
-    const { env } = await withState("frozen-from-d1");
-    expect(await (await siteCall(env, "page", { link: shared.token })).json()).toMatchObject({ status: "success", value: { access: "open", title: "Cut" } });
-    expect(await (await siteCall(env, "version", { link: shared.token, version: 1 })).json()).toMatchObject({ status: "success" });
-    expect((await siteCall(env, "note", { link: shared.token, text: "hi", general: true }, RIA)).status).toBe(503);
-    expect(upstream).not.toHaveBeenCalled();
   });
 
   it("two notes racing for one review both land: one guarded batch loses, runs again, and the counters hold", async () => {

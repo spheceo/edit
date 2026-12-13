@@ -10,13 +10,12 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
-import { Backend, forgetBackend, type BackendNamespace } from "../../../relay/src/db/backend";
 import { local, type Local } from "../../../relay/src/db/local";
 import { livePortCtx, type PortIdentity } from "../../../relay/src/db/port-kit";
 import { answerOf } from "../../../relay/src/db/ports";
 import { REVIEW_LIMITS } from "../../../relay/src/db/ports/review-rules";
 import { SCHEMA } from "../../../relay/src/db/rows";
-import { feedback, type FeedbackEnv, QUIET_MS, RECONCILE_MS, RENEW_EARLY_MS, Review, type ReviewState, type Runtime, SERVICE_HEADER, type Socket, type Source, SWEEP_MS } from "../../../relay/src/feedback";
+import { feedback, type FeedbackEnv, QUIET_MS, RECONCILE_MS, RENEW_EARLY_MS, Review, type ReviewState, type Runtime, SERVICE_HEADER, type Socket, SWEEP_MS } from "../../../relay/src/feedback";
 
 const ISSUER = "https://accounts.spheceo.com";
 const SERVICE = "service-token";
@@ -36,27 +35,9 @@ afterAll(() => {
   vi.restoreAllMocks();
 });
 afterEach(() => {
-  forgetBackend();
   revoked = [];
   readCutOffsWith(async () => Response.json({ revoked }));
 });
-
-/** The backend state's object, flipped to `state` (`frozen-from-d1`: the way back's fence). */
-async function backend(state: "convex" | "frozen" | "d1" | "frozen-from-d1") {
-  const values = new Map<string, unknown>();
-  const object = new Backend({ storage: { get: async <T,>(key: string) => structuredClone(values.get(key)) as T | undefined, put: async (key: string, value: unknown) => void values.set(key, structuredClone(value)) } });
-  const flip = (from: string, to: string) => object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "person-a", at: 1000, missing: [] }) }));
-  if (state !== "convex") await flip("convex", "frozen");
-  if (state === "d1" || state === "frozen-from-d1") await flip("frozen", "d1");
-  if (state === "frozen-from-d1") await flip("d1", "frozen");
-  const namespace: BackendNamespace = { idFromName: () => "backend", get: () => object };
-  /** The way back's next step (d1 → frozen, then frozen → convex), this isolate's copy forgotten. */
-  const move = async (target: "frozen-from-d1" | "convex") => {
-    await (target === "frozen-from-d1" ? flip("d1", "frozen") : flip("frozen", "convex"));
-    forgetBackend();
-  };
-  return { namespace, move };
-}
 
 type Page = Socket & { open: boolean; got: Record<string, unknown>[]; closed: { code?: number; reason?: string } | null; attachment: unknown; autoAt: number | null };
 
@@ -86,7 +67,6 @@ function runtimeOf(env: () => FeedbackEnv, start = Date.now()) {
       deleteAlarm: async () => void (alarm = null),
     },
   };
-  const convex = { opened: 0, closed: 0, watches: new Map<string, { value: (value: unknown) => void; failed: (message: string) => void; stopped: boolean }>() };
   const runtime: Runtime = {
     now: () => now,
     pair() {
@@ -116,17 +96,6 @@ function runtimeOf(env: () => FeedbackEnv, start = Date.now()) {
     },
     upgraded: () => new Response("upgraded"),
     autoResponse: (request, response) => ({ request, response }),
-    convex(): Source {
-      convex.opened++;
-      return {
-        watch(name, args, value, failed) {
-          const watch = { value, failed, stopped: false };
-          convex.watches.set(`${name}:${JSON.stringify(args)}`, watch);
-          return () => void (watch.stopped = true);
-        },
-        close: () => void convex.closed++,
-      };
-    },
   };
   const awake = () => {
     if (object === null) {
@@ -142,7 +111,6 @@ function runtimeOf(env: () => FeedbackEnv, start = Date.now()) {
     await object?.settled();
   };
   return {
-    convex,
     pages,
     stored,
     alarm: () => alarm,
@@ -214,12 +182,11 @@ describe("the Review object on D1", () => {
     ((await answerOf("reviews:publish", "mutation", livePortCtx(d1.db, ""), { app: "edit", sourceId, title: "Cut", kind: "video", key: `edit/reviews/${sourceId}/v1/video.mp4`, meta: { fps: 30 } })).value as { token: string }).token;
   /** A note written straight to D1: no notice reaches the object (a lost one). */
   const quietNote = (link: string, text: string) => answerOf("reviewPage:note", "mutation", { ...livePortCtx(d1.db, ""), identity: ria }, { link, text, general: true });
-  const setup = async (state: "d1" | "frozen-from-d1" = "d1") => {
-    const { namespace: BACKEND, move } = await backend(state);
+  const setup = async (start = Date.now()) => {
     let env: FeedbackEnv;
-    const runtime = runtimeOf(() => env);
-    env = { CONVEX_URL: "https://example.convex.cloud", CONVEX_SERVICE_TOKEN: SERVICE, ACCOUNTS_ISSUER: ISSUER, BACKEND, DB: d1.db, REVIEWS: runtime.namespace };
-    return { runtime, env, move };
+    const runtime = runtimeOf(() => env, start);
+    env = { CONVEX_SERVICE_TOKEN: SERVICE, ACCOUNTS_ISSUER: ISSUER, DB: d1.db, REVIEWS: runtime.namespace };
+    return { runtime, env };
   };
 
   it("a reviewer's note through the relay is pushed to every open page, once; a notice that changed nothing sends nothing", async () => {
@@ -238,7 +205,6 @@ describe("the Review object on D1", () => {
     expect(texts(b)).toEqual([[], ["Cut the swearing"]]);
     await runtime.notice(link);
     expect(a.got).toHaveLength(2);
-    expect(convexUnused(runtime)).toBe(true);
   });
 
   it("a notice lost on the way is caught by the reconciliation read; between, the alarm reads nothing", async () => {
@@ -333,38 +299,8 @@ describe("the Review object on D1", () => {
     expect(texts(cut)).toEqual([[]]);
   });
 
-  it("frozen on the way back (d1 → frozen), the pages still read D1, never Convex; back on Convex, every value moves there", async () => {
-    const { runtime, move } = await setup();
-    const link = await published("o-back");
-    const page = await runtime.open(link);
-    await runtime.say(page, sub("page", "page"));
-    await move("frozen-from-d1");
-    await quietNote(link, "Written before the fence");
-    await runtime.notice(link);
-    expect(texts(page).at(-1)).toEqual(["Written before the fence"]);
-    expect(convexUnused(runtime)).toBe(true);
-    await move("convex");
-    await runtime.advance(SWEEP_MS);
-    expect(runtime.convex.opened).toBe(1);
-    runtime.convex.watches.get(`page:${JSON.stringify({ link })}`)!.value({ access: "open", notes: [{ text: "From Convex" }] });
-    expect(texts(page).at(-1)).toEqual(["From Convex"]);
-  });
-});
-
-const convexUnused = (runtime: ReturnType<typeof runtimeOf>) => runtime.convex.opened === 0;
-
-describe("the Review object's sockets", () => {
-  const setup = (start = 1_000_000) => {
-    let env: FeedbackEnv;
-    const runtime = runtimeOf(() => env, start);
-    // No backend state: Convex, as before the switch (and on the way back).
-    env = { CONVEX_URL: "https://example.convex.cloud", CONVEX_SERVICE_TOKEN: SERVICE, ACCOUNTS_ISSUER: ISSUER, REVIEWS: runtime.namespace };
-    return runtime;
-  };
-  const PAGE = 'page:{"link":"L"}';
-
   it("pings are answered by the runtime, the object asleep; a page that only pings isn't quiet", async () => {
-    const runtime = setup();
+    const { runtime } = await setup(1_000_000);
     const page = await runtime.open("L");
     for (let at = 0; at < 2 * QUIET_MS; at += 25_000) {
       runtime.sleep();
@@ -378,7 +314,7 @@ describe("the Review object's sockets", () => {
   });
 
   it("a socket ends a minute before its token (to renew) and when it goes quiet, asleep or not", async () => {
-    const runtime = setup();
+    const { runtime } = await setup(1_000_000);
     const renewing = await runtime.open("L", { exp: Math.floor(runtime.now() / 1000) + 100 });
     const quiet = await runtime.open("L");
     const talking = await runtime.open("L");
@@ -396,101 +332,5 @@ describe("the Review object's sockets", () => {
     expect(talking.open).toBe(true);
     await runtime.close(talking);
     expect(runtime.alarm()).toBeNull();
-  });
-
-  it("one subscription per value, however many pages follow it; a page joining later reads the latest at once", async () => {
-    const runtime = setup();
-    const a = await runtime.open("L");
-    const b = await runtime.open("L");
-    await runtime.say(a, sub("page", "page"));
-    expect(a.got).toEqual([]);
-    runtime.convex.watches.get(PAGE)!.value({ access: "open", notes: [] });
-    expect(a.got).toEqual([{ type: "value", id: "page", value: { access: "open", notes: [] } }]);
-    await runtime.say(b, sub("page", "page"));
-    expect(b.got).toEqual([{ type: "value", id: "page", value: { access: "open", notes: [] } }]);
-    expect(runtime.convex.opened).toBe(1);
-    expect(runtime.convex.watches.size).toBe(1);
-    // A change reaches both; the same value again reaches nobody.
-    runtime.convex.watches.get(PAGE)!.value({ access: "open", notes: [{ id: "n1" }] });
-    runtime.convex.watches.get(PAGE)!.value({ access: "open", notes: [{ id: "n1" }] });
-    expect(a.got).toHaveLength(2);
-    expect(b.got).toHaveLength(2);
-    // A version is its own subscription, of that version only; nothing else can be followed.
-    await runtime.say(a, sub("v", "version", 2));
-    expect([...runtime.convex.watches.keys()]).toEqual([PAGE, 'version:{"link":"L","version":2}']);
-    await runtime.say(a, sub("bad", "media"));
-    await runtime.say(a, sub("bad2", "version", 0));
-    expect(a.got.slice(-2).map((message) => message.type)).toEqual(["error", "error"]);
-  });
-
-  it("woken on Convex, the subscriptions open again from the sockets; the last page to leave closes them and the alarm", async () => {
-    const runtime = setup();
-    const a = await runtime.open("L");
-    await runtime.say(a, sub("page", "page"));
-    await runtime.say(a, sub("v", "version", 1));
-    runtime.convex.watches.get(PAGE)!.value({ notes: [] });
-    runtime.sleep();
-    await runtime.say(a, { type: "unsub", id: "v" });
-    expect(runtime.convex.opened).toBe(2);
-    expect(runtime.convex.watches.get('version:{"link":"L","version":1}')!.stopped).toBe(true);
-    // Woken, the value is read again; the page had it already, so it isn't sent again.
-    runtime.convex.watches.get(PAGE)!.value({ notes: [] });
-    expect(a.got).toHaveLength(1);
-    await runtime.close(a);
-    expect(runtime.convex.watches.get(PAGE)!.stopped).toBe(true);
-    expect(runtime.convex.closed).toBe(1);
-    expect(runtime.alarm()).toBeNull();
-  });
-
-  it("a page gone without a close is dropped, and reconnecting reads what it missed", async () => {
-    const runtime = setup();
-    const keep = await runtime.open("L");
-    const gone = await runtime.open("L");
-    await runtime.say(keep, sub("page", "page"));
-    await runtime.say(gone, sub("page", "page"));
-    runtime.convex.watches.get(PAGE)!.value({ notes: [] });
-    gone.open = false;
-    gone.send = () => {
-      throw new Error("gone");
-    };
-    runtime.convex.watches.get(PAGE)!.value({ notes: [{ id: "written" }] });
-    await runtime.settle();
-    const again = await runtime.open("L");
-    await runtime.say(again, sub("page", "page"));
-    expect(again.got).toEqual([{ type: "value", id: "page", value: { notes: [{ id: "written" }] } }]);
-    expect(keep.got.at(-1)).toEqual({ type: "value", id: "page", value: { notes: [{ id: "written" }] } });
-  });
-
-  it("the store's failure reaches the page; a later value clears it", async () => {
-    const runtime = setup();
-    const a = await runtime.open("L");
-    await runtime.say(a, sub("page", "page"));
-    runtime.convex.watches.get(PAGE)!.failed("Convex is down");
-    expect(a.got).toEqual([{ type: "error", id: "page", message: "Convex is down" }]);
-    const b = await runtime.open("L");
-    await runtime.say(b, sub("page", "page"));
-    expect(b.got).toEqual([{ type: "error", id: "page", message: "Convex is down" }]);
-    runtime.convex.watches.get(PAGE)!.value(null);
-    expect(a.got.at(-1)).toEqual({ type: "value", id: "page", value: null });
-  });
-
-  it("a page follows each thing once, and only so many things, all of it within its attachment", async () => {
-    const runtime = setup();
-    const a = await runtime.open("L".repeat(200));
-    const page = `page:${JSON.stringify({ link: "L".repeat(200) })}`;
-    await runtime.say(a, sub("first", "page"));
-    await runtime.say(a, sub("second", "page"));
-    runtime.convex.watches.get(page)!.value({ notes: [] });
-    // The same thing under a new id: the new id takes over the one subscription, the old one hears nothing more.
-    expect(a.got).toEqual([{ type: "value", id: "second", value: { notes: [] } }]);
-    // Asked again under the same id: sent again, at once.
-    await runtime.say(a, sub("second", "page"));
-    expect(a.got.at(-1)).toEqual({ type: "value", id: "second", value: { notes: [] } });
-    await runtime.say(a, { type: "unsub", id: "first" });
-    expect(runtime.convex.watches.get(page)!.stopped).toBe(false);
-    for (let n = 1; n <= 10; n++) await runtime.say(a, sub(`v${"x".repeat(97)}${n}`, "version", n));
-    expect([...runtime.convex.watches.values()].filter((watch) => !watch.stopped)).toHaveLength(8);
-    expect(a.got.at(-1)).toMatchObject({ type: "error", message: "Too many things followed on one page." });
-    expect(a.open).toBe(true);
   });
 });

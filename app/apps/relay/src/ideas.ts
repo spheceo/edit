@@ -28,12 +28,11 @@
 // Research's own token) and the YouTube key never leave the relay.
 
 import { forbiddenOf, withCaller, type Caller } from "./auth";
-import { actorOf, convexPaused, PAUSED_MESSAGE, portCtx, withoutToken, type CloudEnv } from "./cloud";
+import { actorOf, portCtx, type CloudEnv } from "./cloud";
 import { isObject, Upstream } from "./http";
 import { r2Config, r2Fetch } from "./r2";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { channelsLive } from "./live_channels";
-import { backendView, fencedAnswer } from "./db/backend";
 import { answerOf, livePortCtx, portResponse, portValue } from "./db/ports";
 import { tellChanged } from "./changes";
 
@@ -243,13 +242,7 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
   const kind = IDEA_FUNCTIONS.get(path);
   if (kind === undefined || body.kind !== kind) return json(403, { error: "Only the ideas and thumbnails functions Edit calls can be called here." });
   if (body.args !== undefined && !isObject(body.args)) return json(400, { error: "args must be an object." });
-  // The backend state (db/backend.ts): while frozen, writes wait and reads come from the store it was frozen from.
-  const backend = await backendView(env);
-  if (backend.reads === "d1" && env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
-  if (backend.reads !== "d1" && (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN)) return json(503, { error: "Convex is not configured on the relay yet." });
-  const paused = convexPaused(env);
-  if (paused !== null) return paused;
-  if (backend.state === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
+  if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
   const { actor: _sent, ...args } = (body.args ?? {}) as Record<string, unknown>;
   // An idea is its workspace's (Nov 4: an `ideas.bodycam` person could read and change Interrogation's ideas here):
   // a commit names one the caller works in, and an idea already in the cloud is changed or removed only in its own.
@@ -267,30 +260,15 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
     if (actor !== null && actor.name !== "") args.by = actor.name;
     if ((path === "ideas:commit" || path === "thumbnails:commit") && actor !== null) args.actor = actor;
   }
-  let answer: Response;
-  if (backend.reads === "d1") {
-    // A port always knows who's asking (Convex learned it only with CONVEX_CALLER).
-    const ctx = livePortCtx(env.DB!, origin);
-    answer = await portResponse(path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, path, args));
-    if (answer.status !== 200) return answer;
-    await tellChanged(env, ctx.notices);
-  } else {
-    try {
-      answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path, args: { ...withCaller(env, found, path, args), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-      });
-    } catch (error) {
-      return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
-    }
-  }
-  const text = withoutToken(await answer.text(), env);
+  const ctx = livePortCtx(env.DB, origin);
+  const answer = await portResponse(path, kind, ctx, withCaller(found, args));
+  if (answer.status !== 200) return answer;
+  await tellChanged(env, ctx.notices);
+  const text = await answer.text();
   try {
     const parsed: unknown = JSON.parse(text);
     const forbidden = forbiddenOf(parsed);
     if (forbidden !== null) return forbidden;
-    if (fencedAnswer(parsed)) return json(503, { error: PAUSED_MESSAGE });
     if (isObject(parsed) && parsed.status === "success" && !isAdmin(found)) {
       // Reads: only the workspaces the caller works in.
       if (path === "ideas:list" && Array.isArray(parsed.value)) return json(200, { ...parsed, value: parsed.value.filter((row) => mayIdea(found, row)) });
@@ -298,9 +276,9 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
     }
     if (isObject(parsed) && (parsed.status === "success" || parsed.status === "error")) return json(200, parsed);
   } catch {
-    // Not Convex's own shape: said below.
+    // Unexpected shape: said below.
   }
-  return json(502, { error: `Convex answered ${answer.status}: ${text.slice(0, 300)}` });
+  return json(502, { error: `D1 answered ${answer.status}: ${text.slice(0, 300)}` });
 }
 
 const isAdmin = (found: Caller) => found.kind === "person" && found.admin;
@@ -335,20 +313,9 @@ function workspaceOfIdea(row: unknown): unknown {
   return isObject(row.body) ? row.body.workspace : undefined;
 }
 
-/** One query's value as the relay itself, from the store the backend state names (undefined when it failed). */
+/** One query's value from D1 as the relay itself (undefined when it failed). */
 async function convexValue(env: IdeasEnv, path: string, args: Record<string, unknown>): Promise<unknown> {
-  if ((await backendView(env)).reads === "d1") return env.DB === undefined ? undefined : portValue(env.DB, "query", path, args);
-  try {
-    const answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/query`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path, args: { ...args, token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-    });
-    const parsed: unknown = await answer.json();
-    return isObject(parsed) && parsed.status === "success" ? (parsed.value ?? null) : undefined;
-  } catch {
-    return undefined;
-  }
+  return env.DB === undefined ? undefined : portValue(env.DB, "query", path, args);
 }
 
 // ---------------------------------------------------------------- YouTube
@@ -913,19 +880,11 @@ async function savedBoard(key: string, env: IdeasEnv, request: Request): Promise
   return savedBoardOf(isObject(row) ? row.trello : null);
 }
 
-/**
- * A channel's row as the relay itself reads it (no caller: in full), from the store the backend state says answers:
- * D1's port of `channels:getChannel` once it's d1 (db/ports/channels.ts), Convex before. Undefined: it didn't answer.
- */
+/** A channel's row as the relay itself reads it from D1 (`channels:getChannel`). Undefined: it didn't answer. */
 async function channelRow(env: IdeasEnv, key: string): Promise<unknown> {
-  if ((await backendView(env)).reads === "d1") {
-    if (env.DB === undefined) throw new Refused(503, "This relay has no D1 database bound.");
-    const answer = await answerOf("channels:getChannel", "query", portCtx(env.DB, ""), { key }).catch(() => null);
-    return answer?.status === "success" ? (answer.value ?? null) : undefined;
-  }
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) throw new Refused(503, "Convex is not configured on the relay yet.");
-  if (convexPaused(env) !== null) throw new Refused(503, PAUSED_MESSAGE);
-  return convexValue(env, "channels:getChannel", { key });
+  if (env.DB === undefined) throw new Refused(503, "This relay has no D1 database bound.");
+  const answer = await answerOf("channels:getChannel", "query", portCtx(env.DB, ""), { key }).catch(() => null);
+  return answer?.status === "success" ? (answer.value ?? null) : undefined;
 }
 
 /** `trello/channel`: the saved board, its name and link left out for someone who sees the channel by its label alone. */

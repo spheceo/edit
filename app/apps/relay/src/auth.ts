@@ -307,20 +307,9 @@ export function burstKey(request: Request, found: Caller): string {
   return found.kind === "person" ? `p:${found.sub}` : (request.headers.get("cf-connecting-ip") ?? "unknown");
 }
 
-/**
- * What the database is told of who's asking (Nov 4: Convex checks each call's
- * person itself, accounts' convex/access.ts, so the relay isn't the only
- * gate): `caller` added to a forwarded call's args, from the verified token.
- * Only with `CONVEX_CALLER` "1": Convex's validators refuse an argument they
- * don't know, so a deployment without that module must not be sent one (and
- * then not a thumbnail's `workspace` either, which came with it).
- */
-export function withCaller(env: { CONVEX_CALLER?: string }, found: Caller, path: string, args: Record<string, unknown>): Record<string, unknown> {
+/** Adds verified `caller` to a D1 port call's args, from the verified token. */
+export function withCaller(found: Caller, args: Record<string, unknown>): Record<string, unknown> {
   const { caller: _sent, ...rest } = args;
-  if (env.CONVEX_CALLER !== "1") {
-    if (path === "thumbnails:commit") delete rest.workspace;
-    return rest;
-  }
   const caller = found.kind === "person" ? { sub: found.sub, admin: found.admin, perms: found.perms } : { sub: "", admin: false, perms: [] };
   return { ...rest, caller };
 }

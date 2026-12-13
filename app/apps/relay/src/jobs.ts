@@ -21,7 +21,6 @@
  */
 
 import { backendNow } from "./backend";
-import type { BackendNamespace } from "./db/backend";
 import type { D1 } from "./db/d1";
 import { needKey } from "./cloud";
 import { BadRequest, isObject, Upstream } from "./http";
@@ -57,12 +56,8 @@ export interface JobsEnv extends R2Env {
   GOOGLE_DRIVE_CLIENT_ID?: string;
   GOOGLE_DRIVE_CLIENT_SECRET?: string;
   GOOGLE_DOCS_REFRESH_TOKEN?: string;
-  CONVEX_URL?: string;
-  CONVEX_PAUSED?: string;
-  CONVEX_SERVICE_TOKEN?: string;
-  /** D1 and the backend state (db/backend.ts): which store a Drive copy is registered in. */
+  /** D1: where a Drive copy is registered. */
   DB?: D1;
-  BACKEND?: BackendNamespace;
 }
 
 interface DriveParams {

@@ -229,37 +229,7 @@ type Fixture = {
 };
 const recorded = fixtures.cases as Fixture[];
 
-describe("what older builds get back: Convex's real answers and the relay's failures", () => {
-  it("today's relay turns each into what older builds read, and never passes its own token on", async () => {
-    useKeys(createLocalJWKSet({ keys: [jwk] }));
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const bearer = await token();
-    const secret = env.CONVEX_SERVICE_TOKEN!;
-    for (const one of recorded) {
-      let asked = 0;
-      vi.stubGlobal("fetch", async () => {
-        asked++;
-        if (one.upstream === "unreachable") throw new TypeError("fetch failed");
-        if (one.upstream === null) return new Response("nothing behind the relay should be asked", { status: 599 });
-        // As Convex sent it: the relay's own token where it was quoted back.
-        const text = JSON.stringify(one.upstream.body).split("<service token>").join(secret);
-        return new Response(text, { status: one.upstream.status, headers: { "content-type": "application/json" } });
-      });
-      const body = JSON.stringify(one.sent);
-      const answer = await relay.fetch(
-        new Request(`https://relay.test${one.door}`, { method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json", "content-length": String(body.length) }, body }),
-        { ...env, ...(one.paused === true ? { CONVEX_PAUSED: "1" } : {}) } as Env,
-      );
-      const text = await answer.text();
-      expect(text, one.name).not.toContain(secret);
-      expect({ status: answer.status, body: JSON.parse(text) as unknown }, one.name).toEqual(one.client);
-      if (one.upstream === null) expect(asked, one.name).toBe(0);
-      if (one.keyOn !== undefined) expect(text, one.name).toContain(one.keyOn);
-    }
-    // The recording itself: real answers, each kind of failure there.
-    expect(recorded.filter((one) => one.upstream !== null && one.upstream !== "unreachable").length).toBeGreaterThanOrEqual(8);
-  });
-
+describe("what older builds get back: error keywords", () => {
   it("the last nightlies still key on the words today's relay answers with", (context) => {
     const found = nightlies();
     if ("why" in found) {

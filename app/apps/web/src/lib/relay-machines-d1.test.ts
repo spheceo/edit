@@ -4,14 +4,10 @@
 // kick finished durably when D1 fails or its answer is lost, live reads pushed after each write, the route choosing
 // the store by backend state, the placement code kept identical to Convex's, and every function counted as ported.
 
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
-import { Backend, forgetBackend, PAUSED_MESSAGE, type BackendNamespace } from "../../../relay/src/db/backend";
 import { stringify } from "../../../relay/src/db/cjson";
 import type { D1 } from "../../../relay/src/db/d1";
 import { encode } from "../../../relay/src/db/ids";
@@ -23,7 +19,6 @@ import { missingPorts } from "../../../relay/src/db/ports";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 import { CALLS } from "../../../relay/src/machines";
 import relay, { type Env } from "../../../relay/src/index";
-import { accountsDir } from "../../../../scripts/d1/paths";
 
 const START = 1_800_000_000_000;
 const SPHE = whoOf({ sub: "person-sphe", admin: true, perms: ["use"], name: "Sphe" });
@@ -329,66 +324,36 @@ describe("/v1/machines/call by backend state", () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
-    forgetBackend();
   });
 
-  const withState = async (state: "convex" | "frozen" | "d1") => {
-    const values = new Map<string, unknown>();
-    const object = new Backend({ storage: { get: async <T,>(key: string) => structuredClone(values.get(key)) as T | undefined, put: async (key: string, value: unknown) => void values.set(key, structuredClone(value)) } });
-    const namespace: BackendNamespace = { idFromName: () => "backend", get: () => object };
-    const flip = (from: string, to: string) => object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "person-a", at: 1000, missing: [] }) }));
-    if (state !== "convex") await flip("convex", "frozen");
-    if (state === "d1") await flip("frozen", "d1");
+  const withState = async (_state?: string) => {
     const told: Request[] = [];
     const machines = { idFromName: () => "machines", get: () => ({ fetch: async (request: Request) => (told.push(request), Response.json({ status: "success", value: "from the object" })) }) };
-    return { env: { ACCOUNTS_ISSUER: ISSUER, CONVEX_URL: "https://example.convex.cloud", CONVEX_SERVICE_TOKEN: "svc", BACKEND: namespace, MACHINES: machines } as unknown as Env, told };
+    return { env: { ACCOUNTS_ISSUER: ISSUER, MACHINES: machines } as unknown as Env, told };
   };
   const call = (env: Env, kind: string, name: string) =>
     relay.fetch(new Request("https://relay/v1/machines/call", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${PERSON}` }, body: JSON.stringify({ area: "farm", kind, name, args: {} }) }), env);
 
-  it("on convex, calls Convex and never the object's store", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: [] }));
-    vi.stubGlobal("fetch", upstream);
-    const { env, told } = await withState("convex");
-    expect(await (await call(env, "query", "machines")).json()).toEqual({ status: "success", value: [] });
-    expect(upstream).toHaveBeenCalledTimes(1);
-    expect(told).toHaveLength(0);
-  });
-
-  it("while frozen, refuses writes as every cloud write waits, and reads from Convex", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: [] }));
-    vi.stubGlobal("fetch", upstream);
-    const { env, told } = await withState("frozen");
-    const write = await call(env, "mutation", "heartbeat");
-    expect(write.status).toBe(503);
-    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
-    expect((await call(env, "query", "machines")).status).toBe(200);
-    expect(upstream).toHaveBeenCalledTimes(1);
-    expect(told).toHaveLength(0);
-  });
-
-  it("on d1, sends the call to the object as the person the relay verified, never to Convex", async () => {
+  it("sends the call to the object as the person the relay verified", async () => {
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
     const { env, told } = await withState("d1");
     expect(await (await call(env, "mutation", "heartbeat")).json()).toEqual({ status: "success", value: "from the object" });
     expect(upstream).not.toHaveBeenCalled();
     expect(told).toHaveLength(1);
-    expect(told[0]!.headers.get("x-edit-backend")).toBe("d1");
     expect(JSON.parse(told[0]!.headers.get("x-edit-caller")!)).toEqual({ sub: "person-sphe", admin: true, perms: ["use"], name: "Sphe" });
     expect(await told[0]!.json()).toEqual({ area: "farm", kind: "mutation", name: "heartbeat", args: {} });
   });
 
-  it("hands the object's SQL (the loader and the way back) to an admin only, as the statements sent", async () => {
+  it("hands the object's SQL to an admin only, as the statements sent", async () => {
     vi.stubGlobal("fetch", vi.fn());
-    const { env, told } = await withState("frozen");
+    const { env, told } = await withState();
     const sql = (token: string) => relay.fetch(new Request("https://relay/v1/admin/machines/sql", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ statements: [{ sql: 'SELECT 1 AS "one"', params: [] }] }) }), env);
     expect((await sql(NOT_ADMIN)).status).toBe(403);
     expect(told).toHaveLength(0);
     expect((await sql(PERSON)).status).toBe(200);
     expect(told).toHaveLength(1);
     expect(new URL(told[0]!.url).pathname).toBe("/sql");
-    expect(told[0]!.headers.get("x-edit-backend")).toBeNull();
     expect(await told[0]!.json()).toEqual({ statements: [{ sql: 'SELECT 1 AS "one"', params: [] }] });
   });
 });
@@ -398,12 +363,5 @@ describe("the ported functions", () => {
     const called = Object.entries(CALLS).flatMap(([area, names]) => Object.keys(names).map((name) => `${area === "farm" ? "editFarm" : "editSupport"}:${name}`));
     for (const name of called) expect(MACHINE_FUNCTIONS).toContain(name);
     expect(missingPorts(called).filter((name) => name.startsWith("editFarm:") || name.startsWith("editSupport:"))).toEqual([]);
-  });
-
-  const found = accountsDir();
-  const accounts = found === null ? "" : join(found, "convex/editFarmPlace.ts");
-  it.skipIf(accounts === "" || !existsSync(accounts))("place the farm's work with Convex's own code, unchanged", () => {
-    const ours = readFileSync(join(import.meta.dirname, "../../../relay/src/db/machines/farm-place.ts"), "utf8");
-    expect(ours.slice(ours.indexOf("// ----\n") + "// ----\n".length)).toBe(readFileSync(accounts, "utf8"));
   });
 });

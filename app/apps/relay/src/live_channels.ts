@@ -17,9 +17,8 @@
 // the write), and it's logged as skipped.
 
 import type { Caller } from "./auth";
-import { actorOf, portCtx, withoutToken, type CloudEnv } from "./cloud";
+import { actorOf, portCtx, type CloudEnv } from "./cloud";
 import { isObject } from "./http";
-import { backendState } from "./db/backend";
 import { answerOf } from "./db/ports";
 import { tellChanged } from "./changes";
 
@@ -108,36 +107,16 @@ export async function liveChannels(request: Request, route: string, body: Record
   return new Response(text, { status: answer.status, headers: { "content-type": answer.headers.get("content-type") ?? "application/json" } });
 }
 
-/** `groups:followLibrary` in this relay's own store; a failure is logged, never the caller's (prod's change went through). */
+/** `groups:followLibrary` in this relay's own D1; a failure is logged, never the caller's (prod's change went through). */
 async function followHere(env: CloudEnv, follow: Record<string, unknown>, found: Caller): Promise<void> {
+  if (env.DB === undefined) return;
   const actor = actorOf(found);
-  const backend = await backendState(env);
-  if (backend === "frozen") {
-    console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), skipped: "the backend is frozen" }));
-    return;
-  }
-  if (backend === "d1") {
-    if (env.DB === undefined) return;
-    try {
-      const ctx = portCtx(env.DB, "");
-      const answer = await answerOf("groups:followLibrary", "mutation", ctx, { ...follow, ...(actor === null ? {} : { actor }) });
-      await tellChanged(env, ctx.notices);
-      console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), store: "d1", status: answer.status, ...(answer.status === "success" ? { done: answer.value } : { error: (typeof answer.errorMessage === "string" ? answer.errorMessage : "").slice(0, 300) }) }));
-    } catch (error) {
-      console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), store: "d1", error: error instanceof Error ? error.message : String(error) }));
-    }
-    return;
-  }
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return;
   try {
-    const answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/mutation`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: "groups:followLibrary", args: { ...follow, ...(actor === null ? {} : { actor }), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-    });
-    const parsed = (await answer.json().catch(() => null)) as { status?: string; value?: unknown; errorMessage?: string } | null;
-    console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), status: parsed?.status ?? answer.status, ...(parsed?.status === "success" ? { done: parsed.value } : { error: withoutToken(String(parsed?.errorMessage ?? ""), env).slice(0, 300) }) }));
+    const ctx = portCtx(env.DB, "");
+    const answer = await answerOf("groups:followLibrary", "mutation", ctx, { ...follow, ...(actor === null ? {} : { actor }) }, { internal: true });
+    await tellChanged(env, ctx.notices);
+    console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), store: "d1", status: answer.status, ...(answer.status === "success" ? { done: answer.value } : { error: (typeof answer.errorMessage === "string" ? answer.errorMessage : "").slice(0, 300) }) }));
   } catch (error) {
-    console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), error: error instanceof Error ? error.message : String(error) }));
+    console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), store: "d1", error: error instanceof Error ? error.message : String(error) }));
   }
 }

@@ -6,15 +6,10 @@
 // mode routes answer from them while the backend state is d1 (and only then), each write's change log row in its
 // own transaction; two saves racing from one revision give one save and one conflict, never a lost update.
 
-import { execFile } from "node:child_process";
-import { join } from "node:path";
-
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
-import { PAUSED_MESSAGE } from "../../../relay/src/cloud";
-import { Backend, forgetBackend, type BackendNamespace } from "../../../relay/src/db/backend";
 import { forwardedFunctions } from "../../../relay/src/db/forwarded";
 import { local, type Local } from "../../../relay/src/db/local";
 import type { PortCtx } from "../../../relay/src/db/port-kit";
@@ -23,22 +18,8 @@ import { SCHEMA } from "../../../relay/src/db/rows";
 import { IDEA_FUNCTIONS } from "../../../relay/src/ideas";
 import relay, { type Env } from "../../../relay/src/index";
 import { forgetScripts, WRITER_FUNCTIONS } from "../../../relay/src/writer_cloud";
-import { accountsDir } from "../../../../scripts/d1/paths";
-import { onD1, type Scenario } from "../../../../scripts/d1/scenarios/runner";
-import ideas from "../../../../scripts/d1/scenarios/ideas";
-import thumbnailAssets from "../../../../scripts/d1/scenarios/thumbnail-assets";
-import thumbnails from "../../../../scripts/d1/scenarios/thumbnails";
-import writer from "../../../../scripts/d1/scenarios/writer";
-import writerChanges from "../../../../scripts/d1/scenarios/writer-changes";
-import writerChangesFull from "../../../../scripts/d1/scenarios/writer-changes-full";
-import writerSupport from "../../../../scripts/d1/scenarios/writer-support";
-import ideasWriterEdges from "../../../../scripts/d1/scenarios/ideas-writer-edges";
-import writerSupportEdges from "../../../../scripts/d1/scenarios/writer-support-edges";
 
-const SCENARIOS: Scenario[] = [ideas, thumbnails, thumbnailAssets, writer, writerChanges, writerChangesFull, writerSupport, ideasWriterEdges, writerSupportEdges];
-const SCENARIO_DIR = join(import.meta.dirname, "../../../../scripts/d1/scenarios");
-
-/** Every exported function of the area's Convex modules (accounts' convex/), by name. */
+/** Every exported function of the area's modules, by name. */
 const AREA = [
   ...["list", "get", "commit", "remove"].map((name) => `ideas:${name}`),
   ...["list", "get", "commit", "remove", "listAssets", "putAsset", "removeAsset"].map((name) => `thumbnails:${name}`),
@@ -52,29 +33,6 @@ describe("the ideas, thumbnails and Writer area on D1", () => {
     expect(missingPorts([...IDEA_FUNCTIONS.keys(), ...Object.keys(WRITER_FUNCTIONS).filter((path) => path.startsWith("writer:"))])).toEqual([]);
     expect(missingPorts(forwardedFunctions().filter((path) => /^(ideas|thumbnails|writer|writerSupport):/.test(path)))).toEqual([]);
   });
-
-  it("has a scenario calling every function", () => {
-    const called = new Set(SCENARIOS.flatMap((s) => s.steps.map((step) => step.call)));
-    expect(AREA.filter((path) => !called.has(path))).toEqual([]);
-  });
-
-  // The runner swaps Date.now and crypto for convex-test, which Bun allows and this runner's Node doesn't: run.ts in Bun.
-  it.skipIf(accountsDir() === null)("is the same on Convex and D1 in every scenario: answers, refusals, rows, effects", async () => {
-    const run = await new Promise<{ code: number | null; out: string }>((done) => {
-      execFile("bun", [join(SCENARIO_DIR, "run.ts"), ...SCENARIOS.map((s) => s.name)], { maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => done({ code: error === null ? 0 : (error.code as number | null), out: stdout }));
-    });
-    const lines = run.out.split("\n").filter((line) => SCENARIOS.some((s) => line.startsWith(`${s.name}: `)));
-    expect(lines.filter((line) => !line.includes(": the same on Convex and D1"))).toEqual([]);
-    expect(lines).toHaveLength(SCENARIOS.length);
-    expect(run.code).toBe(0);
-  }, 300_000);
-
-  for (const s of SCENARIOS) {
-    it(`${s.name}: runs on D1 without a crash`, async () => {
-      const run = await onD1(s);
-      expect(run.outcomes.filter((outcome) => "crashed" in outcome)).toEqual([]);
-    }, 120_000);
-  }
 });
 
 // ---------------------------------------------------------------- the relay's routes by backend state
@@ -100,18 +58,10 @@ afterAll(() => {
   vi.restoreAllMocks();
 });
 
-const BASE = { CONVEX_URL: "https://example.convex.cloud/", CONVEX_SERVICE_TOKEN: "service-token-".padEnd(40, "s") };
+const BASE = {};
 const TABLES = ["ideas", "thumbnails", "thumbnailAssets", "writerScripts", "writerSupportDevices", "writerSupportCommands"];
 
-function backendObject() {
-  const values = new Map<string, unknown>();
-  const object = new Backend({ storage: { get: async <T,>(key: string) => structuredClone(values.get(key)) as T | undefined, put: async (key: string, value: unknown) => void values.set(key, structuredClone(value)) } });
-  const namespace: BackendNamespace = { idFromName: () => "backend", get: () => object };
-  return { object, namespace };
-}
-const flip = (object: Backend, from: string, to: string) => object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "person-a", at: 1000, missing: [] }) }));
-
-describe("the relay's ideas and Script mode routes by backend state", () => {
+describe("the relay's ideas and Script mode routes on D1", () => {
   let d1: Local;
   beforeAll(async () => {
     d1 = await local();
@@ -121,49 +71,15 @@ describe("the relay's ideas and Script mode routes by backend state", () => {
   afterAll(() => d1?.dispose());
   afterEach(() => {
     vi.unstubAllGlobals();
-    forgetBackend();
     forgetScripts();
   });
 
-  const withState = async (state: "convex" | "frozen" | "d1") => {
-    const { object, namespace } = backendObject();
-    if (state !== "convex") await flip(object, "convex", "frozen");
-    if (state === "d1") await flip(object, "frozen", "d1");
-    return { ...BASE, BACKEND: namespace, DB: d1.db } as unknown as Env;
-  };
+  const withState = async (_state?: string) => ({ ...BASE, DB: d1.db }) as unknown as Env;
   const post = (env: Env, path: string, token: string, kind: string, fn: string, args: Record<string, unknown> = {}) =>
     relay.fetch(new Request(`https://relay.test${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ kind, path: fn, args }) }), env);
   const idea = (env: Env, token: string, kind: string, fn: string, args: Record<string, unknown> = {}) => post(env, "/v1/ideas/convex", token, kind, fn, args);
   const script = (env: Env, token: string, kind: string, fn: string, args: Record<string, unknown> = {}) => post(env, "/v1/cloud/writer/convex", token, kind, fn, args);
   const logged = async (table: string) => (await d1.db.prepare('SELECT "op", "row" FROM "_changes" WHERE "tbl" = ? ORDER BY "seq"').bind(table).all<{ op: string; row: string | null }>()).results;
-
-  it("while convex, sends ideas and scripts to Convex as before", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: { rev: 1 } }));
-    vi.stubGlobal("fetch", upstream);
-    const env = await withState("convex");
-    expect(await (await idea(env, IVY, "mutation", "ideas:commit", { ideaId: "i1-convex", workspace: "interrogation", baseRev: 0, body: {}, summary: {}, by: "x" })).json()).toEqual({ status: "success", value: { rev: 1 } });
-    // The relay first asks Convex whose idea it is, then commits.
-    expect(upstream).toHaveBeenCalledTimes(2);
-    expect(await logged("ideas")).toEqual([]);
-  });
-
-  it("while frozen, tells every write the cloud is moving and still reads from Convex", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: [] }));
-    vi.stubGlobal("fetch", upstream);
-    const env = await withState("frozen");
-    for (const answer of [
-      await idea(env, IVY, "mutation", "ideas:commit", { ideaId: "i1-frozen", workspace: "interrogation", baseRev: 0, body: {}, summary: {} }),
-      await idea(env, IVY, "mutation", "thumbnails:putAsset", { assetId: "a1-frozen", body: {} }),
-      await script(env, WRITER, "mutation", "writer:commitScript", { scriptId: "s1", baseRev: 0, title: "t", bodyKey: "writer/scripts/s1/s.json", bodySize: 1, files: [], summary: { kind: "interrogation" }, holder: "mac" }),
-    ]) {
-      expect(answer.status).toBe(503);
-      expect(await answer.json()).toEqual({ error: PAUSED_MESSAGE });
-    }
-    expect(upstream).not.toHaveBeenCalled();
-    expect(await (await idea(env, IVY, "query", "ideas:list")).json()).toEqual({ status: "success", value: [] });
-    expect(await (await script(env, WRITER, "query", "writer:listScripts")).json()).toEqual({ status: "success", value: [] });
-    expect(upstream).toHaveBeenCalledTimes(2);
-  });
 
   it("on d1, answers ideas and thumbnails from their ports, refusals as Convex's, each write in the change log, never calling Convex", async () => {
     const upstream = vi.fn();

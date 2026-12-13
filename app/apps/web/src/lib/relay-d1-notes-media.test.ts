@@ -5,9 +5,6 @@
 // relay by backend state: its jobs and routes on D1's ports, R2 emptied before a cleanup row is settled, nothing run
 // while frozen, Convex as before otherwise.
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -15,7 +12,6 @@ import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { d1Backend } from "../../../relay/src/backend/d1";
 import { emptyCleanups, sweepStorage, sweepUploads } from "../../../relay/src/cloud";
 import { SWEEP_ON } from "../../../relay/src/r2_sweep";
-import { Backend, forgetBackend, type BackendNamespace } from "../../../relay/src/db/backend";
 import { bodyKey, ORPHAN_MS, sweepBodies } from "../../../relay/src/db/bodies";
 import { stringify } from "../../../relay/src/db/cjson";
 import type { D1 } from "../../../relay/src/db/d1";
@@ -25,7 +21,6 @@ import type { Effect, FileStore, PortCaller, PortCtx } from "../../../relay/src/
 import { answerOf } from "../../../relay/src/db/ports";
 import { insertOf, rowOf, SCHEMA, type Sql } from "../../../relay/src/db/rows";
 import relay, { type Env } from "../../../relay/src/index";
-import { accountsDir, DB } from "../../../../scripts/d1/paths";
 
 let ADMIN_TOKEN = "";
 beforeAll(async () => {
@@ -100,13 +95,6 @@ describe("D1's ports, as Convex runs them", () => {
       await d1.dispose();
     }
   }, 60_000);
-
-  it("plan the footage sweep with accounts' own footagePlan.ts, line for line", () => {
-    const accounts = accountsDir();
-    if (accounts === null) return; // CI: accounts isn't beside this checkout.
-    const copy = readFileSync(join(DB, "ports/footage-plan.ts"), "utf8").split("\n").slice(4).join("\n");
-    expect(copy).toBe(readFileSync(join(accounts, "convex/footagePlan.ts"), "utf8"));
-  });
 });
 
 describe("a write meeting another between its reads and its batch", () => {
@@ -233,7 +221,7 @@ describe("the upload sweep on D1", () => {
       await Promise.all(Array.from({ length: Math.min(50, 201 - at) }, (_, i) => upload(1_000 + at + i)));
     }
     deleted.length = 0;
-    expect(await d1Backend(d1.db, null, bytes(deleted)).sweepUploads()).toEqual({ removed: 201 });
+    expect(await d1Backend(d1.db, bytes(deleted)).sweepUploads()).toEqual({ removed: 201 });
     expect(deleted).toHaveLength(201);
     expect(deleted.some((one) => one.rowThere)).toBe(false);
   }, 60_000);
@@ -251,15 +239,7 @@ describe("the upload sweep on D1", () => {
   }, 60_000);
 });
 
-/** A Backend object over a map, as the namespace the relay is bound to. */
-function backendObject() {
-  const values = new Map<string, unknown>();
-  const object = new Backend({ storage: { get: async <T,>(key: string) => structuredClone(values.get(key)) as T | undefined, put: async (key: string, value: unknown) => void values.set(key, structuredClone(value)) } });
-  const namespace: BackendNamespace = { idFromName: () => "backend", get: () => object };
-  return { object, namespace };
-}
-const flip = (object: Backend, from: string, to: string) => object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "person-a", at: 1000, missing: [] }) }));
-const R2_ENV = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "AKID", R2_SECRET_ACCESS_KEY: "SECRET", R2_BUCKET: "bucket", CONVEX_URL: "https://example.convex.cloud/", CONVEX_SERVICE_TOKEN: "service-token" };
+const R2_ENV = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "AKID", R2_SECRET_ACCESS_KEY: "SECRET", R2_BUCKET: "bucket" };
 
 describe("the relay's notes, cleanup and sweeps by backend state", () => {
   let d1: Local;
@@ -269,15 +249,9 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
   afterAll(() => d1?.dispose());
   afterEach(() => {
     vi.unstubAllGlobals();
-    forgetBackend();
   });
 
-  const withState = async (state: "convex" | "frozen" | "d1") => {
-    const { object, namespace } = backendObject();
-    if (state !== "convex") await flip(object, "convex", "frozen");
-    if (state === "d1") await flip(object, "frozen", "d1");
-    return { ...R2_ENV, BACKEND: namespace, DB: d1.db } as unknown as Env;
-  };
+  const withState = async (_state?: string) => ({ ...R2_ENV, DB: d1.db }) as unknown as Env;
   const convexCall = (env: Env, kind: string, path: string, args: Record<string, unknown>) =>
     relay.fetch(new Request("https://relay.test/v1/cloud/convex", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${ADMIN_TOKEN}` }, body: JSON.stringify({ kind, path, args }) }), env);
   /** R2 over fetch: each key deleted (and whether its cleanup row was still there), a key that fails, anything else a test's error. */
@@ -299,15 +273,6 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     expect(answer).toMatchObject({ status: "success", value: { text: "Louder", status: "queued", by: { sub: "person-a", name: "Admin", picture: null } } });
     expect(await d1.db.prepare('SELECT "op" FROM "_changes" WHERE "tbl" = ? AND "rowId" = ?').bind("editNotes", answer.value.id).all()).toMatchObject({ results: [{ op: "insert" }] });
     expect(upstream).not.toHaveBeenCalled();
-  });
-
-  it("while convex, the same call goes to Convex and D1 is left alone", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: { id: "n1" } }));
-    vi.stubGlobal("fetch", upstream);
-    const before = await d1.db.prepare('SELECT count(*) AS "n" FROM "editNotes"').first();
-    expect(await (await convexCall(await withState("convex"), "mutation", "edit:addNote", { projectId: "p-wired", text: "Louder", frame: 3, fps: 30 })).json()).toEqual({ status: "success", value: { id: "n1" } });
-    expect(upstream).toHaveBeenCalledTimes(1);
-    expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "editNotes"').first()).toEqual(before);
   });
 
   it("on D1, the cleanup consumer deletes from R2 first and settles the row after; a failure stays due, tried again later", async () => {
@@ -361,12 +326,9 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     const switched = SWEEP_ON.footage;
     try {
       SWEEP_ON.footage = false;
-      expect(await sweepStorage(await withState("convex"))).toBeNull();
-      forgetBackend();
       const dry = await sweepStorage(await withState("d1"));
       expect(dry?.classes.footage).toMatchObject({ objects: 2, bytes: 18, deletes: false });
       expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "cleanup"').first()).toEqual({ n: 0 });
-      forgetBackend();
       SWEEP_ON.footage = true;
       await sweepStorage(await withState("d1"));
     } finally {
@@ -421,7 +383,7 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     await d1.db.prepare('DELETE FROM "cleanup"').run();
   });
 
-  it("on D1, the daily upload sweep is the relay's; while convex it's Convex's own cron; while frozen nothing runs", async () => {
+  it("on D1, the daily upload sweep removes orphaned bodies", async () => {
     const orphan = await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-wired" }, 1);
     const deleted: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -430,31 +392,16 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
       deleted.push(decodeURIComponent(url.pathname.split("/").slice(2).join("/")));
       return new Response(null, { status: 204 });
     }));
-    expect(await sweepUploads(await withState("frozen"))).toBeNull();
-    forgetBackend();
-    expect(await sweepUploads(await withState("convex"))).toBeNull();
-    forgetBackend();
-    expect(deleted).toEqual([]);
     expect(await sweepUploads(await withState("d1"))).toEqual({ removed: 1 });
     expect(deleted).toEqual([bodyKey(orphan)]);
     expect(await d1.db.prepare('SELECT 1 FROM "_storage" WHERE "_id" = ?').bind(orphan).first()).toBeNull();
-  });
-
-  it("while frozen, the cleanup consumer waits: nothing deleted, nothing settled", async () => {
-    const id = await put(d1.db, "cleanup", { kind: "r2", target: "edit/reviews/p2/v1/video.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    const deleted: { key: string; rowThere: boolean }[] = [];
-    vi.stubGlobal("fetch", r2(deleted));
-    expect(await emptyCleanups(await withState("frozen"))).toEqual({ deleted: 0, failed: 0 });
-    expect(deleted).toEqual([]);
-    expect(await d1.db.prepare('SELECT "attempts" FROM "cleanup" WHERE "_id" = ?').bind(id).first()).toEqual({ attempts: 0 });
-    await d1.db.prepare('DELETE FROM "cleanup"').run();
   });
 
   it("on D1, a Drive copy registers as its ready original and drops the sweep's deletions still waiting for it", async () => {
     const original = "edit/originals/drive/wired001.mp4";
     await put(d1.db, "cleanup", { kind: "edit-footage", target: original, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
     await put(d1.db, "editMedia", { source: "drive:wired001", name: "Wired.mp4", originalKey: original, originalReady: false, proxyReady: false, size: 9, createdAt: 1, updatedAt: 1 });
-    await d1Backend(d1.db, null).registerDriveCopy({ source: "drive:wired001", name: "Wired.mp4", originalKey: original, size: 9 });
+    await d1Backend(d1.db).registerDriveCopy({ source: "drive:wired001", name: "Wired.mp4", originalKey: original, size: 9 });
     expect(await d1.db.prepare('SELECT "originalReady" FROM "editMedia" WHERE "source" = ?').bind("drive:wired001").first()).toEqual({ originalReady: 1 });
     expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "target" = ?').bind(original).first()).toBeNull();
   });

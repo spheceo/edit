@@ -43,38 +43,9 @@ const call = async (body: unknown, bearer: string | null, given = env()) =>
   relay.fetch(new Request("https://relay/v1/machines/call", { method: "POST", headers: { "content-type": "application/json", ...(bearer === null ? {} : { authorization: `Bearer ${bearer}` }) }, body: JSON.stringify(body) }), given);
 
 describe("/v1/machines/call", () => {
-  it("makes the farm's call as the person asking: their token as Convex's sign-in, no service token, Convex's answer as it came", async () => {
+  it("calls only the functions Edit calls, each as its kind, for a signed-in person, and says 503 without MACHINES", async () => {
     useKeys(createLocalJWKSet({ keys: [jwk] }));
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const made = await token();
-    const asked: { url: string; auth: string | null; body: unknown }[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
-      asked.push({ url, auth: new Headers(init.headers).get("authorization"), body: JSON.parse(String(init.body)) });
-      return Response.json({ status: "success", value: { ok: true } });
-    }));
-    const answer = await call({ area: "farm", kind: "mutation", name: "heartbeat", args: { machineId: "m1" } }, made);
-    expect([answer.status, await answer.json()]).toEqual([200, { status: "success", value: { ok: true } }]);
-    expect(asked).toEqual([{ url: `${CONVEX}/api/mutation`, auth: `Bearer ${made}`, body: { path: "editFarm:heartbeat", args: { machineId: "m1" }, format: "json" } }]);
-    // Remote support's are editSupport's.
-    await call({ area: "support", kind: "query", name: "pending", args: { deviceId: "d1" } }, made);
-    expect(asked[1]?.url).toBe(`${CONVEX}/api/query`);
-    expect((asked[1]!.body as { path: string }).path).toBe("editSupport:pending");
-  });
-
-  it("passes a ConvexError's own words on (Edit matches on them), and a gateway's refusal in words", async () => {
-    useKeys(createLocalJWKSet({ keys: [jwk] }));
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "error", errorMessage: "[Request ID: 1] Server Error\nUncaught ConvexError: An admin removed this machine from the farm.", errorData: "An admin removed this machine from the farm." }, { status: 400 })));
-    expect(await (await call({ area: "farm", kind: "mutation", name: "claim", args: {} }, await token())).json()).toEqual({ status: "error", errorMessage: "An admin removed this machine from the farm.", errorData: "An admin removed this machine from the farm." });
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ code: "Unauthenticated", message: "Could not verify token" }, { status: 401 })));
-    expect(await (await call({ area: "farm", kind: "query", name: "mine", args: {} }, await token())).json()).toEqual({ status: "error", errorMessage: "Unauthenticated: Could not verify token" });
-  });
-
-  it("calls only the functions Edit calls, each as its kind, for a signed-in person", async () => {
-    useKeys(createLocalJWKSet({ keys: [jwk] }));
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const fetched = vi.fn(async () => Response.json({ status: "success", value: null }));
-    vi.stubGlobal("fetch", fetched);
     const made = await token();
     expect((await call({ area: "farm", kind: "mutation", name: "sweep", args: {} }, made)).status).toBe(403);
     expect((await call({ area: "farm", kind: "query", name: "heartbeat", args: {} }, made)).status).toBe(403);
@@ -82,21 +53,9 @@ describe("/v1/machines/call", () => {
     expect((await call({ area: "support", kind: "mutation", name: "toString", args: {} }, made)).status).toBe(403);
     expect((await call({ area: "farm", kind: "query", name: "mine", args: [] }, made)).status).toBe(400);
     expect((await call({ area: "farm", kind: "query", name: "mine", args: {} }, null)).status).toBe(401);
-    expect(fetched).not.toHaveBeenCalled();
-    // The relay as itself never makes these: no function here is called with the service token.
+    expect((await call({ area: "farm", kind: "query", name: "mine", args: {} }, made)).status).toBe(503);
     expect(Object.keys(CALLS.farm)).toContain("heartbeat");
     expect(Object.keys(CALLS.support)).toContain("pending");
-  });
-
-  it("says 502 when the store can't be reached, and 503 when none is set up", async () => {
-    useKeys(createLocalJWKSet({ keys: [jwk] }));
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.stubGlobal("fetch", vi.fn(async () => {
-      throw new Error("connection reset");
-    }));
-    const down = await call({ area: "farm", kind: "query", name: "mine", args: {} }, await token());
-    expect([down.status, ((await down.json()) as { error: string }).error]).toEqual([502, "Convex: connection reset"]);
-    expect((await call({ area: "farm", kind: "query", name: "mine", args: {} }, await token(), env({ CONVEX_URL: undefined }))).status).toBe(503);
   });
 });
 

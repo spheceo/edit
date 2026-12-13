@@ -4,7 +4,6 @@
   "type": "module",
   "dependencies": {
     "@edit/types": "workspace:*",
-    "convex": "^1.46.0",
     "drizzle-orm": "0.45.4",
     "jose": "^6.2.13"
   },

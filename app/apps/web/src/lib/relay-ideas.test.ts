@@ -3,22 +3,44 @@
 // own board, Nov 18), read and written only where ideas go, against stand-ins for Trello, YouTube and Convex.
 
 import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet, type JWK } from "jose";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
+import { stringify } from "../../../relay/src/db/cjson";
+import type { D1 } from "../../../relay/src/db/d1";
+import { encode } from "../../../relay/src/db/ids";
+import { local, type Local } from "../../../relay/src/db/local";
+import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 import { approvedList, BOARD, BODYCAM_BOARD, coverWaits, described, holdsApproved, isoSeconds, NO_BOARD, outlier, resetForTests, savedBoardOf, titleOf, trelloLink, youtubeIds } from "../../../relay/src/ideas";
 import relay, { type Env } from "../../../relay/src/index";
 
 const ISSUER = "https://accounts.example.test";
+const NUMBERS = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i]));
 let privateKey: CryptoKey;
 let jwk: JWK;
+let d1: Local;
 
 beforeAll(async () => {
+  d1 = await local();
+  await d1.db.batch([...NUMBERS].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
   readCutOffsWith(async () => Response.json({ at: Date.now(), revoked: [] }));
   const pair = await generateKeyPair("RS256", { extractable: true });
   privateKey = pair.privateKey;
   jwk = { ...(await exportJWK(pair.publicKey)), kid: "k1", alg: "RS256", use: "sig" };
+}, 60_000);
+
+afterAll(async () => {
+  await d1?.dispose();
 });
+
+async function putRow(db: D1, table: string, fields: Record<string, unknown>): Promise<string> {
+  const id = encode(NUMBERS.get(table)!, crypto.getRandomValues(new Uint8Array(16)));
+  const { row, problems } = rowOf(table, stringify({ _id: id, _creationTime: 1_800_000_000_000, ...fields }));
+  if (problems.length > 0) throw new Error(`${table}: ${problems.join(", ")}`);
+  const { sql, values } = insertOf(table, row);
+  await db.prepare(sql).bind(...values).run();
+  return id;
+}
 
 beforeEach(() => {
   useKeys(createLocalJWKSet({ keys: [jwk] }));
@@ -44,7 +66,7 @@ const token = (claims: Record<string, unknown> = {}) =>
     .sign(privateKey);
 
 const env = (extra: Partial<Env> = {}) =>
-  ({ ACCOUNTS_ISSUER: ISSUER, TRELLO_API_KEY: "tk", TRELLO_TOKEN: "tt", YOUTUBE_API_KEY: "yk", CONVEX_URL: "https://convex.test", CONVEX_SERVICE_TOKEN: "s".repeat(40), ...extra }) as Env;
+  ({ ACCOUNTS_ISSUER: ISSUER, TRELLO_API_KEY: "tk", TRELLO_TOKEN: "tt", YOUTUBE_API_KEY: "yk", DB: d1.db, ...extra }) as Env;
 
 async function ask(path: string, init: { method?: string; body?: unknown; claims?: Record<string, unknown>; bearer?: string | null } = {}, given: Env = env()) {
   const bearer = init.bearer === undefined ? await token(init.claims) : init.bearer;
@@ -116,57 +138,55 @@ describe("who may work on ideas", () => {
 });
 
 describe("the ideas functions", () => {
-  it("calls only ideas:*, with the service token, and names who changed and started an idea from the token", async () => {
-    const calls = stand({ "POST convex.test/api/(query|mutation)": () => ({ status: "success", value: { rev: 1 } }) });
+  beforeEach(async () => {
+    await d1.db.batch([
+      d1.db.prepare('DELETE FROM "ideas"'),
+      d1.db.prepare('DELETE FROM "thumbnails"'),
+    ]);
+  });
+
+  it("calls only ideas:*, and names who changed and started an idea from the token", async () => {
     const committed = await ask("/v1/ideas/convex", { body: { kind: "mutation", path: "ideas:commit", args: { ideaId: "i1-abcd", workspace: "interrogation", baseRev: 0, body: {}, summary: {}, by: "Someone else", actor: { sub: "forged", name: "Forged" } } } });
     expect(committed.status).toBe(200);
-    expect(await committed.json()).toEqual({ status: "success", value: { rev: 1 } });
-    const sent = JSON.parse(String(calls.at(-1)!.init.body)) as { path: string; args: Record<string, unknown> };
-    expect(sent.path).toBe("ideas:commit");
-    expect(sent.args).toMatchObject({ by: "Sphe", actor: { sub: "person-1", name: "Sphe", email: "sphe@gmail.com" }, token: "s".repeat(40) });
+    expect(await committed.json()).toMatchObject({ status: "success", value: { rev: 1 } });
+    const row = await d1.db.prepare('SELECT "updatedBy", "createdBy" FROM "ideas" WHERE "ideaId" = ?').bind("i1-abcd").first<{ updatedBy: string; createdBy: string }>();
+    expect(row?.updatedBy).toBe("Sphe");
+    expect(JSON.parse(row!.createdBy)).toMatchObject({ sub: "person-1", name: "Sphe", email: "sphe@gmail.com" });
     expect((await ask("/v1/ideas/convex", { body: { kind: "mutation", path: "edit:deleteProject", args: {} } })).status).toBe(403);
     expect((await ask("/v1/ideas/convex", { body: { kind: "mutation", path: "ideas:list", args: {} } })).status).toBe(403);
   });
 
-  it("a thumbnail's workspace goes to Convex only once it takes it, with who's asking", async () => {
-    const calls = stand({ "POST convex.test/api/(query|mutation)": () => ({ status: "success", value: { rev: 1 } }) });
-    const commit = { kind: "mutation", path: "thumbnails:commit", args: { thumbId: "t1", baseRev: 0, body: {}, summary: {}, by: "x", workspace: "bodycam" } };
-    await ask("/v1/ideas/convex", { body: commit });
-    expect(JSON.parse(String(calls.at(-1)!.init.body)).args.workspace).toBeUndefined();
-    await ask("/v1/ideas/convex", { body: commit }, env({ CONVEX_CALLER: "1" } as Partial<Env>));
-    expect(JSON.parse(String(calls.at(-1)!.init.body)).args).toMatchObject({ workspace: "bodycam", caller: { sub: "person-1", admin: false } });
+  it("saves a thumbnail's workspace with who's asking", async () => {
+    const commit = { kind: "mutation", path: "thumbnails:commit", args: { thumbId: "t1-abcd", baseRev: 0, body: {}, summary: {}, by: "x", workspace: "bodycam" } };
+    const saved = await ask("/v1/ideas/convex", { body: commit, claims: { perms: ["use", "ideas.bodycam"] } });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ status: "success", value: { rev: 1 } });
+    const row = await d1.db.prepare('SELECT "workspace" FROM "thumbnails" WHERE "thumbId" = ?').bind("t1-abcd").first<{ workspace: string }>();
+    expect(row?.workspace).toBe("bodycam");
   });
 
   it("keeps each workspace's ideas to who works in it (Nov 4: a bodycam person read and changed Interrogation's)", async () => {
-    const rows = [{ ideaId: "i1", workspace: "interrogation" }, { ideaId: "i2", workspace: "bodycam" }, { ideaId: "i3" }];
-    const calls = stand({
-      "POST convex.test/api/query": (_url, init) => {
-        const sent = JSON.parse(String(init.body)) as { path: string; args: { ideaId?: string } };
-        if (sent.path === "ideas:list") return { status: "success", value: rows };
-        const row = rows.find((one) => one.ideaId === sent.args.ideaId);
-        return { status: "success", value: row === undefined ? null : { body: { workspace: row.workspace }, rev: 1 } };
-      },
-      "POST convex.test/api/mutation": () => ({ status: "success", value: { rev: 2 } }),
-    });
+    await putRow(d1.db, "ideas", { ideaId: "i1-abcd", workspace: "interrogation", rev: 1, body: {}, summary: {}, updatedAt: 1, updatedBy: "s" });
+    await putRow(d1.db, "ideas", { ideaId: "i2-abcd", workspace: "bodycam", rev: 1, body: {}, summary: {}, updatedAt: 1, updatedBy: "s" });
+    await putRow(d1.db, "ideas", { ideaId: "i3-abcd", workspace: "interrogation", rev: 1, body: {}, summary: {}, updatedAt: 1, updatedBy: "s" });
     const bodycam = { perms: ["use", "ideas.bodycam"] };
     const convex = (path: string, kind: string, args: Record<string, unknown>, claims: Record<string, unknown> = bodycam) => ask("/v1/ideas/convex", { body: { kind, path, args }, claims });
-    // Listed: only bodycam's (an idea without a workspace is Interrogation's).
+    // Listed: only bodycam's.
     const listed = (await (await convex("ideas:list", "query", {})).json()) as { value: { ideaId: string }[] };
-    expect(listed.value.map((row) => row.ideaId)).toEqual(["i2"]);
+    expect(listed.value.map((row) => row.ideaId)).toEqual(["i2-abcd"]);
     // Opened, changed, moved into, or removed: refused outside bodycam, and nothing changes.
-    expect((await convex("ideas:get", "query", { ideaId: "i1" })).status).toBe(403);
-    expect((await convex("ideas:get", "query", { ideaId: "i3" })).status).toBe(403);
-    expect((await convex("ideas:get", "query", { ideaId: "i2" })).status).toBe(200);
-    expect((await convex("ideas:commit", "mutation", { ideaId: "i1", workspace: "bodycam", baseRev: 1, body: {} })).status).toBe(403);
-    expect((await convex("ideas:commit", "mutation", { ideaId: "i2", workspace: "interrogation", baseRev: 1, body: {} })).status).toBe(403);
-    expect((await convex("ideas:remove", "mutation", { ideaId: "i3" })).status).toBe(403);
-    expect(calls.filter((call) => call.url.pathname === "/api/mutation")).toHaveLength(0);
+    expect((await convex("ideas:get", "query", { ideaId: "i1-abcd" })).status).toBe(403);
+    expect((await convex("ideas:get", "query", { ideaId: "i3-abcd" })).status).toBe(403);
+    expect((await convex("ideas:get", "query", { ideaId: "i2-abcd" })).status).toBe(200);
+    expect((await convex("ideas:commit", "mutation", { ideaId: "i1-abcd", workspace: "bodycam", baseRev: 1, body: {}, summary: {} })).status).toBe(403);
+    expect((await convex("ideas:commit", "mutation", { ideaId: "i2-abcd", workspace: "interrogation", baseRev: 1, body: {}, summary: {} })).status).toBe(403);
+    expect((await convex("ideas:remove", "mutation", { ideaId: "i3-abcd" })).status).toBe(403);
     // Its own: changed, and a new one started there.
-    expect((await convex("ideas:commit", "mutation", { ideaId: "i2", workspace: "bodycam", baseRev: 1, body: {} })).status).toBe(200);
-    expect((await convex("ideas:commit", "mutation", { ideaId: "i9", workspace: "bodycam", baseRev: 0, body: {} })).status).toBe(200);
+    expect((await convex("ideas:commit", "mutation", { ideaId: "i2-abcd", workspace: "bodycam", baseRev: 1, body: {}, summary: {} })).status).toBe(200);
+    expect((await convex("ideas:commit", "mutation", { ideaId: "i9-abcd", workspace: "bodycam", baseRev: 0, body: {}, summary: {} })).status).toBe(200);
     // An admin sees every workspace.
     const all = (await (await convex("ideas:list", "query", {}, { perms: ["use"], admin: true })).json()) as { value: unknown[] };
-    expect(all.value).toHaveLength(3);
+    expect(all.value).toHaveLength(4);
   });
 });
 
@@ -419,20 +439,21 @@ describe("a channel's own board (Nov 18)", () => {
   const TED_BOARD = "7".repeat(24);
   const TED_LANE = { id: "8".repeat(24), name: "Ideas - Ted" };
   const BODYCAM_ID = "9".repeat(24);
-  const tedRow = (trello: unknown = { boardId: TED_BOARD, name: "Ted's Board", url: "https://trello.com/b/tedboard", lanes: [TED_LANE] }) => ({ key: TED, name: "Inspector Ted", trello });
+  const tedRow = (trello: unknown = { boardId: TED_BOARD, name: "Ted's Board", url: "https://trello.com/b/tedboard", lanes: [TED_LANE] }) => ({ key: TED, title: "Inspector Ted", description: "", youtubeId: "UCted000000000000000000", fetchedAt: 1, addedBy: { sub: "person-a", name: "Admin" }, at: 1, by: { sub: "person-a", name: "Admin" }, ...(trello ? { trello } : {}) });
   const ted = { perms: ["use", "ideas.bodycam", `channel.${TED}`] };
-  /** Convex with the one channel row, and the two workspace boards' ids on Trello. */
-  const routes = (row: unknown = tedRow()) => ({
-    "POST convex.test/api/query": (_url: URL, init: RequestInit) => {
-      const sent = JSON.parse(String(init.body)) as { path: string; args: { key?: string } };
-      return { status: "success", value: sent.path === "channels:getChannel" && sent.args.key === TED ? row : null };
-    },
+  const seedChannel = async (row: Record<string, unknown> | null = tedRow()) => {
+    await d1.db.prepare('DELETE FROM "channels"').run();
+    if (row !== null) await putRow(d1.db, "channels", row);
+  };
+  /** The two workspace boards' ids on Trello. */
+  const routes = () => ({
     "GET api.trello.com/1/boards/CJiVnylO": () => ({ id: BOARD_ID }),
     "GET api.trello.com/1/boards/v3lybcjY": () => ({ id: BODYCAM_ID }),
     [`GET api.trello.com/1/boards/${TED_BOARD}`]: () => ({ id: TED_BOARD }),
   });
 
-  it("reads the channel's board from its row, without a caller, and sends only to its saved lanes", async () => {
+  it("reads the channel's board from D1, and sends only to its saved lanes", async () => {
+    await seedChannel();
     const calls = stand({
       ...routes(),
       [`GET api.trello.com/1/lists/${TED_LANE.id}`]: () => ({ ...TED_LANE, idBoard: TED_BOARD, closed: false }),
@@ -441,12 +462,9 @@ describe("a channel's own board (Nov 18)", () => {
       "GET api.trello.com/1/cards/e+/attachments": () => [],
       "PUT api.trello.com/1/cards/e+": () => ({}),
     });
-    const lanes = await ask(`/v1/ideas/lanes?channel=${TED}`, { claims: ted }, env({ CONVEX_CALLER: "1" } as Partial<Env>));
+    const lanes = await ask(`/v1/ideas/lanes?channel=${TED}`, { claims: ted });
     expect(lanes.status).toBe(200);
     expect(await lanes.json()).toEqual({ board: { id: TED_BOARD, name: "Ted's Board" }, lanes: [{ key: TED_LANE.id, ...TED_LANE }], approved: null });
-    const read = JSON.parse(String(calls.find((one) => one.url.host === "convex.test")!.init.body)) as { path: string; args: Record<string, unknown> };
-    expect(read).toMatchObject({ path: "channels:getChannel", args: { key: TED, token: "s".repeat(40) } });
-    expect(read.args.caller).toBeUndefined();
     const sent = await ask("/v1/ideas/trello/send", { body: { channel: TED, lane: TED_LANE.id, name: "A Title", desc: "Titles:\n- A Title" }, claims: ted });
     expect(sent.status).toBe(200);
     expect(await sent.json()).toMatchObject({ lane: TED_LANE.id, list: TED_LANE.name, created: true });
@@ -456,6 +474,7 @@ describe("a channel's own board (Nov 18)", () => {
   });
 
   it("refuses who can't see the channel, and a channel with no board; the channel alone is enough, a label too, its board's name left out", async () => {
+    await seedChannel();
     stand(routes());
     const refused = await ask(`/v1/ideas/lanes?channel=${TED}`, { claims: { perms: ["use", "ideas.bodycam", "channel.other"] } });
     expect(refused.status).toBe(403);
@@ -467,7 +486,8 @@ describe("a channel's own board (Nov 18)", () => {
     expect(label.status).toBe(200);
     expect(await label.json()).toMatchObject({ board: { id: TED_BOARD, name: "" }, lanes: [{ key: TED_LANE.id }] });
     expect(await (await ask(`/v1/ideas/trello/channel?channel=${TED}`, { claims: { perms: ["use", "ideas.interrogation", `channel.${TED}.label`] } })).json()).toEqual({ board: { boardId: TED_BOARD, name: "", url: "", lanes: [TED_LANE] } });
-    stand(routes(tedRow(null)));
+    await seedChannel(tedRow(null));
+    stand(routes());
     const none = await ask(`/v1/ideas/trello/approved?channel=${TED}`, { claims: ted });
     expect(none.status).toBe(409);
     expect(((await none.json()) as { error: string }).error).toBe(NO_BOARD);
@@ -476,6 +496,7 @@ describe("a channel's own board (Nov 18)", () => {
   });
 
   it("reads its changes labels off the board by name, labels a card Changes made, and never counts a lane as approved", async () => {
+    await seedChannel();
     const id = "a".repeat(24);
     const labels = [{ id: "1".repeat(24), name: "Changes Required" }, { id: "2".repeat(24), name: "Changes made" }];
     const calls = stand({
@@ -502,6 +523,7 @@ describe("a channel's own board (Nov 18)", () => {
   });
 
   it("a board without changes labels has nothing waiting on changes, and an update never labels", async () => {
+    await seedChannel();
     const id = "a".repeat(24);
     const calls = stand({
       ...routes(),
@@ -517,15 +539,17 @@ describe("a channel's own board (Nov 18)", () => {
   });
 
   it("a channel on a workspace's board takes that board's own lanes, approved lists and labels", async () => {
-    stand(routes(tedRow({ boardId: BODYCAM_ID, name: "Raw Channels", url: "https://trello.com/b/v3lybcjY", lanes: [] })));
+    await seedChannel(tedRow({ boardId: BODYCAM_ID, name: "Raw Channels", url: "https://trello.com/b/v3lybcjY", lanes: [] }));
+    stand(routes());
     expect(await (await ask(`/v1/ideas/lanes?channel=${TED}`, { claims: ted })).json()).toEqual({ board: { id: "v3lybcjY", name: "Raw Channels" }, lanes: BODYCAM_BOARD.lanes, approved: BODYCAM_BOARD.approved });
   });
 
   it("the dev relay reads the board from the live relay, with the caller's own sign-in", async () => {
+    await seedChannel();
     let asked: Request | null = null;
     const live = { fetch: async (request: Request) => ((asked = request), relay.fetch(request, env())) };
     stand(routes());
-    const devEnv = env({ CHANNELS_UPSTREAM: "https://live.test", LIVE_RELAY: live, CONVEX_URL: "https://dev-convex.test" } as Partial<Env>);
+    const devEnv = env({ CHANNELS_UPSTREAM: "https://live.test", LIVE_RELAY: live } as Partial<Env>);
     const lanes = await ask(`/v1/ideas/lanes?channel=${TED}`, { claims: ted }, devEnv);
     expect(lanes.status).toBe(200);
     expect(await lanes.json()).toMatchObject({ board: { id: TED_BOARD, name: "Ted's Board" } });

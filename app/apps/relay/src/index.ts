@@ -16,16 +16,13 @@ import { holdsAnyChannel, isAdmin } from "./authz";
 import { machinesRoute, machinesSqlRoute, type MachinesEnv } from "./machines";
 import { devicesRoute, type DevicesEnv } from "./devices";
 import { feedback, type FeedbackEnv } from "./feedback";
-import { backendRoute, backendState } from "./db/backend";
-import { forwardedFunctions } from "./db/forwarded";
-import { answerOf, INTERNAL_PORTS, missingPorts } from "./db/ports";
+import { answerOf, INTERNAL_PORTS } from "./db/ports";
 import { ISOLATE_DAILY_SECONDS_PER_CLIENT, ISOLATE_DAILY_SECONDS_TOTAL, ISOLATE_MAX_BYTES, ISOLATE_MAX_SECONDS, ISOLATE_MIN_SECONDS, wavSeconds } from "./isolate";
 
 export { DriveToR2 } from "./jobs";
 export { Machines } from "./machines";
 export { Devices } from "./devices";
 export { Review } from "./feedback";
-export { Backend } from "./db/backend";
 
 declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } };
 
@@ -187,22 +184,14 @@ export default {
     if (url.pathname === "/.well-known/spheceo-app.json" && request.method === "GET") {
       return new Response(JSON.stringify(manifest()), { headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", "cache-control": "public, max-age=3600" } });
     }
-    if (url.pathname === "/health") return json(200, { ok: true, transcription: Boolean(mainKey(env)), jobs: Boolean(mainKey(env) && env.ELEVENLABS_WEBHOOK_ID && env.R2_BUCKET), diarize: diarizeOn(env), voices: voicesOf(env), speech: Boolean(speechKey(env) || (extraVoiceIds(env).size && env.ELEVENLABS_VOICES_KEY)), maps: Boolean(env.GOOGLE_MAPS_KEY), cloud: Boolean(env.R2_BUCKET && env.CONVEX_URL), google: Boolean(env.GOOGLE_DOCS_REFRESH_TOKEN), proxy: Boolean(env.PROXY_URL), trello: Boolean(env.TRELLO_API_KEY && env.TRELLO_TOKEN), youtube: Boolean(env.YOUTUBE_API_KEY), openart: openartReady(env) });
-    // Which store answers Edit's cloud (db/backend.ts): read or flipped by an admin, the switch's one call.
-    if (url.pathname === "/v1/admin/backend") {
-      const found = await allow(request, env, "use", "admin/backend");
-      if (found instanceof Response) return found;
-      if (!isAdmin(found) || found.kind !== "person") return json(403, { error: "Only an admin reads or flips the backend." });
-      return backendRoute(request, env, found.sub, missingPorts(forwardedFunctions()));
-    }
-    // The store's own functions on D1 (db/ports.ts INTERNAL_PORTS: the library reset, a skill set where Edit is made,
-    // a channel's key moved), as `npx convex run` runs them on Convex: an admin's, and only once D1 is the store.
+    if (url.pathname === "/health") return json(200, { ok: true, transcription: Boolean(mainKey(env)), jobs: Boolean(mainKey(env) && env.ELEVENLABS_WEBHOOK_ID && env.R2_BUCKET), diarize: diarizeOn(env), voices: voicesOf(env), speech: Boolean(speechKey(env) || (extraVoiceIds(env).size && env.ELEVENLABS_VOICES_KEY)), maps: Boolean(env.GOOGLE_MAPS_KEY), cloud: Boolean(env.R2_BUCKET && env.DB), google: Boolean(env.GOOGLE_DOCS_REFRESH_TOKEN), proxy: Boolean(env.PROXY_URL), trello: Boolean(env.TRELLO_API_KEY && env.TRELLO_TOKEN), youtube: Boolean(env.YOUTUBE_API_KEY), openart: openartReady(env) });
+    // The store's own internal functions on D1 (db/ports.ts INTERNAL_PORTS): admins only.
     if (url.pathname === "/v1/admin/run") {
       const found = await allow(request, env, "use", "admin/run");
       if (found instanceof Response) return found;
       if (!isAdmin(found) || found.kind !== "person") return json(403, { error: "Only an admin runs the store's own functions." });
       if (request.method !== "POST") return json(405, { error: "POST {path, args}." });
-      if (env.DB === undefined || (await backendState(env)) !== "d1") return json(409, { error: "Convex is the store: run it there (npx convex run)." });
+      if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
       const body = (await request.json().catch(() => null)) as { path?: unknown; args?: unknown } | null;
       const args = body?.args ?? {};
       if (typeof body?.path !== "string" || !INTERNAL_PORTS.has(body.path) || typeof args !== "object" || args === null || Array.isArray(args)) return json(400, { error: `Send {path, args}, path one of ${[...INTERNAL_PORTS.keys()].join(", ")}.` });

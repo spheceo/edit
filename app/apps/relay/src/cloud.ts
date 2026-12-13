@@ -34,9 +34,7 @@ import { readable as scriptReadable, scriptKeyRefused, writerCloud } from "./wri
 import { mediaUrl, type MediaEnv } from "./media";
 import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from "./live_channels";
 import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
-import { backendNow, backendOf, backendReading, StoreUnreachable } from "./backend";
-import { withoutToken } from "./backend/convex";
-import { backendState, backendView, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
+import { backendNow, backendReading, StoreUnreachable } from "./backend";
 import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type FileStore, type PortCtx } from "./db/port-kit";
@@ -52,27 +50,17 @@ import { BadRequest, Forbidden, isObject, json, Upstream } from "./http";
 import { encodePath, fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
-  /** The environment's D1 database (D1_REWRITE.md): bound, dormant, until the backend state is "d1". */
+  /** The environment's D1 database. */
   DB?: D1;
-  /** The backend state's Durable Object (db/backend.ts): convex, frozen or d1. */
-  BACKEND?: BackendNamespace;
   /** The review links' live pages (feedback.ts), told when a write on D1 changed their review. */
   REVIEWS?: FeedbackEnv["REVIEWS"];
   /** The `Machines` object (machines.ts): told the topics a write on D1 changed, for the team's feed (db/topics.ts). */
   MACHINES?: FeedbackEnv["REVIEWS"];
-  /** The Convex deployment (https://….convex.cloud), shared with Repack. */
-  CONVEX_URL?: string;
-  /** "1" while the database moves to its new home: every call answers 503 (see `convexPaused`). */
-  CONVEX_PAUSED?: string;
-  /** Passed as `args.token` to every `edit:` function, which checks it. */
-  CONVEX_SERVICE_TOKEN?: string;
   /** The day's budgets (index.ts's TranscriptionBudget). */
   BUDGET?: { idFromName(name: string): unknown; get(id: unknown): { fetch(request: Request): Promise<Response> } };
   /** Script mode's cloud calls (1200 a minute per person, wrangler.toml). */
   CLOUD_BURST?: { limit(options: { key: string }): Promise<{ success: boolean }> };
-  /** "1": every forwarded Convex call says who's asking (`caller`), which Convex checks itself (auth.ts `withCaller`). */
-  CONVEX_CALLER?: string;
-  /** "1": a project's first commit carries who started it (`actor`, from the token); Repack's `edit:commitProject` keeps it as `createdBy`. */
+  /** "1": a project's first commit carries who started it (`actor`, from the token). */
   STAMP_CREATOR?: string;
 }
 
@@ -111,7 +99,6 @@ export const REVIEW_CALLS = new Map<string, string>([
 /** The reviews calls only someone signed in makes (Sphe, Nov 6: "anyone signed in should be able to share for review"). */
 const REVIEW_SHARE_CALLS = new Set(["reviews:remove"]);
 const mayShareReviews = (found: Caller) => isAdmin(found) || found.kind === "person";
-export { withoutToken } from "./backend/convex";
 
 /** Whether Edit may call Convex function `path` as `kind` through `/v1/cloud/convex` (an older build's calls are checked against it: relay-old-clients.test.ts). */
 export const callable = (path: string, kind: string) =>
@@ -137,7 +124,7 @@ export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv,
   // Only D1 gives such URLs: while the backend is Convex there's no such route (one given before a freeze still lands).
   if (url.pathname.startsWith(UPLOAD_ROUTE)) {
     const r2 = r2Config(env);
-    if (env.DB === undefined || r2 === null || (await backendState(env)) === "convex") return json(404, { error: "not found" });
+    if (env.DB === undefined || r2 === null) return json(404, { error: "not found" });
     return receiveUpload(request, url, env.DB, bodyStore(r2), { now: () => Date.now(), random: (length) => crypto.getRandomValues(new Uint8Array(length)) });
   }
   const permission = permissionOf(url.pathname.slice("/v1/cloud/".length));
@@ -157,11 +144,6 @@ export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv,
   const route = url.pathname.slice("/v1/cloud/".length);
   // The dev relay: channels and groups, and a channel's files, are the live relay's (one list for dev and prod, live_channels.ts).
   if (channelsLive(env) && channelCall(route, body)) return liveChannels(request, route, body, env, found);
-  if (route === "support-config") {
-    if (found.kind !== "person") return json(403, { error: "Sign in to Edit." });
-    if (!env.CONVEX_URL || !env.CONVEX_URL.startsWith("https://")) return json(503, { error: "Remote support is not configured." });
-    return json(200, { url: env.CONVEX_URL });
-  }
   if (route === "convex") return convex(body, env, found, url.origin);
   if (route.startsWith("jobs/")) {
     const r2 = r2Config(env);
@@ -264,7 +246,7 @@ export function forgetProjects(): void {
 async function mayOpen(access: Access, projectId: string): Promise<void> {
   const given = grantedTo(access.found);
   if (given === null) return;
-  const id = `${access.env.CONVEX_URL ?? ""}\n${projectId}`;
+  const id = projectId;
   let kept = projectSummaries.get(id);
   if (kept === undefined || Date.now() - kept.at >= PROJECT_SUMMARY_MS) {
     const row = await projectRow(access.env, projectId);
@@ -454,9 +436,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     return json(403, { error: "Only the edit: and reviews: functions Edit calls, and Writer's script reads, can be called." });
   }
   if (body.args !== undefined && !isObject(body.args)) return json(400, { error: "args must be an object." });
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return json(503, { error: "Convex is not configured on the relay yet." });
-  const paused = convexPaused(env);
-  if (paused !== null) return paused;
+  if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
   // A project outside the caller's kinds isn't changed, and only who started it (or an admin) deletes it.
   if (PROJECT_WRITES.has(body.path)) {
     const args = (body.args ?? {}) as Record<string, unknown>;
@@ -498,61 +478,23 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     const actor = actorOf(found);
     body.args = actor === null ? args : { ...args, actor };
   }
-  // The backend state (db/backend.ts): Convex as always; while frozen, writes wait as when the database moved, and
-  // reads come from the store it was frozen from; on D1, the function's port answers in Convex's own shape, and
-  // everything below treats it as Convex's answer.
-  const backend = await backendView(env);
-  if (backend.state === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
-  let answer: Response;
-  if (backend.reads === "d1") {
-    if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
-    // A port always knows who's asking (Convex learned it only with CONVEX_CALLER). A failure that isn't the
-    // function's own answer (D1 unreachable, a write that kept losing its race) is a 502, as Convex unreachable is,
-    // never a thrown Worker. A review it changed is told to that link's open pages (feedback.ts), which on Convex
-    // heard of it from their own subscription.
-    const ctx = portCtx(env.DB, origin, r2Config(env));
-    answer = await portResponse(body.path, kind, ctx, callerless(body.path, withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>)));
-    if (answer.status !== 200) return answer;
-    await tellChanged(env, ctx.notices);
-  } else {
-    try {
-      answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/${kind}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path: body.path, args: { ...callerless(body.path, withCaller(env, found, body.path, (body.args ?? {}) as Record<string, unknown>)), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-      });
-    } catch (error) {
-      return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
-    }
-  }
-  const text = withoutToken(await answer.text(), env);
+  const ctx = portCtx(env.DB, origin, r2Config(env));
+  const answer = await portResponse(body.path, kind, ctx, callerless(body.path, withCaller(found, (body.args ?? {}) as Record<string, unknown>)));
+  if (answer.status !== 200) return answer;
+  await tellChanged(env, ctx.notices);
+  const text = await answer.text();
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     parsed = undefined;
   }
-  // Convex answered (the function ran, or isn't there): its own shape, as 200
-  // ({status: "success", value} | {status: "error", errorMessage, errorData}).
   if (isObject(parsed) && parsed.status === "success") {
     // Reads leave out what isn't the caller's kind of video.
     const given = grantedTo(found);
     let value: unknown = parsed.value ?? null;
     if (given !== null && body.path === "edit:listProjects" && Array.isArray(value)) value = value.filter((card) => mayWork(shapeOf(isObject(card) ? card.summary : null), given));
     if (given !== null && body.path === "edit:getProject" && isObject(value) && !mayWork(shapeOf(value.summary), given)) return json(403, { error: UNAVAILABLE });
-    // The edits' reviews and notes: only those of projects the caller may work on.
-    // With CONVEX_CALLER=1, Convex's reviews:open and reviews:changes already filter by caller (`onlyTheirs`),
-    // so skipping the relay's fallback edit:listProjects scan avoids a full table read on every review poll. A port
-    // always has the caller, so on D1 they always do.
-    if (given !== null && env.CONVEX_CALLER !== "1" && backend.reads !== "d1" && (body.path === "reviews:open" || body.path === "reviews:changes")) {
-      const cards = (await backendOf(env)?.projects()) ?? null;
-      if (cards === null) return json(502, { error: "Convex couldn't list the projects to see whose reviews these are; Edit asks again." });
-      const shapes = new Map(cards.filter(isObject).map((card) => [String(card.projectId ?? ""), card.summary ?? {}]));
-      // A review whose project isn't in the cloud (local, or deleted since) stays, as a project not in the cloud is anyone's (mayOpen).
-      const seen = (item: unknown) => !isObject(item) || typeof item.sourceId !== "string" || !shapes.has(item.sourceId) || mayWork(shapeOf(shapes.get(item.sourceId)), given);
-      if (body.path === "reviews:open" && Array.isArray(value)) value = value.filter(seen);
-      if (body.path === "reviews:changes" && isObject(value) && Array.isArray(value.notes)) value = { ...value, notes: value.notes.filter(seen) };
-    }
     // Writer's scripts (the handoff's reads): only those the caller may see.
     if (WRITER_READS.has(body.path)) {
       const left = await scriptReadable(body.path, value, env, found);
@@ -563,16 +505,13 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   }
   const forbidden = forbiddenOf(parsed);
   if (forbidden !== null) return forbidden;
-  if (fencedAnswer(parsed)) return json(503, { error: PAUSED_MESSAGE });
   if (isObject(parsed) && parsed.status === "error") {
     return json(200, { status: "error", errorMessage: String(parsed.errorMessage ?? "unknown error").trim(), errorData: parsed.errorData });
   }
-  // Anything else (a request Convex refused as {code, message}, a gateway
-  // error) comes back as a relay error with Convex's status.
   const message = isObject(parsed) && parsed.code
     ? `${parsed.code}: ${parsed.message ?? ""}`
     : text.slice(0, 500) || `HTTP ${answer.status}`;
-  return json(answer.ok ? 502 : answer.status, { error: `Convex: ${message}` });
+  return json(answer.ok ? 502 : answer.status, { error: `D1: ${message}` });
 }
 
 /** Who started a project, as its Convex card says (`createdBy.sub`); null for an older one. */
@@ -611,16 +550,12 @@ async function ownExports(access: Access, keys: string[]): Promise<boolean> {
   return true;
 }
 
-/** Edit's review of a project (`reviews:get`, as Edit, through the backend; its port on D1), or null when there's none. */
+/** Edit's review of a project (`reviews:get`, on D1), or null when there's none. */
 async function reviewOf(env: CloudEnv, projectId: string): Promise<unknown> {
-  if (env.DB !== undefined && (await backendView(env)).reads === "d1") {
-    const answer = await d1Answer(env.DB, "reviews:get", { app: "edit", sourceId: projectId });
-    if (answer.status !== "success") throw new Upstream(`D1: reviews:get: ${String(answer.errorMessage ?? "unknown error")}`);
-    return answer.value ?? null;
-  }
-  const backend = backendOf(env);
-  if (backend === null || !env.CONVEX_SERVICE_TOKEN) throw new Upstream("Convex is not configured on the relay yet.");
-  return storeAnswer(() => backend.review(projectId));
+  if (env.DB === undefined) throw new Upstream("This relay has no D1 database bound.");
+  const answer = await d1Answer(env.DB, "reviews:get", { app: "edit", sourceId: projectId });
+  if (answer.status !== "success") throw new Upstream(`D1: reviews:get: ${String(answer.errorMessage ?? "unknown error")}`);
+  return answer.value ?? null;
 }
 
 /** A query's port answered as the relay itself (no caller), D1 failing to answer as `Upstream` (502), as Convex unreachable is. */
@@ -755,7 +690,7 @@ const SWEEP_BATCH = 50;
 export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<SweepPlan | null> {
   const r2 = r2Config(env);
   const db = env.DB;
-  if (r2 === null || db === undefined || (await backendState(env)) !== "d1") return null;
+  if (r2 === null || db === undefined) return null;
   const swept = plan(
     await gather(
       {
@@ -850,21 +785,9 @@ export async function sweepUploads(env: CloudEnv): Promise<{ removed: number } |
   return backend === null ? null : backend.sweepUploads();
 }
 
-/** A project's card from the store the backend state reads (Convex until "d1", then D1's `edit:getProject`). */
+/** A project's card from D1 (`edit:getProject`). */
 async function projectRow(env: CloudEnv, projectId: string): Promise<Record<string, unknown> | null> {
   const backend = await backendReading(env);
-  if (backend === null) throw new Upstream("Convex is not configured on the relay yet.");
+  if (backend === null) throw new Upstream("This relay has no D1 database bound.");
   return storeAnswer(() => backend.project(projectId));
-}
-
-/** What Edit is told while the database moves (db/backend.ts): it reads as offline there, so work is kept and saved after. */
-export { PAUSED_MESSAGE };
-
-/**
- * While the database moves to its new home (`CONVEX_PAUSED` "1", Oct 30: off
- * Repack's deployment): every call waits as if offline, so nothing is written
- * to the old one after its data was copied.
- */
-export function convexPaused(env: { CONVEX_PAUSED?: string }): Response | null {
-  return env.CONVEX_PAUSED === "1" ? json(503, { error: PAUSED_MESSAGE }) : null;
 }

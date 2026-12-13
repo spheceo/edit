@@ -8,7 +8,6 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
-import { Backend, forgetBackend, type BackendNamespace } from "../../../relay/src/db/backend";
 import type { D1, D1Statement } from "../../../relay/src/db/d1";
 import { forwardedFunctions } from "../../../relay/src/db/forwarded";
 import { local, type Local } from "../../../relay/src/db/local";
@@ -228,20 +227,10 @@ describe("the relay on D1 for the library, channels and groups", () => {
   afterAll(() => d1?.dispose());
   afterEach(() => {
     vi.unstubAllGlobals();
-    forgetBackend();
   });
 
-  const withState = async (state: "convex" | "d1", extra: Record<string, unknown> = {}) => {
-    const values = new Map<string, unknown>();
-    const object = new Backend({ storage: { get: async <T,>(key: string) => structuredClone(values.get(key)) as T | undefined, put: async (key: string, value: unknown) => void values.set(key, structuredClone(value)) } });
-    const namespace: BackendNamespace = { idFromName: () => "backend", get: () => object };
-    const flip = (from: string, to: string) => object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "person-a", at: 1000 }) }));
-    if (state === "d1") {
-      await flip("convex", "frozen");
-      await flip("frozen", "d1");
-    }
-    return { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "AKID", R2_SECRET_ACCESS_KEY: "SECRET", R2_BUCKET: "bucket", CONVEX_URL: "https://example.convex.cloud/", CONVEX_SERVICE_TOKEN: "service-token", BACKEND: namespace, DB: d1.db, ...extra } as unknown as Env;
-  };
+  const withState = async (_state?: string, extra: Record<string, unknown> = {}) =>
+    ({ R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "AKID", R2_SECRET_ACCESS_KEY: "SECRET", R2_BUCKET: "bucket", DB: d1.db, ...extra }) as unknown as Env;
   const post = (env: Env, path: string, body: unknown, token: string) => relay.fetch(new Request(`https://relay.test${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body) }), env);
 
   it("answers Edit's library, channel and group calls from D1, who saved them from the token, and never calls Convex", async () => {
@@ -280,12 +269,9 @@ describe("the relay on D1 for the library, channels and groups", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it("runs an internal function for an admin only, and only once D1 is the store", async () => {
+  it("runs an internal function for an admin only", async () => {
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
-    const onConvex = await withState("convex");
-    expect((await post(onConvex, "/v1/admin/run", { path: "edit:clearLibrary", args: {} }, ADMIN)).status).toBe(409);
-    forgetBackend();
     const env = await withState("d1");
     expect((await post(env, "/v1/admin/run", { path: "edit:clearLibrary", args: {} }, TEACHER)).status).toBe(403);
     expect((await post(env, "/v1/admin/run", { path: "edit:saveLibraryVersion", args: {} }, ADMIN)).status).toBe(400);

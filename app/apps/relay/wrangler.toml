@@ -44,11 +44,7 @@ ELEVENLABS_VOICES_IDS = "vVj9i7yXuhHiV9JHF0kj,QWUeV5PUhJjaGUhu0cKp"
 # checked against this issuer's JWKS. The old shared token (CLOUD_TOKEN) was retired the same day.
 ACCOUNTS_ISSUER = "https://accounts.spheceo.com"
 OPEN_MAPS = "0"                    # "1" would let the maps answer with no token
-# Every forwarded Convex call says who's asking (`caller`, auth.ts withCaller), and Convex checks it itself
-# (accounts 6d2c2a2, convex/access.ts; on prod unique-shrimp-228 since Nov 4). Convex's validators refuse an
-# argument they don't know: a deployment without that module needs "0".
-CONVEX_CALLER = "1"
-STAMP_CREATOR = "1"                # a project's first commit records who started it (`actor`, from the token); Repack's edit:commitProject takes it since 906b67a (Oct 23)
+STAMP_CREATOR = "1"                # a project's first commit records who started it (`actor`, from the token)
 # Daily audio per client IP and across everyone, in bytes of 32 kbps Opus
 # (~14.4 MB per hour). Transcription is needed about once per project.
 DAILY_BYTES_PER_IP = "3240000000"  # ~225 hours (Nov 1: raised by half, as a long file's whole hearing now goes by link at the full 32 kbps, not squeezed under 45 MB: a 7 h 43 min file counts ~222 MB, not ~156; 150 from Oct 30, raised for five projects at once; 20 until Oct 30, when the cap stopped the team's imports mid-evening)
@@ -158,13 +154,6 @@ new_sqlite_classes = ["RemoverPods"]
 tag = "v5-local-removal"
 deleted_classes = ["RemoverPods"]
 
-# ── Moving off Convex (D1_REWRITE.md): all dormant until the switch ─────────
-# The backend state (src/db/backend.ts): convex, frozen or d1, one object per environment, read and flipped by an
-# admin at /v1/admin/backend. Absent or unread, it's convex: nothing changes until someone flips it.
-[[durable_objects.bindings]]
-name = "BACKEND"
-class_name = "Backend"
-
 [[migrations]]
 tag = "v6-backend"
 new_sqlite_classes = ["Backend"]
@@ -209,6 +198,10 @@ class_name = "Devices"
 tag = "v9-devices"
 new_sqlite_classes = ["Devices"]
 
+[[migrations]]
+tag = "v10-no-backend"
+deleted_classes = ["Backend"]
+
 # ── dev: edit-relay-dev (Oct 31) ──────────────────────────────────────────
 # What `just dev` and agents call (EDIT_RELAY_URL), with Infisical dev's
 # secrets (`bun scripts/push-secrets.ts --yes`) and dev's own Convex and R2. Deploy: `npx wrangler deploy --env dev`.
@@ -235,7 +228,6 @@ MEDIA_HOST = "media-dev.spheceo.com"
 TUNNEL_PREFIX = "edit-dev"  # devices.ts: dev's tunnels and hostnames, never prod's
 VOICES = "scribe"
 DIARIZE = "off"
-CONVEX_CALLER = "1"  # dev Convex (determined-heron-867) has accounts 6d2c2a2's convex/access.ts
 # Thumbnails' OpenArt: the live relay holds the team's one sign-in (openart.ts); dev asks it.
 OPENART_UPSTREAM = "https://edit-relay.sphe-g-personal.workers.dev"
 # One channel list for dev and prod (Sphe, Nov 16): channels, groups and a channel's files are the live relay's (live_channels.ts).
@@ -301,11 +293,7 @@ service = "edit-relay"
 name = "BUDGET"
 class_name = "TranscriptionBudget"
 
-[[env.dev.durable_objects.bindings]]
-name = "BACKEND"
-class_name = "Backend"
-
-# Dev's D1, `edit-dev` (D1_REWRITE.md), its tables applied (`npx wrangler d1 migrations apply DB --remote --env dev`).
+# Dev's D1, `edit-dev`, its tables applied (`npx wrangler d1 migrations apply DB --remote --env dev`).
 [[env.dev.d1_databases]]
 binding = "DB"
 database_name = "edit-dev"
@@ -328,105 +316,3 @@ class_name = "Devices"
 name = "edit-drive-to-r2-dev"
 binding = "DRIVE_TO_R2"
 class_name = "DriveToR2"
-
-# ── rehearsal: edit-relay-rehearsal (D1_REWRITE.md, "A rehearsal environment of its own") ──
-# The switch and the way back are rehearsed here, twice, before prod: its own relay, D1 (`edit-rehearsal`), backend
-# state, Machines and farm, loaded from a prod snapshot, with channel forwarding off (no CHANNELS_UPSTREAM or
-# LIVE_RELAY: dev's channel changes go to prod, a rehearsal's never may). No routes and no crons until a rehearsal
-# needs them. Its secrets (dev's Convex and dev's R2 key and bucket) are pushed like dev's. Deploy:
-# `npx wrangler deploy --env rehearsal` (the release token deploys it too, Dec 6; its D1's tables are applied).
-[env.rehearsal]
-name = "edit-relay-rehearsal"
-workers_dev = true
-# Its issuer is another workers.dev Worker of this account: without this flag such a fetch never leaves
-# Cloudflare and answers 404 (the JWKS read, Dec 6), so every token was uncheckable.
-compatibility_flags = ["global_fetch_strictly_public"]
-preview_urls = false
-routes = []
-
-[env.rehearsal.triggers]
-crons = []
-
-[env.rehearsal.vars]
-MEDIA_HOST = ""  # no edge cache of its own (media.ts): proxies straight from R2
-VOICES = "scribe"
-DIARIZE = "off"
-CONVEX_CALLER = "1"
-ELEVENLABS_VOICES_IDS = "vVj9i7yXuhHiV9JHF0kj,QWUeV5PUhJjaGUhu0cKp"
-# Its own accounts Worker (accounts' wrangler.jsonc env.rehearsal): its own issuer and key, over the same D1 and backend state.
-ACCOUNTS_ISSUER = "https://accounts-rehearsal.sphe-g-personal.workers.dev"
-OPEN_MAPS = "0"
-STAMP_CREATOR = "1"
-DAILY_BYTES_PER_IP = "3240000000"
-DAILY_BYTES_TOTAL = "6480000000"
-DAILY_REHEAR_BYTES = "720000000"
-MAX_UPLOAD_BYTES = "45000000"
-DAILY_MAP_SESSIONS_PER_IP = "200"
-DAILY_MAP_SESSIONS_TOTAL = "600"
-DAILY_LOOKUPS_PER_IP = "1000"
-DAILY_LOOKUPS_TOTAL = "3000"
-MAX_SPEECH_CHARS = "5000"
-DAILY_SPEECH_CHARS_PER_IP = "300000"
-DAILY_SPEECH_CHARS_TOTAL = "1000000"
-
-[[env.rehearsal.ratelimits]]
-name = "BURST"
-namespace_id = "9701"
-[env.rehearsal.ratelimits.simple]
-limit = 4
-period = 60
-
-[[env.rehearsal.ratelimits]]
-name = "CLOUD_BURST"
-namespace_id = "9710"
-[env.rehearsal.ratelimits.simple]
-limit = 1200
-period = 60
-
-[[env.rehearsal.ratelimits]]
-name = "TRANSCRIBE_BURST"
-namespace_id = "9703"
-[env.rehearsal.ratelimits.simple]
-limit = 60
-period = 60
-
-[[env.rehearsal.ratelimits]]
-name = "SPEECH_BURST"
-namespace_id = "9702"
-[env.rehearsal.ratelimits.simple]
-limit = 30
-period = 60
-
-[[env.rehearsal.ratelimits]]
-name = "DOCS_BURST"
-namespace_id = "9711"
-[env.rehearsal.ratelimits.simple]
-limit = 20
-period = 60
-
-[[env.rehearsal.durable_objects.bindings]]
-name = "BUDGET"
-class_name = "TranscriptionBudget"
-
-[[env.rehearsal.durable_objects.bindings]]
-name = "BACKEND"
-class_name = "Backend"
-
-[[env.rehearsal.durable_objects.bindings]]
-name = "MACHINES"
-class_name = "Machines"
-
-[[env.rehearsal.durable_objects.bindings]]
-name = "REVIEWS"
-class_name = "Review"
-
-[[env.rehearsal.workflows]]
-name = "edit-drive-to-r2-rehearsal"
-binding = "DRIVE_TO_R2"
-class_name = "DriveToR2"
-
-[[env.rehearsal.d1_databases]]
-binding = "DB"
-database_name = "edit-rehearsal"
-database_id = "0bf8d1af-b9f3-43f7-b397-321d3c4fb61d"
-migrations_dir = "src/db/migrations"

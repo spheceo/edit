@@ -5,6 +5,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { channelRefused } from "../../../relay/src/authz";
 import { channelVideos, lookupOf, resolveChannel } from "../../../relay/src/channels";
+import { local, type Local } from "../../../relay/src/db/local";
+import { livePortCtx } from "../../../relay/src/db/port-kit";
+import { answerOf } from "../../../relay/src/db/ports";
+import { SCHEMA } from "../../../relay/src/db/rows";
 import relay, { type Env } from "../../../relay/src/index";
 import { channelCall, followOf } from "../../../relay/src/live_channels";
 
@@ -141,42 +145,40 @@ describe("the dev relay's channels, on the live relay", () => {
   });
 
   it("goes to the live relay with the caller's own sign-in; a group change is then followed in dev's own library", async () => {
-    const live: { path: string; body: Record<string, unknown>; auth: string | null }[] = [];
-    const LIVE_RELAY = {
-      fetch: async (request: Request) => {
-        const body = (await request.json()) as Record<string, unknown>;
-        live.push({ path: new URL(request.url).pathname, body, auth: request.headers.get("authorization") });
-        if (body.path === "groups:listGroups") return Response.json({ status: "success", value: [{ key: "gr-aaaaaaaaaa", channels: [CH, "ch-9999999999"] }] });
-        if (body.path === "groups:archiveGroup") return Response.json({ status: "success", value: { key: "gr-aaaaaaaaaa", archived: true } });
-        if (new URL(request.url).pathname === "/v1/cloud/r2/url") return Response.json({ url: "https://prod-r2/put", expires: 3600 });
-        return Response.json({ status: "success", value: [{ key: CH, title: "Inspector Ted" }] });
-      },
-    };
-    const own: { path: string; args: Record<string, unknown> }[] = [];
-    vi.stubGlobal("fetch", async (_input: string, init: RequestInit) => {
-      const body = JSON.parse(String(init.body)) as { path: string; args: Record<string, unknown> };
-      own.push({ path: body.path, args: body.args });
-      return Response.json({ status: "success", value: { moved: 0, copied: 2, folded: 0 } });
-    });
-    const env = { CHANNELS_UPSTREAM: "https://edit-relay.test", LIVE_RELAY, R2_ACCOUNT_ID: "a", R2_ACCESS_KEY_ID: "k", R2_SECRET_ACCESS_KEY: "s", R2_BUCKET: "dev", CONVEX_URL: "https://dev.convex.cloud", CONVEX_SERVICE_TOKEN: "dev-service" } as unknown as Env;
-    const call = (route: string, body: unknown) => relay.fetch(new Request(`https://relay-dev.test/v1/cloud/${route}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${TEACHER}` }, body: JSON.stringify(body) }), env);
-    const listed = await call("convex", { kind: "query", path: "channels:listChannels", args: { archived: true } });
-    expect(await listed.json()).toEqual({ status: "success", value: [{ key: CH, title: "Inspector Ted" }] });
-    // As Edit sent it: the live relay adds who's asking and its own token.
-    expect(live[0]).toEqual({ path: "/v1/cloud/convex", body: { kind: "query", path: "channels:listChannels", args: { archived: true } }, auth: `Bearer ${TEACHER}` });
-    expect(own).toEqual([]);
-    // A channel's watermark: presigned on prod's R2.
-    expect(await (await call("r2/url", { key: `edit/channels/${CH}/watermark/${"a".repeat(64)}.png`, method: "PUT" })).json()).toMatchObject({ url: "https://prod-r2/put" });
-    // A group put away: who was in it read first, then dev's library given each a copy.
-    await call("convex", { kind: "mutation", path: "groups:archiveGroup", args: { key: "gr-aaaaaaaaaa" } });
-    expect(live.slice(2).map((one) => one.body.path)).toEqual(["groups:listGroups", "groups:archiveGroup"]);
-    expect(own).toEqual([{ path: "groups:followLibrary", args: { copies: [{ from: "gr-aaaaaaaaaa", to: CH }, { from: "gr-aaaaaaaaaa", to: "ch-9999999999" }], actor: { sub: "person-t", name: "Sphe" }, token: "dev-service" } }]);
-    // Everything else stays dev's.
-    own.length = 0;
-    await call("convex", { kind: "query", path: "edit:listLibrary", args: { kind: "skill" } });
-    expect(own.map((one) => one.path)).toEqual(["edit:listLibrary"]);
-    expect(live).toHaveLength(4);
-  });
+    const d1: Local = await local();
+    try {
+      const live: { path: string; body: Record<string, unknown>; auth: string | null }[] = [];
+      const LIVE_RELAY = {
+        fetch: async (request: Request) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          live.push({ path: new URL(request.url).pathname, body, auth: request.headers.get("authorization") });
+          if (body.path === "groups:listGroups") return Response.json({ status: "success", value: [{ key: "gr-aaaaaaaaaa", channels: [CH, "ch-9999999999"] }] });
+          if (body.path === "groups:archiveGroup") return Response.json({ status: "success", value: { key: "gr-aaaaaaaaaa", archived: true } });
+          if (new URL(request.url).pathname === "/v1/cloud/r2/url") return Response.json({ url: "https://prod-r2/put", expires: 3600 });
+          return Response.json({ status: "success", value: [{ key: CH, title: "Inspector Ted" }] });
+        },
+      };
+      const numbers = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i]));
+      await d1.db.batch([...numbers].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
+      const env = { CHANNELS_UPSTREAM: "https://edit-relay.test", LIVE_RELAY, DB: d1.db, R2_ACCOUNT_ID: "a", R2_ACCESS_KEY_ID: "k", R2_SECRET_ACCESS_KEY: "s", R2_BUCKET: "dev" } as unknown as Env;
+      const call = (route: string, body: unknown) => relay.fetch(new Request(`https://relay-dev.test/v1/cloud/${route}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${TEACHER}` }, body: JSON.stringify(body) }), env);
+      // Seed a library item under the group in dev's own D1.
+      const saved = await answerOf("edit:saveLibraryVersion", "mutation", livePortCtx(d1.db, "https://relay-dev.test"), { key: "skill:@gr-aaaaaaaaaa--edit/pins", name: "pins", text: "Pin rules", caller: { sub: "person-a", admin: true, perms: ["use"] } });
+      expect(saved).toMatchObject({ status: "success" });
+      const listed = await call("convex", { kind: "query", path: "channels:listChannels", args: { archived: true } });
+      expect(await listed.json()).toEqual({ status: "success", value: [{ key: CH, title: "Inspector Ted" }] });
+      expect(live[0]).toEqual({ path: "/v1/cloud/convex", body: { kind: "query", path: "channels:listChannels", args: { archived: true } }, auth: `Bearer ${TEACHER}` });
+      expect(await (await call("r2/url", { key: `edit/channels/${CH}/watermark/${"a".repeat(64)}.png`, method: "PUT" })).json()).toMatchObject({ url: "https://prod-r2/put" });
+      await call("convex", { kind: "mutation", path: "groups:archiveGroup", args: { key: "gr-aaaaaaaaaa" } });
+      expect(live.slice(2).map((one) => one.body.path)).toEqual(["groups:listGroups", "groups:archiveGroup"]);
+      const lib = (await (await call("convex", { kind: "query", path: "edit:listLibrary", args: { kind: "skill", owned: true } })).json()) as { status: string; value: { key: string }[] };
+      expect(lib.status).toBe("success");
+      expect(lib.value.map((one) => one.key).sort()).toContain(`skill:@${CH}--edit/pins`);
+      expect(live).toHaveLength(4);
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
 
   it("follows each group change that moves teaching, from what it was asked and answered", () => {
     expect(followOf("groups:makeGroup", { channels: [CH, "ch-1"], from: CH }, { key: "gr-b" }, [])).toEqual({ moves: [{ from: CH, to: "gr-b" }] });

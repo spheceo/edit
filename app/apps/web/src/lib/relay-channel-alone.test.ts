@@ -11,6 +11,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { mayVoice, readCutOffsWith, useKeys, type Caller } from "../../../relay/src/auth";
 import { channelRefused, ideaRefused, mayWork, shapeOf } from "../../../relay/src/authz";
 import { forgetProjects } from "../../../relay/src/cloud";
+import { bodyKey } from "../../../relay/src/db/bodies";
+import { stringify } from "../../../relay/src/db/cjson";
+import type { D1 } from "../../../relay/src/db/d1";
+import { encode } from "../../../relay/src/db/ids";
+import { local, type Local } from "../../../relay/src/db/local";
+import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 import { mayIdeas } from "../../../relay/src/ideas";
 import relay, { type Env } from "../../../relay/src/index";
 import { forgetScripts, mayReadScript } from "../../../relay/src/writer_cloud";
@@ -29,7 +35,12 @@ const PEOPLE: Record<string, { perms: string[]; admin?: boolean }> = {
   admin: { perms: ["use"], admin: true },
 };
 
+const NUMBERS = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i]));
+let d1: Local;
+
 beforeAll(async () => {
+  d1 = await local();
+  await d1.db.batch([...NUMBERS].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
   const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
   useKeys(createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: "t1", alg: "RS256" }] }));
   readCutOffsWith(async () => Response.json({ at: Date.now(), revoked: [] }));
@@ -44,10 +55,11 @@ beforeAll(async () => {
       .sign(privateKey);
   }
   vi.spyOn(console, "log").mockImplementation(() => {});
-});
-afterAll(() => {
+}, 60_000);
+afterAll(async () => {
   useKeys(null);
   readCutOffsWith(null);
+  await d1?.dispose();
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -55,38 +67,49 @@ afterEach(() => {
   forgetScripts();
 });
 
-const env = {
+const envOf = (): Env => ({
   R2_ACCOUNT_ID: "account",
   R2_ACCESS_KEY_ID: "AKID",
   R2_SECRET_ACCESS_KEY: "SECRET",
   R2_BUCKET: "bucket",
-  CONVEX_URL: "https://example.convex.cloud/",
-  CONVEX_SERVICE_TOKEN: "service-token",
-} as Env;
+  DB: d1.db,
+}) as Env;
 
-/** A stand-in Convex holding these projects, scripts and ideas (by id); anything else answers `{ok: 1}`. */
-function convexWith(rows: { projects?: Record<string, unknown>; scripts?: Record<string, unknown>; ideas?: Record<string, unknown> }) {
-  const reached: string[] = [];
-  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+async function put(db: D1, table: string, fields: Record<string, unknown>): Promise<string> {
+  const id = encode(NUMBERS.get(table)!, crypto.getRandomValues(new Uint8Array(16)));
+  const { row, problems } = rowOf(table, stringify({ _id: id, _creationTime: 1_800_000_000_000, ...fields }));
+  if (problems.length > 0) throw new Error(`${table}: ${problems.join(", ")}`);
+  const { sql, values } = insertOf(table, { ...row, ...(table === "_storage" ? { key: bodyKey(id) } : {}) });
+  await db.prepare(sql).bind(...values).run();
+  return id;
+}
+
+/** Seed D1 with these projects, scripts and ideas (clearing prior test rows). */
+async function seedD1(rows: { projects?: Record<string, Record<string, unknown>>; scripts?: Record<string, Record<string, unknown>>; ideas?: Record<string, Record<string, unknown>> }) {
+  await d1.db.batch([
+    d1.db.prepare('DELETE FROM "editProjects"'),
+    d1.db.prepare('DELETE FROM "writerScripts"'),
+    d1.db.prepare('DELETE FROM "ideas"'),
+  ]);
+  for (const p of Object.values(rows.projects ?? {})) {
+    const body = await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: `u-${String(p.projectId)}` });
+    await put(d1.db, "editProjects", { name: String(p.projectId), rev: 1, body, bodySize: 2, updatedAt: 1, updatedBy: "s", ...p });
+  }
+  for (const s of Object.values(rows.scripts ?? {})) {
+    await put(d1.db, "writerScripts", { title: String(s.scriptId), rev: 1, bodyKey: `writer/scripts/${String(s.scriptId)}/body/1-ff.json`, bodySize: 2, files: [], updatedAt: 1, updatedBy: "s", ...s });
+  }
+  for (const idea of Object.values(rows.ideas ?? {})) {
+    await put(d1.db, "ideas", { rev: 1, body: {}, updatedAt: 1, updatedBy: "s", ...idea });
+  }
+  vi.stubGlobal("fetch", async (url: string) => {
     if (String(url).includes("cloudflarestorage.com")) return new Response(null, { status: 204 });
-    const sent = JSON.parse(String(init?.body ?? "{}")) as { path: string; args: Record<string, string> };
-    reached.push(sent.path);
-    const value =
-      sent.path === "edit:getProject" ? (rows.projects?.[sent.args.projectId!] ?? null)
-      : sent.path === "edit:listProjects" ? Object.values(rows.projects ?? {})
-      : sent.path === "writer:getScript" ? (rows.scripts?.[sent.args.scriptId!] ?? null)
-      : sent.path === "writer:listScripts" ? Object.values(rows.scripts ?? {})
-      : sent.path === "ideas:get" ? (rows.ideas?.[sent.args.ideaId!] ?? null)
-      : sent.path === "ideas:list" ? Object.values(rows.ideas ?? {})
-      : { ok: 1 };
-    return Response.json({ status: "success", value });
+    return new Response("unexpected fetch", { status: 599 });
   });
-  return reached;
 }
 
 const post = (path: string, body: unknown, who: string) =>
-  relay.fetch(new Request(`https://relay.test${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${tokens[who]}` }, body: JSON.stringify(body) }), env);
-const get = (path: string, who: string) => relay.fetch(new Request(`https://relay.test${path}`, { headers: { authorization: `Bearer ${tokens[who]}` } }), env);
+  relay.fetch(new Request(`https://relay.test${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${tokens[who]}` }, body: JSON.stringify(body) }), envOf());
+const get = (path: string, who: string) => relay.fetch(new Request(`https://relay.test${path}`, { headers: { authorization: `Bearer ${tokens[who]}` } }), envOf());
 const edit = (path: string, args: Record<string, unknown>, who: string) => post("/v1/cloud/convex", { kind: path === "edit:commitProject" ? "mutation" : "query", path, args }, who);
 const writer = (route: string, body: unknown, who: string) => post(`/v1/cloud/writer/${route}`, body, who);
 const ideas = (path: string, kind: string, args: Record<string, unknown>, who: string) => post("/v1/ideas/convex", { kind, path, args }, who);
@@ -113,7 +136,7 @@ describe("a channel's projects: the channel alone (Nov 21)", () => {
       py: { projectId: "py", summary: { style: "bodycam", channel: Y } },
       pn: { projectId: "pn", summary: { style: "bodycam" } },
     };
-    convexWith({ projects });
+    await seedD1({ projects });
     const commit = (projectId: string, summary: unknown, who: string) => edit("edit:commitProject", { projectId, baseRev: 0, summary }, who);
     for (const who of ["channel", "label"]) {
       expect((await commit("new1", { style: "bodycam", footageOnly: true, channel: X }, who)).status).toBe(200);
@@ -141,7 +164,7 @@ describe("a channel's projects: the channel alone (Nov 21)", () => {
   });
 
   it("a channel's project's own files (its review's, its chat) by the channel too", async () => {
-    convexWith({ projects: { px: { projectId: "px", summary: { style: "bodycam", channel: X } }, pn: { projectId: "pn", summary: { style: "bodycam" } } } });
+    await seedD1({ projects: { px: { projectId: "px", summary: { style: "bodycam", channel: X } }, pn: { projectId: "pn", summary: { style: "bodycam" } } } });
     const url = (key: string, who: string, method = "GET") => post("/v1/cloud/r2/url", { key, method }, who);
     expect((await url("edit/reviews/px/v1/video.mp4", "channel")).status).toBe(200);
     expect((await url("edit/chats/px.json", "label", "PUT")).status).toBe(200);
@@ -161,7 +184,7 @@ describe("a channel's scripts: the channel alone (Nov 21)", () => {
   const commit = (scriptId: string, summary: unknown, who: string) => writer("convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId, summary } }, who);
 
   it("made, saved, read and listed by who holds the channel, in full or by its label", async () => {
-    convexWith({ scripts });
+    await seedD1({ scripts });
     for (const who of ["channel", "label"]) {
       expect((await commit("new1", { kind: "interrogation", channel: X }, who)).status).toBe(200);
       expect((await commit("new2", { sourceKind: "commentary", channel: X }, who)).status).toBe(200);
@@ -180,7 +203,7 @@ describe("a channel's scripts: the channel alone (Nov 21)", () => {
       // Its footage, as anyone who writes scripts.
       expect((await writer("convex", { kind: "mutation", path: "edit:putMedia", args: { source: "drive:a" } }, who)).status).toBe(200);
       const listed = (await (await writer("convex", { kind: "query", path: "writer:listScripts" }, who)).json()) as { value: { scriptId: string }[] };
-      expect(listed.value.map((row) => row.scriptId)).toEqual(["sx", "cx"]);
+      expect(listed.value.map((row) => row.scriptId).sort()).toEqual(["cx", "sx"]);
       expect((await writer("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "sy" } }, who)).status).toBe(403);
       // Restoring an archived script: its own channel's, never another's.
       expect((await writer("convex", { kind: "mutation", path: "writer:clearRestore", args: { scriptId: "sx" } }, who)).status).toBe(200);
@@ -189,7 +212,7 @@ describe("a channel's scripts: the channel alone (Nov 21)", () => {
   });
 
   it("only the kind: scripts of no channel as before, none of a channel's; an admin all", async () => {
-    convexWith({ scripts });
+    await seedD1({ scripts });
     expect((await commit("new1", { kind: "interrogation" }, "writer")).status).toBe(200);
     expect((await commit("sn", { kind: "interrogation" }, "writer")).status).toBe(200);
     expect((await commit("new2", { kind: "interrogation", channel: X }, "writer")).status).toBe(403);
@@ -217,8 +240,9 @@ describe("a channel's ideas and thumbnails: the channel alone (Nov 21)", () => {
   const listed = async (who: string) => ((await (await ideas("ideas:list", "query", {}, who)).json()) as { value: { ideaId: string }[] }).value.map((row) => row.ideaId);
 
   it("worked on by who holds the channel, whatever workspace they hold; no channel's by its workspace", async () => {
-    convexWith({ ideas: rows });
     for (const who of ["channel", "label"]) {
+      await seedD1({ ideas: rows });
+      expect((await listed(who)).sort()).toEqual(["ix", "ixb"]);
       expect((await commit("i-new", { title: "a", channel: X }, who)).status).toBe(200);
       expect((await commit("ix", { title: "a", channel: X }, who)).status).toBe(200);
       expect((await commit("i-new", { title: "a", channel: Y }, who)).status).toBe(403);
@@ -230,18 +254,18 @@ describe("a channel's ideas and thumbnails: the channel alone (Nov 21)", () => {
       expect((await ideas("ideas:get", "query", { ideaId: "in" }, who)).status).toBe(403);
       expect((await ideas("ideas:remove", "mutation", { ideaId: "ix" }, who)).status).toBe(200);
       expect((await ideas("ideas:remove", "mutation", { ideaId: "in" }, who)).status).toBe(403);
-      expect(await listed(who)).toEqual(["ix", "ixb"]);
-      // Thumbnails pass the relay's gate (Convex keeps each to its channel or workspace).
+      // Thumbnails pass the relay's gate.
       expect((await ideas("thumbnails:list", "query", {}, who)).status).toBe(200);
     }
+    await seedD1({ ideas: rows });
     // Only the workspace: its own no-channel ideas, no channel's.
     expect((await commit("i-new", { title: "a" }, "ideas")).status).toBe(200);
-    expect((await commit("i-new", { title: "a", channel: X }, "ideas")).status).toBe(403);
+    expect((await commit("i-new2", { title: "a", channel: X }, "ideas")).status).toBe(403);
     expect((await ideas("ideas:get", "query", { ideaId: "ix" }, "ideas")).status).toBe(403);
-    expect(await listed("ideas")).toEqual(["in"]);
+    expect((await listed("ideas")).sort()).toEqual(["i-new", "in"]);
     // Someone with neither works on no ideas at all.
     expect((await ideas("ideas:list", "query", {}, "editor")).status).toBe(403);
-    expect(await listed("admin")).toEqual(["ix", "ixb", "iy", "in"]);
+    expect((await listed("admin")).sort()).toEqual(["i-new", "in", "ix", "ixb", "iy"]);
   });
 
   it("their pictures, and the team's thumbnail pictures, for who works on ideas at all, a channel given included", () => {
@@ -261,7 +285,7 @@ describe("what comes with a channel's work, and what doesn't (Nov 21)", () => {
     for (const perms of [["use"], ["use", "video.subtitles"], ["use", "scripts.foia"]]) expect(mayVoice(person(perms))).toBe(false);
     // On the route itself: refused before Trello is asked.
     vi.stubGlobal("fetch", async () => Response.json({ id: "c", name: "Case", desc: "", url: "", attachments: [] }));
-    const trello = { ...env, TRELLO_API_KEY: "k", TRELLO_TOKEN: "t" } as Env;
+    const trello = { ...envOf(), TRELLO_API_KEY: "k", TRELLO_TOKEN: "t" } as Env;
     const asked = (who: string) => relay.fetch(new Request("https://relay.test/v1/trello/card?card=AbC123x", { headers: { authorization: `Bearer ${tokens[who]}` } }), trello);
     for (const who of ["channel", "label", "editor", "writer", "admin"]) expect((await asked(who)).status).toBe(200);
     for (const who of ["ideas", "subtitler"]) expect((await asked(who)).status).toBe(403);

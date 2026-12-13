@@ -23,10 +23,9 @@
  */
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
-import { convexPaused, PAUSED_MESSAGE, withoutToken, type CloudEnv } from "./cloud";
+import { type CloudEnv } from "./cloud";
 import { BadRequest, isObject, Upstream, json } from "./http";
 import { fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, wellFormedKey, type R2 } from "./r2";
-import { backendView, fencedAnswer } from "./db/backend";
 import { livePortCtx, portResponse, portValue } from "./db/ports";
 import { tellChanged } from "./changes";
 
@@ -185,7 +184,7 @@ const SCRIPT_ROW_MS = 120_000;
 
 /** A script's summary in the cloud (`undefined`: no such script yet), or null when the cloud couldn't say (refused, never guessed). */
 export async function scriptSummary(env: CloudEnv, scriptId: string): Promise<{ summary: unknown } | null> {
-  const id = `${env.CONVEX_URL ?? ""}\n${scriptId}`;
+  const id = scriptId;
   const kept = scriptRows.get(id);
   if (kept !== undefined && Date.now() - kept.at < SCRIPT_ROW_MS) return { summary: kept.summary };
   const row = await convexValue(env, "query", "writer:getScript", { scriptId });
@@ -330,15 +329,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   if (typeof kind !== "string" || !CONVEX_KINDS.has(kind)) return json(400, { error: "kind must be query, mutation or action." });
   if (typeof body.path !== "string" || !Object.hasOwn(WRITER_FUNCTIONS, body.path)) return json(403, { error: "That function isn't one Script mode calls." });
   if (body.args !== undefined && !isObject(body.args)) return json(400, { error: "args must be an object." });
-  // The backend state (db/backend.ts), as cloud.ts's forwarding: Convex as always; while frozen, writes wait (reads
-  // come from the store it was frozen from); on D1, the function's port answers in Convex's own shape (a review it
-  // changed told to the link's open pages).
-  const backend = await backendView(env);
-  if (backend.reads === "d1" && env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
-  if (backend.reads !== "d1" && (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN)) return json(503, { error: "Convex is not configured on the relay yet." });
-  const paused = convexPaused(env);
-  if (paused !== null) return paused;
-  if (backend.state === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
+  if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
   const needs = WRITER_FUNCTIONS[body.path]!;
   const args = { ...((body.args as Record<string, unknown> | undefined) ?? {}) };
   // Footage (putMedia) is for who writes scripts at all, a channel's included (Nov 21); clearing a script's restore is
@@ -387,42 +378,26 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     const actor = env.STAMP_CREATOR === "1" ? actorOf(found) : null;
     if (actor !== null) args.actor = actor;
   }
-  let answer: Response;
-  if (backend.reads === "d1" && env.DB !== undefined) {
-    // A port always knows who's asking (Convex learned it only with CONVEX_CALLER); a D1 failure is a 502.
-    const ctx = livePortCtx(env.DB, origin);
-    answer = await portResponse(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, args));
-    if (answer.status !== 200) return answer;
-    await tellChanged(env, ctx.notices);
-  } else {
-    try {
-      answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path: body.path, args: { ...withCaller(env, found, body.path, args), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-      });
-    } catch (error) {
-      return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
-    }
-  }
-  const text = withoutToken(await answer.text(), env);
+  const ctx = livePortCtx(env.DB, origin);
+  const answer = await portResponse(body.path, kind, ctx, withCaller(found, args));
+  if (answer.status !== 200) return answer;
+  await tellChanged(env, ctx.notices);
+  const text = await answer.text();
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     parsed = undefined;
   }
-  // Convex answered: its own shape, as 200 ({status: "success", value} | {status: "error", errorMessage, errorData}).
   if (isObject(parsed) && parsed.status === "success") {
     const value = await readable(body.path, parsed.value ?? null, env, found);
     return value instanceof Response ? value : json(200, { status: "success", value });
   }
   const forbidden = forbiddenOf(parsed);
   if (forbidden !== null) return forbidden;
-  if (fencedAnswer(parsed)) return json(503, { error: PAUSED_MESSAGE });
   if (isObject(parsed) && parsed.status === "error") return json(200, { status: "error", errorMessage: String(parsed.errorMessage ?? "unknown error").trim(), errorData: parsed.errorData });
   const message = isObject(parsed) && parsed.code ? `${parsed.code}: ${parsed.message ?? ""}` : text.slice(0, 500) || `HTTP ${answer.status}`;
-  return json(answer.ok ? 502 : answer.status, { error: `Convex: ${message}` });
+  return json(answer.ok ? 502 : answer.status, { error: `D1: ${message}` });
 }
 
 /**
@@ -432,7 +407,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
  * kinds' reviews and notes. An admin sees everything. Also Edit's route's
  * (cloud.ts: the handoff's script reads).
  */
-export async function readable(path: string, value: unknown, env: CloudEnv, found: Caller): Promise<unknown> {
+export async function readable(path: string, value: unknown, _env: CloudEnv, found: Caller): Promise<unknown> {
   if (grantsOf(found).admin) return value;
   if (path === "writer:listScripts") return Array.isArray(value) ? value.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) : value;
   if (path === "writer:scriptChanges") {
@@ -445,32 +420,10 @@ export async function readable(path: string, value: unknown, env: CloudEnv, foun
     return { ...value, scripts: value.scripts.filter(seen), ...(gone.length > 0 ? { gone } : {}) };
   }
   if (path === "writer:getScript") return isObject(value) && !mayReadScript(value.summary ?? {}, found) ? json(403, { error: SCRIPT_UNAVAILABLE }) : value;
-  // A port always has the caller (`onlyTheirs`), as Convex does with CONVEX_CALLER: on D1 there's nothing left to filter.
-  if (env.CONVEX_CALLER !== "1" && (path === "reviews:open" || path === "reviews:changes") && (await backendView(env)).reads !== "d1") {
-    const rows = await convexValue(env, "query", "writer:listScripts", {});
-    if (!Array.isArray(rows)) return json(502, { error: "Convex couldn't list the scripts to see whose reviews these are; Edit asks again." });
-    const summaries = new Map(rows.filter(isObject).map((row) => [String(row.scriptId ?? ""), row.summary ?? {}]));
-    // A review whose script isn't listed (deleted since) stays: there's nothing of another kind to keep from anyone.
-    const seen = (item: unknown) => !isObject(item) || typeof item.sourceId !== "string" || !summaries.has(item.sourceId) || mayReadScript(summaries.get(item.sourceId), found);
-    if (path === "reviews:open") return Array.isArray(value) ? value.filter(seen) : value;
-    return isObject(value) && Array.isArray(value.notes) ? { ...value, notes: value.notes.filter(seen) } : value;
-  }
   return value;
 }
 
-/** One call's value as the relay itself, from the store the backend state names (undefined when it failed). */
+/** One call's value from D1 as the relay itself (undefined when it failed). */
 async function convexValue(env: CloudEnv, kind: string, path: string, args: Record<string, unknown>): Promise<unknown> {
-  if ((await backendView(env)).reads === "d1") return env.DB === undefined ? undefined : portValue(env.DB, kind, path, args);
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return undefined;
-  try {
-    const answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path, args: { ...args, token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-    });
-    const parsed: unknown = await answer.json();
-    return isObject(parsed) && parsed.status === "success" ? (parsed.value ?? null) : undefined;
-  } catch {
-    return undefined;
-  }
+  return env.DB === undefined ? undefined : portValue(env.DB, kind, path, args);
 }

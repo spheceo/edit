@@ -246,17 +246,14 @@ export type ReviewUse = "read" | "write" | "remove";
 
 /**
  * Whether the caller may use a review of `app`'s on `sourceId`: an edit's by its project, a script's by its script.
- * Edit's (`app` "edit") needs only the project, and `review.share` to delete a link; Script mode's (`app` "writer")
- * reads by `mayReadScript`, and every other call needs `review.share` and `mayWriteScript`.
+ * Sharing or deleting a review link is open to whoever may work on that project or write that script (Nov 6).
  */
 export async function maySource(source: Source, caller: Caller, app: string, sourceId: string, use: ReviewUse): Promise<boolean> {
   if (caller.admin) return true;
   if (app === "writer") {
-    if (use !== "read" && !caller.perms.includes("review.share")) return false;
     const summary = await scriptSummary(source, sourceId);
     return use === "read" ? mayReadScript(caller, summary) : mayWriteScript(caller, summary);
   }
-  if (use === "remove" && !caller.perms.includes("review.share")) return false;
   return mayOpenProject(source, caller, sourceId);
 }
 
@@ -265,8 +262,6 @@ const SOURCE_UNAVAILABLE = (app: string) => (app === "writer" ? SCRIPT_UNAVAILAB
 /** Refuses a review whose source isn't the caller's (none: as before). */
 export async function needSource(source: Source, caller: Caller | undefined, app: string, sourceId: string, use: ReviewUse): Promise<void> {
   if (!caller || (await maySource(source, caller, app, sourceId, use))) return;
-  if (!caller.perms.includes("review.share") && (use === "remove" || (app === "writer" && use === "write")))
-    throw forbidden(use === "remove" ? "Your account can't delete review links: it needs “Share for review”. Ask an admin at accounts.spheceo.com." : "Your account can't share or fix reviews. Ask an admin at accounts.spheceo.com.");
   throw forbidden(SOURCE_UNAVAILABLE(app));
 }
 

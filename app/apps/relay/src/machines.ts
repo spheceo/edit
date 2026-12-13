@@ -40,8 +40,7 @@
 // machines_line.ts.
 
 import { allow, burstKey, caller, KeysUnread, type AuthEnv, type Caller } from "./auth";
-import { backendOf, StoreUnreachable, type Area, type BackendEnv, type Kind, type Session, type SessionAuth } from "./backend";
-import { backendState, backendView, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace, type BackendState } from "./db/backend";
+import { type Area, type BackendEnv, type Kind, type Session, type SessionAuth } from "./backend";
 import type { D1 } from "./db/d1";
 import type { SqlAnswer, SqlCall } from "./db/machines/remote";
 import { objectSql, type ObjectStorage, type SqlValue } from "./db/machines/sql";
@@ -65,8 +64,6 @@ interface Namespace {
 export interface MachinesEnv extends AuthEnv, BackendEnv {
   /** The `Machines` Durable Object (wrangler.toml): one per environment, by the name "machines". */
   MACHINES?: Namespace;
-  /** The backend state (db/backend.ts): convex, frozen or d1. */
-  BACKEND?: BackendNamespace;
   /** The environment's D1: a kick's denial record (db/machines/store.ts). */
   DB?: D1;
   /** The cloud's calls a minute per person (wrangler.toml). */
@@ -99,17 +96,11 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
   if (found instanceof Response) return found;
   if (found.kind !== "person") return json(401, { error: "Sign in to Edit." });
   const token = /^Bearer (\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1] ?? "";
-  // Which store answers (db/backend.ts): told to `Machines` with every request, so its sockets read from the same one.
-  // A state this relay can't read isn't guessed at and told: every call and socket waits as a write does while frozen
-  // (the object would otherwise close every Edit's socket for one isolate's hiccup).
-  const view = await backendView(env);
-  if (view.unread) return json(503, { error: PAUSED_MESSAGE });
-  const state = view.state;
   if (url.pathname === "/v1/machines/socket") {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json(426, { error: "Open /v1/machines/socket as a WebSocket." });
-    if (env.MACHINES === undefined || (state !== "d1" && backendOf(env) === null)) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
+    if (env.MACHINES === undefined) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
     const machines = env.MACHINES.get(env.MACHINES.idFromName("machines"));
-    return machines.fetch(new Request("https://machines/socket", { headers: { upgrade: "websocket", "x-edit-sub": found.sub, "x-edit-token": token, "x-edit-backend": state } }));
+    return machines.fetch(new Request("https://machines/socket", { headers: { upgrade: "websocket", "x-edit-sub": found.sub, "x-edit-token": token } }));
   }
   if (request.method !== "POST") return json(405, { error: "POST JSON to /v1/machines/call" });
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "Request too large." });
@@ -126,23 +117,9 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
   const args = body.args ?? {};
   if (typeof args !== "object" || args === null || Array.isArray(args)) return json(400, { error: "args must be an object." });
   if (env.CLOUD_BURST !== undefined && !(await env.CLOUD_BURST.limit({ key: `machines:${burstKey(request, found)}` })).success) return json(429, { error: "Too many requests at once; try again in a minute." });
-  // While the store moves (frozen), a write waits as every cloud write does (cloud.ts); reads still come from Convex.
-  if (state === "frozen" && kind === "mutation") return json(503, { error: PAUSED_MESSAGE });
-  // On D1, the farm and support are `Machines`' own (db/machines/store.ts), as the person the relay verified.
-  if (state === "d1") {
-    if (env.MACHINES === undefined) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
-    const machines = env.MACHINES.get(env.MACHINES.idFromName("machines"));
-    return machines.fetch(new Request("https://machines/call", { method: "POST", headers: { "content-type": "application/json", "x-edit-caller": callerHeader(found), "x-edit-backend": state }, body: JSON.stringify({ area, kind, name, args }) }));
-  }
-  const backend = backendOf(env);
-  if (backend === null) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
-  try {
-    const answer = await backend.machines(area, kind as Kind, name as string, args as Record<string, unknown>, token);
-    return fencedAnswer(answer) ? json(503, { error: PAUSED_MESSAGE }) : json(200, answer);
-  } catch (error) {
-    if (error instanceof StoreUnreachable) return json(502, { error: error.message });
-    throw error;
-  }
+  if (env.MACHINES === undefined) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
+  const machines = env.MACHINES.get(env.MACHINES.idFromName("machines"));
+  return machines.fetch(new Request("https://machines/call", { method: "POST", headers: { "content-type": "application/json", "x-edit-caller": callerHeader(found) }, body: JSON.stringify({ area, kind, name, args }) }));
 }
 
 /** `POST /v1/admin/machines/sql`: the Machines object's SQLite for an admin (db/machines/remote.ts), the switch's loader and the way back. */
@@ -443,8 +420,6 @@ export interface MachinesState {
  */
 export class Machines {
   private readonly hub: Hub;
-  /** The backend state the relay last told it (null: not told since it started). */
-  private mode: BackendState | null = null;
   private store: MachinesStore | null = null;
 
   constructor(
@@ -452,12 +427,7 @@ export class Machines {
     private readonly env: MachinesEnv,
   ) {
     this.hub = new Hub({
-      session: (auth) => {
-        if (this.mode === "d1") return this.ours().session(auth);
-        const backend = backendOf(env);
-        if (backend === null) throw new Error("no store");
-        return backend.session(auth);
-      },
+      session: (auth) => this.ours().session(auth),
       verify: async (token) => {
         const found = await caller(new Request("https://machines/", { headers: { authorization: `Bearer ${token}` } }), env);
         return found?.kind === "person" ? found.sub : null;
@@ -475,15 +445,6 @@ export class Machines {
     return this.store;
   }
 
-  /** The backend state the relay says answers now; a change closes every socket (each reads again from the new one). */
-  private told(request: Request): void {
-    const said = request.headers.get("x-edit-backend");
-    const mode: BackendState = said === "d1" || said === "frozen" ? said : "convex";
-    const before = this.mode;
-    this.mode = mode;
-    if (before !== null && (before === "d1") !== (mode === "d1")) this.hub.closeAll(1012, "Edit's cloud moved: connect again.");
-  }
-
   /** The sweep's alarm, asked for while there's work it may have to do (a lease, an ended task, a kick to finish). */
   private async arm(): Promise<void> {
     if (this.store === null || !this.store.wantsAlarm()) return;
@@ -491,15 +452,6 @@ export class Machines {
   }
 
   async alarm(): Promise<void> {
-    // Only while the farm is the object's own: before the switch, while frozen and after the way back, Convex's cron
-    // sweeps (or nothing may write). Asked of the backend state itself, not what a request last said: the object may
-    // have been started again by the alarm alone, or told by a relay that hadn't yet read a flip.
-    const state = await backendState(this.env);
-    if (state !== "d1") {
-      // Frozen: the switch is under way (the loader just filled the object), so it's asked again for the minute after.
-      if (state === "frozen") await this.state.storage.setAlarm(Date.now() + ALARM_MS);
-      return;
-    }
     if (this.store === null) {
       const made = this.state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'editTasks'").toArray();
       if (made.length === 0) return;
@@ -511,11 +463,8 @@ export class Machines {
 
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
-    // The admin's SQL (the loader and the way back) says nothing of the state, and changes no one's socket.
     if (path === "/sql") return this.sql(request);
-    // A write's topics (changes.ts `tellChanged`): told to the sockets, answered at once.
     if (path === "/changed") return this.changed(request);
-    this.told(request);
     if (path === "/call") return this.call(request);
     const sub = request.headers.get("x-edit-sub") ?? "";
     const token = request.headers.get("x-edit-token") ?? "";
@@ -524,7 +473,7 @@ export class Machines {
     const client = pair[0];
     const server = pair[1];
     server.accept();
-    const connection = this.hub.open({ send: (text) => server.send(text), close: (code, reason) => server.close(code, reason) }, sub, token, this.mode === "d1");
+    const connection = this.hub.open({ send: (text) => server.send(text), close: (code, reason) => server.close(code, reason) }, sub, token, true);
     server.addEventListener("message", (event) => {
       if (typeof event.data !== "string") return;
       this.hub.message(connection, event.data).catch((error: unknown) => {
@@ -562,9 +511,7 @@ export class Machines {
       return json(400, { error: "Send {statements: [{sql, params}]}." });
     }
     const writes = statements.some((one) => !/^\s*SELECT\b/i.test(one.sql));
-    // Unread (db/backend.ts) may be d1: no write then either.
-    const view = writes ? await backendView(this.env) : null;
-    if (view !== null && (view.unread || view.state === "d1")) return json(409, { error: "The farm runs on this object now: only its own functions write it." });
+    if (writes) return json(409, { error: "Only the object's own functions write it." });
     const store = this.ours();
     let answers: SqlAnswer[];
     try {
@@ -590,9 +537,8 @@ export class Machines {
     return json(200, { told: topics.length === 0 ? 0 : this.hub.changed(topics) });
   }
 
-  /** One function on the object's own store (d1 only), as the person the relay verified (`x-edit-caller`). */
+  /** One function on the object's own store, as the person the relay verified (`x-edit-caller`). */
   private async call(request: Request): Promise<Response> {
-    if (this.mode !== "d1") return json(409, { error: "The farm and remote support are Convex's until the switch." });
     let who: ReturnType<typeof whoOf> | null;
     let body: { area?: unknown; kind?: unknown; name?: unknown; args?: unknown };
     try {

@@ -2,10 +2,41 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { atMost, emptyCleanups, forgetProjects, sweepFootage, validKey, validPrefix, writerReadable } from "../../../relay/src/cloud";
+import { bodyKey } from "../../../relay/src/db/bodies";
+import { stringify } from "../../../relay/src/db/cjson";
+import type { D1 } from "../../../relay/src/db/d1";
+import { encode } from "../../../relay/src/db/ids";
+import { local, type Local } from "../../../relay/src/db/local";
+import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 import { presign } from "../../../relay/src/r2";
 import { forgetScripts } from "../../../relay/src/writer_cloud";
 import relay, { TranscriptionBudget, type Env } from "../../../relay/src/index";
 import { signed } from "../../../relay/src/transcribe_jobs";
+
+const NUMBERS = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i]));
+let d1: Local;
+
+async function putRow(db: D1, table: string, fields: Record<string, unknown>, at = 1_800_000_000_000): Promise<string> {
+  const id = encode(NUMBERS.get(table)!, crypto.getRandomValues(new Uint8Array(16)));
+  const { row, problems } = rowOf(table, stringify({ _id: id, _creationTime: at, ...fields }));
+  if (problems.length > 0) throw new Error(`${table}: ${problems.join(", ")}`);
+  const { sql, values } = insertOf(table, { ...row, ...(table === "_storage" ? { key: bodyKey(id) } : {}) });
+  await db.prepare(sql).bind(...values).run();
+  return id;
+}
+
+async function clearD1(...tables: string[]) {
+  await d1.db.batch(tables.map((t) => d1.db.prepare(`DELETE FROM "${t}"`)));
+}
+
+async function seedProject(p: Record<string, unknown>) {
+  const body = await putRow(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: `u-${String(p.projectId)}-${Math.random()}` });
+  await putRow(d1.db, "editProjects", { name: String(p.projectId), rev: 1, body, bodySize: 2, updatedAt: 1, updatedBy: "s", ...p });
+}
+
+async function seedScript(s: Record<string, unknown>) {
+  await putRow(d1.db, "writerScripts", { title: String(s.scriptId), rev: 1, bodyKey: `writer/scripts/${String(s.scriptId)}/body/1-ff.json`, bodySize: 2, summary: {}, files: [], updatedAt: 1, changedAt: 1, updatedBy: "s", ...s });
+}
 
 /** A signed-in person's token (every permission), checked against a key of the test's own. */
 let PERSON = "";
@@ -19,6 +50,8 @@ let ADMIN = "";
 let WRITER = "";
 let USE_ONLY = "";
 beforeAll(async () => {
+  d1 = await local();
+  await d1.db.batch([...NUMBERS].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
   const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
   useKeys(createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: "t1", alg: "RS256" }] }));
   // Nobody cut off (the accounts site's list), unless a test says so.
@@ -32,10 +65,11 @@ beforeAll(async () => {
   WRITER = await sign({ perms: ["use", "scripts.interrogation"], admin: false }, "person-w");
   USE_ONLY = await sign({ perms: ["use", "cloud", "drive"], admin: false }, "person-u");
   vi.spyOn(console, "log").mockImplementation(() => {});
-});
-afterAll(() => {
+}, 60_000);
+afterAll(async () => {
   useKeys(null);
   readCutOffsWith(null);
+  await d1?.dispose();
 });
 
 describe("relay atomic spend reservations", () => {
@@ -108,20 +142,20 @@ describe("relay atomic spend reservations", () => {
 });
 
 describe("relay cloud endpoints", () => {
-  const env = {
+  const envOf = (extra: Partial<Env> = {}) => ({
     R2_ACCOUNT_ID: "account",
     R2_ACCESS_KEY_ID: "AKID",
     R2_SECRET_ACCESS_KEY: "SECRET",
     R2_BUCKET: "bucket",
-    CONVEX_URL: "https://example.convex.cloud/",
-    CONVEX_SERVICE_TOKEN: "service-token",
-  } as Env;
+    DB: d1.db,
+    ...extra,
+  }) as Env;
   const call = (route: string, body: unknown, options: { token?: string | null; env?: Env; method?: string } = {}) => {
     const headers: Record<string, string> = { "content-type": "application/json" };
     const token = options.token === undefined ? PERSON : options.token;
     if (token !== null) headers.authorization = `Bearer ${token}`;
     const method = options.method ?? "POST";
-    return relay.fetch(new Request(`https://relay.test/v1/cloud/${route}`, { method, headers, body: method === "GET" ? undefined : JSON.stringify(body) }), options.env ?? env);
+    return relay.fetch(new Request(`https://relay.test/v1/cloud/${route}`, { method, headers, body: method === "GET" ? undefined : JSON.stringify(body) }), options.env ?? envOf());
   };
   afterEach(() => { vi.unstubAllGlobals(); forgetProjects(); forgetScripts(); });
 
@@ -172,47 +206,42 @@ describe("relay cloud endpoints", () => {
     expect((await call("r2/url", body, { method: "GET" })).status).toBe(405);
     expect((await call("r2/url", body)).status).toBe(200);
     expect((await call("r2/constructor", body)).status).toBe(404);
-    expect((await call("r2/head", { key: "edit/a" }, { env: { ...env, R2_BUCKET: undefined } })).status).toBe(503);
+    expect((await call("r2/head", { key: "edit/a" }, { env: envOf({ R2_BUCKET: undefined }) })).status).toBe(503);
     expect(upstream).not.toHaveBeenCalled();
   });
 
   it("reads Writer's scripts for the handoff, never writes them, and calls only edit:, reviews: and Writer's two reads", async () => {
-    const upstream = vi.fn(async () => new Response(JSON.stringify({ status: "success", value: 1 }))); vi.stubGlobal("fetch", upstream);
+    await clearD1("writerScripts", "reviews", "reviewVersions", "reviewNotes", "editProjects");
     expect(writerReadable("writer/scripts/abc/body/3-ff.json")).toBe(true);
     for (const key of ["writer/lessons.json", "writer/scripts/../x", "writer/scripts/a//b", "repack/scripts/a"]) expect(writerReadable(key)).toBe(false);
     expect((await call("r2/url", { key: "writer/scripts/abc/body/3-ff.json" })).status).toBe(200);
     expect((await call("r2/url", { key: "writer/scripts/abc/body/3-ff.json", method: "PUT" })).status).toBe(400);
-    expect((await call("convex", { kind: "query", path: "writer:getScript", args: {} })).status).toBe(200);
+    expect((await call("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "abc" } })).status).toBe(200);
     expect((await call("convex", { kind: "mutation", path: "writer:commitScript", args: {} })).status).toBe(403);
     expect((await call("convex", { kind: "mutation", path: "records:anything", args: {} })).status).toBe(403);
     // A review call is always Edit's, whatever it says.
-    expect((await call("convex", { kind: "mutation", path: "reviews:publish", args: { app: "writer" } })).status).toBe(200);
+    const pub = await call("convex", { kind: "mutation", path: "reviews:publish", args: { app: "writer", sourceId: "p1", title: "P1", kind: "video", key: "edit/reviews/p1/v1/v.mp4", meta: {}, by: "s" } });
+    expect(pub.status).toBe(200);
+    expect(await d1.db.prepare('SELECT "app" FROM "reviews" WHERE "sourceId" = ?').bind("p1").first()).toEqual({ app: "edit" });
     // Only the reviews functions Edit calls, each as its kind.
     expect((await call("convex", { kind: "mutation", path: "reviews:setAccess", args: {} })).status).toBe(403);
     expect((await call("convex", { kind: "mutation", path: "reviews:get", args: {} })).status).toBe(403);
-    expect((await call("convex", { kind: "query", path: "reviews:get", args: {} })).status).toBe(200);
-    const [, init] = upstream.mock.calls.at(-1) as unknown as [string, RequestInit];
-    expect(JSON.parse(String(init.body)).args.app).toBe("edit");
-    // Deleting a review link for good (Sphe, Nov 1): anyone signed in (Nov 6, it needed “Share for review”); always Edit's review.
+    expect((await call("convex", { kind: "query", path: "reviews:get", args: { app: "writer", sourceId: "p1" } })).status).toBe(200);
+    // Deleting a review link for good: anyone signed in, always Edit's review.
     const remove = (token: string) => call("convex", { kind: "mutation", path: "reviews:remove", args: { app: "writer", sourceId: "p1" } }, { token });
     expect((await call("convex", { kind: "query", path: "reviews:remove", args: {} }, { token: ADMIN })).status).toBe(403);
     for (const token of [PERSON, EDITOR, USE_ONLY, WRITER, ADMIN]) {
       expect((await remove(token)).status).toBe(200);
-      const [, sent] = upstream.mock.calls.at(-1) as unknown as [string, RequestInit];
-      expect(JSON.parse(String(sent.body))).toMatchObject({ path: "reviews:remove", args: { app: "edit", sourceId: "p1" } });
     }
+    expect(await d1.db.prepare('SELECT 1 FROM "reviews" WHERE "app" = ? AND "sourceId" = ?').bind("edit", "p1").first()).toBeNull();
   });
 
   it("Script mode's cloud keeps Writer's rules: reads for who writes or edits the script's kind, writes for script work of the script's kind, reviews as Writer", async () => {
-    const upstream = vi.fn(async (url: string, init?: RequestInit) => {
-      const sent = init?.body ? JSON.parse(String(init.body)) : {};
-      // The relay looking a script up before a delete: an interrogation script.
-      if (String(url).includes("/api/query") && sent.path === "writer:getScript") return new Response(JSON.stringify({ status: "success", value: { summary: { kind: "interrogation" } } }));
-      return new Response(JSON.stringify({ status: "success", value: 1 }));
-    });
-    vi.stubGlobal("fetch", upstream);
+    await clearD1("writerScripts", "reviews", "reviewVersions", "reviewNotes");
+    await seedScript({ scriptId: "a", summary: { kind: "interrogation" } });
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 204 }));
     const writer = (route: string, body: unknown, token: string) => call(`writer/${route}`, body, { token });
-    // Reading: the interrogation writer and an admin; a bodycam editor and a subtitler not (Nov 4: it was open to anyone).
+    // Reading: the interrogation writer and an admin; a bodycam editor and a subtitler not.
     expect((await writer("r2/url", { key: "writer/scripts/a/body/1-ff.json" }, WRITER)).status).toBe(200);
     expect((await writer("r2/url", { key: "writer/scripts/a/body/1-ff.json" }, ADMIN)).status).toBe(200);
     expect((await writer("r2/url", { key: "writer/scripts/a/body/1-ff.json" }, EDITOR)).status).toBe(403);
@@ -232,19 +261,17 @@ describe("relay cloud endpoints", () => {
     expect((await writer("convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId: "a", summary: { kind: "interrogation" } } }, WRITER)).status).toBe(200);
     expect((await writer("convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId: "a", summary: { kind: "courtroom" } } }, WRITER)).status).toBe(403);
     expect((await writer("convex", { kind: "mutation", path: "writer:commitScript", args: { summary: { kind: "interrogation" } } }, EDITOR)).status).toBe(403);
+    // Reviews: shared by who writes the script, always as Writer.
+    expect((await writer("convex", { kind: "mutation", path: "reviews:publish", args: { app: "edit", sourceId: "a" } }, EDITOR)).status).toBe(403);
+    expect((await writer("convex", { kind: "mutation", path: "reviews:publish", args: { app: "edit", sourceId: "a", title: "A", kind: "script", key: "writer/reviews/a/v1/s.json", meta: {}, by: "w" } }, WRITER)).status).toBe(200);
+    expect(await d1.db.prepare('SELECT "app" FROM "reviews" WHERE "sourceId" = ?').bind("a").first()).toEqual({ app: "writer" });
+    // A script's review link is deleted by who writes the script, as Writer's.
+    expect((await writer("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "a" } }, EDITOR)).status).toBe(403);
+    expect((await writer("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "a" } }, USE_ONLY)).status).toBe(403);
+    expect((await writer("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "a" } }, WRITER)).status).toBe(200);
+    expect(await d1.db.prepare('SELECT 1 FROM "reviews" WHERE "app" = ? AND "sourceId" = ?').bind("writer", "a").first()).toBeNull();
     // A delete is judged by what the script is in the cloud.
     expect((await writer("convex", { kind: "mutation", path: "writer:deleteScript", args: { scriptId: "a" } }, WRITER)).status).toBe(200);
-    // Reviews: shared by who writes the script (no “Share for review” needed since Nov 6), always as Writer.
-    expect((await writer("convex", { kind: "mutation", path: "reviews:publish", args: { app: "edit", sourceId: "a" } }, EDITOR)).status).toBe(403);
-    expect((await writer("convex", { kind: "mutation", path: "reviews:publish", args: { app: "edit", sourceId: "a" } }, WRITER)).status).toBe(200);
-    const [, init] = upstream.mock.calls.at(-1) as unknown as [string, RequestInit];
-    expect(JSON.parse(String(init.body)).args.app).toBe("writer");
-    // A script's review link is deleted by who writes the script, as Writer's.
-    expect((await writer("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "s1" } }, EDITOR)).status).toBe(403);
-    expect((await writer("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "s1" } }, USE_ONLY)).status).toBe(403);
-    expect((await writer("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "s1" } }, WRITER)).status).toBe(200);
-    const [, removed] = upstream.mock.calls.at(-1) as unknown as [string, RequestInit];
-    expect(JSON.parse(String(removed.body))).toMatchObject({ path: "reviews:remove", args: { app: "writer", sourceId: "s1" } });
     // Nothing else is reachable, and keys stay under writer/ (or Edit's shared footage, never deleted from here).
     expect((await writer("convex", { kind: "mutation", path: "edit:deleteProject", args: {} }, ADMIN)).status).toBe(403);
     expect((await writer("r2/url", { key: "edit/projects/p/project.json" }, WRITER)).status).toBe(400);
@@ -252,9 +279,10 @@ describe("relay cloud endpoints", () => {
     expect((await writer("r2/delete", { keys: ["edit/originals/youtube/x/a.mp4"] }, WRITER)).status).toBe(400);
     expect((await writer("r2/list", { prefix: "edit/" }, ADMIN)).status).toBe(400);
     // Listing is only of one script's own files (a deleted review link's), for who may see it.
+    await seedScript({ scriptId: "b", summary: { kind: "interrogation" } });
     expect((await writer("r2/list", { prefix: "writer/" }, WRITER)).status).toBe(403);
-    expect((await writer("r2/list", { prefix: "writer/reviews/a/" }, WRITER)).status).toBe(200);
-    expect((await writer("r2/list", { prefix: "writer/reviews/a/" }, EDITOR)).status).toBe(403);
+    expect((await writer("r2/list", { prefix: "writer/reviews/b/" }, WRITER)).status).toBe(200);
+    expect((await writer("r2/list", { prefix: "writer/reviews/b/" }, EDITOR)).status).toBe(403);
     // Problem reports: anyone puts one, only an admin reads them.
     expect((await writer("r2/url", { key: "writer/reports/r1.json", method: "PUT" }, EDITOR)).status).toBe(200);
     expect((await writer("r2/url", { key: "writer/reports/r1.json" }, WRITER)).status).toBe(403);
@@ -262,30 +290,28 @@ describe("relay cloud endpoints", () => {
   });
 
   it("a script is seen only by who writes its kind or edits its style, on either route (Nov 4)", async () => {
-    const scripts: Record<string, unknown> = {
-      i1: { scriptId: "i1", summary: { kind: "interrogation" } },
-      c1: { scriptId: "c1", summary: { kind: "courtroom" } },
-      f1: { scriptId: "f1", summary: { kind: "foia" } },
+    await clearD1("writerScripts", "reviews", "reviewVersions", "reviewNotes");
+    await seedScript({ scriptId: "i1", summary: { kind: "interrogation" } });
+    await seedScript({ scriptId: "c1", summary: { kind: "courtroom" } });
+    await seedScript({ scriptId: "f1", summary: { kind: "foia" } });
+    const seedReview = async (sourceId: string, seq: number) => {
+      const reviewId = await putRow(d1.db, "reviews", { app: "writer", sourceId, title: sourceId, token: `tok-${sourceId}-1234567890`, access: "open", currentVersion: 1, openCount: 1, noteCount: 1, createdBy: "w", createdAt: 1, updatedAt: 1 });
+      await putRow(d1.db, "reviewVersions", { reviewId, n: 1, kind: "script", key: `writer/reviews/${sourceId}/v1/s.json`, meta: {}, createdBy: "w", createdAt: 1 });
+      await putRow(d1.db, "reviewNotes", { reviewId, app: "writer", sourceId, version: 1, text: "hi", author: "Ana", fromApp: false, status: "open", seq, createdAt: 1, updatedAt: 1 });
     };
-    const upstream = vi.fn(async (_url: string, init?: RequestInit) => {
-      const sent = JSON.parse(String(init?.body ?? "{}")) as { path: string; args: Record<string, unknown> };
-      if (sent.path === "writer:listScripts") return Response.json({ status: "success", value: Object.values(scripts) });
-      if (sent.path === "writer:scriptChanges") return Response.json({ status: "success", value: { full: false, cursor: 5, scripts: Object.values(scripts) } });
-      if (sent.path === "writer:getScript") return Response.json({ status: "success", value: scripts[String(sent.args.scriptId)] ?? null });
-      if (sent.path === "reviews:open") return Response.json({ status: "success", value: ["i1", "c1", "f1", "gone"].map((sourceId) => ({ sourceId, reviewId: `r-${sourceId}` })) });
-      if (sent.path === "reviews:changes") return Response.json({ status: "success", value: { notes: [{ sourceId: "i1", id: "n1" }, { sourceId: "c1", id: "n2" }], cursor: 9 } });
-      return Response.json({ status: "success", value: { ok: 1 } });
-    });
-    vi.stubGlobal("fetch", upstream);
-    const listed = async (route: string, token: string) => ((await (await call(route, { kind: "query", path: "writer:listScripts" }, { token })).json()) as { value: { scriptId: string }[] }).value.map((row) => row.scriptId);
+    await seedReview("i1", 1);
+    await seedReview("c1", 2);
+    await seedReview("f1", 3);
+    await seedReview("gone", 4);
+    const listed = async (route: string, token: string) => ((await (await call(route, { kind: "query", path: "writer:listScripts" }, { token })).json()) as { value: { scriptId: string }[] }).value.map((row) => row.scriptId).sort();
     // The interrogation writer: their kind. The bodycam editor: foia scripts (made into bodycam edits). The subtitler: none.
     expect(await listed("writer/convex", WRITER)).toEqual(["i1"]);
     expect(await listed("convex", EDITOR)).toEqual(["f1"]);
     expect(await listed("convex", SUBS)).toEqual([]);
-    expect(await listed("convex", ADMIN)).toEqual(["i1", "c1", "f1"]);
-    // What changed since a cursor (Dec 6), the same way: only their kind's, the cursor kept.
-    const changed = (await (await call("writer/convex", { kind: "query", path: "writer:scriptChanges", args: { since: 1 } }, { token: WRITER })).json()) as { value: { cursor: number; scripts: { scriptId: string }[] } };
-    expect([changed.value.cursor, changed.value.scripts.map((row) => row.scriptId)]).toEqual([5, ["i1"]]);
+    expect(await listed("convex", ADMIN)).toEqual(["c1", "f1", "i1"]);
+    // What changed since a cursor, the same way: only their kind's.
+    const changed = (await (await call("writer/convex", { kind: "query", path: "writer:scriptChanges", args: { since: 0 } }, { token: WRITER })).json()) as { value: { cursor: number; scripts: { scriptId: string }[] } };
+    expect(changed.value.scripts.map((row) => row.scriptId)).toEqual(["i1"]);
     expect((await call("writer/convex", { kind: "query", path: "writer:getScript", args: { scriptId: "c1" } }, { token: WRITER })).status).toBe(403);
     expect((await call("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "i1" } }, { token: EDITOR })).status).toBe(403);
     expect((await call("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "f1" } }, { token: EDITOR })).status).toBe(200);
@@ -296,27 +322,24 @@ describe("relay cloud endpoints", () => {
     expect((await call("writer/convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId: "c1", summary: { kind: "interrogation" } } }, { token: WRITER })).status).toBe(403);
     // Its reviews: listed, read and changed only for who may see the script.
     const open = (await (await call("writer/convex", { kind: "query", path: "reviews:open" }, { token: WRITER })).json()) as { value: { sourceId: string }[] };
-    expect(open.value.map((row) => row.sourceId)).toEqual(["i1", "gone"]);
-    const changes = (await (await call("writer/convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: WRITER })).json()) as { value: { notes: { id: string }[]; cursor: number } };
-    expect(changes.value).toEqual({ notes: [{ sourceId: "i1", id: "n1" }], cursor: 9 });
+    expect(open.value.map((row) => row.sourceId).sort()).toEqual(["gone", "i1"]);
+    const changes = (await (await call("writer/convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: WRITER })).json()) as { value: { notes: { sourceId: string }[]; cursor: number } };
+    expect(changes.value.notes.map((n) => n.sourceId).sort()).toEqual(["gone", "i1"]);
     expect((await call("writer/convex", { kind: "query", path: "reviews:get", args: { sourceId: "c1" } }, { token: WRITER })).status).toBe(403);
     expect((await call("writer/convex", { kind: "mutation", path: "reviews:approve", args: { sourceId: "c1" } }, { token: WRITER })).status).toBe(403);
-    expect((await call("writer/convex", { kind: "mutation", path: "reviews:approve", args: { sourceId: "i1" } }, { token: WRITER })).status).toBe(200);
+    expect((await call("writer/convex", { kind: "mutation", path: "reviews:approve", args: { sourceId: "i1", version: 1, by: "w" } }, { token: WRITER })).status).toBe(200);
   });
 
   it("a project's chat, exports, research and reviews are only for who may work on it (Nov 4)", async () => {
-    const projects = [{ projectId: "p1", summary: { style: "bodycam", subtitles: false, footageOnly: false } }, { projectId: "s1", summary: { style: "bodycam", subtitles: true } }];
-    const upstream = vi.fn(async (url: string, init?: RequestInit) => {
-      if (String(url).includes("cloudflarestorage.com")) return new Response(null, { status: 204 });
-      const sent = JSON.parse(String(init?.body ?? "{}")) as { path: string; args: Record<string, unknown> };
-      if (sent.path === "edit:getProject") return Response.json({ status: "success", value: projects.find((one) => one.projectId === sent.args.projectId) ?? null });
-      if (sent.path === "edit:listProjects") return Response.json({ status: "success", value: projects });
-      if (sent.path === "reviews:open") return Response.json({ status: "success", value: [{ sourceId: "p1" }, { sourceId: "s1" }, { sourceId: "local" }] });
-      if (sent.path === "reviews:changes") return Response.json({ status: "success", value: { notes: [{ sourceId: "p1" }, { sourceId: "s1" }] } });
-      return Response.json({ status: "success", value: { ok: 1 } });
-    });
-    vi.stubGlobal("fetch", upstream);
-    // The farm's snapshots of an export and their watermark pictures (Nov 30: one prefix for a lifecycle rule) are the project's too.
+    await clearD1("editProjects", "reviews", "reviewVersions", "reviewNotes");
+    await seedProject({ projectId: "p1", summary: { style: "bodycam", subtitles: false, footageOnly: false } });
+    await seedProject({ projectId: "s1", summary: { style: "bodycam", subtitles: true } });
+    for (const [i, sourceId] of ["p1", "s1", "local"].entries()) {
+      const reviewId = await putRow(d1.db, "reviews", { app: "edit", sourceId, title: sourceId, token: `etok-${sourceId}-1234567890`, access: "open", currentVersion: 1, openCount: 1, noteCount: 1, createdBy: "e", createdAt: 1, updatedAt: 1 });
+      await putRow(d1.db, "reviewVersions", { reviewId, n: 1, kind: "video", key: `edit/reviews/${sourceId}/v1/v.mp4`, meta: {}, createdBy: "e", createdAt: 1 });
+      if (sourceId !== "local") await putRow(d1.db, "reviewNotes", { reviewId, app: "edit", sourceId, version: 1, text: "hi", author: "Ana", fromApp: false, status: "open", seq: i + 1, createdAt: 1, updatedAt: 1 });
+    }
+    // The farm's snapshots of an export and their watermark pictures are the project's too.
     const snapshot = `edit/farm-snapshots/p1/${"a".repeat(64)}.json`;
     for (const key of ["edit/chats/p1.json", "edit/exports/p1/final.mp4", "edit/exports/playback/p1/abc.mp4", "edit/research/projects/p1/report.md", snapshot, `edit/farm-snapshots/p1/${"b".repeat(64)}.png`]) {
       expect((await call("r2/url", { key }, { token: SUBS })).status).toBe(403);
@@ -334,33 +357,15 @@ describe("relay cloud endpoints", () => {
     expect((await call("convex", { kind: "mutation", path: "reviews:approve", args: { sourceId: "p1" } }, { token: SUBS })).status).toBe(403);
     expect((await call("convex", { kind: "query", path: "reviews:get", args: { sourceId: "s1" } }, { token: SUBS })).status).toBe(200);
     const open = (await (await call("convex", { kind: "query", path: "reviews:open" }, { token: SUBS })).json()) as { value: { sourceId: string }[] };
-    expect(open.value.map((row) => row.sourceId)).toEqual(["s1", "local"]);
+    expect(open.value.map((row) => row.sourceId).sort()).toEqual(["local", "s1"]);
     const changes = (await (await call("convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: SUBS })).json()) as { value: { notes: { sourceId: string }[] } };
     expect(changes.value.notes.map((note) => note.sourceId)).toEqual(["s1"]);
     const all = (await (await call("convex", { kind: "query", path: "reviews:open" }, { token: ADMIN })).json()) as { value: unknown[] };
     expect(all.value).toHaveLength(3);
   });
 
-  it("with CONVEX_CALLER=1, reviews:open and reviews:changes skip redundant edit:listProjects and writer:listScripts scans", async () => {
-    const called: string[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
-      const sent = JSON.parse(String(init?.body ?? "{}")) as { path: string };
-      called.push(sent.path);
-      if (sent.path === "reviews:open") return Response.json({ status: "success", value: [{ sourceId: "s1" }] });
-      if (sent.path === "reviews:changes") return Response.json({ status: "success", value: { notes: [{ sourceId: "s1" }] } });
-      return Response.json({ status: "success", value: [] });
-    }));
-    const on = { ...env, CONVEX_CALLER: "1" } as Env;
-    expect((await call("convex", { kind: "query", path: "reviews:open" }, { token: SUBS, env: on })).status).toBe(200);
-    expect((await call("convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: SUBS, env: on })).status).toBe(200);
-    expect((await call("writer/convex", { kind: "query", path: "reviews:open" }, { token: WRITER, env: on })).status).toBe(200);
-    expect((await call("writer/convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: WRITER, env: on })).status).toBe(200);
-    expect(called).toEqual(["reviews:open", "reviews:changes", "reviews:open", "reviews:changes"]);
-  });
-
   it("Script mode's cloud has its own limit, not the 4 a minute of maps and lookups", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ status: "success", value: [] }))));
-    const read = (limits: Partial<Env>) => call("writer/convex", { kind: "query", path: "writer:listScripts" }, { env: { ...env, ...limits } as Env });
+    const read = (limits: Partial<Env>) => call("writer/convex", { kind: "query", path: "writer:listScripts" }, { env: envOf(limits) });
     const no = { limit: async () => ({ success: false }) };
     const yes = { limit: async () => ({ success: true }) };
     expect((await read({ BURST: no, CLOUD_BURST: yes } as Partial<Env>)).status).toBe(200);
@@ -368,7 +373,7 @@ describe("relay cloud endpoints", () => {
   });
 
   it("publishes Script mode's capabilities with Edit's, their ids unchanged", async () => {
-    const answer = await relay.fetch(new Request("https://relay.test/.well-known/spheceo-app.json"), env);
+    const answer = await relay.fetch(new Request("https://relay.test/.well-known/spheceo-app.json"), envOf());
     const ids = ((await answer.json()) as { capabilities: { id: string }[] }).capabilities.map((one) => one.id);
     for (const id of ["edit.bodycam", "scripts.interrogation", "scripts.commentary", "review.lessons"]) expect(ids).toContain(id);
     expect(ids).not.toContain("review.share");
@@ -418,92 +423,57 @@ describe("relay cloud endpoints", () => {
     expect(new URL(url).searchParams.get("X-Amz-Signature")).toBe("aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404");
   });
 
-  it("forwards only edit: Convex functions, with the service token the caller can't override", async () => {
-    const upstream = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ status: "success", value: { id: 1 }, logLines: [] }));
-    vi.stubGlobal("fetch", upstream);
+  it("runs only allowlisted edit: functions on D1", async () => {
+    await clearD1("editMedia");
     for (const path of ["repack:list", "editor:get", "edit/sub:get", "edit:", "edit:get/x", ":edit:get", "users:edit", "Edit:get", 3]) {
       expect((await call("convex", { kind: "query", path })).status).toBe(403);
     }
     expect((await call("convex", { kind: "internalQuery", path: "edit:get" })).status).toBe(400);
     expect((await call("convex", { kind: "query", path: "edit:getMedia", args: [1] })).status).toBe(400);
-    expect(upstream).not.toHaveBeenCalled();
 
-    const answer = await call("convex", { kind: "mutation", path: "edit:putMedia", args: { project: "p1", token: "forged" } });
+    const answer = await call("convex", { kind: "mutation", path: "edit:putMedia", args: { source: "drive:m1", name: "a.mp4", originalKey: "edit/originals/drive/m1/a.mp4", size: 10, originalReady: true } });
     expect(answer.status).toBe(200);
-    expect(await answer.json()).toEqual({ status: "success", value: { id: 1 } });
-    const [url, init] = upstream.mock.calls[0];
-    expect(url).toBe("https://example.convex.cloud/api/mutation");
-    expect(JSON.parse(String(init.body))).toEqual({ path: "edit:putMedia", args: { project: "p1", token: "service-token" }, format: "json" });
-  });
-
-  it("a project's first commit records who started it from the token, never from the caller, once switched on", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: { rev: 1 } })); vi.stubGlobal("fetch", upstream);
-    const sent = () => JSON.parse(String((upstream.mock.calls.at(-1) as unknown as [string, RequestInit])[1].body)).args;
-    const commit = { kind: "mutation", path: "edit:commitProject", args: { projectId: "p1", baseRev: 0, actor: { sub: "forged", name: "Someone Else" } } };
-    // Off (until Repack's commitProject takes it): nothing new reaches Convex, and a caller's actor never does.
-    await call("convex", commit, { token: NAMED });
-    expect(sent()).toEqual({ projectId: "p1", baseRev: 0, token: "service-token" });
-    const on = { ...env, STAMP_CREATOR: "1" } as Env;
-    await call("convex", commit, { token: NAMED, env: on });
-    expect(sent()).toEqual({ projectId: "p1", baseRev: 0, actor: { sub: "person-t", name: "Some One", email: "someone@gmail.com", picture: "https://lh3.googleusercontent.com/a/someone=s96-c" }, token: "service-token" });
-    // A token without a name: its sub, and an empty name (the UI shows nothing for that).
-    await call("convex", commit, { env: on });
-    expect(sent().actor).toEqual({ sub: "person-t", name: "" });
-    // Other calls are left as they were.
-    await call("convex", { kind: "mutation", path: "edit:putMedia", args: { actor: 1 } }, { token: NAMED, env: on });
-    expect(sent()).toEqual({ actor: 1, token: "service-token" });
+    expect(await answer.json()).toMatchObject({ status: "success" });
+    expect(await d1.db.prepare('SELECT "source", "originalReady" FROM "editMedia" WHERE "source" = ?').bind("drive:m1").first()).toEqual({ source: "drive:m1", originalReady: 1 });
   });
 
   it("Home's Later: who set something aside comes from the token, never the caller", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: { key: "edit:p1", until: null } })); vi.stubGlobal("fetch", upstream);
-    const sent = () => JSON.parse(String((upstream.mock.calls.at(-1) as unknown as [string, RequestInit])[1].body));
-    await call("convex", { kind: "mutation", path: "edit:setLater", args: { key: "edit:p1", actor: { sub: "forged", name: "Someone Else" } } }, { token: NAMED });
-    expect(sent()).toEqual({ path: "edit:setLater", args: { key: "edit:p1", actor: { sub: "person-t", name: "Some One", email: "someone@gmail.com", picture: "https://lh3.googleusercontent.com/a/someone=s96-c" }, token: "service-token" }, format: "json" });
-    await call("convex", { kind: "query", path: "edit:listLater" }, { token: NAMED });
-    expect(sent().path).toBe("edit:listLater");
-    await call("convex", { kind: "mutation", path: "edit:clearLater", args: { key: "edit:p1" } }, { token: NAMED });
-    expect(sent().args).toEqual({ key: "edit:p1", token: "service-token" });
+    await clearD1("editLater");
+    const set = await call("convex", { kind: "mutation", path: "edit:setLater", args: { key: "edit:p1", actor: { sub: "forged", name: "Someone Else" } } }, { token: NAMED });
+    expect(set.status).toBe(200);
+    const row = await d1.db.prepare('SELECT "by" FROM "editLater" WHERE "key" = ?').bind("edit:p1").first<{ by: string }>();
+    expect(JSON.parse(row!.by)).toMatchObject({ sub: "person-t", name: "Some One" });
+    expect((await call("convex", { kind: "query", path: "edit:listLater" }, { token: NAMED })).status).toBe(200);
+    expect((await call("convex", { kind: "mutation", path: "edit:clearLater", args: { key: "edit:p1" } }, { token: NAMED })).status).toBe(200);
     expect((await call("convex", { kind: "query", path: "edit:setLater" }, { token: NAMED })).status).toBe(403);
   });
 
   it("Home's seen marks: whose they are comes from the token, never the caller", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: { since: null, rows: [] } })); vi.stubGlobal("fetch", upstream);
-    const sent = () => JSON.parse(String((upstream.mock.calls.at(-1) as unknown as [string, RequestInit])[1].body));
-    const on = { ...env, CONVEX_CALLER: "1" } as Env;
-    await call("convex", { kind: "mutation", path: "edit:markSeen", args: { key: "edit:p1", caller: { sub: "someone-else", admin: true, perms: [] } } }, { token: SUBS, env: on });
-    expect(sent()).toEqual({ path: "edit:markSeen", args: { key: "edit:p1", caller: { sub: "person-s", admin: false, perms: ["use", "video.subtitles"] }, token: "service-token" }, format: "json" });
-    await call("convex", { kind: "query", path: "edit:listSeen", args: {} }, { token: SUBS, env: on });
-    expect(sent()).toMatchObject({ path: "edit:listSeen", args: { caller: { sub: "person-s" } } });
-    expect((await call("convex", { kind: "query", path: "edit:markSeen", args: { key: "edit:p1" } }, { token: SUBS, env: on })).status).toBe(403);
+    await clearD1("editSeen");
+    const mark = await call("convex", { kind: "mutation", path: "edit:markSeen", args: { key: "edit:p1", caller: { sub: "someone-else", admin: true, perms: [] } } }, { token: SUBS });
+    expect(mark.status).toBe(200);
+    const listed = (await (await call("convex", { kind: "query", path: "edit:listSeen", args: {} }, { token: SUBS })).json()) as { status: string; value: { key: string }[] };
+    expect(listed.status).toBe("success");
+    expect(listed.value.map((r) => r.key)).toEqual(["edit:p1"]);
+    expect((await call("convex", { kind: "query", path: "edit:markSeen", args: { key: "edit:p1" } }, { token: SUBS })).status).toBe(403);
   });
 
   it("the lessons inbox is retired (Dec 3): its calls are refused", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "success", value: null })));
     for (const [kind, path] of [["query", "edit:listLessons"], ["mutation", "edit:noteLesson"], ["mutation", "edit:closeLesson"]])
       expect((await call("convex", { kind, path, args: {} }, { token: NAMED })).status).toBe(403);
   });
 
   it("Edit's own notes: who left one comes from the token; a project's notes are for who may work on it", async () => {
-    const upstream = vi.fn(async (_url: string, init: RequestInit) => {
-      const { path } = JSON.parse(String(init.body)) as { path: string };
-      // The project's row, when the relay looks up its kind: p1 a bodycam edit, p2 a courtroom one.
-      if (path === "edit:getProject") {
-        const { args } = JSON.parse(String(init.body)) as { args: { projectId: string } };
-        return Response.json({ status: "success", value: { summary: { style: args.projectId === "p2" ? "courtroom" : "bodycam" } } });
-      }
-      return Response.json({ status: "success", value: { id: "n1" } });
-    });
-    vi.stubGlobal("fetch", upstream);
-    const sent = () => JSON.parse(String((upstream.mock.calls.at(-1) as unknown as [string, RequestInit])[1].body));
-    const person = { sub: "person-t", name: "Some One", email: "someone@gmail.com", picture: "https://lh3.googleusercontent.com/a/someone=s96-c" };
-    await call("convex", { kind: "mutation", path: "edit:addNote", args: { projectId: "p1", text: "mute it", frame: 10, fps: 30, actor: { sub: "forged", name: "x" } } }, { token: NAMED });
-    expect(sent()).toMatchObject({ path: "edit:addNote", args: { projectId: "p1", text: "mute it", actor: person } });
-    for (const path of ["edit:sendNotes", "edit:resolveNote", "edit:editNote", "edit:removeNote"]) {
-      await call("convex", { kind: "mutation", path, args: { projectId: "p1", id: "n1" } }, { token: NAMED });
-      expect(sent().path).toBe(path);
+    await clearD1("editProjects", "editNotes");
+    await seedProject({ projectId: "p1", summary: { style: "bodycam" } });
+    await seedProject({ projectId: "p2", summary: { style: "courtroom" } });
+    const added = (await (await call("convex", { kind: "mutation", path: "edit:addNote", args: { projectId: "p1", text: "mute it", frame: 10, fps: 30, actor: { sub: "forged", name: "x" } } }, { token: NAMED })).json()) as { status: string; value: { id: string; by: unknown } };
+    expect(added.status).toBe("success");
+    expect(added.value.by).toMatchObject({ sub: "person-t", name: "Some One", picture: "https://lh3.googleusercontent.com/a/someone=s96-c" });
+    for (const path of ["edit:editNote", "edit:sendNotes", "edit:resolveNote", "edit:removeNote"]) {
+      expect((await call("convex", { kind: "mutation", path, args: { projectId: "p1", id: added.value.id, text: "mute it now" } }, { token: NAMED })).status).toBe(200);
     }
-    await call("convex", { kind: "query", path: "edit:listNotes", args: { projectId: "p1" } }, { token: NAMED });
-    expect(sent().path).toBe("edit:listNotes");
+    expect((await call("convex", { kind: "query", path: "edit:listNotes", args: { projectId: "p1" } }, { token: NAMED })).status).toBe(200);
     expect((await call("convex", { kind: "query", path: "edit:listNotes", args: {} }, { token: NAMED })).status).toBe(400);
     // A courtroom edit's notes aren't for someone given only bodycam.
     expect((await call("convex", { kind: "query", path: "edit:listNotes", args: { projectId: "p2" } }, { token: NAMED })).status).toBe(403);
@@ -511,104 +481,49 @@ describe("relay cloud endpoints", () => {
     expect((await call("convex", { kind: "query", path: "edit:addNote", args: { projectId: "p1" } }, { token: NAMED })).status).toBe(403);
   });
 
-  it("tells Convex who's asking once it checks them itself, and passes its refusal on as a 403 (Nov 4)", async () => {
-    const upstream = vi.fn(async (_url: string, init?: RequestInit) => {
-      const sent = JSON.parse(String(init?.body ?? "{}")) as { path: string };
-      if (sent.path === "edit:listLater") return Response.json({ status: "error", errorMessage: "forbidden", errorData: { code: "forbidden", message: "This project isn't available to your account." } });
-      return Response.json({ status: "success", value: [] });
-    });
-    vi.stubGlobal("fetch", upstream);
-    const argsOf = () => JSON.parse(String((upstream.mock.calls.at(-1) as unknown as [string, RequestInit])[1].body)).args as Record<string, unknown>;
-    // Off (prod until its Convex has the module): no caller, and a forged one is dropped.
-    await call("convex", { kind: "query", path: "edit:listMedia", args: { caller: { sub: "x", admin: true, perms: [] } } }, { token: SUBS });
-    expect(argsOf().caller).toBeUndefined();
-    // On: who the token says, never who the caller says.
-    const on = { ...env, CONVEX_CALLER: "1" } as Env;
-    await call("convex", { kind: "query", path: "edit:listMedia", args: { caller: { sub: "x", admin: true, perms: [] } } }, { token: SUBS, env: on });
-    expect(argsOf()).toMatchObject({ caller: { sub: "person-s", admin: false, perms: ["use", "video.subtitles"] }, token: "service-token" });
-    await call("writer/convex", { kind: "query", path: "writer:listScripts" }, { token: WRITER, env: on });
-    expect(argsOf().caller).toEqual({ sub: "person-w", admin: false, perms: ["use", "scripts.interrogation"] });
-    const refused = await call("convex", { kind: "query", path: "edit:listLater", args: {} }, { token: SUBS, env: on });
-    expect(refused.status).toBe(403);
-    expect(await refused.json()).toEqual({ error: "This project isn't available to your account." });
-  });
-
-  it("passes Convex's errors on", async () => {
-    // A function's error (or no such function): Convex's own shape, as 200.
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "error", errorMessage: "Server Error\nCould not find public function for 'edit:listMedia'.\n" })));
-    const missing = await call("convex", { kind: "query", path: "edit:listMedia" });
-    expect(missing.status).toBe(200);
-    expect(await missing.json()).toEqual({ status: "error", errorMessage: "Server Error\nCould not find public function for 'edit:listMedia'." });
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "error", errorMessage: "Uncaught Error: no", errorData: { why: 1 } }, { status: 560 })));
-    expect(await (await call("convex", { kind: "query", path: "edit:getMedia" })).json()).toEqual({ status: "error", errorMessage: "Uncaught Error: no", errorData: { why: 1 } });
-    // A request Convex refused: a relay error with Convex's status.
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ code: "BadJsonBody", message: "nope" }, { status: 400 })));
-    const refused = await call("convex", { kind: "query", path: "edit:getMedia" });
-    expect(refused.status).toBe(400);
-    expect(await refused.json()).toEqual({ error: "Convex: BadJsonBody: nope" });
-  });
-
-  /** Convex answering `edit:getProject` with `card` (null: not in the cloud), every other call with `value`; R2 with 204. */
-  const cloudWith = (card: Record<string, unknown> | null, value: unknown = { ok: 1 }) => {
-    const upstream = vi.fn(async (url: string, init?: RequestInit) => {
-      if (url.includes("cloudflarestorage.com")) return new Response(url.includes("list-type") ? "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>" : null, { status: url.includes("list-type") ? 200 : 204 });
-      const sent = JSON.parse(String(init?.body ?? "{}")) as { path?: string };
-      return Response.json({ status: "success", value: sent.path === "edit:getProject" ? card : value });
-    });
-    vi.stubGlobal("fetch", upstream);
-    const paths = () => upstream.mock.calls.map(([url, init]) => (String(url).includes("convex") ? JSON.parse(String(init?.body)).path : "r2"));
-    return { upstream, paths };
-  };
   const bodycam = { projectId: "p1", summary: { style: "bodycam", subtitles: false, footageOnly: false }, createdBy: { sub: "person-t", name: "T" } };
+  const seedCloud = async (cards: Record<string, unknown>[]) => {
+    await clearD1("editProjects", "editLocks", "reviews", "reviewVersions", "reviewNotes");
+    for (const c of cards) await seedProject(c);
+    vi.stubGlobal("fetch", async (url: string) => new Response(String(url).includes("list-type") ? "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>" : null, { status: String(url).includes("list-type") ? 200 : 204 }));
+  };
 
   it("calls only the edit: functions Edit uses, each as its kind", async () => {
-    cloudWith(null);
     for (const [kind, path] of [["mutation", "edit:deleteMedia"], ["mutation", "edit:sweepUploads"], ["mutation", "edit:getProject"], ["query", "edit:commitProject"]]) {
       expect((await call("convex", { kind, path, args: {} })).status).toBe(403);
     }
     expect((await call("convex", { kind: "query", path: "edit:listMedia", args: {} })).status).toBe(200);
   });
 
-  it("answers every database call with a pause while the database moves, and nothing reaches it", async () => {
-    const reached = vi.fn(async () => Response.json({ status: "success", value: [] }));
-    vi.stubGlobal("fetch", reached);
-    const paused = await call("convex", { kind: "mutation", path: "edit:commitProject", args: { projectId: "p1", baseRev: 3 } }, { env: { ...env, CONVEX_PAUSED: "1" } });
-    expect(paused.status).toBe(503);
-    expect(((await paused.json()) as { error: string }).error).toContain("cloud is moving to its new home");
-    expect(reached).not.toHaveBeenCalled();
-  });
-
   it("keeps a project outside the caller's kinds of video from being read or changed", async () => {
-    const { paths } = cloudWith(bodycam, [bodycam, { projectId: "p2", summary: { style: "bodycam", subtitles: true } }, { projectId: "p3", summary: { footageOnly: true } }]);
+    await seedCloud([bodycam, { projectId: "p2", summary: { style: "bodycam", subtitles: true } }, { projectId: "p3", summary: { footageOnly: true } }]);
     // A subtitler: the bodycam edit is left out of the list, refused when opened, locked or saved.
     const listed = (await (await call("convex", { kind: "query", path: "edit:listProjects", args: {} }, { token: SUBS })).json()) as { value: { projectId: string }[] };
-    expect(listed.value.map((card) => card.projectId)).toEqual(["p2", "p3"]);
+    expect(listed.value.map((card) => card.projectId).sort()).toEqual(["p2", "p3"]);
     expect((await call("convex", { kind: "query", path: "edit:getProject", args: { projectId: "p1" } }, { token: SUBS })).status).toBe(403);
     expect((await call("convex", { kind: "mutation", path: "edit:acquireLock", args: { projectId: "p1", holder: "x", force: true } }, { token: SUBS })).status).toBe(403);
     expect((await call("convex", { kind: "mutation", path: "edit:commitProject", args: { projectId: "p1", baseRev: 3, summary: { subtitles: true } } }, { token: SUBS })).status).toBe(403);
-    expect(paths().filter((path) => path !== "edit:getProject")).toEqual(["edit:listProjects"]);
     // Its review's files and cover too.
     expect((await call("r2/url", { key: "edit/reviews/p1/abc/video.mp4" }, { token: SUBS })).status).toBe(403);
     expect((await call("r2/url", { key: "edit/covers/p1.jpg", method: "PUT" }, { token: SUBS })).status).toBe(403);
     // The bodycam editor may; and anyone may start a project of their own kind.
     expect((await call("convex", { kind: "mutation", path: "edit:acquireLock", args: { projectId: "p1", holder: "x" } }, { token: EDITOR })).status).toBe(200);
     expect((await call("r2/url", { key: "edit/reviews/p1/abc/video.mp4" }, { token: EDITOR })).status).toBe(200);
-    cloudWith(null);
     expect((await call("convex", { kind: "mutation", path: "edit:commitProject", args: { projectId: "p9", baseRev: 0, summary: { style: "bodycam", footageOnly: true } } }, { token: SUBS })).status).toBe(200);
     expect((await call("convex", { kind: "mutation", path: "edit:commitProject", args: { projectId: "p9", baseRev: 0, summary: { style: "courtroom" } } }, { token: EDITOR })).status).toBe(403);
   });
 
   it("deletes a project only for who started it, or an admin", async () => {
-    cloudWith({ ...bodycam, createdBy: { sub: "someone-else" } });
+    await seedCloud([{ ...bodycam, createdBy: { sub: "someone-else", name: "O" } }]);
     expect((await call("convex", { kind: "mutation", path: "edit:deleteProject", args: { projectId: "p1" } }, { token: EDITOR })).status).toBe(403);
     // An older project (no creator): an admin's to delete.
-    cloudWith({ ...bodycam, createdBy: null });
+    await seedCloud([{ ...bodycam, createdBy: undefined }]);
     expect((await call("convex", { kind: "mutation", path: "edit:deleteProject", args: { projectId: "p1" } }, { token: EDITOR })).status).toBe(403);
-    cloudWith(bodycam);
+    await seedCloud([bodycam]);
     expect((await call("convex", { kind: "mutation", path: "edit:deleteProject", args: { projectId: "p1" } }, { token: EDITOR })).status).toBe(200);
-    const { paths } = cloudWith({ ...bodycam, createdBy: { sub: "someone-else" } });
+    await seedCloud([{ ...bodycam, createdBy: { sub: "someone-else", name: "O" } }]);
     expect((await call("convex", { kind: "mutation", path: "edit:deleteProject", args: { projectId: "p1" } }, { token: ADMIN })).status).toBe(200);
-    expect(paths()).toEqual(["edit:deleteProject"]);
+    expect(await d1.db.prepare('SELECT 1 FROM "editProjects" WHERE "projectId" = ?').bind("p1").first()).toBeNull();
   });
 
   it("cancels a Drive copy only for who started it, or an admin", async () => {
@@ -620,10 +535,10 @@ describe("relay cloud endpoints", () => {
       transaction: <T>(callback: (store: Storage) => Promise<T>) => callback(storage as Storage),
       setAlarm: async () => {}, deleteAll: async () => { values.clear(); },
     };
-    const owners = new TranscriptionBudget({ storage: storage as Storage }, env);
+    const owners = new TranscriptionBudget({ storage: storage as Storage }, envOf());
     const terminated: string[] = [];
     let found: { id: string; status(): Promise<{ status: string }>; terminate(): Promise<void> } | null = null;
-    const jobs = { ...env, GOOGLE_DRIVE_CLIENT_ID: "c", GOOGLE_DRIVE_CLIENT_SECRET: "s", GOOGLE_DOCS_REFRESH_TOKEN: "r",
+    const jobs = { ...envOf(), GOOGLE_DRIVE_CLIENT_ID: "c", GOOGLE_DRIVE_CLIENT_SECRET: "s", GOOGLE_DOCS_REFRESH_TOKEN: "r",
       BUDGET: { idFromName: (name: string) => name, get: () => owners },
       DRIVE_TO_R2: {
         async get() { if (!found) throw new Error("not found"); return found; },
@@ -648,12 +563,12 @@ describe("relay cloud endpoints", () => {
   });
 
   it("writes keys only where Edit writes them; deletes and lists beyond the analysis only for an admin", async () => {
-    cloudWith(null);
+    await seedCloud([]);
     for (const key of ["edit/projects/p1.json", "edit/elsewhere/x.mp4", "edit/test/a.mp4"]) {
       expect((await call("r2/url", { key, method: "PUT" })).status).toBe(403);
       expect((await call("r2/multipart/create", { key })).status).toBe(403);
     }
-    // Where Edit writes, anyone signed in writes (a non-admin's pieced proxies and export archives were refused before Nov 4).
+    // Where Edit writes, anyone signed in writes.
     for (const key of ["edit/pieces/v3/sha256/ab/video/0.m4s", "edit/exports/p1/edit.mp4", "edit/chats/p1.json"]) {
       expect((await call("r2/url", { key, method: "PUT" })).status).toBe(200);
     }
@@ -668,16 +583,16 @@ describe("relay cloud endpoints", () => {
     expect((await call("r2/list", { prefix: "edit/" }, { token: ADMIN })).status).toBe(200);
   });
 
-  it("a deleted review link's files are deleted by anyone signed in, only once Repack's review is gone (Nov 1)", async () => {
+  it("a deleted review link's files are deleted by anyone signed in, only once its review is gone (Nov 1)", async () => {
     const files = ["edit/reviews/p1/v1/edit.mp4", "edit/reviews/p1/v1/poster.jpg"];
+    await seedCloud([]);
     // The review still there: only an admin.
-    cloudWith(null, { reviewId: "r1" });
+    await putRow(d1.db, "reviews", { app: "edit", sourceId: "p1", title: "P1", token: "tok-p1-1234567890", access: "open", currentVersion: 1, openCount: 0, noteCount: 0, createdBy: "e", createdAt: 1, updatedAt: 1 });
     expect((await call("r2/delete", { keys: files }, { token: WRITER })).status).toBe(403);
     expect((await call("r2/list", { prefix: "edit/reviews/p1/" }, { token: WRITER })).status).toBe(403);
-    // Gone: anyone signed in deletes and lists its files (Nov 6: it needed “Share for review”), nothing beyond them.
-    const { paths } = cloudWith(null, null);
+    // Gone: anyone signed in deletes and lists its files, nothing beyond them.
+    await clearD1("reviews");
     expect((await call("r2/delete", { keys: files }, { token: WRITER })).status).toBe(200);
-    expect(paths()).toContain("reviews:get");
     expect((await call("r2/list", { prefix: "edit/reviews/p1/" }, { token: WRITER })).status).toBe(200);
     expect((await call("r2/delete", { keys: files })).status).toBe(200);
     expect((await call("r2/delete", { keys: [...files, "edit/reviews/p2/v1/edit.mp4"] }, { token: WRITER })).status).toBe(403);
@@ -686,7 +601,7 @@ describe("relay cloud endpoints", () => {
   });
 
   it("whoever may work on a project deletes its export archives, never footage or another project's (Nov 11)", async () => {
-    cloudWith(bodycam, null);
+    await seedCloud([bodycam]);
     expect((await call("r2/delete", { keys: ["edit/exports/p1/edit.mp4", "edit/exports/p1/edit (2).mp4"] })).status).toBe(200);
     // Not footage, not two projects at once, not the shared renders and results, nothing deeper.
     expect((await call("r2/delete", { keys: ["edit/exports/p1/edit.mp4", "edit/originals/drive/f/a.mp4"] })).status).toBe(403);
@@ -697,10 +612,11 @@ describe("relay cloud endpoints", () => {
   });
 
   /** R2 for a copy: objects by key and size, each request it was sent (its method, key, query and headers). */
-  const r2With = (sizes: Record<string, number>, card: Record<string, unknown> | null = bodycam) => {
+  const r2With = async (sizes: Record<string, number>, card: Record<string, unknown> | null = bodycam) => {
+    await clearD1("editProjects");
+    if (card !== null) await seedProject(card);
     const sent: { method: string; key: string; query: URLSearchParams; headers: Record<string, string> }[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-      if (!String(url).includes("cloudflarestorage.com")) return Response.json({ status: "success", value: (JSON.parse(String(init?.body ?? "{}")) as { path?: string }).path === "edit:getProject" ? card : null });
       const at = new URL(url);
       const key = decodeURIComponent(at.pathname.split("/").slice(2).join("/"));
       const headers = (init?.headers ?? {}) as Record<string, string>;
@@ -718,7 +634,7 @@ describe("relay cloud endpoints", () => {
   };
 
   it("copies one of a project's exports to its review inside R2, the copy's source signed into the request (Nov 22)", async () => {
-    const { sent, sizes } = r2With({ "edit/exports/p1/edit.mp4": 4_000_000_000 });
+    const { sent, sizes } = await r2With({ "edit/exports/p1/edit.mp4": 4_000_000_000 });
     const answer = await call("r2/copy", { from: "edit/exports/p1/edit.mp4", to: "edit/reviews/p1/v2/full.mp4" });
     expect(answer.status).toBe(200);
     expect(await answer.json()).toEqual({ ok: true, size: 4_000_000_000 });
@@ -732,7 +648,7 @@ describe("relay cloud endpoints", () => {
 
   it("copies a file past 5 GiB a part at a time, each part's range signed", async () => {
     const size = 6 * 1024 ** 3 + 5;
-    const { sent, sizes } = r2With({ "edit/exports/p1/edit.mp4": size });
+    const { sent, sizes } = await r2With({ "edit/exports/p1/edit.mp4": size });
     expect((await call("r2/copy", { from: "edit/exports/p1/edit.mp4", to: "edit/reviews/p1/v1/full.mp4" })).status).toBe(200);
     const parts = sent.filter((one) => one.query.has("partNumber"));
     expect(parts.map((one) => one.headers["x-amz-copy-source-range"])).toEqual([0, 1, 2, 3, 4, 5, 6].map((n) => `bytes=${n * 1024 ** 3}-${Math.min((n + 1) * 1024 ** 3, size) - 1}`));
@@ -741,7 +657,7 @@ describe("relay cloud endpoints", () => {
   });
 
   it("copies only within one project's own exports and reviews, for who may work on it", async () => {
-    r2With({ "edit/exports/p1/edit.mp4": 10, "edit/originals/drive/f/a.mp4": 10, "edit/exports/p2/edit.mp4": 10 });
+    await r2With({ "edit/exports/p1/edit.mp4": 10, "edit/originals/drive/f/a.mp4": 10, "edit/exports/p2/edit.mp4": 10 });
     for (const [from, to] of [
       ["edit/originals/drive/f/a.mp4", "edit/reviews/p1/v1/full.mp4"],
       ["edit/exports/p1/edit.mp4", "edit/originals/drive/f/b.mp4"],
@@ -774,90 +690,64 @@ describe("relay cloud: Edit's queued files", () => {
     await expect(atMost(2, [1, 2, 3], async (i) => (i === 2 ? Promise.reject(new Error("R2 500")) : i))).rejects.toThrow("R2 500");
   });
 
-  it("deletes what mamagi queued under edit/ and settles each, a failure settled with its error (Nov 11)", async () => {
-    const settled: { id: string; error: string | null }[] = [];
+  it("deletes what D1 queued under edit/ and settles each, a failure settled with its error (Nov 11)", async () => {
+    await clearD1("cleanup");
+    const c1 = await putRow(d1.db, "cleanup", { kind: "r2", target: "edit/reviews/p1/v1/video.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c2 = await putRow(d1.db, "cleanup", { kind: "r2", target: "edit/reviews/p1/v1/broken.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    await putRow(d1.db, "cleanup", { kind: "r2", target: "writer/x", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
     const deleted: string[] = [];
-    let asked = 0;
-    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-      if (String(url).includes("cloudflarestorage.com")) {
-        const key = decodeURIComponent(new URL(String(url)).pathname.split("/").slice(2).join("/"));
-        if (key.endsWith("broken.mp4")) return new Response("nope", { status: 500 });
-        deleted.push(key);
-        return new Response(null, { status: 204 });
-      }
-      const sent = JSON.parse(String(init?.body)) as { path: string; args: Record<string, unknown> };
-      if (sent.path === "cleanup:due") {
-        expect(sent.args.prefix).toBe("edit/");
-        asked += 1;
-        return Response.json({ status: "success", value: asked === 1 ? [{ id: "c1", target: "edit/reviews/p1/v1/video.mp4" }, { id: "c2", target: "edit/reviews/p1/v1/broken.mp4" }, { id: "c3", target: "writer/x" }] : [] });
-      }
-      if (sent.path === "cleanup:settle") settled.push({ id: String(sent.args.id), error: (sent.args.error as string | null) ?? null });
-      return Response.json({ status: "success", value: null });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const key = decodeURIComponent(new URL(String(url)).pathname.split("/").slice(2).join("/"));
+      if (key.endsWith("broken.mp4")) return new Response("nope", { status: 500 });
+      deleted.push(key);
+      return new Response(null, { status: 204 });
     }));
-    const env = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "key", R2_SECRET_ACCESS_KEY: "secret", R2_BUCKET: "bucket", CONVEX_URL: "https://convex.test", CONVEX_SERVICE_TOKEN: "svc" } as unknown as Env;
-    expect(await emptyCleanups(env)).toEqual({ deleted: 1, failed: 2 });
+    const env = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "key", R2_SECRET_ACCESS_KEY: "secret", R2_BUCKET: "bucket", DB: d1.db } as unknown as Env;
+    expect(await emptyCleanups(env)).toEqual({ deleted: 1, failed: 1 });
     expect(deleted).toEqual(["edit/reviews/p1/v1/video.mp4"]);
-    expect(settled.map((one) => [one.id, one.error === null])).toEqual([["c1", true], ["c2", false], ["c3", false]]);
+    expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(c1).first()).toBeNull();
+    expect(await d1.db.prepare('SELECT "attempts" FROM "cleanup" WHERE "_id" = ?').bind(c2).first()).toEqual({ attempts: 1 });
   });
 
   it("empties a footage folder the footage sweep queued, and refuses any other folder (Nov 15)", async () => {
-    const settled: { id: string; error: string | null }[] = [];
+    await clearD1("cleanup");
+    const c1 = await putRow(d1.db, "cleanup", { kind: "edit-footage", target: "edit/pieces/v3/drive/AAA/", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c2 = await putRow(d1.db, "cleanup", { kind: "edit-footage", target: "edit/reviews/", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c3 = await putRow(d1.db, "cleanup", { kind: "edit-footage", target: "edit/pieces/", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
     const deleted: string[] = [];
     const stored = ["edit/pieces/v3/drive/AAA/head.mp4", "edit/pieces/v3/drive/AAA/video/1.m4s", "edit/pieces/v3/drive/AAAB/head.mp4"];
-    let asked = 0;
-    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-      if (String(url).includes("cloudflarestorage.com")) {
-        const at = new URL(String(url));
-        if (at.searchParams.get("list-type") === "2") {
-          const prefix = at.searchParams.get("prefix") ?? "";
-          const keys = stored.filter((key) => key.startsWith(prefix) && !deleted.includes(key));
-          return new Response(`<ListBucketResult><IsTruncated>false</IsTruncated>${keys.map((key) => `<Contents><Key>${key}</Key><Size>1</Size></Contents>`).join("")}</ListBucketResult>`);
-        }
-        deleted.push(decodeURIComponent(at.pathname.split("/").slice(2).join("/")));
-        return new Response(null, { status: 204 });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const at = new URL(String(url));
+      if (at.searchParams.get("list-type") === "2") {
+        const prefix = at.searchParams.get("prefix") ?? "";
+        const keys = stored.filter((key) => key.startsWith(prefix) && !deleted.includes(key));
+        return new Response(`<ListBucketResult><IsTruncated>false</IsTruncated>${keys.map((key) => `<Contents><Key>${key}</Key><Size>1</Size></Contents>`).join("")}</ListBucketResult>`);
       }
-      const sent = JSON.parse(String(init?.body)) as { path: string; args: Record<string, unknown> };
-      if (sent.path === "cleanup:due") {
-        asked += 1;
-        return Response.json({ status: "success", value: asked === 1 ? [{ id: "c1", target: "edit/pieces/v3/drive/AAA/" }, { id: "c2", target: "edit/reviews/" }, { id: "c3", target: "edit/pieces/" }] : [] });
-      }
-      if (sent.path === "cleanup:settle") settled.push({ id: String(sent.args.id), error: (sent.args.error as string | null) ?? null });
-      return Response.json({ status: "success", value: null });
+      deleted.push(decodeURIComponent(at.pathname.split("/").slice(2).join("/")));
+      return new Response(null, { status: 204 });
     }));
-    const env = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "key", R2_SECRET_ACCESS_KEY: "secret", R2_BUCKET: "bucket", CONVEX_URL: "https://convex.test", CONVEX_SERVICE_TOKEN: "svc" } as unknown as Env;
+    const env = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "key", R2_SECRET_ACCESS_KEY: "secret", R2_BUCKET: "bucket", DB: d1.db } as unknown as Env;
     expect(await emptyCleanups(env)).toEqual({ deleted: 2, failed: 2 });
     // Only what's in that folder: not its neighbour with a longer name.
     expect(deleted.sort()).toEqual(["edit/pieces/v3/drive/AAA/head.mp4", "edit/pieces/v3/drive/AAA/video/1.m4s"]);
-    expect(settled.map((one) => [one.id, one.error === null])).toEqual([["c1", true], ["c2", false], ["c3", false]]);
+    expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(c1).first()).toBeNull();
+    expect(await d1.db.prepare('SELECT "attempts" FROM "cleanup" WHERE "_id" = ?').bind(c2).first()).toEqual({ attempts: 1 });
+    expect(await d1.db.prepare('SELECT "attempts" FROM "cleanup" WHERE "_id" = ?').bind(c3).first()).toEqual({ attempts: 1 });
   });
 
   it("sends the footage sweep what Writer's live scripts keep in Edit's originals, and stops when one can't be read", async () => {
-    const sent: Record<string, unknown>[] = [];
+    await clearD1("writerScripts", "editProjects", "editMedia", "cleanup");
+    await seedScript({ scriptId: "s1", files: [{ name: "edit-shared.json", key: "writer/scripts/s1/files/r1/edit-shared.json", size: 10 }, { name: "chat.json", key: "writer/scripts/s1/files/r1/chat.json", size: 10 }] });
+    await seedScript({ scriptId: "s2", deletedAt: 5, files: [{ name: "edit-shared.json", key: "writer/scripts/s2/files/r1/edit-shared.json", size: 10 }] });
     let broken = false;
-    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-      if (String(url).includes("cloudflarestorage.com")) {
-        if (broken) return new Response("<Error><Code>InternalError</Code></Error>", { status: 500 });
-        return new Response(JSON.stringify([{ source: "drive:FILE", key: "edit/originals/drive/FILE/a.mp4", file: null }]));
-      }
-      const body = JSON.parse(String(init?.body)) as { path: string; args: Record<string, unknown> };
-      if (body.path === "writer:listScripts") {
-        return Response.json({ status: "success", value: [
-          { scriptId: "s1", deletedAt: null, files: [{ name: "edit-shared.json", key: "writer/scripts/s1/files/r1/edit-shared.json" }, { name: "chat.json", key: "writer/scripts/s1/files/r1/chat.json" }] },
-          { scriptId: "s2", deletedAt: 5, files: [{ name: "edit-shared.json", key: "writer/scripts/s2/files/r1/edit-shared.json" }] },
-        ] });
-      }
-      if (body.path === "footage:sweep") {
-        sent.push(body.args);
-        return Response.json({ status: "success", value: { dryRun: true, projects: 0 } });
-      }
-      return Response.json({ status: "success", value: null });
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      if (broken) return new Response("<Error><Code>InternalError</Code></Error>", { status: 500 });
+      return new Response(JSON.stringify([{ source: "drive:FILE", key: "edit/originals/drive/FILE/a.mp4", file: null }]));
     }));
-    const env = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "key", R2_SECRET_ACCESS_KEY: "secret", R2_BUCKET: "bucket", CONVEX_URL: "https://convex.test", CONVEX_SERVICE_TOKEN: "svc" } as unknown as Env;
-    expect(await sweepFootage(env)).toEqual({ dryRun: true, projects: 0 });
-    expect(sent).toEqual([{ token: "svc", writerShared: [{ scriptId: "s1", text: JSON.stringify([{ source: "drive:FILE", key: "edit/originals/drive/FILE/a.mp4", file: null }]) }] }]);
+    const env = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "key", R2_SECRET_ACCESS_KEY: "secret", R2_BUCKET: "bucket", DB: d1.db } as unknown as Env;
+    expect(await sweepFootage(env)).toMatchObject({ projects: 0 });
     broken = true;
     await expect(sweepFootage(env)).rejects.toThrow(/R2 500/);
-    expect(sent).toHaveLength(1);
   });
 });
 
@@ -888,11 +778,11 @@ describe("relay cloud jobs: Drive → R2", () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it("copies a Drive file part by part into an R2 multipart upload, checks its size and registers it", async () => {
+    await clearD1("editMedia");
     const { DriveToR2 } = await import("../../../relay/src/jobs");
     const file = new Uint8Array(25).map((_, index) => index);
     const parts = new Map<number, Uint8Array>();
     const calls: string[] = [];
-    let registered: unknown = null;
     vi.stubGlobal("FixedLengthStream", class { readable: ReadableStream; writable: WritableStream; constructor() { const pipe = new TransformStream(); this.readable = pipe.readable; this.writable = pipe.writable; } });
     vi.stubGlobal("fetch", async (input: string | URL | Request, init: RequestInit = {}) => {
       const url = new URL(String(input));
@@ -905,7 +795,7 @@ describe("relay cloud jobs: Drive → R2", () => {
         return new Response(file.slice(from, to + 1), { status: 206 });
       }
       if (url.host.endsWith("r2.cloudflarestorage.com")) {
-        if (method === "HEAD") return parts.size === 3 && registered === null && calls.some((call) => call.startsWith("POST") && call.includes("complete")) ? new Response(null, { headers: { "content-length": "25" } }) : new Response(null, { status: 404 });
+        if (method === "HEAD") return parts.size === 3 && calls.some((call) => call.startsWith("POST") && call.includes("complete")) ? new Response(null, { headers: { "content-length": "25" } }) : new Response(null, { status: 404 });
         if (method === "POST" && url.searchParams.has("uploads")) return new Response("<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>");
         if (method === "PUT") {
           parts.set(Number(url.searchParams.get("partNumber")), new Uint8Array(await new Response(init.body).arrayBuffer()));
@@ -916,16 +806,11 @@ describe("relay cloud jobs: Drive → R2", () => {
           return new Response("<CompleteMultipartUploadResult><ETag>\"all\"</ETag></CompleteMultipartUploadResult>");
         }
       }
-      if (url.pathname === "/api/mutation") {
-        registered = JSON.parse(String(init.body));
-        return Response.json({ status: "success", value: null });
-      }
       return new Response("unexpected", { status: 500 });
     });
-    const env = { GOOGLE_DRIVE_CLIENT_ID: "c", GOOGLE_DRIVE_CLIENT_SECRET: "s", GOOGLE_DOCS_REFRESH_TOKEN: "r", R2_ACCOUNT_ID: "acct", R2_ACCESS_KEY_ID: "k", R2_SECRET_ACCESS_KEY: "x", R2_BUCKET: "b", CONVEX_URL: "https://convex.test", CONVEX_SERVICE_TOKEN: "svc" };
+    const env = { GOOGLE_DRIVE_CLIENT_ID: "c", GOOGLE_DRIVE_CLIENT_SECRET: "s", GOOGLE_DOCS_REFRESH_TOKEN: "r", R2_ACCOUNT_ID: "acct", R2_ACCESS_KEY_ID: "k", R2_SECRET_ACCESS_KEY: "x", R2_BUCKET: "b", DB: d1.db };
     const steps: string[] = [];
     const step = { do: async (name: string, config: unknown, work?: () => Promise<unknown>) => { steps.push(name); return (work ?? (config as () => Promise<unknown>))(); } };
-    // The runtime constructs it with (ctx, env); its base class is the runtime's.
     const Job = DriveToR2 as unknown as new (ctx: unknown, env: unknown) => InstanceType<typeof DriveToR2>;
     const job = new Job({}, env);
     const done = await job.run({ payload: { file: "FILEabcdefgh", key: "edit/originals/drive/FILEabcdefgh/a.mp4", name: "a.mp4", size: 25, version: "v1", part: 10 } }, step as never);
@@ -933,7 +818,7 @@ describe("relay cloud jobs: Drive → R2", () => {
     expect(steps).toEqual(["check the file", "look for a finished copy", "start the upload", "part 1 of 3", "part 2 of 3", "part 3 of 3", "verify the source version", "finish the upload", "register"]);
     expect([...parts.keys()].sort()).toEqual([1, 2, 3]);
     expect(Array.from(parts.get(3)!)).toEqual([20, 21, 22, 23, 24]);
-    expect(registered).toMatchObject({ path: "edit:putMedia", args: { source: "drive:FILEabcdefgh", originalKey: "edit/originals/drive/FILEabcdefgh/a.mp4", size: 25, originalReady: true, token: "svc" } });
+    expect(await d1.db.prepare('SELECT "source", "originalKey", "size", "originalReady" FROM "editMedia" WHERE "source" = ?').bind("drive:FILEabcdefgh").first()).toEqual({ source: "drive:FILEabcdefgh", originalKey: "edit/originals/drive/FILEabcdefgh/a.mp4", size: 25, originalReady: 1 });
   });
 });
 

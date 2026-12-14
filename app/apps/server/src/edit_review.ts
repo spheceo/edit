@@ -362,43 +362,53 @@ export function cutMidWord(project: Project, transcripts: Map<string, Transcript
   const fps = fpsOf(project);
   const margin = 0.06;
   const issues: unknown[] = [];
+  const mediaById = new Map(project.media.map((m) => [m.id, m]));
+  const voiceOvers = project.clips.filter((c) => c.type === "audio" && c.name === "Voice-over");
   const sounds = project.clips.filter(
     (clip) =>
       clip.type === "audio" &&
       clip.volume_db > -40 &&
       trackOf(project, clip.track)?.muted !== true &&
-      project.media.find((media) => media.id === soundSourceId(project, clip.media))?.kind === "video",
+      mediaById.get(soundSourceId(project, clip.media))?.kind === "video",
   );
+  const narrationNear = (frame: number, after: boolean) =>
+    voiceOvers.some((other) => (after ? other.start >= frame && other.start - frame <= fps : clipEnd(other) <= frame && frame - clipEnd(other) <= fps));
   for (const clip of sounds) {
     if (clip.type !== "audio") continue;
     const transcript = transcripts.get(clip.media);
     if (transcript === undefined) continue;
     const from = clip.source_in;
     const to = clip.source_in + (clip.duration / fps) * clip.speed;
+    const clipSource = soundSourceId(project, clip.media);
     const carried = (at: number, frame: number) =>
       sounds.some(
         (other) =>
           other !== clip &&
           other.type === "audio" &&
-          soundSourceId(project, other.media) === soundSourceId(project, clip.media) &&
+          soundSourceId(project, other.media) === clipSource &&
           Math.abs((frame === clip.start ? clipEnd(other) : other.start) - frame) <= 1 &&
           Math.abs((frame === clip.start ? other.source_in + (other.duration / fps) * other.speed : other.source_in) - at) <= 0.1,
       );
     // Beside a cut-in, even the start of a word at the cut is heard in the
     // narration's room (R3, Nov 1: 0.01–0.04 s of "Okay." and "shit" before the
     // narration): no margin there.
-    const narrationNear = (frame: number, after: boolean) =>
-      project.clips.some((other) => other.type === "audio" && other.name === "Voice-over" && (after ? other.start >= frame && other.start - frame <= fps : clipEnd(other) <= frame && frame - clipEnd(other) <= fps));
     const outMargin = narrationNear(clipEnd(clip), true) ? 0 : margin;
     const inMargin = narrationNear(clip.start, false) ? 0 : margin;
     for (const word of transcript.words) {
+      // Fast reject words nowhere near the in or out cut points before allocating char arrays.
+      if (word.start >= to - outMargin && word.start >= from - margin) continue;
+      if (word.end + LONGEST_WORD < from && word.start + LONGEST_WORD < from) continue;
+      if (word.start > from + inMargin && word.end + LONGEST_WORD < to) continue;
       // A "word" of several seconds is the transcriber's times gone wrong
       // (Mom Leaves 5 Kids' "picked" over 17 s), not one a cut clips.
       if (word.end - word.start > LONGEST_WORD) continue;
       // The transcriber can squeeze a word to a few hundredths of a second
       // ("sir." at 286.62–286.66): it's heard for at least ~0.2 s, longer by its letters.
-      const letters = chars(word.text).filter((c) => isAlphanumeric(c)).length;
-      const ends = word.end - word.start < 0.15 ? word.start + Math.max(0.2, 0.06 * letters) : word.end;
+      let ends = word.end;
+      if (word.end - word.start < 0.15) {
+        const letters = chars(word.text).filter((c) => isAlphanumeric(c)).length;
+        ends = word.start + Math.max(0.2, 0.06 * letters);
+      }
       if (word.start < to - outMargin && ends > to + margin && !carried(to, clipEnd(clip))) {
         issues.push({ kind: "cut_mid_word", clip: clip.id, at: clipEnd(clip), side: "out", word: trim(word.text), word_ends: round(ends * 100) / 100, fix: EXTEND });
       }

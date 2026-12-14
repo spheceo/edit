@@ -2552,8 +2552,9 @@ export function effectPage(app: App, project: string, name: string): string | nu
 export function audited(app: App, project: Project, rev: number | null): Args {
   const audit = editPlan.audit(project) as Args & { issues: Json[] };
   const heard = cachedTranscripts(app, project, false);
+  let serialized: ProjectInput | null = null;
   const onProject = <T>(work: (input: ProjectInput) => T): T =>
-    rev === null ? work({ json: jsonForSerde(project) }) : withProject(project.id, rev, () => jsonForSerde(project), work);
+    rev === null ? work((serialized ??= { json: jsonForSerde(project) })) : withProject(project.id, rev, () => jsonForSerde(project), work);
   const sections = onProject((input) => native().sections(input));
   const parts = sections.parts;
   const teasers = parts.filter((part) => part.kind === "intro").map((part): [number, number] => [part.start, part.end]);
@@ -2706,8 +2707,9 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   };
   const audit = editPlan.audit(project) as Args & { issues: Json[] };
   await breathe();
+  let serialized: ProjectInput | null = null;
   const onProject = <T>(work: (input: ProjectInput) => T): T =>
-    rev === null ? work({ json: jsonForSerde(project) }) : withProject(project.id, rev, () => jsonForSerde(project), work);
+    rev === null ? work((serialized ??= { json: jsonForSerde(project) })) : withProject(project.id, rev, () => jsonForSerde(project), work);
   const sections = onProject((input) => native().sections(input));
   await breathe();
   const parts = sections.parts;

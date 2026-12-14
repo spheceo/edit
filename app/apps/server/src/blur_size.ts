@@ -243,15 +243,24 @@ export function blurSizeIssues(project: Project): BlurIssue[] {
   // Each source can span hundreds of cuts. Decode its face data once per
   // audit, only for overlapping footage. The next audit sees new detections.
   const bySource = new Map<string, faces.Faces | null>();
+  const videoClips =
+    coverClips.length === 0
+      ? []
+      : project.clips.flatMap((footage) => {
+          if (footage.type !== "video" || !shown(project, footage)) return [];
+          const media = mediaOf(project, footage.media);
+          if (media === undefined || media.kind !== "video") return [];
+          return [{ footage, media, level: trackLevel(project, footage.track), end: clipEnd(footage) }];
+        });
   for (const cover of coverClips) {
     const level = trackLevel(project, cover.track);
+    const coverEnd = clipEnd(cover);
     let faceFound = false;
-    for (const footage of project.clips) {
-      if (faceFound || footage.type !== "video" || !shown(project, footage) || trackLevel(project, footage.track) >= level) continue;
-      const media = mediaOf(project, footage.media);
-      if (media === undefined || media.kind !== "video") continue;
+    for (const { footage, media, level: footageLevel, end: footageEnd } of videoClips) {
+      if (faceFound) break;
+      if (footageLevel >= level) continue;
       const start = Math.max(cover.start, footage.start);
-      const end = Math.min(clipEnd(cover), clipEnd(footage));
+      const end = Math.min(coverEnd, footageEnd);
       if (end <= start) continue;
       if (!bySource.has(media.path)) bySource.set(media.path, faces.cached(media.path));
       const cache = bySource.get(media.path);

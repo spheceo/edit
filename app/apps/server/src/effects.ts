@@ -2165,10 +2165,18 @@ function drawnOver(app: App, project: string, name: string): boolean {
 
 /** The effects a project's timeline shows, by the clips of their media. */
 export function onTimeline(project: Project): string[] {
+  const used = new Set<string>();
+  for (const clip of project.clips) {
+    if ((clip.type === "video" || clip.type === "audio") && clip.media !== undefined) used.add(clip.media);
+  }
   const names: string[] = [];
+  const seen = new Set<string>();
   for (const media of project.media) {
-    if (media.effect === undefined || media.effect === null || names.includes(media.effect)) continue;
-    if (project.clips.some((clip) => (clip.type === "video" || clip.type === "audio") && clip.media === media.id)) names.push(media.effect);
+    if (media.effect === undefined || media.effect === null || seen.has(media.effect)) continue;
+    if (used.has(media.id)) {
+      seen.add(media.effect);
+      names.push(media.effect);
+    }
   }
   return names;
 }

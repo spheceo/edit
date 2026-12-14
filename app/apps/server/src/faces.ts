@@ -22,7 +22,7 @@ import { captionSize, subtitleRow } from "./captions_core.ts";
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import type { Clip, Project, TextStyle, Transform } from "./model.ts";
-import { native, type Box } from "./native/index.ts";
+import { isReal, native, type Box } from "./native/index.ts";
 import { components } from "./paths.ts";
 import { CAPTION_PREFIX, clipContains, clipEnd, clipOf, fps as fpsOf, mediaOf, sample, trackLevel } from "./project.ts";
 import { f32, round, toI64 } from "./rust.ts";
@@ -39,13 +39,33 @@ export const RATE = 2.0;
 /** Clip names subtitles start with. */
 const SUBTITLE = "Subtitle";
 
+/** In-memory cache of decoded face maps per source: avoids 15-18s N-API marshal + sort on every audit/context read. */
+const FACES_CACHE_MAX = 64;
+const FACES_CACHE_TTL_MS = 60_000;
+const facesCache = new Map<string, { faces: Faces | null; at: number; fn: NativeFacesCached }>();
+type NativeFacesCached = ReturnType<typeof native>["facesCached"];
+
+function cacheFaces(source: string, faces: Faces | null, fn: NativeFacesCached): Faces | null {
+  if (!isReal()) return faces;
+  if (facesCache.size >= FACES_CACHE_MAX) {
+    const oldest = facesCache.keys().next().value;
+    if (oldest !== undefined) facesCache.delete(oldest);
+  }
+  facesCache.delete(source);
+  facesCache.set(source, { faces, at: Date.now(), fn });
+  return faces;
+}
+
 /**
  * The faces at `indexes` (source seconds × RATE) of the footage at `source`
  * (`size` its picture size): from its cache, the rest found now (native).
  */
 export async function detect(source: string, size: [number, number], indexes: number[]): Promise<Faces> {
-  const found = await native().facesDetect(source, size, indexes);
-  return toFaces(found);
+  const impl = native();
+  const found = await impl.facesDetect(source, size, indexes);
+  const map = toFaces(found);
+  cacheFaces(source, map, impl.facesCached);
+  return map;
 }
 
 function toFaces(found: Record<number, Box[]>): Faces {
@@ -58,8 +78,18 @@ function toFaces(found: Record<number, Box[]>): Faces {
 
 /** The faces found in `source` so far, without looking at anything new (the audit). */
 export function cached(source: string): Faces | null {
-  const found = native().facesCached(source);
-  return found === null ? null : toFaces(found);
+  const impl = native();
+  if (isReal()) {
+    const hit = facesCache.get(source);
+    if (hit !== undefined && hit.fn === impl.facesCached && Date.now() - hit.at < FACES_CACHE_TTL_MS) return hit.faces;
+  }
+  const found = impl.facesCached(source);
+  return cacheFaces(source, found === null ? null : toFaces(found), impl.facesCached);
+}
+
+/** Clears the in-memory faces cache (tests). */
+export function clearCacheForTests(): void {
+  facesCache.clear();
 }
 
 /** A subtitle's place: its centre, project pixels from the frame's centre. */

@@ -1109,6 +1109,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "edit-cli"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "libc",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "edit-core"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,130 @@
+//! The `edit` command in Rust (MIGRATION.md, S9): this machine's one Edit server driven from a shell, with the
+//! TypeScript command's (apps/server/src/cli.ts and its `cli_*.ts`) flags, usage lines, tables, words, JSON and exit
+//! codes. It never serves anything itself: `client` finds the Edit running (its `logs/running.json` mark, its
+//! port, its token) and calls it. Only the commands that ask Edit to do something start one when none runs
+//! (`dispatch::starts_server`); the ones that only read never do. `--help` on any command prints its usage and
+//! exits 0 before anything is called.
+//!
+//! What isn't here yet, and why: `serve` and `app` are the server's and the window's own binaries (S10 folds them
+//! in); a standalone file's `clean` needs edit-native's decoders (the project path is here, through the server);
+//! `update`, `cloud`, `support`, `launcher` and `remote` go to the network or the installer and come with S10;
+//! `stills --grid` needs frame_compare's contact sheet. Each says so and exits 2 rather than half-working.
+//! `logs --job|--mac`, `timeline` and `timings` read through the running server (trace_read is edit-server's,
+//! which links the engine). The render farm is retired: `tasks`/`task`, and `--on`/`--anywhere` on frames, clip and
+//! thumb, are gone (`clean`'s are the server's to take or refuse).
+
+pub mod client;
+pub mod commands;
+pub mod dispatch;
+pub mod events;
+pub mod flags;
+pub mod help;
+pub mod host;
+pub mod json;
+pub mod short_id;
+pub mod table;
+pub mod wait;
+pub mod words;
+
+use std::io::Write;
+
+use json::J;
+
+/// A command that couldn't do what it was asked: its words for stderr (after `edit: `) and its exit code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fail {
+    pub message: String,
+    pub code: i32,
+    /// The HTTP status of a server's refusal (cli_client.ts `Answered`), when it was one.
+    pub status: Option<u16>,
+}
+
+impl Fail {
+    /// A failure with exit code 2, as cli.ts `fail` exits.
+    pub fn new(message: impl Into<String>) -> Self {
+        Fail {
+            message: message.into(),
+            code: 2,
+            status: None,
+        }
+    }
+
+    /// A failure with its own exit code.
+    pub fn code(code: i32, message: impl Into<String>) -> Self {
+        Fail {
+            message: message.into(),
+            code,
+            status: None,
+        }
+    }
+
+    /// An exit with nothing more to say (what to say was said).
+    pub fn silent(code: i32) -> Self {
+        Fail {
+            message: String::new(),
+            code,
+            status: None,
+        }
+    }
+
+    /// The server's refusal, in its words.
+    pub fn answered(message: impl Into<String>, status: u16) -> Self {
+        Fail {
+            message: message.into(),
+            code: 2,
+            status: Some(status),
+        }
+    }
+
+    /// The same failure, exiting with `code`.
+    pub fn with_code(mut self, code: i32) -> Self {
+        self.code = code;
+        self
+    }
+}
+
+impl From<String> for Fail {
+    fn from(message: String) -> Self {
+        Fail::new(message)
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(message: &str) -> Self {
+        Fail::new(message)
+    }
+}
+
+pub type Res<T> = Result<T, Fail>;
+
+/// A line on stdout (`console.log`). A closed pipe ends the command quietly (main restores SIGPIPE's default).
+pub fn out(text: &str) {
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let _ = writeln!(lock, "{text}");
+    let _ = lock.flush();
+}
+
+/// A line on stderr (`console.error`).
+pub fn err(text: &str) {
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = writeln!(lock, "{text}");
+}
+
+/// Text on stderr as it is (`process.stderr.write`).
+pub fn err_raw(text: &str) {
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = lock.write_all(text.as_bytes());
+    let _ = lock.flush();
+}
+
+/// `value` as JSON with `--json`, else the words (cli.ts `say`).
+pub fn say(json: bool, value: &J, words: &str) {
+    if json {
+        out(&value.pretty());
+    } else {
+        out(words);
+    }
+}

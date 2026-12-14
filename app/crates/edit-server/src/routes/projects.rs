@@ -1,5 +1,5 @@
 //! Projects (routes.ts): list, create, read, save, delete; a frame drawn by
-//! the engine in-process; exports. Plus three routes the Bun server never
+//! the engine in-process (exports and their routes: routes/exports.rs). Plus three routes the Bun server never
 //! had, for agents and the `edit` command: `/patch` (a save of what
 //! changed, the PUT's `patch` on its own route), `/undo` and `/redo` (the
 //! server-side change log, changes.rs, which the MCP's `undo_changes` reads).
@@ -14,10 +14,6 @@
 //!   POST   /api/projects/{id}/redo            {} → {rev, what}: the top of the redo stack (changes.rs `stack`)
 //!   DELETE /api/projects/{id}                 {ok: true}
 //!   GET    /api/projects/{id}/frame/{frame}   PNG (`?max=` longest side, `?v=` cacheable)
-//!   POST   /api/projects/{id}/export          {path?, options?} → {path}
-//!   GET    /api/projects/{id}/export          {export: {state, progress, path, error?} | null}
-//!   POST   /api/projects/{id}/export/cancel   {cancelled}
-//!   GET    /api/projects/{id}/exports         [record + on_disk, place, file_url, version, upload, revision, stale]
 
 use std::sync::Arc;
 
@@ -48,12 +44,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/projects/{id}/undo", post(undo))
         .route("/api/projects/{id}/redo", post(redo))
         .route("/api/projects/{id}/frame/{frame}", get(frame))
-        .route(
-            "/api/projects/{id}/export",
-            post(start_export).get(export_now),
-        )
-        .route("/api/projects/{id}/export/cancel", post(cancel_export))
-        .route("/api/projects/{id}/exports", get(exports))
 }
 
 async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
@@ -364,61 +354,4 @@ async fn frame(
         );
     }
     Ok(response)
-}
-
-async fn start_export(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
-    let body = Body::optional(request).await?;
-    let path = body.string("path")?;
-    body.boolean("drive")?;
-    body.boolean("keepLocal")?;
-    body.string("watermark")?;
-    if body
-        .string("language")?
-        .is_some_and(|language| !language.is_empty())
-    {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "an export in another language is made by the Bun server until Slice 3",
-        ));
-    }
-    let asked = body.value("options")?;
-    if let Some(asked) = asked.as_ref().filter(|asked| !asked.is_object()) {
-        return Err(bad_shape(format!(
-            "options: invalid type: {}, expected struct ExportOptions",
-            kind_of(asked)
-        )));
-    }
-    let options = crate::exports::options_of(asked.as_ref())
-        .map_err(|error| bad_shape(format!("options: {error}")))?;
-    let path = blocking(move || {
-        let live = live_or_404(&app, &id)?;
-        let output = match path.filter(|path| !path.trim().is_empty()) {
-            Some(path) => crate::files::expand_home(&path),
-            None => crate::exports::default_export_path(app.store.home(), &live.project),
-        };
-        crate::exports::start(&app, &id, options, &output).map_err(bad)
-    })
-    .await??;
-    Ok(Json(json!({ "path": path.to_string_lossy() })).into_response())
-}
-
-async fn export_now(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
-    let now = app
-        .exports
-        .now(&id)
-        .map(|activity| crate::exports::shown(&activity));
-    Json(json!({ "export": now })).into_response()
-}
-
-async fn cancel_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
-    Json(json!({ "cancelled": app.exports.cancel(&id) })).into_response()
-}
-
-async fn exports(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
-    let rows = blocking(move || crate::exports::exports_of(&app, &id)).await?;
-    Ok(Json(Value::Array(rows)).into_response())
 }

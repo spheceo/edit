@@ -1,41 +1,96 @@
-//! Exports (apps/server/src/exports.ts, export_folder.ts), with the engine
-//! in-process: the plan, the render and the file are `edit_engine::render`'s
-//! own calls on a thread of their own, never a job handed across a bridge.
-//! Its row in the job table (`export:<project>`) is written as it starts, so
-//! a restart can tell what was cut short; the page hears it go
-//! (`{type: "export", id, state, progress, path}`) and the `edit` command's
-//! feed hears it start and end. A finished file is listed in
-//! `<home>/exports.json`, the file the Bun server keeps too.
+//! Exports (apps/server/src/exports.ts): a durable queue on this computer, its `export` events, the files it may hand
+//! out, with the engine in-process (`edit_engine::render`'s own calls on threads of their own, never a job handed
+//! across a bridge).
 //!
-//! Slice 1 renders on this machine, one export a project at a time (a new
-//! one takes the running one's place). The encoder queue, waiting for
-//! graphics and map shots, the cloud copy, shares, watermarks, languages and
-//! Drive come over in Slice 3 (MIGRATION.md).
+//! An export asked for is checked first (its footage here, `export_footage`; the room on the disks, `export_bar`;
+//! the file it writes isn't the footage it reads; no other export of the project or into the same file), its
+//! timeline kept (`<home>/jobs/export-<id>.json`) and its row written in the job table (`export:<project>`) before
+//! it waits its turn. As many render at once as this computer has encoders and room for (export_capacity.rs); the
+//! line is shortest first after what's already running, said with each export's place, what's ahead of it and its
+//! time left from this computer's measured pace (export_speeds.rs). Smooth playback's render takes a place here as an
+//! export does (`take_turn`), ahead of the line, and gives way to an export someone asks for.
+//!
+//! The engine's render is watched (`watch_engine`): nothing new for 8 minutes stops it and starts it again from the
+//! chunks it made, three times at most; told to stop, it has a minute to end before it's left to itself (a stuck
+//! encoder session), and the export waits and goes again by itself on a fresh job (a second time in a run says to
+//! quit Edit). Its bar is `export_bar::ExportBar`'s, never going back. A failure that passes (the disk's room, the
+//! cloud's allowance, Drive's limit, a sign-in, the encoder, a dropped connection) waits in the job table and goes
+//! again by itself (`resumers`: the same resumer a restart uses, from the timeline kept); anything else fails with
+//! Retry (`replay`), kept failed for the next build to try once.
+//!
+//! A finished file is listed in `<home>/exports.json` (the Bun server's file too: 30 whole exports a project and 200
+//! parts), with its timeline's fingerprint, revision and language, its clip map in `<home>/export-maps/`, and this
+//! computer's pace noted. A channel's watermark goes over it (channel_marks.rs) over the story's stretches, an edit
+//! in another language is that edit (in_language.rs).
+//!
+//! Left for later slices, each a clean seam here: the cloud copy of a finished export, fetching the last one back to
+//! copy its chunks, cloud originals and their excerpts (`prepare_footage`), shares and their review copies, Drive
+//! uploads (S5); waiting for graphics and remaking an effect's render it can't read (S6c); translating an edit into
+//! a language first (S6a).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use edit_core::{Media, Project};
-use edit_engine::export::ExportOptions;
+use edit_core::{Media, Project, ScriptBlock};
+use edit_engine::export::{ExportOptions, Format, Plan};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::files::{is_file, now_ms, user_home, write_atomic};
-use crate::jobs::{key_of, Job, Resume, Resumers, State};
+use crate::channel_marks::{Logo, Look};
+use crate::export_bar::{self, ExportBar, Sizes, JOIN_SHARE, SOUND_SHARE};
+use crate::export_capacity::{self, Machine, THIS_MACHINE};
+use crate::failure::{self, Failure, Kind};
+use crate::files::{is_file, now_ms, write_atomic};
+use crate::jobs::{key_of, Job, Resume, Resumers, Settled, State};
+use crate::trace::Span;
 use crate::App;
+
+pub use crate::export_folder::{default_export_path, default_exports_dir, exports_dir};
 
 /// Whole exports a project keeps listed, and parts of it (spans, stretches), apart.
 const KEEP_LISTED: usize = 30;
 const KEEP_PARTS: usize = 200;
 /// Ended exports remembered for the dialog and `GET …/export`.
 const KEEP_RECENT: usize = 20;
-/// The page hears a running export's progress at most this often.
+/// Files exported since the server started, handed out or revealed.
+const KEEP_FINISHED: usize = 50;
+/// The fewest frames a speed sample (`fresh_fps`) has.
+const SPEED_FRAMES: i64 = 1800;
+/// A running export's progress is said at most this often (a phase's change at once).
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+/// What an export of footage only the cloud has says while this Edit is signed out.
+pub const SIGN_IN_TO_EXPORT: &str = "Sign in to Edit to go on: the export reads its footage from the cloud, and goes by itself once you're signed in.";
+/// The engine given up on twice in this run: only quitting Edit frees it.
+pub const STUCK_ENGINE: &str =
+    "The video encoder stopped answering. Quit Edit and open it again, then press Retry.";
+
+/// The watch's clocks (exports.ts `stall`, `abandon`); tests shorten them.
+pub struct Tunables {
+    /// No progress for this long has stalled a render: it's started again, `tries` times at most.
+    pub stall_ms: AtomicU64,
+    pub tries: AtomicU64,
+    /// Told to stop, the engine has this long to end its job before it's left to itself.
+    pub abandon_ms: AtomicU64,
+    /// An export waiting on room (memory, the CPU) rather than on one to end is looked at again this often.
+    pub recheck_ms: AtomicU64,
+}
+
+impl Default for Tunables {
+    fn default() -> Self {
+        Self {
+            stall_ms: AtomicU64::new(8 * 60_000),
+            tries: AtomicU64::new(3),
+            abandon_ms: AtomicU64::new(60_000),
+            recheck_ms: AtomicU64::new(20_000),
+        }
+    }
+}
 
 /// A finished export, kept per project in `<home>/exports.json` (exports.ts `ExportRecord`).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -46,6 +101,7 @@ pub struct ExportRecord {
     pub seconds: f64,
     pub bytes: Option<u64>,
     pub frames: i64,
+    #[serde(default = "yes")]
     pub whole: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<i64>,
@@ -67,8 +123,13 @@ pub struct ExportRecord {
     pub rest: Map<String, Value>,
 }
 
-/// An export's state as the dialog shows it (exports.ts `ExportActivity`, the fields Slice 1 has).
-#[derive(Clone, Debug, Serialize)]
+/// A record from before `whole` was kept counts as whole.
+fn yes() -> bool {
+    true
+}
+
+/// An export's state as the dialog and the Exports queue show it (exports.ts `ExportActivity`).
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Activity {
     pub id: String,
     pub name: String,
@@ -78,68 +139,395 @@ pub struct Activity {
     pub updated_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(rename = "onDisk", skip_serializing_if = "Option::is_none")]
+    pub on_disk: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_behind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_length: Option<usize>,
+}
+
+/// How an export is started beyond its options (exports.ts `StartExtra`); a restart passes back what it was.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Extra {
+    /// The project revision this export was asked from.
+    pub rev: Option<u64>,
+    /// Upload the finished file to Drive (Slice 5): kept so a restart asks the same.
+    pub drive: Option<bool>,
+    /// The file stays on this computer and no copy goes to the cloud.
+    pub keep_local: bool,
+    /// A share's export: a failure is the share's to try again.
+    pub share: bool,
+    /// Said beside it in the Exports panel.
+    pub note: Option<String>,
+    /// A channel's watermark over it (channel_marks.rs `mark_of`).
+    pub watermark: Option<String>,
+    /// A share's export goes over the review's latest version.
+    pub replace: bool,
+    /// One of a batch of marked stretches (ranges.rs): kept out of the job table, never resumed alone.
+    pub stretch: bool,
+    /// A stretch's batch's row, noted as moving as the stretch's render moves.
+    pub beats: Option<String>,
+    /// The edit in this language (in_language.rs); its own when absent.
+    pub language: Option<String>,
+}
+
+/// A channel's watermark ready to lay over an edit: its picture here and its look (`resolve_mark`).
+#[derive(Clone, Debug)]
+pub struct Mark {
+    pub logo: Logo,
+    pub look: Look,
+    /// Its picture's bytes' sha256, for the chunks' keys (the same chunk on any machine).
+    pub sha256: String,
+}
+
+#[derive(Clone)]
+struct Held {
+    options: ExportOptions,
+    output: PathBuf,
+    extra: Extra,
 }
 
 struct Running {
+    name: String,
+    output: String,
+    key: String,
+    chunks: Option<String>,
     stop: Arc<AtomicBool>,
-    /// Which start this is: a later one for the project takes its place.
-    run: u64,
+    cancelled: bool,
+    queued: bool,
+    timeline: String,
+    rev: Option<u64>,
+    language: Option<String>,
+    options_key: String,
+    clips: Vec<(String, i64, i64)>,
+    share: bool,
+    note: Option<String>,
+    waiting: Option<String>,
+    stretch: bool,
+    beats: Option<String>,
+    sizes: Sizes,
+    seconds: f64,
+    frames: i64,
+    cost: f64,
+    started_ms: u64,
+    run_started_ms: Option<u64>,
+    current: f64,
+    eta: Option<(f64, u64)>,
+    queue_line: Option<String>,
+    made: Option<f64>,
+    snapshot: Option<PathBuf>,
+    span: Span,
+}
+
+/// What smooth playback's render does when an export someone asked for wants its place.
+pub type GiveWay = Arc<dyn Fn() + Send + Sync>;
+
+struct Turn {
+    id: u64,
+    sender: mpsc::Sender<Place>,
+    give_way: Option<GiveWay>,
+}
+
+struct Lent {
+    id: u64,
+    give_way: Option<GiveWay>,
+    asked: bool,
+}
+
+#[derive(Default)]
+struct Registry {
+    jobs: HashMap<String, Running>,
+    /// Exports rendering here now, smooth playback's places among them (`lent`).
+    local_active: usize,
+    lent: usize,
+    lent_to: Vec<Lent>,
+    /// Smooth playback's renders waiting for a place: served before the exports in line.
+    ahead: VecDeque<Turn>,
+    /// The line, by project.
+    queue: Vec<String>,
+    starts: HashMap<String, Box<dyn FnOnce() + Send>>,
+    recent: HashMap<String, Activity>,
+    held: HashMap<String, Held>,
+    finished: Vec<String>,
+    tight_since: Option<u64>,
+    recheck: bool,
+    next_id: u64,
+    /// This computer's measured pace (export_speeds.rs), as last read, for the line's times.
+    spf: Option<f64>,
 }
 
 #[derive(Default)]
 pub struct Exports {
-    running: Mutex<HashMap<String, Running>>,
-    recent: Mutex<HashMap<String, Activity>>,
+    reg: Mutex<Registry>,
     /// exports.json is read, changed and written under this.
     records: Mutex<()>,
-    runs: Mutex<u64>,
+    pub tune: Tunables,
+    /// Engine jobs given up on in this run (`STUCK_ENGINE` past one).
+    abandoned: AtomicU64,
+    /// Exports at once when set (tests; the Bun server's EDIT_LOCAL_EXPORTS).
+    most: Mutex<Option<usize>>,
+    app: OnceLock<Weak<App>>,
+    /// Batches of marked stretches (ranges.rs).
+    pub ranges: crate::ranges::Batches,
+}
+
+/// A place among the exports, held by smooth playback's render: given back when dropped.
+pub struct Place {
+    app: Weak<App>,
+    id: u64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(app) = self.app.upgrade() {
+            app.exports.give_back(&app, self.id);
+        }
+    }
+}
+
+/// `take_turn`'s answer: a place now, or one to wait for (dropped with `cancel_turn`).
+pub enum TurnAsk {
+    Now(Place),
+    Later(u64, mpsc::Receiver<Place>),
 }
 
 /// What the page and `GET …/export` say of an export.
 pub fn shown(activity: &Activity) -> Value {
     let mut out =
         json!({ "state": activity.state, "progress": activity.progress, "path": activity.path });
-    if let (Some(error), Some(map)) = (&activity.error, out.as_object_mut()) {
-        map.insert("error".to_owned(), Value::String(error.clone()));
+    if let Some(map) = out.as_object_mut() {
+        for (name, value) in [
+            ("error", &activity.error),
+            ("waiting", &activity.waiting),
+            ("phase", &activity.phase),
+        ] {
+            if let Some(value) = value {
+                map.insert(name.to_owned(), Value::String(value.clone()));
+            }
+        }
     }
     out
 }
 
+fn machine(app: &App) -> Machine {
+    Machine {
+        chip: export_capacity::chip().to_owned(),
+        headroom: app.platform.headroom.headroom(),
+    }
+}
+
+/// What a queued export's line waits on, as its wait is named in the timings.
+fn wait_name(why: &str) -> String {
+    let named = why
+        .strip_prefix("waiting for ")
+        .or_else(|| why.strip_prefix("waiting on "))
+        .unwrap_or(why);
+    named.chars().take(80).collect()
+}
+
+/// `running` waits for `what` now (a wait in its timings; `None`: it waits no more).
+fn waits_for(running: &Running, what: Option<&str>) {
+    match what {
+        Some(what) => running.span.waiting(&wait_name(what)),
+        None => running.span.working(),
+    }
+}
+
+enum Action {
+    Start(Box<dyn FnOnce() + Send>),
+    Notify(String),
+    Step(String),
+    GiveWay(GiveWay),
+    Give(mpsc::Sender<Place>, u64),
+    Recheck,
+    Log(String),
+}
+
 impl Exports {
-    /// Whether project `id` has an export rendering.
-    pub fn busy(&self, id: &str) -> bool {
-        self.running.lock().contains_key(id)
+    fn app_of(&self, app: &Arc<App>) {
+        let _ = self.app.get_or_init(|| Arc::downgrade(app));
     }
 
-    /// The projects with an export rendering.
+    /// Sets how many exports render at once (`None`: one per encoder).
+    pub fn use_most(&self, most: Option<usize>) {
+        *self.most.lock() = most;
+    }
+
+    fn most_at_once(&self, machine: &Machine) -> usize {
+        export_capacity::most_at_once(machine, *self.most.lock())
+    }
+
+    /// Whether project `id` has an export queued or rendering.
+    pub fn busy(&self, id: &str) -> bool {
+        self.reg.lock().jobs.contains_key(id)
+    }
+
+    /// The projects with an export queued or rendering.
     pub fn running(&self) -> Vec<String> {
-        self.running.lock().keys().cloned().collect()
+        self.reg.lock().jobs.keys().cloned().collect()
+    }
+
+    /// Whether an export is rendering here (smooth playback's render isn't one).
+    pub fn local_running(&self) -> bool {
+        let reg = self.reg.lock();
+        reg.local_active > reg.lent
     }
 
     /// Project `id`'s export now, or its last one's outcome.
     pub fn now(&self, id: &str) -> Option<Activity> {
-        self.recent.lock().get(id).cloned()
+        self.reg.lock().recent.get(id).map(with_place)
     }
 
-    /// Stops project `id`'s export; false when none is running.
+    /// Every export the registry remembers, newest first (exports.ts `activity`).
+    pub fn activity(&self) -> Vec<Activity> {
+        let mut all: Vec<Activity> = self.reg.lock().recent.values().map(with_place).collect();
+        all.sort_by_key(|one| std::cmp::Reverse(one.updated_ms));
+        all
+    }
+
+    /// Project `id`'s export under way: what it writes, its timeline and options.
+    pub fn running_for(&self, id: &str) -> Option<(String, String, String)> {
+        let reg = self.reg.lock();
+        let running = reg.jobs.get(id).filter(|running| !running.cancelled)?;
+        Some((
+            running.output.clone(),
+            running.timeline.clone(),
+            running.options_key.clone(),
+        ))
+    }
+
+    /// Whether `path` is a file this server exported, now or before a restart (and so may be handed out).
+    pub fn exported(&self, home: &Path, path: &str) -> bool {
+        self.reg.lock().finished.iter().any(|done| done == path) || self.listed(home, path)
+    }
+
+    /// Stops project `id`'s export, or takes it out of the line; false when there's none.
     pub fn cancel(&self, id: &str) -> bool {
-        match self.running.lock().get(id) {
-            Some(running) => {
-                running.stop.store(true, Ordering::Release);
-                true
+        let queued = {
+            let mut reg = self.reg.lock();
+            let Some(running) = reg.jobs.get_mut(id) else {
+                return false;
+            };
+            running.cancelled = true;
+            running.stop.store(true, Ordering::Release);
+            running.queued
+        };
+        if queued {
+            if let Some(app) = self.app.get().and_then(Weak::upgrade) {
+                cancel_queued(&app, id);
             }
-            None => false,
         }
+        true
     }
 
     /// Stops every export (the server is quitting).
     pub fn stop_all(&self) {
-        for running in self.running.lock().values() {
+        for running in self.reg.lock().jobs.values() {
             running.stop.store(true, Ordering::Release);
         }
     }
 
-    /// Project `id`'s exports, newest first, each saying whether its file is still there.
+    /// How `id`'s export was started, when that export failed or was cancelled and can be run again.
+    pub fn replay(&self, id: &str) -> Option<(ExportOptions, PathBuf, Extra)> {
+        let reg = self.reg.lock();
+        let outcome = reg.recent.get(id)?;
+        if outcome.state != "failed" && outcome.state != "cancelled" {
+            return None;
+        }
+        let held = reg.held.get(id)?;
+        Some((
+            held.options.clone(),
+            held.output.clone(),
+            held.extra.clone(),
+        ))
+    }
+
+    /// A place for smooth playback's render, as an export has: now when there's room, else given (before the exports
+    /// in line) once there is. `give_way` is called when an export someone asked for wants it back.
+    pub fn take_turn(&self, app: &Arc<App>, give_way: Option<GiveWay>) -> TurnAsk {
+        self.app_of(app);
+        let machine = machine(app);
+        let (sender, receiver) = mpsc::channel();
+        let id = {
+            let mut reg = self.reg.lock();
+            reg.next_id += 1;
+            let id = reg.next_id;
+            let set = *self.most.lock();
+            let active = reg.local_active;
+            let room = export_capacity::no_room(
+                active,
+                &machine,
+                set,
+                &mut reg.tight_since,
+                now_ms(),
+                THIS_MACHINE,
+            );
+            if reg.ahead.is_empty() && reg.queue.is_empty() && room.is_none() {
+                reg.local_active += 1;
+                reg.lent += 1;
+                reg.lent_to.push(Lent {
+                    id,
+                    give_way,
+                    asked: false,
+                });
+                drop(reg);
+                return TurnAsk::Now(Place {
+                    app: Arc::downgrade(app),
+                    id,
+                });
+            }
+            reg.ahead.push_back(Turn {
+                id,
+                sender,
+                give_way,
+            });
+            id
+        };
+        drain(app);
+        TurnAsk::Later(id, receiver)
+    }
+
+    /// Drops a wait for a place (`take_turn`'s `Later`).
+    pub fn cancel_turn(&self, id: u64) {
+        self.reg.lock().ahead.retain(|turn| turn.id != id);
+    }
+
+    fn give_back(&self, app: &Arc<App>, id: u64) {
+        {
+            let mut reg = self.reg.lock();
+            let before = reg.lent_to.len();
+            reg.lent_to.retain(|one| one.id != id);
+            if reg.lent_to.len() == before {
+                return;
+            }
+            reg.lent = reg.lent.saturating_sub(1);
+            reg.local_active = reg.local_active.saturating_sub(1);
+        }
+        drain(app);
+    }
+
+    /// Project `id`'s exports, newest first, each saying whether its file is gone (and not in the cloud).
     pub fn list(&self, home: &Path, id: &str) -> Vec<(ExportRecord, bool)> {
         let records = {
             let _held = self.records.lock();
@@ -155,7 +543,29 @@ impl Exports {
             .collect()
     }
 
-    fn remember(&self, home: &Path, id: &str, record: ExportRecord) {
+    /// The record of `path` among any project's exports, and whose it is.
+    pub fn record_of(&self, home: &Path, path: &str) -> Option<(String, ExportRecord)> {
+        let _held = self.records.lock();
+        read_records(home).into_iter().find_map(|(project, own)| {
+            own.into_iter()
+                .find(|record| record.path == path)
+                .map(|record| (project, record))
+        })
+    }
+
+    /// Every project's listed exports, oldest first.
+    pub fn all_listed(&self, home: &Path) -> std::collections::BTreeMap<String, Vec<ExportRecord>> {
+        let _held = self.records.lock();
+        read_records(home)
+    }
+
+    /// Whether `path` is one of the listed exports (of any project).
+    pub fn listed(&self, home: &Path, path: &str) -> bool {
+        self.record_of(home, path).is_some()
+    }
+
+    /// Lists a finished file (an export, or marked stretches joined: ranges.rs).
+    pub fn remember(&self, home: &Path, id: &str, record: ExportRecord) {
         let _held = self.records.lock();
         let mut records = read_records(home);
         let mut own: Vec<ExportRecord> = records
@@ -165,60 +575,83 @@ impl Exports {
             .filter(|one| one.path != record.path)
             .collect();
         own.push(record);
-        let whole: Vec<usize> = own
-            .iter()
-            .enumerate()
-            .filter(|(_, one)| one.whole)
-            .map(|(at, _)| at)
-            .collect();
-        let parts: Vec<usize> = own
-            .iter()
-            .enumerate()
-            .filter(|(_, one)| !one.whole)
-            .map(|(at, _)| at)
-            .collect();
-        let kept: Vec<usize> = whole
-            .iter()
-            .skip(whole.len().saturating_sub(KEEP_LISTED))
-            .chain(parts.iter().skip(parts.len().saturating_sub(KEEP_PARTS)))
-            .copied()
-            .collect();
-        let own: Vec<ExportRecord> = own
-            .into_iter()
-            .enumerate()
-            .filter(|(at, _)| kept.contains(at))
-            .map(|(_, one)| one)
-            .collect();
-        records.insert(id.to_owned(), own);
-        let mut text = Vec::new();
-        let mut writer = serde_json::Serializer::with_formatter(
-            &mut text,
-            serde_json::ser::PrettyFormatter::with_indent(b" "),
+        let whole = own.iter().filter(|one| one.whole).count();
+        let parts = own.len() - whole;
+        let (mut whole_skip, mut part_skip) = (
+            whole.saturating_sub(KEEP_LISTED),
+            parts.saturating_sub(KEEP_PARTS),
         );
-        let written = records
-            .serialize(&mut writer)
-            .map_err(|error| error.to_string())
-            .and_then(|()| {
-                write_atomic(&home.join("exports.json"), &text).map_err(|error| error.to_string())
-            });
-        if let Err(error) = written {
-            crate::diag::warn("export", &format!("couldn't list {}: {error}", id));
+        own.retain(|one| {
+            let skip = if one.whole {
+                &mut whole_skip
+            } else {
+                &mut part_skip
+            };
+            if *skip > 0 {
+                *skip -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        records.insert(id.to_owned(), own);
+        if let Err(error) = write_records(home, &records) {
+            crate::diag::warn("export", &format!("couldn't list {id}: {error}"));
         }
     }
 
-    fn note(&self, activity: Activity) {
-        let mut recent = self.recent.lock();
-        recent.insert(activity.id.clone(), activity);
-        let mut ended: Vec<(u64, String)> = recent
-            .values()
-            .filter(|one| one.state != "queued" && one.state != "running")
-            .map(|one| (one.updated_ms, one.id.clone()))
-            .collect();
-        ended.sort_by(|a, b| b.cmp(a));
-        for (_, old) in ended.into_iter().skip(KEEP_RECENT) {
-            recent.remove(&old);
+    /// Takes files off project `id`'s list (the parts of one joined), leaving the files as they are.
+    pub fn unlist(&self, home: &Path, id: &str, paths: &[String]) {
+        let _held = self.records.lock();
+        let mut records = read_records(home);
+        let Some(own) = records.get_mut(id) else {
+            return;
+        };
+        own.retain(|one| !paths.contains(&one.path));
+        if let Err(error) = write_records(home, &records) {
+            crate::diag::warn("export", &format!("couldn't unlist {id}'s parts: {error}"));
         }
     }
+
+    /// Deletes one of project `id`'s listed exports: its file and its place on the list. Only a listed export's file
+    /// is ever deleted.
+    pub fn delete(&self, home: &Path, id: &str, path: &str) -> Result<(), String> {
+        let _held = self.records.lock();
+        let mut records = read_records(home);
+        let own = records.get(id).cloned().unwrap_or_default();
+        if !own.iter().any(|record| record.path == path) {
+            return Err("not one of this project's exports".to_owned());
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{path}: {error}")),
+        }
+        records.insert(
+            id.to_owned(),
+            own.into_iter()
+                .filter(|record| record.path != path)
+                .collect(),
+        );
+        write_records(home, &records)?;
+        crate::diag::info("export", &format!("{id}: deleted the export {path}"));
+        Ok(())
+    }
+}
+
+/// A finished export says whether its file is still here, and where (checked on each read, not stored).
+fn with_place(job: &Activity) -> Activity {
+    let mut out = job.clone();
+    if job.state != "done" || job.path.is_empty() {
+        return out;
+    }
+    if is_file(Path::new(&job.path)) {
+        out.on_disk = Some(true);
+        out.saved = Some(crate::export_folder::home_path(Path::new(&job.path)));
+    } else {
+        out.on_disk = Some(false);
+    }
+    out
 }
 
 /// `<home>/exports.json`: each project's exports, oldest first.
@@ -244,6 +677,21 @@ fn read_records(home: &Path) -> std::collections::BTreeMap<String, Vec<ExportRec
         .unwrap_or_default()
 }
 
+fn write_records(
+    home: &Path,
+    records: &std::collections::BTreeMap<String, Vec<ExportRecord>>,
+) -> Result<(), String> {
+    let mut text = Vec::new();
+    let mut writer = serde_json::Serializer::with_formatter(
+        &mut text,
+        serde_json::ser::PrettyFormatter::with_indent(b" "),
+    );
+    records
+        .serialize(&mut writer)
+        .map_err(|error| error.to_string())?;
+    write_atomic(&home.join("exports.json"), &text).map_err(|error| error.to_string())
+}
+
 /// The engine's defaults with what was asked over them, field by field (routes.ts: `{...exportDefaults(), ...asked}`).
 pub fn options_of(asked: Option<&Value>) -> Result<ExportOptions, String> {
     let mut options =
@@ -256,59 +704,59 @@ pub fn options_of(asked: Option<&Value>) -> Result<ExportOptions, String> {
     serde_json::from_value(options).map_err(|error| error.to_string())
 }
 
-/// ~/Movies/Edit, or ~/Videos/Edit where Movies isn't a folder (paths.ts `defaultExportsDir`).
-pub fn default_exports_dir() -> PathBuf {
-    let home = user_home();
-    let movies = home.join("Movies");
-    if movies.is_dir() {
-        movies.join("Edit")
-    } else {
-        home.join("Videos").join("Edit")
-    }
-}
-
-/// The folder exports go to: the one saved in Settings (`export-folder.json`), else the suggestion.
-pub fn exports_dir(home: &Path) -> PathBuf {
-    std::fs::read_to_string(home.join("export-folder.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|saved| saved.get("path").and_then(Value::as_str).map(PathBuf::from))
-        .filter(|path| path.is_dir())
-        .unwrap_or_else(default_exports_dir)
-}
-
-/// `<exports folder>/<name>.mp4`, the name kept to letters, digits, spaces, `-` and `_`.
-pub fn default_export_path(home: &Path, project: &Project) -> PathBuf {
-    let safe: String = project
-        .name
-        .chars()
-        .map(|char| {
-            if char.is_alphanumeric() || " -_".contains(char) {
-                char
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = safe.trim();
-    exports_dir(home).join(format!(
-        "{}.mp4",
-        if trimmed.is_empty() { "Edit" } else { trimmed }
-    ))
-}
-
-/// The exported timeline's fingerprint: an edit since makes the project "not exported".
-pub fn timeline_hash(json: &str) -> String {
-    Sha256::digest(json.as_bytes())
+/// The exported timeline's fingerprint: the same whatever revision saved it, different after any edit.
+pub fn timeline_hash(project: &Project) -> String {
+    let text = serde_json::to_string(project).unwrap_or_default();
+    Sha256::digest(text.as_bytes())
         .iter()
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
 
-/// What a media is, for the keys of its chunks (exports.ts `contentOf`): a graphic by its code, cloud footage by its source while its original is what's read.
+/// The picture clips of an export's timeline ([id, start, duration] frames): a review note's moment finds its clip
+/// by them after later edits.
+pub fn clip_map(project: &Project) -> Vec<(String, i64, i64)> {
+    project
+        .clips
+        .iter()
+        .filter(|clip| matches!(clip.content, edit_core::ClipContent::Video { .. }))
+        .map(|clip| (clip.id.clone(), clip.start, clip.duration))
+        .collect()
+}
+
+/// Where an export's clip map is kept, by its timeline.
+pub fn map_file(home: &Path, timeline: &str) -> PathBuf {
+    home.join("export-maps").join(format!("{timeline}.json"))
+}
+
+/// Export options as JSON with sorted keys: two asks for the same export compare equal (and its watermark).
+pub fn options_key(options: &ExportOptions, watermark: Option<&str>) -> String {
+    // serde_json's maps are sorted by key: the value's text is the sorted text.
+    let text = serde_json::to_value(options)
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    match watermark {
+        Some(mark) => format!("{text}|watermark:{mark}"),
+        None => text,
+    }
+}
+
+/// Pictures told by their bytes, by file: a channel's watermark keyed by what it is (the same chunk on any machine).
+fn pictures() -> &'static Mutex<HashMap<String, String>> {
+    static PICTURES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    PICTURES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// What a media is, for the keys of its chunks (exports.ts `contentOf`): a noted picture by its bytes, a graphic by
+/// its code, cloud footage by its source while its original is what's read.
 fn content_of(media: &Media) -> Option<String> {
     let picture = format!("{}x{}", media.width, media.height);
+    if media.kind == edit_core::MediaKind::Image {
+        if let Some(sha) = pictures().lock().get(&media.path) {
+            return Some(format!("picture:{sha}:{picture}"));
+        }
+    }
     if let Some(effect) = &media.effect {
         let key = media.effect_key.as_ref()?;
         let alpha = if media.stacked_alpha {
@@ -330,7 +778,8 @@ fn content_of(media: &Media) -> Option<String> {
     is_it.then(|| format!("cloud:{}:{}:{picture}", cloud.source, cloud.size))
 }
 
-fn contents_of(project: &Project) -> HashMap<String, String> {
+/// Each media of `project` that can be told by its content, by id: what the engine keys its chunks by.
+pub fn contents_of(project: &Project) -> HashMap<String, String> {
     project
         .media
         .iter()
@@ -345,270 +794,22 @@ fn format_name(options: &ExportOptions) -> String {
         .unwrap_or_else(|| "h264".to_owned())
 }
 
-/// Says an export's state to the page; the `edit` command's feed hears it from that event (events.rs `attach`).
-fn tell(
-    app: &App,
-    project: &Project,
-    path: &str,
-    state: &'static str,
-    progress: f64,
-    error: Option<&str>,
-) {
-    let mut event = json!({ "type": "export", "id": project.id, "state": state, "progress": progress, "path": path });
-    if let (Some(error), Some(map)) = (error, event.as_object_mut()) {
-        map.insert("error".to_owned(), Value::String(error.to_owned()));
-    }
-    app.store.events.emit_value(&event);
-    app.exports.note(Activity {
-        id: project.id.clone(),
-        name: project.name.clone(),
-        path: path.to_owned(),
-        state,
-        progress,
-        updated_ms: now_ms(),
-        error: error.map(str::to_owned),
-    });
+/// The chunk folder of a project's exports (the engine's `chunks::folder`).
+pub fn chunk_folder(cache: &Path, name: &str) -> PathBuf {
+    edit_engine::chunks::folder(cache, name)
 }
 
-/// Starts exporting project `id` as it is now to `output` (its format's extension added); answers the file it writes.
-pub fn start(
-    app: &Arc<App>,
-    id: &str,
-    options: ExportOptions,
-    output: &Path,
-) -> Result<PathBuf, String> {
-    let live = app
-        .store
-        .get(id)
-        .ok_or_else(|| "no such project".to_owned())?;
-    start_from(
-        app,
-        (*live.project).clone(),
-        Some(live.rev),
-        timeline_hash(&live.json),
-        options,
-        output,
-    )
+/// Whether nothing of `name`'s earlier exports is kept to reuse: an export now renders every frame.
+fn nothing_to_reuse(cache: &Path, name: &str) -> bool {
+    std::fs::read_dir(chunk_folder(cache, name)).map_or(true, |mut dir| dir.next().is_none())
 }
 
-/// Starts exporting `project` as it was asked for (now, or as a restart kept it: `resume`); `timeline` is its
-/// hash, `rev` its revision when it's the edit as saved. Reads and writes files: off the async workers.
-pub fn start_from(
-    app: &Arc<App>,
-    project: Project,
-    rev: Option<u64>,
-    timeline: String,
-    options: ExportOptions,
-    output: &Path,
-) -> Result<PathBuf, String> {
-    let owned_id = project.id.clone();
-    let id = owned_id.as_str();
-    let plan = edit_engine::render::export_plan(&project, &options)?;
-    let path = edit_engine::export::with_extension(output, options.format);
-    if let Some(folder) = path
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(folder)
-            .map_err(|error| format!("couldn't make {}: {error}", folder.display()))?;
-    }
-    let shown_path = path.to_string_lossy().into_owned();
-    let stop = Arc::new(AtomicBool::new(false));
-    let run = {
-        let mut runs = app.exports.runs.lock();
-        *runs += 1;
-        *runs
-    };
-    // Another Export of the project takes the running one's place.
-    if let Some(old) = app.exports.running.lock().insert(
-        id.to_owned(),
-        Running {
-            stop: Arc::clone(&stop),
-            run,
-        },
-    ) {
-        old.stop.store(true, Ordering::Release);
-    }
-    // The timeline it's started with, kept so a restart carries it on as asked, never edits made since.
-    let snapshot = snapshot_file(app.store.home(), id);
-    let kept = serde_json::to_vec(&project)
-        .map_err(|error| error.to_string())
-        .and_then(|text| {
-            std::fs::create_dir_all(app.store.home().join("jobs"))
-                .and_then(|()| write_atomic(&snapshot, &text))
-                .map_err(|error| error.to_string())
-        });
-    if let Err(error) = kept {
-        app.exports.running.lock().remove(id);
-        return Err(format!(
-            "couldn't keep this export's timeline for a restart: {error}"
-        ));
-    }
-    let mut args = Map::new();
-    args.insert(
-        "options".to_owned(),
-        serde_json::to_value(&options).unwrap_or(Value::Null),
-    );
-    args.insert("output".to_owned(), Value::String(shown_path.clone()));
-    args.insert(
-        "snapshot".to_owned(),
-        Value::String(snapshot.to_string_lossy().into_owned()),
-    );
-    let key = app.jobs.begin("export", id, args, "", Some("rendering"));
-    tell(app, &project, &shown_path, "running", 0.0, None);
-    // Its timings: the export as a job, the engine's stages of this project under it (`edit timeline`).
-    let span = crate::trace::job(
-        "export",
-        "export",
-        crate::trace::Options {
-            key: Some(key.clone()),
-            subject: Some(id.to_owned()),
-            title: Some(project.name.clone()),
-            ..crate::trace::Options::default()
-        },
-    );
-    let unstarted = span.clone();
-    let cache = app.store.cache_dir();
-    let spawned = std::thread::Builder::new()
-        .name(format!("export {id}"))
-        .spawn({
-            let path = path.clone();
-            let app = Arc::clone(app);
-            move || {
-                let started = Instant::now();
-                let claim = crate::trace::engine_into(&project.id, &span);
-                let contents = contents_of(&project);
-                let sounds = HashMap::new();
-                let mut said = (Instant::now(), 0.0_f64);
-                let result = edit_engine::util::catch("the export", || {
-                    edit_engine::render::export_file_of(
-                        &project,
-                        &options,
-                        &plan,
-                        &path,
-                        &cache,
-                        &sounds,
-                        &contents,
-                        &stop,
-                        |progress| {
-                            let progress = f64::from(progress).clamp(0.0, 1.0);
-                            if said.0.elapsed() >= PROGRESS_EVERY || progress - said.1 >= 0.01 {
-                                said = (Instant::now(), progress);
-                                tell(&app, &project, &shown_path, "running", progress, None);
-                            }
-                        },
-                    )
-                })
-                .and_then(|result| result);
-                claim.release();
-                let replaced = app
-                    .exports
-                    .running
-                    .lock()
-                    .get(&project.id)
-                    .is_some_and(|running| running.run != run);
-                if !replaced {
-                    app.exports.running.lock().remove(&project.id);
-                }
-                let cancelled = stop.load(Ordering::Acquire);
-                if !replaced {
-                    let _ = std::fs::remove_file(snapshot_file(app.store.home(), &project.id));
-                }
-                match result {
-                    Ok(()) if !cancelled => {
-                        let took = started.elapsed().as_secs_f64();
-                        let frames = (plan.end - plan.start).max(0);
-                        let bytes = std::fs::metadata(&path).ok().map(|meta| meta.len());
-                        crate::diag::info(
-                            "export",
-                            &format!(
-                                "{} exported {frames} frames in {took:.1}s to {}",
-                                project.name,
-                                path.display()
-                            ),
-                        );
-                        tell(&app, &project, &shown_path, "done", 1.0, None);
-                        app.exports.remember(
-                            app.store.home(),
-                            &project.id,
-                            ExportRecord {
-                                path: shown_path.clone(),
-                                name: path.file_name().map_or_else(
-                                    || shown_path.clone(),
-                                    |name| name.to_string_lossy().into_owned(),
-                                ),
-                                finished_ms: now_ms(),
-                                seconds: took,
-                                bytes,
-                                frames,
-                                whole: plan.start == 0 && plan.end >= project.duration(),
-                                start: Some(plan.start),
-                                format: format_name(&options),
-                                fresh_fps: None,
-                                subtitles: None,
-                                timeline: Some(timeline),
-                                cloud_key: None,
-                                rev,
-                                language: None,
-                                rest: Map::new(),
-                            },
-                        );
-                        app.jobs.end(&key);
-                        span.end("ok", None);
-                    }
-                    // Cancelled (or replaced): the file it was writing is the engine's to remove.
-                    Ok(()) | Err(_) if cancelled => {
-                        span.end(
-                            "cancelled",
-                            Some(if replaced {
-                                "another export of it took its place"
-                            } else {
-                                "cancelled"
-                            }),
-                        );
-                        if !replaced {
-                            app.jobs.cancelled(&key);
-                            app.jobs.end(&key);
-                            tell(&app, &project, &shown_path, "cancelled", 0.0, None);
-                        }
-                    }
-                    Ok(()) => span.end("cancelled", Some("another export of it took its place")),
-                    Err(error) => {
-                        span.fail(&error);
-                        crate::diag::warn("export", &format!("{}: {error}", project.name));
-                        app.jobs.settle(
-                            &key,
-                            State::Failed,
-                            Some(&error),
-                            Some(crate::config::BUILD),
-                        );
-                        tell(&app, &project, &shown_path, "failed", 0.0, Some(&error));
-                    }
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        unstarted.fail(&format!("couldn't start the export: {error}"));
-        app.exports.running.lock().remove(id);
-        let _ = std::fs::remove_file(snapshot_file(app.store.home(), id));
-        app.jobs.settle(
-            &key_of("export", id, ""),
-            State::Failed,
-            Some(&error.to_string()),
-            Some(crate::config::BUILD),
-        );
-        return Err(format!("couldn't start the export: {error}"));
-    }
-    Ok(path)
-}
-
-/// Where an export's timeline is kept while it runs (exports.ts `snapshotFile`), removed as it ends.
+/// Where an export's timeline is kept while it runs, removed as it ends.
 pub fn snapshot_file(home: &Path, id: &str) -> PathBuf {
     home.join("jobs").join(format!("export-{id}.json"))
 }
 
-/// The project an export a restart cut short was started with, if it was kept: only the file Edit keeps for it,
-/// whatever else jobs.json names.
+/// The project an export a restart cut short was started with, if it was kept: only the file Edit keeps for it.
 fn resume_snapshot(home: &Path, id: &str, args: &Map<String, Value>) -> Option<Project> {
     let path = args.get("snapshot").and_then(Value::as_str)?;
     if Path::new(path) != snapshot_file(home, id) {
@@ -617,8 +818,7 @@ fn resume_snapshot(home: &Path, id: &str, args: &Map<String, Value>) -> Option<P
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// A kept timeline the last run left for an export its share carries on (the share keeps its own): removed. One
-/// this run wrote is newer than this process, and stays.
+/// A kept timeline the last run left for an export its share carries on: removed. One this run wrote stays.
 fn drop_left_snapshot(app: &App, id: &str, args: &Map<String, Value>) {
     let Some(path) = args.get("snapshot").and_then(Value::as_str) else {
         return;
@@ -637,16 +837,1800 @@ fn drop_left_snapshot(app: &App, id: &str, args: &Map<String, Value>) {
     }
 }
 
-/// Starts again an export a restart cut short (serve.ts `resumeExport`): with the timeline it was started with, not
-/// edits made since (the edit as it is now when that couldn't be read, and said so). A share's export is its
-/// share's to carry on; one whose share isn't running is kept failed for a build that has shares (Slice 3) to try
-/// again. Reads and writes files: off the async workers.
-pub fn resume(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
+/// The edit an export was taken of, with each effect's render whose file has gone since read from where the edit has
+/// that same render now (exports.ts `located`). The edit itself is unchanged: only where its renders are read from.
+fn located(snapshot: &Project, live: Option<&Project>) -> Project {
+    let Some(live) = live else {
+        return snapshot.clone();
+    };
+    let mut out = snapshot.clone();
+    for media in &mut out.media {
+        let (Some(name), Some(key)) = (media.effect.clone(), media.effect_key.clone()) else {
+            continue;
+        };
+        if media.cloud.is_some() || is_file(Path::new(&media.path)) {
+            continue;
+        }
+        let now = live.media.iter().find(|one| {
+            one.id == media.id
+                && one.effect.as_deref() == Some(name.as_str())
+                && one.effect_key.as_deref() == Some(key.as_str())
+        });
+        if let Some(now) = now {
+            media.path.clone_from(&now.path);
+            media.cloud.clone_from(&now.cloud);
+        }
+    }
+    out
+}
+
+/// Why an export of frames `start`–`end` can't read its footage now: signed out, with a clip there whose footage is
+/// only a cloud address here.
+fn signed_out_for(app: &App, project: &Project, start: i64, end: i64) -> Option<&'static str> {
+    if app.cloud.enabled() {
+        return None;
+    }
+    let shown: HashSet<&str> = project
+        .clips
+        .iter()
+        .filter(|clip| clip.start < end && clip.start + clip.duration > start)
+        .filter_map(|clip| clip.media_id())
+        .collect();
+    project
+        .media
+        .iter()
+        .any(|media| {
+            shown.contains(media.id.as_str()) && media.cloud.is_some() && media.path.contains("://")
+        })
+        .then_some(SIGN_IN_TO_EXPORT)
+}
+
+/// Whether an export that failed with `kind` waits and goes again by itself (room, the cloud's allowance, Drive's
+/// limit, a sign-in, the encoder); what nothing recognises fails with Retry.
+pub fn waits_on(kind: Option<Kind>) -> bool {
+    matches!(
+        kind,
+        Some(Kind::Room | Kind::Quota | Kind::Limit | Kind::Signin | Kind::Encoder)
+    )
+}
+
+/// The frames of `plan` a channel's logo shows over (channel_marks.ts `storySpans`): the story parts, less the
+/// frames a reused case plays; the footage between cut-ins when no story was found; all of it without a script.
+pub fn story_spans(project: &Project, start: i64, end: i64) -> Vec<(i64, i64)> {
+    const SHORTEST: f64 = 0.5;
+    let sections = edit_core::sections(project);
+    let story: Vec<(i64, i64)> = sections
+        .parts
+        .iter()
+        .filter(|part| part.kind == edit_core::SectionKind::Story)
+        .map(|part| (part.start, part.end))
+        .collect();
+    let between = if story.is_empty() {
+        sections
+            .parts
+            .iter()
+            .filter(|part| part.kind == edit_core::SectionKind::Intro)
+            .map(|part| (part.start, part.end))
+            .collect()
+    } else {
+        story
+    };
+    let mut spans = if between.is_empty() {
+        vec![(start, end)]
+    } else {
+        between
+    };
+    let blocks = project
+        .script
+        .as_ref()
+        .map(|script| script.blocks.as_slice())
+        .unwrap_or_default();
+    let reused_label = |label: &str| {
+        label == "Reuse (the whole video)"
+            || label
+                .strip_prefix("Reuse (case ")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+    };
+    let mut reused_media: HashSet<&str> = HashSet::new();
+    let mut reused_clips: HashSet<&str> = HashSet::new();
+    for block in blocks {
+        if let ScriptBlock::Footage {
+            label,
+            media,
+            notes,
+            clip,
+            ..
+        } = block
+        {
+            if reused_label(label) {
+                if let Some(media) = media {
+                    reused_media.insert(media);
+                }
+            }
+            if notes
+                .iter()
+                .any(|note| note.starts_with("Reused script (preserve ranges and cut-in words): "))
+            {
+                if let Some(clip) = clip {
+                    reused_clips.insert(clip);
+                }
+            }
+        }
+    }
+    let reused: Vec<(i64, i64)> = project
+        .clips
+        .iter()
+        .filter(|clip| {
+            let heard_or_seen = matches!(
+                clip.content,
+                edit_core::ClipContent::Video { .. } | edit_core::ClipContent::Audio { .. }
+            );
+            (heard_or_seen && clip.media_id().is_some_and(|id| reused_media.contains(id)))
+                || reused_clips.contains(clip.id.as_str())
+        })
+        .map(|clip| (clip.start, clip.start + clip.duration))
+        .collect();
+    for (from, to) in reused {
+        spans = spans
+            .into_iter()
+            .flat_map(|(a, b)| {
+                if to <= a || from >= b {
+                    vec![(a, b)]
+                } else {
+                    [(a, b.min(from)), (a.max(to), b)]
+                        .into_iter()
+                        .filter(|(x, y)| y > x)
+                        .collect()
+                }
+            })
+            .collect();
+    }
+    let shortest = (SHORTEST * project.fps()).round() as i64;
+    let mut clipped: Vec<(i64, i64)> = spans
+        .into_iter()
+        .map(|(a, b)| (a.max(start), b.min(end)))
+        .filter(|(a, b)| b > a)
+        .collect();
+    clipped.sort_by_key(|span| span.0);
+    let mut joined: Vec<(i64, i64)> = Vec::new();
+    for (a, b) in clipped {
+        match joined.last_mut() {
+            Some(last) if a - last.1 < shortest => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    joined.retain(|(a, b)| b - a >= shortest);
+    joined
+}
+
+/// The watermark an export of `project` carries (channels.ts `watermarkFor`): a channel's project carries its
+/// channel's own logo (the same picture asked by another channel's mark is named as its own), or the one picked.
+pub async fn watermark_for(app: &App, project: &Project, picked: Option<&str>) -> Option<String> {
+    let picked = picked.filter(|picked| !picked.is_empty())?;
+    let key = project.channel.as_deref().filter(|key| !key.is_empty());
+    let Some(key) = key else {
+        return Some(picked.to_owned());
+    };
+    crate::channels::refresh(app).await;
+    let Some(channel) = app.channels.channel_of(Some(key)) else {
+        return Some(picked.to_owned());
+    };
+    let Some((asked, _)) = crate::channel_marks::read_mark(picked) else {
+        return crate::channel_marks::mark_for(&channel);
+    };
+    let others = app.channels.known();
+    let mut order = vec![channel.clone()];
+    order.extend(
+        others
+            .into_iter()
+            .filter(|other| crate::channels::key_of(other) != key),
+    );
+    for one in order {
+        let Some(mark) = crate::channel_marks::mark_for(&one) else {
+            continue;
+        };
+        if crate::channel_marks::read_mark(&mark).is_some_and(|(theirs, _)| theirs == asked) {
+            return Some(mark);
+        }
+    }
+    Some(picked.to_owned())
+}
+
+/// A mark's picture on this computer, probed, with its look (channel_marks.ts `addWatermark`'s first half).
+pub async fn resolve_mark(app: &App, mark: &str) -> Result<Mark, String> {
+    let Some((picture, look)) = crate::channel_marks::read_mark(mark) else {
+        return Err("that watermark isn't one Edit knows: pick it again".to_owned());
+    };
+    let (path, code, name) = crate::channel_marks::picture_file(app, &picture).await?;
+    let probing = path.clone();
+    let (probe, sha256) = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&probing).map_err(|error| error.to_string())?;
+        let sha: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        edit_engine::media::probe(&probing).map(|probe| (probe, sha))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if probe.kind != edit_core::MediaKind::Image {
+        return Err(format!("{name} watermark isn't a picture"));
+    }
+    Ok(Mark {
+        logo: Logo {
+            id: format!("watermark-{}", code.to_lowercase()),
+            name: format!("{code} watermark"),
+            path: path.to_string_lossy().into_owned(),
+            width: probe.width,
+            height: probe.height,
+            duration: probe.duration,
+        },
+        look,
+        sha256,
+    })
+}
+
+/// `project` with `mark` over the story's stretches of `plan`.
+fn with_mark(project: &Project, plan: &Plan, mark: &Mark) -> Result<Project, String> {
+    pictures()
+        .lock()
+        .insert(mark.logo.path.clone(), mark.sha256.clone());
+    let spans = story_spans(project, plan.start, plan.end);
+    let shown: i64 = spans.iter().map(|(a, b)| b - a).sum();
+    crate::diag::info(
+        "watermark",
+        &format!(
+            "{}: {} at {}%, {}, over {} stretches of story ({} of {} s)",
+            project.name,
+            mark.logo.name,
+            (mark.look.opacity * 100.0).round(),
+            if mark.look.motion { "moving" } else { "still" },
+            spans.len(),
+            (shown as f64 / project.fps()).round(),
+            ((plan.end - plan.start) as f64 / project.fps()).round()
+        ),
+    );
+    crate::channel_marks::with_watermark(
+        project, plan.start, plan.end, &mark.logo, &spans, &mark.look,
+    )
+}
+
+/// Frees room on the cache's disk until `wanted` bytes are free, as far as the cache can give (cache_cleanup.rs).
+fn make_room(app: &App, wanted: u64) {
+    let context = crate::platform::cache_context(app);
+    let limits = crate::cache_cleanup::Limits {
+        free_bytes: wanted,
+        ..crate::cache_cleanup::Limits::default()
+    };
+    let (report, _, _) = app.platform.cleaner.pass(&context, &limits, now_ms());
+    if report.files > 0 {
+        crate::diag::info(
+            "export",
+            &format!(
+                "made room for an export: {:.2} GB in {} files",
+                report.bytes as f64 / 1e9,
+                report.files
+            ),
+        );
+    }
+}
+
+fn free_on(path: &Path) -> u64 {
+    crate::cache_cleanup::free_bytes(path)
+}
+
+/// Says an export's state to the page (`{type: "export", id, state, progress, path, …}`) and keeps it for
+/// `GET …/export` and the Exports queue; the `edit` command's feed hears it from that event (events.rs `attach`).
+fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<String, Value>) {
+    let mut reg = app.exports.reg.lock();
+    let now = now_ms();
+    let Some(running) = reg.jobs.get(id) else {
+        return;
+    };
+    let phase = extra
+        .get("phase")
+        .and_then(Value::as_str)
+        .filter(|phase| !phase.is_empty())
+        .map(str::to_owned);
+    let error = extra
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let (name, output, note, seconds, started_ms, share, made) = (
+        running.name.clone(),
+        running.output.clone(),
+        running.note.clone(),
+        running.seconds,
+        running.started_ms,
+        running.share,
+        running.made,
+    );
+    let queue = (state == "queued")
+        .then(|| queue_info(&mut reg, id, now))
+        .flatten();
+    let waiting = (state == "queued").then(|| queue_text(&mut reg, id, now));
+    if state == "running" {
+        if let Some(running) = reg.jobs.get_mut(id) {
+            running.current = progress;
+        }
+    }
+    let eta_ms = if state == "running" {
+        remaining_ms(&mut reg, id, now)
+    } else {
+        queue.as_ref().and_then(|queue| queue.3)
+    };
+    let activity = Activity {
+        id: id.to_owned(),
+        name,
+        path: output.clone(),
+        state,
+        progress,
+        updated_ms: now,
+        error: error.clone(),
+        note,
+        waiting: waiting.clone(),
+        phase: phase.clone(),
+        seconds: Some(seconds),
+        started_ms: Some(started_ms),
+        share: share.then_some(true),
+        made: (state == "running").then_some(made).flatten(),
+        eta_s: eta_ms.map(|ms| (ms / 1000.0).round().max(1.0) as u64),
+        queue_position: queue.as_ref().map(|queue| queue.0),
+        queue_behind: queue.as_ref().and_then(|queue| queue.1.clone()),
+        queue_length: queue.as_ref().map(|queue| queue.2),
+        ..Activity::default()
+    };
+    reg.recent.insert(id.to_owned(), activity.clone());
+    // Every active job kept, and only the latest ended ones.
+    let mut ended: Vec<(u64, String)> = reg
+        .recent
+        .values()
+        .filter(|one| one.state != "queued" && one.state != "running")
+        .map(|one| (one.updated_ms, one.id.clone()))
+        .collect();
+    ended.sort_by(|a, b| b.cmp(a));
+    for (_, old) in ended.into_iter().skip(KEEP_RECENT) {
+        reg.recent.remove(&old);
+        reg.held.remove(&old);
+    }
+    drop(reg);
+    let mut event =
+        json!({ "type": "export", "id": id, "state": state, "progress": progress, "path": output });
+    if let Some(map) = event.as_object_mut() {
+        for (key, value) in extra {
+            map.insert(key, value);
+        }
+        if let Some(phase) = phase {
+            map.insert("phase".to_owned(), Value::String(phase));
+        }
+        if let Some(waiting) = waiting {
+            map.insert("waiting".to_owned(), Value::String(waiting));
+        }
+        if let Some(eta) = activity.eta_s {
+            map.insert("eta_s".to_owned(), Value::from(eta));
+        }
+        if let Some((position, behind, length)) = activity.queue_position.map(|position| {
+            (
+                position,
+                activity.queue_behind.clone(),
+                activity.queue_length,
+            )
+        }) {
+            map.insert("queue_position".to_owned(), Value::from(position));
+            map.insert("queue_length".to_owned(), json!(length));
+            if let Some(behind) = behind {
+                map.insert("queue_behind".to_owned(), Value::String(behind));
+            }
+        }
+    }
+    app.store.events.emit_value(&event);
+}
+
+/// An outcome said once its export has left the registry (a queued one cancelled).
+fn publish_ended(app: &App, activity: Activity) {
+    let event = json!({ "type": "export", "id": activity.id, "state": activity.state, "progress": activity.progress, "path": activity.path });
+    app.exports
+        .reg
+        .lock()
+        .recent
+        .insert(activity.id.clone(), activity);
+    app.store.events.emit_value(&event);
+}
+
+/// This export's whole time from this computer's measured pace, or from its own once that's clear.
+fn total_ms(reg: &Registry, id: &str, spf: Option<f64>, now: u64) -> Option<f64> {
+    let running = reg.jobs.get(id)?;
+    if let Some(spf) = spf.filter(|_| running.frames > 0) {
+        return Some(running.frames as f64 * spf * 1000.0);
+    }
+    match running.run_started_ms {
+        Some(started) if running.current >= 0.03 => {
+            let elapsed = now.saturating_sub(started).max(1) as f64;
+            Some(elapsed / running.current)
+        }
+        _ => None,
+    }
+}
+
+/// A time left smoothed: counting down between looks, moving toward a new pace gradually.
+fn smooth_eta(running: &mut Running, raw: Option<f64>, now: u64) -> Option<f64> {
+    let Some(raw) = raw.filter(|raw| raw.is_finite()) else {
+        running.eta = None;
+        return None;
+    };
+    let mut value = raw.max(1000.0);
+    if let Some((was, at)) = running.eta {
+        let dt = now.saturating_sub(at) as f64;
+        let expected = (was - dt).max(0.0);
+        let pull = 1.0 - (-(dt / 1000.0) / 8.0).exp();
+        value = expected + (value - expected) * pull;
+        if value > expected && raw < expected * 1.25 + 15_000.0 {
+            value = expected;
+        }
+    }
+    running.eta = Some((value, now));
+    Some(value)
+}
+
+/// A running export's time left at its own pace once real progress has moved; before that this computer's pace.
+fn remaining_ms(reg: &mut Registry, id: &str, now: u64) -> Option<f64> {
+    let spf = reg.spf;
+    let total = total_ms(reg, id, spf, now);
+    let running = reg.jobs.get_mut(id)?;
+    let started = running.run_started_ms?;
+    let elapsed = now.saturating_sub(started) as f64;
+    let done = running.current.clamp(0.0, 0.999);
+    let raw = if done >= 0.03 && elapsed >= 5_000.0 {
+        Some(elapsed * (1.0 - done) / done)
+    } else {
+        total.map(|total| (total - elapsed).max(1000.0))
+    };
+    smooth_eta(running, raw, now)
+}
+
+/// The exports rendering now, oldest first.
+fn active_exports(reg: &Registry) -> Vec<String> {
+    let mut active: Vec<(&String, u64)> = reg
+        .jobs
+        .iter()
+        .filter(|(_, one)| !one.queued && !one.cancelled)
+        .map(|(id, one)| (id, one.run_started_ms.unwrap_or(0)))
+        .collect();
+    active.sort_by_key(|one| one.1);
+    active.into_iter().map(|(id, _)| id.clone()).collect()
+}
+
+/// A queued export's place (the running export counted as #1), what holds it up, the line's length, and its time.
+fn queue_info(
+    reg: &mut Registry,
+    id: &str,
+    now: u64,
+) -> Option<(usize, Option<String>, usize, Option<f64>)> {
+    let at = reg.queue.iter().position(|one| one == id)?;
+    let active = active_exports(reg);
+    let ahead: Vec<String> = reg.queue.iter().take(at).cloned().collect();
+    let predecessor = ahead
+        .last()
+        .or_else(|| active.last())
+        .and_then(|one| reg.jobs.get(one))
+        .map(|one| one.name.clone());
+    let position = active.len() + ahead.len() + 1;
+    let length = active.len() + reg.queue.len();
+    if active.is_empty() {
+        return Some((position, predecessor, length, None));
+    }
+    let mut lanes: Vec<f64> = Vec::new();
+    for one in &active {
+        match remaining_ms(reg, one, now) {
+            Some(left) => lanes.push(left),
+            None => return Some((position, predecessor, length, None)),
+        }
+    }
+    let spf = reg.spf;
+    let mut eta = None;
+    for one in ahead.iter().chain(std::iter::once(&id.to_owned())) {
+        let Some(whole) = total_ms(reg, one, spf, now) else {
+            return Some((position, predecessor, length, None));
+        };
+        let (lane, _) = lanes
+            .iter()
+            .enumerate()
+            .fold((0, f64::INFINITY), |best, (at, left)| {
+                if *left < best.1 {
+                    (at, *left)
+                } else {
+                    best
+                }
+            });
+        if let Some(left) = lanes.get_mut(lane) {
+            *left += whole;
+            if one == id {
+                eta = Some(*left);
+            }
+        }
+    }
+    let eta = match (eta, reg.jobs.get_mut(id)) {
+        (Some(eta), Some(running)) => smooth_eta(running, Some(eta), now),
+        _ => None,
+    };
+    Some((position, predecessor, length, eta))
+}
+
+/// What a queued export waits as: its place, what export is ahead, then the capacity reason.
+fn queue_text(reg: &mut Registry, id: &str, now: u64) -> String {
+    let place = match queue_info(reg, id, now) {
+        Some((position, behind, _, _)) => match behind {
+            Some(behind) => format!("#{position} behind {behind} export"),
+            None => format!("#{position}"),
+        },
+        None => "in line".to_owned(),
+    };
+    let waiting = reg
+        .jobs
+        .get(id)
+        .and_then(|one| one.waiting.clone())
+        .filter(|waiting| !waiting.is_empty());
+    match waiting {
+        Some(waiting) => format!("{place} · {waiting}"),
+        None => place,
+    }
+}
+
+/// A queued export's row in the job table kept honest: queued, with its place, never running at 0%.
+fn note_queued(app: &App, id: &str) {
+    let (key, line) = {
+        let mut reg = app.exports.reg.lock();
+        let line = queue_text(&mut reg, id, now_ms());
+        let Some(running) = reg.jobs.get_mut(id) else {
+            return;
+        };
+        if running.queue_line.as_deref() == Some(line.as_str()) || running.stretch {
+            return;
+        }
+        running.queue_line = Some(line.clone());
+        (running.key.clone(), line)
+    };
+    app.jobs.queued(&key, &line, Map::new());
+}
+
+/// A queued export says where it stands.
+fn notify(app: &App, id: &str) {
+    let going = app
+        .exports
+        .reg
+        .lock()
+        .jobs
+        .get(id)
+        .is_some_and(|one| one.queued && !one.cancelled);
+    if going {
+        note_queued(app, id);
+        publish(app, id, "queued", 0.0, Map::new());
+    }
+}
+
+/// Starts what waits in line while this computer has room for another (export_capacity.rs).
+pub fn drain(app: &Arc<App>) {
+    let machine = machine(app);
+    let most = app.exports.most_at_once(&machine);
+    let set = *app.exports.most.lock();
+    let spf = crate::export_speeds::export_spf(app.store.home());
+    let mut actions: Vec<Action> = Vec::new();
+    {
+        let mut guard = app.exports.reg.lock();
+        let reg = &mut *guard;
+        reg.spf = spf;
+        let jobs = &reg.jobs;
+        reg.queue
+            .retain(|id| jobs.get(id).is_some_and(|one| !one.cancelled && one.queued));
+        let mut order: Vec<(f64, u64, String)> = reg
+            .queue
+            .iter()
+            .filter_map(|id| {
+                jobs.get(id)
+                    .map(|one| (one.cost, one.started_ms, id.clone()))
+            })
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        reg.queue = order.into_iter().map(|(_, _, id)| id).collect();
+        while !reg.ahead.is_empty() || !reg.queue.is_empty() {
+            let room = export_capacity::no_room(
+                reg.local_active,
+                &machine,
+                set,
+                &mut reg.tight_since,
+                now_ms(),
+                THIS_MACHINE,
+            );
+            if room.is_some() && !reg.queue.is_empty() && !reg.lent_to.is_empty() {
+                // Smooth playback's render holds a place an export someone asked for wants: it gives way.
+                let why = "waiting for smooth playback's render to stop";
+                for id in reg.queue.clone() {
+                    if let Some(one) = reg.jobs.get_mut(&id) {
+                        if one.waiting.as_deref() != Some(why) {
+                            one.waiting = Some(why.to_owned());
+                            waits_for(one, Some(why));
+                            actions.push(Action::Notify(id));
+                        }
+                    }
+                }
+                for place in &mut reg.lent_to {
+                    if place.asked {
+                        continue;
+                    }
+                    if let Some(give_way) = &place.give_way {
+                        place.asked = true;
+                        actions.push(Action::GiveWay(Arc::clone(give_way)));
+                    }
+                }
+                if reg.lent_to.iter().any(|place| place.give_way.is_some()) {
+                    break;
+                }
+            }
+            if let Some(room) = room {
+                let why = if reg.lent > 0 && reg.local_active == reg.lent {
+                    "waiting for smooth playback's render to finish".to_owned()
+                } else {
+                    room
+                };
+                for id in reg.queue.clone() {
+                    if let Some(one) = reg.jobs.get_mut(&id) {
+                        if one.waiting.as_deref() != Some(why.as_str()) {
+                            one.waiting = Some(why.clone());
+                            waits_for(one, Some(&why));
+                            actions.push(Action::Notify(id));
+                        }
+                    }
+                }
+                // Waiting on room rather than on an export to end: looked at again in a while.
+                if reg.local_active < most && !reg.recheck {
+                    reg.recheck = true;
+                    actions.push(Action::Recheck);
+                }
+                break;
+            }
+            if reg.queue.is_empty() {
+                let Some(turn) = reg.ahead.pop_front() else {
+                    break;
+                };
+                reg.local_active += 1;
+                reg.lent += 1;
+                reg.lent_to.push(Lent {
+                    id: turn.id,
+                    give_way: turn.give_way,
+                    asked: false,
+                });
+                actions.push(Action::Give(turn.sender, turn.id));
+                continue;
+            }
+            let id = reg.queue.remove(0);
+            if reg.local_active > 0 {
+                actions.push(Action::Log(format!(
+                    "starting another export beside {} running ({})",
+                    reg.local_active,
+                    export_capacity::standing(&machine)
+                )));
+            }
+            reg.local_active += 1;
+            if let Some(one) = reg.jobs.get_mut(&id) {
+                one.queued = false;
+                one.waiting = None;
+                one.run_started_ms = Some(now_ms());
+                one.eta = None;
+                waits_for(one, None);
+                if !one.stretch {
+                    actions.push(Action::Step(one.key.clone()));
+                }
+            }
+            if let Some(start) = reg.starts.remove(&id) {
+                actions.push(Action::Start(start));
+            }
+            // Every place behind it moved up one.
+            for other in reg.queue.clone() {
+                actions.push(Action::Notify(other));
+            }
+        }
+    }
+    for action in actions {
+        match action {
+            Action::Start(start) => start(),
+            Action::Notify(id) => notify(app, &id),
+            Action::Step(key) => app.jobs.step(&key, "exporting", Map::new()),
+            Action::GiveWay(give_way) => give_way(),
+            Action::Give(sender, id) => {
+                let place = Place {
+                    app: Arc::downgrade(app),
+                    id,
+                };
+                // A wait dropped meanwhile: the place comes straight back (its drop).
+                let _ = sender.send(place);
+            }
+            Action::Recheck => {
+                let weak = Arc::downgrade(app);
+                let after =
+                    Duration::from_millis(app.exports.tune.recheck_ms.load(Ordering::Relaxed));
+                let _ = std::thread::Builder::new()
+                    .name("export line".to_owned())
+                    .spawn(move || {
+                        std::thread::sleep(after);
+                        if let Some(app) = weak.upgrade() {
+                            app.exports.reg.lock().recheck = false;
+                            drain(&app);
+                        }
+                    });
+            }
+            Action::Log(line) => crate::diag::info("export", &line),
+        }
+    }
+}
+
+/// An export here let go of its place: the next in line may start.
+fn release_one(app: &Arc<App>) {
+    {
+        let mut reg = app.exports.reg.lock();
+        reg.local_active = reg.local_active.saturating_sub(1);
+    }
+    drain(app);
+}
+
+/// A queued export cancelled before it started: out of the line, its row crossed off.
+fn cancel_queued(app: &Arc<App>, id: &str) {
+    let running = {
+        let mut reg = app.exports.reg.lock();
+        reg.queue.retain(|one| one != id);
+        reg.starts.remove(id);
+        reg.jobs.remove(id)
+    };
+    let Some(running) = running else {
+        return;
+    };
+    waits_for(&running, None);
+    running
+        .span
+        .end("cancelled", Some("cancelled while it waited its turn"));
+    publish_ended(
+        app,
+        Activity {
+            id: id.to_owned(),
+            name: running.name.clone(),
+            path: running.output.clone(),
+            state: "cancelled",
+            progress: 0.0,
+            updated_ms: now_ms(),
+            ..Activity::default()
+        },
+    );
+    if !running.stretch {
+        app.jobs.cancelled(&running.key);
+        app.jobs.end(&running.key);
+    }
+    if let Some(snapshot) = &running.snapshot {
+        let _ = std::fs::remove_file(snapshot);
+    }
+    drain(app);
+}
+
+/// Primes what the line reads off the async workers (the chip's name: a program on a Mac).
+pub fn attach(app: &Arc<App>) {
+    let _ = app.exports.app.get_or_init(|| Arc::downgrade(app));
+    tokio::task::spawn_blocking(|| {
+        let _ = export_capacity::chip();
+    });
+}
+
+/// Starts exporting `project` as `options` ask; answers the file it will write (`output` with its format's extension).
+/// Reads and writes files: off the async workers. `mark`: the watermark `extra.watermark` names, resolved
+/// (`resolve_mark`).
+pub fn start(
+    app: &Arc<App>,
+    project: Project,
+    options: ExportOptions,
+    output: &Path,
+    extra: Extra,
+    mark: Option<Mark>,
+) -> Result<PathBuf, String> {
+    app.exports.app_of(app);
+    let span = crate::trace::job(
+        "export",
+        if extra.share {
+            "share's export"
+        } else if extra.stretch {
+            "stretch's export"
+        } else {
+            "export"
+        },
+        crate::trace::Options {
+            key: Some(key_of("export", &project.id, "")),
+            subject: Some(project.id.clone()),
+            title: Some(project.name.clone()),
+            attrs: Some(
+                [("format".to_owned(), Value::String(format_name(&options)))]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..crate::trace::Options::default()
+        },
+    );
+    let started = begin(app, project, options, output, extra, mark, span.clone());
+    if let Err(error) = &started {
+        span.fail(error);
+    }
+    started
+}
+
+fn begin(
+    app: &Arc<App>,
+    project: Project,
+    options: ExportOptions,
+    output: &Path,
+    extra: Extra,
+    mark: Option<Mark>,
+    span: Span,
+) -> Result<PathBuf, String> {
+    let home = app.store.home().to_path_buf();
+    // The edit as it was asked for: what a restart starts from, its language laid on again.
+    let own = project.clone();
+    let project = match extra.language.as_deref() {
+        Some(code) => crate::in_language::in_language(&project, code),
+        None => project,
+    };
+    // Nothing final while footage is missing: the button's, the agent's and a retry's export wait alike.
+    if let Some(held) = crate::export_footage::held(&home, &project) {
+        return Err(held);
+    }
+    let rev = extra.rev.or_else(|| {
+        app.store
+            .get(&project.id)
+            .filter(|live| *live.project == project)
+            .map(|live| live.rev)
+    });
+    let plan = edit_engine::render::export_plan(&project, &options)?;
+    let mut attrs = Map::new();
+    attrs.insert("frames".to_owned(), json!((plan.end - plan.start).max(0)));
+    span.set(attrs);
+    // The edit as it is, before a watermark goes over it: what this export is of (its hash and clip map).
+    let edit = project.clone();
+    let project = match &mark {
+        Some(mark) => with_mark(&project, &plan, mark)?,
+        None => project,
+    };
+    let chunks = edit_engine::render::chunk_name(&project, &options, &plan);
+    let mut path = edit_engine::export::with_extension(output, options.format);
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| format!("couldn't make {}: {error}", folder.display()))?;
+    let name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .ok_or_else(|| "export needs a file name".to_owned())?;
+    let real = std::fs::canonicalize(&folder).map_err(|error| error.to_string())?;
+    path = real.join(name);
+    if path.exists() {
+        let existing = std::fs::canonicalize(&path).ok();
+        let overwrites = project
+            .media
+            .iter()
+            .any(|media| existing.is_some() && std::fs::canonicalize(&media.path).ok() == existing);
+        if overwrites {
+            return Err("export would overwrite source footage; choose another file".to_owned());
+        }
+    }
+    // Refused up front when the disks can't hold it, never halfway: Edit's own cache gives room first.
+    let cache = app.store.cache_dir();
+    let own_chunks = chunks.clone().unwrap_or_else(|| project.id.clone());
+    let last = export_bar::last_chunks(&chunk_folder(&cache, &own_chunks));
+    let fps = options.fps.map_or_else(|| project.fps(), f64::from);
+    let sizes = Sizes {
+        bytes: export_bar::expected_bytes(&options, &plan, fps, last.as_ref()),
+        review: if extra.share {
+            export_bar::review_bytes((plan.end - plan.start).max(0) as f64 / fps.max(1.0))
+        } else {
+            0
+        },
+        restore: 0,
+        made: 0.0,
+    };
+    let device = |path: &Path| export_bar::device_of(path);
+    let mut short = export_bar::room_for(sizes, &cache, &real, &free_on, &device);
+    if short.is_some() {
+        make_room(
+            app,
+            export_bar::room_wanted(sizes, &cache, &real, &device)
+                + crate::cache_cleanup::KEEP_FREE_BYTES,
+        );
+        short = export_bar::room_for(sizes, &cache, &real, &free_on, &device);
+    }
+    if let Some(short) = short {
+        return Err(short);
+    }
+    let whole = matches!(options.format, Format::H264 | Format::Hevc | Format::Prores)
+        && plan.start == 0
+        && plan.end >= project.duration()
+        && plan.end > 0;
+    if extra.drive == Some(true) && !whole {
+        return Err("only a whole video export (MP4 or MOV) uploads to Drive".to_owned());
+    }
+    let shown_path = path.to_string_lossy().into_owned();
+    {
+        let reg = app.exports.reg.lock();
+        if let Some(already) = reg.jobs.get(&project.id) {
+            let file = Path::new(&already.output)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return Err(format!("this project already has an export running (into {file}): wait for it (wait {{for: [\"export\"]}}) or cancel it"));
+        }
+        if reg.jobs.values().any(|one| one.output == shown_path) {
+            return Err("another export is writing this output path".to_owned());
+        }
+    }
+    // The timeline it's started with (the edit, not its language or the watermark over it: a restart lays those on
+    // again), so a restart carries it on as asked, never edits made since.
+    let snapshot = (!extra.stretch).then(|| snapshot_file(&home, &own.id));
+    if let Some(snapshot) = &snapshot {
+        serde_json::to_vec(&own)
+            .map_err(|error| error.to_string())
+            .and_then(|text| {
+                std::fs::create_dir_all(home.join("jobs"))
+                    .and_then(|()| write_atomic(snapshot, &text))
+                    .map_err(|error| error.to_string())
+            })
+            .map_err(|error| {
+                format!("couldn't keep this export's timeline for a restart: {error}")
+            })?;
+    }
+    let mut args = Map::new();
+    args.insert(
+        "options".to_owned(),
+        serde_json::to_value(&options).unwrap_or(Value::Null),
+    );
+    args.insert("output".to_owned(), Value::String(shown_path.clone()));
+    if let Some(drive) = extra.drive {
+        args.insert("drive".to_owned(), Value::Bool(drive));
+    }
+    if let Some(snapshot) = &snapshot {
+        args.insert(
+            "snapshot".to_owned(),
+            Value::String(snapshot.to_string_lossy().into_owned()),
+        );
+    }
+    for (name, on) in [
+        ("keepLocal", extra.keep_local),
+        ("share", extra.share),
+        ("replace", extra.replace),
+    ] {
+        if on {
+            args.insert(name.to_owned(), Value::Bool(true));
+        }
+    }
+    for (name, value) in [
+        ("note", &extra.note),
+        ("watermark", &extra.watermark),
+        ("language", &extra.language),
+    ] {
+        if let Some(value) = value {
+            args.insert(name.to_owned(), Value::String(value.clone()));
+        }
+    }
+    // A stretch's key is never written, so settling or ending it changes nothing in the job table.
+    let key = if extra.stretch {
+        key_of("export", &project.id, "stretch")
+    } else {
+        app.jobs.begin("export", &project.id, args, "", None)
+    };
+    let frames = (plan.end - plan.start).max(0);
+    let mut bytes = Map::new();
+    bytes.insert("bytes_expected".to_owned(), json!(sizes.bytes));
+    span.set(bytes);
+    let stop = Arc::new(AtomicBool::new(false));
+    let id = project.id.clone();
+    let running = Running {
+        name: project.name.clone(),
+        output: shown_path.clone(),
+        key: key.clone(),
+        chunks: chunks.clone(),
+        stop: Arc::clone(&stop),
+        cancelled: false,
+        queued: true,
+        timeline: timeline_hash(&edit),
+        rev,
+        language: extra
+            .language
+            .clone()
+            .filter(|language| language != crate::in_language::ORIGINAL),
+        options_key: options_key(&options, extra.watermark.as_deref()),
+        clips: clip_map(&edit),
+        share: extra.share,
+        note: extra.note.clone().filter(|note| !note.is_empty()),
+        waiting: None,
+        stretch: extra.stretch,
+        beats: if extra.stretch {
+            extra.beats.clone()
+        } else {
+            Some(key.clone())
+        },
+        sizes,
+        seconds: frames as f64 / fps.max(1.0),
+        frames,
+        cost: frames.max(1) as f64 * f64::from(plan.width.max(1)) * f64::from(plan.height.max(1)),
+        started_ms: now_ms(),
+        run_started_ms: None,
+        current: 0.0,
+        eta: None,
+        queue_line: None,
+        made: None,
+        snapshot: snapshot.clone(),
+        span: span.clone(),
+    };
+    let job = Render {
+        project,
+        options: options.clone(),
+        plan,
+        output: path.clone(),
+        id: id.clone(),
+        stop,
+        span,
+        whole,
+    };
+    {
+        let mut reg = app.exports.reg.lock();
+        reg.jobs.insert(id.clone(), running);
+        reg.held.insert(
+            id.clone(),
+            Held {
+                options,
+                output: path.clone(),
+                extra: Extra {
+                    rev: None,
+                    ..extra.clone()
+                },
+            },
+        );
+        if let Some(running) = reg.jobs.get_mut(&id) {
+            waits_for(running, Some("its turn"));
+        }
+        let weak = Arc::downgrade(app);
+        reg.starts.insert(
+            id.clone(),
+            Box::new(move || {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                let thread_app = Arc::clone(&app);
+                let spawned = std::thread::Builder::new()
+                    .name(format!("export {}", job.id))
+                    .spawn(move || run(&thread_app, job));
+                if let Err(error) = spawned {
+                    crate::diag::error("export", &format!("couldn't start an export: {error}"));
+                    release_one(&app);
+                }
+            }),
+        );
+        reg.queue.push(id.clone());
+    }
+    let queued: Vec<String> = app.exports.reg.lock().queue.clone();
+    for one in queued.iter().filter(|one| **one != id) {
+        notify(app, one);
+    }
+    drain(app);
+    if app
+        .exports
+        .reg
+        .lock()
+        .jobs
+        .get(&id)
+        .is_some_and(|one| one.queued)
+    {
+        note_queued(app, &id);
+        publish(app, &id, "queued", 0.0, Map::new());
+    }
+    Ok(path)
+}
+
+/// One export to render, as it was accepted.
+struct Render {
+    project: Project,
+    options: ExportOptions,
+    plan: Plan,
+    output: PathBuf,
+    id: String,
+    stop: Arc<AtomicBool>,
+    span: Span,
+    whole: bool,
+}
+
+/// How an engine job ended (`watch_engine`).
+enum Ended {
+    Ok,
+    Failed(String),
+    Stalled,
+    Abandoned,
+}
+
+/// An export's run, from its place in the line to its outcome.
+fn run(app: &Arc<App>, job: Render) {
+    let Render {
+        project,
+        options,
+        plan,
+        output,
+        id,
+        stop,
+        span,
+        whole,
+    } = job;
+    let home = app.store.home().to_path_buf();
+    let cache = app.store.cache_dir();
+    let chunks = app
+        .exports
+        .reg
+        .lock()
+        .jobs
+        .get(&id)
+        .and_then(|one| one.chunks.clone())
+        .unwrap_or_else(|| id.clone());
+    let chunk_dir = chunk_folder(&cache, &chunks);
+    // The bar never goes back within an export.
+    let best = Mutex::new(0.0_f64);
+    let emit = |state: &'static str, progress: f64, extra: Map<String, Value>| {
+        let progress = if state == "running" {
+            let mut best = best.lock();
+            *best = best.max(progress);
+            *best
+        } else {
+            progress
+        };
+        publish(app, &id, state, progress, extra);
+    };
+    let phase = |phase: &str| {
+        let mut extra = Map::new();
+        extra.insert("phase".to_owned(), Value::String(phase.to_owned()));
+        extra
+    };
+    // Chunks left by a run cut short count as done from its first line.
+    if let Some((_, made)) =
+        export_bar::made_share(&chunk_dir, None, None).filter(|(_, made)| *made > 0.0)
+    {
+        if let Some(running) = app.exports.reg.lock().jobs.get_mut(&id) {
+            running.made = Some(made);
+        }
+        let sound = if plan.audio { 1.0 - SOUND_SHARE } else { 1.0 };
+        *best.lock() = export_bar::shown_progress(None, Some((1.0 - JOIN_SHARE) * sound * made));
+    }
+    emit("running", 0.0, phase("preparing the footage"));
+    let started = Instant::now();
+    let folder = output
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let mut fresh = options.format == Format::H264 && nothing_to_reuse(&cache, &chunks);
+    let result = render_all(
+        app, &project, &options, &plan, &output, &id, &stop, &span, &chunk_dir, &folder,
+        &mut fresh, &emit,
+    );
+    let cancelled = stop.load(Ordering::Acquire)
+        || app
+            .exports
+            .reg
+            .lock()
+            .jobs
+            .get(&id)
+            .is_some_and(|one| one.cancelled);
+    release_one(app);
+    let frames = (plan.end - plan.start).max(0);
+    let took = started.elapsed().as_secs_f64();
+    let (key, timeline, rev, language, clips, made, snapshot, stretch, share) = {
+        let reg = app.exports.reg.lock();
+        match reg.jobs.get(&id) {
+            Some(one) => (
+                one.key.clone(),
+                one.timeline.clone(),
+                one.rev,
+                one.language.clone(),
+                one.clips.clone(),
+                one.made,
+                one.snapshot.clone(),
+                one.stretch,
+                one.share,
+            ),
+            None => return,
+        }
+    };
+    let mut waits = false;
+    match result {
+        Ok(()) if !cancelled => {
+            crate::diag::info(
+                "export",
+                &format!(
+                    "{} exported {frames} frames in {took:.1}s ({:.1} frames/s) to {}",
+                    project.name,
+                    frames as f64 / took.max(1e-3),
+                    output.display()
+                ),
+            );
+            // This computer's pace, from the frames this run rendered alone (one that reused over half says little).
+            let before = made.unwrap_or(0.0).clamp(0.0, 1.0);
+            if !stretch && before <= 0.5 {
+                crate::export_speeds::note_export(
+                    &home,
+                    (frames as f64 * (1.0 - before)).round() as i64,
+                    took,
+                );
+            }
+            let bytes = std::fs::metadata(&output).ok().map(|meta| meta.len());
+            let shown_path = output.to_string_lossy().into_owned();
+            {
+                let mut reg = app.exports.reg.lock();
+                reg.finished.retain(|done| *done != shown_path);
+                reg.finished.push(shown_path.clone());
+                let over = reg.finished.len().saturating_sub(KEEP_FINISHED);
+                reg.finished.drain(..over);
+                reg.held.remove(&id);
+            }
+            let mut done = Map::new();
+            done.insert("seconds".to_owned(), json!(took));
+            done.insert("bytes".to_owned(), json!(bytes));
+            // Drive uploads are Slice 5's: nothing goes there from this server yet.
+            done.insert("drive".to_owned(), Value::Bool(false));
+            emit("done", 1.0, done);
+            let mut attrs = Map::new();
+            if let Some(bytes) = bytes {
+                attrs.insert("bytes".to_owned(), json!(bytes));
+            }
+            attrs.insert(
+                "fps".to_owned(),
+                json!((frames as f64 / took.max(1e-3) * 10.0).round() / 10.0),
+            );
+            if let Some(made) = made {
+                attrs.insert("reused".to_owned(), json!((made * 100.0).round() / 100.0));
+            }
+            span.set(attrs);
+            let listing = span.child("list the file", crate::trace::Options::default());
+            let subtitles = fresh && frames >= SPEED_FRAMES;
+            app.exports.remember(
+                &home,
+                &id,
+                ExportRecord {
+                    path: shown_path.clone(),
+                    name: output.file_name().map_or_else(
+                        || shown_path.clone(),
+                        |name| name.to_string_lossy().into_owned(),
+                    ),
+                    finished_ms: now_ms(),
+                    seconds: took,
+                    bytes,
+                    frames,
+                    whole: plan.start == 0 && plan.end >= project.duration(),
+                    start: Some(plan.start),
+                    format: format_name(&options),
+                    fresh_fps: subtitles
+                        .then(|| (frames as f64 / took.max(1e-3) * 10.0).round() / 10.0),
+                    subtitles: subtitles.then(|| subtitle_video(&project)),
+                    timeline: Some(timeline.clone()),
+                    cloud_key: None,
+                    rev,
+                    language,
+                    rest: Map::new(),
+                },
+            );
+            let map = serde_json::to_vec(&clips).unwrap_or_default();
+            let mapped = std::fs::create_dir_all(home.join("export-maps"))
+                .and_then(|()| write_atomic(&map_file(&home, &timeline), &map));
+            match mapped {
+                Ok(()) => listing.end("ok", None),
+                Err(error) => {
+                    listing.fail(&error.to_string());
+                    crate::diag::warn(
+                        "export",
+                        &format!("couldn't keep {}'s clip map: {error}", project.name),
+                    );
+                }
+            }
+            let _ = whole;
+            span.end("ok", None);
+        }
+        Ok(()) | Err(_) if cancelled => {
+            crate::diag::info("export", &format!("{} export cancelled", project.name));
+            emit("cancelled", 0.0, Map::new());
+            span.end("cancelled", Some("cancelled"));
+            if !stretch {
+                app.jobs.cancelled(&key);
+            }
+        }
+        Ok(()) => span.end("ok", None),
+        Err(failed) => {
+            let said = failed.message.clone();
+            let kind = failure::surely(&failed);
+            if !stretch {
+                if failed.kind == Some(Kind::Passing) {
+                    // Given up on by the engine, or the line dropped under it: waits and goes again by itself.
+                    app.jobs.wait(&key, &failed, None);
+                } else if kind == Some(Kind::Passing) {
+                    crate::diag::warn(
+                        "export",
+                        &format!(
+                            "{}: the connection dropped under the export ({}); it waits and goes again by itself",
+                            project.name,
+                            said.chars().take(160).collect::<String>()
+                        ),
+                    );
+                    app.jobs.wait(
+                        &key,
+                        &Failure::new(format!(
+                            "could not reach the footage in the cloud: the connection dropped while {} was exporting",
+                            project.name
+                        )),
+                        None,
+                    );
+                } else if waits_on(kind) {
+                    crate::diag::warn(
+                        "export",
+                        &format!(
+                            "{}: {}; it waits and goes again by itself",
+                            project.name,
+                            said.chars().take(160).collect::<String>()
+                        ),
+                    );
+                    app.jobs.wait(&key, &failed, None);
+                } else {
+                    let mut args = Map::new();
+                    args.insert("name".to_owned(), Value::String(project.name.clone()));
+                    app.jobs.settle_with(
+                        &key,
+                        State::Failed,
+                        Settled {
+                            error: Some(said.clone()),
+                            build: Some(crate::config::BUILD.to_owned()),
+                            args,
+                            ..Settled::default()
+                        },
+                    );
+                }
+            }
+            let listed = (!stretch).then(|| app.jobs.get(&key)).flatten();
+            waits = listed
+                .as_ref()
+                .is_some_and(|row| row.state == State::Waiting);
+            if !share && waits {
+                let line = if kind == Some(Kind::Room) {
+                    failure::wait_line(Kind::Room, &said, None)
+                } else {
+                    let why = listed
+                        .as_ref()
+                        .and_then(|row| row.why.clone())
+                        .map(|why| format!(" ({})", why.trim_end_matches('.')))
+                        .unwrap_or_default();
+                    format!("waiting to start again by itself{why}")
+                };
+                if let Some(running) = app.exports.reg.lock().jobs.get_mut(&id) {
+                    running.waiting = Some(line);
+                    running.queued = true;
+                }
+                emit("queued", 0.0, Map::new());
+                span.end(
+                    "failed",
+                    Some(&format!("waits and goes again by itself: {said}")),
+                );
+            } else {
+                let mut extra = Map::new();
+                extra.insert("error".to_owned(), Value::String(said.clone()));
+                emit("failed", 0.0, extra);
+                span.end("failed", Some(&said));
+            }
+        }
+    }
+    let running = app.exports.reg.lock().jobs.remove(&id);
+    if let Some(running) = running {
+        waits_for(&running, None);
+    }
+    let failed_kept = !cancelled
+        && !stretch
+        && app
+            .jobs
+            .get(&key)
+            .is_some_and(|row| matches!(row.state, State::Failed | State::Waiting));
+    if !stretch && !failed_kept {
+        app.jobs.end(&key);
+    }
+    // The timeline it was started with stays for an export that waits to go again.
+    if let Some(snapshot) = snapshot.filter(|_| !waits) {
+        let _ = std::fs::remove_file(snapshot);
+    }
+    drain(app);
+}
+
+/// Whether a project is a subtitle video (drive.ts `subtitleVideo`): its edit is captioned footage, no script.
+fn subtitle_video(project: &Project) -> bool {
+    project.script.is_none()
+        && project
+            .clips
+            .iter()
+            .any(|clip| matches!(clip.content, edit_core::ClipContent::Text { .. }))
+}
+
+/// The export's render: room asked for again, the footage as it reads now, and the engine watched to its end, started
+/// again when it stalls.
+#[allow(clippy::too_many_arguments)]
+fn render_all(
+    app: &Arc<App>,
+    project: &Project,
+    options: &ExportOptions,
+    plan: &Plan,
+    output: &Path,
+    id: &str,
+    stop: &Arc<AtomicBool>,
+    span: &Span,
+    chunk_dir: &Path,
+    folder: &Path,
+    fresh: &mut bool,
+    emit: &dyn Fn(&'static str, f64, Map<String, Value>),
+) -> Result<(), Failure> {
+    let cache = app.store.cache_dir();
+    let home = app.store.home().to_path_buf();
+    let phase = |phase: &str| {
+        let mut extra = Map::new();
+        extra.insert("phase".to_owned(), Value::String(phase.to_owned()));
+        extra
+    };
+    // Room for it now, as it starts (it may have waited in line a long while), only the rest of a run cut short.
+    let room_now = || -> Result<(), Failure> {
+        let mut sizes = app
+            .exports
+            .reg
+            .lock()
+            .jobs
+            .get(id)
+            .map(|one| Sizes {
+                made: one.made.unwrap_or(0.0),
+                ..one.sizes
+            })
+            .unwrap_or_default();
+        sizes.restore = 0;
+        let device = |path: &Path| export_bar::device_of(path);
+        let mut short = export_bar::room_short(sizes, &cache, folder, &free_on, &device);
+        if short > 0 {
+            make_room(
+                app,
+                export_bar::room_wanted(sizes, &cache, folder, &device)
+                    + crate::cache_cleanup::KEEP_FREE_BYTES,
+            );
+            short = export_bar::room_short(sizes, &cache, folder, &free_on, &device);
+        }
+        if short > 0 {
+            let said = export_bar::room_for(sizes, &cache, folder, &free_on, &device)
+                .unwrap_or_else(|| export_bar::disk_full(short));
+            return Err(Failure {
+                message: said,
+                kind: Some(Kind::Room),
+                room_bytes: short,
+                retry_after_ms: None,
+            });
+        }
+        Ok(())
+    };
+    room_now()?;
+    let mut attempt: u64 = 0;
+    let mut engine_at = 0.0_f64;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(Failure::new("cancelled"));
+        }
+        // Its renders read from where the edit has them now; footage gone on without plays nothing.
+        let live = app.store.get(id).map(|live| (*live.project).clone());
+        let reading = crate::export_footage::playable(&home, &located(project, live.as_ref()));
+        if let Some(why) = signed_out_for(app, &reading, plan.start, plan.end) {
+            let mut attrs = Map::new();
+            attrs.insert("waits_for".to_owned(), json!("a sign-in"));
+            span.set(attrs);
+            return Err(Failure::of(Kind::Signin, why));
+        }
+        // A render it shows that isn't here: Slice 6c makes it again before the engine starts; said plainly here.
+        let shown: HashSet<&str> = reading
+            .clips
+            .iter()
+            .filter_map(|clip| clip.media_id())
+            .collect();
+        if let Some(gone) = reading.media.iter().find(|media| {
+            shown.contains(media.id.as_str())
+                && media.effect.is_some()
+                && media.effect_key.is_some()
+                && !media.path.contains("://")
+                && !is_file(Path::new(&media.path))
+        }) {
+            return Err(Failure::new(format!(
+                "the {} effect's render isn't there ({}): open the project so Edit renders it again, then press Retry",
+                gone.effect.as_deref().unwrap_or("?"),
+                gone.path
+            )));
+        }
+        emit(
+            "running",
+            export_bar::shown_progress(None, Some(0.0)),
+            phase("starting the export"),
+        );
+        let partial = edit_engine::render::partial_path(output, &reading.id, options.format);
+        let ended = watch_engine(
+            app,
+            &reading,
+            options,
+            plan,
+            output,
+            id,
+            stop,
+            span,
+            chunk_dir,
+            &partial,
+            attempt,
+            &mut engine_at,
+            emit,
+        );
+        match ended {
+            Ended::Ok => return Ok(()),
+            Ended::Failed(error) => {
+                if stop.load(Ordering::Acquire) {
+                    return Err(Failure::new("cancelled"));
+                }
+                if export_bar::out_of_space(&error) {
+                    let sizes = app
+                        .exports
+                        .reg
+                        .lock()
+                        .jobs
+                        .get(id)
+                        .map(|one| one.sizes)
+                        .unwrap_or_default();
+                    let device = |path: &Path| export_bar::device_of(path);
+                    let short = export_bar::room_short(sizes, &cache, folder, &free_on, &device);
+                    let said = export_bar::room_for(sizes, &cache, folder, &free_on, &device)
+                        .unwrap_or_else(|| export_bar::disk_full(short));
+                    return Err(Failure {
+                        message: said,
+                        kind: Some(Kind::Room),
+                        room_bytes: short,
+                        retry_after_ms: None,
+                    });
+                }
+                return Err(Failure::new(error));
+            }
+            Ended::Abandoned => {
+                let count = app.exports.abandoned.fetch_add(1, Ordering::Relaxed) + 1;
+                return Err(if count > 1 {
+                    Failure::new(STUCK_ENGINE)
+                } else {
+                    Failure::of(
+                        Kind::Passing,
+                        "the video's render never ended after it was told to stop: it goes again by itself on a fresh job",
+                    )
+                });
+            }
+            Ended::Stalled => {
+                *fresh = false;
+                attempt += 1;
+                span.add("restarts", 1.0);
+                let stall_ms = app.exports.tune.stall_ms.load(Ordering::Relaxed);
+                let minutes = (stall_ms as f64 / 60_000.0).round();
+                let tries = app.exports.tune.tries.load(Ordering::Relaxed);
+                if attempt >= tries {
+                    return Err(Failure::new(format!(
+                        "the export stopped moving {tries} times (nothing new for {minutes} minutes each)"
+                    )));
+                }
+                crate::diag::warn(
+                    "export",
+                    &format!(
+                        "{}: nothing new for {minutes} minutes; starting it again (the chunks made are kept)",
+                        project.name
+                    ),
+                );
+                emit(
+                    "running",
+                    export_bar::shown_progress(None, Some(engine_at.max(0.0))),
+                    phase("starting the render again"),
+                );
+            }
+        }
+    }
+}
+
+enum Heard {
+    Progress(f32),
+    Done(Result<(), String>),
+}
+
+/// One engine job, watched to its end (exports.ts `EngineWatch`): no progress for `stall_ms` stops it (stalled), and
+/// once told to stop it has `abandon_ms` to end before it's left to itself. Its bar looked at as it goes.
+#[allow(clippy::too_many_arguments)]
+fn watch_engine(
+    app: &Arc<App>,
+    reading: &Project,
+    options: &ExportOptions,
+    plan: &Plan,
+    output: &Path,
+    id: &str,
+    stop: &Arc<AtomicBool>,
+    span: &Span,
+    chunk_dir: &Path,
+    partial: &Path,
+    attempt: u64,
+    engine_at: &mut f64,
+    emit: &dyn Fn(&'static str, f64, Map<String, Value>),
+) -> Ended {
+    let mut attrs = Map::new();
+    attrs.insert("attempt".to_owned(), json!(attempt + 1));
+    let rendering = span.child(
+        "render",
+        crate::trace::Options {
+            attrs: Some(attrs),
+            ..crate::trace::Options::default()
+        },
+    );
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (sender, heard) = mpsc::channel::<Heard>();
+    let mut bar = ExportBar::new(chunk_dir.to_path_buf(), plan.audio);
+    bar.engine_begins(export_bar::now_ms_f(), partial.to_path_buf());
+    let spawned = std::thread::Builder::new()
+        .name(format!("export engine {id}"))
+        .spawn({
+            let (project, options, plan, output) = (
+                reading.clone(),
+                options.clone(),
+                plan.clone(),
+                output.to_path_buf(),
+            );
+            let cache = app.store.cache_dir();
+            let cancel = Arc::clone(&cancel);
+            let rendering = rendering.clone();
+            move || {
+                let claim = crate::trace::engine_into(&project.id, &rendering);
+                let contents = contents_of(&project);
+                let sounds = HashMap::new();
+                let progress_to = sender.clone();
+                let result = edit_engine::util::catch("the export", || {
+                    edit_engine::render::export_file_of(
+                        &project,
+                        &options,
+                        &plan,
+                        &output,
+                        &cache,
+                        &sounds,
+                        &contents,
+                        &cancel,
+                        |progress| {
+                            let _ = progress_to.send(Heard::Progress(progress));
+                        },
+                    )
+                })
+                .and_then(|result| result);
+                claim.release();
+                let _ = sender.send(Heard::Done(result));
+            }
+        });
+    if let Err(error) = spawned {
+        rendering.fail(&error.to_string());
+        return Ended::Failed(format!("couldn't start the export's render: {error}"));
+    }
+    let stall = Duration::from_millis(app.exports.tune.stall_ms.load(Ordering::Relaxed));
+    let abandon = Duration::from_millis(app.exports.tune.abandon_ms.load(Ordering::Relaxed));
+    let look = Duration::from_millis(export_bar::LOOK_EVERY_MS);
+    let mut moved = Instant::now();
+    let mut sent_at: Option<Instant> = None;
+    let mut stalled = false;
+    let mut last: f32 = -1.0;
+    let mut said = (Instant::now() - PROGRESS_EVERY, None::<&'static str>);
+    let beats = app
+        .exports
+        .reg
+        .lock()
+        .jobs
+        .get(id)
+        .and_then(|one| one.beats.clone());
+    let say = |bar: &ExportBar, said: &mut (Instant, Option<&'static str>), force: bool| {
+        if !bar.ready() {
+            return;
+        }
+        let phase = bar.phase();
+        if !force && said.0.elapsed() < PROGRESS_EVERY && said.1 == phase {
+            return;
+        }
+        *said = (Instant::now(), phase);
+        if let Some(made) = bar.made {
+            if let Some(running) = app.exports.reg.lock().jobs.get_mut(id) {
+                running.made = (made > 0.0).then_some(made);
+            }
+        }
+        let mut extra = Map::new();
+        if let Some(phase) = phase {
+            extra.insert("phase".to_owned(), Value::String(phase.to_owned()));
+        }
+        emit(
+            "running",
+            export_bar::shown_progress(None, Some(bar.encode())),
+            extra,
+        );
+    };
+    let ended = loop {
+        match heard.recv_timeout(look) {
+            Ok(Heard::Progress(progress)) => {
+                if progress != last {
+                    last = progress;
+                    *engine_at = f64::from(progress);
+                    moved = Instant::now();
+                    if let Some(beats) = &beats {
+                        app.jobs.beat(beats);
+                    }
+                }
+                bar.hear(f64::from(progress));
+                if !bar.ready() {
+                    bar.look();
+                }
+                say(&bar, &mut said, false);
+            }
+            Ok(Heard::Done(result)) => {
+                break match result {
+                    _ if stalled => Ended::Stalled,
+                    Ok(()) => Ended::Ok,
+                    Err(error) => Ended::Failed(error),
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                bar.look();
+                say(&bar, &mut said, false);
+                let told = stop.load(Ordering::Acquire) || stalled;
+                if told {
+                    cancel.store(true, Ordering::Release);
+                    let since = *sent_at.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= abandon {
+                        crate::diag::warn(
+                            "export",
+                            &format!(
+                                "{}: the engine didn't end its job within {} s of being stopped; left to itself. It may still hold a thread and the encoder: quitting and reopening Edit frees them",
+                                reading.name,
+                                abandon.as_secs()
+                            ),
+                        );
+                        break Ended::Abandoned;
+                    }
+                } else if moved.elapsed() >= stall {
+                    stalled = true;
+                    sent_at = Some(Instant::now());
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Ended::Failed("the export's render ended without a word".to_owned());
+            }
+        }
+    };
+    match &ended {
+        Ended::Ok => rendering.end("ok", None),
+        Ended::Failed(error) => rendering.fail(error),
+        Ended::Stalled => rendering.end(
+            "failed",
+            Some(&format!(
+                "nothing new for {} minutes",
+                (stall.as_secs_f64() / 60.0).round()
+            )),
+        ),
+        Ended::Abandoned => rendering.end(
+            "failed",
+            Some("the engine never ended a job it was told to stop"),
+        ),
+    }
+    ended
+}
+
+/// Starts again an export a restart cut short, or one that waited to go again by itself (serve.ts `resumeExport`):
+/// with the timeline it was started with, not edits made since (the edit as it is now when that couldn't be read,
+/// and said so). A share's export is its share's to carry on. Reads and writes files: off the async workers.
+pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resume> {
     let Some(live) = app.store.get(&job.project) else {
         return Err(Resume::Gone("the project is gone".to_owned()));
     };
     let home = app.store.home();
-    let kept = resume_snapshot(home, &job.project, &job.args);
     if job.args.get("share") == Some(&Value::Bool(true)) {
         let owner = app.jobs.get(&key_of("share", &job.project, ""));
         if owner.is_some_and(|owner| owner.live()) {
@@ -661,17 +2645,30 @@ pub fn resume(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
         );
         return Ok(());
     }
+    let kept = resume_snapshot(home, &job.project, &job.args);
     let options = options_of(job.args.get("options")).map_err(Resume::from)?;
     let output = job
         .args
         .get("output")
         .and_then(Value::as_str)
         .map_or_else(|| default_export_path(home, &live.project), PathBuf::from);
-    let started = match kept {
-        Some(project) => {
-            let timeline = timeline_hash(&serde_json::to_string(&project).unwrap_or_default());
-            start_from(app, project, None, timeline, options, &output)
-        }
+    let text = |name: &str| {
+        job.args
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let flag = |name: &str| job.args.get(name) == Some(&Value::Bool(true));
+    let extra = Extra {
+        drive: job.args.get("drive").and_then(Value::as_bool),
+        keep_local: flag("keepLocal"),
+        replace: flag("replace"),
+        note: text("note"),
+        watermark: text("watermark"),
+        ..Extra::default()
+    };
+    let project = match kept {
+        Some(project) => project,
         None => {
             crate::diag::warn(
                 "export",
@@ -680,20 +2677,21 @@ pub fn resume(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
                     job.project, job.key
                 ),
             );
-            start_from(
-                app,
-                (*live.project).clone(),
-                Some(live.rev),
-                timeline_hash(&live.json),
-                options,
-                &output,
-            )
+            (*live.project).clone()
         }
     };
-    started.map(|_| ()).map_err(Resume::from)
+    // The kept timeline is the edit itself: its language is laid on again, as it was the first time.
+    let extra = Extra {
+        language: text("language"),
+        ..extra
+    };
+    start(app, project, options, &output, extra, mark)
+        .map(|_| ())
+        .map_err(|error| Resume::Failed(Failure::new(error)))
 }
 
-/// What starts exports again after a restart (`Jobs::resume`). Holds the app weakly: the table it's kept in is the app's.
+/// What starts exports (and batches of marked stretches) again after a restart or a wait (`Jobs::resume`). Holds the
+/// app weakly: the table it's kept in is the app's.
 pub fn resumers(app: &Arc<App>) -> Resumers {
     let weak = Arc::downgrade(app);
     let mut out: Resumers = HashMap::new();
@@ -705,7 +2703,14 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 let Some(app) = weak.upgrade() else {
                     return Err(Resume::Gone("Edit is stopping".to_owned()));
                 };
-                tokio::task::spawn_blocking(move || resume(&app, &job))
+                if crate::ranges::is_batch(&job) {
+                    return crate::ranges::carry_on(&app, job).await;
+                }
+                let mark = match job.args.get("watermark").and_then(Value::as_str) {
+                    Some(mark) => Some(resolve_mark(&app, mark).await.map_err(Resume::from)?),
+                    None => None,
+                };
+                tokio::task::spawn_blocking(move || resume(&app, &job, mark))
                     .await
                     .map_err(|error| Resume::from(format!("its restart crashed ({error})")))?
             })
@@ -716,7 +2721,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
 
 /// Project `id`'s exports as `GET …/exports` lists them (routes.ts `exportsOf`).
 pub fn exports_of(app: &App, id: &str) -> Vec<Value> {
-    let now = app.store.get(id).map(|live| timeline_hash(&live.json));
+    let now = app.store.get(id).map(|live| timeline_hash(&live.project));
     app.exports
         .list(app.store.home(), id)
         .into_iter()
@@ -785,24 +2790,72 @@ mod tests {
         assert_eq!(options.range, Some([0, 1]));
         assert!(options_of(Some(&json!({ "format": "nope" }))).is_err());
         assert_eq!(encode("a b/c"), "a%20b%2Fc");
+        assert_eq!(
+            options_key(&options, Some("mark")),
+            format!("{}|watermark:mark", options_key(&options, None))
+        );
     }
 
     #[test]
-    fn names_are_kept_to_safe_characters() {
+    fn exports_wait_on_what_passes_and_fail_on_the_rest() {
+        assert!(waits_on(Some(Kind::Room)));
+        assert!(waits_on(Some(Kind::Signin)));
+        assert!(waits_on(Some(Kind::Encoder)));
+        assert!(!waits_on(Some(Kind::Broken)));
+        assert!(!waits_on(None));
+    }
+
+    #[test]
+    fn the_list_keeps_thirty_whole_exports_and_two_hundred_parts() {
         let home = tempfile::tempdir().unwrap();
-        let mut project = Project::new(
-            "p1".to_owned(),
-            "Café: night/2".to_owned(),
-            edit_core::Settings::default(),
-        );
-        let path = default_export_path(home.path(), &project);
-        assert_eq!(path.file_name().unwrap(), "Café_ night_2.mp4");
-        project.name = "  ".to_owned();
+        let exports = Exports::default();
+        let record = |at: usize, whole: bool| ExportRecord {
+            path: format!("/x/{at}-{whole}.mp4"),
+            name: format!("{at}.mp4"),
+            finished_ms: at as u64,
+            seconds: 1.0,
+            bytes: None,
+            frames: 1,
+            whole,
+            start: None,
+            format: "h264".to_owned(),
+            fresh_fps: None,
+            subtitles: None,
+            timeline: None,
+            cloud_key: None,
+            rev: None,
+            language: None,
+            rest: Map::new(),
+        };
+        for at in 0..35 {
+            exports.remember(home.path(), "p", record(at, true));
+        }
+        exports.remember(home.path(), "p", record(99, false));
+        let listed = exports.list(home.path(), "p");
+        assert_eq!(listed.iter().filter(|(one, _)| one.whole).count(), 30);
+        assert_eq!(listed.first().unwrap().0.name, "99.mp4");
+        assert!(listed.iter().all(|(one, _)| one.finished_ms >= 5));
+        assert!(exports.listed(home.path(), "/x/34-true.mp4"));
+        exports.unlist(home.path(), "p", &["/x/34-true.mp4".to_owned()]);
+        assert!(!exports.listed(home.path(), "/x/34-true.mp4"));
         assert_eq!(
-            default_export_path(home.path(), &project)
-                .file_name()
-                .unwrap(),
-            "Edit.mp4"
+            exports.delete(home.path(), "p", "/nope.mp4").unwrap_err(),
+            "not one of this project's exports"
         );
+        exports.delete(home.path(), "p", "/x/99-false.mp4").unwrap();
+        assert!(!exports.listed(home.path(), "/x/99-false.mp4"));
+    }
+
+    #[test]
+    fn a_logo_shows_over_the_whole_edit_without_a_script() {
+        let project: Project = serde_json::from_value(json!({
+            "version": 1, "id": "p", "name": "P", "settings": {"width": 320, "height": 180, "fps": 30},
+            "tracks": [{"id": "v1", "kind": "video", "name": "V1"}],
+            "media": [],
+            "clips": []
+        }))
+        .unwrap();
+        assert_eq!(story_spans(&project, 0, 300), vec![(0, 300)]);
+        assert_eq!(story_spans(&project, 0, 10), Vec::<(i64, i64)>::new());
     }
 }

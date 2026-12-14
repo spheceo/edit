@@ -122,7 +122,7 @@ Each slice says what comes over. `apps/server/src/` file names are given so a de
 
 S2 can be split across two delegates: S2a (jobs, waits, logs and trace) and S2b (HTTP platform, shell routes, host routes, house rules).
 
-### S3 — Media, playback, export (the engine's own work; S3a done: media and import, library, stills, clean, slow-motion helpers; playback and exports are S3b)
+### S3 — Media, playback, export (done: S3a + S3b)
 
 **Media and import**
 - `media.ts`: probe, previews, light previews, thumbs, peaks, analysis warmers (censor, loudness, faces, seats, screen text).

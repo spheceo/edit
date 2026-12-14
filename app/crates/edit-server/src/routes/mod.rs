@@ -5,11 +5,13 @@
 pub mod accounts;
 pub mod channels;
 pub mod clean;
+pub mod exports;
 pub mod host;
 pub mod host_ops;
 pub mod local;
 pub mod logs;
 pub mod media;
+pub mod playback;
 pub mod projects;
 pub mod shell;
 pub mod streams;
@@ -29,6 +31,8 @@ use crate::App;
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .merge(projects::routes())
+        .merge(exports::routes())
+        .merge(playback::routes())
         .merge(host::routes())
         .merge(streams::routes())
         .merge(logs::routes())

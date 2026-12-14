@@ -136,6 +136,8 @@ async fn read(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<
     let live = blocking(move || {
         let live = live_or_404(&app, &id)?;
         app.store.set_active(&id);
+        // Each file's thumbnails, waveform and previews made in the background if they aren't yet (media.rs).
+        app.media.ensure_project(&live.project);
         Ok::<_, ApiError>(live)
     })
     .await??;

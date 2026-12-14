@@ -1,0 +1,803 @@
+//! Background media work (apps/server/src/media.ts): each file's scrub
+//! preview, light preview, thumbnail strip and waveform, made by the engine
+//! in-process (edit-engine's `media`), one file at a time, and its status
+//! kept and told to the page (`{type: "media", path, status}` events).
+//!
+//! Previews are small enough to stream over Wi-Fi: H.264 with a keyframe every
+//! half second and no B-frames, the sound a separate AAC file. Footage runs in
+//! one background lane (previews, thumbnails and waveforms share it: separate
+//! lanes added up to more memory than an 8 GB Mac has), pictures in a lane of
+//! their own so a still's thumbnail never waits behind minutes of footage. Each
+//! lane is one thread of its own: a request only queues work and returns.
+//!
+//! Not here yet: the transcript (S6a), cloud previews' verdicts (`keyVerdict`,
+//! S5) and holding thumbnails back while something plays (S3b's `playing`).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+
+use edit_core::{Media, MediaKind, Project};
+use edit_engine::media::{self as engine, CachePaths, Probe};
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::diag;
+use crate::events::Events;
+use crate::files::is_file;
+use crate::http::host::{query_param, PLAYBACK_ROUTE};
+
+/// Waveform resolution (media.ts `PEAKS_PER_SECOND`).
+pub const PEAKS_PER_SECOND: u32 = engine::PEAKS_PER_SECOND;
+pub const THUMB_HEIGHT: u32 = engine::THUMB_HEIGHT;
+/// Thumbnails this far apart (seconds) or more are each read where they are (media.ts `LONG_THUMB_INTERVAL`).
+const LONG_THUMB_INTERVAL: f64 = 20.0;
+/// A preview's progress is told to the page when it has moved this much.
+const PROGRESS_STEP: f32 = 0.01;
+
+/// Footage or sound Edit reads as it is (media.ts `isMediaPath`).
+pub fn is_media_path(path: &Path) -> bool {
+    let ext = extension(path);
+    engine::VIDEO_EXTENSIONS.contains(&ext.as_str())
+        || engine::AUDIO_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// A still image (png, jpg…), which imports as a clip of footage.
+pub fn is_image_path(path: &Path) -> bool {
+    engine::is_image_path(path)
+}
+
+/// A path's extension, lowercased ("" when it has none).
+pub fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+/// A media's probe, as it was taken when it came in.
+pub fn probe_of(media: &Media) -> Probe {
+    Probe {
+        kind: media.kind,
+        duration: media.duration,
+        width: media.width,
+        height: media.height,
+        fps: media.fps,
+        has_audio: media.has_audio,
+    }
+}
+
+/// The cloud key a streamed preview's loopback address reads (cloud_playback.ts `playbackKey`), or `None` for a file.
+pub fn playback_key(source: &str) -> Option<String> {
+    let rest = source.strip_prefix("http://127.0.0.1:")?;
+    let path = rest.get(rest.find('/')?..)?;
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    if route != PLAYBACK_ROUTE {
+        return None;
+    }
+    query_param(query, "key").filter(|key| !key.is_empty())
+}
+
+/// The cloud key a media's `kind` of file streams from (cloud_media.ts `streamKey`): its proxy (a retired pieced
+/// proxy's original), for the preview kinds only.
+pub fn stream_key(cloud: Option<&edit_core::CloudMedia>, kind: &str) -> Option<String> {
+    let cloud = cloud?;
+    if !matches!(kind, "proxy" | "audio" | "light") {
+        return None;
+    }
+    let raw = cloud.proxy.as_deref()?;
+    let key = if raw.starts_with("edit/pieces/") {
+        cloud.original.as_str()
+    } else {
+        raw
+    };
+    crate::cloud::valid_key(key).then(|| key.to_owned())
+}
+
+/// Where this machine keeps its copy of cloud `key` (cloud_media.ts `localPath`).
+pub fn cloud_local_path(cache: &Path, key: &str) -> PathBuf {
+    cache
+        .join("cloud")
+        .join(key.strip_prefix("edit/").unwrap_or(key))
+}
+
+/// Whether `path` is this machine's copy of a cloud file (media.ts `isLocalCopy`).
+pub fn is_local_copy(cache: &Path, path: &str) -> bool {
+    let under = |root: &Path| Path::new(path).starts_with(root.join("cloud"));
+    under(cache) || std::fs::canonicalize(cache).is_ok_and(|real| under(&real))
+}
+
+/// A file's version: its length and modification time in hex (routes.ts `fileStamp`).
+pub fn file_stamp(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let ms = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    Some(format!("{:x}-{ms:x}", meta.len()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    Pending,
+    Working,
+    Ready,
+    Failed,
+    Skipped,
+    Waiting,
+}
+
+/// A number as JavaScript writes it: whole numbers without a fraction.
+fn js_number<S: serde::Serializer>(value: &f32, to: S) -> Result<S::Ok, S::Error> {
+    let value = f64::from(*value);
+    if value.fract() == 0.0 && value.abs() < 9e15 {
+        to.serialize_i64(value as i64)
+    } else {
+        to.serialize_f64((value * 1e6).round() / 1e6)
+    }
+}
+
+/// A file's status (media.ts `MediaStatus`), in the field order it's always been written in.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Status {
+    pub proxy: Stage,
+    #[serde(serialize_with = "js_number")]
+    pub proxy_progress: f32,
+    /// The light preview (720p, ~1.5 Mbit/s) for watching from another machine.
+    pub light: Stage,
+    pub thumbs: Stage,
+    pub thumb_count: u32,
+    pub peaks: Stage,
+    /// `pending` = not requested (it costs money, so it never starts on its own).
+    pub transcript: Stage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_retry_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One piece of background work in a lane.
+type Task = Box<dyn FnOnce() + Send>;
+
+/// One thread that does its queue's work in turn (media.ts's `Semaphore(1)`s), started with its first task.
+struct Lane {
+    name: &'static str,
+    sender: Mutex<Option<mpsc::Sender<Task>>>,
+    started: AtomicBool,
+}
+
+impl Lane {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            sender: Mutex::new(None),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, task: Task) -> bool {
+        let mut sender = self.sender.lock();
+        if sender.is_none() {
+            if self.started.swap(true, Ordering::AcqRel) {
+                // Stopped: nothing new starts.
+                return false;
+            }
+            let (send, receive) = mpsc::channel::<Task>();
+            let spawned = std::thread::Builder::new()
+                .name(self.name.to_owned())
+                .spawn(move || {
+                    edit_engine::util::background_thread();
+                    // Ends once the lane is stopped (its sender dropped) and its queue is done.
+                    while let Ok(task) = receive.recv() {
+                        task();
+                    }
+                });
+            if spawned.is_err() {
+                return false;
+            }
+            *sender = Some(send);
+        }
+        sender.as_ref().is_some_and(|send| send.send(task).is_ok())
+    }
+
+    fn stop(&self) {
+        self.started.store(true, Ordering::Release);
+        self.sender.lock().take();
+    }
+}
+
+struct Shared {
+    cache: PathBuf,
+    events: Events,
+    statuses: Mutex<HashMap<String, Status>>,
+    processing: Mutex<HashSet<String>>,
+    stopped: AtomicBool,
+    background: Lane,
+    images: Lane,
+    /// Sources whose loudness analysis is made already (or being made).
+    warmed: Mutex<HashSet<String>>,
+    /// The local files each project's native window was last told to read (native_sources.rs).
+    handed: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+/// Every file's background work and status (media.ts `Processor`).
+#[derive(Clone)]
+pub struct Processor {
+    shared: Arc<Shared>,
+}
+
+impl Processor {
+    pub fn new(cache: PathBuf, events: Events) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                cache,
+                events,
+                statuses: Mutex::new(HashMap::new()),
+                processing: Mutex::new(HashSet::new()),
+                stopped: AtomicBool::new(false),
+                background: Lane::new("media-previews"),
+                images: Lane::new("media-pictures"),
+                warmed: Mutex::new(HashSet::new()),
+                handed: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Stops the work queued and starts no more (the file under way finishes: the engine's own steps can't be cut).
+    pub fn stop(&self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        self.shared.background.stop();
+        self.shared.images.stop();
+        self.shared.processing.lock().clear();
+    }
+
+    fn stopped(&self) -> bool {
+        self.shared.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn cache(&self) -> &Path {
+        &self.shared.cache
+    }
+
+    /// `source`'s folder in the cache (tools.ts `mediaCache`): its previews, analysis and clean state.
+    pub fn media_dir(&self, source: &str) -> PathBuf {
+        self.shared.cache.join(engine::media_key(Path::new(source)))
+    }
+
+    /// Where `source`'s previews and analysis are kept in the cache.
+    pub fn paths(&self, source: &str) -> CachePaths {
+        let dir = self.media_dir(source);
+        CachePaths {
+            proxy: dir.join("preview.mp4"),
+            audio: dir.join("preview.m4a"),
+            proxy_done: dir.join("preview.done"),
+            thumbs: dir.join("thumbs.jpg"),
+            thumbs_meta: dir.join("thumbs.json"),
+            peaks: dir.join("peaks.bin"),
+            transcript: dir.join("transcript.json"),
+            light: dir.join("preview-light.mp4"),
+        }
+    }
+
+    /// Notes the files project `id`'s native window was told to read.
+    pub fn hand(&self, id: &str, files: HashSet<String>) {
+        self.shared.handed.lock().insert(id.to_owned(), files);
+    }
+
+    /// The cache's cleaner took `path` (a file or a folder): each project whose window was told to read something
+    /// there hears it (`{type: "native-sources", id}`) and asks for its sources again (native_preview.ts `evicted`).
+    pub fn evicted(&self, path: &str) {
+        let told: Vec<String> = {
+            let mut handed = self.shared.handed.lock();
+            let ids: Vec<String> = handed
+                .iter()
+                .filter(|(_, files)| {
+                    files
+                        .iter()
+                        .any(|file| file == path || file.starts_with(&format!("{path}/")))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                handed.remove(id);
+            }
+            ids
+        };
+        for id in told {
+            self.shared
+                .events
+                .emit_value(&json!({"type": "native-sources", "id": id}));
+        }
+    }
+
+    /// Forgets what's known of a media key (its files were removed).
+    pub fn forget_key(&self, key: &str) {
+        self.shared.statuses.lock().remove(key);
+    }
+
+    /// Background work still owns this media key's files.
+    pub fn busy_key(&self, key: &str) -> bool {
+        self.shared.processing.lock().contains(key)
+    }
+
+    pub fn status(&self, source: &str) -> Status {
+        let key = engine::media_key(Path::new(source));
+        if let Some(known) = self.shared.statuses.lock().get(&key) {
+            return known.clone();
+        }
+        self.status_from_disk(source)
+    }
+
+    /// What the cache says of `source` when nothing in this run has looked at it yet.
+    fn status_from_disk(&self, source: &str) -> Status {
+        let paths = self.paths(source);
+        let thumb_count = std::fs::read(&paths.thumbs_meta)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|meta| meta.get("count").and_then(Value::as_u64))
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(0);
+        let streamed = playback_key(source).is_some();
+        // A streamed proxy is ready (the cloud's verdict on its key is S5's).
+        let proxied = streamed || is_file(&paths.proxy_done);
+        let ready = |done: bool| if done { Stage::Ready } else { Stage::Pending };
+        Status {
+            proxy: ready(proxied),
+            proxy_progress: if proxied { 1.0 } else { 0.0 },
+            light: if streamed {
+                Stage::Skipped
+            } else {
+                ready(is_file(&paths.light))
+            },
+            thumbs: ready(thumb_count > 0 && is_file(&paths.thumbs)),
+            thumb_count,
+            peaks: ready(is_file(&paths.peaks)),
+            transcript: ready(is_file(&paths.transcript)),
+            transcript_error: None,
+            transcript_retry_at: None,
+            error: None,
+        }
+    }
+
+    /// Changes `source`'s status and tells the page.
+    fn set(&self, source: &str, change: impl FnOnce(&mut Status)) {
+        let key = engine::media_key(Path::new(source));
+        let status = {
+            let mut statuses = self.shared.statuses.lock();
+            let entry = match statuses.get_mut(&key) {
+                Some(entry) => entry,
+                None => {
+                    let fresh = self.status_from_disk(source);
+                    statuses.entry(key).or_insert(fresh)
+                }
+            };
+            change(entry);
+            entry.clone()
+        };
+        self.shared.events.emit_value(&json!({
+            "type": "media",
+            "path": source,
+            "status": status,
+        }));
+    }
+
+    /// Starts whatever work is missing for `source`; safe to call again and again. `whole`: it plays as it is, with
+    /// no preview copies (a coded effect's render carrying its alpha below its picture).
+    pub fn ensure(&self, source: &str, probe: &Probe, whole: bool) {
+        if self.stopped() {
+            return;
+        }
+        // A cloud proxy still being made in the cloud: nothing here to work on yet.
+        if is_local_copy(&self.shared.cache, source) && !is_file(Path::new(source)) {
+            return;
+        }
+        let image = probe.kind == MediaKind::Image;
+        if image || whole {
+            self.set(source, |status| {
+                status.proxy = Stage::Skipped;
+                status.light = Stage::Skipped;
+                if image {
+                    status.peaks = Stage::Skipped;
+                }
+            });
+        }
+        let key = engine::media_key(Path::new(source));
+        if !self.shared.processing.lock().insert(key.clone()) {
+            return;
+        }
+        let paths = self.paths(source);
+        if let Some(dir) = paths.proxy.parent() {
+            // Each step says its own failure to write.
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let me = self.clone();
+        let source_owned = source.to_owned();
+        let probe = probe.clone();
+        let task_key = key.clone();
+        let task: Task = Box::new(move || {
+            if !me.stopped() {
+                let source = source_owned.as_str();
+                let done = edit_engine::util::catch("processing media", || {
+                    me.process(source, &probe, &paths, whole);
+                });
+                if let Err(said) = done {
+                    if !me.stopped() {
+                        diag::error(
+                            "media",
+                            &format!("processing {} crashed: {said}", diag::scrub(source)),
+                        );
+                        me.set(source, |status| {
+                            for stage in [
+                                &mut status.thumbs,
+                                &mut status.peaks,
+                                &mut status.proxy,
+                                &mut status.light,
+                            ] {
+                                if *stage == Stage::Working {
+                                    *stage = Stage::Failed;
+                                }
+                            }
+                            status.error = Some(format!("processing crashed ({said})"));
+                        });
+                    }
+                }
+            }
+            me.shared.processing.lock().remove(&task_key);
+        });
+        let lane = if image {
+            &self.shared.images
+        } else {
+            &self.shared.background
+        };
+        if !lane.push(task) {
+            self.shared.processing.lock().remove(&key);
+        }
+    }
+
+    /// Every file of `project` that's here (or streamed) made ready to play (routes.ts `getProject`).
+    pub fn ensure_project(&self, project: &Project) {
+        for media in &project.media {
+            if media.cloud.is_none() && !is_file(Path::new(&media.path)) {
+                continue;
+            }
+            self.ensure(&media.path, &probe_of(media), false);
+        }
+    }
+
+    /// Its loudness analysis made now, in the background, so the first measure is instant.
+    pub fn warm_loudness(&self, source: &str) {
+        if self.stopped() || !self.shared.warmed.lock().insert(source.to_owned()) {
+            return;
+        }
+        edit_engine::loudness::warm(PathBuf::from(source));
+    }
+
+    fn process(&self, source: &str, probe: &Probe, paths: &CachePaths, whole: bool) {
+        let status = self.status(source);
+        let input = edit_engine::media::analysis_input(Path::new(source));
+        let pictured = matches!(probe.kind, MediaKind::Video | MediaKind::Image);
+        let said = |error: String| diag::scrub(&error);
+        if pictured && status.thumbs != Stage::Ready {
+            self.set(source, |s| s.thumbs = Stage::Working);
+            let made = diag::time_on("media", "media: thumbnails", source, || {
+                if probe.kind == MediaKind::Image {
+                    engine::make_image_thumbs(Path::new(source), paths)
+                } else {
+                    make_thumbs(&input, probe, paths, &|| self.stopped())
+                }
+            });
+            if self.stopped() {
+                return;
+            }
+            match made {
+                Ok(count) => self.set(source, |s| {
+                    s.thumbs = Stage::Ready;
+                    s.thumb_count = count;
+                }),
+                Err(error) => self.set(source, |s| {
+                    s.thumbs = Stage::Failed;
+                    s.error = Some(said(error));
+                }),
+            }
+        } else if !pictured {
+            self.set(source, |s| s.thumbs = Stage::Skipped);
+        }
+        if self.stopped() {
+            return;
+        }
+        if probe.has_audio && status.peaks != Stage::Ready {
+            self.set(source, |s| s.peaks = Stage::Working);
+            let made = diag::time_on("media", "media: waveform", source, || {
+                engine::make_peaks(&input, &paths.peaks)
+            });
+            if self.stopped() {
+                return;
+            }
+            match made {
+                Ok(()) => self.set(source, |s| s.peaks = Stage::Ready),
+                Err(error) => self.set(source, |s| {
+                    s.peaks = Stage::Failed;
+                    s.error = Some(said(error));
+                }),
+            }
+        } else if !probe.has_audio {
+            self.set(source, |s| s.peaks = Stage::Skipped);
+        }
+        if self.stopped() {
+            return;
+        }
+        let streamed = playback_key(source).is_some();
+        if probe.kind == MediaKind::Image || whole {
+            self.set(source, |s| s.proxy = Stage::Skipped);
+        } else if streamed {
+            // Streamed from the cloud: its preview is the cloud's, never copied here.
+        } else if self.status(source).proxy != Stage::Ready {
+            self.set(source, |s| {
+                s.proxy = Stage::Working;
+                s.error = None;
+            });
+            // A cloud proxy already is a preview: linked, not encoded again.
+            let from_cloud_proxy =
+                is_local_copy(&self.shared.cache, source) && probe.kind == MediaKind::Video;
+            let mut told = 0.0_f32;
+            let made = diag::time_on("media", "media: preview copy", source, || {
+                if from_cloud_proxy {
+                    engine::preview_from_cloud_proxy(Path::new(source), probe, paths)
+                } else {
+                    engine::make_proxy(Path::new(source), probe, paths, |progress| {
+                        if progress - told >= PROGRESS_STEP {
+                            told = progress;
+                            self.set(source, |s| s.proxy_progress = progress);
+                        }
+                    })
+                }
+            });
+            if self.stopped() {
+                return;
+            }
+            match made {
+                Ok(()) => self.set(source, |s| {
+                    s.proxy = Stage::Ready;
+                    s.proxy_progress = 1.0;
+                }),
+                Err(error) => self.set(source, |s| {
+                    s.proxy = Stage::Failed;
+                    s.error = Some(said(error));
+                }),
+            }
+        }
+        if self.stopped() {
+            return;
+        }
+        // Then the light one, from the preview (already scaled and tagged).
+        let proxied = self.status(source).proxy == Stage::Ready;
+        if probe.kind != MediaKind::Video || whole || streamed {
+            self.set(source, |s| s.light = Stage::Skipped);
+        } else if proxied && !is_file(&paths.light) {
+            self.set(source, |s| s.light = Stage::Working);
+            let made = diag::time_on("media", "media: light preview", source, || {
+                engine::make_light(Path::new(source), paths, probe)
+            });
+            if self.stopped() {
+                return;
+            }
+            match made {
+                Ok(()) => self.set(source, |s| s.light = Stage::Ready),
+                Err(error) => self.set(source, |s| {
+                    s.light = Stage::Failed;
+                    s.error = Some(said(error));
+                }),
+            }
+        }
+    }
+}
+
+/// The thumbnail strip (media.ts `makeThumbs`): keyframes only, at most one per interval, tiled into one JPEG strip
+/// 72 px high; long footage (a thumbnail every 20 s or more) has each read where it is, four at a time, instead of the
+/// whole file read through. The count that came out.
+pub fn make_thumbs(
+    source: &Path,
+    probe: &Probe,
+    paths: &CachePaths,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<u32, String> {
+    let wanted = ((probe.duration / 2.0).ceil().max(1.0) as usize).min(120);
+    let interval = (probe.duration / wanted as f64).max(0.05);
+    let frames_dir = paths.thumbs.with_extension("frames");
+    let _ = std::fs::remove_dir_all(&frames_dir);
+    std::fs::create_dir_all(&frames_dir).map_err(|error| error.to_string())?;
+    let read = |extra: &[String], out: &Path, frames: usize| -> Result<(), String> {
+        let filter = if frames == 1 {
+            format!("scale=-2:{THUMB_HEIGHT}")
+        } else {
+            format!(
+                "select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,{:.4})',scale=-2:{THUMB_HEIGHT}",
+                interval * 0.99
+            )
+        };
+        let mut command = edit_engine::util::ffmpeg_command();
+        command
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-skip_frame",
+                "nokey",
+            ])
+            .args(extra)
+            .args(["-protocol_whitelist", edit_engine::util::protocols(source)])
+            .args(edit_engine::util::url_args(source))
+            .arg("-i")
+            .arg(source)
+            .args(["-an", "-vf", &filter, "-fps_mode", "vfr", "-frames:v"])
+            .arg(frames.to_string())
+            .args(["-q:v", "5"])
+            .arg(out);
+        edit_engine::util::background_command(&mut command);
+        engine::run_background(&mut command).map(|_| ())
+    };
+    let frame = |n: usize| frames_dir.join(format!("{:04}.jpg", n + 1));
+    if interval >= LONG_THUMB_INTERVAL {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| loop {
+                    let n = next.fetch_add(1, Ordering::Relaxed);
+                    if n >= wanted || stopped() {
+                        return;
+                    }
+                    let at = format!("{:.3}", n as f64 * interval);
+                    let _ = read(&["-ss".to_owned(), at], &frame(n), 1);
+                });
+            }
+        });
+        if stopped() {
+            let _ = std::fs::remove_dir_all(&frames_dir);
+            return Err("aborted".to_owned());
+        }
+        // One that couldn't be read (past a file's real end) is its neighbour's, so each stays at its time.
+        let made: Vec<bool> = (0..wanted).map(|n| is_file(&frame(n))).collect();
+        if let Some(first) = made.iter().position(|made| *made) {
+            let mut last = first;
+            for (n, here) in made.iter().enumerate() {
+                if *here {
+                    last = n;
+                } else {
+                    let _ = std::fs::copy(frame(last), frame(n));
+                }
+            }
+        }
+    } else if let Err(error) = read(&[], &frames_dir.join("%04d.jpg"), wanted) {
+        // What came out before it stopped is still a strip.
+        diag::warn(
+            "media",
+            &format!(
+                "thumbnails of {}: {error}",
+                diag::scrub(&source.to_string_lossy())
+            ),
+        );
+    }
+    let count = std::fs::read_dir(&frames_dir)
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0);
+    if count == 0 {
+        let _ = std::fs::remove_dir_all(&frames_dir);
+        return Err("no thumbnails could be decoded".to_owned());
+    }
+    let tmp = paths.thumbs.with_extension("partial.jpg");
+    let mut command = edit_engine::util::ffmpeg_command();
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
+            "-i",
+        ])
+        .arg(frames_dir.join("%04d.jpg"))
+        .args([
+            "-vf",
+            &format!("tile={count}x1"),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "5",
+        ])
+        .arg(&tmp);
+    edit_engine::util::background_command(&mut command);
+    let tiled = engine::run_background(&mut command);
+    let _ = std::fs::remove_dir_all(&frames_dir);
+    tiled?;
+    std::fs::rename(&tmp, &paths.thumbs).map_err(|error| error.to_string())?;
+    let meta = json!({ "count": count, "interval": interval });
+    edit_engine::util::write_atomic(&paths.thumbs_meta, meta.to_string().as_bytes())
+        .map_err(|error| error.to_string())?;
+    u32::try_from(count).map_err(|error| error.to_string())
+}
+
+/// `{media: {<id>: {...status, stamps: {light, preview}}}}`, ids in order (routes.ts `mediaStatus`).
+pub fn statuses_of(processor: &Processor, project: &Project) -> Value {
+    let mut media: Vec<&Media> = project.media.iter().collect();
+    media.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut out = serde_json::Map::new();
+    for one in media {
+        let status = processor.status(&one.path);
+        let paths = processor.paths(&one.path);
+        let mut row = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
+        if let Some(map) = row.as_object_mut() {
+            map.insert(
+                "stamps".to_owned(),
+                json!({
+                    "light": file_stamp(&paths.light),
+                    "preview": file_stamp(&paths.proxy_done),
+                }),
+            );
+        }
+        out.insert(one.id.clone(), row);
+    }
+    json!({ "media": out })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_previews_are_known_by_their_key() {
+        assert_eq!(
+            playback_key("http://127.0.0.1:7700/api/cloud/preview?key=edit%2Fproxies%2Fa.mp4"),
+            Some("edit/proxies/a.mp4".to_owned())
+        );
+        assert_eq!(playback_key("http://127.0.0.1:7700/api/other?key=x"), None);
+        assert_eq!(playback_key("/footage/a.mp4"), None);
+    }
+
+    #[test]
+    fn statuses_are_written_as_javascript_wrote_them() {
+        let status = Status {
+            proxy: Stage::Working,
+            proxy_progress: 0.5,
+            light: Stage::Pending,
+            thumbs: Stage::Ready,
+            thumb_count: 3,
+            peaks: Stage::Skipped,
+            transcript: Stage::Pending,
+            transcript_error: None,
+            transcript_retry_at: None,
+            error: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&status).unwrap(),
+            r#"{"proxy":"working","proxy_progress":0.5,"light":"pending","thumbs":"ready","thumb_count":3,"peaks":"skipped","transcript":"pending"}"#
+        );
+        let done = Status {
+            proxy_progress: 1.0,
+            ..status
+        };
+        assert!(serde_json::to_string(&done)
+            .unwrap()
+            .contains(r#""proxy_progress":1,"#));
+    }
+
+    #[test]
+    fn media_paths_are_told_from_others() {
+        assert!(is_media_path(Path::new("/a/B.MP4")));
+        assert!(is_media_path(Path::new("/a/b.wav")));
+        assert!(!is_media_path(Path::new("/a/b.png")));
+        assert!(is_image_path(Path::new("/a/b.png")));
+        assert!(!is_media_path(Path::new("/a/b")));
+    }
+}

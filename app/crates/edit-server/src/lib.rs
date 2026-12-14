@@ -15,6 +15,8 @@ pub mod cache_cleanup;
 pub mod changes;
 pub mod channel_marks;
 pub mod channels;
+pub mod clean;
+pub mod clean_view;
 pub mod cloud;
 pub mod config;
 pub mod diag;
@@ -26,15 +28,20 @@ pub mod folder_access;
 pub mod headroom;
 pub mod house_rules;
 pub mod http;
+pub mod import;
 pub mod jobs;
 pub mod keychain;
 pub mod kinds;
 pub mod ledger;
+pub mod library;
 pub mod local;
 pub mod log_read;
 pub mod map_tiles;
+pub mod media;
 pub mod memory;
 pub mod memory_record;
+pub mod missing_media;
+pub mod native_sources;
 pub mod patch;
 pub mod platform;
 pub mod process;
@@ -42,9 +49,13 @@ pub mod relay;
 pub mod render;
 pub mod routes;
 pub mod service;
+pub mod slowed;
+pub mod stills;
 pub mod store;
+pub mod timeline_media;
 pub mod trace;
 pub mod trace_read;
+pub mod uploads;
 pub mod waits;
 pub mod window;
 pub mod wyhash;
@@ -89,6 +100,10 @@ pub struct App {
     pub relay: Arc<relay::Relay>,
     pub cloud: Arc<cloud::Cloud>,
     pub channels: channels::Channels,
+    /// Slice 3a: each file's previews and analysis, the sound library, and footage cleans.
+    pub media: media::Processor,
+    pub library: library::Library,
+    pub cleans: clean::Cleans,
 }
 
 impl App {
@@ -110,6 +125,9 @@ impl App {
             relay,
             cloud,
             channels: channels::Channels::default(),
+            media: media::Processor::new(store.cache_dir(), store.events.clone()),
+            library: library::Library::default(),
+            cleans: clean::Cleans::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
@@ -153,6 +171,7 @@ impl Server {
         }
         self.app.exports.stop_all();
         self.app.frames.stop();
+        self.app.media.stop();
         self.app.jobs.stop();
         self.app.platform.stop();
         let _ = tokio::task::spawn_blocking(trace::flush).await;
@@ -196,8 +215,15 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     accounts::attach(&app);
     tokio::spawn({
         let app = Arc::clone(&app);
-        async move { app.jobs.resume(exports::resumers(&app)).await }
+        async move {
+            let mut resumers = exports::resumers(&app);
+            resumers.extend(missing_media::resumers(&app));
+            resumers.extend(clean::resumers(&app));
+            app.jobs.resume(resumers).await
+        }
     });
+    clean::follow(&app);
+    slowed::warm(app.store.home().to_path_buf());
     let router = http::router(Arc::clone(&app));
     platform::Platform::start(&app);
     let (stop, stopped) = oneshot::channel::<()>();

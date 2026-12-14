@@ -576,7 +576,7 @@ fn google(app: &App, url: &str) -> String {
 }
 
 /// One GET to Google's API through the relay, with the person's sign-in: the answer's bytes.
-async fn drive_get(app: &App, url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+pub(crate) async fn drive_get(app: &App, url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     let headers = app.relay.signed_headers().await?;
     if headers.is_empty() {
         if app.accounts.has_session() {

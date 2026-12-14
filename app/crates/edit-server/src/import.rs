@@ -1,0 +1,332 @@
+//! Bringing files into a project (apps/server/src/import.ts): each probed, added as media once per path, optionally
+//! laid at the end of the timeline, then its previews and loudness analysis started (media.rs). A file Edit doesn't
+//! play is converted beside the project's media, or kept as one of its files (uploads.rs).
+//!
+//! Local mode only for now: footage going to the cloud as it comes in (masters, R2, local-first projects) is S5's;
+//! the first words of footage in a project with no script, and the watcher after them, are S6a's.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use edit_core::{MediaKind, Project, TrackKind};
+use edit_engine::media::Probe;
+use serde_json::json;
+
+use crate::files::{is_file, now_ms};
+use crate::media::{is_image_path, is_media_path};
+use crate::uploads::{self, Plan, Uploaded};
+use crate::App;
+
+/// A file ready to be added: where it is, its name and what it is (seams.ts `Made`, local).
+#[derive(Clone, Debug)]
+pub struct Made {
+    pub path: String,
+    pub name: String,
+    pub probe: Probe,
+}
+
+/// What an import did: the project's rev after it, the media added (or found), and what couldn't come in.
+#[derive(Clone, Debug, Default)]
+pub struct Imported {
+    pub rev: u64,
+    pub added: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Brings `paths` into project `id` (blocking: files are probed, converted and copied). Each file that can't come in
+/// is said in `errors`; the import fails only when the project can't be written.
+pub fn import_paths(
+    app: &App,
+    id: &str,
+    paths: &[String],
+    place: bool,
+    origin: &str,
+) -> Result<Imported, String> {
+    let mut errors = Vec::new();
+    let mut probed: Vec<(PathBuf, Probe)> = Vec::new();
+    // Named as each came (a converted file's media folder says what it became).
+    let mut names: HashMap<PathBuf, String> = HashMap::new();
+    for given in paths {
+        let Ok(mut path) = std::fs::canonicalize(given) else {
+            errors.push(format!("{given} is not a supported local media file"));
+            continue;
+        };
+        let file = is_file(&path);
+        if file && (is_media_path(&path) || is_image_path(&path)) {
+            // Footage, sound or a picture: as it is.
+        } else if file {
+            // Any other file: a picture, video or sound converted beside the project's media; anything else kept.
+            let dir = app.store.uploads_dir(id);
+            match uploads::plan(&path, &dir.join("converted")) {
+                Plan::File => {
+                    let name = file_name(&path);
+                    match uploads::keep_file(&dir, &path, &name, false) {
+                        Ok(kept) => uploads::note(
+                            &dir,
+                            Uploaded::new(now_ms(), &name, None, Some(&kept), None),
+                        ),
+                        Err(error) => errors.push(format!("{name} couldn't be kept: {error}")),
+                    }
+                    continue;
+                }
+                Plan::Media { path: made, from } => {
+                    if from.is_some() {
+                        names.insert(made.clone(), file_name(&path));
+                    }
+                    path = made;
+                }
+            }
+        } else {
+            errors.push(format!(
+                "{} is not a supported local media file",
+                path.display()
+            ));
+            continue;
+        }
+        match edit_engine::media::probe(&path) {
+            Ok(probe) => probed.push((path, probe)),
+            Err(error) => errors.push(error),
+        }
+    }
+    let items: Vec<Made> = probed
+        .into_iter()
+        .map(|(path, probe)| Made {
+            name: names.remove(&path).unwrap_or_else(|| file_name(&path)),
+            path: path.to_string_lossy().into_owned(),
+            probe,
+        })
+        .collect();
+    let (rev, added) = add_media(app, id, &items, place, origin)?;
+    Ok(Imported { rev, added, errors })
+}
+
+/// Media of `item` under `id` (import.ts `mediaFrom`).
+pub fn media_from(id: &str, item: &Made) -> Result<edit_core::Media, String> {
+    serde_json::from_value(json!({
+        "id": id,
+        "name": item.name,
+        "path": item.path,
+        "kind": item.probe.kind,
+        "duration": item.probe.duration,
+        "width": item.probe.width,
+        "height": item.probe.height,
+        "fps": item.probe.fps,
+        "has_audio": item.probe.has_audio,
+    }))
+    .map_err(|error| format!("{}: {error}", item.name))
+}
+
+/// Adds already-made media to project `id` (each path once), laid at the end when `place`; then their previews and
+/// loudness analysis start. The rev after, and each one's media id.
+pub fn add_media(
+    app: &App,
+    id: &str,
+    items: &[Made],
+    place: bool,
+    origin: &str,
+) -> Result<(u64, Vec<String>), String> {
+    let (live, added) = app.store.update(id, origin, |project| {
+        let mut added = Vec::new();
+        // A subtitled video in the making (footage into an empty project with no script): the project takes the
+        // footage's own rate where it can, so its export shows every frame once.
+        let first = items
+            .iter()
+            .find(|item| item.probe.kind == MediaKind::Video);
+        if let Some(first) = first {
+            if place
+                && project.clips.is_empty()
+                && project.script.is_none()
+                && origin != "voice"
+                && origin != "script"
+            {
+                let (fps, ntsc) = footage_rate(first.probe.fps);
+                project.settings.fps = fps;
+                project.settings.ntsc = ntsc;
+            }
+        }
+        for item in items {
+            let media_id = match project.media.iter().find(|other| other.path == item.path) {
+                Some(existing) => existing.id.clone(),
+                None => {
+                    let media_id = project.fresh_id("m");
+                    project.media.push(media_from(&media_id, item)?);
+                    media_id
+                }
+            };
+            if place {
+                place_at_end(project, &media_id)?;
+            }
+            added.push(media_id);
+        }
+        Ok(added)
+    })?;
+    for item in items {
+        if item.probe.has_audio {
+            app.media.warm_loudness(&item.path);
+        }
+        app.media.ensure(&item.path, &item.probe, false);
+    }
+    Ok((live.rev, added))
+}
+
+/// The project rate for footage at `fps` (import.ts `footageRate`): one it divides into evenly, never more than 30;
+/// NTSC rates kept as NTSC.
+pub fn footage_rate(fps: f64) -> (u32, bool) {
+    if !fps.is_finite() || fps <= 0.0 {
+        return (30, false);
+    }
+    let ntsc = |rate: f64| (fps - rate * 1000.0 / 1001.0).abs() < 0.005;
+    let near = |rate: f64| (fps - rate).abs() < 0.05 || (fps - rate * 1000.0 / 1001.0).abs() < 0.05;
+    if near(24.0) {
+        (24, ntsc(24.0))
+    } else if near(25.0) || near(50.0) {
+        (25, false)
+    } else if near(30.0) {
+        (30, ntsc(30.0))
+    } else if near(60.0) {
+        (30, ntsc(60.0))
+    } else {
+        (30, false)
+    }
+}
+
+const COLORS: [&str; 6] = ["blue", "purple", "cyan", "green", "orange", "pink"];
+
+/// Appends a media item after the last clip, picture and sound linked (import.ts `placeAtEnd`).
+pub fn place_at_end(project: &mut Project, media_id: &str) -> Result<(), String> {
+    let Some(item) = project.media(media_id).cloned() else {
+        return Ok(());
+    };
+    let start = project.duration();
+    let length = ((item.duration * project.fps()).floor() as i64).max(1);
+    let color = COLORS
+        .get((project.clips.len() / 2) % COLORS.len())
+        .copied()
+        .unwrap_or("blue");
+    let video_track = project
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Video)
+        .map(|track| track.id.clone());
+    let audio_track = project
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio)
+        .map(|track| track.id.clone());
+    let link = (item.kind == MediaKind::Video && item.has_audio).then(|| project.fresh_id("l"));
+    let clip = |value: serde_json::Value| {
+        serde_json::from_value::<edit_core::Clip>(value).map_err(|error| error.to_string())
+    };
+    if let (true, Some(track)) = (item.kind != MediaKind::Audio, video_track) {
+        let mut value = json!({
+            "id": project.fresh_id("c"),
+            "track": track,
+            "start": start,
+            "duration": length,
+            "color": color,
+            "fade_in": 0,
+            "fade_out": 0,
+            "type": "video",
+            "media": item.id,
+            "source_in": 0,
+            "speed": 1,
+            "transform": {"x": 0, "y": 0, "scale": 1, "rotation": 0},
+            "opacity": 1,
+        });
+        if let (Some(link), Some(fields)) = (&link, value.as_object_mut()) {
+            fields.insert("link".to_owned(), json!(link));
+        }
+        project.clips.push(clip(value)?);
+    }
+    if let (true, Some(track)) = (item.has_audio, audio_track) {
+        let mut value = json!({
+            "id": project.fresh_id("c"),
+            "track": track,
+            "start": start,
+            "duration": length,
+            "color": if item.kind == MediaKind::Audio { "green" } else { color },
+            "fade_in": 0,
+            "fade_out": 0,
+            "type": "audio",
+            "media": item.id,
+            "source_in": 0,
+            "speed": 1,
+            "volume_db": 0,
+        });
+        if let (Some(link), Some(fields)) = (&link, value.as_object_mut()) {
+            fields.insert("link".to_owned(), json!(link));
+        }
+        project.clips.push(clip(value)?);
+    }
+    Ok(())
+}
+
+/// What the person added, for the agent's context (routes.ts `importMedia`).
+pub fn remember_added(app: &App, id: &str, added: &[String]) {
+    let dir = app.store.uploads_dir(id);
+    let project = app.store.get(id).map(|live| Arc::clone(&live.project));
+    for media in added {
+        let name = project
+            .as_ref()
+            .and_then(|project| project.media(media))
+            .map_or_else(|| media.clone(), |one| one.name.clone());
+        uploads::note(
+            &dir,
+            Uploaded::new(now_ms(), &name, Some(media), None, None),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footage_sets_a_rate_it_divides_into() {
+        assert_eq!(footage_rate(23.976), (24, true));
+        assert_eq!(footage_rate(24.0), (24, false));
+        assert_eq!(footage_rate(50.0), (25, false));
+        assert_eq!(footage_rate(29.97), (30, true));
+        assert_eq!(footage_rate(59.94), (30, true));
+        assert_eq!(footage_rate(60.0), (30, false));
+        assert_eq!(footage_rate(12.0), (30, false));
+        assert_eq!(footage_rate(f64::NAN), (30, false));
+    }
+
+    #[test]
+    fn media_is_laid_at_the_end_linked() {
+        let mut project = Project::new(
+            "p1".to_owned(),
+            "t".to_owned(),
+            edit_core::Settings::default(),
+        );
+        let made = Made {
+            path: "/a.mp4".to_owned(),
+            name: "a.mp4".to_owned(),
+            probe: Probe {
+                kind: MediaKind::Video,
+                duration: 2.0,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+                has_audio: true,
+            },
+        };
+        let id = project.fresh_id("m");
+        project.media.push(media_from(&id, &made).unwrap());
+        place_at_end(&mut project, &id).unwrap();
+        place_at_end(&mut project, &id).unwrap();
+        assert_eq!(project.clips.len(), 4);
+        assert_eq!(project.clips[2].start, 60);
+        assert_eq!(project.clips[0].link, project.clips[1].link);
+        assert!(project.clips[0].link.is_some());
+        assert_eq!(project.clips[2].color, edit_core::ClipColor::Purple);
+    }
+}

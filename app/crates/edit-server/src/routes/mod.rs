@@ -47,6 +47,7 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(media::routes())
         .merge(clean::routes())
         .merge(effects::routes())
+        .merge(crate::mcp::routes())
 }
 
 /// Runs file and CPU work off the async workers; a panic in it answers 500.

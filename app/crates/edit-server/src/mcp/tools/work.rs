@@ -1,0 +1,242 @@
+//! Work that runs on after the tool answers (edit_tools.ts): `export` starts one into Edit's exports folder (never over
+//! a file Edit didn't make), and `wait` waits once for what's running on a project (its export, its effects' renders,
+//! its removal of burned-in text) for as long as it says it has left, at most 240 s (below the model's prompt-cache
+//! TTL), instead of the agent reading the project again and again.
+//!
+//! Not here yet: waiting on smoothing, map shots, the watcher and links coming in (S7's B-roll and links), and an
+//! export's wait for smoothing or map shots first.
+
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::common::{fixed, live};
+use crate::jobs::{chunk_progress, key_of};
+use crate::mcp::registry::{text, Answer, ToolCall};
+use crate::App;
+
+/// The kinds of work `wait` knows (`for`): what this server runs.
+const WORK: [&str; 3] = ["export", "clean", "render"];
+/// The longest one wait (below the prompt cache's five minutes).
+const MOST_S: u64 = 240;
+
+pub async fn export(call: ToolCall) -> Answer {
+    let options = crate::exports::options_of(call.arg("options"))
+        .map_err(|error| format!("export options: {error}"))?;
+    let found = live(&call.app, &call.project)?;
+    let home = call.app.store.home().to_path_buf();
+    let fallback = crate::export_folder::default_export_path(&home, &found.project);
+    let folder = fallback
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| home.join("exports"));
+    let path = match call
+        .string("path")
+        .map(str::trim)
+        .filter(|given| !given.is_empty())
+    {
+        None => fallback,
+        Some(given) if given.contains('/') => crate::files::expand_home(given),
+        Some(given) => folder.join(given),
+    };
+    let resolved = normalize(&path);
+    let inside =
+        |dir: &std::path::Path| resolved.starts_with(normalize(dir)) && resolved != normalize(dir);
+    if !inside(&folder) && !inside(&home.join("exports")) {
+        return Err(format!(
+            "exports go in {}: give a file name there (or no path for the default)",
+            folder.display()
+        )
+        .into());
+    }
+    if resolved.exists()
+        && !call
+            .app
+            .exports
+            .exported(&home, &resolved.to_string_lossy())
+    {
+        return Err(format!(
+            "{} exists and isn't one of this project's exports: give another name",
+            resolved.display()
+        )
+        .into());
+    }
+    let drive = call.flag("drive");
+    let extra = crate::exports::Extra {
+        rev: Some(found.rev),
+        drive,
+        ..crate::exports::Extra::default()
+    };
+    let app = std::sync::Arc::clone(&call.app);
+    let project = (*found.project).clone();
+    let started = super::common::blocking(move || {
+        crate::exports::start(&app, project, options, &resolved, extra, None)
+    })
+    .await?;
+    let mut said = format!("export started → {}", started.display());
+    match drive {
+        Some(true) => said.push_str(". It's uploaded to the team's Drive when it's done (a subtitled video to Subtitles); the link is then the project's drive.url (get_edit_context)."),
+        Some(false) => said.push_str(". It isn't uploaded to Drive (drive: false)."),
+        None => {}
+    }
+    Ok(text(said))
+}
+
+/// A path with `.` and `..` taken out (path.resolve without touching the disk).
+fn normalize(path: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The project's export under way, in words.
+fn exporting(app: &App, project: &str) -> Option<String> {
+    app.exports.running_for(project)?;
+    let share = app
+        .exports
+        .now(project)
+        .filter(|now| now.state == "running")
+        .map(|now| now.progress);
+    Some(match share {
+        #[allow(clippy::cast_possible_truncation)]
+        Some(share) if share > 0.0 => format!(
+            "the export into its file ({}%)",
+            (share * 100.0).round() as i64
+        ),
+        _ => "the export into its file".to_owned(),
+    })
+}
+
+/// The project's removal of burned-in text under way (its `clean` job), in words (edit_tools.ts `cleaningLine`).
+fn cleaning(app: &App, project: &str) -> Option<(String, Option<u64>)> {
+    let row = app.jobs.get(&key_of("clean", project, ""))?;
+    if !row.live() {
+        return None;
+    }
+    let now = chunk_progress(&row, crate::files::now_ms());
+    let share = row
+        .args
+        .get("percent")
+        .and_then(Value::as_f64)
+        .map(|percent| percent / 100.0)
+        .or_else(|| now.as_ref().map(|now| now.fraction));
+    let eta = now.as_ref().and_then(|now| now.eta_s);
+    #[allow(clippy::cast_possible_truncation)]
+    let said = format!(
+        "removing burned-in text{}{}{}",
+        row.step
+            .as_deref()
+            .filter(|step| !step.is_empty())
+            .map_or_else(String::new, |step| format!(" ({step})")),
+        share.map_or_else(String::new, |share| format!(
+            " {}%",
+            (share * 100.0).round() as i64
+        )),
+        eta.map_or_else(String::new, |eta| format!(
+            ", {} left",
+            crate::waits::about(eta * 1000)
+        ))
+    );
+    Some((said, eta))
+}
+
+/// The project's effects being rendered, in words.
+fn rendering(app: &App, project: &str) -> Option<String> {
+    let names: Vec<String> = crate::effects::render::under_way(app)
+        .into_iter()
+        .filter(|one| one.get("project").and_then(Value::as_str) == Some(project))
+        .map(|one| {
+            let name = one
+                .get("effect")
+                .and_then(Value::as_str)
+                .unwrap_or("an effect")
+                .to_owned();
+            let drawn = one.get("drawn").and_then(Value::as_u64).unwrap_or(0);
+            match one.get("frames").and_then(Value::as_u64) {
+                Some(frames) if frames > 0 => format!("{name} ({drawn}/{frames} frames)"),
+                _ => name,
+            }
+        })
+        .collect();
+    (!names.is_empty()).then(|| format!("rendering {}", names.join(", ")))
+}
+
+pub async fn wait(call: ToolCall) -> Answer {
+    live(&call.app, &call.project)?;
+    let named: Vec<String> = call
+        .args
+        .get("for")
+        .and_then(Value::as_array)
+        .map(|kinds| {
+            kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let kinds: Vec<&str> = if named.is_empty() {
+        WORK.to_vec()
+    } else {
+        WORK.iter()
+            .copied()
+            .filter(|kind| named.iter().any(|one| one == kind))
+            .collect()
+    };
+    let (app, project) = (&call.app, call.project.as_str());
+    let running = || -> Option<String> {
+        let mut said = Vec::new();
+        if kinds.contains(&"export") {
+            said.extend(exporting(app, project));
+        }
+        if kinds.contains(&"render") {
+            said.extend(rendering(app, project));
+        }
+        if kinds.contains(&"clean") {
+            said.extend(cleaning(app, project).map(|(line, _)| line));
+        }
+        (!said.is_empty()).then(|| said.join("; "))
+    };
+    let Some(before) = running() else {
+        return Ok(text("nothing of that is running: go on"));
+    };
+    let estimate = if kinds.contains(&"clean") {
+        cleaning(app, project).and_then(|(_, eta)| eta)
+    } else {
+        None
+    };
+    let asked = call.int("at_most").filter(|most| *most >= 0).map_or_else(
+        || estimate.map_or(MOST_S, |eta| eta + 5),
+        |most| u64::try_from(most).unwrap_or(MOST_S),
+    );
+    let most = Duration::from_secs(asked.clamp(1, MOST_S));
+    let started = Instant::now();
+    let mut last = Some(before.clone());
+    while started.elapsed() < most {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        last = running();
+        if last.is_none() {
+            break;
+        }
+    }
+    let waited = format!("{} s", started.elapsed().as_secs_f64().round());
+    match last {
+        None => Ok(text(format!("done (waited {waited}; it was {before})"))),
+        Some(still) => Ok(text(format!(
+            "still running after {waited}: {still}. Go on with other work, or wait once more for that long."
+        ))),
+    }
+}
+
+/// Seconds as the agent reads them.
+pub fn seconds(value: f64) -> String {
+    format!("{} s", fixed(value, 2))
+}

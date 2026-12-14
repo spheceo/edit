@@ -1,0 +1,231 @@
+//! JSON-RPC for the tools attached to one Ideas, Thumbnails or Writer session (mcp/scoped.ts): a token per session,
+//! posted to `/mcp/{ideas,thumbnails,writer,writer-turn}/{token}`. Each workspace hands this registry its sessions as
+//! they start and takes them back as they end (S7's Writer, S8's Ideas and Thumbnails); a token no session holds
+//! answers that the session has ended. During initialization the default protocol version is offered when the client
+//! leaves it out or asks for one these tools don't support.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::Router;
+use parking_lot::RwLock;
+use serde_json::{json, Value};
+
+use crate::App;
+
+pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+pub const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", DEFAULT_PROTOCOL_VERSION];
+
+/// The workspaces with scoped servers, as their routes name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Server {
+    Ideas,
+    Thumbnails,
+    Writer,
+    WriterTurn,
+}
+
+impl Server {
+    /// As its errors and `serverInfo` name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ideas => "Ideas",
+            Self::Thumbnails => "Thumbnails",
+            Self::Writer | Self::WriterTurn => "Writer",
+        }
+    }
+
+    /// The route's segment.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Ideas => "ideas",
+            Self::Thumbnails => "thumbnails",
+            Self::Writer => "writer",
+            Self::WriterTurn => "writer-turn",
+        }
+    }
+
+    /// What a token no session holds answers.
+    pub fn ended(self) -> &'static str {
+        match self {
+            Self::Ideas => "This run has ended.",
+            Self::Writer => "This build has ended.",
+            Self::Thumbnails | Self::WriterTurn => "This turn has ended.",
+        }
+    }
+}
+
+/// A tool's result: its content and whether it failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolResult {
+    pub content: Vec<Value>,
+    pub is_error: bool,
+}
+
+impl ToolResult {
+    /// `textResult`: one line of text.
+    pub fn text(text: impl Into<String>, is_error: bool) -> Self {
+        Self {
+            content: vec![json!({ "type": "text", "text": text.into() })],
+            is_error,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({ "content": self.content, "isError": self.is_error })
+    }
+}
+
+pub type ToolFuture = Pin<Box<dyn Future<Output = ToolResult> + Send>>;
+
+/// One workspace session's tools.
+pub trait Session: Send + Sync {
+    fn tools(&self) -> Vec<Value>;
+    fn call(&self, name: &str, args: Value) -> ToolFuture;
+}
+
+/// The sessions by workspace and token.
+#[derive(Default)]
+pub struct Servers {
+    sessions: RwLock<HashMap<(Server, String), Arc<dyn Session>>>,
+}
+
+impl Servers {
+    /// A session's tools, reached at its token from now on.
+    pub fn open(&self, server: Server, token: &str, session: Arc<dyn Session>) {
+        self.sessions
+            .write()
+            .insert((server, token.to_owned()), session);
+    }
+
+    /// The session ended: its token answers that.
+    pub fn close(&self, server: Server, token: &str) {
+        self.sessions.write().remove(&(server, token.to_owned()));
+    }
+
+    pub fn get(&self, server: Server, token: &str) -> Option<Arc<dyn Session>> {
+        self.sessions
+            .read()
+            .get(&(server, token.to_owned()))
+            .cloned()
+    }
+}
+
+/// The answer to one message on a scoped server; None for a notification.
+pub async fn answer_scoped(
+    message: &Value,
+    server: Server,
+    session: Option<Arc<dyn Session>>,
+) -> Option<Value> {
+    let fields = message.as_object()?;
+    let id = fields.get("id").cloned();
+    let method = fields.get("method");
+    let params = fields.get("params");
+    let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let failure = |code: i64, message: &str| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
+    match method.and_then(Value::as_str) {
+        Some("initialize") => {
+            let requested = params
+                .and_then(|params| params.get("protocolVersion"))
+                .and_then(Value::as_str);
+            let version = requested
+                .filter(|one| PROTOCOL_VERSIONS.contains(one))
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            Some(reply(json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": server.label().to_lowercase(), "version": "1" },
+            })))
+        }
+        Some("ping") => Some(reply(json!({}))),
+        Some("tools/list") => Some(match session {
+            None => failure(-32001, server.ended()),
+            Some(session) => reply(json!({ "tools": session.tools() })),
+        }),
+        Some("tools/call") => {
+            let Some(session) = session else {
+                return id.is_some().then(|| failure(-32001, server.ended()));
+            };
+            let name = params
+                .and_then(|params| params.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = params
+                .and_then(|params| params.get("arguments"))
+                .filter(|args| args.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Some(reply(session.call(name, args).await.to_json()))
+        }
+        other => id.is_some().then(|| {
+            let said = match other {
+                Some(method) => method.to_owned(),
+                None => method.map_or("undefined".to_owned(), Value::to_string),
+            };
+            failure(-32601, &format!("{} has no method {said}.", server.label()))
+        }),
+    }
+}
+
+/// `POST /mcp/<server>/{token}`: one message or a batch, answered together.
+async fn scoped_request(
+    server: Server,
+    app: Arc<App>,
+    token: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body = match crate::mcp::read_json(&headers, &body) {
+        Ok(body) => body,
+        Err(refused) => return *refused,
+    };
+    let session = app.mcp.scoped.get(server, &token);
+    let batch = body.is_array();
+    let messages = match body {
+        Value::Array(list) => list,
+        one => vec![one],
+    };
+    let mut answers = Vec::new();
+    for message in &messages {
+        if let Some(answer) = answer_scoped(message, server, session.clone()).await {
+            answers.push(answer);
+        }
+    }
+    if answers.is_empty() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    if batch {
+        axum::Json(Value::Array(answers)).into_response()
+    } else {
+        axum::Json(answers.swap_remove(0)).into_response()
+    }
+}
+
+macro_rules! route {
+    ($server:expr) => {
+        post(
+            |State(app): State<Arc<App>>,
+             Path(token): Path<String>,
+             headers: HeaderMap,
+             body: Bytes| async move {
+                scoped_request($server, app, token, headers, body).await
+            },
+        )
+    };
+}
+
+/// The scoped servers' routes.
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/mcp/ideas/{token}", route!(Server::Ideas))
+        .route("/mcp/thumbnails/{token}", route!(Server::Thumbnails))
+        .route("/mcp/writer/{token}", route!(Server::Writer))
+        .route("/mcp/writer-turn/{token}", route!(Server::WriterTurn))
+}

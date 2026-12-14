@@ -9,6 +9,7 @@
 //! it's told to stop.
 
 pub mod accounts;
+pub mod addons;
 pub mod agent_library;
 pub mod avatars;
 pub mod awake;
@@ -48,6 +49,7 @@ pub mod library;
 pub mod local;
 pub mod log_read;
 pub mod map_tiles;
+pub mod mcp;
 pub mod media;
 pub mod memory;
 pub mod memory_record;
@@ -123,6 +125,8 @@ pub struct App {
     pub cleans: clean::Cleans,
     /// Slice 6c: coded effects (their pages served, watched and rendered) and the browsers they're drawn in.
     pub effects: effects::Effects,
+    /// Slice 6a: the MCP server's sessions, long tools in flight and the revisions the agent was shown.
+    pub mcp: mcp::Mcp,
 }
 
 impl App {
@@ -148,6 +152,7 @@ impl App {
             library: library::Library::default(),
             cleans: clean::Cleans::default(),
             effects: effects::Effects::new(&home),
+            mcp: mcp::Mcp::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),

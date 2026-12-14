@@ -146,3 +146,32 @@ test("full-frame ellipse blur is flagged because it leaves corners sharp (#199)"
     cleanup();
   }
 });
+
+test("logo/label blur leaving a gap at a footage edge (#198) or sitting over already-cleaned footage (#178) is flagged", () => {
+  const { store, cleanup } = fixtureHome("blur-edge-and-cleaned");
+  try {
+    const project = structuredClone(store.createAs("Cuffed", "bodycam", SETTINGS).project) as Project;
+    project.media.push(
+      { id: "raw", name: "raw.mp4", path: "/raw.mp4", kind: "video", duration: 60, width: 1920, height: 1080, fps: 30, has_audio: true },
+      { id: "clean", name: "clean.mp4", path: "/clean.mp4", kind: "video", duration: 60, width: 1920, height: 1080, fps: 30, has_audio: true, cleaned_from: "raw", cleaned_ranges: [[0, 60]] },
+    );
+    project.clips.push(
+      // Footage clip starts at 100 and ends at 400; blur starts 15 frames late (e.g. after a cut-in glitch transition) and ends 10 frames early.
+      clip({ id: "v-raw", type: "video", track: project.tracks[0]!.id, start: 100, duration: 300, media: "raw", source_in: 0, speed: 1 }),
+      clip({ id: "b-gap", type: "adjustment", track: project.tracks[1]!.id, name: "Text blur", start: 115, duration: 275, blur: { radius: 24, shape: "rect", x: 0, y: 380, width: 800, height: 120, purpose: "label" } }),
+      // Footage already cleaned by clean_footage, with a redundant Text blur left over it.
+      clip({ id: "v-clean", type: "video", track: project.tracks[0]!.id, start: 500, duration: 200, media: "clean", source_in: 0, speed: 1 }),
+      clip({ id: "b-clean", type: "adjustment", track: project.tracks[1]!.id, name: "Text blur", start: 500, duration: 200, blur: { radius: 24, shape: "rect", x: 0, y: 380, width: 800, height: 120, purpose: "label" } }),
+    );
+    const issues = blurSizeIssues(project);
+    expect(issues.filter((i) => i.kind === "blur_edge_gap")).toMatchObject([
+      { kind: "blur_edge_gap", clip: "b-gap", over: "v-raw", side: "in", start: 100, end: 115 },
+      { kind: "blur_edge_gap", clip: "b-gap", over: "v-raw", side: "out", start: 390, end: 400 },
+    ]);
+    expect(issues.filter((i) => i.kind === "blur_over_cleaned")).toMatchObject([
+      { kind: "blur_over_cleaned", clip: "b-clean", over: "v-clean", start: 500 },
+    ]);
+  } finally {
+    cleanup();
+  }
+});

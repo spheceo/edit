@@ -436,7 +436,134 @@ export function effectSmallTextIssues(project: Project, effectPage: EffectPage):
   return issues;
 }
 
+const ROLE_FIRST = new Set([
+  "detective", "officer", "deputy", "sheriff", "sergeant", "lieutenant", "captain", "judge", "prosecutor", "attorney",
+  "lawyer", "doctor", "dr", "mr", "ms", "mrs", "chief", "trooper", "agent", "inspector", "coroner", "witness", "victim",
+  "suspect", "defendant", "state", "county", "city", "police", "north", "south", "east", "west", "new", "old", "saint",
+  "mount", "lake", "fort", "high", "upper", "lower", "united", "national", "federal", "supreme", "district", "circuit",
+  "superior", "municipal", "central", "general", "special", "public", "private", "first", "second", "third", "last",
+  "final", "next", "other", "every", "another", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+  "sunday", "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
+  "december", "body", "dash", "security", "surveillance", "evidence", "exhibit", "case", "file", "report", "call",
+  "the", "and", "but", "for", "with", "from", "into", "that", "this", "when", "where", "while", "what", "which", "then",
+]);
+
+const NOT_SURNAME = new Set([
+  "street", "road", "avenue", "boulevard", "drive", "lane", "court", "county", "city", "state", "police", "department",
+  "office", "center", "hospital", "school", "college", "university", "church", "park", "bridge", "river", "lake", "beach",
+  "island", "mountain", "valley", "house", "home", "room", "hall", "building", "station", "prison", "jail", "system",
+  "service", "group", "team", "force", "unit", "squad", "bureau", "agency", "board", "council", "committee", "company",
+  "corp", "news", "times", "post", "journal", "press", "media", "channel", "network", "show", "report", "record", "records",
+  "footage", "camera", "video", "audio", "phone", "call", "calls", "text", "note", "notes", "file", "files", "case",
+  "cases", "trial", "hearing", "charge", "charges", "count", "counts", "verdict", "sentence", "years", "months", "days",
+  "hours", "minutes", "seconds", "highway", "interstate",
+]);
+
+function firstNameDistance(aRaw: string, bRaw: string): number {
+  const a = aRaw.toLowerCase().replace(/[^\p{L}]/gu, "");
+  const b = bRaw.toLowerCase().replace(/[^\p{L}]/gu, "");
+  if (a === "" || b === "") return 99;
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > 2) return 99;
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) {
+      next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    row = next;
+  }
+  return row[b.length]!;
+}
+
+/**
+ * Flags a person's name spelled multiple slightly-different ways across captions, graphics, and narration in an edit
+ * (including edit-only projects with no Writer script, #138): same surname with distinct first-name spellings within
+ * Levenshtein distance ≤ 2 (e.g. "Darrel Burton" vs "Darrell Burton" vs "Daryl Burton").
+ */
+export function nameSpellingIssues(project: Project, effectPage: EffectPage, heard: Map<string, Transcript> | null = null): Issue[] {
+  const texts: string[] = [];
+  for (const clip of project.clips) {
+    if (clip.type === "text" && clip.text.trim() !== "") texts.push(clip.text);
+  }
+  for (const shown of graphicTexts(project, effectPage)) {
+    if (shown.text.trim() !== "") texts.push(shown.text);
+  }
+  for (const block of project.script?.blocks ?? []) {
+    if (block.kind === "narration" && block.text.trim() !== "") texts.push(block.text);
+  }
+  const voMedia = new Set<string>();
+  for (const c of project.clips) {
+    if (c.type !== "audio") continue;
+    const name = (c.name ?? "").toLowerCase();
+    if (name === "voice-over" || name.startsWith("narration") || name.startsWith("voiceover")) voMedia.add(c.media);
+  }
+  for (const m of project.media) {
+    if (m.kind === "audio" && /voice[- ]?over|narration/iu.test(m.name)) voMedia.add(m.id);
+  }
+  for (const [mediaId, transcript] of heard?.entries() ?? []) {
+    if (!voMedia.has(mediaId)) continue;
+    const spoken = transcript.words.map((w) => w.text).join(" ");
+    if (spoken.trim() !== "") texts.push(spoken);
+  }
+  // Collect capitalized two-word person names per lowercase surname.
+  const bySurname = new Map<string, Map<string, { first: string; full: string }>>();
+  const PAIR = /\b(\p{Lu}[\p{L}'’-]{2,})[ \t]+(\p{Lu}[\p{L}'’-]{3,})\b/gu;
+  for (const text of texts) {
+    for (const match of text.matchAll(PAIR)) {
+      const first = match[1]!;
+      const surname = match[2]!;
+      const firstKey = first.toLowerCase().replace(/[^\p{L}]/gu, "");
+      const surnameKey = surname.toLowerCase().replace(/[^\p{L}]/gu, "");
+      if (firstKey.length < 3 || surnameKey.length < 4) continue;
+      if (ROLE_FIRST.has(firstKey) || NOT_SURNAME.has(surnameKey)) continue;
+      if (NOT_PEOPLE.has(`${firstKey} ${surnameKey}`)) continue;
+      let group = bySurname.get(surnameKey);
+      if (group === undefined) {
+        group = new Map();
+        bySurname.set(surnameKey, group);
+      }
+      if (!group.has(firstKey)) group.set(firstKey, { first, full: `${first} ${surname}` });
+    }
+  }
+  const issues: Issue[] = [];
+  for (const [surnameKey, group] of bySurname) {
+    const entries = [...group.values()];
+    if (entries.length < 2) continue;
+    // Cluster spellings whose first names are within 2 edits of each other (avoids flagging two unrelated family members).
+    const visited = new Set<number>();
+    for (let i = 0; i < entries.length; i++) {
+      if (visited.has(i)) continue;
+      const cluster = [entries[i]!];
+      visited.add(i);
+      for (let j = i + 1; j < entries.length; j++) {
+        if (visited.has(j)) continue;
+        const cand = entries[j]!;
+        if (cluster.some((one) => Math.max(one.first.length, cand.first.length) >= 4 && firstNameDistance(one.first, cand.first) <= 2)) {
+          cluster.push(cand);
+          visited.add(j);
+        }
+      }
+      if (cluster.length >= 2) {
+        const spellings = cluster.map((one) => one.full);
+        issues.push({
+          kind: "name_spelling_variant",
+          surname: surnameKey,
+          spellings,
+          fix: `this person's name appears with multiple spellings (${spellings.join(", ")}): pick one canonical spelling across narration, captions, and graphics, and re-voice any mispronounced narration line`,
+        });
+      }
+    }
+  }
+  return issues;
+}
+
 /** The content checks, for the audit. */
 export function contentIssues(project: Project, effectPage: EffectPage, app: App | null = null, heard: Map<string, Transcript> | null = null): Issue[] {
-  return [...chargeWordingIssues(project, effectPage), ...foreignGraphicIssues(project, effectPage, app, heard), ...effectSmallTextIssues(project, effectPage)];
+  return [
+    ...chargeWordingIssues(project, effectPage),
+    ...foreignGraphicIssues(project, effectPage, app, heard),
+    ...effectSmallTextIssues(project, effectPage),
+    ...nameSpellingIssues(project, effectPage, heard),
+  ];
 }

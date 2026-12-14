@@ -15,6 +15,7 @@
 // (no region: the blurred backdrop behind a card or an icon) is a look, not a cover, and isn't counted.
 
 import { captionSize } from "./captions_core.ts";
+import { coversOf } from "./clean_view.ts";
 import * as faces from "./faces.ts";
 import type { Clip, Project, TextClip, VideoClip } from "./model.ts";
 import { clipEnd, fps as fpsOf, mediaOf, sample, trackLevel, trackOf } from "./project.ts";
@@ -176,7 +177,9 @@ export type BlurIssue =
   | { kind: "blur_too_big"; clip: string; start: number; size: string; fix: string }
   | { kind: "blur_heavy"; start: number; end: number; covered: number; clips: string[]; fix: string }
   | { kind: "blur_over_face"; clip: string; start: number; at: number; over: string; fix: string }
-  | { kind: "blur_over_graphic"; clip: string; start: number; at: number; over: string; fix: string };
+  | { kind: "blur_over_graphic"; clip: string; start: number; at: number; over: string; fix: string }
+  | { kind: "blur_over_cleaned"; clip: string; start: number; over: string; fix: string }
+  | { kind: "blur_edge_gap"; clip: string; start: number; end: number; over: string; side: "in" | "out"; fix: string };
 
 /** The audit's flags on blurs bigger than what they hide (see the top of this file). */
 export function blurSizeIssues(project: Project): BlurIssue[] {
@@ -267,20 +270,72 @@ export function blurSizeIssues(project: Project): BlurIssue[] {
           if (media === undefined || media.kind !== "video") return [];
           return [{ footage, media, level: trackLevel(project, footage.track), end: clipEnd(footage) }];
         });
+  const opaqueCovers = coverClips.length === 0 ? [] : coversOf(project);
+  const maxEdgeGap = Math.max(1, Math.round(fps * 5));
+  const coveredAt = (footageLevel: number, frame: number): boolean =>
+    opaqueCovers.some((c) => c.level > footageLevel && frame >= c.from && frame < c.to) ||
+    coverClips.some((other) => trackLevel(project, other.track) > footageLevel && frame >= other.start && frame < clipEnd(other));
+
   for (const cover of coverClips) {
     const level = trackLevel(project, cover.track);
     const coverEnd = clipEnd(cover);
     let faceFound = false;
+    let cleanedFound = false;
     for (const { footage, media, level: footageLevel, end: footageEnd } of videoClips) {
-      if (faceFound) break;
       if (footageLevel >= level) continue;
       const start = Math.max(cover.start, footage.start);
       const end = Math.min(coverEnd, footageEnd);
       if (end <= start) continue;
+      const sourceAt = (frame: number) => footage.source_in + ((frame - footage.start) / fps) * footage.speed;
+
+      // #178: a logo/label blur left sitting over footage already cleaned by clean_footage here.
+      if (!cleanedFound && media.cleaned_from) {
+        const fromS = sourceAt(start);
+        const toS = sourceAt(end);
+        const cleanedHere = media.cleaned_ranges == null || media.cleaned_ranges.some(([a, b]) => a <= fromS + 0.05 && toS <= b + 0.05);
+        if (cleanedHere) {
+          issues.push({
+            kind: "blur_over_cleaned",
+            clip: cover.id,
+            start: cover.start,
+            over: footage.id,
+            fix: "this logo/label blur sits over footage already cleaned by clean_footage here: remove it if nothing remains underneath",
+          });
+          cleanedFound = true;
+        }
+      }
+
+      // #198: a logo/label blur that starts or ends inside a footage clip leaves burned-in banners/subtitles
+      // visible at the cut or transition edge (e.g. right where a cut-in's glitch transition ends).
+      const inGap = cover.start - footage.start;
+      if (inGap >= 1 && inGap <= maxEdgeGap && !coveredAt(footageLevel, footage.start)) {
+        issues.push({
+          kind: "blur_edge_gap",
+          clip: cover.id,
+          start: footage.start,
+          end: cover.start,
+          over: footage.id,
+          side: "in",
+          fix: `this logo/label blur starts ${inGap} frame${inGap === 1 ? "" : "s"} after footage clip ${footage.id}, leaving burned-in banners or subtitles visible at the cut/transition edge: start the blur at frame ${footage.start}`,
+        });
+      }
+      const outGap = footageEnd - coverEnd;
+      if (outGap >= 1 && outGap <= maxEdgeGap && !coveredAt(footageLevel, footageEnd - 1)) {
+        issues.push({
+          kind: "blur_edge_gap",
+          clip: cover.id,
+          start: coverEnd,
+          end: footageEnd,
+          over: footage.id,
+          side: "out",
+          fix: `this logo/label blur ends ${outGap} frame${outGap === 1 ? "" : "s"} before footage clip ${footage.id}, leaving burned-in banners or subtitles visible at the cut/transition edge: extend the blur to frame ${footageEnd}`,
+        });
+      }
+
+      if (faceFound) continue;
       if (!bySource.has(media.path)) bySource.set(media.path, faces.cached(media.path));
       const cache = bySource.get(media.path);
       if (!cache) continue;
-      const sourceAt = (frame: number) => footage.source_in + ((frame - footage.start) / fps) * footage.speed;
       const first = Math.max(0, Math.floor(sourceAt(start) * faces.RATE));
       const last = Math.ceil(sourceAt(end) * faces.RATE);
       for (let index = first; index <= last; index++) {

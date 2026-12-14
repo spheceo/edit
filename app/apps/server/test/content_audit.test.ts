@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { chargeWordingIssues, effectFontSizes, effectSmallTextIssues, foreignGraphicIssues, properCandidates, stringsInEffect, warmForeignNames } from "../src/content_audit.ts";
+import { chargeWordingIssues, effectFontSizes, effectSmallTextIssues, foreignGraphicIssues, nameSpellingIssues, properCandidates, stringsInEffect, warmForeignNames } from "../src/content_audit.ts";
 import { musicMissingIssues, musicPassages, musicRestartIssues } from "../src/music_audit.ts";
 import { clip, media, project } from "./helpers/model.ts";
 import { fixtureHome, write } from "./helpers/home.ts";
@@ -152,4 +152,33 @@ test("a graphic whose code sets type under 20 px at 1080p is flagged with its sm
   expect(issues).toHaveLength(1);
   expect(issues[0]).toMatchObject({ kind: "effect_small_text", clip: "g", effect: "case-notes", size: 13, at_least: 20 });
   expect(effectSmallTextIssues(p, () => `<style>h2 { font-size: 48px }</style>`)).toEqual([]);
+});
+
+test("a person's name spelled multiple ways across captions, graphics, and narration is flagged; distinct family members aren't (#138)", () => {
+  const p = project("names-edit-only");
+  p.media.push(media({ id: "vo", name: "narration.wav", path: "/vo.wav", kind: "audio", duration: 30 }));
+  p.clips.push(
+    clip({ id: "t1", type: "text", track: "v2", start: 0, duration: 60, text: "Darrel Burton arrived at the house." }),
+    clip({ id: "t2", type: "text", track: "v2", start: 60, duration: 60, text: "Darrell Burton spoke to police, and Mary Burton called 911." }),
+    clip({ id: "a1", type: "audio", track: "a1", start: 0, duration: 60, media: "vo", name: "Narration 1" }),
+  );
+  const heard = new Map([
+    [
+      "vo",
+      {
+        words: ["Daryl", "Burton", "was", "questioned", "by", "Detective", "Burton"].map((text, i) => ({
+          text,
+          start: i * 0.5,
+          end: i * 0.5 + 0.4,
+        })),
+      },
+    ],
+  ]);
+  const issues = nameSpellingIssues(p, () => null, heard as never);
+  expect(issues).toHaveLength(1);
+  expect(issues[0]).toMatchObject({
+    kind: "name_spelling_variant",
+    surname: "burton",
+    spellings: ["Darrel Burton", "Darrell Burton", "Daryl Burton"],
+  });
 });

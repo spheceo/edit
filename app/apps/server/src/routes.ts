@@ -188,7 +188,13 @@ export function buildRouter(): Router<App> {
   router
     .get(PLAYBACK_ROUTE, async ({ request, query }) => {
       const key = query.get("key") ?? "";
-      if (!cloud.validKey(key) || !previewable(key)) throw bad("invalid cloud preview key");
+      if (!cloud.validKey(key)) throw bad("invalid cloud preview key");
+      if (!previewable(key)) {
+        if (key.startsWith("edit/exports/") || key.startsWith("edit/reviews/")) {
+          throw bad("export and review files aren't served through /api/cloud/preview: use /api/projects/{id}/exports/file or edit review pull [--full]");
+        }
+        throw bad("invalid cloud preview key");
+      }
       // Read now (a jump to footage not here yet): its whole copy comes down next. A background render's reads don't count.
       if (query.get("behind") !== "1") localPreviews.hurry(key);
       const response = await cloudMedia.streamFromCloud(request, { proxy: key }, "proxy");
@@ -1341,6 +1347,7 @@ function exportsOf(app: Context["app"], id: string): unknown[] {
       ...record,
       on_disk: onDisk,
       place: onDisk ? "local" : record.cloudKey !== undefined ? "cloud-only" : "gone",
+      file_url: `/api/projects/${encodeURIComponent(id)}/exports/file?path=${encodeURIComponent(record.path)}`,
       version,
       upload: version !== null ? "uploaded" : (upload.get(record.path) ?? "not uploaded"),
       revision: record.rev ?? null,

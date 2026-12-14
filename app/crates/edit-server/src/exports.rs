@@ -25,8 +25,8 @@
 //!
 //! Left for later slices, each a clean seam here: the cloud copy of a finished export, fetching the last one back to
 //! copy its chunks, cloud originals and their excerpts (`prepare_footage`), shares and their review copies, Drive
-//! uploads (S5); waiting for graphics and remaking an effect's render it can't read (S6c); translating an edit into
-//! a language first (S6a).
+//! uploads (S5); waiting for graphics and remaking an effect's render it can't read (S6c). An edit in a language not
+//! made yet is made first by the export route (routes/exports.rs `start_now`, languages.rs).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};

@@ -8,11 +8,10 @@
 //! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
 //! the person and goes on: S5's reviews and shares, S6b's agent panel and the library read for each turn
 //! (`set_addon`, `other_channels`, `channel_uses`), S7's script, research and `reset_edit` tools, and the
-//! B-roll, references, links and uploads tools. Not ported yet either: what asks Claude about the footage or speaks
-//! through the relay (`find_camera_time`, `watch_footage`, `remove_music`, `bring_back_sound`, `translate_edit`,
-//! `set_in_language`), the captions and subtitles (`caption_speakers`, `place_captions`, `add_subtitles`,
-//! `place_subtitles`, `one_line_subtitles`, `repack_subtitles`, `set_segments`, `redo_speakers`, `mute_house_words`),
-//! framing (`reframe`, `track_region`, `cover_cut_in`) and `extend_clip`.
+//! B-roll, references, links and uploads tools. Not ported yet either: the intro's speaker captions placed by the
+//! people saying them (`caption_speakers`, `place_captions`, `track_region`), framing (`reframe`, `cover_cut_in`),
+//! `extend_clip` (it rests on the audit's word-cut checks), and what asks Claude to watch the footage
+//! (`watch_footage`, `find_camera_time`). Music removal, languages, subtitles and `redo_speakers` are S6a-3's.
 
 pub mod batch;
 pub mod common;
@@ -82,13 +81,13 @@ fn waits_on(tool: &str) -> &'static str {
         | "check_shots" | "review_motion" | "commentary_reverb_out" | "import_music" => {
             "B-roll, links, uploads and references come with a later slice"
         }
-        "caption_speakers" | "place_captions" | "redo_speakers" | "add_subtitles" | "place_subtitles"
-        | "one_line_subtitles" | "repack_subtitles" | "set_segments" | "mute_house_words" => {
-            "the captions and subtitles haven't been ported from the Bun server yet"
+        "caption_speakers" | "place_captions" | "track_region" => {
+            "the intro's speaker captions, placed and tracked by who says them, haven't been ported from the Bun server yet"
         }
-        "watch_footage" | "find_camera_time" | "remove_music" | "bring_back_sound" | "translate_edit"
-        | "set_in_language" => {
-            "what asks Claude about the footage, takes its music out or makes it in another language hasn't been ported from the Bun server yet"
+        "reframe" | "cover_cut_in" => "framing by the faces in the footage hasn't been ported from the Bun server yet",
+        "extend_clip" => "putting time back for a word a cut clips waits on the audit's word-cut checks, a later slice",
+        "watch_footage" | "find_camera_time" => {
+            "what watches the footage with Claude hasn't been ported from the Bun server yet"
         }
         _ => "it hasn't been ported from the Bun server yet",
     }
@@ -179,6 +178,44 @@ pub fn table() -> HashMap<&'static str, Registered> {
     // changes.ts
     add("edit_history", handler!(history::edit_history));
     add("undo_changes", handler!(history::undo_changes));
+    // music_removal.ts (S6a-3)
+    add(
+        "remove_music",
+        handler!(crate::music_removal::remove_music_tool),
+    );
+    add(
+        "bring_back_sound",
+        handler!(crate::music_removal::bring_back_sound),
+    );
+    // subtitles_tools.ts and captions_tools.ts (S6a-3)
+    add(
+        "repack_subtitles",
+        handler!(crate::subtitles_tools::repack_subtitles),
+    );
+    add(
+        "place_subtitles",
+        handler!(crate::subtitles_tools::place_subtitles),
+    );
+    add(
+        "one_line_subtitles",
+        handler!(crate::subtitles_tools::one_line_subtitles),
+    );
+    add(
+        "set_segments",
+        handler!(crate::subtitles_tools::set_segments),
+    );
+    add(
+        "mute_house_words",
+        handler!(crate::subtitles_tools::mute_house_words),
+    );
+    add("add_subtitles", handler!(crate::captions::add_subtitles));
+    add("redo_speakers", handler!(crate::captions::redo_speakers));
+    // languages.ts (S6a-3)
+    add("translate_edit", handler!(crate::languages::translate_edit));
+    add(
+        "set_in_language",
+        handler!(crate::languages::set_in_language),
+    );
     // effect_tools.ts (S6c)
     for (name, _) in crate::effect_tools::TOOLS {
         add(name, handler!(effect));

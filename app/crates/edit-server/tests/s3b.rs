@@ -838,9 +838,16 @@ async fn an_export_says_what_holds_it() {
             json!({ "path": out, "language": "es" }),
         )
         .await;
+    // Nothing to make in Spanish here: the export's own checks answer at once (an edit with words to translate is
+    // made first, in the background: s6a3).
     assert_eq!(
         untranslated.status,
-        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        untranslated.text()
+    );
+    assert!(
+        untranslated.text().contains("the timeline is empty"),
         "{}",
         untranslated.text()
     );

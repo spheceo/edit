@@ -202,9 +202,12 @@ pub fn transcribe(
             ),
         );
         match heard {
-            Ok(()) => app
-                .media
-                .set(&source, |status| status.transcript = Stage::Ready),
+            Ok(()) => {
+                app.media
+                    .set(&source, |status| status.transcript = Stage::Ready);
+                // Its voices named in the background (speakers.rs), as each transcript comes in.
+                crate::speakers::ensure(&app, &source);
+            }
             Err(error) if again && is_file(&target) => {
                 diag::warn(
                     "media",

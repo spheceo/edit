@@ -29,7 +29,7 @@ use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderValue, Method};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -152,18 +152,6 @@ async fn start_export(
         let id = id.clone();
         blocking(move || live_or_404(&app, &id)).await??
     };
-    if let Some(code) = &language {
-        // Translating an edit is Slice 6a's: an edit already in the language exports as that edit.
-        if !live.project.languages.contains_key(code) {
-            return Err(ApiError::new(
-                StatusCode::NOT_IMPLEMENTED,
-                format!(
-                    "this edit isn't in {} yet: making it is done by the Bun server until Slice 6",
-                    crate::in_language::language_name(code)
-                ),
-            ));
-        }
-    }
     let own = match path.filter(|path| !path.trim().is_empty()) {
         Some(path) => expand_home(&path),
         None => exports::default_export_path(app.store.home(), &live.project),
@@ -182,11 +170,7 @@ async fn start_export(
         language,
         ..Extra::default()
     };
-    let path = blocking(move || {
-        exports::start(&app, (*live.project).clone(), options, &output, extra, mark).map_err(bad)
-    })
-    .await??;
-    Ok(Json(json!({ "path": path.to_string_lossy() })).into_response())
+    start_now(app, id, &live, options, output, extra, mark).await
 }
 
 async fn export_now(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
@@ -215,11 +199,7 @@ async fn retry_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Ap
     }
     let (watermark, mark) = mark_of(&app, &live.project, extra.watermark.as_deref()).await?;
     let extra = Extra { watermark, ..extra };
-    let path = blocking(move || {
-        exports::start(&app, (*live.project).clone(), options, &output, extra, mark).map_err(bad)
-    })
-    .await??;
-    Ok(Json(json!({ "path": path.to_string_lossy() })).into_response())
+    start_now(app, id, &live, options, output, extra, mark).await
 }
 
 async fn project_exports(
@@ -810,6 +790,68 @@ async fn delete_stored(State(app): State<Arc<App>>, request: Request) -> ApiResu
     })
     .await?;
     Ok(Json(answer).into_response())
+}
+
+/// Starts an export of `live`'s edit. An edit in another language is made (or brought up to date) first
+/// (languages.rs), in the background when anything's left to translate: its row in the Exports queue says so, and the
+/// export starts once it's made (`{path, started: true}`).
+async fn start_now(
+    app: Arc<App>,
+    id: String,
+    live: &crate::store::Live,
+    options: edit_engine::export::ExportOptions,
+    output: PathBuf,
+    extra: Extra,
+    mark: Option<exports::Mark>,
+) -> ApiResult<Response> {
+    if let Some(code) = language_to_make(&live.project, extra.language.as_deref()) {
+        let expected = edit_engine::export::with_extension(&output, options.format);
+        let shown = expected.to_string_lossy().into_owned();
+        let waiting = format!("making it in {}", crate::in_language::language_name(&code));
+        let queued = json!({ "type": "export", "id": id, "state": "queued", "progress": 0, "path": shown, "waiting": waiting });
+        app.store.events.emit_value(&queued);
+        let worker = Arc::clone(&app);
+        tokio::spawn(async move {
+            let made = match crate::languages::translate(&worker, &id, &code).await {
+                Ok(_) => match worker.store.get(&id) {
+                    Some(live) => {
+                        let app = Arc::clone(&worker);
+                        tokio::task::spawn_blocking(move || {
+                            exports::start(
+                                &app,
+                                (*live.project).clone(),
+                                options,
+                                &output,
+                                extra,
+                                mark,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                    }
+                    None => Err("the project is gone".to_owned()),
+                },
+                Err(error) => Err(error),
+            };
+            if let Err(error) = made {
+                crate::diag::warn("export", &format!("{id}: {error}"));
+                let event = json!({ "type": "export", "id": id, "state": "failed", "progress": 0, "path": expected.to_string_lossy(), "error": error });
+                worker.store.events.emit_value(&event);
+            }
+        });
+        return Ok(Json(json!({ "path": shown, "started": true })).into_response());
+    }
+    let project = (*live.project).clone();
+    let path =
+        blocking(move || exports::start(&app, project, options, &output, extra, mark).map_err(bad))
+            .await??;
+    Ok(Json(json!({ "path": path.to_string_lossy() })).into_response())
+}
+
+/// The language an export asks for when the edit isn't all in it yet: made before the export starts.
+fn language_to_make(project: &edit_core::Project, language: Option<&str>) -> Option<String> {
+    let code = language.filter(|code| *code != crate::in_language::ORIGINAL)?;
+    (!crate::languages::ready_in(project, code)).then(|| code.to_owned())
 }
 
 #[cfg(test)]

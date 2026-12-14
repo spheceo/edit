@@ -86,6 +86,11 @@ impl Answer {
 impl Client {
     pub fn open(home: &Home) -> Self {
         let app = App::open(&home.config()).unwrap();
+        // Tests never ask the real Claude: a test that needs an answer sets its own stand-in.
+        app.asks
+            .stand_in(Arc::new(|question: &edit_server::ask_claude::Question| {
+                Err(format!("{}: Claude isn't asked in tests", question.label))
+            }));
         let token = app.api_token.clone().unwrap();
         let router = edit_server::http::router(Arc::clone(&app));
         Self { app, router, token }

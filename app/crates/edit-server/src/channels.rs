@@ -388,6 +388,36 @@ pub async fn refresh(app: &App) {
     let _ = tokio::time::timeout(READ_WAIT, read).await;
 }
 
+/// A project's narrator (channels.ts `voiceOf`): its channel's voice, else its style's (None: the house voice).
+pub async fn voice_of(app: &App, project: &edit_core::Project) -> Option<String> {
+    if let Some(channel) = project
+        .channel
+        .as_deref()
+        .filter(|channel| !channel.is_empty())
+    {
+        refresh(app).await;
+        match app.channels.channel_of(Some(channel)) {
+            Some(known) => {
+                let narration = known.get("narration");
+                if narration.and_then(|narration| text(narration, "kind")) == Some("voice") {
+                    if let Some(voice) = narration.and_then(|narration| text(narration, "id")) {
+                        return Some(voice.to_owned());
+                    }
+                }
+            }
+            None => diag::warn(
+                "channels",
+                &format!("channel {channel} isn't known here: its voice-over is made in its style's voice"),
+            ),
+        }
+    }
+    let style = serde_json::to_value(project.style).ok();
+    STYLES
+        .iter()
+        .find(|(value, _, _)| style.as_ref().and_then(Value::as_str) == Some(*value))
+        .and_then(|(_, _, voice)| voice.map(str::to_owned))
+}
+
 /// The channel as this person sees it, or `None` when it isn't there for them.
 pub async fn get(app: &App, key: &str) -> ApiResult<Option<Value>> {
     let found = query(app, "channels:getChannel", json!({ "key": key })).await?;

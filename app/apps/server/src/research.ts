@@ -23,6 +23,7 @@ import { debugStrings, parseHex, serdeParse, splitWhitespace, takeChars, trim } 
 import * as seams from "./seams.ts";
 import type { Article, ResearchItem as Item, WebResult as Found } from "./seams.ts";
 import * as tools from "./tools.ts";
+import * as probing from "./probe.ts";
 import * as webPage from "./web_page.ts";
 import { hostOf, USER_AGENT } from "./web_page.ts";
 import type { RawImage } from "./native/index.ts";
@@ -682,7 +683,7 @@ export async function download(folder: string, [image, page, title]: Hit, query:
   return { id, file: path, width, height, title, page, image, query, status: "new" };
 }
 
-/** Reads PNG, JPEG, or WebP dimensions directly from bytes in memory (avoids spawning ffprobe per image). */
+/** Reads PNG, JPEG, or WebP dimensions directly from bytes in memory (no FFmpeg per image). */
 export function imageDimensions(bytes: Uint8Array): [number, number] | null {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // PNG: 8-byte signature + IHDR chunk (width at 16, height at 20, big-endian u32).
@@ -736,29 +737,12 @@ export function imageDimensions(bytes: Uint8Array): [number, number] | null {
 }
 
 async function dimensions(path: string): Promise<[number, number] | null> {
-  let text: string;
   try {
-    const child = Bun.spawn(
-      [tools.ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
-      { stdin: "ignore", stdout: "pipe", stderr: "ignore" },
-    );
-    [text] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    const picture = probing.stream(await probing.info(path), "v:0");
+    return picture?.width === undefined || picture.height === undefined ? null : [picture.width, picture.height];
   } catch {
     return null;
   }
-  const line = trim(text);
-  const comma = line.indexOf(",");
-  if (comma < 0) return null;
-  const width = parseU32(trim(line.slice(0, comma)));
-  const height = parseU32(trim(line.slice(comma + 1)));
-  return width === null || height === null ? null : [width, height];
-}
-
-/** `str::parse::<u32>`. */
-function parseU32(text: string): number | null {
-  if (!/^\+?\d+$/.test(text)) return null;
-  const value = Number(text.replace("+", ""));
-  return value <= 0xffff_ffff ? value : null;
 }
 
 /** An attribute's value in the tag that `block` starts inside, unescaped. */

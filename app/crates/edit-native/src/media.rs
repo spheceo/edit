@@ -66,7 +66,7 @@ fn probe_of(value: serde_json::Value) -> Result<Probe, String> {
 }
 
 /// What a media file is: kind, duration, size, frame rate, sound (ImageIO
-/// for images on the Mac, ffprobe otherwise).
+/// for images on the Mac, `edit_engine::probe` otherwise).
 #[napi(ts_return_type = "Promise<Probe>")]
 pub async fn probe(path: String) -> napi::Result<serde_json::Value> {
     crate::blocking("probing", move || {

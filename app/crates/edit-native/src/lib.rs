@@ -17,8 +17,10 @@
 mod analysis;
 mod clean;
 mod export;
+mod fast_effect;
 mod lifecycle;
 mod media;
+mod probe;
 mod project;
 mod render;
 mod sound;

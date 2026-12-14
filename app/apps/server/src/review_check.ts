@@ -12,6 +12,7 @@
 // audio packet").
 
 import * as tools from "./tools.ts";
+import * as probing from "./probe.ts";
 
 /** A file's picture (seconds and frames) and sound (seconds), as its streams declare them. */
 export interface Lengths {
@@ -39,8 +40,7 @@ function stopped(signal: AbortSignal | undefined): void {
 export async function lengthsOf(path: string, signal?: AbortSignal): Promise<Lengths> {
   stopped(signal);
   try {
-    const out = new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-print_format", "json", "-show_streams", path], { signal }));
-    const streams = (JSON.parse(out) as { streams?: Record<string, unknown>[] }).streams ?? [];
+    const streams = (await probing.info(path, signal === undefined ? {} : { signal })).streams;
     const video = streams.find((one) => one.codec_type === "video");
     const audio = streams.find((one) => one.codec_type === "audio");
     return { video: numberOf(video?.duration), frames: numberOf(video?.nb_frames), audio: numberOf(audio?.duration) };
@@ -112,14 +112,14 @@ export async function reviewCopyProblem(path: string, exported: Lengths, fps: nu
 /** A piece's encoder setup: its codec, profile, level, size, pixel format and SPS/PPS (extradata). */
 export async function setupOf(path: string, signal?: AbortSignal): Promise<string> {
   stopped(signal);
-  const out = new TextDecoder().decode(
-    await tools.run([tools.ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_data_hash", "md5", "-show_entries", "stream=codec_name,profile,level,width,height,pix_fmt,extradata_hash", "-of", "json", path], { signal }).catch((error: unknown) => {
-      stopped(signal);
-      throw error;
-    }),
-  );
-  const stream = (JSON.parse(out) as { streams?: Record<string, unknown>[] }).streams?.[0] ?? {};
-  return ["codec_name", "profile", "level", "width", "height", "pix_fmt", "extradata_hash"].map((key) => String(stream[key] ?? "")).join(" ");
+  const limits = signal === undefined ? {} : { signal };
+  const [read, setup] = await Promise.all([probing.info(path, limits), probing.setup(path, limits)]).catch((error: unknown) => {
+    stopped(signal);
+    throw error;
+  });
+  const stream: Partial<probing.ProbeStream> = probing.stream(read, "v:0") ?? {};
+  const hash = setup === null ? "" : `MD5:${new Bun.CryptoHasher("md5").update(setup).digest("hex")}`;
+  return [stream.codec_name, stream.profile, stream.level, stream.width, stream.height, stream.pix_fmt, hash].map((value) => String(value ?? "")).join(" ");
 }
 
 /**

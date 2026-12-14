@@ -39,6 +39,7 @@ import type { TimedWord, Window, WatchOptions } from "./seams.ts";
 import { compareKeys, stableStringify } from "./stable.ts";
 import { isSubtitled } from "./store.ts";
 import * as tools from "./tools.ts";
+import * as probing from "./probe.ts";
 import * as aiClaude from "./ai_claude.ts";
 import * as planLimit from "./plan_limit.ts";
 import * as claudeAsk from "./script/claude.ts";
@@ -495,18 +496,7 @@ export async function keyframesClose(source: string): Promise<boolean> {
   if (known !== undefined) return known;
   let times: number[] = [];
   try {
-    const child = Bun.spawn(
-      [tools.ffprobe(), "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey", "-show_entries", "frame=pts_time", "-of", "csv=p=0", "-read_intervals", "%+30", source],
-      { stdin: "ignore", stdout: "pipe", stderr: "ignore" },
-    );
-    const [text, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-    if (code === 0) {
-      times = text
-        .split("\n")
-        .map((line) => trim(line.endsWith("\r") ? line.slice(0, -1) : line).replace(/,+$/u, ""))
-        .filter((line) => /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(line) || /^[+-]?(inf|infinity|nan)$/i.test(line))
-        .map(Number);
-    }
+    times = await probing.keyframes(source, { first: 30 }, false);
   } catch {
     times = [];
   }

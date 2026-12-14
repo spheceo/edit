@@ -14,7 +14,7 @@
 //
 // The index is parsed as playback's own is (mp4_index.ts). A file whose
 // index this doesn't read (not an MP4 or MOV, a fragmented one) is null, and
-// the caller asks ffprobe as before.
+// the caller has FFmpeg read its pictures (probe.ts `keyframes`).
 
 import * as fs from "node:fs";
 

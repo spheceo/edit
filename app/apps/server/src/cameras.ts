@@ -18,6 +18,7 @@ import * as os from "node:os";
 
 import * as diag from "./diag.ts";
 import { serdeParse, trim } from "./rust.ts";
+import * as probing from "./probe.ts";
 import * as tools from "./tools.ts";
 import type { Transcript } from "./transcribe.ts";
 import * as aiClaude from "./ai_claude.ts";
@@ -135,16 +136,9 @@ function oneApart(a: string, b: string): boolean {
 
 /** The picture's length, or null for a file without one. */
 async function videoLength(source: string): Promise<number | null> {
-  const probe = Bun.spawn(
-    [tools.ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_type:format=duration", "-of", "json", source],
-    { stdin: "ignore", stdout: "pipe", stderr: "ignore" },
-  );
-  const [out] = await Promise.all([new Response(probe.stdout).text(), probe.exited]);
   try {
-    const value = JSON.parse(out) as { streams?: { codec_type?: string }[]; format?: { duration?: string } };
-    if (!(value.streams ?? []).some((stream) => stream.codec_type === "video")) return null;
-    const seconds = Number.parseFloat(value.format?.duration ?? "");
-    return Number.isFinite(seconds) ? seconds : null;
+    const read = await probing.info(source);
+    return probing.stream(read, "v:0") === null ? null : probing.durationOf(read);
   } catch {
     return null;
   }

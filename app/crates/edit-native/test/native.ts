@@ -18,7 +18,6 @@ native.init({
   home,
   cacheDir: cache,
   ffmpeg: process.env.EDIT_FFMPEG || "ffmpeg",
-  ffprobe: process.env.EDIT_FFPROBE || "ffprobe",
   log: (line) => {
     logs.push(line);
   },

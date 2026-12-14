@@ -55,6 +55,7 @@ import type { Probe } from "./model.ts";
 import { isFile, join, parent } from "./paths.ts";
 import * as storage from "./storage.ts";
 import * as tools from "./tools.ts";
+import * as probing from "./probe.ts";
 
 /** The box a master fits in (landscape; portrait footage fits it turned). */
 export const BOX = { long: 1920, short: 1080 };
@@ -151,8 +152,8 @@ const numberOf = (value: unknown): number | null => {
 
 /** Reads `path` for a master's plan or check (`count`: its frames counted too, using container `nb_frames` when present). */
 export async function inspect(path: string, count = false, signal?: AbortSignal): Promise<Info> {
-  const probeArgs = [tools.ffprobe(), "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path];
-  const parsed = JSON.parse(new TextDecoder().decode(await tools.run(probeArgs, signal === undefined ? {} : { signal }))) as { streams?: Record<string, unknown>[]; format?: Record<string, unknown> };
+  const limits = signal === undefined ? {} : { signal };
+  const parsed = (await probing.info(path, limits)) as unknown as { streams?: Record<string, unknown>[]; format?: Record<string, unknown> };
   const streams = parsed.streams ?? [];
   const video = streams.find((one) => one.codec_type === "video" && (one.disposition as { attached_pic?: number } | undefined)?.attached_pic !== 1);
   if (video === undefined) throw new Error(`${path} has no picture`);
@@ -160,15 +161,8 @@ export async function inspect(path: string, count = false, signal?: AbortSignal)
   if (count) {
     // MP4 stores exact sample count in `moov/stsz` (`nb_frames`), avoiding a full-file packet scan.
     frames = numberOf(video.nb_frames);
-    if (frames === null) {
-      const counted = JSON.parse(
-        new TextDecoder().decode(
-          await tools.run([tools.ffprobe(), "-v", "error", "-print_format", "json", "-show_streams", "-count_packets", "-select_streams", "v:0", path], signal === undefined ? {} : { signal }),
-        ),
-      ) as { streams?: Record<string, unknown>[] };
-      const v0 = counted.streams?.find((one) => one.codec_type === "video");
-      frames = v0 === undefined ? null : numberOf(v0.nb_read_packets);
-    }
+    if (frames === null) frames = await probing.countPackets(path, "v:0", { ...limits, timeoutMs: tools.TOOL_MS });
+
   }
   const sound = streams.find((one) => one.codec_type === "audio");
   const width = numberOf(video.width) ?? 0;
@@ -212,17 +206,11 @@ export async function inspect(path: string, count = false, signal?: AbortSignal)
   };
 }
 
-/** Where `path`'s first sound's last packet ends (s, its own clock), from its last half minute's packets; null when FFprobe can't say. */
+/** Where `path`'s first sound's last packet ends (s, its own clock), from its last half minute's packets; null when there are none. */
 async function soundEndOf(path: string, length: number, start: number, signal?: AbortSignal): Promise<number | null> {
   const from = Math.max(0, start + length - 30);
-  const args = [tools.ffprobe(), "-v", "error", "-select_streams", "a:0", "-read_intervals", `${from.toFixed(3)}%`, "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path];
-  const read = new TextDecoder().decode(await tools.run(args, signal === undefined ? {} : { signal }));
-  let end: number | null = null;
-  for (const line of read.split("\n")) {
-    const [at, lasts] = line.split(",").map(Number);
-    if (at !== undefined && lasts !== undefined && Number.isFinite(at) && Number.isFinite(lasts)) end = Math.max(end ?? 0, at + lasts);
-  }
-  return end;
+  const end = await probing.packetsEnd(path, "a:0", Number(from.toFixed(3)), { timeoutMs: tools.TOOL_MS, ...(signal === undefined ? {} : { signal }) });
+  return end === null ? null : Math.max(end, 0);
 }
 
 /**

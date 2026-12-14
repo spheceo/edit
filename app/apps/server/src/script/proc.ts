@@ -1,4 +1,4 @@
-// Running a program for Script mode (ffmpeg, ffprobe, yt-dlp): its output a
+// Running a program for Script mode (ffmpeg, yt-dlp): its output a
 // line at a time or whole, stopped by a deadline or the job's stop.
 //
 // In Effect since Nov 1: the

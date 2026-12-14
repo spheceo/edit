@@ -139,29 +139,10 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
             has_audio: false,
         });
     }
-    let output = crate::util::ffprobe_command()
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            crate::util::protocols(path),
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-show_format",
-        ])
-        .args(crate::util::url_args(path))
-        .arg(path)
-        .output()
-        .map_err(|error| format!("ffprobe is not available ({error}); install FFmpeg"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "could not read {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let info: Value = serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+    // ffprobe's JSON, read without it (`crate::probe`).
+    let info: Value = crate::probe::info(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?
+        .to_json(&path.to_string_lossy());
     let streams = info
         .get("streams")
         .and_then(Value::as_array)

@@ -15,18 +15,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // FFmpeg
 
 /// The FFmpeg Edit runs. Releases ship it beside the `edit` binary as
-/// `edit-ffmpeg` / `edit-ffprobe` (named so they never shadow the user's own
-/// on PATH), or in Edit.app's Resources; a dev build falls back to the ones
-/// on PATH. `EDIT_FFMPEG` / `EDIT_FFPROBE` point at others, and a host that
-/// knows better ([`use_tools`], called before the first use) says where.
+/// `edit-ffmpeg` (named so it never shadows the user's own on PATH), or in
+/// Edit.app's Resources; a dev build falls back to the one on PATH.
+/// `EDIT_FFMPEG` points at another, and a host that knows better
+/// ([`use_tools`], called before the first use) says where. There is no
+/// ffprobe: what it said of a file, `crate::probe` reads.
 pub fn ffmpeg() -> &'static OsString {
     static PATH: OnceLock<OsString> = OnceLock::new();
-    PATH.get_or_init(|| chosen(0).unwrap_or_else(|| find("ffmpeg", "EDIT_FFMPEG")))
+    PATH.get_or_init(|| chosen().unwrap_or_else(|| find("ffmpeg", "EDIT_FFMPEG")))
 }
 
+/// ffprobe on PATH, for tests that check what Edit made against it.
+#[cfg(test)]
 pub fn ffprobe() -> &'static OsString {
     static PATH: OnceLock<OsString> = OnceLock::new();
-    PATH.get_or_init(|| chosen(1).unwrap_or_else(|| find("ffprobe", "EDIT_FFPROBE")))
+    PATH.get_or_init(|| "ffprobe".into())
 }
 
 /// FFmpeg as a command to run, with the system's certificates (below). Every
@@ -35,7 +38,8 @@ pub fn ffmpeg_command() -> std::process::Command {
     tool_command(ffmpeg())
 }
 
-/// ffprobe as a command to run, with the system's certificates.
+/// ffprobe as a command to run, with the system's certificates (tests).
+#[cfg(test)]
 pub fn ffprobe_command() -> std::process::Command {
     tool_command(ffprobe())
 }
@@ -70,20 +74,16 @@ pub fn certificates() -> Option<&'static str> {
     *FOUND.get_or_init(|| SYSTEMS.into_iter().find(|file| Path::new(file).is_file()))
 }
 
-/// FFmpeg and ffprobe as the host found them. Only the first call counts,
-/// and only before [`ffmpeg`] / [`ffprobe`] are first asked.
-pub fn use_tools(ffmpeg: OsString, ffprobe: OsString) {
-    let _ = CHOSEN.set([ffmpeg, ffprobe]);
+/// FFmpeg as the host found it. Only the first call counts, and only
+/// before [`ffmpeg`] is first asked.
+pub fn use_tools(ffmpeg: OsString) {
+    let _ = CHOSEN.set(ffmpeg);
 }
 
-static CHOSEN: OnceLock<[OsString; 2]> = OnceLock::new();
+static CHOSEN: OnceLock<OsString> = OnceLock::new();
 
-fn chosen(index: usize) -> Option<OsString> {
-    CHOSEN
-        .get()
-        .and_then(|tools| tools.get(index))
-        .filter(|path| !path.is_empty())
-        .cloned()
+fn chosen() -> Option<OsString> {
+    CHOSEN.get().filter(|path| !path.is_empty()).cloned()
 }
 
 /// Whether the FFmpeg in use is the one shipped with Edit.

@@ -52,6 +52,7 @@ import * as accounts from "./accounts.ts";
 import * as outages from "./outages.ts";
 import * as steps from "./import_steps.ts";
 import * as keyframeIndex from "./keyframe_index.ts";
+import * as probing from "./probe.ts";
 import * as localFirst from "./local_first.ts";
 import * as masters from "./masters.ts";
 import * as cloudMediaModule from "./cloud_media.ts";
@@ -2367,19 +2368,23 @@ export async function durationOf(path: string): Promise<number> {
   }
 }
 
-async function durationOnce(path: string): Promise<number> {
-  let output: { stdout: string };
+/** A probe read as a step: past `ms` it's `StepTimedOut` (`what`), as a tool past its time is. */
+async function probed<T>(what: string, ms: number, read: (limits: probing.Limits) => Promise<T>): Promise<T> {
   try {
-    output = await runTool(
-      [tools.ffprobe(), "-v", "error", "-protocol_whitelist", tools.protocols(path), "-show_entries", "format=duration", "-of", "csv=p=0", ...tools.urlArgs(path), path],
-      steps.probeLimit(path),
-      "Reading the footage's length",
-    );
+    return await read({ timeoutMs: ms });
+  } catch (error) {
+    if (error instanceof probing.ProbeTimedOut) throw new steps.StepTimedOut(what, ms, false);
+    throw error;
+  }
+}
+
+async function durationOnce(path: string): Promise<number> {
+  let seconds: number | null = null;
+  try {
+    seconds = probing.durationOf(await probed("Reading the footage's length", steps.probeLimit(path), (limits) => probing.info(path, limits)));
   } catch (error) {
     if (error instanceof steps.StepTimedOut) throw error;
-    throw new Error(`ffprobe: ${diag.messageOf(error)}`);
   }
-  const seconds = parseF64(trim(output.stdout));
   if (seconds === null) throw new Error(tools.isUrl(path) ? "couldn't read the footage in the cloud" : `couldn't read ${path}`);
   return seconds;
 }
@@ -2387,49 +2392,28 @@ async function durationOnce(path: string): Promise<number> {
 /**
  * The last keyframe at or before `time` (an excerpt must start on one to be
  * cut without re-encoding): from an MP4's or MOV's index, read once a file
- * (`keyframe_index`), else by ffprobe reading the pictures before it.
+ * (`keyframe_index`), else by FFmpeg reading the pictures before it.
  */
 export async function keyframeBefore(path: string, time: number): Promise<number> {
   const indexed = await keyframeIndex.keyframeTimes(path);
   if (indexed !== null) return indexed.findLast((pts) => pts <= time + 1e-6) ?? 0;
   for (const window of [20.0, 120.0, 600.0]) {
     const from = Math.max(time - window, 0);
-    let text = "";
+    let times: number[];
     try {
-      const output = await runTool([
-        tools.ffprobe(),
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        tools.protocols(path),
-        "-select_streams",
-        "v:0",
-        "-skip_frame",
-        "nokey",
-        "-show_entries",
-        // Its presentation time, or FFmpeg's best guess where there's none: a DVR's AVI has no times on its pictures
-        // (pts N/A, a keyframe every 3 s), so every excerpt of JJ's CH03 recordings was cut from the file's start (Nov 20).
-        "frame=best_effort_timestamp_time",
-        "-of",
-        "csv=p=0",
-        "-read_intervals",
-        `${display(from)}%${display(time + 0.001)}`,
-        ...tools.urlArgs(path),
-        path,
-      ], steps.probeLimit(path), "Finding the excerpt's keyframe");
-      // FFprobe couldn't read it (a dropped line, a cloud address gone stale): a failure of its own, tried again, never
-      // "no keyframe", which cut from the file's start and sent a long wrong excerpt up at 8 Mbit/s (Nov 20).
-      if (!output.ok) throw new Error(`Finding the excerpt's keyframe: the footage couldn't be read (${diag.gist(output.stderr.trim() || "ffprobe failed")})`);
-      text = output.stdout;
+      // Its presentation time, or FFmpeg's best guess where there's none (`bestEffort`): a DVR's AVI has no times on its
+      // pictures (pts N/A, a keyframe every 3 s), so every excerpt of JJ's CH03 recordings was cut from the file's start (Nov 20).
+      times = await probed("Finding the excerpt's keyframe", steps.probeLimit(path), (limits) => probing.keyframes(path, { from, until: time + 0.001 }, true, limits));
     } catch (error) {
       // Stuck reading the footage is a failure of its own (tried again), never "no keyframe": that would cut from the start.
-      if (error instanceof steps.StepTimedOut || (error instanceof Error && error.message.startsWith("Finding the excerpt's keyframe:"))) throw error;
-      text = "";
+      if (error instanceof steps.StepTimedOut) throw error;
+      // It couldn't be read (a dropped line, a cloud address gone stale): a failure of its own, tried again, never
+      // "no keyframe", which cut from the file's start and sent a long wrong excerpt up at 8 Mbit/s (Nov 20).
+      throw new Error(`Finding the excerpt's keyframe: the footage couldn't be read (${diag.gist(diag.messageOf(error))})`);
     }
     let best: number | null = null;
-    for (const line of text.split("\n")) {
-      const pts = parseF64(trim(line).replace(/,+$/, ""));
-      if (pts === null || !(pts <= time + 1e-6)) continue;
+    for (const pts of times) {
+      if (!(pts <= time + 1e-6)) continue;
       best = best === null ? pts : Math.max(best, pts);
     }
     if (best !== null) return best;
@@ -2642,12 +2626,12 @@ async function picturePasses(source: string, out: string): Promise<boolean> {
   // this Mac's reader's (an MP4 or MOV read in place, `cloud_media.readsInPlace`, so copied as before).
   const from = (pathExtension(tools.isUrl(source) ? addressPath(source) : source) ?? "").toLowerCase();
   if (to !== "mp4" || from === "" || from === to) return true;
-  const output = await runTool(
-    [tools.ffprobe(), "-v", "error", "-protocol_whitelist", tools.protocols(source), "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", ...tools.urlArgs(source), source],
-    steps.probeLimit(source),
-    "Reading the footage's picture",
-  );
-  const codec = trim(output.stdout).split("\n")[0] ?? "";
+  let codec = "";
+  try {
+    codec = probing.stream(await probed("Reading the footage's picture", steps.probeLimit(source), (limits) => probing.info(source, limits)), "v:0")?.codec_name ?? "";
+  } catch (error) {
+    if (error instanceof steps.StepTimedOut) throw error;
+  }
   // No picture (sound alone) or one MP4 holds: copied.
   return codec === "" || MP4_PICTURES.includes(codec);
 }
@@ -2691,21 +2675,20 @@ export async function excerptProblem(source: string, start: number, to: number, 
 
 /** The footage's bit rate in bits a second (its container's), or null. */
 async function bitRateOf(path: string): Promise<number | null> {
-  const output = await runTool([tools.ffprobe(), "-v", "error", "-protocol_whitelist", tools.protocols(path), "-show_entries", "format=bit_rate", "-of", "csv=p=0", ...tools.urlArgs(path), path], steps.probeLimit(path), "Reading the footage's bit rate");
-  const rate = parseF64(trim(output.stdout));
-  return rate !== null && rate > 0 ? rate : null;
+  try {
+    const rate = probing.numberOf((await probed("Reading the footage's bit rate", steps.probeLimit(path), (limits) => probing.info(path, limits))).format.bit_rate);
+    return rate !== null && rate > 0 ? rate : null;
+  } catch (error) {
+    if (error instanceof steps.StepTimedOut) throw error;
+    return null;
+  }
 }
 
 /** How far a cut's copied picture is shown after it's decoded (its first frame's pts less its dts), 0 with none. */
 async function pictureDelay(path: string): Promise<number> {
   try {
-    const output = await runTool(
-      [tools.ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,dts_time", "-read_intervals", "%+#1", "-of", "csv=p=0", path],
-      steps.LIMITS.probe,
-      "Reading the excerpt's first frame",
-    );
-    const [pts, dts] = trim(output.stdout).split("\n")[0]!.split(",").map((part) => parseF64(trim(part)));
-    return pts !== null && pts !== undefined && dts !== null && dts !== undefined ? Math.max(0, pts - dts) : 0;
+    const first = await probing.firstPacket(path, "v:0", { timeoutMs: steps.LIMITS.probe });
+    return first?.pts != null && first.dts != null ? Math.max(0, first.pts - first.dts) : 0;
   } catch {
     return 0;
   }

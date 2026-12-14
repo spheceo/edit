@@ -314,7 +314,6 @@ jobs:
           mkdir dist
           scripts/ffmpeg.sh "${{ matrix.target }}" ffmpeg
           cp ffmpeg/ffmpeg package/edit-ffmpeg
-          cp ffmpeg/ffprobe package/edit-ffprobe
           scripts/fetch-quickjs.sh "${{ matrix.target }}" quickjs
           cp "quickjs/qjs-${{ matrix.target }}" package/
           "package/qjs-${{ matrix.target }}" --version
@@ -362,7 +361,7 @@ jobs:
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
         run: |
           set -euo pipefail
-          files=(edit edit-ffmpeg edit-ffprobe "qjs-${{ matrix.target }}" edit-firecrawl edit-firecrawl-LICENSE.txt)
+          files=(edit edit-ffmpeg "qjs-${{ matrix.target }}" edit-firecrawl edit-firecrawl-LICENSE.txt)
           if [ "${{ runner.os }}" = macOS ]; then files+=(edit-speech edit-webkit); fi
           if [ "${{ runner.os }}" = Linux ] && [ -x package/edit-webkit ]; then files+=(edit-webkit); fi
           (tar -czf "dist/$NAME" -C package "${files[@]}" && cd dist && { sha256sum "$NAME" > "$NAME.sha256" 2>/dev/null || shasum -a 256 "$NAME" > "$NAME.sha256"; }) &

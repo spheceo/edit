@@ -24,3 +24,52 @@ export type ScreenText = { b: Box; t: string };
 
 /** What taking a watermark out of a piece did (watermark.rs `Removed`): the strip's box (shares), its frames and those with the mark, the share of the mark's pixels from neighbouring frames, how much of the mark is still found (0 gone, 1 untouched), seconds it took. */
 export type WatermarkRemoved = { region: Box; frames: number; marked: number; filled: number; left: number; took: number };
+
+/** A stream as `ffprobe -show_streams -of json` gave it (probe/mod.rs `Stream::to_json`): what isn't known is left out. */
+export type ProbeStream = {
+  index: number;
+  codec_name?: string;
+  profile?: string;
+  codec_type: "video" | "audio" | "data" | "subtitle" | "attachment";
+  width?: number;
+  height?: number;
+  sample_aspect_ratio?: string;
+  display_aspect_ratio?: string;
+  pix_fmt?: string;
+  /** -99 when unknown. */
+  level?: number;
+  color_range?: string;
+  color_space?: string;
+  color_transfer?: string;
+  color_primaries?: string;
+  sample_rate?: string;
+  channels?: number;
+  channel_layout?: string;
+  r_frame_rate: string;
+  avg_frame_rate: string;
+  time_base: string;
+  start_pts?: number;
+  start_time?: string;
+  duration_ts?: number;
+  duration?: string;
+  bit_rate?: string;
+  nb_frames?: string;
+  disposition: { default: number; attached_pic: number };
+  tags?: Record<string, string>;
+  side_data_list?: { side_data_type: string; rotation?: number }[];
+};
+
+/** A file as `ffprobe -show_format -show_streams -of json` gave it (`probeInfo`). */
+export type ProbeInfo = {
+  streams: ProbeStream[];
+  format: {
+    filename: string;
+    nb_streams: number;
+    format_name: string;
+    start_time?: string;
+    duration?: string;
+    size?: string;
+    bit_rate?: string;
+    tags?: Record<string, string>;
+  };
+};

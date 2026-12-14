@@ -20,7 +20,7 @@ import * as wake from "./wake.ts";
 
 /** How long each step may take before it's taken as stuck (ms). */
 export const LIMITS = {
-  /** ffprobe of a file here: its length, its keyframes. */
+  /** Reading a file here (probe.ts): its length, its keyframes. */
   probe: 2 * 60_000,
   /**
    * The same over the network (a presigned URL): a few range reads, but on a slow line the index at a file's end is

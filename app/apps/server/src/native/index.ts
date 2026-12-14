@@ -39,9 +39,84 @@ export interface InitConfig {
   home: string;
   cacheDir: string;
   ffmpeg: string;
-  ffprobe: string;
+  /** The stub's (tests'): it reads media with ffprobe; the addon reads them itself (`probeInfo`). */
+  ffprobe?: string;
   log: (line: NativeLog) => void;
 }
+
+/**
+ * A stream as `ffprobe -show_streams -of json` gave it (the engine's probe/mod.rs `Stream::to_json`): what isn't
+ * known is left out, as ffprobe left it out.
+ */
+export interface ProbeStream {
+  index: number;
+  codec_name?: string;
+  profile?: string;
+  codec_type: "video" | "audio" | "data" | "subtitle" | "attachment";
+  width?: number;
+  height?: number;
+  sample_aspect_ratio?: string;
+  display_aspect_ratio?: string;
+  pix_fmt?: string;
+  /** -99 when unknown. */
+  level?: number;
+  color_range?: string;
+  color_space?: string;
+  color_transfer?: string;
+  color_primaries?: string;
+  sample_rate?: string;
+  channels?: number;
+  channel_layout?: string;
+  r_frame_rate: string;
+  avg_frame_rate: string;
+  time_base: string;
+  start_pts?: number;
+  start_time?: string;
+  duration_ts?: number;
+  duration?: string;
+  bit_rate?: string;
+  nb_frames?: string;
+  disposition: { default: number; attached_pic: number };
+  tags?: Record<string, string>;
+  side_data_list?: { side_data_type: string; rotation?: number }[];
+}
+
+/** A file as `ffprobe -show_format -show_streams -of json` gave it. */
+export interface ProbeInfo {
+  streams: ProbeStream[];
+  format: {
+    filename: string;
+    nb_streams: number;
+    format_name: string;
+    start_time?: string;
+    duration?: string;
+    size?: string;
+    bit_rate?: string;
+    tags?: Record<string, string>;
+  };
+}
+
+/** A packet as `-show_packets` gave it: its times in seconds. */
+export interface ProbePacket {
+  stream: number;
+  pts?: number | null;
+  dts?: number | null;
+  duration?: number | null;
+  key: boolean;
+  discard: boolean;
+}
+
+/** What a fast effect's render took (`renderFastEffect`). */
+export interface FastEffectRendered {
+  frames: number;
+  /** Start to finish, encoding included. */
+  seconds: number;
+  /** See-through, so stacked (`Media::stacked_alpha`). */
+  stacked: boolean;
+}
+
+/** Keyframes within `first` seconds of the first picture, or from the last at or before `from` through `until`. */
+export type KeyframeSpan = { first: number } | { from: number; until: number };
 
 /**
  * A project for native work: by reference to a revision `projectKeep` has
@@ -352,6 +427,16 @@ export interface Native {
 
   // Probing and preview making
   probe(path: string): Promise<Probe>; // A
+  /** What media holds (ffprobe's answers, without ffprobe: probe.ts says which to use). */
+  probeInfo(path: string, limitMs?: number | null): Promise<ProbeInfo>; // A
+  probeFirstPacket(path: string, select: string): Promise<ProbePacket | null>; // A
+  probePackets(path: string, select: string, limitMs?: number | null): Promise<ProbePacket[]>; // A
+  probePacketsEnd(path: string, select: string, from?: number | null, limitMs?: number | null): Promise<number | null>; // A
+  probeCountPackets(path: string, select: string, limitMs?: number | null): Promise<number>; // A
+  probeKeyframes(path: string, span: KeyframeSpan, bestEffort: boolean, limitMs?: number | null): Promise<number[]>; // A
+  probeSetup(path: string): Promise<Buffer | null>; // A
+  /** A text or card effect drawn by the compositor, no browser (edit_engine::fast_effect): `spec` is its JSON. */
+  renderFastEffect(spec: string, out: string, hardware: string[] | null, onProgress?: ((share: number) => void) | null): Promise<FastEffectRendered>; // A
   makePreview(
     job: { source: string; probe: Probe; paths: CachePaths; fromCloudProxy: boolean },
     onProgress: (progress: number) => void,

@@ -165,3 +165,21 @@ describe("export", () => {
     );
   });
 });
+
+describe("fast effects", () => {
+  test("a lower third renders straight to an effect page's stacked video (skipped without a GPU)", async () => {
+    if (!gpu) return;
+    const spec = {
+      width: 320, height: 180, fps: 30, duration: 1,
+      layers: [{ kind: "text", text: "Officer Daniels", fade_in: 0.2, style: { size: 24, background: { color: [0, 0, 0, 1], opacity: 0.8 } }, transform: { y: 50 } }],
+    };
+    const out = join(home, "fast.mp4");
+    const progress: number[] = [];
+    const done = await native.renderFastEffect(JSON.stringify(spec), out, null, (share) => progress.push(share));
+    expect([done.frames, done.stacked]).toEqual([30, true]);
+    expect(progress.at(-1)).toBe(1);
+    const read = await native.probeInfo(out);
+    expect([read.streams[0].width, read.streams[0].height, read.streams[0].nb_frames, read.streams[0].color_space]).toEqual([320, 360, "30", "bt709"]);
+    expect(native.renderFastEffect(JSON.stringify({ ...spec, width: 321 }), out, null)).rejects.toThrow("even");
+  }, 60_000);
+});

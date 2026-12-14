@@ -305,39 +305,26 @@ pub fn seekable(fps: f64) -> Vec<String> {
 
 /// A stretch's frame rate and colour matrix as FFmpeg reads them (the matrix by size when untagged).
 fn probe_stretch(input: &str) -> (f64, String) {
-    let argv = vec![
-        edit_engine::util::ffprobe().to_string_lossy().into_owned(),
-        "-v".into(),
-        "error".into(),
-        "-select_streams".into(),
-        "v:0".into(),
-        "-show_entries".into(),
-        "stream=avg_frame_rate,r_frame_rate,color_space,height".into(),
-        "-of".into(),
-        "json".into(),
-        input.to_owned(),
-    ];
-    let stream = crate::process::run(&argv, Duration::from_secs(30))
-        .ok()
-        .and_then(|done| serde_json::from_slice::<Value>(&done.stdout).ok())
-        .and_then(|said| said.pointer("/streams/0").cloned())
-        .unwrap_or(Value::Null);
-    let fraction = |name: &str| {
-        let text = stream.get(name).and_then(Value::as_str)?;
-        let (top, bottom) = text.split_once('/')?;
-        let (top, bottom) = (top.parse::<f64>().ok()?, bottom.parse::<f64>().ok()?);
-        (top > 0.0 && bottom > 0.0).then(|| top / bottom)
-    };
-    let fps = fraction("avg_frame_rate")
-        .or_else(|| fraction("r_frame_rate"))
+    let info = edit_engine::probe::info_within(Path::new(input), Duration::from_secs(30)).ok();
+    let stream = info.as_ref().and_then(|info| {
+        info.streams
+            .iter()
+            .find(|stream| stream.kind == edit_engine::probe::Kind::Video)
+    });
+    let fps = stream
+        .and_then(|stream| {
+            stream
+                .avg_frame_rate
+                .value()
+                .or_else(|| stream.r_frame_rate.value())
+        })
         .unwrap_or(30.0);
     let tagged = stream
-        .get("color_space")
-        .and_then(Value::as_str)
+        .and_then(|stream| stream.color_space.as_deref())
         .unwrap_or("");
     let matrix = if ["bt709", "bt470bg", "smpte170m", "bt2020nc"].contains(&tagged) {
         tagged.to_owned()
-    } else if stream.get("height").and_then(Value::as_u64).unwrap_or(0) >= 720 {
+    } else if stream.and_then(|stream| stream.height).unwrap_or(0) >= 720 {
         "bt709".to_owned()
     } else {
         "smpte170m".to_owned()

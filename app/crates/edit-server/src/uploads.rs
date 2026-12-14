@@ -141,54 +141,28 @@ fn run(argv: &[String]) -> (bool, String) {
     }
 }
 
-fn tool(name: &str) -> String {
-    let path = if name == "ffprobe" {
-        edit_engine::util::ffprobe()
-    } else {
-        edit_engine::util::ffmpeg()
-    };
-    path.to_string_lossy().into_owned()
+fn tool(_name: &str) -> String {
+    edit_engine::util::ffmpeg().to_string_lossy().into_owned()
 }
 
 /// Which streams a file has, as FFmpeg reads it (none when it can't): video, audio, and the video's frames.
 fn streams(path: &Path) -> (bool, bool, u64) {
-    let (ok, out) = run(&[
-        tool("ffprobe"),
-        "-v".to_owned(),
-        "error".to_owned(),
-        "-show_entries".to_owned(),
-        "stream=codec_type,nb_frames,codec_name".to_owned(),
-        "-of".to_owned(),
-        "json".to_owned(),
-        path.to_string_lossy().into_owned(),
-    ]);
-    if !ok {
+    let Ok(info) = edit_engine::probe::info_within(path, TOOL_TIME) else {
         return (false, false, 0);
-    }
-    let found = serde_json::from_str::<Value>(&out)
-        .ok()
-        .and_then(|said| said.get("streams").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-    let kind = |one: &Value| {
-        one.get("codec_type")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
     };
-    let video = found
+    let video = info
+        .streams
         .iter()
-        .find(|one| kind(one).as_deref() == Some("video"));
+        .find(|stream| stream.kind == edit_engine::probe::Kind::Video);
     let frames = video
-        .and_then(|one| one.get("nb_frames"))
-        .and_then(|frames| match frames {
-            Value::String(text) => text.parse::<u64>().ok(),
-            other => other.as_u64(),
-        })
+        .and_then(|stream| stream.nb_frames)
+        .and_then(|frames| u64::try_from(frames).ok())
         .unwrap_or(0);
     (
         video.is_some(),
-        found
+        info.streams
             .iter()
-            .any(|one| kind(one).as_deref() == Some("audio")),
+            .any(|stream| stream.kind == edit_engine::probe::Kind::Audio),
         frames,
     )
 }

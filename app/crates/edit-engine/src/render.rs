@@ -3179,7 +3179,15 @@ fn export_chunked(
                 if let Some((src, source_in)) =
                     plain_direct_chunk(project, chunk, plan.width, plan.height)
                 {
-                    match direct_nvenc_chunk(&src, source_in, chunk.frames(), fps, &out, chunk_opts, cancel) {
+                    match direct_nvenc_chunk(
+                        &src,
+                        source_in,
+                        chunk.frames(),
+                        fps,
+                        &out,
+                        chunk_opts,
+                        cancel,
+                    ) {
                         Ok(()) => {
                             done_direct += chunk.frames();
                             progress(from + (done_direct as f32 / total_these) * share);
@@ -3189,7 +3197,10 @@ fn export_chunked(
                         Err(err) => {
                             crate::log::warn(
                                 "export",
-                                format!("direct GPU chunk {} fell back to compositor: {err}", chunk.key),
+                                format!(
+                                    "direct GPU chunk {} fell back to compositor: {err}",
+                                    chunk.key
+                                ),
                             );
                         }
                     }
@@ -3203,7 +3214,10 @@ fn export_chunked(
             return Ok(());
         }
         let direct_frac = done_direct as f32 / total_these;
-        let ranges: Vec<(i64, i64)> = composited.iter().map(|chunk| (chunk.start, chunk.end)).collect();
+        let ranges: Vec<(i64, i64)> = composited
+            .iter()
+            .map(|chunk| (chunk.start, chunk.end))
+            .collect();
         let sink = Sink::Chunks(ChunkSink {
             todo: composited
                 .iter()
@@ -4572,7 +4586,11 @@ fn direct_nvenc_chunk(
         "-color_range",
         "tv",
     ])
-    .args(if options.hevc { &["-tag:v", "hvc1"][..] } else { &[] })
+    .args(if options.hevc {
+        &["-tag:v", "hvc1"][..]
+    } else {
+        &[]
+    })
     .args(["-threads", "2", "-f", "mp4"])
     .arg(&partial)
     .stdin(Stdio::null())

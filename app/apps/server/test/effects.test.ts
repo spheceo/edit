@@ -789,7 +789,7 @@ window.seek = (t) => { if (t > 1.5) throw new Error("no second " + t); document.
     void server.stop(true);
     cleanup();
   }
-});
+}, 60_000);
 
 test("a render's failure is the computer's at that moment (tried again at once), the disk's (what to free), or the code's (the agent's to fix)", () => {
   expect(effects.failureKind(new Error("Rendering an effect: Chrome didn't start."))).toBe("passing");

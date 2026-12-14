@@ -62,6 +62,7 @@ beforeAll(() => {
         const bytes = objects.get(key);
         return bytes === undefined ? new Response("", { status: 404 }) : new Response(bytes);
       }
+      if (request.method !== "POST") return new Response("", { status: 404 });
       const body = (await request.json()) as Record<string, any>;
       if (url.pathname === "/v1/cloud/writer/r2/url") return Response.json({ url: `${url.origin}/r2/${encodeURIComponent(body.key)}` });
       if (url.pathname === "/v1/cloud/writer/r2/delete") {

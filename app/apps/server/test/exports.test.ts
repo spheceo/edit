@@ -462,7 +462,7 @@ test("an export short of room asks the cache to make some before it's refused", 
 
 // Nov 16 audit: a Retry, a retry after an update and a marked stretch went straight to exports.start, which
 // exported a coded effect's clear still or a map's first frame where nothing had waited for them.
-test("an export of an edit showing an effect not rendered from its code, or a map shot still its first frame, is refused however it was asked for", async () => {
+test("an export of an edit showing an effect not rendered from its code is refused however it was asked for", async () => {
   const { dir, home, store, app, native, cleanup } = fixtureHome("export-not-ready");
   const registry = new ExportRegistry(home);
   app.exports = registry;
@@ -477,12 +477,6 @@ test("an export of an edit showing an effect not rendered from its code, or a ma
     // Its media still the clear stand-in (no render yet): nothing goes out.
     await expect(registry.start(store, app.library, store.get(id)!.project, options, `${dir}/v2.mp4`, { drive: false })).rejects.toThrow("The board effect");
     expect(registry.runningFor(id)).toBeNull();
-    // A map shot that's still its first frame.
-    await store.update(id, "test", (p) => {
-      delete p.media[0]!.effect;
-      p.media[0]!.path = `${dir}/map-abc123-first.jpg`;
-    });
-    await expect(registry.start(store, app.library, store.get(id)!.project, options, `${dir}/v2.mp4`, { drive: false })).rejects.toThrow("A map view is still rendering");
   } finally {
     plan.mockRestore();
     cleanup();

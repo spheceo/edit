@@ -621,7 +621,7 @@ async function handleAdmin(app: App, by: string, body: Record<string, unknown>):
         return Response.json({ ok: true, detail }, { headers: { "cache-control": "no-store" } });
       }
       case "release": {
-        jobs.release(app.store.home);
+        await jobs.release(app.store.home);
         tell("Released held work.");
         return Response.json({ ok: true, detail: "released held work" }, { headers: { "cache-control": "no-store" } });
       }

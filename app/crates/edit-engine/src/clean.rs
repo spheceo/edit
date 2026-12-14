@@ -1158,7 +1158,8 @@ fn clean_video_inner(
     // Cleaned chunks pipe raw NV12 frames into CPU RAM anyway: on Linux NVENC, decode
     // cleaned chunks on the CPU so each worker holds at most 1 CUDA context (encoder only),
     // never 2 simultaneous CUDA contexts (NVDEC + NVENC) per slot.
-    let clean_hw_decode = use_hw_decode && (cfg!(target_os = "macos") || !matches!(enc_profile, ChunkEncoder::Nvenc));
+    let clean_hw_decode =
+        use_hw_decode && (cfg!(target_os = "macos") || !matches!(enc_profile, ChunkEncoder::Nvenc));
 
     run_chunks(
         planned_chunks.len(),
@@ -1928,16 +1929,11 @@ fn encode_untouched_chunk(
         if !cuda_direct {
             cmd.args(["-pix_fmt", "yuv420p"]);
         }
-        cmd.args([
-            "-video_track_timescale",
-            "90000",
-            "-f",
-            "mp4",
-        ])
-        .arg(tmp_guard.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        cmd.args(["-video_track_timescale", "90000", "-f", "mp4"])
+            .arg(tmp_guard.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
 
         let mut child = crate::util::Watched::new(
             cmd.spawn()

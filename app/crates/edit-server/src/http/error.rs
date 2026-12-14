@@ -1,0 +1,79 @@
+//! How routes answer failures (apps/server/src/http/errors.ts): `{"error":
+//! "<why>"}` with a status, or plain text where axum's own refusals were
+//! plain text (the host check, body and query rejections).
+
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+    /// Answer with the message as plain text instead of `{"error": …}`.
+    pub plain: bool,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            plain: false,
+        }
+    }
+
+    pub fn plain(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            plain: true,
+        }
+    }
+}
+
+/// 400 with the reason.
+pub fn bad(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, message)
+}
+
+/// 404 with the reason.
+pub fn not_found(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, message)
+}
+
+/// 500 with the reason.
+pub fn failed(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+/// axum's `Query` rejection, as the Bun server words it: plain text, 400.
+pub fn bad_query(why: &str) -> ApiError {
+    ApiError::plain(
+        StatusCode::BAD_REQUEST,
+        format!("Failed to deserialize query string: {why}"),
+    )
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        if self.plain {
+            return text(self.status, self.message);
+        }
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+/// Plain text, as axum answers a `String`.
+pub fn text(status: StatusCode, body: impl Into<String>) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body.into(),
+    )
+        .into_response()
+}
+
+/// A route's answer or its failure.
+pub type ApiResult<T> = Result<T, ApiError>;

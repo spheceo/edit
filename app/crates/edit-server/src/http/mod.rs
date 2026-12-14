@@ -1,0 +1,96 @@
+//! The HTTP side (apps/server/src/http/): the guard every request passes
+//! (host, origin, token), the routes, the web UI for every other path,
+//! compression, and a panic answered as a 500 instead of a dropped
+//! connection.
+
+pub mod assets;
+pub mod body;
+pub mod error;
+pub mod host;
+
+use std::any::Any;
+use std::sync::Arc;
+
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{middleware, Json, Router};
+use serde_json::json;
+use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::compression::predicate::{Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
+
+use crate::App;
+
+/// Smaller than this isn't worth a header's bytes (http/compress.ts `SMALLEST`).
+const SMALLEST: u16 = 1024;
+
+/// What's compressed (http/compress.ts): a whole 200 of text, JSON, script,
+/// WASM, SVG or a manifest; never a range, and never a stream that has to
+/// go out as it's written.
+#[derive(Clone, Copy)]
+struct Compressible;
+
+impl Predicate for Compressible {
+    fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool
+    where
+        B: axum::body::HttpBody,
+    {
+        if response.status() != StatusCode::OK
+            || response.headers().contains_key(header::CONTENT_RANGE)
+        {
+            return false;
+        }
+        let kind = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let base = kind
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if base == "text/event-stream" || base == "application/x-ndjson" {
+            return false;
+        }
+        base.starts_with("text/")
+            || base == "application/json"
+            || base == "application/javascript"
+            || base == "application/wasm"
+            || base == "image/svg+xml"
+            || base == "application/manifest+json"
+    }
+}
+
+/// A route that panicked (guard.ts `panicResponse`).
+fn panicked(payload: Box<dyn Any + Send + 'static>) -> Response {
+    let said = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_else(|| "a panic".to_owned());
+    crate::diag::error("crash", &format!("this request crashed: {said}"));
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": format!("this request crashed ({said}); this is a bug in Edit") })),
+    )
+        .into_response()
+}
+
+/// Every route, the UI behind them, and the guard in front.
+pub fn router(app: Arc<App>) -> Router {
+    crate::routes::routes()
+        .fallback(assets::fallback)
+        .layer(CompressionLayer::new().compress_when(Compressible.and(SizeAbove::new(SMALLEST))))
+        .layer(CatchPanicLayer::custom(panicked))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&app),
+            host::guard,
+        ))
+        .with_state(app)
+}

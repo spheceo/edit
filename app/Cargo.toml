@@ -8,6 +8,7 @@ members = [
     "crates/edit-engine",
     "crates/edit-native",
     "crates/edit-window",
+    "crates/edit-server",
 ]
 
 [workspace.package]

@@ -111,6 +111,7 @@ test("an import waiting on the person survives a restart with its files' states,
   const fixture = fixtureHome("import-waits", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     let shared = false;
     const { fetched } = cloudFootage(SOUNDLESS, (file) => (file === "FILEcase0002" || !shared ? new steps.NeedsPerson("This Drive file isn't shared. Set it so anyone with the link can view.") : null));
     mocked(spyOn(seams.voiceover, "generate").mockResolvedValue({}));
@@ -149,6 +150,7 @@ test("a step past its time lands its file with a passing reason and the import w
   const fixture = fixtureHome("import-timeout", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     const { fetched } = cloudFootage(SOUNDLESS, (file) => (file === "FILEcase0002" ? new steps.StepTimedOut("Cutting an excerpt", 600_000, false) : null));
     await start(fixture.app, id, false);
     const job = await settled(scripts, id);
@@ -177,6 +179,7 @@ test("JJ's dropped connection: the file waits and is tried again by itself until
   const passingWaits = failure.PASSING_WAITS.value;
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     let down = true;
     const dropped = "could not reach Edit's relay: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()";
     const { fetched } = cloudFootage(SOUNDLESS, (file) => (file === "FILEcase0002" && down ? new Error(dropped) : null));
@@ -226,6 +229,7 @@ test("a file that's really gone never stops the import: the rest is laid out, it
   const fixture = fixtureHome("import-gone-without", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     const { fetched } = cloudFootage(SOUNDLESS, (file) => (file === "FILEcase0002" ? new steps.NeedsPerson("Google Drive can't find this file: it was deleted, or in the trash.") : null));
     mocked(spyOn(seams.voiceover, "generate").mockResolvedValue({}));
     await start(fixture.app, id, false);
@@ -312,6 +316,7 @@ test("an encode that ran out of time beside an export waits for the encoder, and
   const export_ = encoder.register(() => (exporting ? "an export" : null));
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     // Past its time while the export held the encoder; the try after the export gets it.
     let shared = true;
     cloudFootage(SOUNDLESS, (file) => (file === "FILEcase0002" && shared ? new steps.StepTimedOut("Making the footage's proxy", 900_000, true) : null));
@@ -344,6 +349,7 @@ test("the transcription plan out of credit: the import waits, said once in Needs
   const every = failure.QUOTA_EVERY_MS.value;
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     cloudFootage(HEARD);
     mocked(spyOn(seams.voiceover, "generate").mockResolvedValue({}));
     let refusal: MediaStatus["transcript_error"] = "transcription failed (401): This request exceeds your quota of 10000. You have 15 credits remaining.";
@@ -385,6 +391,7 @@ test("a voice-over that fails for a reason that isn't surely passing leaves the 
   const fixture = fixtureHome("import-voice", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     cloudFootage(SOUNDLESS);
     timing.retryWaits = [];
     mocked(spyOn(seams.voiceover, "generate").mockRejectedValue(new Error("No lines have a chosen take yet.")));
@@ -410,6 +417,7 @@ test("a voice-over whose takes can't reach the cloud waits for it in the job tab
   const fixture = fixtureHome("import-voice-cloud", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     cloudFootage(SOUNDLESS);
     // The quick tries in this run would be minutes apart: none is spent while the relay is visibly out.
     timing.retryWaits = [60_000, 5 * 60_000];
@@ -454,6 +462,7 @@ test("a transcription still running when its wait runs out is said: laid out wit
   const wait = steps.LIMITS.transcript;
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     cloudFootage(HEARD);
     mocked(spyOn(seams.voiceover, "generate").mockResolvedValue({}));
     mocked(spyOn(fixture.app.media, "transcribe").mockImplementation(() => fixture.app.media.status("x")));
@@ -507,6 +516,7 @@ test("Google Drive's download limit: the import waits by itself for a day, says 
   const fixture = fixtureHome("import-drive-limit", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     let limited = true;
     cloudFootage(SOUNDLESS, (file) => (limited && file === "FILEcase0002" ? new steps.DriveLimit("Google Drive's download limit for this file is used up for today.") : null));
     mocked(spyOn(seams.voiceover, "generate").mockResolvedValue({}));
@@ -540,6 +550,7 @@ test("ElevenLabs out of credit: the voice-over waits for it, the import kept wai
   const fixture = fixtureHome("import-voice-credit", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     cloudFootage(SOUNDLESS);
     const voice = mocked(
       spyOn(seams.voiceover, "generate")
@@ -579,6 +590,7 @@ test("a footage file whose original is on this Mac is cut from that copy, never 
   const fixture = fixtureHome("import-local-original", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     cloudFootage(SOUNDLESS);
     const inputs: (string | null | undefined)[] = [];
     mocked(
@@ -605,6 +617,7 @@ test("a file on a dropped line is tried again after 1 minute, then 5; failing a 
   const fixture = fixtureHome("import-tries", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     const dropped = "could not reach Edit's relay: The socket connection was closed unexpectedly";
     let down = true;
     cloudFootage(SOUNDLESS, (file) => (file === "FILEcase0002" && down ? new Error(dropped) : null));
@@ -684,6 +697,7 @@ test("a recording Script mode keeps on this Mac is cut from that copy at once, i
   const find = copiesHere.find;
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     // The upload behind Script mode's import never finishes: asking the cloud for this original waits for good.
     const asked: string[] = [];
     mocked(
@@ -768,6 +782,7 @@ test("a voice-over past its time is waited on by the next try, never started a s
   const limit = steps.LIMITS.voiceover;
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     cloudFootage(SOUNDLESS);
     let running = 0;
     let most = 0;
@@ -818,6 +833,7 @@ test("a file not shared is looked at again by itself in 30 minutes: shared since
   const fixture = fixtureHome("import-person-looks", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     let shared = false;
     // Neither shared: nothing to lay out, so the import waits on the person.
     const { fetched } = cloudFootage(SOUNDLESS, () => (!shared ? new steps.NeedsPerson("This Drive file isn't shared. Set it so anyone with the link can view.") : null));
@@ -856,6 +872,7 @@ test("a file still not shared keeps its question through each quiet look, looked
   const told = mocked(spyOn(notices, "notify"));
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     const { fetched } = cloudFootage(SOUNDLESS, () => new steps.NeedsPerson("This Drive file isn't shared. Set it so anyone with the link can view."));
     mocked(spyOn(seams.voiceover, "generate").mockResolvedValue({}));
     await start(fixture.app, id, false);
@@ -902,6 +919,7 @@ test("an answer given while a quiet look is under way waits for it, never refuse
   const fixture = fixtureHome("import-person-answer", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     let gate: Promise<void> | null = null;
     let open = () => {};
     cloudFootage(SOUNDLESS, () => null);
@@ -944,6 +962,7 @@ test("going on without them all blacks only the person's files, never one waitin
   const fixture = fixtureHome("import-skip-all-waiting", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     cloudFootage(SOUNDLESS, (file) => (file === "FILEcase0002" ? new steps.NeedsPerson("Google Drive can't find this file: it was deleted, or in the trash.") : new failure.NoRoom(1e9)));
     mocked(spyOn(seams.voiceover, "generate").mockResolvedValue({}));
     await start(fixture.app, id, false);
@@ -964,6 +983,7 @@ test("an import waiting for room says the room it waits for and no time (JJ, Nov
   const fixture = fixtureHome("import-room-line", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     cloudFootage(SOUNDLESS, () => new failure.NoRoom(1e9));
     mocked(spyOn(seams.voiceover, "generate").mockResolvedValue({}));
     await start(fixture.app, id, false);
@@ -1020,6 +1040,7 @@ test("another link given after the layout fills the black card where it is, soun
   const fixture = fixtureHome("import-link-after", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     const { fetched } = cloudFootage(SOUNDLESS, (file) => (file === "FILEcase0002" ? new steps.NeedsPerson("Google Drive can't find this file: it was deleted, or in the trash.") : null));
     mocked(spyOn(seams.voiceover, "generate").mockResolvedValue({}));
     await start(fixture.app, id, false);
@@ -1062,6 +1083,7 @@ test("a script's footage coming in is running work the agent's wait sees, with h
   const fixture = fixtureHome("import-told", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
+    await fixture.store.update(id, "test", (p) => { p.local_media = false; });
     let release = () => {};
     const held = new Promise<void>((resolve) => (release = resolve));
     cloudFootage(SOUNDLESS);

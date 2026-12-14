@@ -1068,11 +1068,20 @@ fn clean_video_inner(
     let mut workers = if req.options.threads > 0 {
         req.options.threads
     } else if gpu_inpainter.is_some() && plan.requires_inpaint() {
-        // The model on every frame (asked for by name): what the GPU's memory takes.
-        4
+        // The model on every frame (asked for by name): stay inside BAR1/VRAM headroom.
+        crate::gpu::cap().min(3)
     } else {
         let max_auto = match enc_profile {
-            ChunkEncoder::Nvenc => 8,
+            // Each worker holds 1 CUDA context; stay safely within BAR1/NVENC headroom
+            // (<= 3 on 256 MiB BAR1 cards without Resizable BAR, <= 4 with Resizable BAR).
+            ChunkEncoder::Nvenc => {
+                let cap = crate::gpu::cap().min(4);
+                if gpu_inpainter.is_some() && cap <= crate::gpu::SMALL_BAR1_CAP {
+                    2
+                } else {
+                    cap
+                }
+            }
             ChunkEncoder::VideoToolbox | ChunkEncoder::Libx264 => 10,
         };
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -1142,6 +1151,14 @@ fn clean_video_inner(
 
     let results: parking_lot::Mutex<Vec<(usize, PathBuf, PipelineStats)>> =
         parking_lot::Mutex::new(Vec::with_capacity(chunks_total));
+    // If CUDA ever reports OOM (e.g. 256 MiB BAR1 pressure), stop opening NVENC/CUDA
+    // sessions for the rest of this clean and finish smoothly on libx264 instead of
+    // retrying NVENC into a driver lockup.
+    let cuda_oom_fallback = AtomicBool::new(false);
+    // Cleaned chunks pipe raw NV12 frames into CPU RAM anyway: on Linux NVENC, decode
+    // cleaned chunks on the CPU so each worker holds at most 1 CUDA context (encoder only),
+    // never 2 simultaneous CUDA contexts (NVDEC + NVENC) per slot.
+    let clean_hw_decode = use_hw_decode && (cfg!(target_os = "macos") || !matches!(enc_profile, ChunkEncoder::Nvenc));
 
     run_chunks(
         planned_chunks.len(),
@@ -1154,11 +1171,17 @@ fn clean_video_inner(
                 .ok_or_else(|| format!("no chunk {pos}"))?;
             let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
             let chunk_path = pc.chunk_path.clone();
+            let oom = cuda_oom_fallback.load(Ordering::Relaxed);
+            let active_enc = if oom && matches!(enc_profile, ChunkEncoder::Nvenc) {
+                ChunkEncoder::Libx264
+            } else {
+                enc_profile
+            };
             let st = if pc.cached {
                 reused_count.fetch_add(1, Ordering::Relaxed);
                 PipelineStats::default()
             } else if !pc.has_work {
-                encode_untouched_chunk(
+                let res = encode_untouched_chunk(
                     &req.input,
                     &chunk_path,
                     f_start,
@@ -1167,14 +1190,39 @@ fn clean_video_inner(
                     src_h,
                     exact_src_size,
                     fps,
-                    enc_profile,
-                    use_hw_decode,
+                    active_enc,
+                    use_hw_decode && !oom,
                     cancel,
-                )?;
+                );
+                match res {
+                    Ok(()) => {}
+                    Err(err) if matches!(active_enc, ChunkEncoder::Nvenc) && is_cuda_oom(&err) => {
+                        if !cuda_oom_fallback.swap(true, Ordering::Relaxed) {
+                            crate::log::warn(
+                                "clean",
+                                format!("CUDA out of memory ({err}): switching remaining clean chunks to libx264 to protect the GPU driver"),
+                            );
+                        }
+                        encode_untouched_chunk(
+                            &req.input,
+                            &chunk_path,
+                            f_start,
+                            f_end - f_start,
+                            src_w,
+                            src_h,
+                            exact_src_size,
+                            fps,
+                            ChunkEncoder::Libx264,
+                            false,
+                            cancel,
+                        )?;
+                    }
+                    Err(err) => return Err(err),
+                }
                 copied_count.fetch_add(1, Ordering::Relaxed);
                 PipelineStats::default()
             } else {
-                let st = clean_chunk(
+                let res = clean_chunk(
                     &req.input,
                     &chunk_path,
                     f_start,
@@ -1191,10 +1239,43 @@ fn clean_video_inner(
                     req.options.smooth,
                     inpainter.clone(),
                     gpu_inpainter.clone(),
-                    enc_profile,
-                    use_hw_decode,
+                    active_enc,
+                    clean_hw_decode && !oom,
                     cancel,
-                )?;
+                );
+                let st = match res {
+                    Ok(st) => st,
+                    Err(err) if matches!(active_enc, ChunkEncoder::Nvenc) && is_cuda_oom(&err) => {
+                        if !cuda_oom_fallback.swap(true, Ordering::Relaxed) {
+                            crate::log::warn(
+                                "clean",
+                                format!("CUDA out of memory ({err}): switching remaining clean chunks to libx264 to protect the GPU driver"),
+                            );
+                        }
+                        clean_chunk(
+                            &req.input,
+                            &chunk_path,
+                            f_start,
+                            f_end,
+                            total_frames,
+                            (src_w as usize, src_h as usize),
+                            exact_src_size,
+                            fps,
+                            &sample_frames,
+                            &math_statics,
+                            tracked,
+                            &selected,
+                            &plan,
+                            req.options.smooth,
+                            inpainter.clone(),
+                            gpu_inpainter.clone(),
+                            ChunkEncoder::Libx264,
+                            false,
+                            cancel,
+                        )?
+                    }
+                    Err(err) => return Err(err),
+                };
                 cleaned_count.fetch_add(1, Ordering::Relaxed);
                 st
             };
@@ -1273,6 +1354,17 @@ const ENCODER_BACKOFF: [Duration; 5] = [
 /// A failed encoder lowers how many chunks encode at once to what was still encoding then; this
 /// long without another failure and each chunk finished raises it by one again, up to the workers.
 const ENCODER_CALM: Duration = Duration::from_secs(30);
+
+/// Whether an FFmpeg error indicates CUDA/NVENC GPU memory exhaustion (BAR1 or VRAM).
+/// Never retry NVENC on this error — fall back cleanly to libx264 so the driver never wedges.
+fn is_cuda_oom(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("cuda_error_out_of_memory")
+        || lower.contains("out of memory")
+        || lower.contains("cannot allocate memory")
+        || lower.contains("cuctxcreate")
+        || lower.contains("openencodesessionex failed")
+}
 
 /// Whether a chunk failed in its encoder (or the single FFmpeg of an untouched chunk), which
 /// another try may get past: the hardware encoder is shared with effect renders and exports.
@@ -1518,7 +1610,7 @@ fn clean_chunk(
             // A cancel kills the FFmpegs first, so the read fails with a broken pipe rather than
             // "cancelled": without this check the software retry started a new decode after it.
             Err(_) if is_cancelled(cancel) => return Err("cancelled".into()),
-            Err(err) if err == "cancelled" => return Err(err),
+            Err(err) if err == "cancelled" || is_cuda_oom(&err) => return Err(err),
             Err(err) => {
                 crate::log::warn(
                     "clean",
@@ -1873,7 +1965,7 @@ fn encode_untouched_chunk(
         match run(true) {
             Ok(()) => return Ok(()),
             Err(_) if is_cancelled(cancel) => return Err("cancelled".into()),
-            Err(err) if err == "cancelled" => return Err(err),
+            Err(err) if err == "cancelled" || is_cuda_oom(&err) => return Err(err),
             Err(_) => {}
         }
     }

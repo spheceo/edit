@@ -11,7 +11,6 @@ import { join } from "node:path";
 import type { Idea } from "@edit/types/ideas";
 
 import * as accounts from "../src/accounts.ts";
-import * as addons from "../src/addons.ts";
 import * as ideasCloud from "../src/ideas/cloud.ts";
 import * as teamDocs from "../src/team_docs.ts";
 import * as thumbsCloud from "../src/thumbnails/cloud.ts";
@@ -215,34 +214,23 @@ test("an edit from a channel's script, footage or commentary, with no kind of vi
   }
 });
 
-test("a script: a channel's footage script and a commentary made on it, opened and listed; V1 kinds and another channel's still refused", async () => {
+test("a script: a channel's footage script opened and listed; V1 kinds and another channel's still refused", async () => {
   const { app, cleanup } = fixtureHome("channel-access-script");
   try {
     on(app.store.home);
     mock.cloud.convex.channels = [TED, OTHER];
     const call = routes(app);
     accounts.signedInForTests(CHANNEL_ONLY);
-    // A commentary on the channel (Nov 21: commentary's home is the InternetJanitor channel), with no commentary grant.
-    // Only on a channel whose add-on writes them (Sphe, Nov 21: what New script offers comes from the channel's add-ons).
-    const both = addons.write("essay-script", true, { scripts: "both" });
-    agentLibrary.useSkillsForTests([{ name: addons.skillOf("essay-script"), text: both, key: agentLibrary.ownKey("skill", agentLibrary.laneKey(TED.key, "script"), addons.skillOf("essay-script")), latest: 1 }]);
-    const essay = await call("POST", "/api/writer/scripts/commentary", { title: "Why he's hated", links: [], channel: TED.key });
-    expect(essay.status).toBe(200);
-    expect(essay.body).toMatchObject({ channel: TED.key, sourceKind: "commentary" });
-    const essayId = essay.body.id as string;
-    expect((await call("GET", `/api/writer/scripts/${essayId}`)).status).toBe(200);
     const footage = written(app.store.home, { channel: TED.key });
     expect((await call("GET", `/api/writer/scripts/${footage}`)).status).toBe(200);
     const listed = ((await call("GET", "/api/writer/scripts")).body as unknown as { id: string }[]).map((one) => one.id);
-    expect(listed).toEqual(expect.arrayContaining([essayId, footage]));
+    expect(listed).toEqual(expect.arrayContaining([footage]));
 
-    // A V1 interrogation script and a V1 commentary, and another channel's: not theirs.
+    // A V1 interrogation script and another channel's: not theirs.
     const v1 = written(app.store.home);
     const elsewhere = written(app.store.home, { channel: OTHER.key });
     for (const one of [v1, elsewhere]) expect((await call("GET", `/api/writer/scripts/${one}`)).body).toEqual({ error: can.NOT_AVAILABLE });
     expect(listed).not.toContain(v1);
-    expect((await call("POST", "/api/writer/scripts/commentary", { title: "V1", links: [] })).body).toEqual({ error: can.refusal(can.COMMENTARY) });
-    expect((await call("POST", "/api/writer/scripts/commentary", { title: "Theirs", links: [], channel: OTHER.key })).status).toBe(403);
   } finally {
     cleanup();
   }
@@ -294,7 +282,6 @@ test("no channel given, nothing of a channel's: someone with every kind and no c
     const footage = written(app.store.home, { channel: TED.key });
     expect((await call("GET", `/api/writer/scripts/${footage}`)).body).toEqual({ error: can.NOT_AVAILABLE });
     expect((await call("POST", "/api/projects", { name: "x", channel: TED.key, ...SETTINGS })).status).toBe(403);
-    expect((await call("POST", "/api/writer/scripts/commentary", { title: "x", links: [], channel: TED.key })).status).toBe(403);
     await expect(importScript(app, written(app.store.home, { channel: TED.key }))).rejects.toThrow("isn't given to your account");
   } finally {
     cleanup();

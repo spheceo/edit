@@ -3708,6 +3708,10 @@ async function localFirstWay(app: App, file: string, progress: (bytes: number, t
     // Script mode's copy, waited for while it lands, held once (it lets go only when the import's done with it).
     const held = await scriptModeCopy(file, progress, letGo);
     if (held !== null) return { held, record: undefined };
+    // For Drive/sha256 files, local-first only activates when the original is already cached on this disk;
+    // skip the relay registry lookup if nothing for this source exists in local cache.
+    const prefix = source.startsWith("drive:") ? `edit/originals/drive/${file}` : source.startsWith("sha256:") ? `edit/originals/sha256/${source.slice(7)}` : null;
+    if (prefix !== null && !fs.existsSync(cloudMediaModule.localPath(app.store.cacheDir(), prefix))) return null;
   } else {
     const there = copiesHere.find(sourceOf(file));
     if (there !== null) {

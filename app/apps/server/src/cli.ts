@@ -434,6 +434,10 @@ export async function main(args: string[]): Promise<void> {
     case "cache": try { await (await import("./cli_cache.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "export": {
       const parsed = flags(args.slice(1));
+      if (wantHelp(parsed)) {
+        console.log("usage: edit export <project> [--review] [--into <id>] [--wait] [--json]");
+        return;
+      }
       const id = parsed.rest[0];
       if (!id) fail("Usage: edit export <project> [--review] [--wait]");
       try {
@@ -454,6 +458,10 @@ export async function main(args: string[]): Promise<void> {
     }
     case "do": {
       const parsed = flags(args.slice(1));
+      if (wantHelp(parsed)) {
+        console.log("usage: edit do <project> <instruction> [--budget <usd>] [--model <name>] [--effort <level>] [--wait] [--json]");
+        return;
+      }
       const id = parsed.rest[0];
       const said = parsed.rest.slice(1).join(" ");
       if (!id || !said) fail("Usage: edit do <project> <instruction> [--budget <usd>] [--model <name>] [--effort <level>] [--wait]");

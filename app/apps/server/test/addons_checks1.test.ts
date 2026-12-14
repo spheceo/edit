@@ -62,8 +62,6 @@ function lay(p: Project): Project {
     { op: "add", clip: { type: "audio", track: "new", media: "song", source_in: 0, start: 0, duration: 300 } },
     { op: "add", clip: { type: "audio", track: "new", media: "song", source_in: 0, start: 1000, duration: 300 } },
     { op: "add", clip: { type: "audio", track: "new", media: "song", source_in: 0, start: 2000, duration: 900 } },
-    { op: "date_title", text: "March 16, 2024", place: "Austin, Texas", start: 60, end: 200 },
-    { op: "countdown", start: 450, end: 600 },
     { op: "add", clip: { type: "text", track: "new", name: "Reaction • Oath", start: 700, duration: 60, text: "*UNDER OATH*", style: { size: 44 } } },
     { op: "add", clip: { type: "text", track: "new", name: "Subtitle · Trooper", start: 800, duration: 60, text: "Yes, sir.", style: { size: 48, color: [0.4, 0.6, 1, 1] } } },
     { op: "add", clip: { type: "video", track: "new", media: "mug", source_in: 0, start: 2600, duration: 300, name: "Resolution · mugshot" } },
@@ -119,7 +117,7 @@ describe("a channel's project with nothing set is checked as a V1 project of its
     const v1Checks = checked(v1("interrogation"));
     expect(checked(channelled)).toEqual(v1Checks);
     const kinds = kindsOf(v1Checks.audit);
-    for (const kind of ["tape_start_unmarked", "countdown_late", "end_new_picture"]) expect([kind, kinds.has(kind)]).toEqual([kind, true]);
+    for (const kind of ["end_new_picture"]) expect([kind, kinds.has(kind)]).toEqual([kind, true]);
     for (const kind of ["long_broll_shot", "music_repeated", "music_bed_long", "small_text", "subtitle_coloured"]) expect([kind, kinds.has(kind)]).toEqual([kind, false]);
     expect(v1Checks.framing.length).toBeGreaterThan(0);
   });

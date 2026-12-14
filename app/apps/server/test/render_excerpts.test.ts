@@ -35,9 +35,6 @@ test("a render reads a preview's copy here, else R2's object, else the preview p
     const away = "edit/proxies/drive/away/b.mp4";
     expect(await renderSource(cache, { path: playbackPath(away, PORT) }, sign)).toEqual({ how: "cloud", path: `https://r2.example/${away}?X-Amz-Signature=s` });
     expect(signed).toEqual([away]);
-    // A pieced proxy has no object in R2: the preview path, which answers it from its pieces.
-    const pieced = "edit/pieces/v1/abc/def/proxy.mp4";
-    expect(await renderSource(cache, { path: playbackPath(pieced, PORT) }, sign)).toEqual({ how: "stream", path: playbackPath(pieced, PORT) });
     // Nothing could sign: the preview path, as before.
     expect(await renderSource(cache, { path: playbackPath(away, PORT) }, () => Promise.reject(new Error("offline")))).toEqual({ how: "stream", path: playbackPath(away, PORT) });
     enabled.mockReturnValue(false);

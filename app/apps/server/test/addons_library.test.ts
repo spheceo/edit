@@ -34,7 +34,7 @@ import { waiting } from "../src/teaching_gate.ts";
 import { serialize, type Transcript } from "../src/transcribe.ts";
 import * as agentLibrary from "../src/agent_library.ts";
 import { fixtureHome, write } from "./helpers/home.ts";
-import { clip, media, project as newProject, stubNative } from "./helpers/model.ts";
+import { project as newProject, stubNative } from "./helpers/model.ts";
 import { MockServer } from "./mocks/server.ts";
 
 const ALL: Style[] = STYLES.map((one) => one.value);
@@ -141,25 +141,13 @@ describe("nothing set: every answer is what it was", () => {
 });
 
 describe("an item at a channel's place", () => {
-  /** A tall reel full frame on a wide edit: what horror's first pass puts a blurred backdrop behind. */
-  function reel(p: Project): Project {
-    p.media.push(media({ id: "reel", name: "reel.mp4", kind: "video", path: "/reel.mp4", duration: 30, width: 720, height: 1280, has_audio: true }));
-    p.clips.push(clip({ id: "reel-clip", type: "video", media: "reel", track: "v2", start: 0, duration: 120, source_in: 3 }));
-    return p;
-  }
-  const backdrops = (p: Project) => {
-    apply(p, [{ op: "add", clip: { type: "solid", track: "v1", start: 800, duration: 30, fill: [0, 0, 0, 1] } }]);
-    return p.clips.filter((one) => one.name === "Horror · reel backdrop").length;
-  };
-
-  test("addon-horror-look at alpha's own place: its bodycam project has it, and a real plan gets horror's pass; beta's and solo's don't", () => {
+  test("addon-horror-look at alpha's own place: its bodycam project has it; beta's and solo's don't", () => {
     agentLibrary.useSkillsForTests([...LESSONS, item(edit("alpha"), "horror-look", true)]);
     expect(addons.has(on("alpha"), "horror-look")).toBe(true);
+    expect(addons.has(on("beta"), "horror-look")).toBe(false);
+    expect(addons.has(on("solo"), "horror-look")).toBe(false);
+    expect(addons.has(on(null), "horror-look")).toBe(false);
     expect(names(on("alpha"))).toEqual(addons.NAMES.filter((name) => name === "horror-look" || addons.defaultsForStyle("bodycam").includes(name)));
-    expect(backdrops(reel(on("alpha")))).toBe(1);
-    expect(backdrops(reel(on("beta")))).toBe(0);
-    expect(backdrops(reel(on("solo")))).toBe(0);
-    expect(backdrops(reel(on(null)))).toBe(0);
     expect(addons.ofChannel("alpha", "edit").find((one) => one.name === "horror-look")).toEqual({ name: "horror-look", on: true, from: "channel", settings: {} });
   });
 

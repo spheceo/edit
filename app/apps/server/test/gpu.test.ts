@@ -18,7 +18,7 @@ const children: ReturnType<typeof Bun.spawn>[] = [];
 
 beforeEach(() => {
   dir = fs.mkdtempSync(join(os.tmpdir(), "gpu-"));
-  Object.assign(gpu.hooks, { dir, platform: "linux", nvidia: () => true, allowed: true, nvenc: true, learn: null, tellEngine: null, bootId: () => "this-boot" });
+  Object.assign(gpu.hooks, { dir, platform: "linux", nvidia: () => true, allowed: true, nvenc: true, learn: null, tellEngine: null, cap: () => gpu.CAP, bootId: () => "this-boot" });
   gpu.resetForTests();
   gpu.hooks.nvenc = true;
   // Asking the engine again whether NVENC answers (native/index.ts), as the card comes back.

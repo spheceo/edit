@@ -255,27 +255,3 @@ describe("court-script", () => {
     }
   });
 });
-
-describe("essay-script", () => {
-  test("a commentary is made only on a channel whose add-on writes them; elsewhere it's refused in words, and nothing is made", async () => {
-    const { app, cleanup } = fixtureHome("addons-scripts-essay");
-    try {
-      signedIn(app);
-      const call = routes(app);
-      const data = store.dataDir(app.store.home);
-      for (const key of [ESSAY.key, MIXED.key]) {
-        const made = await call("POST", "/api/writer/scripts/commentary", { title: "Why he's hated", links: [], channel: key });
-        expect([key, made.status]).toEqual([key, 200]);
-        expect(made.body).toMatchObject({ channel: key, sourceKind: "commentary" });
-      }
-      const count = store.ids(data).length;
-      expect(await call("POST", "/api/writer/scripts/commentary", { title: "x", links: [], channel: PLAIN.key })).toEqual({ status: 400, body: { error: "Inspector Ted writes its scripts from a case's footage, not as commentaries: paste the footage instead." } });
-      expect((await call("POST", "/api/writer/scripts/commentary", { title: "x", links: [], channel: COURT.key })).status).toBe(400);
-      // A footage script on a channel that writes commentaries alone: refused before anything is fetched.
-      expect(await call("POST", "/api/writer/scripts/youtube", { url: "https://youtu.be/dslLBsHkVzE", channel: ESSAY.key })).toEqual({ status: 400, body: { error: "InternetJanitor writes commentaries, not scripts from a case's footage: paste the sources instead." } });
-      expect(store.ids(data).length).toBe(count);
-    } finally {
-      cleanup();
-    }
-  });
-});

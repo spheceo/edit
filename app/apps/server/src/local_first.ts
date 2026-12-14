@@ -104,7 +104,7 @@ export async function settle(app: App, id: string): Promise<boolean> {
     if (live.project.local_media !== true) await app.store.update(id, "cloud", (project) => void (project.local_media = true));
     return true;
   }
-  if (!takesLocalMedia(live.project) || live.project.media.some((media) => media.kind === "video" && media.cloud != null)) return false;
+  if (live.project.local_media === false || !takesLocalMedia(live.project) || live.project.media.some((media) => media.kind === "video" && media.cloud != null)) return false;
   const [after] = await app.store.update(id, "cloud", (project) => {
     if (!project.media.some((media) => media.kind === "video" && media.cloud != null)) project.local_media = true;
   });
@@ -541,7 +541,13 @@ async function upLater(home: string, cache: string, one: Making): Promise<void> 
     return;
   }
   const at = cloudMedia.localPath(cache, one.proxy);
-  cloudMedia.uploadLater(home, { file: at, source: one.source, size: fs.statSync(at).size, duration: one.probe.duration, originalKey: one.original, uploadOriginal: false, proxy: one.proxy, local: at });
+  let size: number;
+  try {
+    size = fs.statSync(at).size;
+  } catch {
+    return;
+  }
+  cloudMedia.uploadLater(home, { file: at, source: one.source, size, duration: one.probe.duration, originalKey: one.original, uploadOriginal: false, proxy: one.proxy, local: at });
 }
 
 /** For tests: nothing being made. */

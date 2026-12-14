@@ -90,7 +90,7 @@ test.skipIf(ffmpeg === null || ffprobe === null)("importing probes, adds once, p
 
 test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode the file goes up first, and a failure says which", async () => {
   const { dir, app, store, cleanup } = fixtureHome("import-cloud");
-  const before = hooks.importLocal;
+  const before = { importLocal: hooks.importLocal, importHere: hooks.importHere };
   const token = process.env.EDIT_RELAY_TOKEN;
   try {
     process.env.EDIT_RELAY_TOKEN = "cloud-token";
@@ -98,19 +98,20 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode the file goes up
     const bad = `${dir}/bad.mp4`;
     makeClip(ok, false);
     makeClip(bad, false);
-    hooks.importLocal = async (_cache, path, probe, name) => {
+    hooks.importHere = async (_home, _cache, path, probe, name) => {
       if (path === bad) throw new Error("the relay said no");
       return { path: `${dir}/proxy-of-${name}`, name, probe, cloud: { source: "sha256:ab", original: "edit/originals/sha256/ab/ok.mp4", size: 10 } };
     };
     const id = store.create("p", { width: 1920, height: 1080, fps: 30 }).project.id;
     const [, added, errors] = await importPaths(app, id, [ok, bad], false, "script");
     expect(added.length).toBe(1);
-    expect(errors).toEqual(["bad.mp4 couldn't go to the cloud: the relay said no"]);
+    expect(errors).toEqual(["bad.mp4 couldn't be imported: the relay said no"]);
     expect(store.get(id)!.project.media[0]!.cloud?.source).toBe("sha256:ab");
     // A script's import doesn't transcribe on its own.
     expect(app.media.status(`${dir}/proxy-of-ok.mp4`).transcript).toBe("pending");
   } finally {
-    hooks.importLocal = before;
+    hooks.importLocal = before.importLocal;
+    hooks.importHere = before.importHere;
     if (token === undefined) delete process.env.EDIT_RELAY_TOKEN;
     else process.env.EDIT_RELAY_TOKEN = token;
     cleanup();
@@ -119,7 +120,7 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode the file goes up
 
 test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode a video goes in as its master: what's stored, proxied and heard is the master, known by the source's hash, the source kept beside it", async () => {
   const { dir, app, store, cleanup } = fixtureHome("import-master");
-  const before = hooks.importLocal;
+  const before = { importLocal: hooks.importLocal, importHere: hooks.importHere };
   const token = process.env.EDIT_RELAY_TOKEN;
   try {
     process.env.EDIT_RELAY_TOKEN = "cloud-token";
@@ -128,7 +129,7 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode a video goes in 
     expect(Bun.spawnSync([ffmpeg!, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=2", "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "libx264", "-c:a", "aac", "-shortest", clip]).exitCode).toBe(0);
     const hex = new Bun.CryptoHasher("sha256").update(fs.readFileSync(clip)).digest("hex");
     const handed: { path: string; probe: Probe; as?: { hex: string; key: string } }[] = [];
-    hooks.importLocal = async (_cache, path, probe, name, as) => {
+    hooks.importHere = async (_home, _cache, path, probe, name, as) => {
       handed.push({ path, probe, ...(as === undefined ? {} : { as }) });
       return { path: `${dir}/proxy-of-${name}`, name, probe, cloud: { source: `sha256:${as!.hex}`, original: as!.key, size: 10 } };
     };
@@ -151,7 +152,8 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode a video goes in 
     // Up before the next test, whose relay must stay quiet.
     expect(await cloudMedia.uploaded(behind[0]!.file)).toBe(true);
   } finally {
-    hooks.importLocal = before;
+    hooks.importLocal = before.importLocal;
+    hooks.importHere = before.importHere;
     if (token === undefined) delete process.env.EDIT_RELAY_TOKEN;
     else process.env.EDIT_RELAY_TOKEN = token;
     cleanup();
@@ -166,8 +168,8 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode files that can't
   const token = process.env.EDIT_RELAY_TOKEN;
   try {
     process.env.EDIT_RELAY_TOKEN = "cloud-token";
-    const takes = [1, 2, 3].map((n) => `${dir}/take-${n}.mp4`);
-    for (const take of takes) makeClip(take, false);
+    const takes = [1, 2, 3].map((n) => `${dir}/take-${n}.wav`);
+    for (const take of takes) expect(Bun.spawnSync([ffmpeg!, "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.5", take]).exitCode).toBe(0);
     for (let i = 0; i < outages.timing.failures; i++) outages.failed("relay", "it didn't answer within 15 s");
     let out = true;
     let tries = 0;
@@ -213,7 +215,7 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode files that can't
 
 test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode an import with no room for its proxies is refused before any is made, with the numbers, once the cleaner had its say", async () => {
   const { dir, app, store, cleanup } = fixtureHome("import-room");
-  const before = hooks.importLocal;
+  const before = { importLocal: hooks.importLocal, importHere: hooks.importHere };
   const token = process.env.EDIT_RELAY_TOKEN;
   const realFree = storage.diskHooks.free;
   const realRoom = storage.diskHooks.makeRoom;
@@ -222,7 +224,7 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode an import with n
     const clip = `${dir}/clip.mp4`;
     makeClip(clip, true);
     const made: string[] = [];
-    hooks.importLocal = async (_cache, path, probe, name) => {
+    hooks.importHere = async (_home, _cache, path, probe, name) => {
       made.push(path);
       return { path: `${dir}/proxy-of-${name}`, name, probe, cloud: { source: "sha256:ab", original: "edit/originals/sha256/ab/clip.mp4", size: 10 } };
     };
@@ -240,7 +242,8 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode an import with n
     const [, added] = await importPaths(app, id, [clip], false, "ui");
     expect(added.length).toBe(1);
   } finally {
-    hooks.importLocal = before;
+    hooks.importLocal = before.importLocal;
+    hooks.importHere = before.importHere;
     storage.diskHooks.free = realFree;
     storage.diskHooks.makeRoom = realRoom;
     storage.resetRoom();

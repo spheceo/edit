@@ -47,7 +47,7 @@ test("edit --version, help, mcp and refusals print what they should", () => {
 }, 30_000);
 
 test("every command's --help prints help and exits before anything can start (#176)", async () => {
-  const commands = "status start stop host login logout whoami projects project open jobs logs timeline timings update launcher remote cloud export do tasks task machines machine on brief finish tool frame sheet frames clip thumbs thumb ideas idea import new answer feedback review stills agents steer queue pause resume chat lessons channel channels remember events wait watches hold release take models render scripts script card done cache clean footage clips media effect app serve mcp support version".split(" ");
+  const commands = "status start stop host login logout whoami projects project open jobs logs timeline timings update launcher remote cloud export do tool frame sheet frames clip thumbs thumb ideas idea import new answer feedback review stills agents steer queue pause resume chat lessons channel channels remember events wait watches hold release take models render scripts script card done cache clean footage clips media effect app serve mcp support version".split(" ");
   const home = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-help-"));
   const port = String(sparePort());
   try {

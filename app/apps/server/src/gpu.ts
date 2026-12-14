@@ -39,6 +39,46 @@ function nvidiaHere(): boolean {
  * one beyond it (the engine's `hold`).
  */
 export const CAP = 6;
+/** Safer cap when NVIDIA PCI BAR1 is <= 256 MiB (Resizable BAR off): prevents BAR1 exhaustion & driver wedges. */
+export const SMALL_BAR1_CAP = 3;
+
+let cachedBar1Mib: number | null | undefined;
+/** Reads the NVIDIA GPU's PCI BAR1 aperture size (MiB) from Linux sysfs without spawning nvidia-smi. */
+export function bar1Mib(): number | null {
+  if (cachedBar1Mib !== undefined) return cachedBar1Mib;
+  if (process.platform !== "linux") return (cachedBar1Mib = null);
+  try {
+    for (const dev of fs.readdirSync("/sys/bus/pci/devices")) {
+      const base = join("/sys/bus/pci/devices", dev);
+      if (fs.readFileSync(join(base, "vendor"), "utf8").trim() !== "0x10de") continue;
+      const cls = fs.readFileSync(join(base, "class"), "utf8").trim();
+      if (!cls.startsWith("0x0300") && !cls.startsWith("0x0302")) continue;
+      const line = fs.readFileSync(join(base, "resource"), "utf8").split("\n")[1];
+      if (!line) continue;
+      const [startHex, endHex] = line.trim().split(/\s+/);
+      if (!startHex || !endHex) continue;
+      const start = BigInt(startHex);
+      const end = BigInt(endHex);
+      if (end > start) {
+        cachedBar1Mib = Number((end - start + 1n) / (1024n * 1024n));
+        if (cachedBar1Mib <= 256) {
+          diag.info("gpu", `NVIDIA BAR1 is ${cachedBar1Mib} MiB (Resizable BAR off): capping concurrent GPU jobs at ${SMALL_BAR1_CAP}`);
+        }
+        return cachedBar1Mib;
+      }
+    }
+  } catch {
+    // Non-PCI (e.g. WSL) or restricted sysfs.
+  }
+  return (cachedBar1Mib = null);
+}
+
+/** Effective machine-wide GPU context cap (3 when NVIDIA BAR1 <= 256 MiB, else `CAP`). */
+export function cap(): number {
+  if (hooks.cap !== null) return hooks.cap();
+  const mib = bar1Mib();
+  return mib !== null && mib <= 256 ? SMALL_BAR1_CAP : CAP;
+}
 /** How long `nvidia-smi` gets to answer before the card counts as not responding (tests: less). */
 export const timing = { probeMs: 10_000 };
 /** The machine-wide folder (per user: another user's files can't be removed here). */
@@ -56,6 +96,8 @@ export const hooks = {
   learn: null as (() => void) | null,
   /** Tells the engine whether it may use the card (native/index.ts sets it). */
   tellEngine: null as ((allowed: boolean) => void) | null,
+  /** Override machine-wide GPU cap (tests). */
+  cap: null as (() => number) | null,
   dir: DIR,
   now: () => Date.now(),
   alive: (pid: number): boolean => {
@@ -200,7 +242,7 @@ function slotsDir(): string {
 
 /** Hardware-encoder sessions free on the machine right now, unbounded off Linux/NVENC (#75). */
 export function encoderRoom(): number {
-  return budget.encoderRoom({ platform: hooks.platform, nvidia: hooks.nvidia(), nvenc: hooks.nvenc, held: held().length, cap: CAP });
+  return budget.encoderRoom({ platform: hooks.platform, nvidia: hooks.nvidia(), nvenc: hooks.nvenc, held: held().length, cap: cap() });
 }
 
 /** The slots held on the machine now, oldest first; those whose process is gone are removed on the way. */
@@ -232,7 +274,8 @@ export function held(): { name: string; pid: number; label: string }[] {
 /** A place in the budget for `label`, or null when the card is off, down, or (unless `over`) full. */
 function claim(label: string, over = false): Slot | null {
   if (!hooks.allowed || isDown() !== null) return null;
-  if (!over && held().length >= CAP) return null;
+  const limit = cap();
+  if (!over && held().length >= limit) return null;
   const name = `${String(hooks.now()).padStart(13, "0")}-${process.pid}-t${++seq}`;
   const path = join(slotsDir(), name);
   try {
@@ -243,7 +286,7 @@ function claim(label: string, over = false): Slot | null {
     return null;
   }
   // Two that looked at once: the older names keep theirs.
-  if (!over && held().findIndex((one) => one.name === name) >= CAP) {
+  if (!over && held().findIndex((one) => one.name === name) >= limit) {
     fs.rmSync(path, { force: true });
     return null;
   }

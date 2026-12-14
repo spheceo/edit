@@ -1,10 +1,17 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 
 import { folderId, importDrive, importKey, removeStagedCopy, resumeImport } from "../src/drive_import.ts";
 import * as failure from "../src/failure.ts";
 import * as importing from "../src/import.ts";
+
+const origImportLocal = importing.hooks.importLocal;
+const origImportHere = importing.hooks.importHere;
+afterEach(() => {
+  importing.hooks.importLocal = origImportLocal;
+  importing.hooks.importHere = origImportHere;
+});
 import * as jobs from "../src/jobs.ts";
 import { join } from "../src/paths.ts";
 import * as uploads from "../src/uploads.ts";
@@ -148,10 +155,10 @@ const downloads = (mock: MockServer) => mock.calls("/drive.usercontent.google.co
 /** Where Drive file `file`'s download comes down in project `id` (drive_import.ts). */
 const downloadOf = (fx: ReturnType<typeof fixtureHome>, id: string, file: string, name: string) => join(fx.app.store.uploadsDir(id), "drive", file, name);
 
-/** Each file sent to the cloud as a copy beside it (not the download itself), after `fails` have failed first. */
+/** Each file sent through import as a copy beside it (not the download itself), after `fails` have failed first. */
 function cloudThat(dir: string, fails: unknown[]) {
   const asked: string[] = [];
-  importing.hooks.importLocal = async (_cache, path, probe, name) => {
+  const impl = async (path: string, probe: Parameters<typeof importing.hooks.importLocal>[2], name: string) => {
     asked.push(path);
     const failing = fails.shift();
     if (failing !== undefined) throw failing;
@@ -159,6 +166,8 @@ function cloudThat(dir: string, fails: unknown[]) {
     fs.copyFileSync(path, kept);
     return { path: kept, name, probe, cloud: null };
   };
+  importing.hooks.importLocal = (_cache, path, probe, name) => impl(path, probe, name);
+  importing.hooks.importHere = (_home, _cache, path, probe, name) => impl(path, probe, name);
   return asked;
 }
 
@@ -225,7 +234,7 @@ test.skipIf(ffmpeg === null)("a Drive import whose file only the person can chan
     const asked = cloudThat(fx.dir, [new failure.NeedsPerson("Bodycam 2.mp4 has no bytes")]);
     const [, added, errors] = await importDrive(fx.app, id, url, true, "");
     expect(added).toEqual([]);
-    expect(errors).toEqual(["Bodycam 2.mp4 couldn't go to the cloud: Bodycam 2.mp4 has no bytes"]);
+    expect(errors).toEqual(["Bodycam 2.mp4 couldn't be imported: Bodycam 2.mp4 has no bytes"]);
     expect(jobs.list(fx.app.store.home, "footage")).toEqual([]);
     // Before: the download stayed until the project was deleted.
     expect(asked.length).toBe(1);
@@ -250,7 +259,7 @@ test.skipIf(ffmpeg === null)("a live Drive import whose file fails for a dropped
     const asked = cloudThat(fx.dir, [new Error("could not reach Edit's relay: The socket connection was closed unexpectedly")]);
     const [, added, errors] = await importDrive(fx.app, id, url, true, "");
     expect(added).toEqual([]);
-    expect(errors).toEqual(["Bodycam 3.mp4 couldn't go to the cloud: could not reach Edit's relay: The socket connection was closed unexpectedly (tried again by itself)"]);
+    expect(errors).toEqual(["Bodycam 3.mp4 couldn't be imported: could not reach Edit's relay: The socket connection was closed unexpectedly (tried again by itself)"]);
     const download = downloadOf(fx, id, "1LiveLiveLiveLiveLive", "Bodycam 3.mp4");
     expect(jobs.get(fx.app.store.home, importKey(id, url))).toMatchObject({ state: "waiting", args: { retry: [download] } });
     expect(fs.existsSync(download)).toBe(true);

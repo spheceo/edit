@@ -72,6 +72,7 @@ test("footage that can't be fetched waits for the person: another link, or go on
   try {
     const id = store.create("missing", { width: 64, height: 36, fps: 30 }).project.id;
     await store.update(id, "test", (p) => {
+      p.local_media = false;
       p.style = "courtroom";
       p.script = {
         blocks: [

@@ -28,8 +28,62 @@ use parking_lot::Mutex;
 
 /// GPU contexts at once on the machine for work that can go to the CPU instead (gpu.ts `CAP`, which says why six).
 pub const CAP: usize = 6;
+/// Safer cap when NVIDIA PCI BAR1 is <= 256 MiB (Resizable BAR off): prevents BAR1 address-space exhaustion
+/// (`CUDA_ERROR_OUT_OF_MEMORY`) and NVIDIA driver hangs when the desktop + wgpu share the 256 MiB window.
+pub const SMALL_BAR1_CAP: usize = 3;
 /// How long an NVENC check gets before the card counts as not responding.
 const CHECK: Duration = Duration::from_secs(15);
+
+/// Reads the NVIDIA GPU's PCI BAR1 aperture size in MiB from Linux sysfs (`resource` line 2),
+/// without spawning `nvidia-smi`. Returns `None` on non-Linux or non-PCI (e.g. WSL).
+pub fn bar1_mib() -> Option<u64> {
+    static BAR1: OnceLock<Option<u64>> = OnceLock::new();
+    *BAR1.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let entries = std::fs::read_dir("/sys/bus/pci/devices").ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let vendor = std::fs::read_to_string(p.join("vendor")).ok()?;
+            if vendor.trim() != "0x10de" {
+                continue;
+            }
+            let class = std::fs::read_to_string(p.join("class")).unwrap_or_default();
+            let class = class.trim();
+            if !class.starts_with("0x0300") && !class.starts_with("0x0302") {
+                continue;
+            }
+            if let Ok(resource) = std::fs::read_to_string(p.join("resource")) {
+                if let Some(mib) = parse_bar1_mib(&resource) {
+                    return Some(mib);
+                }
+            }
+        }
+        None
+    })
+}
+
+/// Parses PCI BAR1 size (MiB) from `/sys/bus/pci/devices/<bdf>/resource` (2nd line = BAR1).
+fn parse_bar1_mib(resource: &str) -> Option<u64> {
+    let line = resource.lines().nth(1)?;
+    let mut parts = line.split_whitespace();
+    let start = u64::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()?;
+    let end = u64::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()?;
+    if end <= start {
+        return None;
+    }
+    Some((end - start + 1) / (1024 * 1024))
+}
+
+/// Effective GPU context cap on this machine (3 when NVIDIA BAR1 <= 256 MiB, else `CAP`).
+pub fn cap() -> usize {
+    if bar1_mib().is_some_and(|mib| mib <= 256) {
+        SMALL_BAR1_CAP
+    } else {
+        CAP
+    }
+}
 
 /// Whether this process may put work on the card: off in the engine's own tests and the server's (`allow`).
 static ALLOWED: AtomicBool = AtomicBool::new(!cfg!(test));
@@ -240,7 +294,8 @@ fn held() -> Vec<String> {
 
 fn claim(label: &str, over: bool) -> Option<Slot> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    if !over && held().len() >= CAP {
+    let limit = cap();
+    if !over && held().len() >= limit {
         return None;
     }
     let slots = dir().join("slots");
@@ -264,7 +319,7 @@ fn claim(label: &str, over: bool) -> Option<Slot> {
         && held()
             .iter()
             .position(|one| *one == name)
-            .is_none_or(|at| at >= CAP)
+            .is_none_or(|at| at >= limit)
     {
         return None;
     }
@@ -296,5 +351,19 @@ mod tests {
         assert!(!super::nvenc());
         assert!(super::take("test").is_none());
         assert!(super::hold("test").is_none());
+    }
+
+    #[test]
+    fn parses_pci_bar1_aperture_size() {
+        let small = "\
+0x00000000fb000000 0x00000000fbffffff 0x0000000000040200
+0x00000000d0000000 0x00000000dfffffff 0x000000000014220c
+";
+        assert_eq!(super::parse_bar1_mib(small), Some(256));
+        let rebar = "\
+0x00000000fb000000 0x00000000fbffffff 0x0000000000040200
+0x0000007c00000000 0x0000007dffffffff 0x000000000014220c
+";
+        assert_eq!(super::parse_bar1_mib(rebar), Some(8192));
     }
 }

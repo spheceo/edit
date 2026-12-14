@@ -261,7 +261,7 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
 - **Ideas:** `ideas/` (20 routes, `/mcp/ideas/{token}`). The `/api/ideas/frames/{token}/video.mp4` forwarder is read by FFmpeg without a token, so it must be exempt from the token check; Bun may have this bug today.
 - **Thumbnails:** `thumbnails/` (21 routes, `/mcp/thumbnails/{token}`). Covers OpenArt MCP through the relay, Chrome rendering of `/api/thumbnails/renderer`, and `subjectCutout`.
 
-### S9 — The `edit` command in Rust (needs S1's contracts; runs alongside S3/S4)
+### S9 — The `edit` command in Rust (done: `crates/edit-cli`, 63 tests; launcher/update/app/support wire in S10)
 
 - **Client and dispatch:**
   - `cli.ts` + 30 `cli_*.ts` as a clap binary.

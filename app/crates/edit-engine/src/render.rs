@@ -292,29 +292,13 @@ fn yuv420_source(path: &Path) -> bool {
         Some(path.to_path_buf())
     };
     let fits = file.is_some_and(|file| {
-        crate::util::ffprobe_command()
-            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-            .args([
-                "stream=pix_fmt,color_space,color_range",
-                "-of",
-                "default=nw=1",
-            ])
-            .arg(&file)
-            .output()
-            .is_ok_and(|output| {
-                let said = String::from_utf8_lossy(&output.stdout);
-                let field = |name: &str| {
-                    said.lines()
-                        .find_map(|line| line.strip_prefix(&format!("{name}=")))
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned()
-                };
-                output.status.success()
-                    && field("pix_fmt") == "yuv420p"
-                    && field("color_space") == "bt709"
-                    && matches!(field("color_range").as_str(), "tv" | "unknown")
+        crate::probe::info(&file).is_ok_and(|info| {
+            info.selected("v:0").is_some_and(|video| {
+                video.pix_fmt.as_deref() == Some("yuv420p")
+                    && video.color_space.as_deref() == Some("bt709")
+                    && matches!(video.color_range.as_deref(), Some("tv") | None)
             })
+        })
     });
     probed.lock().insert(path.to_path_buf(), fits);
     fits

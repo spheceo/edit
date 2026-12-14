@@ -63,7 +63,7 @@ describe("quitting", () => {
           process.execPath,
           "-e",
           `const n = require(${JSON.stringify(join(import.meta.dir, "..", "edit-native.node"))});
-           n.init({ home: ${JSON.stringify(dir)}, cacheDir: ${JSON.stringify(cache)}, ffmpeg: ${JSON.stringify(process.env.EDIT_FFMPEG || "ffmpeg")}, ffprobe: ${JSON.stringify(process.env.EDIT_FFPROBE || "ffprobe")}, log: () => {} });
+           n.init({ home: ${JSON.stringify(dir)}, cacheDir: ${JSON.stringify(cache)}, ffmpeg: ${JSON.stringify(process.env.EDIT_FFMPEG || "ffmpeg")}, log: () => {} });
            const project = { version: 1, id: ${JSON.stringify(name)}, name: "quit", settings: { width: 320, height: 180, fps: 30 },
              media: [{ id: "a", name: "a", path: ${JSON.stringify(fifo)}, kind: "audio", duration: 600, has_audio: true }],
              tracks: [{ id: "a1", kind: "audio" }],

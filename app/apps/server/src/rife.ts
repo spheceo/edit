@@ -15,6 +15,7 @@ import * as diag from "./diag.ts";
 import * as gpuCard from "./gpu.ts";
 import { embedded } from "./embedded.ts";
 import { isFile, join, parent } from "./paths.ts";
+import * as probing from "./probe.ts";
 import * as tools from "./tools.ts";
 
 export interface Rife {
@@ -135,10 +136,7 @@ function rate(fps: number): string {
 
 /** The stretch's frame rate and colour matrix, as FFmpeg reads them (the matrix by size when untagged). */
 async function probe(input: string): Promise<{ fps: number; matrix: string }> {
-  const text = new TextDecoder().decode(
-    await tools.run([tools.ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=avg_frame_rate,r_frame_rate,color_space,height", "-of", "json", input], { timeoutMs: 30_000 }),
-  );
-  const stream = (JSON.parse(text) as { streams?: { avg_frame_rate?: string; r_frame_rate?: string; color_space?: string; height?: number }[] }).streams?.[0] ?? {};
+  const stream: Partial<probing.ProbeStream> = probing.stream(await probing.info(input, { timeoutMs: 30_000 }), "v:0") ?? {};
   const fraction = (value: string | undefined) => {
     const [top, bottom] = (value ?? "").split("/").map(Number);
     return top !== undefined && bottom !== undefined && bottom > 0 && top > 0 ? top / bottom : null;

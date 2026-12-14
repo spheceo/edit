@@ -18,6 +18,7 @@ import * as diag from "./diag.ts";
 import * as failure from "./failure.ts";
 import { writeAtomic } from "./files.ts";
 import { parent } from "./paths.ts";
+import * as probing from "./probe.ts";
 import * as tools from "./tools.ts";
 import { serialize, type Transcript, type Word } from "./transcribe.ts";
 import * as wake from "./wake.ts";
@@ -148,14 +149,10 @@ async function run(path: string, file: string, target: string, signal?: AbortSig
   }
 }
 
-/** The length of `file`'s audio in ms, by ffprobe; null when it can't say (then only the quiet watch stops a hang). */
+/** The length of `file`'s audio in ms; null when it can't be read (then only the quiet watch stops a hang). */
 async function audioMs(file: string): Promise<number | null> {
   try {
-    const probe = Bun.spawn([tools.ffprobe(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
-    const timer = setTimeout(() => probe.kill(), 30_000);
-    const [text] = await Promise.all([new Response(probe.stdout).text(), probe.exited]);
-    clearTimeout(timer);
-    const seconds = Number.parseFloat(text.trim());
+    const seconds = probing.durationOf(await probing.info(file, { timeoutMs: 30_000 })) ?? Number.NaN;
     return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null;
   } catch {
     return null;

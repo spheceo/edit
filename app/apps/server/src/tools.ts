@@ -1,7 +1,8 @@
 // The FFmpeg Edit runs. Releases ship it beside the `edit` binary as
-// `edit-ffmpeg` / `edit-ffprobe` (named so they never shadow the user's own on
-// PATH), or in Edit.app's Resources; a dev run falls back to the ones on PATH.
-// `EDIT_FFMPEG` / `EDIT_FFPROBE` point at others.
+// `edit-ffmpeg` (named so it never shadows the user's own on PATH), or in
+// Edit.app's Resources; a dev run falls back to the one on PATH. `EDIT_FFMPEG`
+// points at another. Edit reads what media hold itself (probe.ts), so no
+// ffprobe ships: `ffprobe()` is the tests' (CI installs it as their oracle).
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -21,6 +22,7 @@ export function ffmpeg(): string {
   return cached("ffmpeg", "EDIT_FFMPEG");
 }
 
+/** ffprobe, for the tests to check Edit's own reading against; Edit never runs it. */
 export function ffprobe(): string {
   return cached("ffprobe", "EDIT_FFPROBE");
 }

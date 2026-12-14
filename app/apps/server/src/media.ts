@@ -71,7 +71,7 @@ export function isImagePath(path: string): boolean {
   return ext !== undefined && IMAGE_EXTENSIONS.includes(ext);
 }
 
-/** What a file is (the addon: ImageIO for pictures on macOS, ffprobe otherwise). */
+/** What a file is (the addon: ImageIO for pictures on macOS, edit_engine::probe otherwise). */
 export function probe(path: string): Promise<Probe> {
   return native().probe(path);
 }

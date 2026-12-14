@@ -19,6 +19,7 @@ import { readState, writeAtomic } from "./files.ts";
 import { fileName, isFile, join, parent } from "./paths.ts";
 import * as playback from "./playback_render.ts";
 import * as tools from "./tools.ts";
+import * as probing from "./probe.ts";
 
 /** A sheet's frames across and down. */
 export const COLUMNS = 10;
@@ -42,7 +43,7 @@ const making = new Set<string>();
 /** Renders whose sheets couldn't be cut, path → its stamp: answered as such, not cut again every time the bar asks (a new render tries afresh). */
 const failed = new Map<string, string>();
 
-/** How long FFprobe and FFmpeg each may take over a render (a long edit's whole file). */
+/** How long reading its keyframes and FFmpeg each may take over a render (a long edit's whole file). */
 const TOOL_MS = 15 * 60_000;
 
 function folder(path: string, stamp: string): string {
@@ -55,8 +56,8 @@ async function make(id: string, path: string, stamp: string, width: number, heig
   fs.mkdirSync(into, { recursive: true });
   let times: number[];
   try {
-    const listed = new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-select_streams", "v", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", path], { timeoutMs: TOOL_MS }));
-    times = listed.split("\n").filter((line) => line.split(",")[1]?.startsWith("K")).map((line) => Number(line.split(",")[0])).filter(Number.isFinite).sort((a, b) => a - b);
+    const read = await probing.packets(path, "v", { timeoutMs: TOOL_MS });
+    times = read.flatMap((packet) => (packet.key && packet.pts != null ? [packet.pts] : [])).sort((a, b) => a - b);
     await tools.run([tools.ffmpeg(), "-v", "error", "-y", "-skip_frame", "nokey", "-i", path, "-an", "-vf", `scale=${width}:${height},tile=${COLUMNS}x${ROWS}`, "-fps_mode", "passthrough", "-q:v", "5", join(into, "sheet-%03d.jpg")], { timeoutMs: TOOL_MS });
     const board: Board = { stamp, columns: COLUMNS, rows: ROWS, width, height, times };
     writeAtomic(join(into, "board.json"), JSON.stringify(board));

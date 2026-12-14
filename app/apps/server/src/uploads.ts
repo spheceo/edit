@@ -16,7 +16,8 @@ import { writeAtomic } from "./files.ts";
 import * as media from "./media.ts";
 import { registerTool, text } from "./mcp/registry.ts";
 import { extension, fileName, fileStem, join } from "./paths.ts";
-import { ffmpeg, ffprobe } from "./tools.ts";
+import * as probing from "./probe.ts";
+import { ffmpeg } from "./tools.ts";
 
 /** Pictures macOS's `sips` reads that Edit doesn't: made PNGs (by FFmpeg off a Mac, which reads HEIC, AVIF and the rest but raw camera files). */
 export const PICTURES = ["heic", "heif", "avif", "psd", "ico", "icns", "jp2", "tga", "exr", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "srw", "pef"];
@@ -59,7 +60,7 @@ export type Plan = { media: string; from?: string } | { file: true };
 
 async function run(command: string[]): Promise<{ code: number; out: string }> {
   const child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  // A hung ffprobe/ffmpeg/sips must not hang the upload route forever.
+  // A hung ffmpeg/sips must not hang the upload route forever.
   const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
   timer.unref?.();
   try {
@@ -72,10 +73,8 @@ async function run(command: string[]): Promise<{ code: number; out: string }> {
 
 /** Which streams a file has, as FFmpeg reads it (none when it can't). */
 async function streams(path: string): Promise<{ video: boolean; audio: boolean; frames: number }> {
-  const said = await run([ffprobe(), "-v", "error", "-show_entries", "stream=codec_type,nb_frames,codec_name", "-of", "json", path]);
-  if (said.code !== 0) return { video: false, audio: false, frames: 0 };
   try {
-    const found = (JSON.parse(said.out) as { streams?: { codec_type?: string; nb_frames?: string; codec_name?: string }[] }).streams ?? [];
+    const found = (await probing.info(path, { timeoutMs: 120_000 })).streams;
     const video = found.find((one) => one.codec_type === "video");
     return { video: video !== undefined, audio: found.some((one) => one.codec_type === "audio"), frames: Number(video?.nb_frames ?? 0) || 0 };
   } catch {

@@ -445,20 +445,15 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   process.on("exit", () => {
     quitNative(() => endLeftovers(), QUIT_EXPORTS_MS);
   });
-  // Check FFmpeg/FFprobe availability asynchronously so subprocess startup never blocks listening.
-  void Promise.all(
-    ([
-      ["ffmpeg", tools.ffmpeg()],
-      ["ffprobe", tools.ffprobe()],
-    ] as const).map(async ([tool, path]) => {
-      try {
-        const proc = Bun.spawn([path, "-version"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-        if ((await proc.exited) !== 0) diag.warn("edit", `${tool} exited non-zero; importing and export need FFmpeg`);
-      } catch {
-        diag.warn("edit", `${tool} not found; importing and export need FFmpeg`);
-      }
-    }),
-  );
+  // Check FFmpeg's availability asynchronously so subprocess startup never blocks listening.
+  void (async () => {
+    try {
+      const proc = Bun.spawn([tools.ffmpeg(), "-version"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      if ((await proc.exited) !== 0) diag.warn("edit", "ffmpeg exited non-zero; importing and export need FFmpeg");
+    } catch {
+      diag.warn("edit", "ffmpeg not found; importing and export need FFmpeg");
+    }
+  })();
   diag.info("edit", `FFmpeg: ${tools.ffmpeg()} (${tools.bundled() ? "shipped with Edit" : "from PATH"})`);
   let store: Store;
   try {
@@ -471,7 +466,6 @@ function startHere(home: string, host: string | null, port: number): { app: App;
       home: store.home,
       cacheDir: store.cacheDir(),
       ffmpeg: tools.ffmpeg(),
-      ffprobe: tools.ffprobe(),
     });
     holdDataLock(store.home);
   });

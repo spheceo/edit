@@ -302,7 +302,6 @@ function ensureStandaloneNative(): void {
     home,
     cacheDir: nodePath.join(home, "cache"),
     ffmpeg: tools.ffmpeg(),
-    ffprobe: tools.ffprobe(),
     log: () => {},
   });
 }

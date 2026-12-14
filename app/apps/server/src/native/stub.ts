@@ -6,7 +6,8 @@
 //   fill serde defaults or round f32 fields.
 // - mediaKey / keyOf are a stable hash of the same inputs, NOT edit-engine's
 //   SipHash: keys made here never match the real cache.
-// - probe asks ffprobe (when there is one); preview making writes
+// - probe and the probe* reads ask ffprobe (when there is one: the addon
+//   reads media itself, edit_engine::probe); preview making writes
 //   placeholder files; rendering, export, loudness and analysis say they
 //   aren't in the stub.
 // Never ship it: `isReal()` says which one is loaded.
@@ -24,6 +25,8 @@ import {
   type ExportStart,
   type InitConfig,
   type Native,
+  type ProbeInfo,
+  type ProbePacket,
   type ProjectInput,
 } from "./index.ts";
 
@@ -207,10 +210,51 @@ export function createStub(): Stub {
     return keyOf(name, name);
   };
 
+  /** ffprobe's output for `args`, or why it failed (what it said). */
+  const ffprobe = async (args: string[]): Promise<string> => {
+    const child = Bun.spawn([config.ffprobe ?? "ffprobe", "-v", "error", ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    if (code !== 0) throw new Error(err.trim() || `ffprobe exited with ${code}`);
+    return out;
+  };
+  const seconds = (text: string | undefined): number | null => {
+    const value = text === undefined ? NaN : Number(text);
+    return Number.isFinite(value) ? value : null;
+  };
+  const packetsOf = async (path: string, select: string, intervals: string | null): Promise<ProbePacket[]> => {
+    const read = intervals === null ? [] : ["-read_intervals", intervals];
+    const out = JSON.parse(
+      await ffprobe([...read, "-select_streams", select, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time,flags", "-of", "json", path]),
+    ) as { packets?: { stream_index: number; pts_time?: string; dts_time?: string; duration_time?: string; flags?: string }[] };
+    return (out.packets ?? []).map((packet) => ({
+      stream: packet.stream_index,
+      pts: seconds(packet.pts_time),
+      dts: seconds(packet.dts_time),
+      duration: seconds(packet.duration_time),
+      key: packet.flags?.[0] === "K",
+      discard: packet.flags?.[1] === "D",
+    }));
+  };
+  const probeInfo = async (path: string): Promise<ProbeInfo> => {
+    const read = async (inOrder: boolean) =>
+      JSON.parse(await ffprobe([...(inOrder ? ["-seekable", "0"] : []), "-show_format", "-show_streams", "-of", "json", path])) as ProbeInfo;
+    // As the engine's probe/ffmpeg.rs `info`: a DVR's AVI from a link is read in the order it's stored (one
+    // request), and again by its index when that gave no length.
+    let found: ProbeInfo | null = null;
+    if (/^https?:\/\//i.test(path) && /\.avi$/i.test(path.split(/[?#]/)[0]!)) {
+      found = await read(true).catch(() => null);
+      if (!(Number(found?.format?.duration) > 0)) found = null;
+    }
+    found ??= await read(false);
+    return { streams: found.streams ?? [], format: found.format };
+  };
+  const ends = (packets: ProbePacket[]): number | null =>
+    packets.reduce<number | null>((end, packet) => (packet.pts == null || packet.duration == null ? end : Math.max(end ?? -Infinity, packet.pts + packet.duration)), null);
+
   const probe = async (path: string): Promise<Probe> => {
     const ext = extension(path)?.toLowerCase() ?? "";
     const result = run([
-      config.ffprobe,
+      config.ffprobe ?? "ffprobe",
       "-v",
       "error",
       "-print_format",
@@ -407,6 +451,47 @@ export function createStub(): Stub {
     },
 
     probe,
+    probeInfo,
+    async probeFirstPacket(path, select) {
+      return (await packetsOf(path, select, "%+#1"))[0] ?? null;
+    },
+    probePackets: (path, select) => packetsOf(path, select, null),
+    async probePacketsEnd(path, select, from) {
+      return ends(await packetsOf(path, select, from == null ? null : `${from}%`));
+    },
+    async probeCountPackets(path, select) {
+      const out = JSON.parse(await ffprobe(["-count_packets", "-select_streams", select, "-show_entries", "stream=nb_read_packets", "-of", "json", path])) as {
+        streams?: { nb_read_packets?: string }[];
+      };
+      return Number(out.streams?.[0]?.nb_read_packets ?? 0);
+    },
+    async probeKeyframes(path, span, bestEffort) {
+      const intervals = "first" in span ? `%+${span.first}` : `${span.from}%${span.until}`;
+      const field = bestEffort ? "best_effort_timestamp_time" : "pts_time";
+      const out = JSON.parse(
+        await ffprobe(["-select_streams", "v:0", "-skip_frame", "nokey", "-read_intervals", intervals, "-show_entries", `frame=${field}`, "-of", "json", path]),
+      ) as { frames?: Record<string, string>[] };
+      return (out.frames ?? []).flatMap((frame) => {
+        const time = seconds(frame[field]);
+        return time === null ? [] : [time];
+      });
+    },
+    async probeSetup(path) {
+      const out = JSON.parse(await ffprobe(["-select_streams", "v:0", "-show_entries", "stream=extradata", "-show_data", "-of", "json", path])) as {
+        streams?: { extradata?: string }[];
+      };
+      const dump = out.streams?.[0]?.extradata;
+      if (dump === undefined) return null;
+      // `00000000: 01f4 000d ffe1 …  ascii`: the hex is the 39 characters after the offset.
+      const hex = dump
+        .split("\n")
+        .map((line) => /^[0-9a-f]{8}: (.{1,39})/.exec(line)?.[1]?.replaceAll(" ", "") ?? "")
+        .join("");
+      return Buffer.from(hex, "hex");
+    },
+    async renderFastEffect() {
+      notInStub("renderFastEffect");
+    },
     async makePreview(job, onProgress) {
       onProgress(0.5);
       if (job.probe.kind === "video") placeholder(job.paths.proxy, "stub preview");

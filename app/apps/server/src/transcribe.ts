@@ -51,6 +51,7 @@ import { fileName, withExtension } from "./paths.ts";
 import * as paidWork from "./paid.ts";
 import * as relay from "./relay.ts";
 import { serdeParse } from "./rust.ts";
+import * as probing from "./probe.ts";
 import * as tools from "./tools.ts";
 
 /** One spoken word. Times are seconds into the source. */
@@ -337,14 +338,14 @@ const encode = Effect.fn("transcribe.encode")(function* (input: readonly string[
     );
 });
 
-/** How long an audio file is, in seconds (0 when FFprobe can't say: heard whole). */
+/** How long an audio file is, in seconds (0 when it can't be read: heard whole). */
 const lengthOf = Effect.fn("transcribe.lengthOf")(function* (audio: string) {
-  const probed = yield* proc.output(tools.ffprobe(), ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", audio]).pipe(Effect.option);
-  const seconds = Option.match(probed, { onNone: () => Number.NaN, onSome: (done) => Number.parseFloat(done.stdout.trim()) });
+  const probed = yield* Effect.tryPromise(() => probing.info(audio)).pipe(Effect.option);
+  const seconds = Option.match(probed, { onNone: () => Number.NaN, onSome: (read) => probing.durationOf(read) ?? Number.NaN });
   return Number.isFinite(seconds) ? seconds : 0;
 });
 
-/** How long a file is, in seconds (0 when FFprobe can't say). */
+/** How long a file is, in seconds (0 when it can't be read). */
 export function seconds(path: string): Promise<number> {
   return runPromise(lengthOf(path));
 }

@@ -49,7 +49,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -504,33 +503,14 @@ pub struct OldFile {
 
 /// Reads `file`'s picture packets (not decoded) for [`OldFile`].
 pub fn old_file(file: &Path) -> Result<OldFile, String> {
-    let output = crate::util::ffprobe_command()
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "packet=pts_time,dts_time,flags",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(file)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("ffprobe: {error}"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    let packets = crate::probe::packets(file, "v:0", crate::probe::PROBE_LIMIT)?;
     let mut old = OldFile::default();
-    for (index, line) in text.lines().enumerate() {
-        let mut parts = line.split(',').map(str::trim);
-        let pts: Option<f64> = parts.next().and_then(|value| value.parse().ok());
-        let dts: Option<f64> = parts.next().and_then(|value| value.parse().ok());
-        let key = parts.next().is_some_and(|flags| flags.starts_with('K'));
-        let Some(pts) = pts else { continue };
+    for (index, packet) in packets.iter().enumerate() {
+        let Some(pts) = packet.pts else { continue };
         if index == 0 {
-            old.lead = (pts - dts.unwrap_or(pts)).max(0.0);
+            old.lead = (pts - packet.dts.unwrap_or(pts)).max(0.0);
         }
-        if key {
+        if packet.key {
             old.keyframes.push(pts);
         }
     }
@@ -634,81 +614,29 @@ pub fn pieces_off(
 
 /// The picture packets a concat list (`concat_list`) gives, as the join reads them.
 fn frames_listed(list: &Path) -> Result<i64, String> {
-    let output = crate::util::ffprobe_command()
-        .args(["-v", "error", "-f", "concat", "-safe", "0", "-i"])
-        .arg(list)
-        .args([
-            "-select_streams",
-            "v:0",
-            "-count_packets",
-            "-show_entries",
-            "stream=nb_read_packets",
-            "-of",
-            "csv=p=0",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("ffprobe: {error}"))?;
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .map_err(|_| "its frames couldn't be counted".to_owned())
+    crate::probe::count_listed(list, crate::probe::PROBE_LIMIT)
+        .map(|count| count as i64)
+        .map_err(|error| format!("its frames couldn't be counted ({error})"))
 }
 
 /// The video packets in `file`'s first picture stream (read, not decoded).
 pub fn frames_in(file: &Path) -> Result<i64, String> {
-    let output = crate::util::ffprobe_command()
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-count_packets",
-            "-show_entries",
-            "stream=nb_read_packets",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(file)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("ffprobe: {error}"))?;
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .map_err(|_| "couldn't count the export's frames".to_owned())
+    crate::probe::count_packets(file, "v:0", crate::probe::PROBE_LIMIT)
+        .map(|count| count as i64)
+        .map_err(|error| format!("couldn't count the export's frames ({error})"))
 }
 
 /// The frames `file`'s first picture stream says it has, read from its
 /// index (the sample table: nothing demuxed or decoded, a few ms); a file
 /// with no picture, or one that won't open, has none to give.
 pub fn frames_indexed(file: &Path) -> Result<i64, String> {
-    let output = crate::util::ffprobe_command()
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=nb_frames",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(file)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("ffprobe: {error}"))?;
-    if !output.status.success() {
-        return Err("it doesn't open".to_owned());
-    }
-    match String::from_utf8_lossy(&output.stdout).trim() {
-        "" => Err("it has no picture".to_owned()),
+    let info = crate::probe::info(file).map_err(|_| "it doesn't open".to_owned())?;
+    let video = info.selected("v:0").ok_or("it has no picture")?;
+    match video.nb_frames.filter(|&frames| frames != 0) {
+        Some(frames) => Ok(frames),
         // No count in its index (never one of Edit's chunks, which are
         // plain MP4/MOV): counted packet by packet instead.
-        "N/A" => frames_in(file),
-        text => text
-            .parse()
-            .map_err(|_| format!("its frame count reads {text:?}")),
+        None => frames_in(file),
     }
 }
 
@@ -749,28 +677,16 @@ pub fn not_whole(kept: &[(PathBuf, i64)]) -> Vec<(PathBuf, String)> {
 /// The picture's codec setup (SPS/PPS) in `file`, hashed: chunks joined
 /// without re-encoding must all have the same.
 pub fn setup_hash(file: &Path) -> Result<String, String> {
-    let output = crate::util::ffprobe_command()
-        .args([
-            "-v",
-            "error",
-            "-show_data_hash",
-            "CRC32",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=extradata_hash,codec_name,width,height",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(file)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("ffprobe: {error}"))?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if text.is_empty() {
-        return Err("a chunk has no picture".to_owned());
-    }
-    Ok(text)
+    let info = crate::probe::info(file)?;
+    let video = info.selected("v:0").ok_or("a chunk has no picture")?;
+    let setup = crate::probe::picture_setup(file)?.ok_or("a chunk has no picture")?;
+    Ok(format!(
+        "{},{},{},{}",
+        video.codec.as_deref().unwrap_or("none"),
+        video.width.unwrap_or(0),
+        video.height.unwrap_or(0),
+        crate::probe::crc32_text(&setup)
+    ))
 }
 
 #[cfg(test)]
@@ -1153,8 +1069,8 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "9214fe3d986c74b1";
-    const SOUND_SOURCE_SEEN: &str = "39b83679cccf6bb9";
+    const RENDER_SOURCE_SEEN: &str = "69c967136e5c9237";
+    const SOUND_SOURCE_SEEN: &str = "742d43c6febac728";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

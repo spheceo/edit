@@ -81,6 +81,7 @@ import * as seams from "./seams.ts";
 import { stableStringify } from "./stable.ts";
 import { deepFreeze } from "./store.ts";
 import * as tools from "./tools.ts";
+import * as probing from "./probe.ts";
 import { bounded, whileMoving } from "./import_steps.ts";
 import { putOff } from "./put_off.ts";
 import { readsAsRule } from "./teaching.ts";
@@ -1704,18 +1705,17 @@ export function posterSecond(project: Project, seconds: number): number {
   return Math.min(5, seconds / 2);
 }
 
-/** A file's video and sound as ffprobe reads them, for the page's Fields. */
-async function probe(path: string, run: ShareRun = plainRun): Promise<Record<string, unknown>> {
+/** A file's video and sound as they're read, for the page's Fields. */
+async function probe(path: string): Promise<Record<string, unknown>> {
   try {
-    const out = new TextDecoder().decode(await run([tools.ffprobe(), "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]));
-    const parsed = JSON.parse(out) as { format?: Record<string, string>; streams?: Record<string, unknown>[] };
-    const video = parsed.streams?.find((one) => one.codec_type === "video");
-    const audio = parsed.streams?.find((one) => one.codec_type === "audio");
+    const parsed = await probing.info(path);
+    const video = parsed.streams.find((one) => one.codec_type === "video");
+    const audio = parsed.streams.find((one) => one.codec_type === "audio");
     return {
       ...(video === undefined ? {} : { video: { width: video.width, height: video.height, codec: video.codec_name, bitRate: Number(video.bit_rate ?? 0) || null } }),
       ...(audio === undefined ? {} : { audio: { codec: audio.codec_name, sampleRate: Number(audio.sample_rate ?? 0) || null, channels: audio.channels } }),
-      sizeBytes: Number(parsed.format?.size ?? 0) || null,
-      bitRate: Number(parsed.format?.bit_rate ?? 0) || null,
+      sizeBytes: Number(parsed.format.size ?? 0) || null,
+      bitRate: Number(parsed.format.bit_rate ?? 0) || null,
     };
   } catch {
     return {};
@@ -1732,8 +1732,8 @@ async function describe(app: App, project: Project, exported: string, copy: stri
   const fps = fpsOf(project);
   const ms = (frame: number) => Math.round((frame / fps) * 1000);
   const out: Record<string, unknown> = {
-    export: { renderedAt: Date.now(), ...(await probe(exported, run)) },
-    review: await probe(copy, run),
+    export: { renderedAt: Date.now(), ...(await probe(exported)) },
+    review: await probe(copy),
     clipMap: clips,
   };
   // Chapters: the intro, each cut-in, the story, the outro.
@@ -1978,7 +1978,7 @@ export const shareTools = {
 function shareRun(projectId: string, seconds: number): ShareRun {
   return async (given, output, tell) => {
     const signal = shareSignal(projectId);
-    const what = given[0] === tools.ffprobe() ? "reading the export" : "making the review copy";
+    const what = "making the review copy";
     // Its report beside its file, read as it goes (`reportedShare`); a global option, so it goes first.
     const report = tell !== undefined && output !== undefined ? `${output}.progress` : null;
     const command = report === null ? given : [given[0]!, "-progress", report, ...given.slice(1)];

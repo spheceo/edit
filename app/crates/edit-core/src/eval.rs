@@ -458,7 +458,7 @@ pub fn words_shown(text: &str, times: &[f32], stagger: f32, local: f32) -> Strin
 
 /// `text` in capitals, one letter for one (a letter whose capital is longer,
 /// like "ß", stays as it is).
-fn capitals(text: &str) -> String {
+pub fn capitals(text: &str) -> String {
     text.chars()
         .map(|c| {
             let mut upper = c.to_uppercase();

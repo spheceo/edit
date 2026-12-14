@@ -26,6 +26,7 @@ import { clipEnd, duration as durationOf, fps as fpsOf } from "./project.ts";
 import { fixed, isAlphanumeric, jsonForSerde } from "./rust.ts";
 import * as seams from "./seams.ts";
 import * as tools from "./tools.ts";
+import * as probing from "./probe.ts";
 
 /** Frames of `ranges` made valid: in order, inside the edit, none empty, none overlapping (a later one starts where the one before ends). */
 export function tidy(ranges: Range[], length: number): Range[] {
@@ -200,10 +201,7 @@ async function finished(app: App, id: string, output: string, before: bigint | n
 
 /** A file's first sound: its codec, rate and channel layout; null when it has none (a stretch where nothing is heard is exported picture alone). */
 async function soundOf(path: string, signal?: AbortSignal): Promise<{ codec: string; rate: string; layout: string } | null> {
-  const said = JSON.parse(new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,sample_rate,channel_layout,channels", "-of", "json", path], { timeoutMs: 60_000, ...(signal === undefined ? {} : { signal }) }))) as {
-    streams?: { codec_name?: string; sample_rate?: string; channel_layout?: string; channels?: number }[];
-  };
-  const stream = said.streams?.[0];
+  const stream = probing.stream(await probing.info(path, { timeoutMs: 60_000, ...(signal === undefined ? {} : { signal }) }), "a:0");
   if (stream?.codec_name === undefined) return null;
   return { codec: stream.codec_name, rate: stream.sample_rate ?? "48000", layout: stream.channel_layout ?? (stream.channels === 1 ? "mono" : "stereo") };
 }

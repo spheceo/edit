@@ -112,7 +112,7 @@ bundle: web ffmpeg quickjs firecrawl speech webkit (native "release")
     # FFmpeg, qjs (yt-dlp's JavaScript runtime), edit-speech and edit-webkit go into
     # Edit.app/Contents/Resources beside edit (apps/server/src/tools.ts).
     (cd crates/edit-window && bunx @tauri-apps/cli@2 build --bundles app \
-        --config "{\"bundle\":{\"resources\":{\"$dir/ffmpeg\":\"edit-ffmpeg\",\"$dir/ffprobe\":\"edit-ffprobe\",\"$qjs\":\"qjs-$host\",\"$firecrawl\":\"edit-firecrawl\",\"$notice\":\"edit-firecrawl-LICENSE.txt\",\"$speech\":\"edit-speech\",\"$webkit\":\"edit-webkit\",\"$edit\":\"edit\"}}}")
+        --config "{\"bundle\":{\"resources\":{\"$dir/ffmpeg\":\"edit-ffmpeg\",\"$qjs\":\"qjs-$host\",\"$firecrawl\":\"edit-firecrawl\",\"$notice\":\"edit-firecrawl-LICENSE.txt\",\"$speech\":\"edit-speech\",\"$webkit\":\"edit-webkit\",\"$edit\":\"edit\"}}}")
     # Signed as a whole, as package-app.sh does: unsigned, the window keeps the
     # linker's signature (edit_window-<hash>), and macOS refuses notifications
     # from a program whose signature isn't the bundle's com.spheceo.edit.

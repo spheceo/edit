@@ -25,6 +25,55 @@ export type ScreenText = { b: Box; t: string };
 /** What taking a watermark out of a piece did (watermark.rs `Removed`): the strip's box (shares), its frames and those with the mark, the share of the mark's pixels from neighbouring frames, how much of the mark is still found (0 gone, 1 untouched), seconds it took. */
 export type WatermarkRemoved = { region: Box; frames: number; marked: number; filled: number; left: number; took: number };
 
+/** A stream as `ffprobe -show_streams -of json` gave it (probe/mod.rs `Stream::to_json`): what isn't known is left out. */
+export type ProbeStream = {
+  index: number;
+  codec_name?: string;
+  profile?: string;
+  codec_type: "video" | "audio" | "data" | "subtitle" | "attachment";
+  width?: number;
+  height?: number;
+  sample_aspect_ratio?: string;
+  display_aspect_ratio?: string;
+  pix_fmt?: string;
+  /** -99 when unknown. */
+  level?: number;
+  color_range?: string;
+  color_space?: string;
+  color_transfer?: string;
+  color_primaries?: string;
+  sample_rate?: string;
+  channels?: number;
+  channel_layout?: string;
+  r_frame_rate: string;
+  avg_frame_rate: string;
+  time_base: string;
+  start_pts?: number;
+  start_time?: string;
+  duration_ts?: number;
+  duration?: string;
+  bit_rate?: string;
+  nb_frames?: string;
+  disposition: { default: number; attached_pic: number };
+  tags?: Record<string, string>;
+  side_data_list?: { side_data_type: string; rotation?: number }[];
+};
+
+/** A file as `ffprobe -show_format -show_streams -of json` gave it (`probeInfo`). */
+export type ProbeInfo = {
+  streams: ProbeStream[];
+  format: {
+    filename: string;
+    nb_streams: number;
+    format_name: string;
+    start_time?: string;
+    duration?: string;
+    size?: string;
+    bit_rate?: string;
+    tags?: Record<string, string>;
+  };
+};
+
 /** One export, running on its own thread. */
 export declare class ExportJob {
   /** Starts exporting; progress (0–1) comes to `onProgress`. */
@@ -236,6 +285,15 @@ export declare function facesCached(source: string): Record<number, Box[]> | nul
  */
 export declare function facesDetect(source: string, size: [number, number], indexes: number[]): Promise<Record<number, Box[]>>
 
+/** What a fast effect's render took. */
+export interface FastEffectRendered {
+  frames: number
+  /** Seconds, start to finish (encoding included). */
+  seconds: number
+  /** See-through, so stacked (`Media::stacked_alpha`). */
+  stacked: boolean
+}
+
 /** Whether the engine may put work on the NVIDIA card (`gpu::allow`): the server's tests turn it off (its gpu.ts). */
 export declare function gpuAllowed(allowed: boolean): void
 
@@ -257,7 +315,6 @@ export interface InitOptions {
   /** The media cache (`<home>/cache`). */
   cacheDir: string
   ffmpeg: string
-  ffprobe: string
   log: (line: NativeLog) => void
 }
 
@@ -278,6 +335,16 @@ export declare function keychainGet(service: string, account: string): KeychainA
 
 /** Keeps the generic password `service`/`account`; a new item trusts only this program. 0, or the OSStatus. */
 export declare function keychainSet(service: string, account: string, value: string): number
+
+/**
+ * Which keyframes `probeKeyframes` reads: those within `first` seconds of
+ * the first picture, or from the last at or before `from` through `until`.
+ */
+export interface KeyframeSpan {
+  first?: number
+  from?: number
+  until?: number
+}
 
 /** The key of `file` (its size and modification time) under `name`. */
 export declare function keyOf(name: string, file: string): string
@@ -429,9 +496,53 @@ export interface PreviewJob {
 
 /**
  * What a media file is: kind, duration, size, frame rate, sound (ImageIO
- * for images on the Mac, ffprobe otherwise).
+ * for images on the Mac, `edit_engine::probe` otherwise).
  */
 export declare function probe(path: string): Promise<Probe>
+
+/** How many packets of `select` there are to read (`-count_packets`). */
+export declare function probeCountPackets(path: string, select: string, limitMs?: number | undefined | null): Promise<number>
+
+/** The first packet of `select` (`v:0`, `a:0`…), its times (`%+#1`). */
+export declare function probeFirstPacket(path: string, select: string): Promise<ProbePacket | null>
+
+/**
+ * What `path` (a file or an http(s) URL) holds: `ffprobe -show_format
+ * -show_streams -of json`'s answer, its fields as ffprobe gave them.
+ */
+export declare function probeInfo(path: string, limitMs?: number | undefined | null): Promise<ProbeInfo>
+
+/**
+ * The first picture stream's keyframes in `span` (seconds): their
+ * presentation times, or with `bestEffort` FFmpeg's guess for a picture
+ * that has none (left out otherwise, as ffprobe's `pts_time` N/A).
+ */
+export declare function probeKeyframes(path: string, span: KeyframeSpan, bestEffort: boolean, limitMs?: number | undefined | null): Promise<Array<number>>
+
+/** One packet (`-show_packets`): its times in seconds. */
+export interface ProbePacket {
+  stream: number
+  pts?: number
+  dts?: number
+  duration?: number
+  key: boolean
+  discard: boolean
+}
+
+/** Every packet of `select`, in the order they're read. */
+export declare function probePackets(path: string, select: string, limitMs?: number | undefined | null): Promise<Array<ProbePacket>>
+
+/**
+ * Where the last packet of `select` the file holds ends (seconds), null
+ * with none; `from` (seconds) is where a packet-by-packet read starts.
+ */
+export declare function probePacketsEnd(path: string, select: string, from?: number | undefined | null, limitMs?: number | undefined | null): Promise<number | null>
+
+/**
+ * The first picture stream's codec setup (its parameter sets), null when
+ * there's no picture: pieces joined without re-encoding have the same.
+ */
+export declare function probeSetup(path: string): Promise<Buffer | null>
 
 /**
  * `{ ref: { id, rev } }` (a project `projectKeep` kept) or `{ json }`;
@@ -494,6 +605,13 @@ export declare function reexec(exe: string, args: Array<string>, env?: Record<st
  * (`edit_core::remove_time`).
  */
 export declare function removeTime(project: ProjectInput, start: number, end: number): RippleResult
+
+/**
+ * Renders `spec` (a fast effect's JSON: fast_effect.rs) into `out`, an MP4;
+ * `hardware` is the video hardware's encoder and its options (tools.ts
+ * `hardwareH264`), else libx264. `onProgress` hears 0–1.
+ */
+export declare function renderFastEffect(spec: string, out: string, hardware?: string[] | null, onProgress?: ((progress: number) => void) | null): Promise<FastEffectRendered>
 
 /**
  * Renders frames of a project: one picture per frame, or one sheet of

@@ -38,6 +38,7 @@ import { PLAYBACK_ROUTE } from "./cloud_playback.ts";
 import type { ExportExcerpt } from "./native/index.ts";
 import { extension, isFile, join } from "./paths.ts";
 import * as tools from "./tools.ts";
+import * as probing from "./probe.ts";
 import * as trace from "./trace.ts";
 
 /**
@@ -151,13 +152,12 @@ export function cellsOf(project: Project, start: number, end: number, media: Set
  * cloud.
  */
 async function lengthOf(path: string, seconds: number, signal?: AbortSignal): Promise<number | string> {
-  let text = "";
+  let got: number;
   try {
-    text = new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path], { timeoutMs: 60_000, ...(signal ? { signal } : {}) }));
+    got = probing.durationOf(await probing.info(path, { timeoutMs: 60_000, ...(signal ? { signal } : {}) })) ?? Number.NaN;
   } catch (error) {
     return `it can't be read back (${diag.messageOf(error)})`;
   }
-  const got = Number(text.trim());
   if (!Number.isFinite(got) || got <= 0) return "it can't be read back";
   if (got > seconds + 1.5) return `it runs ${got.toFixed(1)} s, not ${seconds.toFixed(1)} s`;
   return got;

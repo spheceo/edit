@@ -239,6 +239,9 @@ pub struct Renderer {
     region_blur_source_pipeline: wgpu::RenderPipeline,
     present_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     present_shader: wgpu::ShaderModule,
+    /// Frames drawn over nothing, their alpha kept (`set_see_through`): the
+    /// final pass that keeps it.
+    see_through: Option<wgpu::RenderPipeline>,
     pipeline_layout: wgpu::PipelineLayout,
     uniforms: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -757,6 +760,7 @@ impl Renderer {
             region_blur_source_pipeline,
             present_pipelines: HashMap::new(),
             present_shader,
+            see_through: None,
             pipeline_layout,
             uniforms,
             sampler,
@@ -1267,7 +1271,12 @@ impl Renderer {
         let mut slots = SlotWriter::default();
         let mut current = 0_usize;
 
-        clear(&mut encoder, &self.accum(current).view);
+        let base = if self.see_through.is_some() {
+            wgpu::Color::TRANSPARENT
+        } else {
+            wgpu::Color::BLACK
+        };
+        clear(&mut encoder, &self.accum(current).view, base);
 
         for layer in &scene.layers {
             match layer {
@@ -1971,7 +1980,10 @@ impl Renderer {
             }
         }
 
-        let present = self.present_pipeline(OUTPUT_FORMAT);
+        let present = match &self.see_through {
+            Some(pipeline) => pipeline.clone(),
+            None => self.present_pipeline(OUTPUT_FORMAT),
+        };
         let group = self.bind(&self.accum(current).view);
         let offset = slots.push(&self.queue, &self.uniforms, &[0; 16]);
         draw(
@@ -2201,6 +2213,37 @@ impl Renderer {
         }
         encoder.copy_buffer_to_buffer(&yuv420.planes, 0, buffer, 0, bytes);
         self.queue.submit([encoder.finish()])
+    }
+
+    /// Frames drawn over nothing rather than black: what no layer covers is
+    /// clear, and the output keeps the composite's alpha, its colour
+    /// premultiplied (an effect rendered with see-through parts,
+    /// edit-engine's fast_effect.rs). For text and solids: an adjustment
+    /// layer works on the frame beneath it, which is then opaque.
+    pub fn set_see_through(&mut self, on: bool) {
+        if !on {
+            self.see_through = None;
+            return;
+        }
+        if self.see_through.is_some() {
+            return;
+        }
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("edit present see-through"),
+                source: wgpu::ShaderSource::Wgsl(
+                    fullscreen_source(include_str!("shaders/present_alpha.wgsl")).into(),
+                ),
+            });
+        self.see_through = Some(make_pipeline(
+            &self.device,
+            &self.pipeline_layout,
+            &shader,
+            OUTPUT_FORMAT,
+            None,
+            "edit present see-through",
+        ));
     }
 
     /// Whether a region's blur draws only its box (the default) or the
@@ -3029,7 +3072,7 @@ impl SlotWriter {
     }
 }
 
-fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, color: wgpu::Color) {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("edit clear"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3037,7 +3080,7 @@ fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                load: wgpu::LoadOp::Clear(color),
                 store: wgpu::StoreOp::Store,
             },
         })],

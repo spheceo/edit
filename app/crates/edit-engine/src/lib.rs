@@ -20,6 +20,7 @@ pub mod export;
 #[cfg(not(target_os = "macos"))]
 pub mod face_model;
 pub mod faces;
+pub mod fast_effect;
 pub mod gpu;
 pub mod log;
 pub mod loudness;
@@ -33,6 +34,7 @@ pub mod pipe_writer;
 pub mod player;
 #[cfg(any(target_os = "macos", test))]
 mod preroll;
+pub mod probe;
 pub mod render;
 pub mod screen_text;
 pub mod seats;

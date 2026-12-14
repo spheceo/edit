@@ -45,9 +45,26 @@ describe("probing", () => {
     expect(Math.abs(sound.duration - 3)).toBeLessThan(0.05);
   });
 
-  test("a missing file rejects with ffprobe's reason", async () => {
+  test("a missing file rejects with its reason", async () => {
     const missing = join(home, "missing.mp4");
     expect(native.probe(missing)).rejects.toThrow(`could not read ${missing}`);
+  });
+
+  test("what ffprobe would say, read without it", async () => {
+    const read = await native.probeInfo(clip);
+    const [video, sound] = read.streams;
+    expect([video?.codec_name, video?.width, video?.height, video?.pix_fmt, video?.r_frame_rate, video?.nb_frames]).toEqual(["h264", 320, 180, "yuv420p", "30/1", "60"]);
+    expect([sound?.codec_name, sound?.sample_rate, sound?.channels]).toEqual(["aac", "48000", 1]);
+    expect(read.format.format_name).toBe("mov,mp4,m4a,3gp,3g2,mj2");
+    expect(Math.abs(Number(read.format.duration) - 2)).toBeLessThan(0.05);
+    expect(await native.probeCountPackets(clip, "v:0")).toBe(60);
+    expect((await native.probePackets(clip, "v")).filter((one) => one.key).length).toBe(1);
+    expect((await native.probeFirstPacket(clip, "v:0"))?.key).toBe(true);
+    expect(Math.abs((await native.probePacketsEnd(clip, "v:0", 1))! - 2)).toBeLessThan(0.001);
+    expect(await native.probeKeyframes(clip, { first: 5 }, false)).toEqual([0]);
+    expect((await native.probeSetup(clip))?.[0]).toBe(1); // avcC's version
+    expect((await native.probeInfo(tone)).streams.map((one) => one.codec_name)).toEqual(["pcm_s16le"]);
+    expect(await native.probeSetup(tone)).toBeNull();
   });
 });
 

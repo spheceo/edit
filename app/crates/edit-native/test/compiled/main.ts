@@ -10,7 +10,6 @@ native.init({
   home,
   cacheDir: `${home}/cache`,
   ffmpeg: "ffmpeg",
-  ffprobe: "ffprobe",
   log: () => {},
 });
 const project = {

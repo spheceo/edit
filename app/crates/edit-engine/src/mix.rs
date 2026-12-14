@@ -2069,11 +2069,15 @@ mod tests {
         }
     }
 
+    /// A folder of the test's own: two tests asking for one name in the same
+    /// millisecond still get two (one removing its folder took the other's).
     fn temp_dir(name: &str) -> PathBuf {
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "edit-mix-{name}-{}-{}",
+            "edit-mix-{name}-{}-{}-{}",
             std::process::id(),
-            crate::util::now_ms()
+            crate::util::now_ms(),
+            MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir

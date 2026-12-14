@@ -101,6 +101,7 @@ import { charCount, debugStr, takeChars, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
 import type { Excerpt, Made, Original, Originals } from "./seams.ts";
 import * as tools from "./tools.ts";
+import * as probing from "./probe.ts";
 import { stableStringify } from "./stable.ts";
 import { serialize, type Transcript } from "./transcribe.ts";
 import { THIS_MACHINE } from "./machine.ts";
@@ -3557,8 +3558,8 @@ const readable = new Map<string, string>();
 
 /**
  * Whether a sound copy's codec is one FFmpeg knows (a codec copied where MOV
- * has no name for it reads as "unknown"): "no" only when FFprobe said so, or
- * said it can't read the file; "unsure" when it didn't run to an answer.
+ * has no name for it reads as "unknown"): "no" only when its read said so, or
+ * said it can't read the file; "unsure" when it didn't come to an answer.
  */
 async function soundReadable(path: string, signal?: AbortSignal): Promise<"yes" | "no" | "unsure"> {
   if (signal?.aborted) return "unsure";
@@ -3571,14 +3572,13 @@ async function soundReadable(path: string, signal?: AbortSignal): Promise<"yes" 
   }
   if (readable.get(path) === stamp) return "yes";
   try {
-    const codec = new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", path], { timeoutMs: 30_000, ...(signal ? { signal } : {}) })).trim();
+    const codec = probing.stream(await probing.info(path, { timeoutMs: 30_000, ...(signal ? { signal } : {}) }), "a:0")?.codec_name ?? "";
     if (codec === "" || codec === "unknown") return "no";
     readable.set(path, stamp);
     return "yes";
   } catch (error) {
-    // FFprobe's own "can't read this" is exit 1; not started, timed out or killed says nothing of the file.
-    const failed = error as { _tag?: unknown; exitCode?: unknown } | null;
-    return failed?._tag === "ProcessFailed" && failed.exitCode === 1 ? "no" : "unsure";
+    // A read that failed is the file's "can't read this"; one out of time or stopped says nothing of the file.
+    return error instanceof probing.ProbeTimedOut || signal?.aborted === true ? "unsure" : "no";
   }
 }
 

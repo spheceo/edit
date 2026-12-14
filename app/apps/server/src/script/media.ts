@@ -11,8 +11,9 @@ import { isFile } from "../paths.ts";
 import * as encoder from "../encoder.ts";
 import * as wake from "../wake.ts";
 import * as gpuCard from "../gpu.ts";
-import { ffmpeg, ffprobe, hardwareDecode, isUrl, protocols, urlArgs, type VideoHardware, videoHardware } from "../tools.ts";
-import { ProgramTimedOut, run } from "./proc.ts";
+import * as probing from "../probe.ts";
+import { ffmpeg, hardwareDecode, isUrl, protocols, urlArgs, type VideoHardware, videoHardware } from "../tools.ts";
+import { ProgramFailed, ProgramTimedOut, run } from "./proc.ts";
 
 /**
  * A case takes all of its footage, however long (Sphe, Nov 18: every recording
@@ -57,27 +58,18 @@ const shown = (path: string): string => (isUrl(path) ? "the footage in the cloud
 /** Read from a link (the cloud's copy), not a file here. */
 export const isRemote = (path: string): boolean => isUrl(path);
 
-export async function streams(path: string): Promise<Streams> {
-  // An AVI read in order whose header gives no length is read again by its index.
-  if (isUrl(path) && isAvi(path)) {
-    const found = await probe(path, false).catch(() => null);
-    if (found !== null && found.durationMs > 0) return found;
-    return probe(path, true);
-  }
-  return probe(path, false);
+/** A read that failed, as a program's failure (its kind decides whether it's tried again): out of time, or what it said. */
+function asProgram(error: unknown): never {
+  if (error instanceof probing.ProbeTimedOut) throw new ProgramTimedOut({ message: error.message });
+  throw new ProgramFailed({ exitCode: 1, message: diag.messageOf(error) });
 }
 
-async function probe(path: string, seeking: boolean): Promise<Streams> {
-  const text = await run(ffprobe(), ["-v", "error", ...input(path, seeking), "-show_entries", "stream=codec_type", "-show_entries", "format=duration", "-of", "json", path], { timeoutMs: 60_000 });
-  let value: { format?: { duration?: string | number }; streams?: { codec_type?: string }[] };
-  try {
-    value = JSON.parse(text) as typeof value;
-  } catch {
-    throw new Error("Could not read this file.");
-  }
-  const duration = Number(value.format?.duration ?? 0);
-  const has = (kind: string) => (value.streams ?? []).some((stream) => stream.codec_type === kind);
-  return { durationMs: Number.isFinite(duration) && duration > 0 ? Math.round(duration * 1000) : 0, video: has("video"), audio: has("audio") };
+/** What `path` holds (an AVI from a link is read in the order it's stored: the engine's probe/ffmpeg.rs `info`). */
+export async function streams(path: string): Promise<Streams> {
+  const value = await probing.info(path, { timeoutMs: 60_000 }).catch(asProgram);
+  const duration = probing.durationOf(value) ?? 0;
+  const has = (kind: string) => value.streams.some((stream) => stream.codec_type === kind);
+  return { durationMs: duration > 0 ? Math.round(duration * 1000) : 0, video: has("video"), audio: has("audio") };
 }
 
 /** Time for ffmpeg to work through footage: an hour, or ten minutes plus half its length, whichever is longer. */
@@ -91,20 +83,11 @@ export const toolTime = (durationMs: number): number => Math.max(600_000 + durat
 
 /** Last packet end in seconds, optionally starting at a seek point near the tail. */
 async function packetEnd(path: string, stream: string, claimedMs: number, fromSeconds?: number): Promise<number> {
-  const interval = fromSeconds === undefined ? [] : ["-read_intervals", `${fromSeconds}%`];
-  let last = 0;
   try {
-    await run(ffprobe(), ["-v", "error", ...interval, "-select_streams", stream, "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path], {
-      timeoutMs: toolTime(claimedMs),
-      onLine: (line) => {
-        const [pts, duration] = line.split(",").map((field) => Number(field.trim()));
-        if (Number.isFinite(pts) && Number.isFinite(duration)) last = Math.max(last, pts! + duration!);
-      },
-    });
+    return Math.max(0, (await probing.packetsEnd(path, stream, fromSeconds ?? null, { timeoutMs: toolTime(claimedMs) })) ?? 0);
   } catch {
     return 0;
   }
-  return last;
 }
 
 /**
@@ -510,11 +493,11 @@ async function makeStretches(part: JoinPart, kind: Encoder, work: string, whole:
   return kept;
 }
 
-/** A picture's decoder setup, hashed; null when unreadable. */
+/** A picture's decoder setup, hashed; null when unreadable (or there's none). */
 async function setupOf(path: string): Promise<string | null> {
   try {
-    const text = (await run(ffprobe(), ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=extradata_hash", "-show_data_hash", "SHA256", "-of", "csv=p=0", path], { timeoutMs: 60_000 })).trim();
-    return text === "" ? null : text;
+    const setup = await probing.setup(path, { timeoutMs: 60_000 });
+    return setup === null || setup.length === 0 ? null : `SHA256:${new Bun.CryptoHasher("sha256").update(setup).digest("hex")}`;
   } catch {
     return null;
   }
@@ -578,7 +561,7 @@ export async function joinLike(parts: JoinPart[], dest: string, like: string, on
 /** The video encoder a file was made with, as ffmpeg tags it. */
 async function encoderOf(path: string): Promise<string | null> {
   try {
-    const text = (await run(ffprobe(), ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream_tags=encoder", "-of", "csv=p=0", path], { timeoutMs: 60_000 })).trim();
+    const text = probing.stream(await probing.info(path, { timeoutMs: 60_000 }), "v:0")?.tags?.encoder ?? "";
     return text === "" ? null : text;
   } catch {
     return null;
@@ -590,10 +573,9 @@ export async function joinOriginal(parts: JoinPart[], dest: string, onPercent: (
   let width = 854;
   let height = 480;
   for (const part of parts.filter((one) => one.streams.video)) {
-    const text = await run(ffprobe(), ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", part.path], { timeoutMs: 30_000 });
-    const value = JSON.parse(text) as { streams?: { width?: number; height?: number }[] };
-    width = Math.max(width, value.streams?.[0]?.width ?? 854);
-    height = Math.max(height, value.streams?.[0]?.height ?? 480);
+    const picture = probing.stream(await probing.info(part.path, { timeoutMs: 30_000 }), "v:0");
+    width = Math.max(width, picture?.width ?? 854);
+    height = Math.max(height, picture?.height ?? 480);
   }
   await joinSized(parts, dest, onPercent, Math.ceil(width / 2) * 2, Math.ceil(height / 2) * 2, "18", signal);
 }
@@ -628,13 +610,11 @@ async function joinSized(parts: JoinPart[], dest: string, onPercent: (percent: n
 /** A file's streams as a copy must match them (codecs, encoder, size, rate, sound); null when unreadable. */
 async function formatOf(path: string): Promise<string | null> {
   try {
-    const text = await run(
-      ffprobe(),
-      ["-v", "error", "-show_entries", "stream=codec_type,codec_name,profile,width,height,pix_fmt,r_frame_rate,sample_rate,channels:stream_tags=encoder", "-of", "csv=p=0", path],
-      { timeoutMs: 60_000 },
-    );
+    const read = await probing.info(path, { timeoutMs: 60_000 });
     // Picture and sound: another track (a recording's chapters, kept as text) isn't copied, so it can't make two files differ.
-    const copied = text.split("\n").filter((line) => /(?:^|,)(?:video|audio)(?:,|$)/.test(line));
+    const copied = read.streams
+      .filter((one) => one.codec_type === "video" || one.codec_type === "audio")
+      .map((one) => [one.codec_name, one.profile, one.codec_type, one.width, one.height, one.pix_fmt, one.sample_rate, one.channels, one.r_frame_rate, one.tags?.encoder].map((value) => value ?? "").join(","));
     return copied.length === 0 ? null : `${copied.join("\n")}\n`;
   } catch {
     return null;

@@ -35,6 +35,7 @@ import { ApiError, json, notFound } from "./http/errors.ts";
 import { serveFile } from "./http/files.ts";
 import type { Router } from "./http/router.ts";
 import { isFile, join } from "./paths.ts";
+import * as probing from "./probe.ts";
 import * as tools from "./tools.ts";
 
 /** One chunk of the render: frames `[start, end)` of the edit, and whether it can be played. */
@@ -126,8 +127,7 @@ async function codecOf(path: string): Promise<string | null> {
   const known = codecs.get(path);
   if (known !== undefined) return known;
   try {
-    const text = new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,profile,level", "-of", "json", path], { timeoutMs: 30_000 }));
-    const stream = (JSON.parse(text) as { streams?: { codec_name?: string; profile?: string; level?: number }[] }).streams?.[0];
+    const stream = probing.stream(await probing.info(path, { timeoutMs: 30_000 }), "v:0");
     if (stream?.codec_name !== "h264" || typeof stream.level !== "number") return null;
     const [profile, constraints] = ({ Baseline: [0x42, 0x00], "Constrained Baseline": [0x42, 0x40], Main: [0x4d, 0x00], High: [0x64, 0x00] } as Record<string, [number, number]>)[stream.profile ?? ""] ?? [0x64, 0x00];
     const hex = (value: number) => value.toString(16).padStart(2, "0");
@@ -280,8 +280,8 @@ function adtsOf(dir: string, sound: string): Promise<Adts> {
   const known = adts.get(path);
   if (known !== undefined && isFile(path)) return known;
   const made = (async (): Promise<Adts> => {
-    const probe = JSON.parse(new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-show_entries", "packet=pts_time", "-read_intervals", "%+#1", "-of", "json", sound], { timeoutMs: 30_000 }))) as { streams?: { sample_rate?: string }[]; packets?: { pts_time?: string }[] };
-    const rate = Number(probe.streams?.[0]?.sample_rate);
+    const [read, firstPacket] = await Promise.all([probing.info(sound, { timeoutMs: 30_000 }), probing.firstPacket(sound, "a:0", { timeoutMs: 30_000 })]);
+    const rate = Number(probing.stream(read, "a:0")?.sample_rate);
     if (!(rate > 0)) throw new Error("the sound has no rate");
     const partial = `${path}.${process.pid}.partial`;
     await tools.run([tools.ffmpeg(), "-v", "error", "-nostdin", "-y", "-i", sound, "-map", "0:a:0", "-c", "copy", "-f", "adts", partial], { timeoutMs: 120_000 });
@@ -296,7 +296,7 @@ function adtsOf(dir: string, sound: string): Promise<Adts> {
       at += length;
     }
     offsets.push(bytes.length);
-    return { path, offsets, first: Number(probe.packets?.[0]?.pts_time ?? 0) || 0, rate };
+    return { path, offsets, first: firstPacket?.pts ?? 0, rate };
   })();
   adts.set(path, made);
   made.catch(() => adts.delete(path));

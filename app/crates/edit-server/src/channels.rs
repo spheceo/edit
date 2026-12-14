@@ -922,7 +922,11 @@ pub async fn convert(app: &Arc<App>, id: &str, channel: &Value) -> ApiResult<Val
 }
 
 /// The channel a Convex row links an edit to, when it says one (403 and 404 read as none).
-async fn linked_channel(app: &App, path: &str, args: Value) -> ApiResult<Option<String>> {
+pub(crate) async fn linked_channel(
+    app: &App,
+    path: &str,
+    args: Value,
+) -> ApiResult<Option<String>> {
     match app.cloud.query(path, &args).await {
         Ok(row) => Ok(row
             .get("summary")
@@ -934,7 +938,7 @@ async fn linked_channel(app: &App, path: &str, args: Value) -> ApiResult<Option<
 }
 
 /// An explicit choice or an existing link names the destination; a video's kind alone cannot.
-async fn destination(
+pub(crate) async fn destination(
     app: &App,
     choice: Option<&Value>,
     linked: Option<&str>,

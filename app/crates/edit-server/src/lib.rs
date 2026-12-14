@@ -85,10 +85,12 @@ pub mod playback;
 pub mod playback_stream;
 pub mod problem_reports;
 pub mod process;
+pub mod project_script;
 pub mod ranges;
 pub mod relay;
 pub mod remote_actions;
 pub mod render;
+pub mod research;
 pub mod research_cloud;
 pub mod reviews;
 pub mod routes;
@@ -112,6 +114,7 @@ pub mod voice;
 pub mod voices;
 pub mod waits;
 pub mod window;
+pub mod writer;
 pub mod wyhash;
 pub mod youtube_auth;
 
@@ -186,6 +189,12 @@ pub struct App {
     /// Slice 6a-3: the small questions asked of Claude (a stand-in in tests), and pyannote's voices.
     pub asks: ask_claude::Asks,
     pub voicing: voices::Voicing,
+    /// Slice 7a: Script mode's scripts, their cloud sync and locks, jobs, storage rounds and imports.
+    pub writer: writer::Writer,
+    /// Slice 7a: a project's script import (its job table, the Doc pulled again, the narration hold).
+    pub project_scripts: project_script::ProjectScripts,
+    /// Slice 7a: a project's image research (one collection at a time per project).
+    pub research: research::Research,
 }
 
 impl App {
@@ -202,6 +211,7 @@ impl App {
         let machine = config::machine_name().unwrap_or_else(|| "this computer".to_owned());
         let allowed = config::allowed_hosts(config.host.as_deref(), Some(&machine));
         let (accounts, relay, cloud) = accounts::open(&home, &store);
+        let cloud_projects = Arc::new(cloud_projects::CloudProjects::open(&home, &machine));
         Ok(Arc::new(Self {
             accounts,
             relay,
@@ -211,7 +221,10 @@ impl App {
             library: library::Library::default(),
             cleans: clean::Cleans::default(),
             effects: effects::Effects::new(&home),
-            cloud_projects: Arc::new(cloud_projects::CloudProjects::open(&home, &machine)),
+            writer: writer::Writer::new(Arc::clone(&cloud_projects)),
+            project_scripts: project_script::ProjectScripts::default(),
+            research: research::Research::default(),
+            cloud_projects,
             cloud_media: cloud_media::CloudMedia::new(),
             blocks: Arc::new(cloud_blocks::Blocks::new(&store.cache_dir())),
             archive: archive::Archive::default(),
@@ -275,6 +288,7 @@ impl Server {
         self.app.machines.close_all();
         log_ship::finish(&self.app).await;
         cloud_projects::shutdown(&self.app).await;
+        writer::shutdown(&self.app).await;
         self.app.cloud_projects.stop();
         playback::stop(&self.app);
         self.app.exports.stop_all();
@@ -347,6 +361,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     clean::follow(&app);
     cloud_projects::start(&app);
     research_cloud::start(&app);
+    writer::start(&app);
     effect_cloud::start(&app);
     // A trial server (`EDIT_TRIALS=1`) follows no archives and folds no old copies.
     if std::env::var("EDIT_TRIALS").as_deref() != Ok("1") {

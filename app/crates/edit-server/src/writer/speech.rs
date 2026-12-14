@@ -1,0 +1,248 @@
+//! A script's words (mac_speech.ts, transcription.ts's first hearing): heard on this Mac, free, by Apple's
+//! SpeechTranscriber through `edit-speech` (macOS 26 or later; beside this binary, or in the app's Resources), and by
+//! Scribe through Edit's relay (transcribe.rs) where it can't be. Apple's transcript is transcribe.rs's,
+//! `model: "apple-speech"`, no speakers. One hearing at a time: Apple's recogniser is one process for the whole Mac.
+//!
+//! The helper is `[edit-speech, file, "--ffmpeg", ffmpeg]`: progress on stderr as `speech: …` lines, and
+//! `{words: [{text, start, end}], language?, ms?, seconds?}` on stdout. A helper that says nothing for five minutes,
+//! or runs past twice the audio's length (at least ten minutes), is stopped and Scribe hears the file instead.
+
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use serde_json::Value;
+
+use crate::files::write_atomic;
+use crate::transcribe::{Transcript, Word};
+use crate::{diag, App};
+
+/// Where a hearing is, as the helper says it ("speech: …").
+pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub const MODEL: &str = "apple-speech";
+const QUIET: Duration = Duration::from_secs(5 * 60);
+const LEAST: Duration = Duration::from_secs(10 * 60);
+
+/// The helper in place of the one found beside this binary (tests: a script; `Some(None)`: none, on any system).
+static HELPER: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+/// One hearing at a time.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Sets the helper (tests).
+pub fn use_helper(path: Option<PathBuf>) {
+    *HELPER.lock() = Some(path);
+}
+
+fn darwin_26() -> bool {
+    cfg!(target_os = "macos")
+        && crate::process::output_of(&["uname", "-r"], Duration::from_secs(5))
+            .and_then(|release| {
+                release
+                    .split('.')
+                    .next()
+                    .and_then(|major| major.trim().parse::<u32>().ok())
+            })
+            .is_some_and(|major| major >= 25)
+}
+
+/// The helper's path, when this Mac hears on device.
+pub fn helper() -> Option<PathBuf> {
+    if let Some(given) = HELPER.lock().clone() {
+        return given;
+    }
+    if !darwin_26() {
+        return None;
+    }
+    let beside = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let dir = beside.parent()?;
+    [
+        dir.join("edit-speech"),
+        dir.join("../Resources/edit-speech"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+}
+
+/// Hears `file` with Apple's recogniser and writes its transcript to `target`; the helper's reason when it can't.
+pub async fn hear(
+    file: &Path,
+    target: &Path,
+    length_ms: f64,
+    on_progress: Option<Progress>,
+) -> Result<Transcript, String> {
+    let path = helper().ok_or("on-device speech needs macOS 26 or later and edit-speech")?;
+    let _turn = TURN.lock().await;
+    let (file, target) = (file.to_path_buf(), target.to_path_buf());
+    tokio::task::spawn_blocking(move || run(&path, &file, &target, length_ms, on_progress))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn run(
+    path: &Path,
+    file: &Path,
+    target: &Path,
+    length_ms: f64,
+    on_progress: Option<Progress>,
+) -> Result<Transcript, String> {
+    let argv = vec![
+        path.to_string_lossy().into_owned(),
+        file.to_string_lossy().into_owned(),
+        "--ffmpeg".to_owned(),
+        crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
+    ];
+    let mut command = crate::process::Group::command(&argv).map_err(|error| error.to_string())?;
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child =
+        crate::process::Group::spawn(command).map_err(|error| format!("edit-speech: {error}"))?;
+    let stdout = child.child().stdout.take();
+    let stderr = child.child().stderr.take();
+    let said_at = Arc::new(Mutex::new(Instant::now()));
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reader = {
+        let (said_at, lines) = (Arc::clone(&said_at), Arc::clone(&lines));
+        std::thread::spawn(move || {
+            let Some(stderr) = stderr else {
+                return;
+            };
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let line = line.trim().to_owned();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(progress) = line.strip_prefix("speech: ") {
+                    *said_at.lock() = Instant::now();
+                    if let Some(report) = &on_progress {
+                        report(progress);
+                    }
+                }
+                lines.lock().push(line);
+            }
+        })
+    };
+    let output = std::thread::spawn(move || {
+        let mut out = String::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_string(&mut out);
+        }
+        out
+    });
+    let cap = if length_ms > 0.0 {
+        LEAST.max(Duration::from_millis((length_ms * 2.0) as u64))
+    } else {
+        Duration::MAX
+    };
+    let began = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if said_at.lock().elapsed() >= QUIET {
+                    child.kill();
+                    return Err("Apple's recogniser said nothing for 5 minutes".to_owned());
+                }
+                if began.elapsed() >= cap {
+                    child.kill();
+                    return Err(format!(
+                        "Apple's recogniser took more than {} minutes",
+                        cap.as_secs() / 60
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    let out = output.join().unwrap_or_default();
+    let _ = reader.join();
+    if !status.success() {
+        let said = lines.lock().clone();
+        let reason = said
+            .iter()
+            .rev()
+            .find(|line| !line.starts_with("speech: "))
+            .or_else(|| said.last())
+            .cloned();
+        return Err(
+            reason.unwrap_or_else(|| format!("edit-speech exited {}", status.code().unwrap_or(-1)))
+        );
+    }
+    let heard: Value = serde_json::from_str(&out).map_err(|_| {
+        format!(
+            "edit-speech's answer wasn't JSON: {}",
+            out.chars().take(200).collect::<String>()
+        )
+    })?;
+    let words: Vec<Word> = heard
+        .get("words")
+        .and_then(Value::as_array)
+        .ok_or("edit-speech's answer had no words")?
+        .iter()
+        .filter_map(|word| {
+            let text = word.get("text")?.as_str().filter(|text| !text.is_empty())?;
+            let start = word.get("start")?.as_f64().filter(|at| at.is_finite())?;
+            let end = word.get("end")?.as_f64().filter(|at| at.is_finite())?;
+            Some(Word::new(text, start, end.max(start)))
+        })
+        .collect();
+    let transcript = Transcript {
+        model: MODEL.to_owned(),
+        language: Some(
+            heard
+                .get("language")
+                .and_then(Value::as_str)
+                .unwrap_or("en-US")
+                .to_owned(),
+        ),
+        words,
+        ..Transcript::default()
+    };
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    write_atomic(target, transcript.serialize().as_bytes()).map_err(|error| error.to_string())?;
+    diag::info(
+        "speech",
+        &format!(
+            "{}: {} words in {:.1} s",
+            file.display(),
+            transcript.words.len(),
+            heard.get("ms").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0
+        ),
+    );
+    Ok(transcript)
+}
+
+/// A file's words: Apple's where this Mac hears on device, else Scribe's; kept at `target`.
+pub async fn transcribe(
+    app: &App,
+    file: &Path,
+    target: &Path,
+    length_ms: f64,
+    on_progress: Option<Progress>,
+) -> Result<Transcript, String> {
+    if helper().is_some() {
+        match hear(file, target, length_ms, on_progress).await {
+            Ok(transcript) => return Ok(transcript),
+            Err(error) => diag::warn(
+                "speech",
+                &format!(
+                    "{}: Apple's recogniser couldn't hear it ({error}), so Scribe does",
+                    file.display()
+                ),
+            ),
+        }
+    }
+    crate::transcribe::transcribe_file(app, &file.to_string_lossy(), target, &[], false)
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    Transcript::read(target).ok_or_else(|| "Scribe's transcript couldn't be read.".to_owned())
+}

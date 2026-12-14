@@ -1,0 +1,786 @@
+//! An Edit project's script (script_tools.ts's script routes, script.ts's job table and layout checks,
+//! script_pull.ts and narration_hold.ts): a Doc (or pasted script, or compilation) read by `writer::preview`,
+//! attached to the project as `project.script = {source, blocks}`, then imported: its footage brought in and the
+//! edit laid out. The import itself (downloads, excerpts, transcripts, the layout, the voice-over) runs as the
+//! project's job through `set_runner`; one isn't set until that pipeline is ported here, and a job started without
+//! it ends `failed`, saying so (the routes, the job table and the checks around it are all here already).
+//!
+//! The script Doc read again (`changes`, `pull`): its blocks paired with the script's in order (the longest run of
+//! matches), and what changed said: ranges, narration, blocks added and removed. `pull` with `apply` takes the
+//! changed ranges into the script (their clips cut again by the runner's realign once it's here).
+//!
+//! A narration hold (`<home>/narration-holds.json`): while it's on, Edit doesn't pay to voice the project's
+//! narration; a channel's `narration-approval` add-on holds every project it hasn't been told yes for.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use edit_core::{Project, ScriptBlock};
+use parking_lot::Mutex;
+use serde_json::{json, Map, Value};
+
+use crate::files::{now_ms, write_atomic};
+use crate::writer::preview::{self, Parsed};
+use crate::{diag, App};
+
+/// The note a range gone without carries (it couldn't be downloaded): it holds its place as a black card.
+pub const GONE_WITHOUT_NOTE: &str = "Gone without (it couldn't be downloaded): ";
+/// A case insertion still to be laid out (case_insertion.ts).
+const PENDING_CASE: &str = "edit:pending-case:v1 ";
+/// The Doc is read at most this often per project for the editor's bar.
+const CHECK_MS: u64 = 60_000;
+
+type Run = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub type Runner = Arc<dyn Fn(Arc<App>, String, bool) -> Run + Send + Sync>;
+
+/// Every project's script import on this server.
+/// A script Doc as last read: when, its id, its blocks.
+type Checked = (u64, String, Vec<ScriptBlock>);
+
+#[derive(Default)]
+pub struct ProjectScripts {
+    jobs: Mutex<HashMap<String, Value>>,
+    working: Mutex<HashSet<String>>,
+    runner: Mutex<Option<Runner>>,
+    checked: Mutex<HashMap<String, Checked>>,
+}
+
+impl ProjectScripts {
+    /// Project `id`'s import, as the page shows it (`null` when there's none).
+    pub fn get(&self, id: &str) -> Option<Value> {
+        self.jobs.lock().get(id).cloned()
+    }
+
+    /// Changes project `id`'s job.
+    pub fn set(&self, id: &str, job: Value) {
+        self.jobs.lock().insert(id.to_owned(), job);
+    }
+
+    /// Whether project `id`'s import works in this process now.
+    pub fn working(&self, id: &str) -> bool {
+        self.working.lock().contains(id)
+    }
+
+    /// The import pipeline: given the app, the project and whether it's a Re-cut.
+    pub fn set_runner(
+        &self,
+        runner: impl Fn(Arc<App>, String, bool) -> Run + Send + Sync + 'static,
+    ) {
+        *self.runner.lock() = Some(Arc::new(runner));
+    }
+}
+
+fn is_some_clip(project: &Project, id: Option<&String>) -> bool {
+    id.is_some_and(|id| project.clip(id).is_some())
+}
+
+/// Whether a block was ever put on the timeline (since removed counts: on purpose).
+pub fn placed(project: &Project, block: &ScriptBlock) -> bool {
+    match block {
+        ScriptBlock::Footage { clip, .. } => clip.is_some(),
+        ScriptBlock::Narration {
+            clip, voiceover, ..
+        } => clip.is_some() || is_some_clip(project, voiceover.as_ref()),
+    }
+}
+
+/// Whether the import already laid the script out: any block placed.
+pub fn laid_out(project: &Project) -> bool {
+    project
+        .script
+        .as_ref()
+        .is_some_and(|script| script.blocks.iter().any(|block| placed(project, block)))
+}
+
+/// A range the import went on without.
+pub fn gone_without(block: &ScriptBlock) -> bool {
+    matches!(block, ScriptBlock::Footage { notes, .. } if notes.iter().any(|note| note.starts_with(GONE_WITHOUT_NOTE)))
+}
+
+/// A case insertion waiting to be laid out.
+pub fn pending_case(project: &Project) -> bool {
+    project.script.as_ref().is_some_and(|script| {
+        script.blocks.iter().any(|block| match block {
+            ScriptBlock::Footage { notes, .. } | ScriptBlock::Narration { notes, .. } => {
+                notes.iter().any(|note| note.starts_with(PENDING_CASE))
+            }
+        })
+    })
+}
+
+/// Footage files the script needs that aren't media in the project yet, in script order.
+pub fn missing_files(project: &Project) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for block in project.script.iter().flat_map(|script| &script.blocks) {
+        let ScriptBlock::Footage { file, media, .. } = block else {
+            continue;
+        };
+        if media
+            .as_ref()
+            .is_some_and(|media| project.media(media).is_some())
+            || gone_without(block)
+        {
+            continue;
+        }
+        if !out.contains(file) {
+            out.push(file.clone());
+        }
+    }
+    out
+}
+
+/// Whether the script still has footage to fetch or blocks to place.
+pub fn unfinished(project: &Project) -> bool {
+    let Some(script) = project.script.as_ref() else {
+        return false;
+    };
+    if pending_case(project) {
+        return true;
+    }
+    if laid_out(project) {
+        return false;
+    }
+    !missing_files(project).is_empty() || script.blocks.iter().any(|block| !placed(project, block))
+}
+
+/// The script read in, as the project's.
+pub fn attach(project: &mut Project, source: &str, parsed: Parsed) {
+    project.script = Some(edit_core::Script {
+        source: Some(source.to_owned()),
+        blocks: parsed.blocks,
+    });
+}
+
+/// Starts project `id`'s import (or carries it on), unless it works here already.
+pub fn start(app: &Arc<App>, id: &str, recut: bool) {
+    let scripts = &app.project_scripts;
+    if !scripts.working.lock().insert(id.to_owned()) {
+        return;
+    }
+    let files: Vec<Value> = app
+        .store
+        .get(id)
+        .map(|live| missing_files(&live.project))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|file| json!({"file": file, "bytes": 0, "state": "queued"}))
+        .collect();
+    scripts.set(
+        id,
+        json!({"state": "downloading", "files": files, "moved_ms": now_ms()}),
+    );
+    let runner = scripts.runner.lock().clone();
+    let (app, id) = (Arc::clone(app), id.to_owned());
+    tokio::spawn(async move {
+        match runner {
+            Some(run) => run(Arc::clone(&app), id.clone(), recut).await,
+            None => {
+                diag::warn(
+                    "script",
+                    &format!("{id}: a script's import can't run on this server yet"),
+                );
+                app.project_scripts.set(
+                    &id,
+                    json!({"state": "failed", "error": "Importing a script's footage isn't on this version of Edit's server yet.", "files": []}),
+                );
+            }
+        }
+        app.project_scripts.working.lock().remove(&id);
+    });
+}
+
+fn update_script(
+    app: &App,
+    id: &str,
+    edit: impl FnOnce(&mut Project) -> Result<(), String>,
+) -> Result<(), String> {
+    app.store.update(id, "script", edit).map(|_| ())
+}
+
+/// The import isn't laid out yet and has `file` in its script.
+fn waiting_for(app: &App, id: &str, file: &str) -> Result<Arc<Project>, String> {
+    let live = app.store.get(id).ok_or("no such project")?;
+    if app.project_scripts.working(id) {
+        return Err("The import is still working: wait for it to finish first.".to_owned());
+    }
+    if laid_out(&live.project) {
+        return Err("This edit is already laid out: add footage to it with insert_compilation_case, or import it as media.".to_owned());
+    }
+    let has = live
+        .project
+        .script
+        .iter()
+        .flat_map(|script| &script.blocks)
+        .any(|block| matches!(block, ScriptBlock::Footage { file: own, .. } if own == file));
+    if !has {
+        return Err(format!("The script has no footage file {file}."));
+    }
+    Ok(live.project)
+}
+
+/// Gives footage file `file` another link (the script's times stay), then carries on the import.
+pub fn replace_footage(app: &Arc<App>, id: &str, file: &str, url: &str) -> Result<(), String> {
+    waiting_for(app, id, file)?;
+    let url = url.trim();
+    let replacement = preview::footage_file(url).ok_or(
+        "Give a link to one video: a Google Drive file or a YouTube video (not a folder or a Doc).",
+    )?;
+    update_script(app, id, |project| {
+        for block in project
+            .script
+            .iter_mut()
+            .flat_map(|script| &mut script.blocks)
+        {
+            if let ScriptBlock::Footage {
+                file: own,
+                url: link,
+                notes,
+                ..
+            } = block
+            {
+                if own == file {
+                    own.clone_from(&replacement);
+                    *link = url.to_owned();
+                    notes.push(format!("Replaced: {file}"));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    start(app, id, false);
+    Ok(())
+}
+
+/// Goes on without footage file `file` ("*": every file that failed): its ranges hold their place as black cards.
+pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> {
+    let job = app.project_scripts.get(id);
+    let files: Vec<String> = if file == "*" {
+        job.as_ref()
+            .and_then(|job| job.get("files"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|one| one.get("state") == Some(&json!("failed")))
+            .filter_map(|one| one.get("file").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    } else {
+        vec![file.to_owned()]
+    };
+    let Some(first) = files.first() else {
+        return Err("Nothing is waiting to be skipped.".to_owned());
+    };
+    if file != "*" {
+        let named = job
+            .as_ref()
+            .and_then(|job| job.get("files"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|one| one.get("file").and_then(Value::as_str) == Some(file));
+        if named.is_some_and(|one| one.get("state") != Some(&json!("failed"))) {
+            return Err("Edit is still bringing this in by itself: it comes in once the connection is back.".to_owned());
+        }
+    }
+    let project = waiting_for(app, id, first)?;
+    let others = project
+        .script
+        .iter()
+        .flat_map(|script| &script.blocks)
+        .any(|block| {
+            matches!(block, ScriptBlock::Footage { file: own, .. } if !files.contains(own))
+                && !gone_without(block)
+        });
+    if !others {
+        return Err(
+            "That's the only footage in the script: give another link for it instead.".to_owned(),
+        );
+    }
+    let name_of = |one: &str| -> String {
+        job.as_ref()
+            .and_then(|job| job.get("files"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|entry| entry.get("file").and_then(Value::as_str) == Some(one))
+            .and_then(|entry| entry.get("name").and_then(Value::as_str))
+            .map_or_else(|| one.to_owned(), str::to_owned)
+    };
+    update_script(app, id, |edited| {
+        for block in edited
+            .script
+            .iter_mut()
+            .flat_map(|script| &mut script.blocks)
+        {
+            let skip = matches!(block, ScriptBlock::Footage { file: own, .. } if files.contains(own))
+                && !gone_without(block);
+            if let (
+                true,
+                ScriptBlock::Footage {
+                    file: own, notes, ..
+                },
+            ) = (skip, block)
+            {
+                notes.push(format!("{GONE_WITHOUT_NOTE}{}", name_of(own)));
+            }
+        }
+        Ok(())
+    })?;
+    diag::info(
+        "script",
+        &format!(
+            "{}: going on without {}, as asked",
+            project.name,
+            files.join(", ")
+        ),
+    );
+    start(app, id, false);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The narration hold.
+
+fn holds_file(home: &Path) -> PathBuf {
+    home.join("narration-holds.json")
+}
+
+fn read_holds(home: &Path) -> Map<String, Value> {
+    std::fs::read_to_string(holds_file(home))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| match value {
+            Value::Object(holds) => Some(holds),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn write_holds(home: &Path, holds: &Map<String, Value>) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&Value::Object(holds.clone()))
+        .map_err(|error| error.to_string())?;
+    write_atomic(&holds_file(home), text.as_bytes()).map_err(|error| error.to_string())
+}
+
+/// Project `project`'s hold while it's on.
+pub fn hold_of(home: &Path, project: &str) -> Option<Value> {
+    read_holds(home)
+        .get(project)
+        .filter(|found| {
+            found.get("since_ms").is_some_and(Value::is_number)
+                && found.get("approved_ms").is_none()
+        })
+        .cloned()
+}
+
+/// Whether project `project`'s narration is held.
+pub fn held(home: &Path, project: &str) -> bool {
+    hold_of(home, project).is_some()
+}
+
+/// Holds the project's narration (again, after a yes).
+pub fn hold(home: &Path, project: &str) -> Result<(), String> {
+    let mut holds = read_holds(home);
+    if holds
+        .get(project)
+        .is_none_or(|found| found.get("approved_ms").is_some())
+    {
+        holds.insert(project.to_owned(), json!({"since_ms": now_ms()}));
+    }
+    write_holds(home, &holds)
+}
+
+/// The person's yes: the hold ends and stays ended for this project.
+pub fn approve(home: &Path, project: &str) -> Result<(), String> {
+    let mut holds = read_holds(home);
+    let since = holds
+        .get(project)
+        .and_then(|found| found.get("since_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(now_ms);
+    holds.insert(
+        project.to_owned(),
+        json!({"since_ms": since, "approved_ms": now_ms()}),
+    );
+    write_holds(home, &holds)
+}
+
+/// The project's hold, its channel's `narration-approval` add-on counted (a project it never approved is held).
+pub fn held_for(home: &Path, project: &Project) -> Option<Value> {
+    if let Some(own) = hold_of(home, &project.id) {
+        return Some(own);
+    }
+    if !crate::addons::has(project, "narration-approval")
+        || read_holds(home).contains_key(&project.id)
+    {
+        return None;
+    }
+    hold(home, &project.id).ok()?;
+    hold_of(home, &project.id)
+}
+
+// ---------------------------------------------------------------------------
+// The Doc read again (script_pull.ts).
+
+fn plain(label: &str) -> String {
+    label.replace('‑', "-").split_whitespace().collect()
+}
+
+fn words(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|char: char| !(char.is_alphanumeric() || char == '\''))
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a Doc block is the script block, changed or not.
+fn same(was: &ScriptBlock, now: &ScriptBlock) -> bool {
+    match (was, now) {
+        (
+            ScriptBlock::Footage {
+                file: a,
+                label: la,
+                start: sa,
+                end: ea,
+                ..
+            },
+            ScriptBlock::Footage {
+                file: b,
+                label: lb,
+                start: sb,
+                end: eb,
+                ..
+            },
+        ) => a == b && (plain(la) == plain(lb) || (sa < eb && sb < ea)),
+        (ScriptBlock::Narration { text: a, .. }, ScriptBlock::Narration { text: b, .. }) => {
+            if a.trim() == b.trim() {
+                return true;
+            }
+            let (a, b) = (words(a), words(b));
+            let shared = a.iter().filter(|word| b.contains(*word)).count();
+            #[allow(clippy::cast_precision_loss)]
+            let share = shared as f64 / a.len().max(b.len()).max(1) as f64;
+            share >= 0.5
+        }
+        _ => false,
+    }
+}
+
+/// The script's blocks paired with the Doc's, in order (the longest run of matches): (script index, Doc index).
+pub fn pair(was: &[ScriptBlock], now: &[ScriptBlock]) -> Vec<(usize, usize)> {
+    let width = now.len() + 1;
+    let mut longest = vec![0_usize; (was.len() + 1) * width];
+    let at = |i: usize, j: usize| i * width + j;
+    for i in (0..was.len()).rev() {
+        for j in (0..now.len()).rev() {
+            let value = match (was.get(i), now.get(j)) {
+                (Some(a), Some(b)) if same(a, b) => {
+                    longest.get(at(i + 1, j + 1)).copied().unwrap_or(0) + 1
+                }
+                _ => longest
+                    .get(at(i + 1, j))
+                    .copied()
+                    .unwrap_or(0)
+                    .max(longest.get(at(i, j + 1)).copied().unwrap_or(0)),
+            };
+            if let Some(cell) = longest.get_mut(at(i, j)) {
+                *cell = value;
+            }
+        }
+    }
+    let cell = |i: usize, j: usize| longest.get(at(i, j)).copied().unwrap_or(0);
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < was.len() && j < now.len() {
+        let matched = match (was.get(i), now.get(j)) {
+            (Some(a), Some(b)) => same(a, b) && cell(i, j) == cell(i + 1, j + 1) + 1,
+            _ => false,
+        };
+        if matched {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if cell(i + 1, j) >= cell(i, j + 1) {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
+fn whole(label: &str) -> bool {
+    preview::reused_label(label) || label == preview::WHOLE_SOURCE
+}
+
+fn range_changed(was: &ScriptBlock, now: &ScriptBlock) -> bool {
+    match (was, now) {
+        (
+            ScriptBlock::Footage {
+                label,
+                start: sa,
+                end: ea,
+                words: wa,
+                ..
+            },
+            ScriptBlock::Footage {
+                start: sb,
+                end: eb,
+                words: wb,
+                ..
+            },
+        ) => !whole(label) && (sa != sb || ea != eb || wa != wb),
+        _ => false,
+    }
+}
+
+fn named(block: &ScriptBlock) -> String {
+    match block {
+        ScriptBlock::Footage { label, .. } => format!("footage {label}"),
+        ScriptBlock::Narration { text, .. } => {
+            let head: String = text.chars().take(80).collect();
+            let more = if text.chars().count() > 80 { "…" } else { "" };
+            format!("\"{head}{more}\"")
+        }
+    }
+}
+
+fn clip_of(block: &ScriptBlock) -> Value {
+    match block {
+        ScriptBlock::Footage { clip, .. } | ScriptBlock::Narration { clip, .. } => json!(clip),
+    }
+}
+
+fn clock(seconds: f64) -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let whole = seconds.max(0.0).floor() as u64;
+    let (h, m, s) = (whole / 3600, (whole % 3600) / 60, whole % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Why a range's footage can't play all of start–end (what was downloaded covers less), or `None`.
+fn beyond(project: &Project, block: &ScriptBlock, start: f64, end: f64) -> Option<String> {
+    let ScriptBlock::Footage {
+        media, media_start, ..
+    } = block
+    else {
+        return None;
+    };
+    let media = project.media(media.as_deref()?)?;
+    let from = media_start.unwrap_or(0.0);
+    let to = from + media.duration;
+    if start >= from - 0.05 && end <= to + 0.05 {
+        return None;
+    }
+    Some(format!(
+        "the footage downloaded covers {}-{} of the file: the rest needs downloading",
+        clock(from),
+        clock(to)
+    ))
+}
+
+/// What changed between the script and the Doc as it is now.
+pub fn compare(project: &Project, now: &[ScriptBlock]) -> Value {
+    let was: &[ScriptBlock] = project.script.as_ref().map_or(&[], |script| &script.blocks);
+    let doc = project
+        .script
+        .as_ref()
+        .and_then(|script| script.source.clone())
+        .unwrap_or_default();
+    let pairs = pair(was, now);
+    let paired: HashSet<usize> = pairs.iter().map(|(i, _)| *i).collect();
+    let taken: HashSet<usize> = pairs.iter().map(|(_, j)| *j).collect();
+    let (mut ranges, mut narration, mut added, mut removed) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, j) in &pairs {
+        let (Some(a), Some(b)) = (was.get(*i), now.get(*j)) else {
+            continue;
+        };
+        if let (
+            ScriptBlock::Footage {
+                label: was_label, ..
+            },
+            ScriptBlock::Footage {
+                label,
+                start,
+                end,
+                words,
+                ..
+            },
+        ) = (a, b)
+        {
+            if range_changed(a, b) {
+                let mut range =
+                    json!({"clip": clip_of(a), "was": was_label, "now": label, "words": words});
+                if let Some(past) = beyond(project, a, *start, *end) {
+                    crate::writer::store::object(&mut range)
+                        .insert("beyond".to_owned(), json!(past));
+                }
+                ranges.push(range);
+            }
+        }
+        if let (
+            ScriptBlock::Narration { text: was_text, .. },
+            ScriptBlock::Narration { text, .. },
+        ) = (a, b)
+        {
+            if was_text.trim() != text.trim() {
+                narration.push(json!({"clip": clip_of(a), "was": was_text, "now": text}));
+            }
+        }
+    }
+    for (i, block) in was.iter().enumerate() {
+        if !paired.contains(&i) {
+            removed.push(json!({"clip": clip_of(block), "block": named(block)}));
+        }
+    }
+    for (j, block) in now.iter().enumerate() {
+        if taken.contains(&j) {
+            continue;
+        }
+        let before = pairs
+            .iter()
+            .rev()
+            .find(|(_, k)| *k < j)
+            .and_then(|(i, _)| was.get(*i))
+            .map(named);
+        added.push(json!({"after": before, "block": named(block)}));
+    }
+    json!({"doc": doc, "ranges": ranges, "narration": narration, "added": added, "removed": removed})
+}
+
+/// The Doc's blocks as they are now.
+async fn read_doc(app: &App, doc: &str) -> Result<Vec<ScriptBlock>, String> {
+    let (html, title) = preview::fetch_doc(app, doc).await?;
+    let parsed = preview::join_cases(
+        app,
+        preview::parse(&html),
+        HashSet::from([doc.to_owned()]),
+        0,
+    )
+    .await?;
+    if !parsed
+        .blocks
+        .iter()
+        .any(|block| matches!(block, ScriptBlock::Footage { .. }))
+    {
+        let title = if title.is_empty() {
+            "The Doc".to_owned()
+        } else {
+            title
+        };
+        return Err(format!("{title} has no linked footage ranges now."));
+    }
+    Ok(parsed.blocks)
+}
+
+/// What the editor's bar shows: the Doc read at most once a minute; an edit not made from a Doc has nothing.
+pub async fn changes(app: &App, id: &str) -> Result<Value, String> {
+    let live = app.store.get(id).ok_or("no such project")?;
+    let source = live
+        .project
+        .script
+        .as_ref()
+        .and_then(|script| script.source.clone())
+        .unwrap_or_default();
+    let Some(doc) = preview::doc_id(&source) else {
+        return Ok(json!({"doc": "", "ranges": [], "narration": [], "added": [], "removed": []}));
+    };
+    let kept = app.project_scripts.checked.lock().get(id).cloned();
+    let blocks = match kept {
+        Some((at, kept_doc, blocks))
+            if kept_doc == doc && now_ms().saturating_sub(at) <= CHECK_MS =>
+        {
+            blocks
+        }
+        _ => {
+            let blocks = read_doc(app, &doc).await?;
+            app.project_scripts
+                .checked
+                .lock()
+                .insert(id.to_owned(), (now_ms(), doc, blocks.clone()));
+            blocks
+        }
+    };
+    Ok(compare(&live.project, &blocks))
+}
+
+/// Reads the project's script Doc again and compares it; `apply` takes the changed ranges into the script.
+pub async fn pull(app: &App, id: &str, apply: bool) -> Result<Value, String> {
+    let live = app.store.get(id).ok_or("no such project")?;
+    let source = live
+        .project
+        .script
+        .as_ref()
+        .and_then(|script| script.source.clone())
+        .unwrap_or_default();
+    let doc = preview::doc_id(&source)
+        .ok_or("This edit wasn't made from a script Doc, so there's nothing to pull.")?;
+    let now = read_doc(app, &doc).await?;
+    app.project_scripts
+        .checked
+        .lock()
+        .insert(id.to_owned(), (now_ms(), doc, now.clone()));
+    if !apply {
+        return Ok(compare(&live.project, &now));
+    }
+    let (_, report) = app.store.update(id, "agent", |project| {
+        let report = compare(project, &now);
+        let was: Vec<ScriptBlock> = project
+            .script
+            .as_ref()
+            .map(|script| script.blocks.clone())
+            .unwrap_or_default();
+        let pairs = pair(&was, &now);
+        if let Some(script) = project.script.as_mut() {
+            for (i, j) in pairs {
+                let (Some(old), Some(new)) = (was.get(i), now.get(j)) else {
+                    continue;
+                };
+                if !range_changed(old, new) {
+                    continue;
+                }
+                let (
+                    Some(ScriptBlock::Footage {
+                        url,
+                        label,
+                        start,
+                        end,
+                        notes,
+                        words,
+                        cut,
+                        ..
+                    }),
+                    ScriptBlock::Footage {
+                        url: new_url,
+                        label: new_label,
+                        start: new_start,
+                        end: new_end,
+                        notes: new_notes,
+                        words: new_words,
+                        ..
+                    },
+                ) = (script.blocks.get_mut(i), new)
+                else {
+                    continue;
+                };
+                url.clone_from(new_url);
+                label.clone_from(new_label);
+                *start = *new_start;
+                *end = *new_end;
+                notes.clone_from(new_notes);
+                words.clone_from(new_words);
+                *cut = None;
+            }
+        }
+        Ok(report)
+    })?;
+    Ok(report)
+}

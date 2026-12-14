@@ -198,7 +198,7 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
   - a door listener with RS256 JWT / JWKS (audience `edit`) and a 12 h door cookie;
   - `/remote/{hello,session,diagnostics,logs,admin}`.
 
-### S6a — MCP server and the editing model (needs S3)
+### S6a — MCP server and the editing model (S6a-1 done: `/mcp`, scoped MCP, 133-tool catalog, `edit_tools`/`edit_plan`/`edit_review`/history/engine/effect dispatch; S6a-2 next: audio/speech/transcribe/voices/languages/watch, captions/subtitles, faces/framing/cutin/clean/teaching tools)
 
 - **MCP server (`mcp/`):**
   - JSON-RPC over `POST /mcp`: batches, 202 for notifications, `Mcp-Session-Id` (the newest 500), versions 2024-11-05 … 2025-11-25.

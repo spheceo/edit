@@ -9,6 +9,7 @@
 //! it's told to stop.
 
 pub mod accounts;
+pub mod addons;
 pub mod agent_library;
 pub mod archive;
 pub mod avatars;
@@ -55,6 +56,7 @@ pub mod library;
 pub mod local;
 pub mod log_read;
 pub mod map_tiles;
+pub mod mcp;
 pub mod media;
 pub mod memory;
 pub mod memory_record;
@@ -140,6 +142,8 @@ pub struct App {
     pub blocks: Arc<cloud_blocks::Blocks>,
     pub archive: archive::Archive,
     pub footage: footage_map::Footage,
+    /// Slice 6a: the MCP server's sessions, long tools in flight and the revisions the agent was shown.
+    pub mcp: mcp::Mcp,
 }
 
 impl App {
@@ -170,6 +174,7 @@ impl App {
             blocks: Arc::new(cloud_blocks::Blocks::new(&store.cache_dir())),
             archive: archive::Archive::default(),
             footage: footage_map::Footage::default(),
+            mcp: mcp::Mcp::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),

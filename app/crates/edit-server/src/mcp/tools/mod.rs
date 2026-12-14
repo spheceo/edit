@@ -1,0 +1,173 @@
+//! Who answers each of the 133 MCP tools (registry.ts's `registerTool` calls, gathered in one table): the editing
+//! tools (`edit`, `plan`, `review`, `look`, `work`, `history`, `batch`), the media and library tools (`media`), the
+//! report, log, export-range and add-on tools (`reports`), and S6c's effect tools (`effect_tools::dispatch`).
+//!
+//! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
+//! the person and goes on: S5's reviews and shares, S6b's agent panel and the library read for each turn
+//! (`set_addon`, `other_channels`, `channel_uses`, `new_chat`, `reset_edit`), S7's script and research tools, and the
+//! B-roll, references, links and uploads tools. Not ported yet either: everything that hears or speaks through the
+//! relay (`transcribe`, `read_transcript`, `media_transcript`, `find_in_footage`, `find_camera_time`, `listen`,
+//! `watch_footage`, `remove_music`, `bring_back_sound`, `translate_edit`, `set_in_language`), the captions and
+//! subtitles (`caption_speakers`, `place_captions`, `add_subtitles`, `place_subtitles`, `one_line_subtitles`,
+//! `repack_subtitles`, `set_segments`, `redo_speakers`, `mute_house_words`), framing (`reframe`, `track_region`),
+//! `set_loudness`, `level_footage`, `extend_clip`, `smooth_slow_motion`, `clean_detect` and `clean_footage`.
+
+pub mod batch;
+pub mod common;
+pub mod edit;
+pub mod history;
+pub mod look;
+pub mod media;
+pub mod plan;
+pub mod project;
+pub mod reports;
+pub mod review;
+pub mod work;
+
+/// The project brief (MCP's `prompts/get edit_project` and `get_project_brief`).
+pub mod brief {
+    pub use super::review::{build, format};
+}
+
+use std::collections::HashMap;
+
+use crate::mcp::registry::{Answer, BoxAnswer, Registered, ToolCall};
+
+macro_rules! handler {
+    ($path:path) => {{
+        fn run(call: ToolCall) -> BoxAnswer {
+            Box::pin($path(call))
+        }
+        run as crate::mcp::registry::Handler
+    }};
+}
+
+/// S6c's effect tools, through their own dispatcher.
+async fn effect(call: ToolCall) -> Answer {
+    let tool = call.tool.clone();
+    let answer = crate::effect_tools::dispatch(
+        &tool,
+        crate::effect_tools::Call {
+            app: call.app,
+            project: call.project,
+            args: call.args,
+        },
+    )
+    .await
+    .ok_or_else(|| format!("unknown tool {tool}"))?;
+    Ok(answer?)
+}
+
+/// What a tool that is another slice's work says.
+fn waits_on(tool: &str) -> &'static str {
+    match tool {
+        "pull_feedback" | "feedback_done" | "feedback_unfixed" | "feedback_answer" | "feedback_reopen"
+        | "share_for_review" => "reviews and shares come with cloud sync, Slice 5",
+        "search_web" | "read_page" | "read_review" | "add_article" | "case_articles" | "look_at_found"
+        | "reject_found" | "collect_images" | "use_found" | "realign_script" | "pull_script"
+        | "place_voiceovers" | "tighten_voiceover" | "speed_voiceover" | "generate_voiceover" | "revoice_cut_in"
+        | "replace_footage" | "skip_footage" | "insert_compilation_case" | "recover_project" | "add_cut_in" => {
+            "script mode and research come with Slice 7"
+        }
+        "new_chat" | "reset_edit" => "a new chat and laying an edit out again come with the agent panel, Slices 6b and 7",
+        "set_addon" | "other_channels" | "channel_uses" => {
+            "setting a channel's add-ons and reaching other channels come with the library read for each turn, Slice 6b"
+        }
+        "build_edit_stage" | "search_broll" | "read_broll_source" | "import_broll" | "record_broll_observations"
+        | "import_link" | "read_upload" | "youtube_reference" | "tweet_reference" | "capture_evidence"
+        | "check_shots" | "review_motion" | "commentary_reverb_out" | "import_music" => {
+            "B-roll, links, uploads and references come with a later slice"
+        }
+        _ => "it hasn't been ported from the Bun server yet",
+    }
+}
+
+async fn pending(call: ToolCall) -> Answer {
+    Err(format!(
+        "{} isn't on this Edit server yet ({}): say so to the person and go on without it.",
+        call.tool,
+        waits_on(&call.tool)
+    )
+    .into())
+}
+
+/// Every tool's handler, by name.
+pub fn table() -> HashMap<&'static str, Registered> {
+    let mut table: HashMap<&'static str, Registered> = HashMap::new();
+    let mut add = |name: &'static str, handler: crate::mcp::registry::Handler| {
+        table.insert(
+            name,
+            Registered {
+                handler,
+                no_project: false,
+            },
+        );
+    };
+    // edit_tools.ts
+    add("get_project_brief", handler!(review::get_project_brief));
+    add("finish_edit", handler!(review::finish_edit));
+    add("get_edit_context", handler!(review::get_edit_context));
+    add("review_edit", handler!(review::review_edit));
+    add("apply_edit_plan", handler!(plan::apply_edit_plan));
+    add("get_project", handler!(edit::get_project));
+    add("add_clip", handler!(edit::add_clip));
+    add("update_clip", handler!(edit::update_clip));
+    add("update_clips", handler!(edit::update_clips));
+    add("set_in_out", handler!(edit::set_in_out));
+    add("delete_clips", handler!(edit::delete_clips));
+    add("close_gaps", handler!(edit::close_gaps_tool));
+    add("set_keyframes", handler!(edit::set_keyframes));
+    add("import_media", handler!(edit::import_media));
+    add("remove_media", handler!(edit::remove_media));
+    add("still_frame", handler!(edit::still_frame));
+    add("markers", handler!(edit::markers));
+    add("remove_time", handler!(edit::remove_time));
+    add("tidy_tracks", handler!(edit::tidy_tracks_tool));
+    add("render_frame", handler!(look::render_frame));
+    add("contact_sheet", handler!(look::contact_sheet));
+    add("look_at_media", handler!(look::look_at_media));
+    add("export", handler!(work::export));
+    add("wait", handler!(work::wait));
+    add("batch", handler!(batch::batch));
+    // ranges.ts, agent_reports.ts, addon_tools.ts
+    add("set_ranges", handler!(reports::set_ranges));
+    add("read_render_log", handler!(reports::read_render_log));
+    add("report_problem", handler!(reports::report_problem));
+    add("addons", handler!(reports::list_addons));
+    // media_tools.ts
+    add("list_library", handler!(media::list_library));
+    add("add_from_library", handler!(media::add_from_library));
+    add("add_sound_effect", handler!(media::add_sound_effect));
+    add("voice_polish", handler!(media::voice_polish));
+    add("measure_audio", handler!(media::measure_audio));
+    add("media_masks", handler!(media::media_masks));
+    // changes.ts
+    add("edit_history", handler!(history::edit_history));
+    add("undo_changes", handler!(history::undo_changes));
+    // effect_tools.ts (S6c)
+    for (name, _) in crate::effect_tools::TOOLS {
+        add(name, handler!(effect));
+    }
+    // Everything else declared: another slice's, or not ported yet.
+    for tool in crate::mcp::registry::declared() {
+        if let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) {
+            if !table.contains_key(name) {
+                table.insert(
+                    name,
+                    Registered {
+                        handler: handler!(pending),
+                        no_project: false,
+                    },
+                );
+            }
+        }
+    }
+    if let Some(list) = table.get_mut("list_projects") {
+        list.handler = handler!(edit::list_projects);
+        list.no_project = true;
+    }
+    if let Some(other) = table.get_mut("other_projects") {
+        other.handler = handler!(edit::other_projects);
+    }
+    table
+}

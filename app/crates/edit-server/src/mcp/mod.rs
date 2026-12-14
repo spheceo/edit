@@ -1,0 +1,861 @@
+//! MCP (streamable HTTP, JSON responses) so Codex / Claude Code can edit (mcp/index.ts). Every mutation goes through
+//! the store, so the open UI updates live.
+//!
+//! This is the protocol half: JSON-RPC 2.0 over `POST /mcp` (one message or a batch, 202 for notifications), the
+//! `Mcp-Session-Id` of each outside client (the newest 500, so its saves say who made them), protocol versions
+//! 2024-11-05 … 2025-11-25, `?project=` pinning a connection to one project and `?by=edit` for Edit's own agent, the
+//! tool list (`registry`), the `edit_project` prompt, and the preamble every tool call shares (which project it
+//! works on, add-on gating, media swapped for what replaced it, pictures kept as files, long tools run once). The
+//! tools themselves are `tools`; the per-token servers of the Writer, Ideas and Thumbnails are `scoped`.
+//!
+//! Not here until their slices: the review guard of a turn driven by review notes and a project brought here from
+//! the cloud on first call (S5), Edit's own agent's running turn said to outside clients (S6b's `agent_running`).
+
+pub mod instructions;
+pub mod registry;
+pub mod scoped;
+pub mod tools;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+
+pub use registry::{Answer, Caller, Content, Failure, ToolCall};
+
+use crate::http::error::text as plain;
+use crate::App;
+
+/// Who agent edits come from (clients skip their own echo by it).
+pub const ORIGIN: &str = "agent";
+
+/// The protocol versions answered, newest first; one not known is answered with 2025-06-18.
+pub const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The outside clients' sessions kept.
+pub const SESSIONS_KEPT: usize = 500;
+
+/// Tools a scoped connection may point at another project: they only read it.
+const READ_ELSEWHERE: [&str; 3] = ["get_edit_context", "get_project", "look_at_effect"];
+
+/// Tools that can outlast an agent's wait for one call (~5 min): one with the same project and arguments runs once
+/// (`once`).
+pub const LONG: [&str; 9] = [
+    "build_edit_stage",
+    "caption_speakers",
+    "mute_house_words",
+    "transcribe",
+    "add_subtitles",
+    "repack_subtitles",
+    "import_broll",
+    "import_link",
+    "share_for_review",
+];
+
+/// The job each job-starting tool starts: a person's cancel of that job holds the tool until they speak again (#134).
+const CANCELLABLE_BY_TOOL: [(&str, &str); 3] = [
+    ("clean_footage", "clean"),
+    ("export", "export"),
+    ("share_for_review", "share"),
+];
+
+/// What the agent does while a pasted link comes in.
+const LINK_MEANWHILE: &str = "It downloads whole, then is transcribed whole: as long as it takes. Tell the person in one short line that it's downloading, then wait {for: [\"link\"], at_most: 60} and each time tell them in one short line how far it is (the wait says: the stage, the size and the share done); go on with anything else they asked meanwhile. Once the wait says done, call import_link again with the same url for its media id and words, then place it as they asked";
+
+/// Where the pictures tools show an agent are kept (chat_pictures.ts `TOOL_PICTURES`).
+pub const TOOL_PICTURES: &str = "tool-pictures";
+
+/// How long a long tool's caller waits before it's told the run goes on, and how long a finished run nobody collected
+/// is kept (index.ts `longTiming`).
+#[derive(Clone, Copy, Debug)]
+pub struct LongTiming {
+    pub answer_after: Duration,
+    pub import_answer_after: Duration,
+    pub keep: Duration,
+}
+
+impl Default for LongTiming {
+    fn default() -> Self {
+        Self {
+            answer_after: Duration::from_secs(4 * 60),
+            import_answer_after: Duration::from_millis(1500),
+            keep: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+/// A long tool's run, shared by every call asking the same.
+struct Flight {
+    started: Instant,
+    waiting: usize,
+    done: Option<(Instant, Answer)>,
+    answer: watch::Receiver<Option<Answer>>,
+}
+
+/// A revision the agent was shown (edit_tools.ts `seen`).
+#[derive(Clone)]
+pub struct Seen {
+    pub live: crate::store::Live,
+    pub read: bool,
+}
+
+/// The MCP server's state: sessions, long runs, what each project's agent was shown, the scoped servers.
+#[derive(Default)]
+pub struct Mcp {
+    sessions: Mutex<VecDeque<(String, String)>>,
+    flights: Mutex<HashMap<String, Flight>>,
+    pub timing: Mutex<LongTiming>,
+    /// The revisions the agent was last shown, per project (a few), so a plan based on one still saves when only
+    /// background work wrote since.
+    pub seen: Mutex<HashMap<String, Vec<Seen>>>,
+    /// The Writer's, Ideas' and Thumbnails' per-token servers.
+    pub scoped: scoped::Servers,
+}
+
+/// How many revisions shown to the agent are kept a project.
+const SEEN_KEPT: usize = 3;
+
+impl Mcp {
+    /// The client's name for a session (`Mcp-Session-Id`); None when it isn't known (a restart since).
+    pub fn session(&self, id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .iter()
+            .find(|(session, _)| session == id)
+            .map(|(_, name)| name.clone())
+    }
+
+    fn begin_session(&self, name: String) -> String {
+        let mut bytes = [0_u8; 16];
+        let _ = getrandom::fill(&mut bytes);
+        // A v4 UUID, as crypto.randomUUID makes.
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let mut id = String::with_capacity(36);
+        for (at, byte) in bytes.iter().enumerate() {
+            if matches!(at, 4 | 6 | 8 | 10) {
+                id.push('-');
+            }
+            id.push_str(&format!("{byte:02x}"));
+        }
+        let mut sessions = self.sessions.lock();
+        sessions.push_back((id.clone(), name));
+        while sessions.len() > SESSIONS_KEPT {
+            sessions.pop_front();
+        }
+        id
+    }
+
+    /// How many sessions are kept (tests).
+    pub fn sessions_kept(&self) -> usize {
+        self.sessions.lock().len()
+    }
+
+    /// `live`, noted as shown to the agent (`showAgent`).
+    pub fn show_agent(&self, live: &crate::store::Live, read: bool) {
+        let id = live.project.id.clone();
+        let mut seen = self.seen.lock();
+        let kept = seen.entry(id).or_default();
+        kept.retain(|one| one.live.rev != live.rev);
+        kept.push(Seen {
+            live: live.clone(),
+            read,
+        });
+        if kept.len() > SEEN_KEPT {
+            // A batch may save dozens of times without telling the agent; its latest explicit read stays.
+            let last_read = kept.iter().rposition(|one| one.read);
+            kept.remove(if last_read == Some(0) { 1 } else { 0 });
+        }
+    }
+
+    /// The revision `rev` of `project` as the agent was shown it, if it was.
+    pub fn shown(&self, project: &str, rev: u64) -> Option<crate::store::Live> {
+        self.seen
+            .lock()
+            .get(project)
+            .and_then(|kept| kept.iter().find(|one| one.live.rev == rev))
+            .map(|one| one.live.clone())
+    }
+}
+
+/// Who's on a connection: Edit's own agent (`?by=edit`) or another client by its session; `session` is the one its
+/// `initialize` just began, said back in the `Mcp-Session-Id` header.
+#[derive(Clone, Debug)]
+pub struct Who {
+    pub caller: Caller,
+    pub session: Option<String>,
+}
+
+/// The client's own name from `initialize` (clientInfo.name), short and plain; "mcp" when it gave none; never "edit".
+pub fn client_name(params: &Value) -> String {
+    let given = params
+        .get("clientInfo")
+        .and_then(|info| info.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let kept: String = given
+        .chars()
+        .filter(|char| {
+            char.is_alphanumeric() || *char == '_' || matches!(char, ' ' | '.' | '@' | '/' | '-')
+        })
+        .collect();
+    let name: String = kept.trim().chars().take(60).collect();
+    if name.is_empty() {
+        "mcp".to_owned()
+    } else if name == registry::IN_APP_KEY {
+        format!("{name} (mcp)")
+    } else {
+        name
+    }
+}
+
+/// Who's calling on this request.
+pub fn who_of(app: &App, by: Option<&str>, session: Option<&str>) -> Who {
+    if by == Some(registry::IN_APP_KEY) {
+        return Who {
+            caller: Caller::in_app(),
+            session: None,
+        };
+    }
+    let key = session
+        .and_then(|session| app.mcp.session(session))
+        .unwrap_or_else(|| "mcp".to_owned());
+    Who {
+        caller: Caller::outside(key),
+        session: None,
+    }
+}
+
+/// `/mcp` (POST JSON-RPC; GET refused as Bun refuses it) and the scoped per-token servers.
+pub fn routes() -> axum::Router<Arc<App>> {
+    axum::Router::new()
+        .route("/mcp", axum::routing::post(handle).get(reject_get))
+        .merge(scoped::routes())
+}
+
+/// `GET /mcp`.
+pub async fn reject_get() -> Response {
+    plain(StatusCode::METHOD_NOT_ALLOWED, "POST JSON-RPC to /mcp")
+}
+
+/// `POST /mcp`: one message or a batch.
+pub async fn handle(
+    State(app): State<Arc<App>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let message = match read_json(&headers, &body) {
+        Ok(message) => message,
+        Err(refused) => return *refused,
+    };
+    let scope = query.get("project").cloned();
+    let session = headers
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok());
+    let mut who = who_of(&app, query.get("by").map(String::as_str), session);
+    let reply = if let Value::Array(batch) = message {
+        let mut out = Vec::new();
+        for one in batch {
+            if let Some(reply) = dispatch(&app, one, scope.clone(), &mut who).await {
+                out.push(reply);
+            }
+        }
+        (!out.is_empty()).then_some(Value::Array(out))
+    } else {
+        dispatch(&app, message, scope, &mut who).await
+    };
+    match reply {
+        None => StatusCode::ACCEPTED.into_response(),
+        Some(reply) => {
+            let mut response = axum::Json(reply).into_response();
+            if let Some(session) = who
+                .session
+                .as_deref()
+                .and_then(|one| HeaderValue::from_str(one).ok())
+            {
+                response.headers_mut().insert("mcp-session-id", session);
+            }
+            response
+        }
+    }
+}
+
+/// A JSON body as `readJson` reads it: 415 without a JSON content type, 400 when it doesn't parse.
+pub fn read_json(headers: &HeaderMap, body: &[u8]) -> Result<Value, Box<Response>> {
+    let kind = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let mime = kind.split(';').next().unwrap_or("").trim().to_lowercase();
+    if !(mime == "application/json"
+        || (mime.starts_with("application/") && mime.ends_with("+json")))
+    {
+        return Err(Box::new(plain(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected request with `Content-Type: application/json`",
+        )));
+    }
+    if body.len() > crate::http::body::BODY_LIMIT {
+        return Err(Box::new(plain(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Failed to buffer the request body: length limit exceeded",
+        )));
+    }
+    serde_json::from_slice(body).map_err(|error| {
+        Box::new(plain(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to parse the request body as JSON: {error}"),
+        ))
+    })
+}
+
+fn error(id: &Value, code: i64, message: impl Into<String>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
+}
+
+/// The `edit_project` prompt.
+fn prompts() -> Value {
+    json!([{
+        "name": "edit_project",
+        "description": "Load the full project brief: channel edit style, active add-ons, memories, skills, open notes, effects_dir path, and operating instructions.",
+        "arguments": [
+            {
+                "name": "project_id",
+                "description": "Target project ID (defaults to the project open in the UI or the scoped ?project=).",
+                "required": false
+            },
+            {
+                "name": "include_skills",
+                "description": "Set to \"true\" to inline the full text of every channel skill instead of summaries only.",
+                "required": false
+            }
+        ]
+    }])
+}
+
+/// The answer to one JSON-RPC message; None for a notification (no id).
+pub async fn dispatch(
+    app: &Arc<App>,
+    message: Value,
+    scope: Option<String>,
+    who: &mut Who,
+) -> Option<Value> {
+    let fields = message.as_object()?;
+    let id = fields.get("id")?.clone();
+    let method = fields.get("method").and_then(Value::as_str).unwrap_or("");
+    let given = fields
+        .get("params")
+        .filter(|params| params.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let result = match method {
+        "initialize" => {
+            let requested = given
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-06-18");
+            let version = if PROTOCOLS.contains(&requested) {
+                requested
+            } else {
+                PROTOCOLS[1]
+            };
+            // An outside client's session, so its calls say who made them.
+            if !who.caller.in_app {
+                let name = client_name(&given);
+                let session = app.mcp.begin_session(name.clone());
+                who.session = Some(session);
+                who.caller = Caller::outside(name);
+            }
+            json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": { "listChanged": false }, "prompts": { "listChanged": false } },
+                "serverInfo": { "name": "edit", "version": crate::config::BUILD },
+                "instructions": instructions::INSTRUCTIONS,
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => {
+            let tools = match scope.as_deref() {
+                None => registry::all_tools(),
+                Some(scope) => {
+                    registry::tools_for(app.store.get(scope).map(|live| live.project).as_deref())
+                }
+            };
+            json!({ "tools": tools })
+        }
+        "prompts/list" => json!({ "prompts": prompts() }),
+        "prompts/get" => {
+            let name = given.get("name").and_then(Value::as_str).unwrap_or("");
+            if name != "edit_project" {
+                return Some(error(&id, -32602, format!("unknown prompt {name}")));
+            }
+            let arguments = given.get("arguments").cloned().unwrap_or(Value::Null);
+            let asked = arguments.get("project_id").and_then(Value::as_str);
+            let include = arguments.get("include_skills") == Some(&Value::Bool(true))
+                || arguments.get("include_skills").and_then(Value::as_str) == Some("true");
+            let brief = async {
+                let named = target_project(scope.as_deref(), asked, "get_project_brief")?;
+                let project = app.store.resolve(named.as_deref())?;
+                let brief = tools::brief::build(app, &project, include).await?;
+                Ok::<_, String>(brief)
+            }
+            .await;
+            match brief {
+                Ok(brief) => json!({
+                    "description": format!(
+                        "Edit project brief for {}",
+                        brief.pointer("/project/name").and_then(Value::as_str).unwrap_or("")
+                    ),
+                    "messages": [{ "role": "user", "content": { "type": "text", "text": tools::brief::format(&brief) } }],
+                }),
+                Err(said) => return Some(error(&id, -32602, said)),
+            }
+        }
+        "tools/call" => {
+            let tool = given
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let args = match given.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(args) => args.clone(),
+            };
+            let started = Instant::now();
+            let answer = call(app, &tool, args, scope.clone(), who.caller.clone()).await;
+            crate::diag::info(
+                "agent",
+                &format!("tool {tool} ({} ms)", started.elapsed().as_millis()),
+            );
+            match answer {
+                Ok(content) => {
+                    json!({ "content": registry::content_json(&content), "isError": false })
+                }
+                Err(Failure::Refused(content)) => {
+                    json!({ "content": registry::content_json(&content), "isError": true })
+                }
+                Err(Failure::Said(said)) => {
+                    json!({ "content": [{ "type": "text", "text": said }], "isError": true })
+                }
+            }
+        }
+        _ => return Some(error(&id, -32601, format!("unknown method {method}"))),
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// The project a call works on. A scoped connection edits only its own project but may read another with
+/// READ_ELSEWHERE; anything else naming another project is refused.
+pub fn target_project(
+    scope: Option<&str>,
+    asked: Option<&str>,
+    tool: &str,
+) -> Result<Option<String>, String> {
+    let named = asked.filter(|one| !one.is_empty());
+    if let (Some(scope), Some(named)) = (scope, named) {
+        if named != scope {
+            if READ_ELSEWHERE.contains(&tool) {
+                return Ok(Some(named.to_owned()));
+            }
+            return Err(format!(
+                "this chat works on project {scope} only: {tool} can't touch {named} (get_edit_context, get_project and look_at_effect can read it)"
+            ));
+        }
+    }
+    if let Some(scope) = scope {
+        return Ok(Some(scope.to_owned()));
+    }
+    Ok(named.map(str::to_owned))
+}
+
+/// `value` with each id of media dropped for another that took its place (`Media::replaced`), and which were swapped.
+pub fn with_successors(
+    project: &edit_core::Project,
+    value: &Value,
+) -> (Value, Vec<(String, String)>) {
+    let mut taking: HashMap<&str, &str> = HashMap::new();
+    for media in &project.media {
+        for id in media.replaced.iter().flatten() {
+            taking.insert(id.as_str(), media.id.as_str());
+        }
+    }
+    if taking.is_empty() {
+        return (value.clone(), Vec::new());
+    }
+    let here: std::collections::HashSet<&str> = project
+        .media
+        .iter()
+        .map(|one| one.id.as_str())
+        .chain(project.clips.iter().map(|one| one.id.as_str()))
+        .chain(project.tracks.iter().map(|one| one.id.as_str()))
+        .collect();
+    let mut swapped: Vec<(String, String)> = Vec::new();
+    fn walk(
+        one: &Value,
+        taking: &HashMap<&str, &str>,
+        here: &std::collections::HashSet<&str>,
+        swapped: &mut Vec<(String, String)>,
+    ) -> Value {
+        match one {
+            Value::String(id) => {
+                let now = if here.contains(id.as_str()) {
+                    None
+                } else {
+                    taking.get(id.as_str())
+                };
+                match now {
+                    Some(now) => {
+                        if !swapped.iter().any(|(old, _)| old == id) {
+                            swapped.push((id.clone(), (*now).to_owned()));
+                        }
+                        Value::String((*now).to_owned())
+                    }
+                    None => one.clone(),
+                }
+            }
+            Value::Array(list) => Value::Array(
+                list.iter()
+                    .map(|item| walk(item, taking, here, swapped))
+                    .collect(),
+            ),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(key, item)| (key.clone(), walk(item, taking, here, swapped)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let walked = walk(value, &taking, &here, &mut swapped);
+    if swapped.is_empty() {
+        (value.clone(), Vec::new())
+    } else {
+        (walked, swapped)
+    }
+}
+
+/// Runs tool `name`: the shared preamble (which project), then its handler.
+pub async fn call(
+    app: &Arc<App>,
+    name: &str,
+    args: Value,
+    scope: Option<String>,
+    caller: Caller,
+) -> Answer {
+    let registered = registry::handler_for(name);
+    let asked = args
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(registered) = registered.filter(|one| one.no_project) {
+        let call = ToolCall {
+            app: Arc::clone(app),
+            tool: name.to_owned(),
+            caller,
+            args,
+            project: String::new(),
+            scope,
+        };
+        return run_guarded(name, registered.handler, call).await;
+    }
+    let named = target_project(scope.as_deref(), asked.as_deref(), name)?;
+    let project = app.store.resolve(named.as_deref())?;
+    let Some(registered) = registered else {
+        if registry::is_declared(name) {
+            return Err(format!("{name} is not available").into());
+        }
+        return Err(format!("unknown tool {name}").into());
+    };
+    let live = app.store.get(&project);
+    if let Some(refused) = registry::withheld(live.as_ref().map(|live| live.project.as_ref()), name)
+    {
+        return Err(refused.into());
+    }
+    // An id of media since replaced: the media that took its place, said.
+    let (given, swapped) = match &live {
+        Some(live) => with_successors(&live.project, &args),
+        None => (args.clone(), Vec::new()),
+    };
+    let swap_note = swapped
+        .iter()
+        .map(|(old, now)| format!("{old} was replaced by {now}; used {now}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if caller.in_app {
+        if let Some((_, kind)) = CANCELLABLE_BY_TOOL.iter().find(|(tool, _)| *tool == name) {
+            if app
+                .jobs
+                .person_cancelled(&crate::jobs::key_of(kind, &project, ""))
+            {
+                return Err("a person cancelled this job; ask before starting it again".into());
+            }
+        }
+    }
+    let call = ToolCall {
+        app: Arc::clone(app),
+        tool: name.to_owned(),
+        caller,
+        args: given.clone(),
+        project: project.clone(),
+        scope,
+    };
+    let handler = registered.handler;
+    let tool = name.to_owned();
+    let pictures = app.store.cache_dir().join(TOOL_PICTURES);
+    let for_project = project.clone();
+    let work = async move {
+        let answer = run_guarded(&tool, handler, call).await;
+        let note = swap_note;
+        match answer {
+            Ok(content) => {
+                let mut content = with_picture_files(&pictures, &for_project, content);
+                if !note.is_empty() {
+                    content.push(Content::Text(format!("({note})")));
+                }
+                Ok(content)
+            }
+            Err(Failure::Said(said)) if !note.is_empty() => {
+                Err(Failure::Said(format!("{said} ({note})")))
+            }
+            Err(other) => Err(other),
+        }
+    };
+    if !LONG.contains(&name) {
+        return work.await;
+    }
+    let mut keyed = given;
+    if let Some(fields) = keyed.as_object_mut() {
+        fields.insert("project_id".to_owned(), Value::Null);
+    }
+    let key = format!("{project}|{name}|{}", stable_stringify(&keyed));
+    once(app, key, name, Box::pin(work)).await
+}
+
+/// A tool's handler, a panic in it said as a bug (guard.ts `crashed`).
+async fn run_guarded(name: &str, handler: registry::Handler, call: ToolCall) -> Answer {
+    let task = tokio::spawn(handler(call));
+    match task.await {
+        Ok(answer) => answer,
+        Err(error) => {
+            let said = if error.is_panic() {
+                let payload = error.into_panic();
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|one| (*one).to_owned()))
+                    .unwrap_or_else(|| "a panic".to_owned())
+            } else {
+                error.to_string()
+            };
+            crate::diag::error("crash", &format!("tool {name} crashed: {said}"));
+            Err(format!("tool {name} crashed ({said}); this is a bug in Edit").into())
+        }
+    }
+}
+
+/// Each picture a tool shows the agent, kept as a file and named under it, so the agent can show it to the person.
+fn with_picture_files(
+    root: &std::path::Path,
+    project: &str,
+    content: Vec<Content>,
+) -> Vec<Content> {
+    if !content
+        .iter()
+        .any(|one| matches!(one, Content::Image { .. }))
+    {
+        return content;
+    }
+    let folder = root.join(project);
+    content
+        .into_iter()
+        .flat_map(|one| match &one {
+            Content::Image { data, mime } => {
+                let extension = match *mime {
+                    "image/jpeg" => "jpg",
+                    "image/webp" => "webp",
+                    "image/gif" => "gif",
+                    _ => "png",
+                };
+                let digest = Sha256::digest(data);
+                let name: String = digest
+                    .iter()
+                    .take(8)
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                let out = folder.join(format!("{name}.{extension}"));
+                let kept = if out.is_file() {
+                    Ok(())
+                } else {
+                    std::fs::create_dir_all(&folder)
+                        .and_then(|()| crate::files::write_atomic(&out, data))
+                };
+                match kept {
+                    Ok(()) => vec![
+                        one.clone(),
+                        Content::Text(format!("(file: {})", out.display())),
+                    ],
+                    Err(error) => {
+                        crate::diag::warn("agent", &format!("a picture for the chat: {error}"));
+                        vec![one.clone()]
+                    }
+                }
+            }
+            Content::Text(_) => vec![one.clone()],
+        })
+        .collect()
+}
+
+/// What a run still going in the background waits on in the cloud, said with "still working" (index.ts `cloudWaits`).
+pub fn cloud_waits(app: &App) -> String {
+    let reach = app.relay.reach();
+    if reach.failed_at > reach.answered_at {
+        return "; its cloud work is waiting on Edit's relay, which can't be reached now, and goes on by itself once it answers".to_owned();
+    }
+    String::new()
+}
+
+/// One long tool's run, shared by every call asking the same: a repeat joins the run in progress, a run past
+/// `answer_after` answers that it's still working, and the result waits for the next call to collect it.
+pub async fn once(app: &Arc<App>, key: String, name: &str, work: registry::BoxAnswer) -> Answer {
+    let timing = *app.mcp.timing.lock();
+    let mut answer = {
+        let mut flights = app.mcp.flights.lock();
+        let now = Instant::now();
+        flights.retain(|_, flight| {
+            flight
+                .done
+                .as_ref()
+                .is_none_or(|(at, _)| now.duration_since(*at) < timing.keep)
+        });
+        if let Some((at, done)) = flights.get(&key).and_then(|flight| flight.done.clone()) {
+            // Finished while nobody was waiting: this call collects it.
+            flights.remove(&key);
+            if now.duration_since(at) < timing.keep {
+                return done;
+            }
+        }
+        if !flights.contains_key(&key) {
+            let (send, answer) = watch::channel(None);
+            flights.insert(
+                key.clone(),
+                Flight {
+                    started: now,
+                    waiting: 0,
+                    done: None,
+                    answer,
+                },
+            );
+            let app = Arc::clone(app);
+            let key = key.clone();
+            tokio::spawn(async move {
+                let result = work.await;
+                {
+                    let mut flights = app.mcp.flights.lock();
+                    if let Some(flight) = flights.get_mut(&key) {
+                        if flight.waiting > 0 {
+                            flights.remove(&key);
+                        } else {
+                            flight.done = Some((Instant::now(), result.clone()));
+                        }
+                    }
+                }
+                let _ = send.send(Some(result));
+            });
+        }
+        let Some(flight) = flights.get_mut(&key) else {
+            return Err("the run went missing; this is a bug in Edit".into());
+        };
+        flight.waiting += 1;
+        flight.answer.clone()
+    };
+    let after = if name == "import_broll" || name == "import_link" {
+        timing.import_answer_after
+    } else {
+        timing.answer_after
+    };
+    let waited = tokio::time::timeout(after, answer.wait_for(Option::is_some)).await;
+    let started = {
+        let mut flights = app.mcp.flights.lock();
+        let flight = flights.get_mut(&key);
+        let started = flight.as_ref().map(|flight| flight.started);
+        if let Some(flight) = flight {
+            flight.waiting = flight.waiting.saturating_sub(1);
+        }
+        started
+    };
+    if let Ok(Ok(done)) = waited {
+        if let Some(answer) = done.clone() {
+            return answer;
+        }
+    }
+    let seconds = started.map_or(0, |started| started.elapsed().as_secs_f64().round() as u64);
+    let meanwhile = match name {
+        "import_link" => format!(". {LINK_MEANWHILE}"),
+        "import_broll" => ". search_broll {queries:[]} lists completed ranges as they arrive; inspect those or existing source footage and compose the current chapter while the rest download (YouTube takes one to four minutes a video), then wait {for: [\"import\"]} rather than giving up on them".to_owned(),
+        _ => String::new(),
+    };
+    Ok(vec![Content::Text(format!(
+        "{name} is still working in the background ({seconds} s so far){}: call {name} again with the same arguments in a minute or two; it answers with this run's result and never runs it twice{meanwhile}",
+        cloud_waits(app)
+    ))])
+}
+
+/// JSON with object keys sorted (stable.ts `stableStringify`), as the Bun server keys and says its answers.
+pub fn stable_stringify(value: &Value) -> String {
+    let mut out = String::new();
+    write_stable(value, &mut out);
+    out
+}
+
+fn write_stable(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(fields) => {
+            let mut keys: Vec<&String> = fields.keys().collect();
+            keys.sort_by(|a, b| compare_keys(a, b));
+            out.push('{');
+            for (at, key) in keys.into_iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                if let Some(inner) = fields.get(key) {
+                    write_stable(inner, out);
+                }
+            }
+            out.push('}');
+        }
+        Value::Array(list) => {
+            out.push('[');
+            for (at, inner) in list.iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                write_stable(inner, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// Keys in the order serde_json's maps keep them: by UTF-16 code units, as JavaScript compares strings.
+pub fn compare_keys(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+/// The value as indented, key-sorted JSON (`stableStringify(value, 2)`).
+pub fn stable_pretty(value: &Value) -> String {
+    let sorted: Value = serde_json::from_str(&stable_stringify(value)).unwrap_or(Value::Null);
+    serde_json::to_string_pretty(&sorted).unwrap_or_default()
+}

@@ -54,6 +54,27 @@ pub struct Change {
     pub touched: Vec<String>,
 }
 
+thread_local! {
+    /// The agent tool whose save is being made on this thread, and who called it (`as_call`).
+    static CALL: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` with its saves kept as agent tool `tool`'s, called by `client` (changes.ts reads `agentCalls` and
+/// `callers` for this): "agent" with its tool and the client's key.
+pub fn as_call<T>(tool: &str, client: &str, work: impl FnOnce() -> T) -> T {
+    /// Puts back what was there, even when `work` panics (a worker thread goes on to save for others).
+    struct Restore(Option<(String, String)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            CALL.with(|call| *call.borrow_mut() = before);
+        }
+    }
+    let _restore =
+        Restore(CALL.with(|call| call.replace(Some((tool.to_owned(), client.to_owned())))));
+    work()
+}
+
 pub struct Changes {
     dir: PathBuf,
     kept: Mutex<HashMap<String, Vec<Change>>>,
@@ -111,17 +132,20 @@ impl Changes {
         }
         let (clips, spans) = clips_changed(&old, &forward);
         let tracks = tracks_added(&old, &forward);
+        let call = CALL.with(|call| call.borrow().clone());
         let change = Change {
             rev: after.rev,
             at: crate::files::now_ms(),
             // The editor's saves come as its connection ("ui-…"); Edit's own work as a word.
-            by: if origin.is_empty() || origin.starts_with("ui-") {
+            by: if call.is_some() {
+                "agent".to_owned()
+            } else if origin.is_empty() || origin.starts_with("ui-") {
                 "person".to_owned()
             } else {
                 origin.to_owned()
             },
-            tool: None,
-            client: None,
+            tool: call.as_ref().map(|(tool, _)| tool.clone()),
+            client: call.map(|(_, client)| client),
             clips: (!clips.is_empty() || !spans.is_empty()).then_some(clips),
             spans: None,
             tracks: (!tracks.is_empty()).then_some(tracks),

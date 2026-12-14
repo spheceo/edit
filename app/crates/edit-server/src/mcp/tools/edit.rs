@@ -1,0 +1,1161 @@
+//! The everyday editing tools (edit_tools.ts): the project read whole or a page of it, a clip added, patched or a
+//! batch of them patched by a pick, clips deleted (their gap closed), keyframes set, the in and out points, gaps
+//! closed, time removed, tracks tidied, media taken out, a still grabbed, and marked moments (markers.ts).
+//!
+//! Not here yet (the Bun server's refinements of these that rest on modules not ported): zoom capped at what a
+//! source's resolution holds (framing.ts), a blur bound to the moving picture it covers (blur_track.ts), one colour per
+//! person after a relabel (people.ts), "it's silent there" notes (silent.ts) and a project's background line.
+
+use std::collections::{HashMap, HashSet};
+
+use edit_core::{
+    Clip, ClipContent, Keyframe, Marker, MediaKind, Project, ScriptBlock, TimelineMarker, TrackKind,
+};
+use serde_json::{json, Map, Value};
+
+use super::common::{
+    self, blocking, clip_from, clip_json, fixed, live, object_of, round, save, strings,
+};
+use super::project::{
+    close_gaps, free_track, gap_on_track, gaps_of, linked_with, merge_clip, play_key, runs_out,
+    tidy_tracks, touches_people, track_above,
+};
+use crate::mcp::registry::{text, Answer, ToolCall};
+use crate::mcp::stable_stringify;
+
+/// How much of a project get_project sends at once (characters).
+const BUDGET: usize = 36_000;
+
+pub async fn list_projects(call: ToolCall) -> Answer {
+    let visible = call.app.store.visible();
+    Ok(text(
+        serde_json::to_string_pretty(&visible).unwrap_or_default(),
+    ))
+}
+
+/// The other projects there are, most recent first, to read from (other_projects).
+pub async fn other_projects(call: ToolCall) -> Answer {
+    let visible = serde_json::to_value(call.app.store.visible()).unwrap_or(Value::Null);
+    let query = call.string("query").map(str::to_lowercase);
+    let rows: Vec<Value> = visible
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.get("id").and_then(Value::as_str) != Some(call.project.as_str()))
+        .filter(|row| {
+            query.as_ref().is_none_or(|query| {
+                row.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.to_lowercase().contains(query.as_str()))
+            })
+        })
+        .take(40)
+        .collect();
+    if rows.is_empty() {
+        return Ok(text("no other projects"));
+    }
+    Ok(text(stable_stringify(&Value::Array(rows))))
+}
+
+/// The project as JSON, a page of its clips at a time when it's big (getProject).
+pub async fn get_project(call: ToolCall) -> Answer {
+    let found = live(&call.app, &call.project)?;
+    call.app.mcp.show_agent(&found, true);
+    let project = &found.project;
+    let fps = project.fps();
+    let mut labels = Map::new();
+    for track in &project.tracks {
+        labels.insert(
+            track.id.clone(),
+            project
+                .track_label(&track.id)
+                .map_or(Value::Null, Value::String),
+        );
+    }
+    let total = project.duration();
+    let first = call
+        .number("start")
+        .map_or(i64::MIN, |from| round(from * fps));
+    let last = call.number("end").map_or(i64::MAX, |to| round(to * fps));
+    let clips: Vec<&Clip> = project
+        .clips
+        .iter()
+        .filter(|clip| clip.start < last && clip.end() > first)
+        .collect();
+    #[allow(clippy::cast_precision_loss)]
+    let mut head = json!({
+        "rev": found.rev,
+        "duration_frames": total,
+        "duration_seconds": total as f64 / fps,
+        "track_labels": labels,
+        "sections": serde_json::to_value(edit_core::sections(project)).unwrap_or(Value::Null),
+        "smoothing": [],
+    });
+    let mut whole = serde_json::to_value(&**project).unwrap_or(Value::Null);
+    let with_clips = |whole: &mut Value, clips: &[&Clip]| {
+        if let Some(fields) = whole.as_object_mut() {
+            fields.insert(
+                "clips".to_owned(),
+                Value::Array(clips.iter().map(|clip| clip_json(clip)).collect()),
+            );
+        }
+    };
+    with_clips(&mut whole, &clips);
+    let joined = |head: &Value, project: &Value| {
+        let mut all = head.clone();
+        if let Some(fields) = all.as_object_mut() {
+            fields.insert("project".to_owned(), project.clone());
+        }
+        stable_stringify(&all)
+    };
+    let said = joined(&head, &whole);
+    if said.len() <= BUDGET {
+        return Ok(text(said));
+    }
+    with_clips(&mut whole, &[]);
+    let mut room = BUDGET.saturating_sub(joined(&head, &whole).len()) as i64;
+    let mut ordered = clips.clone();
+    ordered.sort_by_key(|clip| clip.start);
+    let mut shown: Vec<&Clip> = Vec::new();
+    for clip in &ordered {
+        room -= i64::try_from(stable_stringify(&clip_json(clip)).len()).unwrap_or(i64::MAX) + 1;
+        if room < 0 && !shown.is_empty() {
+            break;
+        }
+        shown.push(clip);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let next = ordered
+        .get(shown.len())
+        .map_or(Value::Null, |next| json!(next.start as f64 / fps));
+    if let Some(fields) = head.as_object_mut() {
+        fields.insert(
+            "clips_shown".to_owned(),
+            json!({
+                "shown": shown.len(),
+                "of": clips.len(),
+                "next_start_seconds": next,
+                "note": "The project is too big to send whole: call again with start (seconds) for the clips after these, or use get_edit_context.",
+            }),
+        );
+    }
+    with_clips(&mut whole, &shown);
+    Ok(text(joined(&head, &whole)))
+}
+
+fn kind_of_fields(fields: &Map<String, Value>) -> TrackKind {
+    if fields.get("type").and_then(Value::as_str) == Some("audio") {
+        TrackKind::Audio
+    } else {
+        TrackKind::Video
+    }
+}
+
+/// A clip added (addClip): its track picked when not given, its length its media's when left out.
+pub async fn add_clip(call: ToolCall) -> Answer {
+    let Some(given) = call.args.get("clip").and_then(Value::as_object).cloned() else {
+        return Err("clip must be an object".into());
+    };
+    let (_, (id, sound)) = save(&call, |project| {
+        let mut fields = given;
+        let id = project.fresh_id("c");
+        fields.insert("id".to_owned(), Value::String(id.clone()));
+        let kind = kind_of_fields(&fields);
+        let number = |fields: &Map<String, Value>, key: &str, fallback: i64| {
+            fields
+                .get(key)
+                .and_then(crate::mcp::registry::int_of)
+                .unwrap_or(fallback)
+        };
+        if !fields.contains_key("duration") {
+            let media = fields
+                .get("media")
+                .and_then(Value::as_str)
+                .and_then(|id| project.media(id));
+            let speed = fields
+                .get("speed")
+                .and_then(Value::as_f64)
+                .filter(|speed| *speed > 0.0)
+                .unwrap_or(1.0);
+            let from = fields
+                .get("source_in")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let frames = media
+                .filter(|media| media.kind != MediaKind::Image && media.duration > from)
+                .map_or(0, |media| {
+                    common::floor(((media.duration - from) / speed) * project.fps() + 1e-4)
+                });
+            if frames < 1 {
+                return Err("duration is required here: the clip's length in frames at the edit's fps (only a clip of footage or sound can leave it out, to run to its media's end)".to_owned());
+            }
+            fields.insert("duration".to_owned(), json!(frames));
+        }
+        match fields.get("track").and_then(Value::as_str) {
+            Some("new") => {
+                let track = project.add_track(kind);
+                fields.insert("track".to_owned(), Value::String(track));
+            }
+            Some(_) => {}
+            None => {
+                let start = number(&fields, "start", 0);
+                let end = start + number(&fields, "duration", 1);
+                let parent = (kind == TrackKind::Video)
+                    .then(|| fields.get("parent").and_then(Value::as_str))
+                    .flatten()
+                    .and_then(|parent| project.clip(parent))
+                    .filter(|parent| matches!(parent.content, ClipContent::Video { .. }))
+                    .map(|parent| parent.track.clone());
+                let track = match parent {
+                    Some(parent) => track_above(project, &parent, start, end),
+                    None => free_track(project, kind, start, end),
+                };
+                fields.insert("track".to_owned(), Value::String(track));
+            }
+        }
+        let asked = fields.remove("sound") == Some(Value::Bool(true));
+        let adding = clip_from(Value::Object(fields), "clip: ")?;
+        if let Some(compounded) = crate::slowed::compounded_slowdown(project, &adding, None) {
+            return Err(compounded);
+        }
+        project.clips.push(adding);
+        let sound = if asked {
+            with_sound(project, &id)
+        } else {
+            None
+        };
+        Ok((id, sound))
+    })?;
+    Ok(text(format!(
+        "added clip {id}{}",
+        sound.map_or_else(String::new, |(sound, track)| format!(
+            " with its sound, clip {sound} on {track}, linked to it"
+        ))
+    )))
+}
+
+/// The sound of a footage clip `id` laid under it on a free audio track and linked to it (edit_plan.ts `withSound`):
+/// (the sound's clip, its track), or None when its media has no sound.
+pub fn with_sound(project: &mut Project, id: &str) -> Option<(String, String)> {
+    let clip = project.clip(id)?.clone();
+    let ClipContent::Video {
+        media,
+        source_in,
+        speed,
+        ..
+    } = &clip.content
+    else {
+        return None;
+    };
+    let has_audio = project
+        .media(media)
+        .is_some_and(|media| media.kind == MediaKind::Video && media.has_audio);
+    if !has_audio {
+        return None;
+    }
+    let track = free_track(project, TrackKind::Audio, clip.start, clip.end());
+    let link = clip.link.clone().unwrap_or_else(|| project.fresh_id("l"));
+    let sound_id = project.fresh_id("c");
+    let value = json!({
+        "id": sound_id,
+        "track": track,
+        "start": clip.start,
+        "duration": clip.duration,
+        "type": "audio",
+        "media": media,
+        "source_in": source_in,
+        "speed": speed,
+        "link": link,
+    });
+    let sound = serde_json::from_value::<Clip>(value).ok()?;
+    if let Some(own) = project.clips.iter_mut().find(|own| own.id == id) {
+        own.link = Some(link);
+    }
+    project.clips.push(sound);
+    Some((sound_id, track))
+}
+
+/// One clip patched (a JSON merge patch; `{"track": "new"}` gives it a track of its own).
+pub async fn update_clip(call: ToolCall) -> Answer {
+    let Some(clip_id) = call.string("clip_id").map(str::to_owned) else {
+        return Err("clip_id is required".into());
+    };
+    let patch = call.args.get("patch").cloned().unwrap_or(Value::Null);
+    let id = clip_id.clone();
+    let (after, ()) = save(&call, |project| {
+        let current = project
+            .clip(&id)
+            .cloned()
+            .ok_or_else(|| format!("no clip {id}"))?;
+        let before: HashMap<String, Option<String>> =
+            HashMap::from([(id.clone(), play_key(&current))]);
+        let mut asked = patch.clone();
+        if asked.get("track").and_then(Value::as_str) == Some("new") {
+            let kind = super::project::kind_of(&current);
+            let track = project.add_track(kind);
+            if let Some(fields) = asked.as_object_mut() {
+                fields.insert("track".to_owned(), Value::String(track));
+            }
+        }
+        let mut value = clip_json(&current);
+        merge_clip(&mut value, &asked);
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert("id".to_owned(), Value::String(id.clone()));
+        }
+        let next = clip_from(value, "patched clip is invalid: ")?;
+        if let Some(compounded) = crate::slowed::compounded_slowdown(project, &next, Some(&current))
+        {
+            return Err(compounded);
+        }
+        if let Some(slot) = project.clips.iter_mut().find(|clip| clip.id == id) {
+            *slot = next.clone();
+        }
+        let mut alone = project.clone();
+        alone.clips = vec![next];
+        if let Some(short) = runs_out(&alone, &before) {
+            return Err(short);
+        }
+        Ok(())
+    })?;
+    let clip = after.project.clip(&clip_id).map_or(Value::Null, clip_json);
+    let patched = object_of(Some(&patch));
+    let timing: Vec<&str> = ["start", "duration", "source_in", "speed"]
+        .into_iter()
+        .filter(|field| patched.contains_key(*field))
+        .collect();
+    let partners = if timing.is_empty() {
+        Vec::new()
+    } else {
+        linked_with(&after.project, &clip_id)
+    };
+    let note = if partners.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (its linked {} kept its own {}: patch it too, or use set_in_out or extend_clip, which move both)",
+            partners.join(", "),
+            timing.join(", ")
+        )
+    };
+    Ok(text(format!(
+        "updated {clip_id}: {}{note}",
+        serde_json::to_string(&clip).unwrap_or_default()
+    )))
+}
+
+const PERSON_ROLES: [&str; 8] = [
+    "officer",
+    "leader",
+    "suspect",
+    "victim",
+    "witness",
+    "medic",
+    "bystander",
+    "other",
+];
+
+fn label_text(clip: &Clip) -> Option<&str> {
+    match &clip.content {
+        ClipContent::Text { style, .. } => style.label.as_ref().map(|label| label.text.as_str()),
+        _ => None,
+    }
+}
+
+/// Clips picked by ids, label, person, track or a span, patched alike (updateClips).
+pub async fn update_clips(call: ToolCall) -> Answer {
+    let role = call.string("role").map(str::to_owned);
+    if let Some(role) = &role {
+        if !PERSON_ROLES.contains(&role.as_str()) {
+            return Err(format!("role is one of {}", PERSON_ROLES.join(", ")).into());
+        }
+        if call.arg("person").is_none() {
+            return Err("role needs person: whose role it is".into());
+        }
+    }
+    let patch = match call.args.get("patch") {
+        None if role.is_some() => json!({}),
+        Some(patch) if patch.is_object() => patch.clone(),
+        _ => return Err("patch must be an object".into()),
+    };
+    let ids = match call.arg("clip_ids") {
+        None => None,
+        Some(value) => Some(strings(Some(value), "")?),
+    };
+    let label = call.string("label").map(str::to_owned);
+    let track = call.string("track").map(str::to_owned);
+    let who = call.string("person").map(str::to_owned);
+    if ids.is_none() && label.is_none() && track.is_none() && who.is_none() {
+        return Err("pick the clips: clip_ids, label, person or track".into());
+    }
+    let (from_given, to_given) = (call.number("start"), call.number("end"));
+    let (_, changed) = save(&call, |project| {
+        let before: HashMap<String, Option<String>> = project
+            .clips
+            .iter()
+            .map(|clip| (clip.id.clone(), play_key(clip)))
+            .collect();
+        let mut person_id = None;
+        if let Some(who) = &who {
+            let wanted = who.to_lowercase();
+            let wanted = wanted.trim_end_matches(':');
+            let found = project.people.iter_mut().find(|one| {
+                [&one.id, &one.name, &one.label]
+                    .into_iter()
+                    .chain(one.names.iter())
+                    .any(|name| name.to_lowercase().trim_end_matches(':') == wanted)
+            });
+            let Some(found) = found else {
+                let cast: Vec<String> = project
+                    .people
+                    .iter()
+                    .map(|one| {
+                        if one.label.is_empty() {
+                            one.name.clone()
+                        } else {
+                            one.label.clone()
+                        }
+                    })
+                    .collect();
+                return Err(format!(
+                    "no person {who} in the cast{}",
+                    if cast.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", cast.join(", "))
+                    }
+                ));
+            };
+            person_id = Some(found.id.clone());
+            if let Some(role) = &role {
+                found.role.clone_from(role);
+            }
+        }
+        let fps = project.fps();
+        let from = from_given.map(|seconds| round(seconds * fps));
+        let to = to_given.map(|seconds| round(seconds * fps));
+        if let Some(ids) = &ids {
+            if let Some(missing) = ids.iter().find(|id| project.clip(id).is_none()) {
+                return Err(format!("no clip {missing}"));
+            }
+        }
+        let picked: HashSet<String> = project
+            .clips
+            .iter()
+            .filter(|clip| {
+                ids.as_ref().is_none_or(|ids| ids.contains(&clip.id))
+                    && track.as_ref().is_none_or(|track| &clip.track == track)
+                    && from.is_none_or(|from| clip.start >= from)
+                    && to.is_none_or(|to| clip.start < to)
+                    && label
+                        .as_ref()
+                        .is_none_or(|label| label_text(clip) == Some(label.as_str()))
+                    && person_id
+                        .as_ref()
+                        .is_none_or(|person| clip.person.as_deref() == Some(person.as_str()))
+            })
+            .map(|clip| clip.id.clone())
+            .collect();
+        let mut changed = Vec::new();
+        let order: Vec<String> = project.clips.iter().map(|clip| clip.id.clone()).collect();
+        for id in order {
+            if !picked.contains(&id) {
+                continue;
+            }
+            let Some(current) = project.clip(&id).cloned() else {
+                continue;
+            };
+            let mut value = clip_json(&current);
+            merge_clip(&mut value, &patch);
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("id".to_owned(), Value::String(id.clone()));
+            }
+            let next = clip_from(value, &format!("patched {id} is invalid: "))?;
+            if let Some(compounded) =
+                crate::slowed::compounded_slowdown(project, &next, Some(&current))
+            {
+                return Err(compounded);
+            }
+            if let Some(slot) = project.clips.iter_mut().find(|clip| clip.id == id) {
+                *slot = next;
+            }
+            changed.push(id);
+        }
+        if let Some(short) = runs_out(project, &before) {
+            return Err(short);
+        }
+        Ok(changed)
+    })?;
+    if changed.is_empty() {
+        return Ok(text("no clips matched; nothing changed"));
+    }
+    let _ = touches_people(&patch);
+    Ok(text(format!(
+        "updated {} clip(s): {}",
+        changed.len(),
+        changed.join(", ")
+    )))
+}
+
+/// The in and out points (seconds; given as null: cleared).
+pub async fn set_in_out(call: ToolCall) -> Answer {
+    let fps = live(&call.app, &call.project)?.project.fps();
+    let frame = |key: &str| -> Option<Option<i64>> {
+        let given = call.args.as_object()?.get(key)?;
+        Some(given.as_f64().map(|seconds| round(seconds * fps).max(0)))
+    };
+    let (start, end) = (frame("in"), frame("out"));
+    let (after, span) = save(&call, |project| {
+        if let Some(start) = start {
+            project.mark_in = start;
+        }
+        if let Some(end) = end {
+            project.mark_out = end;
+        }
+        Ok(project.in_out())
+    })?;
+    let Some((from, to)) = span else {
+        return Ok(text("in and out points cleared"));
+    };
+    let others = after.project.ranges.len();
+    #[allow(clippy::cast_precision_loss)]
+    Ok(text(format!(
+        "in/out: {}s to {}s ({} frames), marked to export as \"In–out\"{}",
+        fixed(from as f64 / fps, 2),
+        fixed(to as f64 / fps, 2),
+        to - from,
+        if others > 0 {
+            format!(
+                ", with {others} other marked stretch{} (set_ranges [] clears those and this; set_ranges with only the ones to keep)",
+                if others == 1 { "" } else { "es" }
+            )
+        } else {
+            String::new()
+        }
+    )))
+}
+
+pub async fn delete_clips(call: ToolCall) -> Answer {
+    let ids = strings(call.args.get("clip_ids"), "")?;
+    let close_gap = call.flag("close_gap").unwrap_or(false);
+    let drop_from_script = call.flag("drop_from_script").unwrap_or(false);
+    let (_, (removed, closed)) = save(&call, |project| {
+        let gone: Vec<(i64, i64)> = project
+            .clips
+            .iter()
+            .filter(|clip| ids.contains(&clip.id))
+            .map(|clip| (clip.start, clip.end()))
+            .collect();
+        project.clips.retain(|clip| !ids.contains(&clip.id));
+        if drop_from_script {
+            if let Some(script) = &mut project.script {
+                script.blocks.retain(|block| {
+                    !matches!(block, ScriptBlock::Narration { clip: Some(clip), .. } if ids.contains(clip))
+                });
+            }
+        }
+        let closed = if close_gap {
+            close_gaps(project, &gone)
+        } else {
+            0
+        };
+        Ok((gone.len(), closed))
+    })?;
+    Ok(text(if closed > 0 {
+        format!("deleted {removed} clip(s); closed {closed} frame(s) of gap")
+    } else {
+        format!("deleted {removed} clip(s)")
+    }))
+}
+
+/// The empty stretch at `at`, or every one in the edit, closed (closeGapsTool).
+pub async fn close_gaps_tool(call: ToolCall) -> Answer {
+    let at = call.number("at");
+    let track = call.string("track").map(str::to_owned);
+    let (_, (said, frames, fps)) = save(&call, |project| {
+        let fps = project.fps();
+        #[allow(clippy::cast_precision_loss)]
+        let label = |(start, end): (i64, i64)| {
+            format!(
+                "{}–{} s",
+                fixed(start as f64 / fps, 2),
+                fixed(end as f64 / fps, 2)
+            )
+        };
+        let Some(at) = at else {
+            let gaps = gaps_of(project);
+            let said: Vec<String> = gaps.iter().copied().map(label).collect();
+            let closed = close_gaps(project, &gaps);
+            return Ok((said, closed, fps));
+        };
+        let frame = round(at * fps);
+        let slack = round(fps);
+        let whole = gaps_of(project)
+            .into_iter()
+            .find(|(start, end)| frame >= start - slack && frame <= end + slack);
+        let on = track.clone().or_else(|| {
+            project
+                .tracks
+                .iter()
+                .find(|one| one.kind == TrackKind::Video)
+                .map(|one| one.id.clone())
+        });
+        let gap = whole.or_else(|| on.and_then(|on| gap_on_track(project, &on, frame)));
+        let Some(gap) = gap else {
+            return Ok((Vec::new(), 0, fps));
+        };
+        let done = edit_core::remove_time(project, gap.0, gap.1);
+        Ok((vec![label(gap)], done.frames, fps))
+    })?;
+    if said.is_empty() {
+        return Ok(text(match at {
+            None => "no gaps: something plays at every moment of the edit".to_owned(),
+            Some(at) => format!(
+                "no gap at {} s{}",
+                fixed(at, 2),
+                track.map_or_else(String::new, |track| format!(" on {track}"))
+            ),
+        }));
+    }
+    #[allow(clippy::cast_precision_loss)]
+    Ok(text(format!(
+        "closed {} gap{} ({}): {} s, everything after moved up",
+        said.len(),
+        if said.len() == 1 { "" } else { "s" },
+        said.join(", "),
+        fixed(frames as f64 / fps, 2)
+    )))
+}
+
+/// A clip's keyframes for one parameter (none: its keyframes for it cleared).
+pub async fn set_keyframes(call: ToolCall) -> Answer {
+    let Some(clip_id) = call.string("clip_id").map(str::to_owned) else {
+        return Err("clip_id is required".into());
+    };
+    let Some(param) = call.string("param").map(str::to_owned) else {
+        return Err("param is required".into());
+    };
+    let mut keys: Vec<Keyframe> = common::keyframes_from(call.args.get("keyframes"))?;
+    keys.sort_by(|a, b| {
+        a.frame
+            .partial_cmp(&b.frame)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    save(&call, |project| {
+        let clip = project
+            .clips
+            .iter_mut()
+            .find(|clip| clip.id == clip_id)
+            .ok_or_else(|| format!("no clip {clip_id}"))?;
+        let allowed = edit_core::animatable_params(&clip.content);
+        if !allowed.contains(&param.as_str()) {
+            return Err(format!(
+                "{param} is not animatable here; use one of {}",
+                allowed.join(", ")
+            ));
+        }
+        if keys.is_empty() {
+            clip.keyframes.remove(&param);
+        } else {
+            clip.keyframes.insert(param.clone(), keys);
+        }
+        Ok(())
+    })?;
+    Ok(text(format!(
+        "set {} keyframes on {}",
+        call.string("param").unwrap_or_default(),
+        call.string("clip_id").unwrap_or_default()
+    )))
+}
+
+/// Files brought into the project (placed at the end when asked).
+pub async fn import_media(call: ToolCall) -> Answer {
+    let paths = strings(call.args.get("paths"), "")?;
+    let place = call.flag("place").unwrap_or(false);
+    let tool = call.clone();
+    let imported = blocking(move || {
+        crate::changes::as_call(&tool.tool, &tool.caller.key, || {
+            crate::import::import_paths(&tool.app, &tool.project, &paths, place, crate::mcp::ORIGIN)
+        })
+    })
+    .await?;
+    Ok(text(format!(
+        "imported media {:?}{}",
+        imported.added,
+        if imported.errors.is_empty() {
+            String::new()
+        } else {
+            format!("; errors: {:?}", imported.errors)
+        }
+    )))
+}
+
+/// Media no clip plays taken out of the project.
+pub async fn remove_media(call: ToolCall) -> Answer {
+    let ids = strings(call.args.get("media_ids"), "")?;
+    if ids.is_empty() {
+        return Err("media_ids must list at least one media id".into());
+    }
+    let (_, removed) = save(&call, |project| {
+        let missing: Vec<&String> = ids
+            .iter()
+            .filter(|id| project.media(id).is_none())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "no media {}",
+                missing
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let mut in_use: Vec<(String, Vec<String>)> = Vec::new();
+        let mut note =
+            |media: &str, what: String| match in_use.iter_mut().find(|(id, _)| id == media) {
+                Some((_, list)) => list.push(what),
+                None => in_use.push((media.to_owned(), vec![what])),
+            };
+        for clip in &project.clips {
+            if let Some(media) = clip
+                .media_id()
+                .filter(|media| ids.iter().any(|id| id == media))
+            {
+                note(media, clip.id.clone());
+            }
+        }
+        for (code, language) in &project.languages {
+            for (clip, entry) in &language.clips {
+                if let Some(media) = entry
+                    .media
+                    .as_deref()
+                    .filter(|media| ids.iter().any(|id| id == media))
+                {
+                    note(media, format!("{clip} in {code}"));
+                }
+            }
+        }
+        if !in_use.is_empty() {
+            let detail: Vec<String> = in_use
+                .iter()
+                .map(|(id, clips)| {
+                    format!(
+                        "{id} (clips: {}{})",
+                        clips.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                        if clips.len() > 5 { ", …" } else { "" }
+                    )
+                })
+                .collect();
+            return Err(format!(
+                "cannot remove media still used on the timeline: {}. Delete those clips first.",
+                detail.join("; ")
+            ));
+        }
+        project.media.retain(|one| !ids.contains(&one.id));
+        Ok(ids.clone())
+    })?;
+    Ok(text(format!(
+        "removed {} unused media item(s): {}",
+        removed.len(),
+        removed.join(", ")
+    )))
+}
+
+/// A frame of footage (or a region of it) saved as image media.
+pub async fn still_frame(call: ToolCall) -> Answer {
+    let Some(media_id) = call.string("media_id").map(str::to_owned) else {
+        return Err("media_id is required".into());
+    };
+    let Some(time) = call.number("time") else {
+        return Err("time is required".into());
+    };
+    let found = common::live_or(&call.app, &call.project, "no such project")?;
+    let Some(media) = found.project.media(&media_id).cloned() else {
+        return Err(format!("no media {media_id}").into());
+    };
+    if !(time >= 0.0 && time <= media.duration) {
+        return Err(format!("time must be 0 to {} s", fixed(media.duration, 2)).into());
+    }
+    let crop = match call.arg("crop") {
+        None => None,
+        Some(crop) => {
+            let side = |key: &str| {
+                crop.get(key)
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite())
+                    .map(|value| value.round())
+            };
+            let (Some(x), Some(y), Some(w), Some(h)) =
+                (side("x"), side("y"), side("width"), side("height"))
+            else {
+                return Err(
+                    "crop is {x,y,width,height} in the media's own pixels, inside the frame".into(),
+                );
+            };
+            let most_w = if media.width == 0 {
+                f64::INFINITY
+            } else {
+                f64::from(media.width)
+            };
+            let most_h = if media.height == 0 {
+                f64::INFINITY
+            } else {
+                f64::from(media.height)
+            };
+            if x < 0.0
+                || y < 0.0
+                || w < 8.0
+                || h < 8.0
+                || x + w > most_w + 1.0
+                || y + h > most_h + 1.0
+            {
+                return Err(
+                    "crop is {x,y,width,height} in the media's own pixels, inside the frame".into(),
+                );
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some(crate::stills::Crop {
+                x: x as u32,
+                y: y as u32,
+                width: w as u32,
+                height: h as u32,
+            })
+        }
+    };
+    let label = crate::stills::still_label(call.string("name").unwrap_or("still"));
+    let tool = call.clone();
+    let still = blocking(move || {
+        crate::changes::as_call(&tool.tool, &tool.caller.key, || {
+            crate::stills::grab_still(
+                &tool.app,
+                &tool.project,
+                &media,
+                time,
+                &label,
+                crop,
+                crate::mcp::ORIGIN,
+            )
+        })
+    })
+    .await?;
+    Ok(text(format!(
+        "saved the frame at {} s as image media {still}",
+        fixed(time, 2)
+    )))
+}
+
+/// Takes `[start, end)` seconds out of the whole timeline (removeTime).
+pub async fn remove_time(call: ToolCall) -> Answer {
+    let (Some(start), Some(end)) = (call.number("start"), call.number("end")) else {
+        return Err("start and end (seconds) are required".into());
+    };
+    if end <= start {
+        return Err("end must come after start".into());
+    }
+    let (_, (rippled, fps)) = save(&call, |project| {
+        let fps = project.fps();
+        let rippled = edit_core::remove_time(project, round(start * fps), round(end * fps));
+        Ok((rippled, fps))
+    })?;
+    #[allow(clippy::cast_precision_loss)]
+    Ok(text(format!(
+        "removed {} s: {} clip(s) deleted, {} cut, {} moved up",
+        fixed(rippled.frames as f64 / fps, 2),
+        rippled.deleted,
+        rippled.cut,
+        rippled.moved
+    )))
+}
+
+/// Packs clips down onto lower tracks where they fit and drops the empty ones.
+pub async fn tidy_tracks_tool(call: ToolCall) -> Answer {
+    let (_, (moved, removed)) = save(&call, |project| Ok(tidy_tracks(project, None, None)))?;
+    Ok(text(if moved == 0 && removed == 0 {
+        "tracks already tidy".to_owned()
+    } else {
+        format!("moved {moved} clip(s) down, removed {removed} empty track(s)")
+    }))
+}
+
+// ------------------------------------------------------------------ markers (markers.ts)
+
+const SMOOTHED: &str = crate::slowed::SMOOTHED;
+
+fn is_sound_hit(media: &edit_core::Media, marker: &Marker) -> bool {
+    marker.name == SMOOTHED
+        || (media.kind == MediaKind::Audio
+            && (marker.name == crate::library::HIT || marker.name == crate::library::OTHER_HIT))
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Where a media's moment shows on the timeline (one frame per clip playing it).
+fn shown_at(project: &Project, media_id: &str, time: f64) -> Vec<i64> {
+    let fps = project.fps();
+    let mut frames = Vec::new();
+    for clip in &project.clips {
+        let (media, source_in, speed) = match &clip.content {
+            ClipContent::Video {
+                media,
+                source_in,
+                speed,
+                ..
+            }
+            | ClipContent::Audio {
+                media,
+                source_in,
+                speed,
+                ..
+            } => (media, *source_in, *speed),
+            _ => continue,
+        };
+        if media != media_id || speed <= 0.0 {
+            continue;
+        }
+        let frame = clip.start + round(((time - source_in) / speed) * fps);
+        if clip.contains(frame) {
+            frames.push(frame);
+        }
+    }
+    frames.sort_unstable();
+    frames.dedup();
+    frames
+}
+
+/// Every marker in one line each (markers.ts `listing`).
+pub fn marker_listing(project: &Project, span: Option<(i64, i64)>) -> Vec<String> {
+    let inside = |frame: i64| span.is_none_or(|(start, end)| frame >= start && frame < end);
+    let note = |text: &str| {
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!(" ({text})")
+        }
+    };
+    let mut rows: Vec<(i64, String)> = project
+        .markers
+        .iter()
+        .filter(|marker| inside(marker.frame))
+        .map(|marker| {
+            (
+                marker.frame,
+                format!("{}@{}{}", marker.name, marker.frame, note(&marker.note)),
+            )
+        })
+        .collect();
+    for media in &project.media {
+        for marker in &media.markers {
+            if is_sound_hit(media, marker) {
+                continue;
+            }
+            let shown: Vec<i64> = shown_at(project, &media.id, marker.time)
+                .into_iter()
+                .filter(|frame| inside(*frame))
+                .collect();
+            if span.is_some() && shown.is_empty() {
+                continue;
+            }
+            let at = shown.first().copied().unwrap_or(i64::MAX);
+            let place = if shown.is_empty() {
+                "not on the timeline".to_owned()
+            } else {
+                shown
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            rows.push((
+                at,
+                format!(
+                    "{} {}@{}s → {place}{}",
+                    marker.name,
+                    media.id,
+                    fixed(marker.time, 2),
+                    note(&marker.note)
+                ),
+            ));
+        }
+    }
+    rows.sort_by_key(|(at, _)| *at);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+fn add_timeline_marker(project: &mut Project, frame: i64, name: &str, note: &str) {
+    project
+        .markers
+        .retain(|marker| !(same(&marker.name, name) && (marker.frame - frame).abs() <= 1));
+    project.markers.push(TimelineMarker {
+        frame,
+        name: name.to_owned(),
+        note: note.to_owned(),
+    });
+    project.markers.sort_by_key(|marker| marker.frame);
+}
+
+pub fn edit_markers(project: &mut Project, args: &Value) -> Result<Value, String> {
+    let fps = project.fps();
+    let mut added = Vec::new();
+    let mut removed = 0;
+    let none = Vec::new();
+    let removes = args
+        .get("remove")
+        .and_then(Value::as_array)
+        .unwrap_or(&none);
+    for (index, raw) in removes.iter().enumerate() {
+        let name = raw.get("name").and_then(Value::as_str);
+        let media = raw.get("media").and_then(Value::as_str);
+        let frame = raw.get("frame").and_then(crate::mcp::registry::int_of);
+        if name.is_none() && media.is_none() && frame.is_none() {
+            return Err(format!("remove {}: give name, media or frame", index + 1));
+        }
+        let wanted = |own: &str| name.is_none_or(|name| same(name, own));
+        if media.is_none() {
+            let before = project.markers.len();
+            project.markers.retain(|marker| {
+                !(wanted(&marker.name) && frame.is_none_or(|frame| frame == marker.frame))
+            });
+            removed += before - project.markers.len();
+        }
+        if frame.is_none() {
+            for own in project
+                .media
+                .iter_mut()
+                .filter(|own| media.is_none_or(|media| own.id == media))
+            {
+                let before = own.markers.len();
+                let sound = own.kind == MediaKind::Audio;
+                own.markers.retain(|marker| {
+                    let hit = sound && marker.name == crate::library::HIT && media.is_none();
+                    hit || marker.name == SMOOTHED || !wanted(&marker.name)
+                });
+                removed += before - own.markers.len();
+            }
+        }
+    }
+    let adds = args.get("add").and_then(Value::as_array).unwrap_or(&none);
+    for (index, raw) in adds.iter().enumerate() {
+        let fail = |what: &str| format!("add {}: {what}", index + 1);
+        let name = raw
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            return Err(fail("name is required (\"door slam\")"));
+        }
+        let note = raw
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let mut on_media: Option<(String, f64)> = None;
+        if let Some(media) = raw.get("media").and_then(Value::as_str) {
+            let time = raw
+                .get("time")
+                .and_then(Value::as_f64)
+                .filter(|time| time.is_finite() && *time >= 0.0);
+            let Some(time) = time else {
+                return Err(fail("time (source seconds) is required with media"));
+            };
+            on_media = Some((media.to_owned(), time));
+        } else if let Some(clip_id) = raw.get("clip").and_then(Value::as_str) {
+            let Some(frame) = raw.get("frame").and_then(crate::mcp::registry::int_of) else {
+                return Err(fail("frame (timeline) is required with clip"));
+            };
+            let Some(clip) = project.clip(clip_id) else {
+                return Err(fail(&format!("no clip {clip_id}")));
+            };
+            let (media, source_in, speed) = match &clip.content {
+                ClipContent::Video {
+                    media,
+                    source_in,
+                    speed,
+                    ..
+                }
+                | ClipContent::Audio {
+                    media,
+                    source_in,
+                    speed,
+                    ..
+                } => (media.clone(), *source_in, *speed),
+                _ => return Err(fail("clip must be a video, image or audio clip")),
+            };
+            if !clip.contains(frame) {
+                return Err(fail(&format!(
+                    "frame {frame} is outside clip {} [{}, {})",
+                    clip.id,
+                    clip.start,
+                    clip.end()
+                )));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let time = source_in + ((frame - clip.start) as f64 / fps) * speed;
+            on_media = Some((media, time));
+        }
+        if let Some((id, time)) = on_media {
+            let Some(media) = project.media.iter_mut().find(|media| media.id == id) else {
+                return Err(fail(&format!("no media {id}")));
+            };
+            if media.kind != MediaKind::Image && time > media.duration + 0.05 {
+                return Err(fail(&format!(
+                    "time {} is past the end of {id} ({} s)",
+                    fixed(time, 2),
+                    fixed(media.duration, 2)
+                )));
+            }
+            media.markers.retain(|marker| {
+                !(same(&marker.name, &name) && (marker.time - time).abs() < 1.0 / 30.0)
+            });
+            media.markers.push(Marker {
+                time,
+                name: name.clone(),
+                note,
+            });
+            media.markers.sort_by(|a, b| {
+                a.time
+                    .partial_cmp(&b.time)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            #[allow(clippy::cast_precision_loss)]
+            added.push(
+                json!({ "name": name, "media": id, "time": round(time * 100.0) as f64 / 100.0 }),
+            );
+        } else {
+            let frame = raw
+                .get("frame")
+                .and_then(crate::mcp::registry::int_of)
+                .filter(|frame| *frame >= 0);
+            let Some(frame) = frame else {
+                return Err(fail(
+                    "frame (timeline, from 0) is required, or media and time",
+                ));
+            };
+            add_timeline_marker(project, frame, &name, &note);
+            added.push(json!({ "name": name, "frame": frame }));
+        }
+    }
+    let absent = |key: &str| args.get(key).is_none_or(Value::is_null);
+    if added.is_empty() && removed == 0 && absent("add") && absent("remove") {
+        return Err("give add and/or remove".to_owned());
+    }
+    Ok(json!({ "added": added, "removed": removed, "markers": marker_listing(project, None) }))
+}
+
+/// Marked moments: listed, added and removed (markersTool).
+pub async fn markers(call: ToolCall) -> Answer {
+    if call.arg("add").is_none() && call.arg("remove").is_none() {
+        let found = live(&call.app, &call.project)?;
+        return Ok(text(stable_stringify(
+            &json!({ "markers": marker_listing(&found.project, None) }),
+        )));
+    }
+    let args = call.args.clone();
+    let (_, report) = save(&call, |project| edit_markers(project, &args))?;
+    Ok(text(stable_stringify(&report)))
+}

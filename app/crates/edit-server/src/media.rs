@@ -368,7 +368,7 @@ impl Processor {
     }
 
     /// Changes `source`'s status and tells the page.
-    fn set(&self, source: &str, change: impl FnOnce(&mut Status)) {
+    pub fn set(&self, source: &str, change: impl FnOnce(&mut Status)) {
         let key = engine::media_key(Path::new(source));
         let status = {
             let mut statuses = self.shared.statuses.lock();

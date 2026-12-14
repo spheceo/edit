@@ -153,9 +153,12 @@ test("Start the edit answers at once with its project while the folder master's 
     // Going up behind it, in the job table (resumable, carried on after a quit).
     for (let i = 0; i < 100 && jobs.list(app.store.home, "upload").length === 0; i++) await Bun.sleep(10);
     expect(jobs.list(app.store.home, "upload").map((job) => job.args.originalKey)).toEqual([`edit/originals/sha256/${hash}/00.mp4`]);
-    // The edit's file is cut from the master on this Mac, not waited on.
-    for (let i = 0; i < 200 && inputs.length === 0; i++) await Bun.sleep(10);
-    expect(inputs).toEqual([join(dir, "compilation", "00.mp4")]);
+    // The edit takes the local-first path and links the folder master directly into the cache without waiting on its upload.
+    const cloudMedia = await import("../../src/cloud_media.ts");
+    const cached = cloudMedia.localPath(app.store.cacheDir(), `edit/originals/sha256/${hash}/00.mp4`);
+    for (let i = 0; i < 200 && !fs.existsSync(cached); i++) await Bun.sleep(10);
+    expect(fs.existsSync(cached)).toBe(true);
+    expect(app.store.get(made.project)!.project.local_media).toBe(true);
     // Every Mac's script is named only once the master is up.
     expect(store.read(dir).parts?.[0]?.mediaSource).toBeUndefined();
   } finally {

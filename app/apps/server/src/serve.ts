@@ -445,21 +445,20 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   process.on("exit", () => {
     quitNative(() => endLeftovers(), QUIT_EXPORTS_MS);
   });
-  phase("FFmpeg looked for", () => {
-    for (const [tool, path] of [
+  // Check FFmpeg/FFprobe availability asynchronously so subprocess startup never blocks listening.
+  void Promise.all(
+    ([
       ["ffmpeg", tools.ffmpeg()],
       ["ffprobe", tools.ffprobe()],
-    ] as const) {
-      let found = false;
+    ] as const).map(async ([tool, path]) => {
       try {
-        Bun.spawnSync([path, "-version"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-        found = true;
+        const proc = Bun.spawn([path, "-version"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+        if ((await proc.exited) !== 0) diag.warn("edit", `${tool} exited non-zero; importing and export need FFmpeg`);
       } catch {
-        found = false;
+        diag.warn("edit", `${tool} not found; importing and export need FFmpeg`);
       }
-      if (!found) diag.warn("edit", `${tool} not found; importing and export need FFmpeg`);
-    }
-  });
+    }),
+  );
   diag.info("edit", `FFmpeg: ${tools.ffmpeg()} (${tools.bundled() ? "shipped with Edit" : "from PATH"})`);
   let store: Store;
   try {

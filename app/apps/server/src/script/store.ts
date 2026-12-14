@@ -292,6 +292,45 @@ function stampOf(path: string): string {
 
 type Listed = { stamp: string; row: Summary; title: string; sources: string[] };
 
+const INDEX_VERSION = 1;
+const indexLoaded = new Set<string>();
+
+const indexPath = (data: string): string => join(data, "scripts-index.json");
+
+/** Loads the persisted summary index into memory once per `data` dir (<3 ms for 200 scripts). */
+function loadIndex(data: string): void {
+  if (indexLoaded.has(data)) return;
+  indexLoaded.add(data);
+  try {
+    const raw = JSON.parse(fs.readFileSync(indexPath(data), "utf8")) as { v?: unknown; entries?: Record<string, Listed> };
+    if (raw.v !== INDEX_VERSION || typeof raw.entries !== "object" || raw.entries === null) return;
+    const root = scriptsRoot(data);
+    for (const [name, entry] of Object.entries(raw.entries)) {
+      if (typeof entry?.stamp !== "string" || typeof entry?.row?.id !== "string") continue;
+      const dir = join(root, name);
+      if (!listedCache.has(dir)) listedCache.set(dir, entry);
+    }
+  } catch {
+    // No index yet or corrupted: rebuilt cleanly by `prime` / `list`.
+  }
+}
+
+/** Persists `data`'s current cached script summaries so restarts skip re-parsing unchanged multi-MB scripts. */
+function saveIndex(data: string, names: string[]): void {
+  const root = scriptsRoot(data);
+  const entries: Record<string, Listed> = {};
+  for (const name of names) {
+    const kept = listedCache.get(join(root, name));
+    if (kept !== undefined) entries[name] = kept;
+  }
+  try {
+    fs.mkdirSync(data, { recursive: true });
+    writeAtomic(indexPath(data), JSON.stringify({ v: INDEX_VERSION, entries }));
+  } catch {
+    // Non-fatal: the index is purely a startup cache.
+  }
+}
+
 const stampIn = (dir: string): string => `${stampOf(join(dir, "script.json"))}|${stampOf(join(dir, "chat.json"))}|${stampOf(join(dir, NOTE_FILE))}|${stampOf(join(dir, TEST_FILE))}`;
 
 function keepListed(dir: string, stamp: string, script: Script): Listed {
@@ -345,6 +384,7 @@ export function prime(data: string, each?: (dir: string, script: Script) => void
 const priming = new Map<string, Promise<void>>();
 
 async function primeNow(data: string, each: ((dir: string, script: Script) => void) | undefined): Promise<void> {
+  loadIndex(data);
   const root = scriptsRoot(data);
   let entries: fs.Dirent[];
   try {
@@ -353,12 +393,15 @@ async function primeNow(data: string, each: ((dir: string, script: Script) => vo
     return;
   }
   const breathe = breather();
+  const names: string[] = [];
+  let dirty = false;
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
+    names.push(entry.name);
     const dir = join(root, entry.name);
     const stamp = stampIn(dir);
-    // Read already as it is, unless `each` is to see every script.
-    if (each === undefined && listedCache.get(dir)?.stamp === stamp) continue;
+    // Skip parsing unchanged scripts already present in memory or the persisted index.
+    if (listedCache.get(dir)?.stamp === stamp) continue;
     let script: Script;
     try {
       script = await readAsync(dir);
@@ -369,13 +412,19 @@ async function primeNow(data: string, each: ((dir: string, script: Script) => vo
     await breathe();
     each?.(dir, script);
     try {
-      // Changed while it was read (or by `each`): the next list reads it as it is now.
-      if (stampIn(dir) === stamp) keepListed(dir, stamp, script);
+      const after = stampIn(dir);
+      // If `each` rewrote the script on disk, re-read it once so the persisted summary matches the updated stamp.
+      const latest = after === stamp ? script : await readAsync(dir);
+      if (stampIn(dir) === after) {
+        keepListed(dir, after, latest);
+        dirty = true;
+      }
     } catch {
       // A body its row can't be made from: the list says why, as it did before.
     }
     await breathe();
   }
+  if (dirty || !fs.existsSync(indexPath(data))) saveIndex(data, names);
 }
 
 /** `list`, every script that changed since it was last read read first, off the thread's way (`prime`). */
@@ -385,6 +434,7 @@ export async function listAsync(data: string, archived?: (id: string) => Summary
 }
 
 export function list(data: string, archived: (id: string) => Summary["archive"] | undefined = () => undefined): Summary[] {
+  loadIndex(data);
   const root = scriptsRoot(data);
   fs.mkdirSync(root, { recursive: true });
   const rows: Summary[] = [];

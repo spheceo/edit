@@ -5487,6 +5487,7 @@ export function start(app: App): void {
   cloudProjects.hooks.held = (project, wasOurs) => {
     if (!wasOurs) tookOver(project);
     if (app.store.get(project) === null) return;
+    watch(app.store, project);
     renderSoon(app, project);
     void bringDown(app, project)
       .catch(() => [])
@@ -5494,22 +5495,26 @@ export function start(app: App): void {
   };
   app.store.subscribe((event) => {
     if (event.type !== "project" || typeof event.id !== "string" || event.origin === "effects") return;
+    watch(app.store, event.id);
     renderSoon(app, event.id);
   });
-  for (const summary of app.store.list()) {
+  // Only watch and sync projects actively edited on this computer at boot; all other projects
+  // lazily watch and bring down their effects on open (`held`), render, or export.
+  const active = app.store.list().filter((summary) => editingHere(app, summary.id));
+  for (const summary of active) {
     watch(app.store, summary.id);
     renderSoon(app, summary.id);
   }
-  // Once the kept sign-in is back (a second or so in: before it, there's no cloud), what the library and this computer each lack.
-  // Kept for the start's timings (serve.ts: "effects brought down").
   atStart.broughtDown = accounts
     .tokenWhenReady()
     .catch(() => null)
     .then(async () => {
-      for (const summary of app.store.list()) {
-        await bringDown(app, summary.id);
-        keepRendered(app, summary.id);
-      }
+      await Promise.all(
+        active.map(async (summary) => {
+          await bringDown(app, summary.id);
+          keepRendered(app, summary.id);
+        }),
+      );
     });
 }
 

@@ -3,8 +3,8 @@
 //! `edit/chats/<id>.json`: a save uploads it once the saves settle (1.5 s), and bringing a project here takes the
 //! cloud's copy when it's newer than this Mac's (`savedAt`), never over a chat this server has loaded.
 //!
-//! Here a chat goes up after each push of its project, when its file changed since it last went (the agent that
-//! writes chats is S6's: its saves call `push_soon` too). Left for S6: the chat's pictures (chat_pictures.ts).
+//! Here a chat goes up after each push of its project, when its file changed since it last went, and after each of
+//! the agent's saves (agent/mod.rs calls `push_soon`); the chat's pictures go up as they're shown (agent/pictures.rs).
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};

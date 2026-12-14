@@ -34,11 +34,20 @@ pub fn routes() -> Router<Arc<App>> {
 
 /// What's running now, by job key: the dev server's runner waits for none before a restart.
 fn busy(app: &App) -> Vec<String> {
-    app.exports
+    let mut out: Vec<String> = app
+        .exports
         .running()
         .into_iter()
         .map(|id| format!("export:{id}"))
-        .collect()
+        .collect();
+    // Agent turns this run holds in memory (the job table's are their resumer's).
+    out.extend(
+        app.agent
+            .running_projects()
+            .into_iter()
+            .map(|id| format!("agent:{id}")),
+    );
+    out
 }
 
 async fn health(State(app): State<Arc<App>>) -> Response {

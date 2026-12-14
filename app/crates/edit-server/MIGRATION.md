@@ -214,7 +214,7 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
   - `ranges`, `reframe`, `addon_tools`, `agent_reports`, `reset`, `channel_uses`.
 - **Relay-backed audio and speech:** `transcribe.ts` (Scribe), `voices.ts`, `voice.ts`, `music_removal.ts`, `languages.ts`, `watch.ts`.
 
-### S6b — The in-app agent (needs S6a)
+### S6b — The in-app agent (done: Claude Code `stream-json`, turns/chat/queue/steer/pause/resume/slots/first-prompt, `/api/agent*`, `/api/models`, `/api/host/agents`, `chat-pictures`, `new_chat`, session pruning)
 
 **Running Claude Code**
 - `agent.ts` drives the user's `claude` binary. The Node-only Agent SDK is replaced by its wire protocol: `claude -p --input-format stream-json --output-format stream-json --verbose`, plus `--mcp-config` (pointing at `/mcp?project=<id>&by=edit`), `--permission-mode dontAsk`, `--resume <thread>`, and allowed and disallowed tools.

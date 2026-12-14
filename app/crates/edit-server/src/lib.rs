@@ -10,6 +10,7 @@
 
 pub mod accounts;
 pub mod addons;
+pub mod agent;
 pub mod agent_library;
 pub mod archive;
 pub mod avatars;
@@ -20,6 +21,7 @@ pub mod changes;
 pub mod channel_marks;
 pub mod channels;
 pub mod chat_sync;
+pub mod claude;
 pub mod clean;
 pub mod clean_view;
 pub mod cloud;
@@ -169,6 +171,8 @@ pub struct App {
     pub reviews: reviews::Reviews,
     /// Slice 6a-2: each file's words (transcription through the relay, its waits and refinements).
     pub hearing: hearing::Hearing,
+    /// Slice 6b: the in-app agent (Claude Code over stream-json): its chats, turns, queue, slots and first prompts.
+    pub agent: agent::Agents,
 }
 
 impl App {
@@ -207,6 +211,7 @@ impl App {
             team_feed: team_feed::TeamFeed::default(),
             reviews: reviews::Reviews::default(),
             hearing: hearing::Hearing::default(),
+            agent: agent::Agents::open(&home),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
@@ -249,6 +254,7 @@ impl Server {
             // Streams that never end (a page's socket, `edit events --follow`): let go of them.
             task.abort();
         }
+        agent::shutdown(&self.app, None);
         tunnel::stop(&self.app);
         team_feed::stop(&self.app);
         self.app.machines.close_all();
@@ -264,6 +270,8 @@ impl Server {
         self.app.jobs.stop();
         self.app.platform.stop();
         let _ = tokio::task::spawn_blocking(trace::flush).await;
+        let app = Arc::clone(&self.app);
+        let _ = tokio::task::spawn_blocking(move || app.agent.flush()).await;
         if self.app.api_token.is_some() {
             config::mark_quit(self.app.store.home());
         }
@@ -316,6 +324,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(cloud_media::resumers(&app));
             resumers.extend(reviews::resumers(&app));
             resumers.extend(drive_import::resumers(&app));
+            resumers.extend(agent::resumers(&app));
             cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }
@@ -334,6 +343,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     // update-when-idle watch (each skips what a trial server or a test's home shouldn't do).
     team_feed::start(&app);
     reviews::start(&app);
+    agent::attach(&app);
     tunnel::start(&app);
     remote_actions::keep_latest(&app);
     remote_actions::watch_idle(&app);

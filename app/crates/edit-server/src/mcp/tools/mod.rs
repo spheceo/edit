@@ -7,7 +7,7 @@
 //!
 //! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
 //! the person and goes on: S5's reviews and shares, S6b's agent panel and the library read for each turn
-//! (`set_addon`, `other_channels`, `channel_uses`, `new_chat`, `reset_edit`), S7's script and research tools, and the
+//! (`set_addon`, `other_channels`, `channel_uses`), S7's script, research and `reset_edit` tools, and the
 //! B-roll, references, links and uploads tools. Not ported yet either: what asks Claude about the footage or speaks
 //! through the relay (`find_camera_time`, `watch_footage`, `remove_music`, `bring_back_sound`, `translate_edit`,
 //! `set_in_language`), the captions and subtitles (`caption_speakers`, `place_captions`, `add_subtitles`,
@@ -73,7 +73,7 @@ fn waits_on(tool: &str) -> &'static str {
         | "replace_footage" | "skip_footage" | "insert_compilation_case" | "recover_project" | "add_cut_in" => {
             "script mode and research come with Slice 7"
         }
-        "new_chat" | "reset_edit" => "a new chat and laying an edit out again come with the agent panel, Slices 6b and 7",
+        "reset_edit" => "laying an edit out again comes with script mode, Slice 7",
         "set_addon" | "other_channels" | "channel_uses" => {
             "setting a channel's add-ons and reaching other channels come with the library read for each turn, Slice 6b"
         }
@@ -92,6 +92,15 @@ fn waits_on(tool: &str) -> &'static str {
         }
         _ => "it hasn't been ported from the Bun server yet",
     }
+}
+
+// "New chat" (reset.ts): the panel has no button for it; the person asks the agent, which calls this, says so, and
+// its turn ends the conversation. The next message starts a fresh one; the edit itself is untouched.
+async fn new_chat(call: ToolCall) -> Answer {
+    crate::agent::reset_after_turn(&call.app, &call.project);
+    Ok(crate::mcp::registry::text(
+        "This conversation ends when your turn does; the user's next message starts a new one with none of it. Say so in one short line and stop.",
+    ))
 }
 
 async fn pending(call: ToolCall) -> Answer {
@@ -146,6 +155,8 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add("read_render_log", handler!(reports::read_render_log));
     add("report_problem", handler!(reports::report_problem));
     add("addons", handler!(reports::list_addons));
+    // reset.ts (S6b's agent panel)
+    add("new_chat", handler!(new_chat));
     // media_tools.ts
     add("list_library", handler!(media::list_library));
     add("add_from_library", handler!(media::add_from_library));

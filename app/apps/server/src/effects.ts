@@ -3933,6 +3933,8 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
   // Its chunks so far are the card's (`madeOn`, the encoder): the rest go there too, or all are made again on libx264.
   let onCard = false;
   let madeOn = "libx264";
+  // Its chunks made by its WebKit's helper (`encodeInWebKit`) until one says it can't.
+  let inProcess = encoderHooks.inProcess;
   const chunkPath = (n: number, alpha: boolean) => join(frames, `chunk-${String(n).padStart(5, "0")}${alpha ? ".alpha" : ""}.mp4`);
   const rangeOf = (n: number): [number, number] => [n * per, Math.min(render.frames, (n + 1) * per)];
   const rate = rateArg(project);
@@ -4195,9 +4197,10 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
         }
       };
       /**
-       * Streams chunk `n` directly from a WebKit page's raw premultiplied BGRA FIFO into FFmpeg —
-       * zero PNG encode, zero disk frames, zero PNG decode, zero `seeThrough()` pass.
-       * Returns `"restack"` if an opaque chunk encountered a transparent frame and must be re-encoded stacked.
+       * Chunk `n` drawn by a WebKit page and made into its video with no PNGs, no frames on the disk and no
+       * `seeThrough()` pass: on a Mac by the page's helper itself (`encodeInWebKit`), elsewhere as raw premultiplied
+       * BGRA down a FIFO into FFmpeg (`throughFfmpeg`). `"restack"`: a plain chunk turned see-through, to be made
+       * again stacked.
        */
       const streamChunk = async (page: webkit.WebKitPage, pageIdx: number, n: number): Promise<"ok" | "restack"> => {
         checkStop();
@@ -4207,7 +4210,48 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
         const stackedHere = stacked;
         let chunkDrawn = 0;
         let attempt = 0;
-        const runStream = async (): Promise<"ok" | "restack"> => {
+        /** Each frame the page says it drew: its timings, the render's progress, and whether its code moved on meanwhile (then `stale`). */
+        let stale = false;
+        let lastAt = performance.now();
+        let counted = 0;
+        const landed = (times: webkit.FrameTimes, then: () => void) => {
+          const now = performance.now();
+          noteFrame(stats, pageIdx, now - lastAt, times);
+          lastAt = now;
+          render.drawn += 1;
+          chunkDrawn += 1;
+          render.progressedAt = Date.now();
+          noteRenderHeavy(app.store.home, render);
+          if (++counted % 60 === 0 && keyOf(app.store, id, folder(app.store, id, name), frame) !== key) {
+            stale = true;
+            then();
+          }
+        };
+        /**
+         * The chunk made by the page's helper itself on this Mac's video hardware (edit-webkit.swift `encode`): each frame
+         * drawn into the encoder's own memory, never down a FIFO into FFmpeg (which turned it to 4:2:0 on the processor and
+         * handed it back to the same hardware). Null where the helper is older and has no `encode`.
+         */
+        const encodeInWebKit = async (): Promise<"ok" | "restack" | null> => {
+          const kill = () => page.close();
+          killActive.add(kill);
+          try {
+            const { restack } = await page.encode!({ indexes, fps: frame.fps, rate, out: partial, stacked: stackedHere, ...videoRate(frame, stackedHere), seekMs: waits.seekMs }, (_index, times) => landed(times, kill));
+            if (stale) throw new Outdated();
+            checkStop();
+            return restack ? "restack" : "ok";
+          } catch (error) {
+            if (stale) throw new Outdated();
+            checkStop();
+            if (!/unknown op/i.test(diag.messageOf(error))) throw error;
+            render.drawn -= chunkDrawn;
+            chunkDrawn = 0;
+            return null;
+          } finally {
+            killActive.delete(kill);
+          }
+        };
+        const throughFfmpeg = async (hardware: string[] | null): Promise<"ok" | "restack"> => {
           const fifo = join(frames, `stream-${n}-${process.pid}-${Date.now()}-${pageIdx}-${++attempt}.bgra`);
           fs.rmSync(fifo, { force: true });
           const mk = Bun.spawn(["mkfifo", fifo], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
@@ -4221,26 +4265,11 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
               // Already closed or removed.
             }
           };
-          const began = performance.now();
-          const card = software ? null : encoderHooks.card(`${name}'s render`, onCard);
-          const hardware = software ? null : encoderHooks.hardware(card);
-          if (hardware === null && !software) {
-            if (onCard) throw new Error("the graphics card isn't responding");
-            software = true;
-            writeAtomic(statePath, JSON.stringify({ stacked, software }));
-          }
-          if (hardware !== null) {
-            onCard = true;
-            madeOn = hardware[1]!;
-          }
           const rawInput = ["-f", "rawvideo", "-pix_fmt", "bgra", "-s", `${frame.width}x${frame.height}`, "-framerate", rate, "-i", fifo];
           const ffCmd = [tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", ...rawInput, "-frames:v", String(indexes.length), ...encodeArgs(frame, stackedHere, software ? null : hardware, true), "-an", partial];
           const ff = Bun.spawn(playing.belowCommand(ffCmd), { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
           const ffStderr = new Response(ff.stderr).text();
           let sawAlpha = false;
-          let stale = false;
-          let lastAt = performance.now();
-          let counted = 0;
           const killPair = () => {
             try { ff.kill(); } catch {}
             unblockFifo();
@@ -4249,22 +4278,12 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
           killActive.add(killPair);
           try {
             const streamWork = page.stream!({ indexes, fps: frame.fps, fifo, seekMs: waits.seekMs }, (_idx, _bytes, times, alpha) => {
-              const now = performance.now();
-              noteFrame(stats, pageIdx, now - lastAt, times);
-              lastAt = now;
-              render.drawn += 1;
-              chunkDrawn += 1;
-              render.progressedAt = Date.now();
-              noteRenderHeavy(app.store.home, render);
               if (!stackedHere && alpha === true) {
                 sawAlpha = true;
                 try { ff.kill(); } catch {}
                 unblockFifo();
               }
-              if (++counted % 60 === 0 && keyOf(app.store, id, folder(app.store, id, name), frame) !== key) {
-                stale = true;
-                killPair();
-              }
+              landed(times, killPair);
             });
             const [streamResult, ffCode, errText] = await Promise.all([
               streamWork.then(() => null, (err: unknown) => err),
@@ -4284,11 +4303,42 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
             return "ok";
           } finally {
             killActive.delete(killPair);
+            unblockFifo();
+            fs.rmSync(fifo, { force: true });
+          }
+        };
+        const runStream = async (): Promise<"ok" | "restack"> => {
+          stale = false;
+          counted = 0;
+          lastAt = performance.now();
+          const began = performance.now();
+          const card = software ? null : encoderHooks.card(`${name}'s render`, onCard);
+          try {
+            const hardware = software ? null : encoderHooks.hardware(card);
+            if (hardware === null && !software) {
+              if (onCard) throw new Error("the graphics card isn't responding");
+              software = true;
+              writeAtomic(statePath, JSON.stringify({ stacked, software }));
+            }
+            if (hardware !== null) {
+              onCard = true;
+              madeOn = hardware[1]!;
+            }
+            // A Mac's: the helper makes the video itself, on the same hardware FFmpeg's would (H.264 is kept within its
+            // 4096 lines by FFmpeg's scale, so a 4K project's stack is FFmpeg's).
+            if (hardware !== null && hardware[1] === "h264_videotoolbox" && inProcess && typeof page.encode === "function" && !(stackedHere && frame.height * 2 > 4096)) {
+              const made = await encodeInWebKit();
+              if (made !== null) {
+                madeOn = IN_WEBKIT;
+                return made;
+              }
+              inProcess = false;
+            }
+            return await throughFfmpeg(hardware);
+          } finally {
             card?.release();
             stats.encode.n += 1;
             stats.encode.ms += performance.now() - began;
-            unblockFifo();
-            fs.rmSync(fifo, { force: true });
           }
         };
         try {
@@ -4567,23 +4617,33 @@ export const encoderHooks = {
   /** A chunk's slot of the card (gpu.ts): where there's room for a render starting, counted for one already on it. */
   card: (label: string, onCard: boolean): gpuCard.Slot | null => (onCard ? gpuCard.hold(label) : gpuCard.video(label)),
   hardware: (card: gpuCard.Slot | null): string[] | null => tools.hardwareH264(card),
+  /** A Mac's WebKit makes its chunks' video itself (edit-webkit.swift `encode`), not FFmpeg from its frames (benches: each). */
+  inProcess: process.platform === "darwin",
 };
 
-function encodeArgs(frame: { width: number; height: number; fps: number }, stacked: boolean, hardware: string[] | null, premultipliedBgra = false): string[] {
+/** What made a chunk made by WebKit's helper (the render's `encoder`). */
+const IN_WEBKIT = "videotoolbox in edit-webkit";
+
+/** A render's bitrate (at most twice the best export's, half as much again stacked) and keyframe interval, FFmpeg's and the helper's alike. */
+function videoRate(frame: { width: number; height: number; fps: number }, stacked: boolean): { bitrate: number; gop: number } {
   const cap = Math.round(frame.width * frame.height * frame.fps * 0.14 * 2);
-  const rate = stacked ? Math.round(cap * 1.5) : cap;
+  return { bitrate: stacked ? Math.round(cap * 1.5) : cap, gop: Math.max(1, Math.round(frame.fps / 2)) };
+}
+
+function encodeArgs(frame: { width: number; height: number; fps: number }, stacked: boolean, hardware: string[] | null, premultipliedBgra = false): string[] {
+  const { bitrate: rate, gop: interval } = videoRate(frame, stacked);
   const shrink = Math.min(1, 4096 / (frame.height * 2));
-  const gop = ["-g", String(Math.max(1, Math.round(frame.fps / 2))), "-bf", "0"];
+  const gop = ["-g", String(interval), "-bf", "0"];
   const encode = hardware === null ? ["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-maxrate", String(rate), "-bufsize", String(rate * 2)] : [...hardware, "-b:v", String(rate), "-maxrate", String(rate), "-bufsize", String(rate * 2)];
   const shrinkScale = shrink < 1 ? `,scale=${even(frame.width * shrink)}:${even(frame.height * 2 * shrink)}` : "";
   const picture = stacked
     ? [
         "-filter_complex",
         premultipliedBgra
-          ? `[0:v]split[c][m];[c]${TO_VIDEO}[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2${shrinkScale}`
-          : `[0:v]format=rgba,split[c][m];[c]premultiply=inplace=1,${TO_VIDEO}[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2${shrinkScale}`,
+          ? `[0:v]split[c][m];[c]${TO_VIDEO}[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2${shrinkScale},${TAGGED}`
+          : `[0:v]format=rgba,split[c][m];[c]premultiply=inplace=1,${TO_VIDEO}[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2${shrinkScale},${TAGGED}`,
       ]
-    : ["-vf", TO_VIDEO];
+    : ["-vf", `${TO_VIDEO},${TAGGED}`];
   return [...picture, ...encode, ...gop, ...VIDEO_TAGS];
 }
 
@@ -4603,6 +4663,8 @@ export function renderBytes(frame: { width: number; height: number; fps: number 
 
 /** The frames (RGB) as footage is: BT.709, video range, 4:2:0, and tagged so (the engine's fast path reads it as it is). */
 const TO_VIDEO = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
+/** Its frames said to be BT.709 throughout: FFmpeg 8 writes untagged frames' primaries and transfer as unknown, `VIDEO_TAGS` or not (export.rs `BT709`; Dec 14, every render), where the helper's own encode (`encodeInWebKit`) tags them. */
+const TAGGED = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
 const VIDEO_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"];
 
 /** Even, as H.264's 4:2:0 wants a size. */

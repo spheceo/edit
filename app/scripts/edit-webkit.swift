@@ -1,8 +1,9 @@
 // edit-webkit: an effect's page drawn by this Mac's own WebKit, for apps/server/src/webkit_page.ts. Effects were drawn
 // in Chrome (its headless shell): this is the same page in the engine the editor's window already plays it in, with no
 // 200 MB download, nothing in the Dock, and its frames drawn ~1.4x faster (Nov 30, ten of the team's effects at 1080p:
-// 86-356 ms a frame in Chrome, 84-248 here). Renders only: maps stay in Chrome (their 3D city is WebGL, not tried here
-// yet), and so do the agent's looks (webkit_page.ts says why).
+// 86-356 ms a frame in Chrome, 84-248 here). Renders only, maps' too (their tiles spread over t0…t7.localhost, which
+// this WebKit reaches as Chrome does, Dec 14: all 48 at once from a sandboxed page under Edit's policy); the agent's
+// looks stay in Chrome (webkit_page.ts says why).
 //
 //   edit-webkit <width> <height>
 //
@@ -15,6 +16,16 @@
 //   {"id":5,"op":"frames","indexes":[…],"fps":30,"dir":"…","seekMs":60000}
 //       {"id":5,"frame":12,"bytes":81234,"seek_ms":…,"shot_ms":…,"write_ms":…} for each frame written to
 //       <dir>/frame-00012.png (how long its seek, snapshot and write took: the render's timings), then {"id":5,"ok":true}
+//   {"id":6,"op":"stream", …as frames, "fifo":"…"}       each frame as raw premultiplied BGRA down the FIFO, for FFmpeg
+//       (its lines say `alpha`: whether it had see-through parts)
+//   {"id":7,"op":"alpha"}                                 {"id":7,"alpha":true}: whether the page now has see-through parts
+//   {"id":8,"op":"encode", …as frames, "out":"….mp4","rate":"30000/1001","stacked":false,"bitrate":…,"gop":15}
+//       the frames made into an H.264 MP4 here (`Encoder`), a line each as `frames` says them, then {"id":8,"ok":true}
+//       once it's whole; a plain one that turns see-through stops, its file gone: {"id":8,"restack":true,"at":12}.
+//       Against FIFO + FFmpeg (Dec 14, an 8 GB M1, four of the team's effects, 150 frames at 1080p30, two pages):
+//       drawn 10-20% faster, 6-12% sooner done, on 36-40% of the processor (2.0-2.4 s against 5.0-6.8); given
+//       FFmpeg's own 4:2:0 its video decodes bit for bit as FFmpeg's, and from its own conversion each effect is as
+//       close to a lossless copy (colour's luma within 0.03 dB, chroma 0.3; alpha as edit-engine reads it 0.4).
 //
 // It ends when stdin closes, so a server that goes leaves none running.
 //
@@ -32,8 +43,11 @@
 //   by readPixels, [0,0,0,0] in the frame; red-quote, v1-burn and film-look grade through WebGL), so WebGL is drawn
 //   in the page's process too.
 
+import Accelerate
 import AppKit
+import AVFoundation
 import Darwin
+import VideoToolbox
 import WebKit
 
 /// A private WebKit setter taking a Bool, called only when this WebKit has it.
@@ -394,6 +408,170 @@ func writeAll(_ fd: Int32, _ data: Data) -> String? {
   }
 }
 
+/// A render's chunk made H.264 here, on this Mac's video hardware (`encode`), as effects.ts `encodeArgs` has FFmpeg make it
+/// from the same frames (`stream`): the same bitrate, cap, keyframes, no B-frames, BT.709 in video range, and stacked (the
+/// colour, as drawn over black, above its alpha in grey) when see-through. Each frame is drawn as `rawBgra` draws it for
+/// FFmpeg, made 4:2:0 by Accelerate (BT.709, video range: FFmpeg's own conversion to within a level, where VideoToolbox's
+/// differed by up to 52 in red's chroma, Dec 14) straight into a frame of the encoder's own (IOSurface), and written as
+/// MP4 by AVFoundation: no FIFO, no FFmpeg, nothing converted on the way into the hardware.
+final class Encoder {
+  let path: String
+  let writer: AVAssetWriter
+  let input: AVAssetWriterInput
+  let adaptor: AVAssetWriterInputPixelBufferAdaptor
+  let width: Int
+  let height: Int
+  let stacked: Bool
+  /// The track's timescale and one frame in it, as FFmpeg's MP4 has them (its rate's numerator doubled to 10,000 or more).
+  let timescale: CMTimeScale
+  let ticks: Int64
+  var appended: Int64 = 0
+  /// Where each frame is drawn (BGRA) before it's made 4:2:0: reused, as frames are added one at a time.
+  let drawn: UnsafeMutableRawPointer
+  let drawnRow: Int
+
+  init(path: String, width: Int, height: Int, stacked: Bool, rate: (num: Int, den: Int), bitrate: Int, gop: Int) throws {
+    self.path = path
+    self.width = width
+    self.height = height
+    self.stacked = stacked
+    var scale = rate.num
+    while scale < 10_000 { scale *= 2 }
+    timescale = CMTimeScale(scale)
+    ticks = Int64(rate.den * (scale / rate.num))
+    let tall = stacked ? height * 2 : height
+    drawnRow = width * 4
+    drawn = UnsafeMutableRawPointer.allocate(byteCount: drawnRow * height, alignment: 64)
+    try? FileManager.default.removeItem(atPath: path)
+    writer = try AVAssetWriter(outputURL: URL(fileURLWithPath: path), fileType: .mp4)
+    // The movie's own clock too, or its edit list is rounded to 1/600 s: an NTSC chunk 1/3 ms short, and the chunks
+    // joined after it (by their lengths) a frame's fraction early.
+    writer.movieTimeScale = timescale
+    let bt709: [String: Any] = [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2, AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2, AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]
+    let settings: [String: Any] = [
+      AVVideoCodecKey: AVVideoCodecType.h264,
+      AVVideoWidthKey: width,
+      AVVideoHeightKey: tall,
+      AVVideoColorPropertiesKey: bt709,
+      AVVideoCompressionPropertiesKey: [
+        AVVideoAverageBitRateKey: bitrate,
+        // FFmpeg's -maxrate: at most this many bytes in any second.
+        kVTCompressionPropertyKey_DataRateLimits as String: [bitrate / 8, 1],
+        AVVideoMaxKeyFrameIntervalKey: gop,
+        AVVideoAllowFrameReorderingKey: false,
+        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+        AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
+        AVVideoExpectedSourceFrameRateKey: Double(rate.num) / Double(rate.den),
+        kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String: true,
+      ] as [String: Any],
+    ]
+    // Asked first: settings it won't take would end this process (an Objective-C exception), not fail the chunk.
+    guard writer.canApply(outputSettings: settings, forMediaType: .video) else { throw EncodeError("this Mac's encoder won't take a \(width)x\(tall) H.264") }
+    input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+    input.expectsMediaDataInRealTime = false
+    input.mediaTimeScale = timescale
+    adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+      kCVPixelBufferWidthKey as String: width,
+      kCVPixelBufferHeightKey as String: tall,
+      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+    ])
+    guard writer.canAdd(input) else { throw EncodeError("the video couldn't be started") }
+    writer.add(input)
+    guard writer.startWriting() else { throw EncodeError(writer.error?.localizedDescription ?? "the video couldn't be started") }
+    writer.startSession(atSourceTime: .zero)
+  }
+
+  deinit { drawn.deallocate() }
+
+  /// `image` drawn into the next frame and handed to the encoder (off the main thread, in order): whether a frame of a
+  /// plain chunk was see-through (then not added: the chunk is made again stacked), or why it couldn't be added.
+  func append(_ image: CGImage) -> (alpha: Bool, error: String?) {
+    guard let context = CGContext(data: drawn, width: width, height: height, bitsPerComponent: 8, bytesPerRow: drawnRow, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue) else {
+      return (false, "no frame to draw in")
+    }
+    context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    if !stacked {
+      var every: UInt32 = 0xFFFF_FFFF
+      for y in 0..<height {
+        for pixel in UnsafeBufferPointer(start: (drawn + y * drawnRow).assumingMemoryBound(to: UInt32.self), count: width) { every &= pixel }
+      }
+      if every >> 24 != 0xFF { return (true, nil) }
+    }
+    guard let pool = adaptor.pixelBufferPool else { return (false, writer.error?.localizedDescription ?? "the encoder has no frames to draw in") }
+    var made: CVPixelBuffer?
+    guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &made) == kCVReturnSuccess, let buffer = made else { return (false, "no frame to draw in") }
+    CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    CVPixelBufferLockBaseAddress(buffer, [])
+    let lumaBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!, lumaRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+    let chromaBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1)!, chromaRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+    // The colour (premultiplied: as drawn over black, which is FFmpeg's stack's top half).
+    var from = vImage_Buffer(data: drawn, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: drawnRow)
+    var luma = vImage_Buffer(data: lumaBase, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: lumaRow)
+    var chroma = vImage_Buffer(data: chromaBase, height: vImagePixelCount(height / 2), width: vImagePixelCount(width / 2), rowBytes: chromaRow)
+    let made420 = vImageConvert_ARGB8888To420Yp8_CbCr8(&from, &luma, &chroma, &TO_VIDEO, [3, 2, 1, 0], vImage_Flags(kvImageNoFlags))
+    if stacked {
+      // Below it its alpha as grey, in video range as FFmpeg's `out_range=tv` means it (each level exactly, where FFmpeg's
+      // own stack is a level out on 2% of them and its chroma on 11%, Dec 14), with no colour.
+      ALPHA_LUMA.withUnsafeBufferPointer { levels in
+        for y in 0..<height {
+          let alphas = (drawn + y * drawnRow).assumingMemoryBound(to: UInt32.self)
+          let grey = (lumaBase + (height + y) * lumaRow).assumingMemoryBound(to: UInt8.self)
+          for x in 0..<width { grey[x] = levels[Int(alphas[x] >> 24)] }
+        }
+      }
+      memset(chromaBase + (height / 2) * chromaRow, 128, (height / 2) * chromaRow)
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, [])
+    if made420 != kvImageNoError { return (false, "the frame couldn't be made 4:2:0 (\(made420))") }
+    // The encoder takes frames as fast as it makes them: waited for while it's behind, never for ever.
+    let until = DispatchTime.now() + .seconds(60)
+    while !input.isReadyForMoreMediaData {
+      if writer.status != .writing { return (false, writer.error?.localizedDescription ?? "the encoder stopped") }
+      if DispatchTime.now() > until { return (false, "the encoder took no frame in 60 s") }
+      usleep(500)
+    }
+    guard adaptor.append(buffer, withPresentationTime: CMTime(value: appended * ticks, timescale: timescale)) else {
+      return (false, writer.error?.localizedDescription ?? "the encoder refused a frame")
+    }
+    appended += 1
+    return (false, nil)
+  }
+
+  /// The MP4 finished, its last frame as long as the others; nil once it's whole.
+  func finish(_ done: @escaping (String?) -> Void) {
+    input.markAsFinished()
+    writer.endSession(atSourceTime: CMTime(value: appended * ticks, timescale: timescale))
+    writer.finishWriting { [self] in
+      done(writer.status == .completed ? nil : writer.error?.localizedDescription ?? "the video couldn't be finished")
+    }
+  }
+
+  func cancel() {
+    if writer.status == .writing { writer.cancelWriting() }
+    try? FileManager.default.removeItem(atPath: path)
+  }
+}
+
+struct EncodeError: Error {
+  let said: String
+  init(_ said: String) { self.said = said }
+}
+
+/// An alpha level as its stack's luma: 16 for clear to 235 for opaque.
+let ALPHA_LUMA: [UInt8] = (0...255).map { UInt8((16 + Double($0) * 219 / 255).rounded()) }
+
+/// FFmpeg's `TO_VIDEO` (effects.ts): BT.709's matrix, video range (luma 16-235, chroma 16-240).
+var TO_VIDEO: vImage_ARGBToYpCbCr = {
+  var made = vImage_ARGBToYpCbCr()
+  var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235, CbCrRangeMax: 240, YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
+  _ = vImageConvert_ARGBToYpCbCr_GenerateConversion(kvImage_ARGBToYpCbCrMatrix_ITU_R_709_2, &range, &made, kvImageARGB8888, kvImage420Yp8_CbCr8, vImage_Flags(kvImageNoFlags))
+  return made
+}()
+
 let output = FileHandle.standardOutput
 func say(_ message: [String: Any]) {
   guard let data = try? JSONSerialization.data(withJSONObject: message, options: [.fragmentsAllowed]) else {
@@ -428,9 +606,17 @@ func msBetween(_ from: DispatchTime, _ to: DispatchTime) -> Double {
   return (Double(nanos) / 100_000).rounded() / 10
 }
 
-/// Writes each frame of `indexes`: seeks the page's runtime to it, draws it, and writes its PNG whole (a frame cut short
-/// by a quit is never there half-written), one line a frame once it's written; the next frame drawn while it's written.
-func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs: Int, _ fifo: String? = nil) {
+/// Where a render's frames go: PNGs in a folder (`frames`), raw BGRA down a FIFO to FFmpeg (`stream`), or this
+/// process's own encoder (`encode`).
+enum Sink {
+  case pngs(String)
+  case fifo(String)
+  case video(Encoder)
+}
+
+/// Writes each frame of `indexes`: seeks the page's runtime to it, draws it, and writes it whole (a PNG cut short by a
+/// quit is never there half-written), one line a frame once it's written; the next frame drawn while it's written.
+func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ seekMs: Int, _ sink: Sink) {
   // All of these are the main thread's alone: a frame written elsewhere comes back to it to say so.
   var at = 0
   var writingNow = 0
@@ -438,24 +624,36 @@ func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs:
   var ended = false
   var fifoFd: Int32 = -1
   var fifoOpenErr: String? = nil
-  func closeFifo(_ then: @escaping () -> Void) {
-    guard fifo != nil else { return then() }
-    streaming.async {
-      if fifoFd >= 0 { Darwin.close(fifoFd); fifoFd = -1 }
-      DispatchQueue.main.async { then() }
+  /// The sink let go of (on its own queue, after what's queued there), then `then` on the main thread with what that said.
+  func close(_ whole: Bool, _ then: @escaping (String?) -> Void) {
+    switch sink {
+    case .pngs: then(nil)
+    case .fifo:
+      streaming.async {
+        if fifoFd >= 0 { Darwin.close(fifoFd); fifoFd = -1 }
+        DispatchQueue.main.async { then(nil) }
+      }
+    case .video(let encoder):
+      streaming.async {
+        guard whole else {
+          encoder.cancel()
+          return DispatchQueue.main.async { then(nil) }
+        }
+        encoder.finish { error in DispatchQueue.main.async { then(error) } }
+      }
     }
   }
   func fail(_ error: String) {
     guard !ended else { return }
     ended = true
-    closeFifo { say(["id": id, "error": error]) }
+    close(false) { _ in say(["id": id, "error": error]) }
   }
   func next() {
     guard !ended, !drawing else { return }
     guard at < indexes.count else {
       if writingNow == 0 {
         ended = true
-        closeFifo { say(["id": id, "ok": true]) }
+        close(true) { error in say(error == nil ? ["id": id, "ok": true] : ["id": id, "error": "the video couldn't be finished: \(error!)"]) }
       }
       return
     }
@@ -489,61 +687,56 @@ func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs:
         let shot = DispatchTime.now()
         at += 1
         writingNow += 1
-        if let fifoPath = fifo {
+        /// Said once it's written (or why it wasn't), back on the main thread.
+        let written = { (said: [String: Any]) in
+          DispatchQueue.main.async {
+            writingNow -= 1
+            if ended { return }
+            if let error = said["error"] as? String { return fail(error) }
+            // A frame of a plain chunk with see-through parts: the chunk stops here, to be made again stacked.
+            if said["restack"] as? Bool == true {
+              ended = true
+              return close(false) { _ in say(["id": id, "restack": true, "at": index]) }
+            }
+            say(said)
+            next()
+          }
+        }
+        let times = { () -> [String: Any] in ["seek_ms": msBetween(began, sought), "shot_ms": msBetween(sought, shot), "write_ms": msBetween(shot, DispatchTime.now())] }
+        switch sink {
+        case .video(let encoder):
           streaming.async {
-            var said: [String: Any] = ["id": id, "frame": index]
+            let (alpha, error) = encoder.append(image)
+            if let error { return written(["error": "frame \(index) couldn't be encoded: \(error)"]) }
+            if alpha { return written(["restack": true]) }
+            written((["id": id, "frame": index] as [String: Any]).merging(times()) { $1 })
+          }
+        case .fifo(let fifoPath):
+          streaming.async {
             if fifoFd < 0 && fifoOpenErr == nil {
               var fd: Int32 = -1
               repeat { fd = Darwin.open(fifoPath, O_WRONLY) } while fd < 0 && errno == EINTR
               if fd < 0 { fifoOpenErr = String(cString: strerror(errno)) } else { fifoFd = fd }
             }
-            if let err = fifoOpenErr {
-              said = ["error": "raw pipe open failed: \(err)"]
-            } else if let raw = rawBgra(image) {
-              if let err = writeAll(fifoFd, raw.data) {
-                Darwin.close(fifoFd); fifoFd = -1; fifoOpenErr = "pipe closed"
-                said = ["error": "frame \(index) raw write failed: \(err)"]
-              } else {
-                said["bytes"] = raw.data.count
-                said["alpha"] = raw.alpha
-                said["seek_ms"] = msBetween(began, sought)
-                said["shot_ms"] = msBetween(sought, shot)
-                said["write_ms"] = msBetween(shot, DispatchTime.now())
-              }
-            } else {
-              said = ["error": "WebKit drew nothing at \(when) s"]
+            if let err = fifoOpenErr { return written(["error": "raw pipe open failed: \(err)"]) }
+            guard let raw = rawBgra(image) else { return written(["error": "WebKit drew nothing at \(when) s"]) }
+            if let err = writeAll(fifoFd, raw.data) {
+              Darwin.close(fifoFd); fifoFd = -1; fifoOpenErr = "pipe closed"
+              return written(["error": "frame \(index) raw write failed: \(err)"])
             }
-            DispatchQueue.main.async {
-              writingNow -= 1
-              if let error = said["error"] as? String { return fail(error) }
-              if !ended { say(said) }
-              next()
-            }
+            written((["id": id, "frame": index, "bytes": raw.data.count, "alpha": raw.alpha] as [String: Any]).merging(times()) { $1 })
           }
-        } else {
+        case .pngs(let dir):
           writing.async {
             let path = (dir as NSString).appendingPathComponent(String(format: "frame-%05d.png", index))
-            var said: [String: Any] = ["id": id, "frame": index]
-            if let data = png(image) {
-              do {
-                try data.write(to: URL(fileURLWithPath: path + ".partial"))
-                _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: path + ".partial"))
-                said["bytes"] = data.count
-                said["seek_ms"] = msBetween(began, sought)
-                said["shot_ms"] = msBetween(sought, shot)
-                said["write_ms"] = msBetween(shot, DispatchTime.now())
-              } catch {
-                said = ["error": "frame \(index) couldn't be written: \(error.localizedDescription)"]
-              }
-            } else {
-              said = ["error": "WebKit drew nothing at \(when) s"]
+            guard let data = png(image) else { return written(["error": "WebKit drew nothing at \(when) s"]) }
+            do {
+              try data.write(to: URL(fileURLWithPath: path + ".partial"))
+              _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: path + ".partial"))
+            } catch {
+              return written(["error": "frame \(index) couldn't be written: \(error.localizedDescription)"])
             }
-            DispatchQueue.main.async {
-              writingNow -= 1
-              if let error = said["error"] as? String { return fail(error) }
-              if !ended { say(said) }
-              next()
-            }
+            written((["id": id, "frame": index, "bytes": data.count] as [String: Any]).merging(times()) { $1 })
           }
         }
         next()
@@ -582,10 +775,20 @@ func handle(_ line: String) {
       say(["id": id, "alpha": raw.alpha])
     }
   case "frames":
-    frames(id, command["indexes"] as? [Int] ?? [], command["fps"] as? Double ?? 30, command["dir"] as? String ?? ".", command["seekMs"] as? Int ?? 60_000, nil)
+    frames(id, command["indexes"] as? [Int] ?? [], command["fps"] as? Double ?? 30, command["seekMs"] as? Int ?? 60_000, .pngs(command["dir"] as? String ?? "."))
   case "stream":
     guard let fifo = command["fifo"] as? String, !fifo.isEmpty else { return say(["id": id, "error": "stream requires fifo"]) }
-    frames(id, command["indexes"] as? [Int] ?? [], command["fps"] as? Double ?? 30, ".", command["seekMs"] as? Int ?? 60_000, fifo)
+    frames(id, command["indexes"] as? [Int] ?? [], command["fps"] as? Double ?? 30, command["seekMs"] as? Int ?? 60_000, .fifo(fifo))
+  case "encode":
+    guard let out = command["out"] as? String, !out.isEmpty else { return say(["id": id, "error": "encode requires out"]) }
+    let rate = (command["rate"] as? String ?? "30").split(separator: "/").compactMap { Int($0) }
+    guard let num = rate.first, num > 0, rate.count <= 2, (rate.count == 1 || rate[1] > 0) else { return say(["id": id, "error": "encode requires a rate (30, or 30000/1001)"]) }
+    do {
+      let encoder = try Encoder(path: out, width: page.width, height: page.height, stacked: command["stacked"] as? Bool ?? false, rate: (num, rate.count == 2 ? rate[1] : 1), bitrate: command["bitrate"] as? Int ?? 20_000_000, gop: command["gop"] as? Int ?? 15)
+      frames(id, command["indexes"] as? [Int] ?? [], command["fps"] as? Double ?? 30, command["seekMs"] as? Int ?? 60_000, .video(encoder))
+    } catch {
+      say(["id": id, "error": "the video couldn't be started: \((error as? EncodeError)?.said ?? error.localizedDescription)"])
+    }
   default:
     say(["id": id, "error": "unknown op \(op)"])
   }

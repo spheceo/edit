@@ -211,6 +211,66 @@ test.skipIf(realHelper === null)("the WebKit helper loads a page, answers its sc
   }
 }, 60_000);
 
+/** A page for `encode`: half its width red at half strength, over a slate ground (`plain`) or over nothing. */
+const ENCODED = (plain: boolean) => `<!doctype html><body style="margin:0;${plain ? "background:#203040" : ""}"><canvas id="c" width="320" height="180"></canvas><script>
+const out = document.getElementById("c").getContext("2d");
+window.__edit = { errors: [], seek(t) { out.clearRect(0, 0, 320, 180); out.fillStyle = "rgba(255, 0, 0, 0.5)"; out.fillRect(0, 0, 160, 180); return {}; } };
+</script></body>`;
+
+/** The pixel at `x, y` of frame `n` of video `path`, as Edit reads its BT.709 video range (RGB). */
+function videoPixel(path: string, n: number, x: number, y: number): number[] {
+  return [...Bun.spawnSync(["ffmpeg", "-v", "error", "-i", path, "-vf", `select=eq(n\\,${n}),scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24,crop=1:1:${x}:${y}`, "-frames:v", "1", "-f", "rawvideo", "-"]).stdout];
+}
+
+function near(got: number[], want: number[], within = 6): void {
+  expect(got.length).toBe(want.length);
+  for (const [at, value] of want.entries()) expect(Math.abs(got[at]! - value)).toBeLessThanOrEqual(within);
+}
+
+test.skipIf(realHelper === null || process.platform !== "darwin")("on a Mac the helper makes a render's chunk into its video itself: plain, stacked over its alpha, and stopped to be made stacked once a plain one is see-through", async () => {
+  const { dir, cleanup } = scratch("webkit-encode");
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => new Response(ENCODED(new URL(request.url).pathname === "/plain"), { headers: { "content-type": "text/html" } }) });
+  let page: webkit.WebKitPage | null = null;
+  try {
+    page = await webkit.open(realHelper!, { profile: "edit-test-", width: 320, height: 180, what: "Rendering an effect" });
+    const indexes = Array.from({ length: 15 }, (_, n) => n);
+    const probe = (path: string) =>
+      Bun.spawnSync(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height,has_b_frames,pix_fmt,color_range,color_space,color_transfer,color_primaries,time_base,duration,nb_frames", "-of", "csv=p=0", path]).stdout.toString().trim();
+    for (const plain of [true, false]) {
+      await page.call("Page.navigate", { url: `http://127.0.0.1:${server.port}/${plain ? "plain" : "clear"}` });
+      const out = join(dir, `${plain ? "plain" : "stacked"}.mp4`);
+      const landed: number[] = [];
+      const made = await page.encode!({ indexes, fps: 30, rate: "30", out, stacked: !plain, bitrate: 2_000_000, gop: 15, seekMs: 10_000 }, (index, times) => {
+        landed.push(index);
+        expect(typeof times.write_ms).toBe("number");
+      });
+      expect(made).toEqual({ restack: false });
+      expect(landed).toEqual(indexes);
+      // As FFmpeg's chunks are (effects.ts `encodeArgs`): BT.709 video range, every frame, a frame 512 of 1/15360 s, no B-frames.
+      expect(probe(out)).toBe(`320,${plain ? 180 : 360},0,yuv420p,tv,bt709,bt709,bt709,1/15360,0.500000,15`);
+    }
+    // Plain: the red over the slate. Stacked: the red as drawn over black, its alpha's grey below it (what edit-engine reads).
+    near(videoPixel(join(dir, "plain.mp4"), 7, 80, 90), [143, 24, 32]);
+    near(videoPixel(join(dir, "plain.mp4"), 7, 240, 90), [32, 48, 64]);
+    near(videoPixel(join(dir, "stacked.mp4"), 7, 80, 90), [128, 0, 0]);
+    near(videoPixel(join(dir, "stacked.mp4"), 7, 80, 270), [128, 128, 128]);
+    near(videoPixel(join(dir, "stacked.mp4"), 7, 240, 90), [0, 0, 0]);
+    near(videoPixel(join(dir, "stacked.mp4"), 7, 240, 270), [0, 0, 0]);
+    // A plain chunk that turns out see-through stops there, nothing of it kept: it's made again stacked.
+    const turned = join(dir, "turned.mp4");
+    expect(await page.encode!({ indexes, fps: 30, rate: "30", out: turned, stacked: false, bitrate: 2_000_000, gop: 15, seekMs: 10_000 }, () => {})).toEqual({ restack: true });
+    expect(fs.existsSync(turned)).toBe(false);
+    // NTSC's rate as FFmpeg's MP4 keeps it.
+    const ntsc = join(dir, "ntsc.mp4");
+    await page.encode!({ indexes: [0, 1, 2], fps: 30000 / 1001, rate: "30000/1001", out: ntsc, stacked: true, bitrate: 2_000_000, gop: 15, seekMs: 10_000 }, () => {});
+    expect(probe(ntsc)).toBe("320,360,0,yuv420p,tv,bt709,bt709,bt709,1/30000,0.100100,3");
+  } finally {
+    page?.close();
+    void server.stop(true);
+    cleanup();
+  }
+}, 60_000);
+
 test("on Linux an effect that plays footage is drawn in Chrome, a map everywhere, the rest in WebKit", () => {
   const { dir, cleanup } = scratch("webkit-draws");
   try {

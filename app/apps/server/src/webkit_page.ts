@@ -2,12 +2,13 @@
 // (scripts/edit-webkit-linux.c), each saying why and what it sets right, both speaking the one protocol, as the same
 // `Page` the Chrome Edit drives is (chrome_devtools.ts), so looks and renders run it as they ran Chrome: the few
 // DevTools commands they send are answered here, and a render's frames are drawn and written by the helper itself
-// (`frames`), as `edit capture-frames` does for Chrome, so no frame's PNG crosses the server's thread.
+// (`frames`), as `edit capture-frames` does for Chrome, so no frame's PNG crosses the server's thread; on a Mac the
+// helper makes them into the chunk's video itself (`encode`), elsewhere it streams them raw to FFmpeg (`stream`).
 //
 // Used for effects' renders where the helper is found or built (`tools.webkit`); anywhere else, or if it won't start
 // (on Linux: no WebKitGTK, or no display), they're drawn in Chrome as before, and a render that fails here is drawn
-// again in Chrome (effects.ts). Maps stay in Chrome, so does footage on Linux (effects.ts `webkitDraws`), and so do
-// the agent's looks: WebKit gives a page's errors without their words (a thrown error's stack has no message, and what
+// again in Chrome (effects.ts). Footage on Linux stays in Chrome (effects.ts `webkitDraws`), and so do the agent's
+// looks: WebKit gives a page's errors without their words (a thrown error's stack has no message, and what
 // a page with no origin throws as it loads is only "Script error."), which the agent fixes its code by. A play here
 // can't keep WebKit's own page processes below it (`playing.keepBelow` reaches the helper, not the processes WebKit
 // starts for its pages).
@@ -33,9 +34,27 @@ export interface StreamSpec {
   seekMs: number;
 }
 
+/**
+ * A render's chunk made into its H.264 MP4 by the helper itself (a Mac's: edit-webkit.swift `encode`), each frame drawn
+ * into the video hardware's own memory: no FIFO, no FFmpeg. `rate` is FFmpeg's (30, or 30000/1001); `bitrate` and `gop`
+ * as effects.ts `videoRate` gives them; `stacked`, the colour over its alpha. `restack`: a frame of a plain chunk was
+ * see-through, so it stopped there and is to be made again stacked.
+ */
+export interface EncodeSpec {
+  indexes: number[];
+  fps: number;
+  rate: string;
+  out: string;
+  stacked: boolean;
+  bitrate: number;
+  gop: number;
+  seekMs: number;
+}
+
 export interface WebKitPage extends Page {
   frames(spec: FramesSpec, landed: (index: number, bytes: number, times: FrameTimes, alpha?: boolean) => void): Promise<void>;
   stream?(spec: StreamSpec, landed: (index: number, bytes: number, times: FrameTimes, alpha?: boolean) => void): Promise<void>;
+  encode?(spec: EncodeSpec, landed: (index: number, times: FrameTimes) => void): Promise<{ restack: boolean }>;
   probeAlpha?(waitMs?: number): Promise<boolean>;
 }
 
@@ -83,7 +102,7 @@ async function prepare(path: string, build: string[] | null): Promise<string | n
   return (await Bun.file(path).exists()) ? path : null;
 }
 
-type Answer = { id?: number; ok?: boolean; error?: string; value?: unknown; data?: string; frame?: number; bytes?: number; alpha?: boolean; event?: string } & FrameTimes;
+type Answer = { id?: number; ok?: boolean; error?: string; value?: unknown; data?: string; frame?: number; bytes?: number; alpha?: boolean; restack?: boolean; event?: string } & FrameTimes;
 
 /** The page in a new edit-webkit at `opening`'s size (`card`: its slot of the machine's card, gpu.ts, given back as it ends). */
 export async function open(binary: string, opening: Opening, card: { until(done: Promise<unknown>): void } | null = null): Promise<WebKitPage> {
@@ -183,6 +202,35 @@ export async function open(binary: string, opening: Opening, card: { until(done:
     }
   };
 
+  const timesOf = (message: Answer): FrameTimes => ({ seek_ms: message.seek_ms, shot_ms: message.shot_ms, write_ms: message.write_ms });
+  /** A render's frames drawn by the helper (`command`), `landed` told of each; given up on, the helper closed, once none comes past its seek's limit. */
+  const drawn = async (command: Record<string, unknown>, seekMs: number, landed: (message: Answer) => void): Promise<Answer> => {
+    const quietMs = seekMs + framesHooks.quietMs;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        page.close();
+      }, quietMs);
+    };
+    arm();
+    try {
+      return await ask(command, null, (message) => {
+        if (message.frame === undefined) return true;
+        arm();
+        landed(message);
+        return false;
+      });
+    } catch (error) {
+      if (timedOut) throw new Error(`${opening.what}: WebKit drew no frame in ${Math.round(quietMs / 1000)} s (timed out)`);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const page: WebKitPage = {
     call,
     evaluate,
@@ -202,57 +250,15 @@ export async function open(binary: string, opening: Opening, card: { until(done:
       } catch {}
       child.kill();
     },
-    async frames(spec, landed) {
-      const quietMs = spec.seekMs + framesHooks.quietMs;
-      let timedOut = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const arm = () => {
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          timedOut = true;
-          page.close();
-        }, quietMs);
-      };
-      arm();
-      try {
-        await ask({ op: "frames", ...spec }, null, (message) => {
-          if (message.frame === undefined) return true;
-          arm();
-          landed(message.frame, message.bytes ?? 0, { seek_ms: message.seek_ms, shot_ms: message.shot_ms, write_ms: message.write_ms }, message.alpha);
-          return false;
-        });
-      } catch (error) {
-        if (timedOut) throw new Error(`${opening.what}: WebKit drew no frame in ${Math.round(quietMs / 1000)} s (timed out)`);
-        throw error;
-      } finally {
-        clearTimeout(timer);
-      }
+    frames: async (spec, landed) => {
+      await drawn({ op: "frames", ...spec }, spec.seekMs, (message) => landed(message.frame!, message.bytes ?? 0, timesOf(message), message.alpha));
     },
-    async stream(spec, landed) {
-      const quietMs = spec.seekMs + framesHooks.quietMs;
-      let timedOut = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const arm = () => {
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          timedOut = true;
-          page.close();
-        }, quietMs);
-      };
-      arm();
-      try {
-        await ask({ op: "stream", ...spec }, null, (message) => {
-          if (message.frame === undefined) return true;
-          arm();
-          landed(message.frame, message.bytes ?? 0, { seek_ms: message.seek_ms, shot_ms: message.shot_ms, write_ms: message.write_ms }, message.alpha);
-          return false;
-        });
-      } catch (error) {
-        if (timedOut) throw new Error(`${opening.what}: WebKit drew no frame in ${Math.round(quietMs / 1000)} s (timed out)`);
-        throw error;
-      } finally {
-        clearTimeout(timer);
-      }
+    stream: async (spec, landed) => {
+      await drawn({ op: "stream", ...spec }, spec.seekMs, (message) => landed(message.frame!, message.bytes ?? 0, timesOf(message), message.alpha));
+    },
+    encode: async (spec, landed) => {
+      const answer = await drawn({ op: "encode", ...spec }, spec.seekMs, (message) => landed(message.frame!, timesOf(message)));
+      return { restack: answer.restack === true };
     },
     async probeAlpha(waitMs = 30_000) {
       const answer = await ask({ op: "alpha" }, waitMs);

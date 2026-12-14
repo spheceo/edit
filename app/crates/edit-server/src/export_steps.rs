@@ -1,0 +1,530 @@
+//! The Exports queue and an export's steps (apps/server/src/export_steps.ts): what `GET /api/exports/activity` and
+//! `GET /api/projects/{id}/export` say.
+//!
+//! The queue is the registry's exports (exports.rs) with the job table's (`export:<project>`) that nothing here runs:
+//! one a restart carried on that couldn't start waits there to go again, and one that failed is kept until the
+//! project's next export (`table_rows`). A share's export is its share's row.
+//!
+//! Each export going carries its steps, as the Export dialog draws them: here, the video and its save. The video's
+//! time left is its own pace once that's heard (the engine's frames over some seconds), else this computer's measured
+//! pace (export_speeds.rs), smoothed so it neither jumps about nor creeps back up. Nothing real new for a minute
+//! (`STILL_MS`): the bar stops where it is and its step says so. Never back within a run; an ended run's steps are kept
+//! done, with their times, for ten minutes (the dialog's Done).
+//!
+//! Left for later slices: a share's review copy and upload steps (S5), and the graphics an export waits for first
+//! (S6c's renders).
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::export_bar::{JOINING, MIXING};
+use crate::exports::Activity;
+use crate::jobs::{State, Until};
+use crate::App;
+
+/// Nothing real new for this long: the bar stops where it is and its step says so.
+pub const STILL_MS: u64 = 60_000;
+/// A stage's start or end is taken as seen when the look before was this recent.
+const LOOK_MS: u64 = 5_000;
+/// How long a run's steps are kept once it's over, for the Export dialog's Done.
+const FINISHED_MS: u64 = 10 * 60_000;
+/// Looked at within this long: the same run.
+const SAME_RUN_MS: u64 = 15_000;
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Step {
+    pub kind: &'static str,
+    pub state: &'static str,
+    pub label: String,
+    pub progress: Option<f64>,
+    pub left_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub took_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_s: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Steps {
+    #[serde(rename = "where")]
+    pub place: &'static str,
+    pub steps: Vec<Step>,
+    pub queued: bool,
+    pub elapsed_s: u64,
+    pub left_s: Option<u64>,
+    pub progress: f64,
+}
+
+#[derive(Default)]
+struct Run {
+    since: u64,
+    seen: u64,
+    prev: Option<u64>,
+    video: Option<(u64, f64)>,
+    phase: String,
+    phase_video: Option<(u64, f64)>,
+    shown: HashMap<&'static str, (f64, u64)>,
+    own: HashSet<&'static str>,
+    started: Option<u64>,
+    real: String,
+    real_at: Option<u64>,
+    held: Option<f64>,
+    last: Option<f64>,
+    top: f64,
+    said: Option<Steps>,
+}
+
+#[derive(Default)]
+struct Runs {
+    going: HashMap<String, Run>,
+    finished: HashMap<String, (Steps, u64)>,
+}
+
+fn runs() -> &'static Mutex<Runs> {
+    static RUNS: OnceLock<Mutex<Runs>> = OnceLock::new();
+    RUNS.get_or_init(|| Mutex::new(Runs::default()))
+}
+
+/// "41:12", "1:48:29": a place or a length on the timeline.
+pub fn clock_of(seconds: f64) -> String {
+    let whole = seconds.max(0.0).floor() as u64;
+    let (h, m, s) = (whole / 3600, (whole % 3600) / 60, whole % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// A time shown, smoothed: counting down between looks, moving toward a new estimate gradually, rising only when the
+/// estimate is a good deal above it.
+fn smooth(run: &mut Run, key: &'static str, raw: Option<f64>, now: u64) -> Option<f64> {
+    let Some(raw) = raw else {
+        run.shown.remove(key);
+        return None;
+    };
+    let mut value = raw.max(0.0);
+    if let Some((was, at)) = run.shown.get(key).copied() {
+        let dt = now.saturating_sub(at) as f64 / 1000.0;
+        let expected = (was - dt).max(0.0);
+        let pull = 1.0 - (-dt / 8.0).exp();
+        value = expected + (value - expected) * pull;
+        if value > expected && raw < expected * 1.25 + 15.0 {
+            value = expected;
+        }
+    }
+    run.shown.insert(key, (value, now));
+    Some(value)
+}
+
+/// A step's time left, from its own pace once heard, else from this computer's measured pace.
+fn own_pace(
+    run: &mut Run,
+    key: &'static str,
+    own: Option<f64>,
+    guess: Option<f64>,
+    now: u64,
+) -> Option<f64> {
+    let Some(own) = own else {
+        return smooth(run, key, guess, now);
+    };
+    if run.own.insert(key) {
+        run.shown.remove(key);
+    }
+    smooth(run, key, Some(own), now)
+}
+
+/// The steps of project `id`'s export under way here, or `None` when none is. `job`: its row in the registry.
+pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> {
+    let live = app.store.get(id)?;
+    let mut all = runs().lock();
+    let exporting = job.state == "queued" || job.state == "running";
+    if !exporting {
+        all.going.remove(id);
+        return None;
+    }
+    let project = &live.project;
+    let fps = project.fps().max(1.0);
+    let seconds = job
+        .seconds
+        .unwrap_or_else(|| project.duration() as f64 / fps);
+    let frames = (seconds * fps).round();
+    let since = job.started_ms.unwrap_or(now);
+    let fresh = all
+        .going
+        .get(id)
+        .is_none_or(|was| now.saturating_sub(was.seen) >= SAME_RUN_MS);
+    if fresh {
+        all.going.insert(
+            id.to_owned(),
+            Run {
+                since,
+                seen: now,
+                ..Run::default()
+            },
+        );
+    }
+    let run = all.going.get_mut(id)?;
+    run.seen = now;
+    run.since = run.since.min(since);
+    let gap = now.saturating_sub(run.prev.unwrap_or(run.since));
+    run.prev = Some(now);
+    let queued = job.state == "queued";
+    if !queued && run.started.is_none() && gap <= LOOK_MS {
+        run.started = Some(now);
+    }
+    let spf = crate::export_speeds::export_spf(app.store.home());
+    let p = if job.state == "running" {
+        job.progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if p > 0.0 && run.video.is_none() {
+        run.video = Some((now, p));
+    }
+    let phase = match job.phase.as_deref() {
+        Some(phase) if phase == JOINING || phase == MIXING => phase.to_owned(),
+        _ => String::new(),
+    };
+    if run.phase != phase {
+        run.phase_video = (!phase.is_empty()).then_some((now, p));
+        run.phase.clone_from(&phase);
+    }
+    let from = if phase.is_empty() {
+        run.video
+    } else {
+        run.phase_video
+    };
+    let (wait_ms, moved) = if phase.is_empty() {
+        (5000, 0.005)
+    } else {
+        (3000, 0.002)
+    };
+    let own = from
+        .filter(|(at, was)| now.saturating_sub(*at) >= wait_ms && p - was >= moved)
+        .map(|(at, was)| (p - was) / (now.saturating_sub(at) as f64 / 1000.0));
+    let video_own = own.map(|own| (1.0 - p) / own);
+    let video_guess = if video_own.is_none() && phase.is_empty() {
+        spf.map(|spf| frames * spf * (1.0 - p))
+    } else {
+        None
+    };
+    let grounded = video_own.is_some();
+    let mut video = Step {
+        kind: "video",
+        state: if queued { "waiting" } else { "current" },
+        label: clock_of(seconds),
+        progress: (!queued).then_some(p),
+        left_s: own_pace(run, "video", video_own, video_guess, now),
+        note: None,
+        took_s: None,
+        elapsed_s: None,
+    };
+    if queued {
+        video.note.clone_from(&job.waiting);
+    } else if !phase.is_empty() {
+        video.note = Some(phase.clone());
+    }
+    let save_at = Path::new(&job.path)
+        .parent()
+        .map_or_else(String::new, crate::export_folder::home_path);
+    let mut steps = vec![
+        video,
+        Step {
+            kind: "save",
+            state: "waiting",
+            label: save_at,
+            progress: None,
+            left_s: Some(0.0),
+            note: None,
+            took_s: None,
+            elapsed_s: None,
+        },
+    ];
+    let mut left = steps
+        .iter()
+        .try_fold(0.0, |sum, step| step.left_s.map(|left| sum + left));
+    if !queued && !grounded {
+        left = None;
+    }
+    let elapsed = if queued {
+        0.0
+    } else {
+        now.saturating_sub(run.since) as f64 / 1000.0
+    };
+    // Carried on (a restart, a stall): the video made before is time already spent, at this run's pace.
+    let made = job.made.unwrap_or(0.0).clamp(0.0, 1.0);
+    let credit = match steps.first().and_then(|video| video.left_s) {
+        Some(left) if made > 0.0 && p < 0.999 => made * (left / (1.0 - p)),
+        _ => 0.0,
+    };
+    let by_steps = if queued { 0.0 } else { p };
+    let mut progress = if queued {
+        0.0
+    } else {
+        match left {
+            Some(left) if elapsed + credit + left > 0.0 => {
+                (elapsed + credit) / (elapsed + credit + left)
+            }
+            _ => by_steps,
+        }
+    };
+    if !queued && !grounded {
+        progress = progress.min(by_steps);
+    }
+    // Standing still: held where it is, no time said, and its step says for how long and what ends it.
+    let real = json!([job.progress, job.phase]).to_string();
+    if run.real != real {
+        run.real = real;
+        run.real_at = Some(now);
+        run.held = None;
+    }
+    let still = now.saturating_sub(run.real_at.unwrap_or(now));
+    if !queued && still > STILL_MS {
+        let held = *run.held.get_or_insert(run.last.unwrap_or(progress));
+        progress = held;
+        left = None;
+        if let Some(current) = steps.first_mut().filter(|step| step.note.is_none()) {
+            let minutes = still / 60_000;
+            let by = (app
+                .exports
+                .tune
+                .stall_ms
+                .load(std::sync::atomic::Ordering::Relaxed) as f64
+                / 60_000.0)
+                .round() as u64;
+            let restarts = job.state == "running" && phase.is_empty() && job.progress > 0.0;
+            current.note = Some(if restarts && minutes < by {
+                format!("nothing new for {minutes} min: Edit starts it again by itself at {by} min")
+            } else {
+                format!("nothing new for {minutes} min")
+            });
+        }
+    }
+    if !queued {
+        progress = progress.max(run.top);
+    }
+    run.top = progress;
+    run.last = Some(progress);
+    if let (Some(video), Some(started)) = (steps.first_mut(), run.started) {
+        if !queued {
+            video.elapsed_s = Some(now.saturating_sub(started) / 1000);
+        }
+    }
+    let said = Steps {
+        place: "here",
+        steps,
+        queued,
+        elapsed_s: elapsed.round() as u64,
+        left_s: left.map(|left| left.round() as u64),
+        progress: progress.clamp(0.0, 0.99),
+    };
+    run.said = Some(said.clone());
+    Some(said)
+}
+
+/// Project `id`'s run that just ended at `end`: its steps as last said, each done, kept for the dialog's Done.
+fn done_steps(id: &str, end: u64, now: u64) -> Option<Steps> {
+    let mut all = runs().lock();
+    if let Some(run) = all.going.remove(id) {
+        if let Some(said) = run.said {
+            let took = run.started.and_then(|start| {
+                (end >= start && end.saturating_sub(run.prev.unwrap_or(0)) <= LOOK_MS)
+                    .then(|| (end - start) / 1000)
+            });
+            let steps = said
+                .steps
+                .into_iter()
+                .map(|step| Step {
+                    state: "done",
+                    progress: None,
+                    left_s: Some(0.0),
+                    note: None,
+                    elapsed_s: None,
+                    took_s: if step.kind == "video" { took } else { None },
+                    ..step
+                })
+                .collect();
+            let steps = Steps {
+                place: said.place,
+                steps,
+                queued: false,
+                elapsed_s: end.saturating_sub(run.since) / 1000,
+                left_s: Some(0),
+                progress: 1.0,
+            };
+            all.finished.insert(id.to_owned(), (steps, end));
+        }
+    }
+    let (steps, at) = all.finished.get(id)?.clone();
+    if now.saturating_sub(at) > FINISHED_MS {
+        all.finished.remove(id);
+        return None;
+    }
+    Some(steps)
+}
+
+/// A waiting export job's line: when it goes again, and why it waits.
+fn waiting_line(job: &crate::jobs::Job) -> String {
+    let when = if job.until == Some(Until::Encoder) {
+        " once the encoder is free".to_owned()
+    } else {
+        job.retry_at.map_or_else(String::new, |at| {
+            let clock = crate::events::clock(at);
+            format!(" at {}", clock.get(..5).unwrap_or(&clock))
+        })
+    };
+    let why = job
+        .why
+        .clone()
+        .or_else(|| job.error.clone())
+        .filter(|why| !why.is_empty())
+        .map(|why| format!(" ({})", why.strip_suffix('.').unwrap_or(&why)))
+        .unwrap_or_default();
+    format!("waiting to start again{when}{why}")
+}
+
+/// Project exports the job table holds that nothing here runs: one waiting to go again, one that failed.
+fn table_rows(app: &App) -> HashMap<String, Activity> {
+    let mut rows = HashMap::new();
+    for job in app.jobs.list_kind("export") {
+        if job.args.get("share") == Some(&Value::Bool(true))
+            || crate::ranges::is_batch(&job)
+            || !matches!(job.state, State::Waiting | State::Failed)
+        {
+            continue;
+        }
+        let Some(live) = app.store.get(&job.project) else {
+            continue;
+        };
+        let mut row = Activity {
+            id: job.project.clone(),
+            name: live.project.name.clone(),
+            path: job
+                .args
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            progress: 0.0,
+            updated_ms: job.updated_ms,
+            note: job
+                .args
+                .get("note")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            ..Activity::default()
+        };
+        if job.state == State::Failed {
+            row.state = "failed";
+            row.error = Some(
+                job.error
+                    .clone()
+                    .unwrap_or_else(|| "the export failed".to_owned()),
+            );
+        } else {
+            row.state = "queued";
+            row.waiting = Some(waiting_line(&job));
+        }
+        rows.insert(job.project.clone(), row);
+    }
+    rows
+}
+
+/// The job table's row for a project, when it says more than the registry's.
+fn newer_in_table(
+    table: &HashMap<String, Activity>,
+    id: &str,
+    registry: Option<&Activity>,
+) -> Option<Activity> {
+    let row = table.get(id)?;
+    let Some(registry) = registry else {
+        return Some(row.clone());
+    };
+    if registry.state == "queued" || registry.state == "running" {
+        return None;
+    }
+    (row.state == "queued" && row.updated_ms >= registry.updated_ms).then(|| row.clone())
+}
+
+/// The Exports queue: each export the registry or the job table knows of a project in `visible`, each going one with
+/// its steps, running and queued ones first, then the newest.
+pub fn activity(app: &App, visible: &HashSet<String>, now: u64) -> Vec<Value> {
+    let registry = app.exports.activity();
+    let table = table_rows(app);
+    let mut rows: HashMap<String, Activity> = HashMap::new();
+    for job in registry {
+        if !visible.contains(&job.id) {
+            continue;
+        }
+        let row = newer_in_table(&table, &job.id, Some(&job)).unwrap_or(job);
+        rows.insert(row.id.clone(), row);
+    }
+    for (id, row) in table {
+        if visible.contains(&id) && !rows.contains_key(&id) {
+            rows.insert(id, row);
+        }
+    }
+    let mut out: Vec<(bool, u64, Value)> = rows
+        .into_values()
+        .map(|row| {
+            let steps = match row.state {
+                "done" => done_steps(&row.id, row.updated_ms, now),
+                "queued" | "running" => steps_of(app, &row.id, &row, now),
+                _ => {
+                    runs().lock().going.remove(&row.id);
+                    None
+                }
+            };
+            let going = row.state == "queued" || row.state == "running";
+            let mut value = serde_json::to_value(&row).unwrap_or_else(|_| json!({}));
+            if let (Some(steps), Some(map)) = (steps, value.as_object_mut()) {
+                map.insert(
+                    "steps".to_owned(),
+                    serde_json::to_value(steps).unwrap_or(Value::Null),
+                );
+            }
+            (going, row.updated_ms, value)
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    out.into_iter().map(|(_, _, value)| value).collect()
+}
+
+/// Project `id`'s export as its `export` events said it last (`GET /api/projects/{id}/export`), for a page whose
+/// socket was down when one went. `None` when there's none to say.
+pub fn export_now(app: &App, id: &str) -> Option<Value> {
+    let registry = app.exports.now(id);
+    let row = newer_in_table(&table_rows(app), id, registry.as_ref()).or(registry)?;
+    Some(crate::exports::shown(&row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_said_as_a_clock() {
+        assert_eq!(clock_of(0.0), "0:00");
+        assert_eq!(clock_of(2472.4), "41:12");
+        assert_eq!(clock_of(6509.0), "1:48:29");
+    }
+
+    #[test]
+    fn a_time_shown_counts_down_and_rises_only_by_a_good_deal() {
+        let mut run = Run::default();
+        assert_eq!(smooth(&mut run, "video", Some(100.0), 0), Some(100.0));
+        let next = smooth(&mut run, "video", Some(105.0), 1000).unwrap();
+        assert!((next - 99.0).abs() < 1e-9, "{next}");
+        let jumped = smooth(&mut run, "video", Some(400.0), 2000).unwrap();
+        assert!(jumped > 98.0, "{jumped}");
+        assert_eq!(smooth(&mut run, "video", None, 3000), None);
+    }
+}

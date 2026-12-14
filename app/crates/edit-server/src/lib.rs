@@ -19,6 +19,12 @@ pub mod cloud;
 pub mod config;
 pub mod diag;
 pub mod events;
+pub mod export_bar;
+pub mod export_capacity;
+pub mod export_folder;
+pub mod export_footage;
+pub mod export_speeds;
+pub mod export_steps;
 pub mod exports;
 pub mod failure;
 pub mod files;
@@ -26,6 +32,7 @@ pub mod folder_access;
 pub mod headroom;
 pub mod house_rules;
 pub mod http;
+pub mod in_language;
 pub mod jobs;
 pub mod keychain;
 pub mod kinds;
@@ -37,12 +44,16 @@ pub mod memory;
 pub mod memory_record;
 pub mod patch;
 pub mod platform;
+pub mod playback;
+pub mod playback_stream;
 pub mod process;
+pub mod ranges;
 pub mod relay;
 pub mod render;
 pub mod routes;
 pub mod service;
 pub mod store;
+pub mod storyboard;
 pub mod trace;
 pub mod trace_read;
 pub mod waits;
@@ -71,6 +82,8 @@ pub struct App {
     pub jobs: jobs::Jobs,
     pub feed: events::Feed,
     pub exports: exports::Exports,
+    /// Smooth playback's renders (playback.rs).
+    pub playback: playback::Playback,
     pub frames: render::Frames,
     pub waits: waits::Waits,
     /// The machine's side: the window, memory, the cache, folders that may ask.
@@ -113,6 +126,7 @@ impl App {
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
+            playback: playback::Playback::default(),
             frames: render::Frames::new(store.cache_dir()),
             waits: waits::Waits::default(),
             platform: platform::Platform::new(&home),
@@ -151,6 +165,7 @@ impl Server {
             // Streams that never end (a page's socket, `edit events --follow`): let go of them.
             task.abort();
         }
+        playback::stop(&self.app);
         self.app.exports.stop_all();
         self.app.frames.stop();
         self.app.jobs.stop();
@@ -194,6 +209,8 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     events::attach(&app);
     waits::attach(&app);
     accounts::attach(&app);
+    exports::attach(&app);
+    playback::attach(&app);
     tokio::spawn({
         let app = Arc::clone(&app);
         async move { app.jobs.resume(exports::resumers(&app)).await }

@@ -284,14 +284,40 @@ async fn undone(
     .await?
 }
 
+/// A cloud project goes from the cloud first (refused while someone else edits it or the cloud can't be reached);
+/// one only there, only there. Its effects' renders in the cloud go with it.
 async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
-    let gone = blocking(move || {
-        if let Some(why) = app.store.unavailable(&id) {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, why));
-        }
-        Ok(app.store.delete(&id))
-    })
-    .await??;
+    let (local, renders) = {
+        let (app, id) = (Arc::clone(&app), id.clone());
+        blocking(move || {
+            if let Some(why) = app.store.unavailable(&id) {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+            }
+            let live = app.store.get(&id);
+            let renders: Vec<String> = live
+                .iter()
+                .flat_map(|live| live.project.media.iter())
+                .filter_map(|media| media.cloud.as_ref().map(|cloud| cloud.original.clone()))
+                .collect();
+            Ok((live.is_some(), renders))
+        })
+        .await??
+    };
+    let in_cloud = if app.cloud_projects.on() {
+        crate::cloud_projects::remove(&app, &id)
+            .await
+            .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?
+    } else {
+        false
+    };
+    {
+        let (app, id) = (Arc::clone(&app), id.clone());
+        tokio::spawn(async move { crate::effect_cloud::forget_project(&app, &id, &renders).await });
+    }
+    if !local && in_cloud {
+        return Ok(Json(json!({ "ok": true })).into_response());
+    }
+    let gone = blocking(move || app.store.delete(&id)).await?;
     if !gone {
         return Err(not_found("no such project"));
     }

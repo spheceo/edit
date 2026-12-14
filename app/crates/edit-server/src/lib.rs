@@ -9,17 +9,23 @@
 //! it's told to stop.
 
 pub mod accounts;
+pub mod archive;
 pub mod avatars;
 pub mod awake;
 pub mod cache_cleanup;
 pub mod changes;
 pub mod channel_marks;
 pub mod channels;
+pub mod chat_sync;
 pub mod clean;
 pub mod clean_view;
 pub mod cloud;
+pub mod cloud_blocks;
+pub mod cloud_media;
+pub mod cloud_projects;
 pub mod config;
 pub mod diag;
+pub mod effect_cloud;
 pub mod events;
 pub mod export_bar;
 pub mod export_capacity;
@@ -31,6 +37,7 @@ pub mod exports;
 pub mod failure;
 pub mod files;
 pub mod folder_access;
+pub mod footage_map;
 pub mod headroom;
 pub mod house_rules;
 pub mod http;
@@ -48,7 +55,9 @@ pub mod media;
 pub mod memory;
 pub mod memory_record;
 pub mod missing_media;
+pub mod mp4_index;
 pub mod native_sources;
+pub mod old_copies;
 pub mod patch;
 pub mod platform;
 pub mod playback;
@@ -57,6 +66,7 @@ pub mod process;
 pub mod ranges;
 pub mod relay;
 pub mod render;
+pub mod research_cloud;
 pub mod routes;
 pub mod service;
 pub mod slowed;
@@ -117,6 +127,13 @@ pub struct App {
     pub media: media::Processor,
     pub library: library::Library,
     pub cleans: clean::Cleans,
+    /// Slice 5a: cloud projects (the lock, push and pull), cloud media (uploads, streams, the reader), the 2 MiB
+    /// block cache, archived projects and where each project's footage is.
+    pub cloud_projects: Arc<cloud_projects::CloudProjects>,
+    pub cloud_media: cloud_media::CloudMedia,
+    pub blocks: Arc<cloud_blocks::Blocks>,
+    pub archive: archive::Archive,
+    pub footage: footage_map::Footage,
 }
 
 impl App {
@@ -141,6 +158,11 @@ impl App {
             media: media::Processor::new(store.cache_dir(), store.events.clone()),
             library: library::Library::default(),
             cleans: clean::Cleans::default(),
+            cloud_projects: Arc::new(cloud_projects::CloudProjects::open(&home, &machine)),
+            cloud_media: cloud_media::CloudMedia::new(),
+            blocks: Arc::new(cloud_blocks::Blocks::new(&store.cache_dir())),
+            archive: archive::Archive::default(),
+            footage: footage_map::Footage::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
@@ -183,6 +205,8 @@ impl Server {
             // Streams that never end (a page's socket, `edit events --follow`): let go of them.
             task.abort();
         }
+        cloud_projects::shutdown(&self.app).await;
+        self.app.cloud_projects.stop();
         playback::stop(&self.app);
         self.app.exports.stop_all();
         self.app.frames.stop();
@@ -236,10 +260,20 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             let mut resumers = exports::resumers(&app);
             resumers.extend(missing_media::resumers(&app));
             resumers.extend(clean::resumers(&app));
+            resumers.extend(cloud_media::resumers(&app));
+            cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }
     });
     clean::follow(&app);
+    cloud_projects::start(&app);
+    research_cloud::start(&app);
+    effect_cloud::start(&app);
+    // A trial server (`EDIT_TRIALS=1`) follows no archives and folds no old copies.
+    if std::env::var("EDIT_TRIALS").as_deref() != Ok("1") {
+        archive::start(&app);
+        old_copies::start(&app);
+    }
     slowed::warm(app.store.home().to_path_buf());
     let router = http::router(Arc::clone(&app));
     platform::Platform::start(&app);

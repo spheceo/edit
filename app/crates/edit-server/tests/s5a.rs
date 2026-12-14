@@ -1,0 +1,1475 @@
+//! Slice 5a: cloud projects (the lock's lease, push and pull between two machines, take-over, release, delete),
+//! cloud media (the backfill's uploads, the shared analysis, streams and the 2 MiB blocks, the loopback reader),
+//! archived projects, where footage is (pull, evict) and the sidecars (chat, research). Everything answers from a
+//! mock relay, R2 and Convex in this process; each Edit runs on a temporary home.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
+
+mod common;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use common::{bare, Client, Home, HOST};
+use edit_core::{Clip, Media, Project, Track};
+use edit_server::cloud_blocks::Priority;
+use edit_server::{archive, cloud_media, cloud_projects, research_cloud};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// What a test waits for at most.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The chat's sync state and the log are the process's: tests take turns.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// ── The mock relay, R2 and Convex ──
+
+#[derive(Clone, Debug)]
+struct Lock {
+    holder: String,
+    token: String,
+    until: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Row {
+    rev: u64,
+    storage: String,
+    name: String,
+    summary: Value,
+    updated_by: String,
+    archived: Value,
+    restore: Value,
+}
+
+#[derive(Default)]
+struct World {
+    base: String,
+    objects: HashMap<String, Vec<u8>>,
+    uploads: HashMap<String, HashMap<u64, Vec<u8>>>,
+    creates: u32,
+    /// R2 reads: (key, range asked).
+    gets: Vec<(String, String)>,
+    storage: HashMap<String, String>,
+    stored: u32,
+    projects: BTreeMap<String, Row>,
+    locks: HashMap<String, Lock>,
+    tokens: u32,
+    media: BTreeMap<String, Value>,
+    calls: Vec<(String, Value)>,
+}
+
+type Shared = Arc<StdMutex<World>>;
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn refused(status: StatusCode, error: &str) -> Response {
+    (status, Json(json!({ "error": error }))).into_response()
+}
+
+async fn r2(
+    State(world): State<Shared>,
+    Path(route): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    let key = body["key"].as_str().unwrap_or_default().to_owned();
+    let base = world.base.clone();
+    let answer = match route.as_str() {
+        "url" => json!({ "url": format!("{base}/r2/{key}") }),
+        "head" => match world.objects.get(&key) {
+            Some(bytes) => {
+                json!({ "exists": true, "size": bytes.len(), "etag": format!("\"e{}\"", bytes.len()) })
+            }
+            None => json!({ "exists": false }),
+        },
+        "list" => {
+            let prefix = body["prefix"].as_str().unwrap_or_default();
+            let mut objects: Vec<Value> = world
+                .objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, bytes)| json!({ "key": key, "size": bytes.len() }))
+                .collect();
+            objects.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+            json!({ "objects": objects })
+        }
+        "delete" => {
+            for key in body["keys"].as_array().into_iter().flatten() {
+                world.objects.remove(key.as_str().unwrap_or_default());
+            }
+            json!({ "ok": true })
+        }
+        "multipart/create" => {
+            world.creates += 1;
+            let id = format!("upload-{}", world.creates);
+            world.uploads.insert(id.clone(), HashMap::new());
+            json!({ "uploadId": id })
+        }
+        "multipart/urls" => {
+            let id = body["uploadId"].as_str().unwrap_or_default();
+            let urls: serde_json::Map<String, Value> = body["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| (n.to_string(), json!(format!("{base}/part/{id}/{n}"))))
+                .collect();
+            json!({ "urls": urls })
+        }
+        "multipart/complete" => {
+            let id = body["uploadId"].as_str().unwrap_or_default();
+            let Some(parts) = world.uploads.remove(id) else {
+                return refused(StatusCode::NOT_FOUND, "NoSuchUpload");
+            };
+            let mut numbers: Vec<u64> = parts.keys().copied().collect();
+            numbers.sort_unstable();
+            let joined: Vec<u8> = numbers.iter().flat_map(|n| parts[n].clone()).collect();
+            let size = joined.len();
+            world.objects.insert(key, joined);
+            json!({ "size": size })
+        }
+        "multipart/abort" => {
+            let id = body["uploadId"].as_str().unwrap_or_default().to_owned();
+            world.uploads.remove(&id);
+            json!({ "ok": true })
+        }
+        "idle" => json!({ "idle": [], "fresh": body["fresh"] }),
+        _ => return refused(StatusCode::NOT_FOUND, "not found"),
+    };
+    Json(answer).into_response()
+}
+
+async fn object_put(
+    State(world): State<Shared>,
+    Path(key): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let etag = format!("\"e{}\"", bytes.len());
+    world.lock().unwrap().objects.insert(key, bytes.to_vec());
+    ([(header::ETAG, etag)], "").into_response()
+}
+
+/// An object, or the range asked of it (206).
+async fn object_get(
+    State(world): State<Shared>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    world.gets.push((key.clone(), range.clone()));
+    let Some(bytes) = world.objects.get(&key).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let etag = format!("\"e{}\"", bytes.len());
+    let size = bytes.len() as u64;
+    let Some((from, to)) = range
+        .strip_prefix("bytes=")
+        .and_then(|range| range.split_once('-'))
+    else {
+        return (
+            [
+                (header::ETAG, etag),
+                (header::CONTENT_TYPE, "video/mp4".to_owned()),
+            ],
+            bytes,
+        )
+            .into_response();
+    };
+    let from: u64 = from.parse().unwrap();
+    let to: u64 = if to.is_empty() {
+        size - 1
+    } else {
+        to.parse::<u64>().unwrap().min(size - 1)
+    };
+    if from >= size {
+        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+    }
+    let piece = bytes[from as usize..=to as usize].to_vec();
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [
+            (header::ETAG, etag),
+            (header::CONTENT_TYPE, "video/mp4".to_owned()),
+            (header::CONTENT_RANGE, format!("bytes {from}-{to}/{size}")),
+            (header::ACCEPT_RANGES, "bytes".to_owned()),
+        ],
+        piece,
+    )
+        .into_response()
+}
+
+async fn part_put(
+    State(world): State<Shared>,
+    Path((id, n)): Path<(String, u64)>,
+    bytes: Bytes,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    let Some(upload) = world.uploads.get_mut(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    upload.insert(n, bytes.to_vec());
+    ([(header::ETAG, format!("\"p{n}\""))], "").into_response()
+}
+
+async fn storage_post(State(world): State<Shared>, body: String) -> Json<Value> {
+    let mut world = world.lock().unwrap();
+    world.stored += 1;
+    let id = format!("storage-{}", world.stored);
+    world.storage.insert(id.clone(), body);
+    Json(json!({ "storageId": id }))
+}
+
+async fn storage_get(State(world): State<Shared>, Path(id): Path<String>) -> Response {
+    match world.lock().unwrap().storage.get(&id) {
+        Some(body) => body.clone().into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn failed(code: &str, message: &str, data: Value) -> Response {
+    let mut data = data;
+    data["code"] = json!(code);
+    Json(json!({ "status": "error", "errorMessage": message, "errorData": data })).into_response()
+}
+
+fn lock_of(world: &World, id: &str) -> Option<Lock> {
+    world
+        .locks
+        .get(id)
+        .filter(|lock| lock.until > now_ms())
+        .cloned()
+}
+
+fn row_json(world: &World, id: &str, row: &Row) -> Value {
+    let lock = lock_of(world, id).map_or(
+        Value::Null,
+        |lock| json!({ "holder": lock.holder, "until": lock.until }),
+    );
+    json!({
+        "projectId": id,
+        "name": row.name,
+        "rev": row.rev,
+        "bodyUrl": format!("{}/storage/{}", world.base, row.storage),
+        "lock": lock,
+        "summary": row.summary,
+        "updatedBy": row.updated_by,
+        "updatedAt": now_ms(),
+        "archived": row.archived,
+        "restore": row.restore,
+    })
+}
+
+async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
+    let mut world = world.lock().unwrap();
+    let path = body["path"].as_str().unwrap_or_default().to_owned();
+    let args = body["args"].clone();
+    world.calls.push((path.clone(), args.clone()));
+    let id = args["projectId"].as_str().unwrap_or_default().to_owned();
+    let value = match path.as_str() {
+        "edit:acquireLock" => {
+            let holder = args["holder"].as_str().unwrap_or_default().to_owned();
+            match lock_of(&world, &id) {
+                Some(lock) if lock.holder != holder && args["force"] != json!(true) => {
+                    json!({ "acquired": false, "heldBy": lock.holder })
+                }
+                _ => {
+                    world.tokens += 1;
+                    let token = format!("token-{}", world.tokens);
+                    world.locks.insert(
+                        id,
+                        Lock {
+                            holder,
+                            token: token.clone(),
+                            until: now_ms() + 3_000,
+                        },
+                    );
+                    json!({ "acquired": true, "token": token })
+                }
+            }
+        }
+        "edit:renewLock" => {
+            let token = args["lockToken"].as_str().unwrap_or_default();
+            match world.locks.get_mut(&id) {
+                Some(lock) if lock.token == token => {
+                    lock.until = now_ms() + 3_000;
+                    json!({ "renewed": true })
+                }
+                Some(lock) => {
+                    json!({ "renewed": false, "until": lock.until, "heldBy": lock.holder })
+                }
+                None => json!({ "renewed": false }),
+            }
+        }
+        "edit:releaseLock" => {
+            let token = args["lockToken"].as_str().unwrap_or_default();
+            if world.locks.get(&id).is_some_and(|lock| lock.token == token) {
+                world.locks.remove(&id);
+            }
+            Value::Null
+        }
+        "edit:getProject" => match world.projects.get(&id).cloned() {
+            Some(row) => row_json(&world, &id, &row),
+            None => Value::Null,
+        },
+        "edit:listProjects" => {
+            let rows: Vec<Value> = world
+                .projects
+                .clone()
+                .iter()
+                .map(|(id, row)| row_json(&world, id, row))
+                .collect();
+            json!(rows)
+        }
+        "edit:deleteProject" => {
+            let token = args["lockToken"].as_str();
+            if let Some(lock) = lock_of(&world, &id) {
+                if Some(lock.token.as_str()) != token {
+                    return failed(
+                        "locked",
+                        "someone else is editing it",
+                        json!({ "heldBy": lock.holder }),
+                    );
+                }
+            }
+            let deleted = world.projects.remove(&id).is_some();
+            world.locks.remove(&id);
+            json!({ "deleted": deleted })
+        }
+        "edit:uploadUrl" => json!(format!("{}/upload", world.base)),
+        "edit:commitProject" => {
+            let holder = args["holder"].as_str().unwrap_or_default().to_owned();
+            if let Some(lock) = lock_of(&world, &id) {
+                if lock.holder != holder || args["lockToken"].as_str() != Some(lock.token.as_str())
+                {
+                    return failed(
+                        "locked",
+                        "someone else is editing it",
+                        json!({ "heldBy": lock.holder }),
+                    );
+                }
+            }
+            let base = args["baseRev"].as_u64().unwrap_or(0);
+            let row = world.projects.entry(id).or_default();
+            if row.rev != base {
+                return failed("conflict", "the cloud has a newer version", json!({}));
+            }
+            row.rev += 1;
+            row.storage = args["storageId"].as_str().unwrap_or_default().to_owned();
+            row.name = args["name"].as_str().unwrap_or_default().to_owned();
+            row.summary = args["summary"].clone();
+            row.updated_by = holder;
+            json!({ "rev": row.rev })
+        }
+        "edit:getMedia" => world
+            .media
+            .get(args["source"].as_str().unwrap_or_default())
+            .cloned()
+            .unwrap_or(Value::Null),
+        "edit:listMedia" => {
+            let found: Vec<Value> = args["sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|source| {
+                    world
+                        .media
+                        .get(source.as_str().unwrap_or_default())
+                        .cloned()
+                })
+                .collect();
+            json!(found)
+        }
+        "edit:putMedia" => {
+            let source = args["source"].as_str().unwrap_or_default().to_owned();
+            let record = world.media.entry(source).or_insert_with(|| json!({}));
+            for (name, value) in args.as_object().unwrap() {
+                record[name] = value.clone();
+            }
+            Value::Null
+        }
+        "edit:clearRestore" => {
+            if let Some(row) = world.projects.get_mut(&id) {
+                row.archived = Value::Null;
+                row.restore = Value::Null;
+            }
+            Value::Null
+        }
+        _ => Value::Null,
+    };
+    Json(json!({ "status": "success", "value": value })).into_response()
+}
+
+/// The mock, listening on loopback: its base URL and its world.
+async fn mock() -> (String, Shared) {
+    let world: Shared = Arc::default();
+    let router = Router::new()
+        .route("/v1/cloud/r2/{*route}", post(r2))
+        .route("/v1/cloud/convex", post(convex))
+        .route("/r2/{*key}", put(object_put).get(object_get))
+        .route("/part/{id}/{n}", put(part_put))
+        .route("/upload", post(storage_post))
+        .route("/storage/{id}", get(storage_get))
+        .with_state(Arc::clone(&world));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    world.lock().unwrap().base = base.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (base, world)
+}
+
+/// An Edit on a temporary home with the cloud on (a relay token), asking the mock, with short waits.
+fn open(home: &Home, base: &str, start: bool) -> Client {
+    let client = Client::open(home);
+    let app = &client.app;
+    app.accounts.configure(|settings| {
+        settings.url = base.to_owned();
+        settings.relay_token = Some("test-token".to_owned());
+        settings.open_browser = false;
+        settings.desktop_notices = false;
+    });
+    app.relay.set_url(base);
+    app.relay.set_unchecked_wait(Duration::from_millis(0));
+    app.cloud.set_timing(|timing| {
+        timing.retry_unit = Duration::from_millis(1);
+        timing.file_part = 1 << 20;
+        timing.resumable_from = 1 << 20;
+        timing.query_retry = Duration::from_millis(10);
+    });
+    app.cloud_projects.set_timing(|t| {
+        t.heartbeat = 400;
+        t.viewer_ttl = 1_000;
+        t.renew_every = 300;
+        t.lease = 3_000;
+        t.quick = 1_000;
+        t.renew_call = 800;
+        t.renew_retry = 100;
+        t.slow = 5_000;
+        t.quit_budget = 1_000;
+        t.quit_call = 500;
+        t.linger = 300;
+        t.debounce = 100;
+        t.check_every = 300;
+        t.backoff_max = 500;
+        t.nap = 20;
+        t.prefetch_after = 50;
+    });
+    assert!(cloud_projects::timing_problems(&app.cloud_projects.timing()).is_empty());
+    app.cloud_media
+        .keep_free
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    app.blocks.set_floor(0);
+    if start {
+        cloud_projects::start(app);
+    }
+    client
+}
+
+/// Waits until `check` holds, saying `what` when it never does.
+async fn until(what: &str, mut check: impl FnMut() -> bool) {
+    let began = std::time::Instant::now();
+    while !check() {
+        assert!(began.elapsed() < PATIENCE, "never happened: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn until_async<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let began = std::time::Instant::now();
+    while !check().await {
+        assert!(began.elapsed() < PATIENCE, "never happened: {what}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+/// A page with project `id` open on `client`'s machine, saying so as the editor does (until dropped).
+struct Viewer(tokio::task::JoinHandle<()>);
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn view(client: &Client, id: &str, page: &str) -> Viewer {
+    let (app, id, page) = (Arc::clone(&client.app), id.to_owned(), page.to_owned());
+    Viewer(tokio::spawn(async move {
+        loop {
+            app.cloud_projects.viewing(&id, &page);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }))
+}
+
+fn called(world: &Shared, path: &str) -> usize {
+    world
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|(one, _)| one == path)
+        .count()
+}
+
+/// Changes project `id` as a person here does (on a blocking thread: the cloud's gate may wait on the lock).
+async fn change(client: &Client, id: &str, edit: impl FnOnce(&mut Project) + Send + 'static) {
+    let (app, id) = (Arc::clone(&client.app), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        app.store
+            .update(&id, "", |project| {
+                edit(project);
+                Ok(())
+            })
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn project_of(client: &Client, id: &str) -> Option<Arc<Project>> {
+    client.app.store.cached(id).map(|live| live.project)
+}
+
+fn noise(size: usize, seed: u8) -> Vec<u8> {
+    (0..size)
+        .map(|at| (at as u8).wrapping_mul(31).wrapping_add(seed) ^ ((at >> 9) as u8))
+        .collect()
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn media(value: Value) -> Media {
+    serde_json::from_value(value).unwrap()
+}
+
+/// A request with a range, as the page's player and FFmpeg read.
+async fn ranged(client: &Client, path: &str, range: &str) -> common::Answer {
+    client
+        .send(bare(
+            Method::GET,
+            path,
+            &[
+                ("host", HOST),
+                ("x-edit-token", client.token.as_str()),
+                ("range", range),
+            ],
+        ))
+        .await
+}
+
+// ── Cloud projects ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lock_is_leased_renewed_taken_over_and_released_between_two_machines() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let (home_a, home_b) = (Home::new(), Home::new());
+    let a = open(&home_a, &base, true);
+    let b = open(&home_b, &base, true);
+    let holder_a = a.app.cloud_projects.holder().to_owned();
+    let holder_b = b.app.cloud_projects.holder().to_owned();
+    assert_ne!(holder_a, holder_b);
+
+    // A project made on A while the cloud was off is only on A.
+    a.app
+        .accounts
+        .configure(|settings| settings.relay_token = None);
+    let id = a.new_project("Two Macs").await;
+    a.app
+        .accounts
+        .configure(|settings| settings.relay_token = Some("test-token".to_owned()));
+    let local = a.get(&format!("/api/projects/{id}/cloud")).await.json();
+    assert_eq!(local, json!({ "cloud": false, "on": true }));
+
+    // Moved to the cloud while open on A: pushed under A's lock, its state kept in cloud/projects.json.
+    let _page_a = view(&a, &id, "page-a");
+    let moved = a
+        .post(&format!("/api/projects/{id}/cloud/upload"), json!({}))
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.text());
+    assert_eq!(moved.json()["cloud"], true);
+    until("A's first push", || {
+        world
+            .lock()
+            .unwrap()
+            .projects
+            .get(&id)
+            .is_some_and(|row| row.rev >= 1)
+    })
+    .await;
+    until("A holds the lock", || {
+        world
+            .lock()
+            .unwrap()
+            .locks
+            .get(&id)
+            .is_some_and(|lock| lock.holder == holder_a)
+    })
+    .await;
+    let state = home_a.path().join("cloud/projects.json");
+    until("A's state saved", || {
+        std::fs::read_to_string(&state)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|saved| {
+                saved[&id]["rev"].as_u64() >= Some(1) && saved[&id]["token"].is_string()
+            })
+    })
+    .await;
+    until_async("A's status says it holds it", || async {
+        let status = a.get(&format!("/api/projects/{id}/cloud")).await.json();
+        status["lock"] == "held" && status["sync"] == "synced"
+    })
+    .await;
+
+    // The lease is renewed while A has it open.
+    let renewed = called(&world, "edit:renewLock");
+    until("a renewal", || called(&world, "edit:renewLock") > renewed).await;
+
+    // B opens it: brought down from the cloud, read only while A holds it.
+    let opened = b
+        .post(
+            &format!("/api/projects/{id}/cloud/open"),
+            json!({ "client": "page-b" }),
+        )
+        .await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.text());
+    let _page_b = view(&b, &id, "page-b");
+    assert_eq!(project_of(&b, &id).unwrap().name, "Two Macs");
+    let shown = b.get(&format!("/api/projects/{id}/cloud")).await.json();
+    assert_eq!(shown["lock"], "elsewhere", "{shown}");
+    assert_eq!(shown["sync"], "readonly", "{shown}");
+    assert_eq!(shown["writable"], false, "{shown}");
+    // B's edit is refused while A edits it.
+    let (app_b, refused_id) = (Arc::clone(&b.app), id.clone());
+    let refused = tokio::task::spawn_blocking(move || {
+        app_b.store.update(&refused_id, "", |project| {
+            project.name = "Too soon".to_owned();
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    assert!(refused.is_err());
+    // A heartbeat answers the status as it is.
+    let beat = b
+        .post(
+            &format!("/api/projects/{id}/cloud/open"),
+            json!({ "client": "page-b", "heartbeat": true }),
+        )
+        .await
+        .json();
+    assert_eq!(beat["cloud"], true);
+    // A wrong body is refused as serde refuses it.
+    let wrong = b
+        .post(
+            &format!("/api/projects/{id}/cloud/open"),
+            json!({ "client": 5 }),
+        )
+        .await;
+    assert_eq!(
+        wrong.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        wrong.text()
+    );
+
+    // B takes it over; A hears it at its next renewal.
+    let taken = b
+        .post(&format!("/api/projects/{id}/cloud/takeover"), json!({}))
+        .await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.text());
+    until("B holds the lock", || {
+        world
+            .lock()
+            .unwrap()
+            .locks
+            .get(&id)
+            .is_some_and(|lock| lock.holder == holder_b)
+    })
+    .await;
+    until_async("A hears it lost the lock", || async {
+        a.get(&format!("/api/projects/{id}/cloud")).await.json()["lock"] == "elsewhere"
+    })
+    .await;
+    let held = b.get("/api/cloud/held").await.json();
+    assert!(
+        held["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|one| one["id"] == id.as_str()),
+        "{held}"
+    );
+
+    // B edits: pushed as the next rev; A, with it open, pulls it.
+    change(&b, &id, |project| {
+        "Renamed on B".clone_into(&mut project.name)
+    })
+    .await;
+    until("B's push", || {
+        world
+            .lock()
+            .unwrap()
+            .projects
+            .get(&id)
+            .is_some_and(|row| row.name == "Renamed on B" && row.rev >= 2)
+    })
+    .await;
+    until("A pulls B's edit", || {
+        project_of(&a, &id).is_some_and(|project| project.name == "Renamed on B")
+    })
+    .await;
+
+    // The cloud's list for Home: one project, held by B.
+    let listed = a.get("/api/cloud/projects").await.json();
+    let row = listed["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(row["here"], false, "{row}");
+    assert!(row["holder"].is_string(), "{row}");
+    assert_eq!(row["local"], true, "{row}");
+    let host = a.get("/api/host/projects").await.json();
+    let mine = host["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(mine["cloud"], true, "{mine}");
+    assert_eq!(mine["here"], true, "{mine}");
+    assert_eq!(mine["name"], "Renamed on B", "{mine}");
+
+    // A can't delete it while B edits it.
+    let refused = a.delete(&format!("/api/projects/{id}")).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text());
+    assert!(world.lock().unwrap().projects.contains_key(&id));
+
+    // B closes it and lets it go; then deletes it from everywhere.
+    drop(_page_b);
+    let closed = b
+        .post(
+            &format!("/api/projects/{id}/cloud/close"),
+            json!({ "client": "page-b" }),
+        )
+        .await;
+    assert_eq!(closed.status, StatusCode::OK, "{}", closed.text());
+    let released = b
+        .post(&format!("/api/projects/{id}/cloud/release"), json!({}))
+        .await;
+    assert_eq!(released.status, StatusCode::OK, "{}", released.text());
+    until("B's lock let go", || {
+        world
+            .lock()
+            .unwrap()
+            .locks
+            .get(&id)
+            .is_none_or(|lock| lock.holder != holder_b)
+    })
+    .await;
+    drop(_page_a);
+    a.post(
+        &format!("/api/projects/{id}/cloud/close"),
+        json!({ "client": "page-a" }),
+    )
+    .await;
+    until("A's lock let go", || {
+        !world.lock().unwrap().locks.contains_key(&id)
+    })
+    .await;
+    let gone = b.delete(&format!("/api/projects/{id}")).await;
+    assert_eq!(gone.status, StatusCode::OK, "{}", gone.text());
+    assert!(!world.lock().unwrap().projects.contains_key(&id));
+    assert!(b.app.store.get(&id).is_none());
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(home_b.path().join("cloud/projects.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(saved.get(&id).is_none(), "{saved}");
+
+    cloud_projects::shutdown(&a.app).await;
+    cloud_projects::shutdown(&b.app).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cloud_state_reads_as_the_ts_server_kept_it_and_survives_a_restart() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+
+    // A home the TypeScript server kept: its name for teammates and each project's state read as they are.
+    let old = Home::new();
+    std::fs::write(old.path().join("cloud.json"), r#"{"holder":"Studio Mac"}"#).unwrap();
+    std::fs::create_dir_all(old.path().join("cloud")).unwrap();
+    std::fs::write(
+        old.path().join("cloud/projects.json"),
+        r#"{"p1-old":{"rev":3,"dirty":true,"token":"t-1"},"p2-bad":{"rev":"three"}}"#,
+    )
+    .unwrap();
+    let kept = open(&old, &base, false);
+    assert!(
+        kept.app.cloud_projects.holder().starts_with("Studio Mac #"),
+        "{}",
+        kept.app.cloud_projects.holder()
+    );
+    let status = kept.app.cloud_projects.status("p1-old");
+    assert_eq!(
+        (
+            status["cloud"].clone(),
+            status["rev"].clone(),
+            status["dirty"].clone()
+        ),
+        (json!(true), json!(3), json!(true))
+    );
+    assert_eq!(kept.app.cloud_projects.status("p2-bad")["cloud"], false);
+
+    // Pushed and held, then Edit quits: the lock let go, the rev kept; started again, it's the same cloud project.
+    let home = Home::new();
+    let a = open(&home, &base, true);
+    let holder = a.app.cloud_projects.holder().to_owned();
+    let id = a.new_project("Kept").await;
+    let page = view(&a, &id, "page-a");
+    until("the push", || {
+        world
+            .lock()
+            .unwrap()
+            .projects
+            .get(&id)
+            .is_some_and(|row| row.rev >= 1)
+    })
+    .await;
+    until("the lock", || {
+        world
+            .lock()
+            .unwrap()
+            .locks
+            .get(&id)
+            .is_some_and(|lock| lock.holder == holder)
+    })
+    .await;
+    let rev = world.lock().unwrap().projects[&id].rev;
+    drop(page);
+    cloud_projects::shutdown(&a.app).await;
+    assert!(!world.lock().unwrap().locks.contains_key(&id));
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join("cloud/projects.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved[&id]["rev"], rev, "{saved}");
+    assert!(
+        saved[&id].get("token").is_none_or(Value::is_null),
+        "{saved}"
+    );
+    drop(a);
+
+    let again = open(&home, &base, true);
+    assert_eq!(again.app.cloud_projects.holder(), holder);
+    let status = again.app.cloud_projects.status(&id);
+    assert_eq!(status["cloud"], true, "{status}");
+    assert_eq!(status["rev"], rev, "{status}");
+    let _page = view(&again, &id, "page-a");
+    until_async("held again", || async {
+        again.get(&format!("/api/projects/{id}/cloud")).await.json()["lock"] == "held"
+    })
+    .await;
+    cloud_projects::shutdown(&again.app).await;
+}
+
+// ── Cloud media ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backfill_puts_footage_and_its_analysis_up_and_another_machine_streams_it() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let (home_a, home_b) = (Home::new(), Home::new());
+    let a = open(&home_a, &base, true);
+    let b = open(&home_b, &base, true);
+
+    // A project made with the cloud on is a cloud project from the start; open on A.
+    let id = a.new_project("Backfilled").await;
+    let _page_a = view(&a, &id, "page-a");
+    until("A's first push", || {
+        world
+            .lock()
+            .unwrap()
+            .projects
+            .get(&id)
+            .is_some_and(|row| row.rev >= 1)
+    })
+    .await;
+
+    // A sound only on A, with a transcript paid for here.
+    let file = home_a.path().join("uploads").join(&id).join("tone.wav");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let bytes = noise(300_000, 7);
+    std::fs::write(&file, &bytes).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let dir = a.app.media.media_dir(&path);
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript =
+        json!({ "model": "scribe_v1", "words": [{ "text": "hello", "start": 0.0, "end": 0.5 }] });
+    std::fs::write(dir.join("transcript.json"), transcript.to_string()).unwrap();
+    let added = path.clone();
+    change(&a, &id, move |project| {
+        project.media.push(media(json!({
+            "id": "m1", "name": "tone.wav", "path": added, "kind": "audio", "duration": 1.0,
+        })));
+    })
+    .await;
+
+    // The push's backfill puts the sound up as its own preview, the transcript beside it, and the change goes up.
+    until("the backfill", || {
+        project_of(&a, &id)
+            .is_some_and(|project| project.media.iter().any(|media| media.cloud.is_some()))
+    })
+    .await;
+    let hex = hex_of(&bytes);
+    let original = format!("edit/originals/sha256/{hex}/tone.wav");
+    let sound = project_of(&a, &id).unwrap().media[0].clone();
+    let cloud = sound.cloud.clone().unwrap();
+    assert_eq!(cloud.source, format!("sha256:{hex}"));
+    assert_eq!(cloud.original, original);
+    assert_eq!(cloud.proxy.as_deref(), Some(original.as_str()));
+    assert_eq!(cloud.size, bytes.len() as u64);
+    assert_eq!(
+        sound.path,
+        cloud_media::playback_path(&original, a.app.port())
+    );
+    assert_eq!(world.lock().unwrap().objects.get(&original), Some(&bytes));
+    let record = world
+        .lock()
+        .unwrap()
+        .media
+        .get(&cloud.source)
+        .cloned()
+        .unwrap();
+    assert_eq!(record["originalReady"], true, "{record}");
+    assert_eq!(record["proxyReady"], true, "{record}");
+    assert_eq!(record["proxyKey"], original.as_str(), "{record}");
+    let shared = format!("edit/analysis/sha256/{hex}/transcript.json");
+    until("the transcript shared", || {
+        world.lock().unwrap().objects.contains_key(&shared)
+    })
+    .await;
+    until("the backfill's change pushed", || {
+        let world = world.lock().unwrap();
+        world
+            .projects
+            .get(&id)
+            .and_then(|row| world.storage.get(&row.storage))
+            .is_some_and(|body| body.contains(&original))
+    })
+    .await;
+    // Its hash is remembered by the file's size and times.
+    let hashes = std::fs::read_to_string(home_a.path().join("hashes.json")).unwrap();
+    assert!(hashes.contains(&hex), "{hashes}");
+
+    // A person's backfill answers what it did: nothing left (a sound is its own preview, not an original kept here).
+    let again = a
+        .post(&format!("/api/projects/{id}/cloud/backfill"), json!({}))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    assert_eq!(
+        again.json(),
+        json!({
+            "analysis_shared": 0, "failed": [], "missing": [], "skipped": [], "uploaded": [],
+            "originals": { "differs": [], "going_up": [], "held": [], "unknown": [] },
+        })
+    );
+    // A project that isn't here has nothing to backfill.
+    let nowhere = a
+        .post("/api/projects/p1-404/cloud/backfill", json!({}))
+        .await;
+    assert_eq!(nowhere.status, StatusCode::BAD_REQUEST);
+
+    // B opens it: the sound streams from R2 and the transcript comes down, nothing heard again.
+    let opened = b
+        .post(
+            &format!("/api/projects/{id}/cloud/open"),
+            json!({ "client": "page-b" }),
+        )
+        .await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.text());
+    let _page_b = view(&b, &id, "page-b");
+    let there = project_of(&b, &id).unwrap().media[0].path.clone();
+    assert_eq!(there, cloud_media::playback_path(&original, b.app.port()));
+    let b_dir = b.app.media.media_dir(&there);
+    until("B has the transcript", || {
+        b_dir.join("transcript.json").is_file()
+    })
+    .await;
+    let fetched: Value =
+        serde_json::from_str(&std::fs::read_to_string(b_dir.join("transcript.json")).unwrap())
+            .unwrap();
+    assert_eq!(fetched["words"][0]["text"], "hello");
+    let streamed = ranged(
+        &b,
+        &format!("/api/projects/{id}/media/m1/audio"),
+        "bytes=100-199",
+    )
+    .await;
+    assert_eq!(
+        streamed.status,
+        StatusCode::PARTIAL_CONTENT,
+        "{}",
+        streamed.text()
+    );
+    assert_eq!(streamed.bytes, bytes[100..200].to_vec());
+    let whole = b.get(&format!("/api/projects/{id}/media/m1/audio")).await;
+    assert!(whole.status.is_success(), "{}", whole.text());
+    assert_eq!(whole.bytes, bytes);
+
+    // A file only A has, added later, is named until A puts it up.
+    change(&a, &id, |project| {
+        project.media.push(media(json!({
+            "id": "m2", "name": "only-on-a.wav", "path": "/nowhere/only-on-a.wav", "kind": "audio", "duration": 1.0,
+        })));
+    })
+    .await;
+    assert_eq!(
+        cloud_media::stranded(&project_of(&a, &id).unwrap()),
+        vec!["only-on-a.wav".to_owned()]
+    );
+
+    cloud_projects::shutdown(&a.app).await;
+    cloud_projects::shutdown(&b.app).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn previews_blocks_and_the_reader_read_cloud_ranges() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let bytes = noise(5 << 20, 3);
+    let hex = hex_of(&bytes);
+    let proxy = format!("edit/proxies/sha256/{hex}.mp4");
+    let original = format!("edit/originals/sha256/{hex}/a.mp4");
+    {
+        let mut world = world.lock().unwrap();
+        world.objects.insert(proxy.clone(), bytes.clone());
+        world.objects.insert(original.clone(), bytes.clone());
+    }
+
+    // The preview: a range of the proxy, the connection closed after it (FFmpeg reopens to seek).
+    let preview = format!(
+        "/api/cloud/preview?key={}",
+        cloud_media::encode_component(&proxy)
+    );
+    let read = ranged(&client, &preview, "bytes=0-99").await;
+    assert_eq!(read.status, StatusCode::PARTIAL_CONTENT, "{}", read.text());
+    assert_eq!(read.bytes, bytes[..100].to_vec());
+    assert_eq!(read.header("connection"), Some("close"));
+    let invalid = client.get("/api/cloud/preview?key=nope").await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert!(invalid.text().contains("invalid cloud preview key"));
+    let export = client
+        .get("/api/cloud/preview?key=edit%2Fexports%2Fp1-1%2Ffinal.mp4")
+        .await;
+    assert_eq!(export.status, StatusCode::BAD_REQUEST);
+    assert!(
+        export
+            .text()
+            .contains("aren't served through /api/cloud/preview"),
+        "{}",
+        export.text()
+    );
+
+    // A block asked twice at once is read from R2 once, and kept on disk in its 2 MiB file.
+    let source = cloud_media::block_source(&app, &proxy);
+    let before = world.lock().unwrap().gets.len();
+    let (one, two) = tokio::join!(
+        app.blocks.block(&proxy, 1, &source, Priority::Asked, false),
+        app.blocks.block(&proxy, 1, &source, Priority::Asked, false),
+    );
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_eq!(one, two);
+    assert_eq!(one.to_vec(), bytes[2 << 20..4 << 20].to_vec());
+    let asked: Vec<(String, String)> = world.lock().unwrap().gets[before..].to_vec();
+    let second = asked
+        .iter()
+        .filter(|(key, range)| *key == proxy && range == "bytes=2097152-4194303")
+        .count();
+    assert_eq!(second, 1, "{asked:?}");
+    until("the block kept on disk", || {
+        app.blocks
+            .blocks_here(&proxy)
+            .is_some_and(|(_, here)| here.contains(&1))
+    })
+    .await;
+
+    // A whole copy here: served from the disk, R2 not asked.
+    cloud_media::fetch_whole_copy(&app, &proxy).await.unwrap();
+    let copy = cloud_media::local_path(&app.store.cache_dir(), &proxy);
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    let read = ranged(&client, &preview, "bytes=10-19").await;
+    assert_eq!(read.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(read.bytes, bytes[10..20].to_vec());
+    assert!(!world
+        .lock()
+        .unwrap()
+        .gets
+        .iter()
+        .any(|(_, range)| range == "bytes=10-19"));
+
+    // The reader: ranges of the original, open-ended reads in pieces growing from 256 KiB.
+    let url = cloud_media::reader_url(&app, &original, "a.mp4");
+    let path = url.split_once("127.0.0.1:").unwrap().1;
+    let path = &path[path.find('/').unwrap()..];
+    let size = bytes.len();
+    let piece = ranged(&client, path, "bytes=10-19").await;
+    assert_eq!(
+        piece.status,
+        StatusCode::PARTIAL_CONTENT,
+        "{}",
+        piece.text()
+    );
+    assert_eq!(piece.bytes, bytes[10..20].to_vec());
+    assert_eq!(
+        piece.header("content-range"),
+        Some(format!("bytes 10-19/{size}").as_str())
+    );
+    assert_eq!(piece.header("connection"), Some("close"));
+    let first = ranged(&client, path, "bytes=0-").await;
+    assert_eq!(first.bytes.len(), 256 << 10);
+    assert_eq!(
+        first.header("content-range"),
+        Some(format!("bytes 0-262143/{size}").as_str())
+    );
+    let next = ranged(&client, path, "bytes=262144-").await;
+    assert_eq!(next.bytes.len(), 512 << 10);
+    assert_eq!(next.bytes, bytes[262_144..262_144 + (512 << 10)].to_vec());
+    let bad = ranged(&client, path, "bytes=x-").await;
+    assert_eq!(bad.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    let past = ranged(&client, path, &format!("bytes={size}-")).await;
+    assert_eq!(past.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        past.header("content-range"),
+        Some(format!("bytes */{size}").as_str())
+    );
+    let unknown = client
+        .get("/api/cloud/reader/0123456789abcdef0123456789abcdef/a.mp4")
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+
+    // An export reads the original: its file here when there is one, else through the reader.
+    let mut project = Project::new(
+        "p1-1".into(),
+        "Export".into(),
+        edit_core::Settings::default(),
+    );
+    project.media.push(media(json!({
+        "id": "m1", "name": "a.mp4", "path": cloud_media::playback_path(&proxy, app.port()), "kind": "video",
+        "duration": 10.0, "width": 1920, "height": 1080,
+        "cloud": { "source": format!("sha256:{hex}"), "original": original, "proxy": proxy, "size": size },
+    })));
+    let reading = cloud_media::for_export(&app, &project);
+    assert!(
+        reading.media[0].path.contains("/api/cloud/reader/"),
+        "{}",
+        reading.media[0].path
+    );
+    let mine = home.path().join("a.mp4");
+    std::fs::write(&mine, &bytes).unwrap();
+    cloud_media::remember_local_original(&app.store.cache_dir(), &original, &mine);
+    let reading = cloud_media::for_export(&app, &project);
+    assert_eq!(reading.media[0].path, mine.to_string_lossy());
+
+    // Signed out: no stream.
+    let off_home = Home::new();
+    let off = Client::open(&off_home);
+    let refused = off.get(&preview).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        refused.text()
+    );
+}
+
+// ── Archives and footage ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_project_is_freed_here_and_restored() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let id = client.new_project("Archived").await;
+    let file = home.path().join("uploads").join(&id).join("clip.wav");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, noise(50_000, 1)).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let dir = app.media.media_dir(&path);
+    std::fs::create_dir_all(dir.join("watch")).unwrap();
+    std::fs::write(dir.join("transcript.json"), "{}").unwrap();
+    std::fs::write(dir.join("watch/abc.json"), "{}").unwrap();
+    std::fs::write(dir.join("thumbs.jpg"), "picture").unwrap();
+    let added = path.clone();
+    change(&client, &id, move |project| {
+        project.media.push(media(json!({ "id": "m1", "name": "clip.wav", "path": added, "kind": "audio", "duration": 1.0 })));
+    })
+    .await;
+
+    // Archived on Repack: heard at the next look, the footage and previews freed, the paid analysis kept.
+    world.lock().unwrap().projects.insert(
+        id.clone(),
+        Row {
+            rev: 1,
+            name: "Archived".into(),
+            archived: json!({ "at": 1 }),
+            ..Row::default()
+        },
+    );
+    archive::poll(&app).await.unwrap();
+    assert!(!file.exists());
+    assert!(dir.join("transcript.json").is_file());
+    assert!(dir.join("watch/abc.json").is_file());
+    assert!(!dir.join("thumbs.jpg").exists());
+    let here = archive::archived(home.path());
+    // The sound and its preview.
+    assert_eq!(here[&id].freed, 50_007);
+    assert!(cloud_media::no_footage(home.path()).contains(&id));
+    let status = client.get("/api/projects/status").await.json();
+    assert_eq!(
+        status[&id]["archived"],
+        json!({ "restoring": false, "error": null }),
+        "{status}"
+    );
+    assert_eq!(status[&id]["exported"], false);
+
+    // Restored by hand: nothing of it was in the cloud, so nothing to bring; the cloud told, the marks gone.
+    let started = client
+        .post(&format!("/api/projects/{id}/restore"), json!({}))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    assert_eq!(started.json(), json!({ "started": true }));
+    until("the restore", || {
+        !archive::archived(home.path()).contains_key(&id)
+    })
+    .await;
+    assert!(called(&world, "edit:clearRestore") >= 1);
+    assert!(!cloud_media::no_footage(home.path()).contains(&id));
+    let again = client
+        .post(&format!("/api/projects/{id}/restore"), json!({}))
+        .await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert!(again.text().contains("this project isn't archived"));
+
+    // Cleared footage: none here, asked of the cloud on opening.
+    let footage = client
+        .get(&format!("/api/projects/{id}/footage"))
+        .await
+        .json();
+    assert_eq!(footage, json!({ "cleared": null, "job": null }));
+    let check = client
+        .post(&format!("/api/projects/{id}/footage/check"), json!({}))
+        .await
+        .json();
+    assert_eq!(check, json!({ "missing": [] }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn footage_is_pulled_here_held_and_let_go() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let bytes = noise(400_000, 9);
+    let hex = hex_of(&bytes);
+    let original = format!("edit/originals/sha256/{hex}/shot.mp4");
+    let proxy = format!("edit/proxies/sha256/{hex}.mp4");
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(original.clone(), bytes.clone());
+    let id = client.new_project("Pulled").await;
+    let (path, cloud_original, cloud_proxy) = (
+        cloud_media::playback_path(&proxy, app.port()),
+        original.clone(),
+        proxy.clone(),
+    );
+    let size = bytes.len();
+    change(&client, &id, move |project| {
+        project.tracks.push(serde_json::from_value::<Track>(json!({ "id": "t1", "kind": "video" })).unwrap());
+        project.media.push(media(json!({
+            "id": "m1", "name": "shot.mp4", "path": path, "kind": "video", "duration": 10.0, "width": 1920, "height": 1080,
+            "cloud": { "source": format!("sha256:{hex}"), "original": cloud_original, "proxy": cloud_proxy, "size": size },
+        })));
+        project.clips.push(
+            serde_json::from_value::<Clip>(json!({ "id": "c1", "track": "t1", "start": 0, "duration": 60, "type": "video", "media": "m1" }))
+                .unwrap(),
+        );
+    })
+    .await;
+
+    let pulled = client
+        .post(&format!("/api/projects/{id}/footage/pull"), json!({}))
+        .await;
+    assert_eq!(pulled.status, StatusCode::OK, "{}", pulled.text());
+    let state = pulled.json();
+    assert_eq!(state["files"], 1, "{state}");
+    assert_eq!(state["total"], size, "{state}");
+    until_async("the pull", || async {
+        client
+            .get(&format!("/api/projects/{id}/footage/where"))
+            .await
+            .json()["pulling"]["finished"]
+            == true
+    })
+    .await;
+    let here = cloud_media::local_path(&app.store.cache_dir(), &original);
+    assert_eq!(std::fs::read(&here).unwrap(), bytes);
+    let known = cloud_media::read_local_originals(&app.store.cache_dir());
+    assert!(known.contains_key(&original));
+    app.footage.forget();
+    let place = client
+        .get(&format!("/api/projects/{id}/footage/where"))
+        .await
+        .json();
+    assert_eq!(
+        place["here"],
+        json!({ "bytes": size, "complete": true }),
+        "{place}"
+    );
+    assert_eq!(place["where"], json!([]));
+    assert_eq!(place["pulling"]["error"], Value::Null);
+    let held = client.get("/api/footage/held").await.json();
+    assert_eq!(held["projects"][&id]["bytes"], size, "{held}");
+    assert!(held["totalBytes"].as_u64().unwrap() >= size as u64);
+
+    let evicted = client
+        .post(&format!("/api/projects/{id}/footage/evict"), json!({}))
+        .await;
+    assert_eq!(evicted.status, StatusCode::OK, "{}", evicted.text());
+    let evicted = evicted.json();
+    for field in ["freed", "files", "kept", "held"] {
+        assert!(evicted.get(field).is_some(), "{evicted}");
+    }
+
+    let nowhere = client
+        .post("/api/projects/p1-404/footage/pull", json!({}))
+        .await;
+    assert_eq!(nowhere.status, StatusCode::NOT_FOUND, "{}", nowhere.text());
+    assert!(nowhere.text().contains("No such project here."));
+    let idle = client.get("/api/footage/idle?fresh=1").await;
+    assert_eq!(idle.status, StatusCode::OK, "{}", idle.text());
+    assert_eq!(idle.json()["fresh"], true);
+}
+
+// ── Sidecars ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chat_and_research_follow_a_cloud_project_to_another_machine() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let (home_a, home_b) = (Home::new(), Home::new());
+    let a = open(&home_a, &base, true);
+    let b = open(&home_b, &base, true);
+    let id = a.new_project("With a chat").await;
+    let _page_a = view(&a, &id, "page-a");
+    until("A's first push", || {
+        world
+            .lock()
+            .unwrap()
+            .projects
+            .get(&id)
+            .is_some_and(|row| row.rev >= 1)
+    })
+    .await;
+
+    // A chat and research on A: the chat goes up after the next push, once its saves settle; the research's lists
+    // on their own round.
+    let chat = json!({ "savedAt": 5, "entries": [{ "kind": "user", "text": "cut it tighter" }] });
+    std::fs::write(a.app.store.chat_path(&id), chat.to_string()).unwrap();
+    let research: PathBuf = research_cloud::dir(home_a.path(), &id);
+    std::fs::create_dir_all(&research).unwrap();
+    std::fs::write(research.join("index.json"), "[]").unwrap();
+    std::fs::write(research.join("articles.json"), "[{\"title\":\"A case\"}]").unwrap();
+    change(&a, &id, |project| {
+        "With a chat, cut".clone_into(&mut project.name)
+    })
+    .await;
+    let chat_key = edit_server::chat_sync::chat_key(&id);
+    until("the chat up", || {
+        world.lock().unwrap().objects.contains_key(&chat_key)
+    })
+    .await;
+    assert_eq!(research_cloud::push(&a.app, &id).await.unwrap(), 2);
+    assert_eq!(research_cloud::push(&a.app, &id).await.unwrap(), 0);
+    assert!(world
+        .lock()
+        .unwrap()
+        .objects
+        .contains_key(&format!("edit/research/projects/{id}/articles.json")));
+
+    // B opens it: the chat and the research come with it.
+    let opened = b
+        .post(
+            &format!("/api/projects/{id}/cloud/open"),
+            json!({ "client": "page-b" }),
+        )
+        .await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.text());
+    let b_chat = b.app.store.chat_path(&id);
+    until("B has the chat", || b_chat.is_file()).await;
+    let read: Value = serde_json::from_str(&std::fs::read_to_string(&b_chat).unwrap()).unwrap();
+    assert_eq!(read["entries"][0]["text"], "cut it tighter");
+    let b_research = research_cloud::dir(home_b.path(), &id);
+    until("B has the research", || {
+        b_research.join("articles.json").is_file()
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(b_research.join("articles.json")).unwrap(),
+        "[{\"title\":\"A case\"}]"
+    );
+
+    cloud_projects::shutdown(&a.app).await;
+    cloud_projects::shutdown(&b.app).await;
+}

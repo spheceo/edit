@@ -2322,6 +2322,8 @@ fn render_all(
         // Its renders read from where the edit has them now; footage gone on without plays nothing.
         let live = app.store.get(id).map(|live| (*live.project).clone());
         let reading = crate::export_footage::playable(&home, &located(project, live.as_ref()));
+        // Cloud footage read at full quality: its original here, else through the loopback reader (cloud_media.rs).
+        let reading = crate::cloud_media::for_export(app, &reading);
         if let Some(why) = signed_out_for(app, &reading, plan.start, plan.end) {
             let mut attrs = Map::new();
             attrs.insert("waits_for".to_owned(), json!("a sign-in"));

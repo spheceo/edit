@@ -3,8 +3,10 @@
 //! page and the `edit` command can't tell which server they're talking to.
 
 pub mod host;
+pub mod logs;
 pub mod projects;
 pub mod streams;
+pub mod waits;
 
 use std::sync::Arc;
 
@@ -21,6 +23,8 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(projects::routes())
         .merge(host::routes())
         .merge(streams::routes())
+        .merge(logs::routes())
+        .merge(waits::routes())
 }
 
 /// Runs file and CPU work off the async workers; a panic in it answers 500.

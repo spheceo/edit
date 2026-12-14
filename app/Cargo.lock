@@ -1150,6 +1150,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "parking_lot",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

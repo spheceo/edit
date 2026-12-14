@@ -13,13 +13,19 @@ pub mod config;
 pub mod diag;
 pub mod events;
 pub mod exports;
+pub mod failure;
 pub mod files;
 pub mod http;
 pub mod jobs;
+pub mod log_read;
 pub mod patch;
 pub mod render;
 pub mod routes;
 pub mod store;
+pub mod trace;
+pub mod trace_read;
+pub mod waits;
+pub mod wyhash;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -43,6 +49,7 @@ pub struct App {
     pub feed: events::Feed,
     pub exports: exports::Exports,
     pub frames: render::Frames,
+    pub waits: waits::Waits,
     /// This computer's name, as teammates see it.
     pub machine: String,
     pub allowed_hosts: RwLock<Vec<String>>,
@@ -60,6 +67,7 @@ impl App {
         let store = store::Store::open(&config.home)?;
         let home = store.home().to_path_buf();
         diag::open(&home);
+        trace::open_file(&home);
         // Process-wide in the engine: the first server in a process sets them.
         edit_engine::util::use_tools(config::tool("ffmpeg"), config::tool("ffprobe"));
         edit_engine::util::use_cache_dir(store.cache_dir());
@@ -71,6 +79,7 @@ impl App {
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
             frames: render::Frames::new(store.cache_dir()),
+            waits: waits::Waits::default(),
             api_token: config.token.then(|| config::api_token(&home)),
             web: config.web_dir(),
             started: Instant::now(),
@@ -108,6 +117,8 @@ impl Server {
         }
         self.app.exports.stop_all();
         self.app.frames.stop();
+        self.app.jobs.stop();
+        let _ = tokio::task::spawn_blocking(trace::flush).await;
         if self.app.api_token.is_some() {
             config::mark_quit(self.app.store.home());
         }
@@ -143,14 +154,23 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             app.store.home().display()
         ),
     );
+    events::attach(&app);
+    waits::attach(&app);
+    tokio::spawn({
+        let app = Arc::clone(&app);
+        async move { app.jobs.resume(exports::resumers(&app)).await }
+    });
     let router = http::router(Arc::clone(&app));
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = stopped.await;
-            })
-            .await
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stopped.await;
+        })
+        .await
     });
     Ok(Server {
         addr,

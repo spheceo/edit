@@ -99,7 +99,7 @@ impl App {
         diag::open(&home);
         trace::open_file(&home);
         // Process-wide in the engine: the first server in a process sets them.
-        edit_engine::util::use_tools(config::tool("ffmpeg"), config::tool("ffprobe"));
+        edit_engine::util::use_tools(config::tool("ffmpeg"));
         edit_engine::util::use_cache_dir(store.cache_dir());
         edit_engine::log::use_sink(Box::new(diag::EngineSink));
         let machine = config::machine_name().unwrap_or_else(|| "this computer".to_owned());

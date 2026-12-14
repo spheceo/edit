@@ -149,15 +149,28 @@ S2 can be split across two delegates: S2a (jobs, waits, logs and trace) and S2b 
 - measure_audio, set_loudness, level_footage, voice_polish, listen, media_masks, smooth_slow_motion
 - list_library, add_from_library
 
-### S4 — Accounts, relay, channels
+### S4 — Accounts, relay, channels (done)
 
-- **Accounts (`accounts.ts`):** PKCE against accounts.spheceo.com, device code, `GET /callback`, renewal 30 s before expiry. The refresh token is kept in the Keychain; the keychain code moves out of `edit-native` into a shared crate.
-- **Relay client (`relay.ts`):** reqwest, bearer, renew once on 401, curl-free.
-- **`cloud.ts`:** R2 presign, multipart upload journals in `uploads/`, ranged downloads, Convex `query`/`mutation`.
-- **Channels:** `/api/channels*`, `/api/groups*`, `/api/watermarks`, channel watermark previews (`channels.ts`, `channel_marks.ts`).
-- **Gating:** kinds gating (`store.visible/unavailable`, `kinds.mayStart`); `POST /api/projects` with a channel, and `/prepare` (`channel_move`).
-- **YouTube sign-in:** `/api/youtube/*` (Chrome profile reading needs SQLite: `rusqlite`).
-- **Also:** `seen` and `later` through the relay, avatars.
+| Area | What came over |
+|---|---|
+| Accounts (`accounts.rs`, `keychain.rs`) | PKCE (S256) and `state`, `GET /callback`, RFC 8628 device code, renewal 5 min early (and in the last 30 s), rotation under `renew_gate` + `<home>/.sign-in.lock`, `invalid_grant` once more then compare-and-delete, retries 15 s ×3 then 60 s (Retry-After honoured), revoke on sign-out. Keychain on signed macOS builds (edit-engine's Security calls), the home's `sign-in.json` elsewhere |
+| Relay (`relay.rs`, `service.rs`) | reqwest + rustls, bearer, one renewal on 401, the 503 "couldn't check your sign-in" waited out (90 s, one wait for all), reach and `/health` |
+| Cloud (`cloud.rs`) | R2 presign/head/list/delete/copy, single PUT or multipart (16 MiB parts, 8 at once, 4 tries 2/4/8 s), resumable from 32 MiB with Bun's journal format in `uploads/`, the 1 KB/s-for-60 s stall rule, ranged downloads via `.partial` + `.etag` (If-Range), Convex query (3 tries) / mutation / action |
+| Kinds (`kinds.rs`, `store.rs`) | `may_work`/`may_start`/`may_channel`, `store.visible` filtering, `unavailable` → 403 on read/delete, `refusal_of` on every save, `starting_on` for a channel's first save, `created_by` |
+| Channels (`channels.rs`, `channel_marks.rs`, `routes/channels.rs`) | `/api/channels*`, `/api/groups*`, `/api/watermarks`, watermark file/upload/preview, `POST /api/projects` with a channel, `/api/projects/{id}/prepare`, moving an edit onto a channel |
+| Also | `/api/seen`, `/api/later` (cloud side), `/api/avatar`, `/api/youtube/{sign-in,sign-in/check,waiting}` (Chrome's cookie names via rusqlite on a copy), the map tiles proxy (`map_tiles.rs`, unmounted) |
+
+S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no longer holds.
+
+**Known differences until later slices:**
+- **Host status.** `/api/host/status`'s sign-in fields stay S2b's to fill from `app.accounts.status()`.
+- **Add-ons.** None yet: every channel makes long form, `addons` is `[]`, and the taught lessons' text isn't read.
+- **Tracing.** No per-line pacing or trace spans around relay and Convex calls; desktop notices and focusing the window after a sign-in are logged only.
+- **yt-dlp.** Found (`EDIT_YTDLP`, `<home>/bin/yt-dlp`, PATH), never downloaded or freshened, and the bundled quickjs isn't looked for; `/api/youtube/waiting` is always `null` until the downloads move (S5).
+- **Done.** Marking a Trello card done doesn't follow it on the board.
+- **Watermark preview.** Draws the mark over the whole project, not story spans; the default frame is 10 s in, and the in-story header is left out.
+- **Prepare/convert.** Skips the local Writer script read (asks the cloud's `writer:getScript`), the cloud lock (`mayWrite`, S5) and opening the agent's new conversation (S6b).
+- **Map tiles.** `map_tiles::forward_tiles` is ready; mounting `/api/maps/tiles/*` is S6c's.
 
 ### S5 — Cloud sync and collaboration (needs S3, S4)
 

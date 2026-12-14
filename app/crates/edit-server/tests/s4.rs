@@ -1,0 +1,1021 @@
+//! Slice 4: signing in (PKCE and a device code), a refused token renewed, the relay, R2 (presigned, multipart,
+//! resumed from its journal), Convex, the channels and groups under the kinds rule, seen and Done, avatars and the
+//! YouTube sign-in from Chrome. Everything answers from a mock accounts site, relay and R2 in this process.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
+
+mod common;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use common::{Client, Home};
+use edit_server::accounts::base64url;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// What a test waits for at most.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The log, the YouTube sign-in's Chrome folder and the avatars' memory are the process's: tests take turns.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// ── The mock accounts site, relay and R2 ──
+
+#[derive(Default)]
+struct World {
+    base: String,
+    perms: Vec<String>,
+    admin: bool,
+    /// The PKCE challenge from the authorize URL the browser was sent to.
+    challenge: Option<String>,
+    /// The device code was approved on the site.
+    approved: bool,
+    issued: u32,
+    access: HashSet<String>,
+    refresh: HashSet<String>,
+    /// Access tokens the relay turns away (401).
+    refuse: HashSet<String>,
+    grants: Vec<String>,
+    revoked: Vec<String>,
+    objects: HashMap<String, Vec<u8>>,
+    uploads: HashMap<String, HashMap<u64, Vec<u8>>>,
+    creates: u32,
+    part_puts: HashMap<u64, u32>,
+    /// A part R2 refuses once (403).
+    fail_part: Option<u64>,
+    convex: Vec<(String, String, Value)>,
+    answers: HashMap<String, Value>,
+    relay_gets: Vec<String>,
+}
+
+type Shared = Arc<StdMutex<World>>;
+
+fn refused(status: StatusCode, error: &str) -> Response {
+    (status, Json(json!({ "error": error }))).into_response()
+}
+
+fn jwt(world: &World, n: u32) -> String {
+    let claims = json!({
+        "sub": "person-1",
+        "email": "sam@example.com",
+        "name": "Sam",
+        "perms": world.perms,
+        "admin": world.admin,
+        "n": n,
+    });
+    format!(
+        "{}.{}.sig{n}",
+        base64url(br#"{"alg":"none"}"#),
+        base64url(claims.to_string().as_bytes())
+    )
+}
+
+fn issue(world: &mut World) -> Value {
+    world.issued += 1;
+    let n = world.issued;
+    let access = jwt(world, n);
+    let refresh = format!("refresh-{n}-abcdefgh");
+    world.access.insert(access.clone());
+    world.refresh.insert(refresh.clone());
+    json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": 3600,
+        "token_type": "Bearer",
+        "user": { "email": "sam@example.com", "name": "Sam" },
+    })
+}
+
+async fn token(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
+    let mut world = world.lock().unwrap();
+    let grant = body["grant_type"].as_str().unwrap_or_default().to_owned();
+    world.grants.push(grant.clone());
+    match grant.as_str() {
+        "authorization_code" => {
+            let verifier = body["code_verifier"].as_str().unwrap_or_default();
+            let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
+            if body["code"] != "good-code" || world.challenge.as_deref() != Some(challenge.as_str())
+            {
+                return refused(StatusCode::BAD_REQUEST, "invalid_grant");
+            }
+            Json(issue(&mut world)).into_response()
+        }
+        "refresh_token" => {
+            let given = body["refresh_token"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if !world.refresh.remove(&given) {
+                return refused(StatusCode::BAD_REQUEST, "invalid_grant");
+            }
+            Json(issue(&mut world)).into_response()
+        }
+        "urn:ietf:params:oauth:grant-type:device_code" => {
+            if !world.approved {
+                return refused(StatusCode::BAD_REQUEST, "authorization_pending");
+            }
+            world.approved = false;
+            Json(issue(&mut world)).into_response()
+        }
+        _ => refused(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
+    }
+}
+
+async fn device(State(world): State<Shared>) -> Json<Value> {
+    let base = world.lock().unwrap().base.clone();
+    Json(json!({
+        "device_code": "device-1",
+        "user_code": "ABCD-EFGH",
+        "verification_uri": format!("{base}/device"),
+        "verification_uri_complete": format!("{base}/device?code=ABCD-EFGH"),
+        "expires_in": 600,
+        "interval": 0.02,
+    }))
+}
+
+async fn revoke(State(world): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
+    let given = body["token"].as_str().unwrap_or_default().to_owned();
+    world.lock().unwrap().revoked.push(given);
+    Json(json!({}))
+}
+
+/// The relay's check of the bearer token: whether it's one it takes.
+fn signed(world: &World, headers: &HeaderMap) -> bool {
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    !world.refuse.contains(given) && world.access.contains(given)
+}
+
+async fn r2(
+    State(world): State<Shared>,
+    Path(route): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    if !signed(&world, &headers) {
+        return refused(StatusCode::UNAUTHORIZED, "sign in again");
+    }
+    let key = body["key"].as_str().unwrap_or_default().to_owned();
+    let base = world.base.clone();
+    let answer = match route.as_str() {
+        "url" => json!({ "url": format!("{base}/r2/{key}") }),
+        "head" => match world.objects.get(&key) {
+            Some(bytes) => {
+                json!({ "exists": true, "size": bytes.len(), "etag": format!("\"e{}\"", bytes.len()) })
+            }
+            None => json!({ "exists": false }),
+        },
+        "list" => {
+            let prefix = body["prefix"].as_str().unwrap_or_default();
+            let mut objects: Vec<Value> = world
+                .objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, bytes)| json!({ "key": key, "size": bytes.len() }))
+                .collect();
+            objects.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+            json!({ "objects": objects })
+        }
+        "delete" => {
+            for key in body["keys"].as_array().into_iter().flatten() {
+                world.objects.remove(key.as_str().unwrap_or_default());
+            }
+            json!({ "ok": true })
+        }
+        "multipart/create" => {
+            world.creates += 1;
+            let id = format!("upload-{}", world.creates);
+            world.uploads.insert(id.clone(), HashMap::new());
+            json!({ "uploadId": id })
+        }
+        "multipart/urls" => {
+            let id = body["uploadId"].as_str().unwrap_or_default();
+            let urls: serde_json::Map<String, Value> = body["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| (n.to_string(), json!(format!("{base}/part/{id}/{n}"))))
+                .collect();
+            json!({ "urls": urls })
+        }
+        "multipart/complete" => {
+            let id = body["uploadId"].as_str().unwrap_or_default();
+            let Some(parts) = world.uploads.remove(id) else {
+                return refused(StatusCode::NOT_FOUND, "NoSuchUpload");
+            };
+            let mut numbers: Vec<u64> = parts.keys().copied().collect();
+            numbers.sort_unstable();
+            let joined: Vec<u8> = numbers.iter().flat_map(|n| parts[n].clone()).collect();
+            let size = joined.len();
+            world.objects.insert(key, joined);
+            json!({ "size": size })
+        }
+        "multipart/abort" => {
+            let id = body["uploadId"].as_str().unwrap_or_default().to_owned();
+            world.uploads.remove(&id);
+            json!({ "ok": true })
+        }
+        _ => return refused(StatusCode::NOT_FOUND, "not found"),
+    };
+    Json(answer).into_response()
+}
+
+async fn object_put(
+    State(world): State<Shared>,
+    Path(key): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let etag = format!("\"e{}\"", bytes.len());
+    world.lock().unwrap().objects.insert(key, bytes.to_vec());
+    ([(header::ETAG, etag)], "").into_response()
+}
+
+async fn object_get(State(world): State<Shared>, Path(key): Path<String>) -> Response {
+    match world.lock().unwrap().objects.get(&key) {
+        Some(bytes) => (
+            [(header::ETAG, format!("\"e{}\"", bytes.len()))],
+            bytes.clone(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn part_put(
+    State(world): State<Shared>,
+    Path((id, n)): Path<(String, u64)>,
+    bytes: Bytes,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    *world.part_puts.entry(n).or_default() += 1;
+    if world.fail_part == Some(n) {
+        world.fail_part = None;
+        return (
+            StatusCode::FORBIDDEN,
+            "<Error><Code>AccessDenied</Code><Message>Not this time</Message></Error>",
+        )
+            .into_response();
+    }
+    let Some(upload) = world.uploads.get_mut(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    upload.insert(n, bytes.to_vec());
+    ([(header::ETAG, format!("\"p{n}\""))], "").into_response()
+}
+
+async fn convex(
+    State(world): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    if !signed(&world, &headers) {
+        return refused(StatusCode::UNAUTHORIZED, "sign in again");
+    }
+    let kind = body["kind"].as_str().unwrap_or_default().to_owned();
+    let path = body["path"].as_str().unwrap_or_default().to_owned();
+    world
+        .convex
+        .push((kind, path.clone(), body["args"].clone()));
+    let value = world.answers.get(&path).cloned().unwrap_or(Value::Null);
+    if let Some(error) = value.get("__error").and_then(Value::as_str) {
+        return Json(json!({ "status": "error", "errorMessage": error })).into_response();
+    }
+    Json(json!({ "status": "success", "value": value })).into_response()
+}
+
+async fn channels_relay(
+    State(world): State<Shared>,
+    Path(route): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    if !signed(&world, &headers) {
+        return refused(StatusCode::UNAUTHORIZED, "sign in again");
+    }
+    world
+        .relay_gets
+        .push(format!("{route}?{}", query.unwrap_or_default()));
+    match route.as_str() {
+        "resolve" => Json(json!({ "channel": { "youtubeId": "UC123", "title": "Case Files", "handle": "@casefiles" } }))
+            .into_response(),
+        "videos" => Json(json!({ "channel": { "youtubeId": "UC123", "title": "Case Files" }, "videos": [{ "id": "v1", "title": "One" }] }))
+            .into_response(),
+        _ => refused(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
+/// The mock, listening on loopback: its base URL and its world.
+async fn mock() -> (String, Shared) {
+    let world: Shared = Arc::default();
+    let router = Router::new()
+        .route("/app/token", post(token))
+        .route("/app/device", post(device))
+        .route("/app/revoke", post(revoke))
+        .route(
+            "/.well-known/jwks.json",
+            get(|| async { Json(json!({ "keys": [] })) }),
+        )
+        .route("/v1/cloud/r2/{*route}", post(r2))
+        .route("/v1/cloud/convex", post(convex))
+        .route("/v1/channels/{route}", get(channels_relay))
+        .route("/r2/{*key}", put(object_put).get(object_get))
+        .route("/part/{id}/{n}", put(part_put))
+        .with_state(Arc::clone(&world));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    world.lock().unwrap().base = base.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (base, world)
+}
+
+/// An Edit on a temporary home that asks the mock, with short waits.
+fn open(home: &Home, base: &str) -> Client {
+    let client = Client::open(home);
+    let app = &client.app;
+    app.accounts.configure(|settings| {
+        settings.url = base.to_owned();
+        settings.relay_token = None;
+        settings.open_browser = false;
+        settings.desktop_notices = false;
+    });
+    app.accounts.set_timing(|timing| {
+        timing.token_wait = Duration::from_millis(100);
+        timing.invalid_grant = Duration::from_millis(10);
+        timing.first = Duration::from_millis(50);
+        timing.then = Duration::from_millis(50);
+    });
+    app.relay.set_url(base);
+    app.relay.set_unchecked_wait(Duration::from_millis(0));
+    app.cloud.set_timing(|timing| {
+        timing.retry_unit = Duration::from_millis(1);
+        timing.file_part = 1 << 20;
+        timing.resumable_from = 1 << 20;
+        timing.query_retry = Duration::from_millis(10);
+    });
+    client
+}
+
+/// Signed in with a device code the mock approves, with `perms`.
+async fn sign_in_with_code(client: &Client, world: &Shared, perms: &[&str], admin: bool) {
+    {
+        let mut world = world.lock().unwrap();
+        world.perms = perms.iter().map(|perm| (*perm).to_owned()).collect();
+        world.admin = admin;
+    }
+    let started = client.post("/api/account/device", json!({})).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let shown = started.json();
+    assert_eq!(shown["device"]["user_code"], "ABCD-EFGH");
+    assert_eq!(shown["signing_in"], true);
+    world.lock().unwrap().approved = true;
+    tokio::time::timeout(PATIENCE, client.app.accounts.device_polled())
+        .await
+        .unwrap();
+    let status = client.get("/api/account").await.json();
+    assert_eq!(status["signed_in"], true, "{status}");
+    assert_eq!(status["device"], Value::Null);
+}
+
+fn query_of(url: &str, name: &str) -> String {
+    reqwest::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+        .unwrap()
+}
+
+// ── Signing in ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pkce_sign_in_keeps_the_refresh_token_and_sign_out_revokes_it() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+
+    let before = client.get("/api/account").await.json();
+    assert_eq!(before["signed_in"], false);
+    assert_eq!(before["accounts"], base.as_str());
+    assert_eq!(before["required"], true);
+
+    let started = client.post("/api/account/sign-in", json!({})).await.json();
+    let url = started["url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("{base}/app/authorize?")), "{url}");
+    assert_eq!(query_of(url, "code_challenge_method"), "S256");
+    assert_eq!(query_of(url, "client_id"), "edit");
+    assert!(query_of(url, "redirect_uri").starts_with("http://127.0.0.1:"));
+    world.lock().unwrap().challenge = Some(query_of(url, "code_challenge"));
+    let state = query_of(url, "state");
+
+    // A callback with another state is turned away, and the sign-in still waits for its own.
+    let wrong = client.get("/callback?code=good-code&state=not-it").await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    assert!(
+        wrong.text().contains("isn't the one Edit started"),
+        "{}",
+        wrong.text()
+    );
+
+    let started = client.post("/api/account/sign-in", json!({})).await.json();
+    let url = started["url"].as_str().unwrap();
+    world.lock().unwrap().challenge = Some(query_of(url, "code_challenge"));
+    let state_now = query_of(url, "state");
+    assert_ne!(state, state_now, "each sign-in has its own state");
+    let back = client
+        .get(&format!("/callback?code=good-code&state={state_now}"))
+        .await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.text());
+    assert_eq!(back.header("cache-control"), Some("no-store"));
+    assert!(
+        back.text().contains("Signed in as sam@example.com."),
+        "{}",
+        back.text()
+    );
+
+    let status = client.get("/api/account").await.json();
+    assert_eq!(status["signed_in"], true);
+    assert_eq!(status["person"]["email"], "sam@example.com");
+    let kept = std::fs::read_to_string(home.path().join("sign-in.json")).unwrap();
+    assert!(
+        kept.contains("refresh-1-abcdefgh"),
+        "the refresh token is kept in the home's file"
+    );
+    let access = client.app.accounts.access_token().unwrap();
+    assert!(!kept.contains(&access), "the access token is never written");
+
+    let out = client.post("/api/account/sign-out", json!({})).await.json();
+    assert_eq!(out["signed_in"], false);
+    assert_eq!(world.lock().unwrap().revoked, ["refresh-1-abcdefgh"]);
+    let kept = std::fs::read_to_string(home.path().join("sign-in.json")).unwrap_or_default();
+    assert!(!kept.contains("refresh-1-abcdefgh"), "forgotten here too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_code_signs_in_and_a_refused_token_is_renewed_once() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    sign_in_with_code(&client, &world, &["edit.bodycam"], false).await;
+    let grants = world.lock().unwrap().grants.clone();
+    assert!(
+        grants.iter().all(|grant| grant.ends_with("device_code")),
+        "{grants:?}"
+    );
+
+    // The relay turns the token away: renewed (the refresh token rotated), and the call goes again with the new one.
+    let first = client.app.accounts.access_token().unwrap();
+    world.lock().unwrap().refuse.insert(first.clone());
+    assert!(!client.app.cloud.has("edit/test/nothing.bin").await.unwrap());
+    let second = client.app.accounts.access_token().unwrap();
+    assert_ne!(first, second);
+    {
+        let world = world.lock().unwrap();
+        assert_eq!(
+            world
+                .grants
+                .iter()
+                .filter(|grant| *grant == "refresh_token")
+                .count(),
+            1
+        );
+        assert!(
+            !world.refresh.contains("refresh-1-abcdefgh"),
+            "the used refresh token is spent"
+        );
+    }
+    let kept = std::fs::read_to_string(home.path().join("sign-in.json")).unwrap();
+    assert!(kept.contains("refresh-2-abcdefgh"), "{kept}");
+}
+
+// ── R2 and Convex ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_presigns_heads_lists_downloads_and_removes() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let cloud = Arc::clone(&client.app.cloud);
+    assert!(!cloud.enabled());
+    sign_in_with_code(&client, &world, &[], true).await;
+    assert!(cloud.enabled());
+
+    cloud
+        .upload_bytes(b"hello cloud".to_vec(), "edit/test/a.txt")
+        .await
+        .unwrap();
+    cloud
+        .upload_bytes(vec![7; 3000], "edit/test/b.bin")
+        .await
+        .unwrap();
+    assert_eq!(
+        world.lock().unwrap().objects["edit/test/a.txt"],
+        b"hello cloud"
+    );
+
+    let head = cloud.head("edit/test/a.txt").await.unwrap().unwrap();
+    assert_eq!(head.size, 11);
+    let listed = cloud.list("edit/test/").await.unwrap();
+    let keys: Vec<&str> = listed.iter().map(|one| one.key.as_str()).collect();
+    assert_eq!(keys, ["edit/test/a.txt", "edit/test/b.bin"]);
+    assert!(cloud.list("other/").await.is_err(), "only Edit's keys");
+    assert!(cloud.upload_bytes(vec![1], "../escape").await.is_err());
+
+    let dest = home.path().join("down").join("a.txt");
+    cloud
+        .download("edit/test/a.txt", &dest, None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"hello cloud");
+    assert!(!edit_server::cloud::partial_path(&dest).exists());
+
+    cloud.remove(&["edit/test/a.txt".to_owned()]).await.unwrap();
+    assert!(!cloud.has("edit/test/a.txt").await.unwrap());
+    assert!(cloud.has("edit/test/b.bin").await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_big_upload_resumes_from_its_journal() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    sign_in_with_code(&client, &world, &[], true).await;
+    let cloud = Arc::clone(&client.app.cloud);
+
+    let source = home.path().join("big.mp4");
+    let bytes: Vec<u8> = (0..(3 * (1 << 20) + 12_345))
+        .map(|i: u32| (i % 251) as u8)
+        .collect();
+    std::fs::write(&source, &bytes).unwrap();
+    world.lock().unwrap().fail_part = Some(2);
+
+    let failed = cloud
+        .upload_file(&source, "edit/media/big.mp4", None, None)
+        .await;
+    assert!(failed.is_err(), "R2 refused part 2");
+    let journals: Vec<_> = std::fs::read_dir(home.path().join("uploads"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(journals.len(), 1, "the journal is kept for the next try");
+    let journal: Value =
+        serde_json::from_slice(&std::fs::read(journals[0].path()).unwrap()).unwrap();
+    assert_eq!(journal["key"], "edit/media/big.mp4");
+    assert_eq!(journal["uploadId"], "upload-1");
+    assert!(journal["mtimeMs"].is_number());
+    assert!(journal["parts"].get("2").is_none());
+    assert_eq!(cloud.upload_journals().len(), 1);
+
+    cloud
+        .upload_file(&source, "edit/media/big.mp4", None, None)
+        .await
+        .unwrap();
+    let world = world.lock().unwrap();
+    assert_eq!(
+        world.creates, 1,
+        "the upload was picked up, not begun again"
+    );
+    assert_eq!(
+        world.part_puts[&1], 1,
+        "a part that was up isn't sent again"
+    );
+    assert_eq!(world.part_puts[&2], 2);
+    assert_eq!(world.objects["edit/media/big.mp4"], bytes);
+    assert!(std::fs::read_dir(home.path().join("uploads"))
+        .unwrap()
+        .next()
+        .is_none());
+}
+
+// ── Channels, groups and the kinds rule ──
+
+fn channel(key: &str, title: &str) -> Value {
+    json!({
+        "key": key,
+        "title": title,
+        "youtubeId": "UC123",
+        "archived": false,
+        "narration": { "kind": "voice", "voice": "v1" },
+        "group": null,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channels_list_and_change_and_projects_are_made_on_them() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+
+    // Signed out: no channels, and nothing asked.
+    let none = client.get("/api/channels").await.json();
+    assert_eq!(
+        none,
+        json!({ "channels": [], "groups": [], "teacher": false })
+    );
+
+    {
+        let mut world = world.lock().unwrap();
+        world.answers.insert(
+            "channels:listChannels".to_owned(),
+            json!([channel("case-files", "Case Files"), { "key": "old", "title": "Old", "archived": true }]),
+        );
+        world
+            .answers
+            .insert("groups:listGroups".to_owned(), json!([]));
+        world.answers.insert(
+            "channels:getChannel".to_owned(),
+            channel("case-files", "Case Files"),
+        );
+        world
+            .answers
+            .insert("edit:listLibrary".to_owned(), json!([]));
+        world.answers.insert(
+            "channels:setChannel".to_owned(),
+            channel("case-files", "Case Files"),
+        );
+    }
+    sign_in_with_code(
+        &client,
+        &world,
+        &["channel.case-files", "agent.teach"],
+        false,
+    )
+    .await;
+
+    let listed = client.get("/api/channels").await.json();
+    assert_eq!(listed["teacher"], true);
+    let keys: Vec<&str> = listed["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["case-files"], "what's put away isn't listed");
+
+    let page = client.get("/api/channels/case-files").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    assert_eq!(page.json()["addons"], json!([]));
+
+    let videos = client
+        .get("/api/channels/case-files/videos?order=recent")
+        .await;
+    assert_eq!(videos.status, StatusCode::OK, "{}", videos.text());
+    assert_eq!(videos.json()["videos"][0]["id"], "v1");
+    assert!(world
+        .lock()
+        .unwrap()
+        .relay_gets
+        .iter()
+        .any(|asked| asked.contains("order=recent")));
+
+    // A change is checked before it's sent.
+    let bad_style = client
+        .put("/api/channels/case-files", json!({ "style": "opera" }))
+        .await;
+    assert_eq!(bad_style.status, StatusCode::BAD_REQUEST);
+    assert!(
+        bad_style.text().contains("style is one of"),
+        "{}",
+        bad_style.text()
+    );
+    let bad_lane = client
+        .put(
+            "/api/channels/case-files",
+            json!({ "lanes": { "edit": 3 } }),
+        )
+        .await;
+    assert_eq!(bad_lane.status, StatusCode::BAD_REQUEST);
+    let changed = client
+        .put(
+            "/api/channels/case-files",
+            json!({ "lanes": { "edit": "Cut tight." }, "compilation": true }),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.text());
+    let sent = world
+        .lock()
+        .unwrap()
+        .convex
+        .iter()
+        .find(|(_, path, _)| path == "channels:setChannel")
+        .map(|(kind, _, args)| (kind.clone(), args.clone()))
+        .unwrap();
+    assert_eq!(sent.0, "mutation");
+    assert_eq!(
+        sent.1,
+        json!({ "key": "case-files", "lanes": { "edit": "Cut tight." }, "compilation": true })
+    );
+
+    // A project on a channel given: made with the channel's style, on it.
+    let made = client
+        .post(
+            "/api/projects",
+            json!({ "name": "Case one", "channel": "case-files" }),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let project = made.json()["project"].clone();
+    assert_eq!(project["channel"], "case-files");
+    assert_eq!(project["style"], "bodycam");
+
+    // A Short isn't made on a channel that makes long form.
+    let short = client
+        .post(
+            "/api/projects",
+            json!({ "name": "Short", "channel": "case-files", "form": "short" }),
+        )
+        .await;
+    assert_eq!(short.status, StatusCode::BAD_REQUEST);
+
+    // No edit.* given: a project with no channel can't be made, and nothing is left behind.
+    let before = client.get("/api/projects").await.json();
+    let refused = client
+        .post("/api/projects", json!({ "name": "Loose" }))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
+    assert!(refused.text().contains("accounts.spheceo.com"));
+    assert_eq!(client.get("/api/projects").await.json(), before);
+
+    // A channel not given: refused once a fresh token still doesn't carry it.
+    world
+        .lock()
+        .unwrap()
+        .answers
+        .insert("channels:getChannel".to_owned(), channel("other", "Other"));
+    let not_given = client
+        .post(
+            "/api/projects",
+            json!({ "name": "Theirs", "channel": "other" }),
+        )
+        .await;
+    assert_eq!(
+        not_given.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        not_given.text()
+    );
+    assert!(
+        not_given
+            .text()
+            .contains("Other isn't given to your account yet"),
+        "{}",
+        not_given.text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn teachers_only_change_channels_and_groups() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    {
+        let mut world = world.lock().unwrap();
+        world.answers.insert(
+            "channels:listChannels".to_owned(),
+            json!([channel("case-files", "Case Files")]),
+        );
+        world.answers.insert(
+            "groups:listGroups".to_owned(),
+            json!([{ "key": "g1", "channels": ["case-files"], "lanes": {} }]),
+        );
+        world.answers.insert(
+            "channels:saveChannel".to_owned(),
+            channel("new-one", "New One"),
+        );
+        world
+            .answers
+            .insert("edit:listLibrary".to_owned(), json!([]));
+    }
+    sign_in_with_code(&client, &world, &["channel.case-files"], false).await;
+    let listed = client.get("/api/channels").await.json();
+    assert_eq!(listed["teacher"], false);
+    assert_eq!(listed["groups"][0]["key"], "g1");
+
+    let add = client
+        .post("/api/channels", json!({ "url": "https://youtube.com/@x" }))
+        .await;
+    assert_eq!(add.status, StatusCode::FORBIDDEN);
+    let group = client.put("/api/groups/g1", json!({ "lanes": {} })).await;
+    assert_eq!(group.status, StatusCode::FORBIDDEN);
+    let read = client.get("/api/groups/g1").await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text());
+    assert_eq!(read.json()["group"]["channels"], json!(["case-files"]));
+    assert_eq!(
+        client.get("/api/groups/nope").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // A teacher adds one from its link: resolved by the relay, saved in the cloud.
+    let home2 = Home::new();
+    let teacher = open(&home2, &base);
+    sign_in_with_code(&teacher, &world, &["agent.teach"], false).await;
+    let empty = teacher.post("/api/channels", json!({ "url": "  " })).await;
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+    assert!(empty.text().contains("url: a link to the channel."));
+    let added = teacher
+        .post(
+            "/api/channels",
+            json!({ "url": "https://youtube.com/@casefiles" }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.text());
+    assert_eq!(added.json()["channel"]["key"], "new-one");
+    let saved = world
+        .lock()
+        .unwrap()
+        .convex
+        .iter()
+        .find(|(_, path, _)| path == "channels:saveChannel")
+        .map(|(_, _, args)| args.clone())
+        .unwrap();
+    assert_eq!(saved["youtube"]["youtubeId"], "UC123");
+}
+
+// ── Seen, Done, avatars, YouTube ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seen_and_done_go_through_the_cloud() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+
+    assert_eq!(
+        client.get("/api/seen").await.json(),
+        json!({ "on": false, "seen": {} })
+    );
+    let signed_out = client
+        .post("/api/later", json!({ "key": "edit:p1", "done": true }))
+        .await;
+    assert_eq!(signed_out.status, StatusCode::CONFLICT);
+
+    {
+        let mut world = world.lock().unwrap();
+        world.answers.insert(
+            "edit:listSeen".to_owned(),
+            json!([{ "key": "edit:p1", "at": 5 }, { "key": "bogus", "at": 1 }]),
+        );
+        world.answers.insert(
+            "edit:listLater".to_owned(),
+            json!([{ "key": "card:c1", "done": true, "at": 9, "by": { "sub": "s", "name": "Sam" } }, { "key": "edit:x", "done": false, "at": 1 }]),
+        );
+    }
+    sign_in_with_code(&client, &world, &[], true).await;
+    assert_eq!(
+        client.get("/api/seen").await.json(),
+        json!({ "on": true, "seen": { "edit:p1": 5 } })
+    );
+    let bad = client.post("/api/seen", json!({ "key": "card:c1" })).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        client
+            .post("/api/seen", json!({ "key": "idea:i-1", "at": 7 }))
+            .await
+            .json(),
+        json!({ "ok": true })
+    );
+
+    let later = client.get("/api/later").await.json();
+    assert_eq!(
+        later,
+        json!({ "entries": [{ "key": "card:c1", "until": null, "done": true, "at": 9, "by": { "sub": "s", "name": "Sam", "picture": null } }] })
+    );
+    let neither = client.post("/api/later", json!({ "key": "edit:p1" })).await;
+    assert_eq!(neither.status, StatusCode::BAD_REQUEST);
+    assert!(neither.text().contains("say done: true, or back: true."));
+    assert_eq!(
+        client
+            .post("/api/later", json!({ "key": "edit:p1", "done": true }))
+            .await
+            .json(),
+        json!({ "key": "edit:p1", "done": true })
+    );
+    assert_eq!(
+        client
+            .post("/api/later", json!({ "key": "edit:p1", "back": true }))
+            .await
+            .json(),
+        json!({ "key": "edit:p1", "back": true })
+    );
+    let paths: Vec<String> = world
+        .lock()
+        .unwrap()
+        .convex
+        .iter()
+        .map(|(_, path, _)| path.clone())
+        .collect();
+    assert!(paths.contains(&"edit:markSeen".to_owned()));
+    assert!(paths.contains(&"edit:setLater".to_owned()));
+    assert!(paths.contains(&"edit:clearLater".to_owned()));
+
+    world.lock().unwrap().answers.insert(
+        "edit:setLater".to_owned(),
+        json!({ "__error": "Server Error" }),
+    );
+    let failed = client
+        .post("/api/later", json!({ "key": "edit:p2", "done": true }))
+        .await;
+    assert_eq!(failed.status, StatusCode::BAD_GATEWAY);
+    assert!(failed.text().contains("Done didn't take it"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn avatars_only_come_from_google() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    let answer = client
+        .get("/api/avatar?url=https%3A%2F%2Fevil.example%2Fa.png")
+        .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert!(answer.bytes.is_empty());
+    assert_eq!(
+        client.get("/api/avatar").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_youtube_sign_in_is_read_from_chrome_by_cookie_name() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    let chrome = tempfile::tempdir().unwrap();
+    std::fs::write(
+        chrome.path().join("Local State"),
+        json!({ "profile": { "info_cache": { "Default": { "name": "Me" }, "Profile 2": { "name": "Work" } }, "last_used": "Profile 2" } })
+            .to_string(),
+    )
+    .unwrap();
+    let cookies = |dir: &str, names: &[&str]| {
+        let folder = chrome.path().join(dir).join("Network");
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = rusqlite::Connection::open(folder.join("Cookies")).unwrap();
+        db.execute(
+            "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT)",
+            [],
+        )
+        .unwrap();
+        for name in names {
+            db.execute(
+                "INSERT INTO cookies (host_key, name, value) VALUES ('.youtube.com', ?1, 'secret')",
+                [name],
+            )
+            .unwrap();
+        }
+    };
+    cookies("Default", &["LOGIN_INFO"]);
+    cookies("Profile 2", &["PREF"]);
+    std::fs::create_dir_all(chrome.path().join("Profile 10")).unwrap();
+    edit_server::youtube_auth::use_chrome_root(Some(chrome.path().to_path_buf()));
+
+    let shown = client.get("/api/youtube/sign-in").await.json();
+    edit_server::youtube_auth::use_chrome_root(None);
+    assert_eq!(shown["chrome"], true);
+    assert_eq!(
+        shown["profile"],
+        json!({ "dir": "Default", "name": "Me", "signedIn": true })
+    );
+    let dirs: Vec<&str> = shown["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["dir"].as_str().unwrap())
+        .collect();
+    assert_eq!(dirs, ["Default", "Profile 2", "Profile 10"]);
+    assert_eq!(shown["allowed"], Value::Null);
+    assert!(
+        !shown.to_string().contains("secret"),
+        "cookie values are never read"
+    );
+    assert_eq!(
+        client.get("/api/youtube/waiting").await.json(),
+        json!({ "waiting": null })
+    );
+}

@@ -6,8 +6,6 @@
 //!   GET  /api/projects/{id}/reset                      {pending: {asked_ms} | null}
 //!   POST /api/projects/{id}/reset                      {accept} → {answered}
 //!   POST /api/projects/{id}/first-prompt               {text} → {ok}: sent once its import is done
-//!   GET  /api/seen  POST /api/seen                     {on: false, seen: {}} / {ok: false}: the marks are the cloud's
-//!   GET  /api/later POST /api/later                    {entries: []} / 409: Done is the team's, in the cloud
 //!   GET  /api/projects/{id}/background                 {lines}
 //!   POST /api/projects/{id}/background/{key}/stop      {lines, said}
 //!   GET|POST /api/projects/{id}/notes, PUT|DELETE …/notes/{note}: notes need Edit's cloud
@@ -41,8 +39,6 @@ pub fn routes() -> Router<Arc<App>> {
             get(reset_pending).post(reset_answer),
         )
         .route("/api/projects/{id}/first-prompt", post(first_prompt))
-        .route("/api/seen", get(seen).post(mark_seen))
-        .route("/api/later", get(later).post(mark_later))
         .route("/api/projects/{id}/background", get(background))
         .route(
             "/api/projects/{id}/background/{key}/stop",
@@ -190,42 +186,6 @@ async fn first_prompt(
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
-/// `edit:`, `script:` or `idea:` and an id (seen.ts `KEY`).
-fn seen_key(key: &str) -> bool {
-    let Some((kind, id)) = key.split_once(':') else {
-        return false;
-    };
-    matches!(kind, "edit" | "script" | "idea")
-        && (1..=120).contains(&id.len())
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-}
-
-async fn seen() -> Response {
-    Json(json!({ "on": false, "seen": {} })).into_response()
-}
-
-async fn mark_seen(request: Request) -> ApiResult<Response> {
-    let body = Body::read(request).await?;
-    let key = field(&body, "key").and_then(|key| key.as_str().map(str::to_owned));
-    if !key.as_deref().is_some_and(seen_key) {
-        return Err(bad("key is edit:, script: or idea: and an id."));
-    }
-    Ok(Json(json!({ "ok": false })).into_response())
-}
-
-async fn later() -> Response {
-    Json(json!({ "entries": [] })).into_response()
-}
-
-async fn mark_later() -> ApiResult<Response> {
-    Err(ApiError::new(
-        StatusCode::CONFLICT,
-        "Sign in to mark things done: Done is the team's, kept in the cloud.",
-    ))
-}
-
 async fn background(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     here(&app, &id).await?;
     Ok(Json(json!({ "lines": app.platform.background.lines(&id) })).into_response())
@@ -262,19 +222,4 @@ async fn add_note(
         return Err(bad("frame (a number) is required"));
     }
     Err(bad(NOTES_NEED_CLOUD))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn seen_keys_are_a_kind_and_an_id() {
-        assert!(seen_key("edit:p1-2"));
-        assert!(seen_key("idea:abc_D"));
-        assert!(!seen_key("card:x"));
-        assert!(!seen_key("edit:"));
-        assert!(!seen_key("edit:a b"));
-        assert!(!seen_key(&format!("edit:{}", "x".repeat(121))));
-    }
 }

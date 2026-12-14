@@ -2,6 +2,8 @@
 //! (routes.ts, host.ts, waits.ts, http/server.ts), field for field, so the
 //! page and the `edit` command can't tell which server they're talking to.
 
+pub mod accounts;
+pub mod channels;
 pub mod host;
 pub mod host_ops;
 pub mod local;
@@ -10,6 +12,7 @@ pub mod projects;
 pub mod shell;
 pub mod streams;
 pub mod waits;
+pub mod youtube;
 
 use std::sync::Arc;
 
@@ -31,6 +34,9 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(shell::routes())
         .merge(host_ops::routes())
         .merge(local::routes())
+        .merge(accounts::routes())
+        .merge(channels::routes())
+        .merge(youtube::routes())
 }
 
 /// Runs file and CPU work off the async workers; a panic in it answers 500.
@@ -57,11 +63,20 @@ pub fn live_json(live: &Live) -> Response {
     )
 }
 
-/// The project, or 404 "no such project".
+/// The project, or 404 "no such project"; 403 when it's of a kind the signed-in person can't work on (hidden, not
+/// read-only: kinds.rs).
 pub fn live_or_404(app: &App, id: &str) -> ApiResult<Live> {
-    app.store
+    let live = app
+        .store
         .get(id)
-        .ok_or_else(|| not_found("no such project"))
+        .ok_or_else(|| not_found("no such project"))?;
+    if let Some(why) = app.store.unavailable(id) {
+        return Err(crate::http::error::ApiError::new(
+            StatusCode::FORBIDDEN,
+            why,
+        ));
+    }
+    Ok(live)
 }
 
 /// A five-letter name for a project id that's easy to type (short_id.ts): the first 25 bits of its sha256, base32.

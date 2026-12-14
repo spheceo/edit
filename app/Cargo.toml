@@ -9,6 +9,7 @@ members = [
     "crates/edit-native",
     "crates/edit-window",
     "crates/edit-server",
+    "crates/edit-cli",
 ]
 
 [workspace.package]

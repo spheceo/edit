@@ -1,0 +1,332 @@
+//! The commands that ask Edit to make something of a project (cli.ts):
+//!
+//!   edit export <id> [--review [--into <review>]] [--wait[=review|full]] [--json]
+//!   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--wait] [--hold-narration]
+//!   edit render <id|link> [--effect <name>] [--force] [--wait] [--timeout 2h] [--notify] [--json]
+
+use crate::client::Client;
+use crate::flags::Flags;
+use crate::json::J;
+use crate::short_id::encode;
+use crate::wait::{self, timeout_of, wait_and_say, Notify, Say};
+use crate::words::js_number;
+use crate::{err, obj, out, say, Fail, Res};
+
+/// The smallest budget an agent turn may be given (turn_budget.ts, #145): below this the first model calls and the
+/// edit's context spend nearly all of it, so Claude Code stops before any work lands.
+pub const MIN_TURN_BUDGET_USD: f64 = 5.0;
+
+/// What's wrong with a turn's budget, or None.
+pub fn budget_problem(budget: f64) -> Option<String> {
+    if !budget.is_finite() || budget <= 0.0 {
+        return Some("US dollars (5, 12.50)".to_owned());
+    }
+    if budget < MIN_TURN_BUDGET_USD {
+        return Some(format!(
+            "at least ${}: less pays for the turn's start and stops before work lands",
+            J::number_text(MIN_TURN_BUDGET_USD)
+        ));
+    }
+    None
+}
+
+/// `--budget` as dollars ("$7.50" too), refused in the command's words when it can't pay for a turn.
+pub fn budget_of(text: &str) -> Res<f64> {
+    let amount = js_number(text.strip_prefix('$').unwrap_or(text));
+    match budget_problem(amount) {
+        Some(problem) => Err(Fail::new(format!("--budget: {problem}"))),
+        None => Ok(amount),
+    }
+}
+
+/// Follows what was started to its end, as `edit wait` does (its exit code as the command's).
+async fn follow(client: &Client, what: &str, id: &str, json: bool) -> Res<()> {
+    let mut args = vec![what.to_owned(), id.to_owned()];
+    if json {
+        args.push("--json".to_owned());
+    }
+    wait::run(client, "wait", &args).await
+}
+
+pub async fn export(client: &Client, args: &[String]) -> Res<()> {
+    let given = Flags::parse(args);
+    if given.want_help() {
+        out("usage: edit export <project> [--review] [--into <id>] [--wait] [--json]");
+        return Ok(());
+    }
+    let Some(id) = given.rest.first() else {
+        return Err(Fail::new(
+            "Usage: edit export <project> [--review] [--wait]",
+        ));
+    };
+    let found = client.resolve_project(id).await?;
+    let path = encode(&found.id);
+    if given.has("review") {
+        let body = match given.get("into") {
+            Some(into) if !into.is_empty() => obj! { "into" => into },
+            _ => obj! {},
+        };
+        let res = client
+            .api("POST", &format!("/api/projects/{path}/share"), Some(&body))
+            .await?;
+        let words = res.get("url").str().map_or_else(
+            || format!("Sharing {} ({}) for review.", found.name, found.short),
+            str::to_owned,
+        );
+        say(given.json, &res, &words);
+        if given.has("wait") {
+            let mode = if given.get("wait").as_deref() == Some("full") {
+                "full"
+            } else {
+                "review"
+            };
+            return follow(client, mode, &found.id, given.json).await;
+        }
+        return Ok(());
+    }
+    let res = client
+        .api(
+            "POST",
+            &format!("/api/projects/{path}/export"),
+            Some(&obj! {}),
+        )
+        .await?;
+    let words = res.get("path").str().map_or_else(
+        || format!("Exporting {} ({}).", found.name, found.short),
+        str::to_owned,
+    );
+    say(given.json, &res, &words);
+    if given.has("wait") {
+        return follow(client, "export", &found.id, given.json).await;
+    }
+    Ok(())
+}
+
+/// Reads all of stdin (`edit do <id> -`).
+fn stdin_text() -> Res<String> {
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+        .map_err(|error| Fail::new(format!("stdin: {error}")))?;
+    Ok(text)
+}
+
+pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
+    let given = Flags::parse(args);
+    if given.want_help() {
+        out("usage: edit do <project> <instruction> [--budget <usd>] [--model <name>] [--effort <level>] [--wait] [--json]");
+        return Ok(());
+    }
+    let id = given.rest.first();
+    let said = given.rest.get(1..).unwrap_or(&[]).join(" ");
+    let Some(id) = id.filter(|_| !said.is_empty()) else {
+        return Err(Fail::new("Usage: edit do <project> <instruction> [--budget <usd>] [--model <name>] [--effort <level>] [--wait]"));
+    };
+    // Refused before anything is asked of Edit: a turn too poor to start never holds the narration or starts a server.
+    let budget = given
+        .get("budget")
+        .map(|text| budget_of(&text))
+        .transpose()?;
+    let found = client.resolve_project(id).await?;
+    let prompt = if said == "-" {
+        stdin_text()?
+    } else if given.rest.len() == 2 && said.starts_with('@') {
+        let file = said.get(1..).unwrap_or("");
+        std::fs::read_to_string(file).map_err(|error| Fail::new(format!("{file}: {error}")))?
+    } else {
+        said
+    };
+    let path = encode(&found.id);
+    if given.has("hold-narration") {
+        client
+            .api(
+                "POST",
+                &format!("/api/projects/{path}/narration-hold"),
+                Some(&obj! { "hold" => true }),
+            )
+            .await?;
+    }
+    let mut turn = obj! { "prompt" => prompt };
+    if let Some(amount) = budget {
+        turn.set("budget_usd", J::from(amount));
+    }
+    if let Some(model) = given.get("model") {
+        turn.set("model", J::from(model));
+    }
+    if let Some(effort) = given.get("effort") {
+        turn.set("effort", J::from(effort));
+    }
+    let res = client
+        .api("POST", &format!("/api/projects/{path}/agent"), Some(&turn))
+        .await?;
+    say(
+        given.json,
+        &res,
+        &format!("Started agent turn on {} ({}).", found.name, found.short),
+    );
+    if given.has("wait") {
+        return follow(client, "agent", &found.id, false).await;
+    }
+    Ok(())
+}
+
+const RENDER_USAGE: &str = "usage: edit render <project|link> [--effect <name>] [--force] [--wait] [--timeout 2h] [--notify] [--json]";
+
+/// Starts (or re-queues) unrendered timeline effects for a project (#53).
+pub async fn render(client: &Client, args: &[String]) -> Res<()> {
+    let given = Flags::parse(args);
+    if given.want_help() {
+        out(RENDER_USAGE);
+        return Ok(());
+    }
+    given.check(
+        &["effect", "force", "wait", "timeout", "notify"],
+        RENDER_USAGE,
+    )?;
+    let [query] = given.rest.as_slice() else {
+        return Err(Fail::new(RENDER_USAGE));
+    };
+    let effect = given.get("effect");
+    let timeout = timeout_of(given.get("timeout").as_deref())?;
+    let found = client.resolve_project(query).await?;
+    let mut body = obj! {};
+    if let Some(effect) = &effect {
+        body.set("name", J::from(effect.as_str()));
+    }
+    // --force: drawn again from its code here even when its render is current (#87: one that came out empty).
+    if given.has("force") {
+        body.set("force", J::Bool(true));
+    }
+    let done = client
+        .api(
+            "POST",
+            &format!("/api/projects/{}/effects/render", encode(&found.id)),
+            Some(&body),
+        )
+        .await?;
+    // Fonts an effect names that Edit couldn't fetch (#107): drawn in a stand-in, so said whatever else is.
+    let fonts = done
+        .get("fonts_missing")
+        .arr()
+        .iter()
+        .map(|one| {
+            let names = one.get("fonts").arr().iter().map(J::cell).collect::<Vec<_>>().join(", ");
+            format!("{} names fonts it hasn't, drawn in a stand-in: {names} (not on Google Fonts by that name: fetch_font the closest, or use one of Edit's faces)", one.get("name").text())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let placement = if done.get("placed_here").bool() == Some(false) {
+        format!(
+            "{} ({}): {}",
+            found.name,
+            found.short,
+            done.get("placement").text()
+        )
+    } else {
+        String::new()
+    };
+    if !given.has("wait") {
+        let list = |key: &str| done.get(key).arr().iter().map(J::cell).collect::<Vec<_>>();
+        let (started, rendering, fresh) = (list("started"), list("rendering"), list("fresh"));
+        let failed = done.get("failed").arr();
+        let mut parts = Vec::new();
+        if !started.is_empty() {
+            parts.push(format!(
+                "started {} ({})",
+                started.len(),
+                started.join(", ")
+            ));
+        }
+        if !rendering.is_empty() {
+            parts.push(format!("{} already rendering", rendering.len()));
+        }
+        if !failed.is_empty() {
+            parts.push(format!(
+                "{} failed ({})",
+                failed.len(),
+                failed
+                    .iter()
+                    .map(|one| format!("{}: {}", one.get("name").text(), one.get("state").text()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        if parts.is_empty() {
+            parts.push(if fresh.is_empty() {
+                "no effects on the timeline to render".to_owned()
+            } else {
+                format!("all {} effects already rendered", fresh.len())
+            });
+        }
+        let mut words = format!("{} ({}): {}", found.name, found.short, parts.join("; "));
+        for extra in [&fonts, &placement] {
+            if !extra.is_empty() {
+                words.push('\n');
+                words.push_str(extra);
+            }
+        }
+        say(
+            given.json,
+            &obj! { "project" => found.id.as_str() }.spread(&done),
+            &words,
+        );
+        return Ok(());
+    }
+    if !fonts.is_empty() && !given.json {
+        out(&fonts);
+    }
+    if !placement.is_empty() {
+        err(&format!("edit: {placement}"));
+    }
+    let mut query = vec![
+        ("what".to_owned(), "render".to_owned()),
+        ("project".to_owned(), found.id.clone()),
+    ];
+    if let Some(effect) = effect {
+        query.push(("effect".to_owned(), effect));
+    }
+    let notify = if given.has("notify") {
+        Notify::Yes
+    } else {
+        Notify::No
+    };
+    let code = wait_and_say(
+        client,
+        &query,
+        Say {
+            name: Some(&found.name),
+            timeout,
+            notify,
+            then: None,
+            json: given.json,
+        },
+    )
+    .await;
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(Fail::silent(code))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_under_five_dollars_is_refused() {
+        assert_eq!(budget_of("$7.50").unwrap(), 7.5);
+        assert_eq!(budget_of("5").unwrap(), 5.0);
+        assert_eq!(
+            budget_of("3").unwrap_err().message,
+            "--budget: at least $5: less pays for the turn's start and stops before work lands"
+        );
+        assert_eq!(
+            budget_of("lots").unwrap_err().message,
+            "--budget: US dollars (5, 12.50)"
+        );
+        assert_eq!(
+            budget_of("0").unwrap_err().message,
+            "--budget: US dollars (5, 12.50)"
+        );
+    }
+}

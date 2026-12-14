@@ -1867,6 +1867,10 @@ fn begin(
         snapshot: snapshot.clone(),
         span: span.clone(),
     };
+    // Slice 5b: up to Drive when asked, else a whole subtitled video by default (drive.ts `wanted`).
+    let drive = extra
+        .drive
+        .unwrap_or_else(|| whole && !extra.share && !extra.keep_local && subtitle_video(&project));
     let job = Render {
         project,
         options: options.clone(),
@@ -1876,6 +1880,7 @@ fn begin(
         stop,
         span,
         whole,
+        drive,
     };
     {
         let mut reg = app.exports.reg.lock();
@@ -1942,6 +1947,7 @@ struct Render {
     stop: Arc<AtomicBool>,
     span: Span,
     whole: bool,
+    drive: bool,
 }
 
 /// How an engine job ended (`watch_engine`).
@@ -1963,6 +1969,7 @@ fn run(app: &Arc<App>, job: Render) {
         stop,
         span,
         whole,
+        drive,
     } = job;
     let home = app.store.home().to_path_buf();
     let cache = app.store.cache_dir();
@@ -2074,8 +2081,12 @@ fn run(app: &Arc<App>, job: Render) {
             let mut done = Map::new();
             done.insert("seconds".to_owned(), json!(took));
             done.insert("bytes".to_owned(), json!(bytes));
-            // Drive uploads are Slice 5's: nothing goes there from this server yet.
-            done.insert("drive".to_owned(), Value::Bool(false));
+            // Up to Drive behind it (drive.rs), signed in: its `drive` events say how it goes.
+            let drive = drive && app.cloud.enabled();
+            done.insert("drive".to_owned(), Value::Bool(drive));
+            if drive {
+                crate::drive::start(app, &project, &shown_path);
+            }
             emit("done", 1.0, done);
             let mut attrs = Map::new();
             if let Some(bytes) = bytes {
@@ -2244,7 +2255,7 @@ fn run(app: &Arc<App>, job: Render) {
 }
 
 /// Whether a project is a subtitle video (drive.ts `subtitleVideo`): its edit is captioned footage, no script.
-fn subtitle_video(project: &Project) -> bool {
+pub fn subtitle_video(project: &Project) -> bool {
     project.script.is_none()
         && project
             .clips

@@ -68,7 +68,6 @@ async fn text_for(event: Arc<Event>, patches: bool) -> String {
 async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool) {
     let mut heard = app.store.events.subscribe();
     let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
-    let ping = json!({ "type": "ping" }).to_string();
     loop {
         let text = tokio::select! {
             event = heard.recv() => match event {
@@ -77,7 +76,12 @@ async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool) {
                 Err(RecvError::Lagged(_)) => json!({ "type": "resync" }).to_string(),
                 Err(RecvError::Closed) => break,
             },
-            _ = beat.tick() => ping.clone(),
+            // `team: true` while the team's live feed is up (team_feed.rs): the page then trusts its notices.
+            _ = beat.tick() => if crate::team_feed::live(&app) {
+                json!({ "type": "ping", "team": true }).to_string()
+            } else {
+                json!({ "type": "ping" }).to_string()
+            },
             said = socket.recv() => match said {
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => continue,

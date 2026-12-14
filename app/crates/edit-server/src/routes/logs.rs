@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -29,7 +28,7 @@ use crate::config::BUILD;
 use crate::diag;
 use crate::files::now_ms;
 use crate::http::body::Body;
-use crate::http::error::{bad, failed, ApiError, ApiResult};
+use crate::http::error::{bad, failed, ApiResult};
 use crate::log_read::{self, LogQuery};
 use crate::routes::blocking;
 use crate::trace;
@@ -48,7 +47,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/trace/timeline", get(timeline))
         .route("/api/trace/timings", get(timings))
         .route("/api/reports", get(reports))
-        .route("/api/reports/latest", get(reports))
+        .route("/api/reports/latest", get(latest_reports))
 }
 
 type Asked = Query<HashMap<String, String>>;
@@ -325,8 +324,21 @@ async fn timings(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<
     Ok(Json(found).into_response())
 }
 
-/// The team's problem reports are an admin's to read, and sign-in comes in a later slice: no one is an admin here.
-async fn reports() -> ApiError {
-    let _ = StatusCode::BAD_REQUEST;
-    bad("Only an admin can read the team's problem reports.")
+/// The team's problem reports of the last `days` (7 unless said), an admin's to read (problem_reports.rs).
+async fn reports(State(app): State<Arc<App>>, Query(query): Asked) -> ApiResult<Response> {
+    let days = query
+        .get("days")
+        .and_then(|days| days.trim().parse::<f64>().ok())
+        .filter(|days| days.is_finite())
+        .unwrap_or(7.0);
+    let pulled = crate::problem_reports::pull(&app, days.max(0.0) as u64)
+        .await
+        .map_err(bad)?;
+    Ok(Json(json!({ "reports": pulled })).into_response())
+}
+
+/// Every Mac's latest report, whether it's on or not.
+async fn latest_reports(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let pulled = crate::problem_reports::latest(&app).await.map_err(bad)?;
+    Ok(Json(json!({ "reports": pulled })).into_response())
 }

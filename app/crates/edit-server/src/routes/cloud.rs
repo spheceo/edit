@@ -245,6 +245,7 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let answer = blocking(move || {
         let home = app.store.home().to_path_buf();
         let here = archive::archived(&home);
+        let open = crate::reviews::open_counts(&app);
         let mut out = Map::new();
         for summary in app.store.visible() {
             let Some(live) = app.store.get(&summary.id) else {
@@ -264,16 +265,16 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
             out.insert(
                 summary.id.clone(),
                 json!({
-                    "approved": null,
+                    "approved": crate::reviews::approved_version(&app, &summary.id),
                     "archived": archived,
                     "complete": false,
                     "exported": exported,
                     "exported_new": false,
-                    "feedback": 0,
+                    "feedback": open.get(&summary.id).copied().unwrap_or(0),
                     "footage": null,
                     "imported_ms": null,
                     "importing": null,
-                    "sharing": null,
+                    "sharing": crate::reviews::share_now(&app, &summary.id, None).0,
                     "working": false,
                     "working_line": null,
                 }),

@@ -1,0 +1,493 @@
+//! Footage from a Google Drive link (drive_import.ts): a folder the team shares ("the video and its Doc"), or one
+//! file. The folder's videos come down to this computer (each resuming from what it kept) and are imported as local
+//! files; docs, notes and pictures in the folder are left alone.
+//!
+//! A job from the start (kind `footage`, one per project and link), so a restart carries it on by itself: its
+//! downloads resume, and footage already added isn't placed twice. Trouble that passes (a dropped line, Drive busy)
+//! leaves it waiting, tried again by itself; only the person's (not shared, deleted) ends it.
+//!
+//! Every request goes through the relay's Google gateway with the person's Edit sign-in. A public link's
+//! virus-scan page (a file too big for Drive to scan, reached without a sign-in) is S7's (script.ts `download`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use parking_lot::Mutex;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+use crate::import::Imported;
+use crate::jobs::{self, Job, Resume, Resumers};
+use crate::App;
+
+const API: &str = "https://www.googleapis.com/drive/v3";
+/// How long one file's download may take.
+const DOWNLOAD_MOST: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Imports going now, by job key: the same link pasted again waits for the one going.
+static GOING: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// The folder id in a Drive folder link (`/drive/folders/ID`, `/drive/u/0/folders/ID`).
+pub fn folder_id(url: &str) -> Option<String> {
+    if !url.contains("drive.google.com") {
+        return None;
+    }
+    regex::Regex::new(r"/folders/([A-Za-z0-9_-]{10,})")
+        .ok()?
+        .captures(url)?
+        .get(1)
+        .map(|found| found.as_str().to_owned())
+}
+
+/// A file's id in a Drive file link (`/file/d/ID`, `?id=ID`).
+pub fn file_id(url: &str) -> Option<String> {
+    if !url.contains("drive.google.com") && !url.contains("drive.usercontent.google.com") {
+        return None;
+    }
+    let id_chars = |text: &str| -> String {
+        text.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect()
+    };
+    let id = match url.find("/file/d/") {
+        Some(at) => id_chars(url.get(at + "/file/d/".len()..).unwrap_or_default()),
+        None => {
+            let query = url.split_once('?')?.1;
+            let value = query.split('&').find_map(|pair| pair.strip_prefix("id="))?;
+            id_chars(value)
+        }
+    };
+    (id.len() > 10).then_some(id)
+}
+
+/// The import's job part: one per project and link.
+fn part(url: &str) -> String {
+    let hex = crate::tunnel::hex(&Sha256::digest(url.trim().as_bytes()));
+    hex.get(..16).unwrap_or_default().to_owned()
+}
+
+pub fn import_key(id: &str, url: &str) -> String {
+    jobs::key_of("footage", id, &part(url))
+}
+
+fn through(app: &App, url: &str) -> String {
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    format!("{}/v1/google/{rest}", app.relay.url())
+}
+
+async fn signed(app: &App) -> Result<reqwest::header::HeaderMap, String> {
+    let headers = app.relay.signed_headers().await?;
+    if headers.is_empty() {
+        return Err("Google Drive needs you signed in to Edit.".to_owned());
+    }
+    Ok(headers)
+}
+
+fn drive_error(code: u16, body: &str) -> String {
+    let message = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")?
+                .get("message")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "request failed".to_owned());
+    match code {
+        403 if message.contains("download quota") || message.contains("downloadQuota") => {
+            format!("Google Drive's download limit is used up for this file (403): {message}")
+        }
+        401 | 403 => format!("Google Drive refused it ({code}): {message}. Is it shared with you?"),
+        404 => "Google Drive can't find that file or folder: is it shared with you?".to_owned(),
+        429 | 500..=599 => format!("Google Drive is busy ({code}): {message}"),
+        _ => format!("Google Drive answered {code}: {message}"),
+    }
+}
+
+/// One file of a folder: its id, name and bytes when Drive says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub id: String,
+    pub name: String,
+    pub size: Option<u64>,
+}
+
+/// A folder's videos, by name.
+pub async fn videos_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
+    let mut files: Vec<Value> = Vec::new();
+    let mut page = String::new();
+    loop {
+        let query = format!("'{folder}' in parents and trashed = false");
+        let mut url = format!(
+            "{API}/files?q={}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,mimeType,size)",
+            crate::library::encode(&query)
+        );
+        if !page.is_empty() {
+            url.push_str(&format!("&pageToken={}", crate::library::encode(&page)));
+        }
+        let answer = app
+            .relay
+            .http()
+            .get(through(app, &url))
+            .headers(signed(app).await?)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|error| {
+                format!(
+                    "Google Drive didn't answer: {}",
+                    crate::service::words(&error)
+                )
+            })?;
+        let code = answer.status().as_u16();
+        let text = answer.text().await.unwrap_or_default();
+        if code != 200 {
+            return Err(drive_error(code, &text));
+        }
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        files.extend(
+            value
+                .get("files")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        match value.get("nextPageToken").and_then(Value::as_str) {
+            Some(next) => page = next.to_owned(),
+            None => break,
+        }
+    }
+    let mut videos: Vec<Listed> = files
+        .iter()
+        .filter(|file| {
+            file.get("mimeType")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.starts_with("video/"))
+        })
+        .filter_map(|file| {
+            Some(Listed {
+                id: file.get("id")?.as_str()?.to_owned(),
+                name: file.get("name")?.as_str()?.to_owned(),
+                size: file
+                    .get("size")
+                    .and_then(|size| {
+                        size.as_str()
+                            .and_then(|text| text.parse().ok())
+                            .or_else(|| size.as_u64())
+                    })
+                    .filter(|size| *size > 0),
+            })
+        })
+        .collect();
+    videos.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(videos)
+}
+
+/// A file's name, as Drive has it (a file link names only its id).
+async fn name_of(app: &App, id: &str) -> Result<String, String> {
+    let url = format!(
+        "{API}/files/{}?fields=name&supportsAllDrives=true",
+        crate::library::encode(id)
+    );
+    let answer = app
+        .relay
+        .http()
+        .get(through(app, &url))
+        .headers(signed(app).await?)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "Google Drive didn't answer: {}",
+                crate::service::words(&error)
+            )
+        })?;
+    let code = answer.status().as_u16();
+    let text = answer.text().await.unwrap_or_default();
+    if code != 200 {
+        return Err(drive_error(code, &text));
+    }
+    Ok(serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| value.get("name")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| id.to_owned()))
+}
+
+/// A name safe as a file's (no folders, no leading dots).
+fn safe(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | '\0' | ':') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.').to_owned();
+    if cleaned.is_empty() {
+        "footage.mp4".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Downloads Drive file `id` into `dir` as `name`, carrying on from a `.partial` it kept; its path.
+async fn download(
+    app: &App,
+    dir: &Path,
+    id: &str,
+    name: &str,
+    key: &str,
+) -> Result<PathBuf, String> {
+    let dest = dir.join(safe(name));
+    if dest.is_file() {
+        return Ok(dest);
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    let partial = dir.join(format!("{}.partial", safe(name)));
+    let from = tokio::fs::metadata(&partial)
+        .await
+        .map_or(0, |meta| meta.len());
+    let url = format!(
+        "{API}/files/{}?alt=media&supportsAllDrives=true",
+        crate::library::encode(id)
+    );
+    let mut request = app
+        .relay
+        .http()
+        .get(through(app, &url))
+        .headers(signed(app).await?)
+        .timeout(DOWNLOAD_MOST);
+    if from > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
+    }
+    let answer = request.send().await.map_err(|error| {
+        format!(
+            "Google Drive didn't answer: {}",
+            crate::service::words(&error)
+        )
+    })?;
+    let code = answer.status().as_u16();
+    if code != 200 && code != 206 {
+        return Err(drive_error(code, &answer.text().await.unwrap_or_default()));
+    }
+    // A server that sent it whole (no range taken): from the start.
+    let append = code == 206 && from > 0;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(&partial)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut pieces = answer.bytes_stream();
+    let mut last_beat = std::time::Instant::now();
+    while let Some(piece) = pieces.next().await {
+        let piece = piece
+            .map_err(|error| format!("Download stopped: {}", crate::service::words(&error)))?;
+        file.write_all(&piece)
+            .await
+            .map_err(|error| error.to_string())?;
+        if last_beat.elapsed() > Duration::from_secs(30) {
+            app.jobs.beat(key);
+            last_beat = std::time::Instant::now();
+        }
+    }
+    file.flush().await.map_err(|error| error.to_string())?;
+    drop(file);
+    tokio::fs::rename(&partial, &dest)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(dest)
+}
+
+/// Imports the footage a Drive link names (a folder's videos, or one file) into project `id`, placed one after
+/// another when `place`. Fails when the link is neither, or the folder has no video.
+pub async fn import(
+    app: &Arc<App>,
+    id: &str,
+    url: &str,
+    place: bool,
+    origin: &str,
+) -> Result<Imported, String> {
+    let key = import_key(id, url);
+    let lock = Arc::clone(GOING.lock().entry(key.clone()).or_default());
+    let _held = lock.lock().await;
+    let mut args = Map::new();
+    args.insert("url".to_owned(), json!(url));
+    args.insert("place".to_owned(), json!(place));
+    args.insert("origin".to_owned(), json!(origin));
+    app.jobs
+        .begin("footage", id, args, &part(url), Some("downloading"));
+    let done = run(app, &key, id, url, place, origin, false).await;
+    GOING.lock().remove(&key);
+    done
+}
+
+async fn run(
+    app: &Arc<App>,
+    key: &str,
+    id: &str,
+    url: &str,
+    place: bool,
+    origin: &str,
+    resumed: bool,
+) -> Result<Imported, String> {
+    let done = import_now(app, key, id, url, place, origin, resumed).await;
+    if let Err(error) = &done {
+        let failure = crate::failure::Failure::new(error.clone());
+        let kind = crate::failure::kind_of(&failure);
+        if crate::failure::waits_by_itself(kind) {
+            app.jobs.wait(key, &failure, None);
+        } else {
+            app.jobs.end(key);
+        }
+    }
+    done
+}
+
+async fn import_now(
+    app: &Arc<App>,
+    key: &str,
+    id: &str,
+    url: &str,
+    place: bool,
+    origin: &str,
+    resumed: bool,
+) -> Result<Imported, String> {
+    let files = match (folder_id(url), file_id(url)) {
+        (Some(folder), _) => videos_in(app, &folder).await?,
+        (None, Some(file)) => {
+            let name = name_of(app, &file).await?;
+            vec![Listed {
+                id: file,
+                name,
+                size: None,
+            }]
+        }
+        (None, None) => return Err("that isn't a Google Drive folder or file link".to_owned()),
+    };
+    if files.is_empty() {
+        return Err("there's no video in that Drive folder".to_owned());
+    }
+    let root = app.store.uploads_dir(id).join("drive");
+    let mut paths = Vec::new();
+    for one in &files {
+        let path = download(app, &root.join(&one.id), &one.id, &one.name, key).await?;
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    app.jobs.step(key, "importing", {
+        let mut args = Map::new();
+        args.insert("paths".to_owned(), json!(paths));
+        args
+    });
+    // Carried on after a restart: what the cut import put on the timeline stays, and only the rest is placed.
+    let live = app.store.get(id);
+    let place_all = place
+        && (!resumed
+            || live
+                .as_ref()
+                .is_none_or(|live| live.project.clips.is_empty()));
+    let (importing, given, from) = (Arc::clone(app), paths.clone(), origin.to_owned());
+    let imported = {
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::import::import_paths(&importing, &id, &given, place_all, &from)
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    };
+    let mut imported = imported;
+    if place && !place_all {
+        let added = imported.added.clone();
+        let placed = app.store.update(id, origin, move |project| {
+            for media in &added {
+                let there = project
+                    .clips
+                    .iter()
+                    .any(|clip| clip.media_id() == Some(media.as_str()));
+                if !there {
+                    crate::import::place_at_end(project, media)?;
+                }
+            }
+            Ok(())
+        });
+        if let Ok((live, ())) = placed {
+            imported.rev = live.rev;
+        }
+    }
+    crate::import::remember_added(app, id, &imported.added);
+    app.jobs.end(key);
+    Ok(imported)
+}
+
+/// A Drive import a restart cut short, carried on in the background from its downloads.
+pub fn resumers(app: &Arc<App>) -> Resumers {
+    let mut out: Resumers = HashMap::new();
+    let weak = Arc::downgrade(app);
+    out.insert(
+        "footage".to_owned(),
+        Arc::new(move |job: Job| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let Some(app) = weak.upgrade() else {
+                    return Err(Resume::Gone("Edit is stopping".to_owned()));
+                };
+                let Some(url) = job.args.get("url").and_then(Value::as_str).map(str::to_owned) else {
+                    return Err(Resume::Gone("no link kept".to_owned()));
+                };
+                if app.store.get(&job.project).is_none() {
+                    return Err(Resume::Gone("the project is gone".to_owned()));
+                }
+                let place = job.args.get("place") != Some(&Value::Bool(false));
+                let origin = job.args.get("origin").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let (app, project, key) = (Arc::clone(&app), job.project.clone(), job.key.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = run(&app, &key, &project, &url, place, &origin, true).await {
+                        crate::diag::warn("drive", &format!("{project}: the Drive footage a restart cut off didn't come in: {error}"));
+                    }
+                });
+                Ok(())
+            })
+        }),
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_name_their_folder_or_file() {
+        assert_eq!(
+            folder_id("https://drive.google.com/drive/u/0/folders/1AbCdEfGhIjKlMn").as_deref(),
+            Some("1AbCdEfGhIjKlMn")
+        );
+        assert_eq!(
+            folder_id("https://example.com/folders/1AbCdEfGhIjKlMn"),
+            None
+        );
+        assert_eq!(
+            file_id("https://drive.google.com/file/d/1AbCdEfGhIjKlMn/view?usp=sharing").as_deref(),
+            Some("1AbCdEfGhIjKlMn")
+        );
+        assert_eq!(
+            file_id("https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMn").as_deref(),
+            Some("1AbCdEfGhIjKlMn")
+        );
+        assert_eq!(safe("../a/b.mp4"), "_a_b.mp4");
+    }
+}

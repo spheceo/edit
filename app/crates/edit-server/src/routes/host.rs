@@ -109,7 +109,7 @@ async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "up_ms": u64::try_from(app.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         // Host mode, the tunnel, the login service, the window and the sign-in come over in later slices (MIGRATION.md).
         "host": false,
-        "tunnel": null,
+        "tunnel": app.tunnel.reported(),
         "service": false,
         "started": null,
         "stale_unit": null,

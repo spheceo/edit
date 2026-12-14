@@ -8,7 +8,12 @@
 //! tests); `run` is the `edit-server serve` command: its own runtime, until
 //! it's told to stop.
 
+pub mod accounts;
+pub mod avatars;
 pub mod changes;
+pub mod channel_marks;
+pub mod channels;
+pub mod cloud;
 pub mod config;
 pub mod diag;
 pub mod events;
@@ -17,15 +22,21 @@ pub mod failure;
 pub mod files;
 pub mod http;
 pub mod jobs;
+pub mod keychain;
+pub mod kinds;
 pub mod log_read;
+pub mod map_tiles;
 pub mod patch;
+pub mod relay;
 pub mod render;
 pub mod routes;
+pub mod service;
 pub mod store;
 pub mod trace;
 pub mod trace_read;
 pub mod waits;
 pub mod wyhash;
+pub mod youtube_auth;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -59,6 +70,11 @@ pub struct App {
     pub web: PathBuf,
     pub started: Instant,
     port: AtomicU16,
+    /// Slice 4: the sign-in, Edit's relay, the cloud (R2, Convex) and the channels.
+    pub accounts: Arc<accounts::Accounts>,
+    pub relay: Arc<relay::Relay>,
+    pub cloud: Arc<cloud::Cloud>,
+    pub channels: channels::Channels,
 }
 
 impl App {
@@ -74,7 +90,12 @@ impl App {
         edit_engine::log::use_sink(Box::new(diag::EngineSink));
         let machine = config::machine_name().unwrap_or_else(|| "this computer".to_owned());
         let allowed = config::allowed_hosts(config.host.as_deref(), Some(&machine));
+        let (accounts, relay, cloud) = accounts::open(&home, &store);
         Ok(Arc::new(Self {
+            accounts,
+            relay,
+            cloud,
+            channels: channels::Channels::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
@@ -156,6 +177,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     );
     events::attach(&app);
     waits::attach(&app);
+    accounts::attach(&app);
     tokio::spawn({
         let app = Arc::clone(&app);
         async move { app.jobs.resume(exports::resumers(&app)).await }

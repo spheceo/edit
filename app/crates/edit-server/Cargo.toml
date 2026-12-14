@@ -30,6 +30,9 @@ sha2 = "0.10"
 getrandom = "0.3"
 libc = "0.2"
 regex = "1"
+# Slice 4: the accounts site, the relay and R2 (rustls, the platform's roots); Chrome's cookie names (read-only).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -145,6 +145,8 @@ pub struct Store {
     active: Mutex<Option<String>>,
     pub events: Events,
     pub changes: Changes,
+    /// Who's signed in and what they may work on (kinds.rs; accounts.rs sets it).
+    pub signed: crate::kinds::Signed,
 }
 
 impl Store {
@@ -164,6 +166,7 @@ impl Store {
             summaries: Mutex::new(HashMap::new()),
             active: Mutex::new(None),
             events: Events::default(),
+            signed: crate::kinds::Signed::default(),
         })
     }
 
@@ -431,10 +434,33 @@ impl Store {
         }
     }
 
-    /// The projects the signed-in person may work on: all of them until
-    /// accounts and kinds come over (MIGRATION.md, Slice 4).
+    /// The projects the signed-in person may work on (kinds.rs): what Home and the agent are shown.
     pub fn visible(&self) -> Vec<ProjectSummary> {
-        self.list()
+        let all = self.list();
+        let Some(given) = self.signed.granted() else {
+            return all;
+        };
+        all.into_iter()
+            .filter(|summary| {
+                summary.problem.is_some()
+                    || crate::kinds::may_work(&summary_shape(summary), Some(&given))
+            })
+            .collect()
+    }
+
+    /// `None` when the signed-in person may work on project `id` (or it isn't here); else why not.
+    pub fn unavailable(&self, id: &str) -> Option<String> {
+        let live = self.get(id)?;
+        let shape = shape_of(&live.project);
+        let given = self.signed.granted();
+        (!crate::kinds::may_work(&shape, given.as_deref()))
+            .then(|| crate::kinds::unavailable(Some(&shape), given.as_deref()))
+    }
+
+    /// A change the signed-in person may not make to a project (kinds.rs `refusal_of`).
+    fn refusal(&self, before: &Project, after: &Project) -> Option<String> {
+        let given = self.signed.granted()?;
+        crate::kinds::refusal_of(&shape_of(before), &shape_of(after), Some(&given))
     }
 
     /// A new project of `style`; `test`: one a person didn't start (`origin: "dev"`).
@@ -458,6 +484,7 @@ impl Store {
             settings,
         );
         project.style = style;
+        project.created_by = self.signed.creator();
         if test {
             project.origin = Some("dev".to_owned());
         }
@@ -542,6 +569,9 @@ impl Store {
         // Whether it's a test project, and shown, is the server's: a whole project's save can't change it.
         keep_test_mark(&current.project, &mut project);
         project.validate().map_err(UpdateError::Invalid)?;
+        if let Some(refused) = self.refusal(&current.project, &project) {
+            return Err(UpdateError::Refused(refused));
+        }
         self.commit_locked(id, &current, project, origin)
     }
 
@@ -564,6 +594,9 @@ impl Store {
         let value = edit(&mut project)?;
         id.clone_into(&mut project.id);
         project.validate()?;
+        if let Some(refused) = self.refusal(&current.project, &project) {
+            return Err(refused);
+        }
         match self.commit_locked(id, &current, project, origin) {
             Ok(live) => Ok((live, value)),
             Err(UpdateError::NotFound(_)) => Err("project was deleted while editing".to_owned()),
@@ -693,12 +726,16 @@ impl Store {
     /// An explicit id, else the project the UI has open, else the most recent.
     pub fn resolve(&self, id: Option<&str>) -> Result<String, String> {
         if let Some(id) = id.filter(|id| !id.is_empty()) {
-            return match self.get(id) {
-                Some(_) => Ok(id.to_owned()),
-                None => Err(format!("no project {id}")),
+            if self.get(id).is_none() {
+                return Err(format!("no project {id}"));
+            }
+            return match self.unavailable(id) {
+                Some(why) => Err(why),
+                None => Ok(id.to_owned()),
             };
         }
-        if let Some(active) = self.active.lock().clone() {
+        let active = self.active.lock().clone();
+        if let Some(active) = active.filter(|active| self.unavailable(active).is_none()) {
             return Ok(active);
         }
         self.visible()
@@ -849,6 +886,31 @@ fn is_footage_clip(project: &Project, clip: &edit_core::Clip) -> bool {
         .media
         .iter()
         .any(|one| one.id == media && one.kind == MediaKind::Video)
+}
+
+/// What kinds.rs needs to know of a project: its style, whether it's a subtitled video, or only footage yet.
+pub fn shape_of(project: &Project) -> crate::kinds::Shape {
+    let subtitles = is_subtitled(project);
+    crate::kinds::Shape {
+        style: project.style,
+        subtitles,
+        footage_only: !subtitles
+            && project
+                .clips
+                .iter()
+                .all(|clip| is_footage_clip(project, clip)),
+        channel: project.channel.clone(),
+    }
+}
+
+/// A summary's shape.
+pub fn summary_shape(summary: &ProjectSummary) -> crate::kinds::Shape {
+    crate::kinds::Shape {
+        style: summary.style,
+        subtitles: summary.subtitles,
+        footage_only: summary.footage_only,
+        channel: summary.channel.clone(),
+    }
 }
 
 /// A subtitled video: subtitles over its footage and nothing else.

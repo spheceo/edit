@@ -6,7 +6,7 @@
 //! The page's ⌘Z stays the page's own.
 //!
 //!   GET    /api/projects                      {projects: [summary]}
-//!   POST   /api/projects                      {name, style?, width?, height?, fps?, person?} → {rev, project}
+//!   POST   /api/projects                      {name, style?, width?, height?, fps?, person?, channel?, form?, compilation?} → {rev, project}
 //!   GET    /api/projects/{id}                 {rev, project}
 //!   PUT    /api/projects/{id}                 {base_rev?, project | patch, origin?} → {rev}; 409 {error: "conflict", rev, project}
 //!   POST   /api/projects/{id}/patch           {base_rev?, patch, origin?} → as PUT
@@ -99,15 +99,21 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
         }
     };
     let settings = settings_for(style, &body)?;
-    if body.string("channel")?.is_some() {
-        // Channels (their frame, style, watermark and who may make them) come over with accounts (MIGRATION.md, Slice 4).
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "a channel's project is made by the Bun server until Slice 4",
-        ));
-    }
     // A test project unless a person started it (Home's New project says so), or it came through remote control.
     let person = body.boolean("person")?.unwrap_or(from_afar);
+    // A channel supplies the style and default format (channels.rs).
+    if let Some(channel) = body.string("channel")? {
+        let made =
+            crate::channels::create_channel_project(&app, &body, &name, &channel, settings, person);
+        return made.await;
+    }
+    if !crate::kinds::may_start(style, app.store.signed.granted().as_deref()) {
+        let kind = format!("edit.{}", crate::kinds::style_name(style));
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            crate::kinds::cant_make(&kind),
+        ));
+    }
     let live = blocking(move || {
         let live = app
             .store
@@ -287,7 +293,13 @@ async fn undone(
 }
 
 async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
-    let gone = blocking(move || app.store.delete(&id)).await?;
+    let gone = blocking(move || {
+        if let Some(why) = app.store.unavailable(&id) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+        }
+        Ok(app.store.delete(&id))
+    })
+    .await??;
     if !gone {
         return Err(not_found("no such project"));
     }

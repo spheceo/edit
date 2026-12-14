@@ -26,6 +26,18 @@ test("decodes_duckduckgo_links", () => {
   expect(textOf("<b>Kent</b> police &amp; <i>the</i>\n  teen")).toBe("Kent police & the teen");
 });
 
+test("reads PNG and JPEG dimensions directly in memory without spawning ffprobe", () => {
+  // Minimal PNG IHDR (8-byte sig + 4-byte len + "IHDR" + 4-byte w + 4-byte h)
+  const png = new Uint8Array(24);
+  png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  const view = new DataView(png.buffer);
+  view.setUint32(16, 1280, false);
+  view.setUint32(20, 720, false);
+  expect(research.imageDimensions(png)).toEqual([1280, 720]);
+  if (photo.length > 0) expect(research.imageDimensions(photo)).toEqual([640, 480]);
+  if (tiny.length > 0) expect(research.imageDimensions(tiny)).toEqual([100, 80]);
+});
+
 // ---------------------------------------------------------------------------
 // The tools, against the mock.
 

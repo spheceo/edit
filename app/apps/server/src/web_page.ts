@@ -137,7 +137,7 @@ function first(value: unknown): string | null {
   return typeof one === "string" && one.trim() !== "" ? one.trim() : null;
 }
 
-function hostOf(url: string): string {
+export function hostOf(url: string): string {
   try {
     return new URL(url).hostname.replace(/^(?:www\.)+/u, "");
   } catch {

@@ -7,6 +7,7 @@ import { safeFetch } from "../net_guard.ts";
 import { decodeEntities } from "../research.ts";
 import { splitWhitespace } from "../rust.ts";
 import * as webPage from "../web_page.ts";
+import { USER_AGENT } from "../web_page.ts";
 
 const MAX_SOURCE_BYTES = 2_000_000;
 const NOT_TEXT = "Writer reads text: Google Docs, .txt and .md files, and web pages. Save that one as text first.";
@@ -56,7 +57,7 @@ interface Fetched {
 async function getText(url: string): Promise<Fetched> {
   let response: Response;
   try {
-    response = await safeFetch(url, { headers: { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36" }, signal: AbortSignal.timeout(30_000) });
+    response = await safeFetch(url, { headers: { "user-agent": USER_AGENT }, signal: AbortSignal.timeout(30_000) });
   } catch (error) {
     const said = error instanceof Error ? error.message : String(error);
     if (/this Mac|usual ports|carries a sign-in|redirects too many|web address/.test(said)) throw error;

@@ -1,36 +1,30 @@
-// Research on this machine: web and image searches through the
-// local Chrome, headless, in a throwaway profile (not signed in, no cookies,
-// nothing kept), so nothing lands in anyone's search history; they leave from
-// this machine's own connection. Articles come from DuckDuckGo, images from
-// Bing (Google blocks headless browsers).
+// Research on this machine: web searches (DuckDuckGo HTML, falling back to
+// Claude WebSearch) and image searches (Bing HTML) go over plain HTTP fetch
+// from this machine's own connection — zero headless Chrome spawns.
 //
 // Found images are collected per project in `<home>/research/<project>/` for
 // the user to review; the ones they keep go into the media bin.
 //
 // Article pages are read by web_page.ts (Firecrawl Local); image downloads go
-// through Bun's fetch; the browser stays a child process (`hooks.dump`, which
-// tests replace).
+// through Bun's fetch; search fetches go through `hooks.dump` (which tests
+// replace).
 
-import { takeBrowser, watchBrowser } from "./browser_slots.ts";
 import { safeFetch } from "./net_guard.ts";
-import { headlessBinary, headlessCommand } from "./chrome_devtools.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
-import * as os from "node:os";
 
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
-import * as isolate from "./isolate.ts";
 import { ioMessage, writeAtomic } from "./files.ts";
 import { crashed, isBug } from "./guard.ts";
 import { importPaths } from "./import.ts";
 import { join } from "./paths.ts";
-import { byteLength, debugStrings, parseHex, serdeParse, splitWhitespace, takeChars, trim } from "./rust.ts";
+import { debugStrings, parseHex, serdeParse, splitWhitespace, takeChars, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
 import type { Article, ResearchItem as Item, WebResult as Found } from "./seams.ts";
 import * as tools from "./tools.ts";
 import * as webPage from "./web_page.ts";
-import { USER_AGENT } from "./web_page.ts";
+import { hostOf, USER_AGENT } from "./web_page.ts";
 import type { RawImage } from "./native/index.ts";
 
 export type { Article, ResearchItem as Item, WebResult as Found } from "./seams.ts";
@@ -41,10 +35,10 @@ const MAX_BYTES = 25_000_000;
 /** Bing's pages of image results. */
 const PAGE = 35;
 
-/** The ways out that tests replace: the headless browser. */
+/** The ways out that tests replace: the HTML fetcher and Claude search fallback. */
 export const hooks = {
-  /** A page as the browser renders it (scripts run), from a fresh profile that's deleted afterwards. */
-  dump: (url: string, waitMs?: number): Promise<string> => chromeDump(url, waitMs),
+  /** Fetches a search page over direct HTTP (DuckDuckGo HTML / Bing Images HTML). */
+  dump: (url: string, waitMs?: number): Promise<string> => fetchHtml(url, waitMs),
   /** Claude's own web search, when DuckDuckGo won't answer. */
   claudeSearch: (query: string): Promise<Found[]> => claudeSearch(query),
   /** How long a page that ran out of time waits before it's asked once more. */
@@ -218,11 +212,6 @@ export function update(home: string, project: string, id: string, change: (item:
   return changed;
 }
 
-/** `to_ascii_lowercase`. */
-function asciiLower(text: string): string {
-  return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
-}
-
 /** Whether a page's readable text (lower case) is a bot check, not the story. */
 function botCheck(lower: string): boolean {
   return [
@@ -235,57 +224,20 @@ function botCheck(lower: string): boolean {
   ].some((sign) => lower.includes(sign));
 }
 
-/** Chrome on this machine, headless: the page once it's rendered. */
-async function chromeDump(url: string, waitMs = 6000): Promise<string> {
-  if (headlessBinary() === null) throw new Error("research needs Google Chrome (or Chromium) installed");
-  const profile = join(os.tmpdir(), `edit-research-${process.pid}-${process.hrtime.bigint()}`);
-  let child: Bun.Subprocess<"ignore", "pipe", "ignore">;
-  try {
-    const command = headlessCommand([
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--mute-audio",
-      "--disable-extensions",
-      `--virtual-time-budget=${waitMs}`,
-      `--user-agent=${USER_AGENT}`,
-      `--user-data-dir=${profile}`,
-      "--dump-dom",
-      url,
-    ]);
-    if (command === null) throw new Error("no Chrome");
-    const lease = await takeBrowser("Researching a page");
-    try {
-      child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
-    } catch (error) {
-      lease.release();
-      throw error;
-    }
-    watchBrowser(child, lease);
-  } catch (error) {
-    throw new Error(`chrome: ${diag.messageOf(error)}`);
-  }
-  // Headless Chrome prints the page and then may not exit: stop it once the page is out.
-  const reading = (async () => {
-    const chunks: Uint8Array[] = [];
-    let tail = "";
-    for await (const chunk of child.stdout as unknown as AsyncIterable<Uint8Array>) {
-      chunks.push(chunk);
-      tail = (tail + Buffer.from(chunk).toString("latin1")).slice(-64);
-      if (tail.includes("</html>")) break;
-    }
-    return Buffer.concat(chunks);
-  })();
-  const timeout = Bun.sleep(Math.max(30_000, waitMs + 20_000)).then(() => null);
-  const bytes = await Promise.race([reading, timeout]);
-  child.kill();
-  await child.exited;
-  fs.rmSync(profile, { recursive: true, force: true });
-  if (bytes === null) throw new Error("the page took too long to load");
-  const page = new TextDecoder().decode(bytes);
-  // A bot check (Cloudflare's "Just a moment...") isn't the story: say so
-  // rather than hand it over as the page.
+/** Direct HTTP HTML fetch for search pages (DuckDuckGo HTML, Bing Images), zero headless Chrome. */
+async function fetchHtml(url: string, waitMs = 20_000): Promise<string> {
+  const response = await safeFetch(url, {
+    headers: {
+      "user-agent": USER_AGENT,
+      accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "accept-language": "en-US,en;q=0.9",
+    },
+    signal: AbortSignal.timeout(Math.max(15_000, waitMs)),
+  });
+  if (!response.ok) throw new Error(`search answered ${response.status}`);
+  const page = await response.text();
   const text = readable(page);
-  if (byteLength(text) < 2000 && botCheck(asciiLower(text))) {
+  if (text.length < 2000 && botCheck(text.toLowerCase())) {
     throw new Error("the site blocked the reader with a bot check; use another source");
   }
   return page;
@@ -549,14 +501,7 @@ const STOCK = /(^|\.)(dreamstime|shutterstock|alamy|gettyimages|istockphoto|depo
 
 /** Whether a hit (its image or page) comes from a stock library. */
 export function isStock([image, page]: Hit): boolean {
-  const host = (url: string) => {
-    try {
-      return new URL(url).hostname;
-    } catch {
-      return "";
-    }
-  };
-  return STOCK.test(`${host(image)}.`) || STOCK.test(`${host(page)}.`);
+  return STOCK.test(`${hostOf(image)}.`) || STOCK.test(`${hostOf(page)}.`);
 }
 
 /**
@@ -727,7 +672,7 @@ export async function download(folder: string, [image, page, title]: Hit, query:
       return null;
     }
   }
-  const size = await dimensions(path);
+  const size = imageDimensions(bytes) ?? (await dimensions(path));
   if (size === null) return null;
   const [width, height] = size;
   if (Math.min(width, height) < MIN_SIDE) {
@@ -735,6 +680,59 @@ export async function download(folder: string, [image, page, title]: Hit, query:
     return null;
   }
   return { id, file: path, width, height, title, page, image, query, status: "new" };
+}
+
+/** Reads PNG, JPEG, or WebP dimensions directly from bytes in memory (avoids spawning ffprobe per image). */
+export function imageDimensions(bytes: Uint8Array): [number, number] | null {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // PNG: 8-byte signature + IHDR chunk (width at 16, height at 20, big-endian u32).
+  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    const w = view.getUint32(16, false);
+    const h = view.getUint32(20, false);
+    return w > 0 && h > 0 ? [w, h] : null;
+  }
+  // WebP: RIFF....WEBP followed by VP8 / VP8L / VP8X chunk.
+  if (bytes.length >= 30 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+    const chunk = String.fromCharCode(bytes[12]!, bytes[13]!, bytes[14]!, bytes[15]!);
+    if (chunk === "VP8X") {
+      const w = 1 + (bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16));
+      const h = 1 + (bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16));
+      return w > 0 && h > 0 ? [w, h] : null;
+    }
+    if (chunk === "VP8 " && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const w = view.getUint16(26, true) & 0x3fff;
+      const h = view.getUint16(28, true) & 0x3fff;
+      return w > 0 && h > 0 ? [w, h] : null;
+    }
+    if (chunk === "VP8L" && bytes[20] === 0x2f) {
+      const bits = view.getUint32(21, true);
+      const w = (bits & 0x3fff) + 1;
+      const h = ((bits >> 14) & 0x3fff) + 1;
+      return w > 0 && h > 0 ? [w, h] : null;
+    }
+  }
+  // JPEG: scan SOF0..SOF15 markers (skipping DHT/DAC/JPG markers 0xc4, 0xc8, 0xcc).
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let at = 2;
+    while (at + 3 < bytes.length) {
+      if (bytes[at] !== 0xff) break;
+      while (at < bytes.length && bytes[at] === 0xff) at++;
+      if (at >= bytes.length) break;
+      const marker = bytes[at++]!;
+      if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (at + 1 >= bytes.length) break;
+      const len = view.getUint16(at, false);
+      if (len < 2 || at + len > bytes.length) break;
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc && at + 6 < bytes.length) {
+        const h = view.getUint16(at + 3, false);
+        const w = view.getUint16(at + 5, false);
+        return w > 0 && h > 0 ? [w, h] : null;
+      }
+      at += len;
+    }
+  }
+  return null;
 }
 
 async function dimensions(path: string): Promise<[number, number] | null> {

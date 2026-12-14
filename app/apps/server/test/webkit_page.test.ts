@@ -216,7 +216,7 @@ test("on Linux an effect that plays footage is drawn in Chrome, a map everywhere
   try {
     fs.writeFileSync(join(dir, "scene.html"), "<!doctype html>");
     expect(effects.webkitDraws(dir, false)).toBe(true);
-    expect(effects.webkitDraws(dir, true)).toBe(false);
+    expect(effects.webkitDraws(dir, true)).toBe(true);
     fs.mkdirSync(join(dir, "clips"));
     fs.writeFileSync(join(dir, "clips", "ref.mp4"), "");
     // Unreferenced reference/audio clips do not disqualify WebKit on Linux.

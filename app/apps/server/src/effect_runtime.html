@@ -54,6 +54,13 @@
     return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
   };
 
+  const formatError = (error) => {
+    if (error instanceof Error && error.stack) {
+      return error.message && !error.stack.includes(error.message) ? `${error.name}: ${error.message}\n${error.stack}` : error.stack;
+    }
+    return String(error);
+  };
+
   /** Draws second `t`: the milliseconds its code took, or what it threw. */
   const seek = (t) => {
     if (typeof window.seek !== "function") return { error: "The page has no window.seek(t)." };
@@ -63,7 +70,7 @@
     try {
       drawn = window.seek(t);
     } catch (error) {
-      const text = String((error && error.stack) || error);
+      const text = formatError(error);
       failed(`seek(${t}) threw: ${text}`);
       return { error: text };
     }
@@ -72,7 +79,7 @@
       return Promise.resolve(drawn).then(
         () => new Promise((resolve) => frame(() => frame(() => resolve({ spent: performance.now() - from })))),
         (error) => {
-          const text = String((error && error.stack) || error);
+          const text = formatError(error);
           failed(`seek(${t}) failed: ${text}`);
           return { error: text };
         },

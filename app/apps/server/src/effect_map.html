@@ -32,7 +32,23 @@
   // folder, where Edit passes them on with its sign-in. On a loopback name in
   // Chrome they're spread over t0…t7.localhost, the same tile always from the
   // same one: six at a time a host, a map's hundreds took minutes (V1, Oct 28).
-  const spread = /Chrome\//.test(navigator.userAgent) && /^(127\.0\.0\.1|localhost|[a-z0-9-]+\.localhost)$/i.test(here.hostname) && here.port !== "";
+  const loopback = /^(127\.0\.0\.1|localhost|[a-z0-9-]+\.localhost)$/i.test(here.hostname) && here.port !== "";
+  let spread = /Chrome\//.test(navigator.userAgent) && loopback;
+  let spreadProbed = spread || !loopback;
+  const probeSpread = async () => {
+    if (spreadProbed) return;
+    spreadProbed = true;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 500) : 0;
+    try {
+      const r = await fetched(`http://t0.localhost:${here.port}${base.pathname}map.js`, ctrl ? { signal: ctrl.signal } : undefined);
+      if (r.ok) spread = true;
+    } catch {
+      // Older OS without RFC 6761 *.localhost loopback resolution: stay on the page's own host.
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
   const TILES = `${base.pathname}v1/3dtiles/`;
   const tile = (href) => {
     let url;
@@ -194,7 +210,7 @@
   };
 
   async function openMap(options = {}) {
-    const Cesium = await library();
+    const [Cesium] = await Promise.all([library(), probeSpread()]);
     const holder =
       options.container ??
       (() => {

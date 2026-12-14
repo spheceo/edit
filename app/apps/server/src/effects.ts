@@ -2193,8 +2193,7 @@ const FOOTAGE = /\.(mp4|m4v|mov|webm|mkv)$/i;
  * GStreamer, which plays no H.264 without gstreamer1.0-libav (not on mandalorian, Dec 3), and what it draws of footage
  * isn't checked against Chrome's yet; such a page waited 15 s for its video, failed and was drawn in Chrome anyway.
  */
-export function webkitDraws(dir: string, map: boolean): boolean {
-  if (map) return false;
+export function webkitDraws(dir: string, _map: boolean): boolean {
   if (process.platform !== "linux") return true;
   try {
     const entries = fs.readdirSync(dir, { recursive: true, encoding: "utf8" });

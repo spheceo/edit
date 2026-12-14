@@ -61,7 +61,23 @@ async function masterOf(app: App, id: string, path: string, probe: media.Probe, 
     }
   }
   const out = cloudMedia.localPath(cache, masters.masterKeyOf(asCame));
-  const landed = await trace.step("master", () => masters.land({ source: `sha256:${hex}`, originalKey: asCame, file: path, name, out, own: false, keep: true, home: app.store.home, cache, project: id }));
+  const workingKey = local ? localFirst.workingKey(`sha256:${hex}`) : null;
+  const workingOut = workingKey !== null ? cloudMedia.localPath(cache, workingKey) : undefined;
+  const landed = await trace.step("master", () =>
+    masters.land({
+      source: `sha256:${hex}`,
+      originalKey: asCame,
+      file: path,
+      name,
+      out,
+      own: false,
+      keep: true,
+      home: app.store.home,
+      cache,
+      project: id,
+      ...(workingOut === undefined ? {} : { workingOut }),
+    }),
+  );
   if (landed === null) return { path, probe, as: { hex, key: asCame } };
   return { path: landed.path, probe: await media.probe(landed.path), as: { hex, key: landed.key } };
 }

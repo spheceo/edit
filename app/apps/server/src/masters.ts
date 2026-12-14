@@ -50,6 +50,7 @@ import * as diag from "./diag.ts";
 import * as gpuCard from "./gpu.ts";
 import * as encoder from "./encoder.ts";
 import * as jobs from "./jobs.ts";
+import * as localFirst from "./local_first.ts";
 import type { Probe } from "./model.ts";
 import { isFile, join, parent } from "./paths.ts";
 import * as storage from "./storage.ts";
@@ -59,8 +60,8 @@ import * as tools from "./tools.ts";
 export const BOX = { long: 1920, short: 1080 };
 /** The most frames a second a master keeps. */
 export const MOST_FPS = 30;
-/** The quality each encoder aims for (see the top), and libx265's speed. */
-export const QUALITY = { nvencCq: 21, videotoolboxQ: 65, x265Crf: 20, x265Preset: "veryfast", nvencPreset: "p5" };
+/** The quality each encoder aims for (see the top), and libx265's speed (NVENC p3 matches export.rs: 2.2x faster than p5 at identical quality). */
+export const QUALITY = { nvencCq: 21, videotoolboxQ: 65, x265Crf: 20, x265Preset: "veryfast", nvencPreset: "p3" };
 /**
  * The most seconds between a master's keyframes: an excerpt is copied from the keyframe before its range (script.ts
  * `cut`), so a longer gap is more downloaded and more heard by Scribe for each (the encoders' own 250 frames, 50 s at
@@ -129,6 +130,8 @@ export interface Info {
   /** The video's bits a second, when known. */
   videoBitrate: number | null;
   audio: { codec: string; duration: number; start: number; sampleRate: number } | null;
+  /** Non-square pixel aspect ratio (requires scaling to square pixels even when not shrunk). */
+  anamorphic?: boolean;
   bytes: number;
 }
 
@@ -146,20 +149,27 @@ const numberOf = (value: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
-/** Reads `path` for a master's plan or check (`count`: its frames counted too, a read of the whole file's packets). */
+/** Reads `path` for a master's plan or check (`count`: its frames counted too, using container `nb_frames` when present). */
 export async function inspect(path: string, count = false, signal?: AbortSignal): Promise<Info> {
-  const args = [tools.ffprobe(), "-v", "error", "-print_format", "json", "-show_format", "-show_streams"];
-  if (count) args.push("-count_packets", "-select_streams", "v:0");
-  const run = tools.run([...args, path], signal === undefined ? {} : { signal });
-  const parsed = JSON.parse(new TextDecoder().decode(await run)) as { streams?: Record<string, unknown>[]; format?: Record<string, unknown> };
-  let streams = parsed.streams ?? [];
-  // Counting reads the video alone: its sound is read in a second, lighter look.
-  if (count) {
-    const all = JSON.parse(new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-print_format", "json", "-show_streams", path], signal === undefined ? {} : { signal }))) as { streams?: Record<string, unknown>[] };
-    streams = [...streams, ...(all.streams ?? []).filter((one) => one.codec_type === "audio")];
-  }
+  const probeArgs = [tools.ffprobe(), "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path];
+  const parsed = JSON.parse(new TextDecoder().decode(await tools.run(probeArgs, signal === undefined ? {} : { signal }))) as { streams?: Record<string, unknown>[]; format?: Record<string, unknown> };
+  const streams = parsed.streams ?? [];
   const video = streams.find((one) => one.codec_type === "video" && (one.disposition as { attached_pic?: number } | undefined)?.attached_pic !== 1);
   if (video === undefined) throw new Error(`${path} has no picture`);
+  let frames: number | null = null;
+  if (count) {
+    // MP4 stores exact sample count in `moov/stsz` (`nb_frames`), avoiding a full-file packet scan.
+    frames = numberOf(video.nb_frames);
+    if (frames === null) {
+      const counted = JSON.parse(
+        new TextDecoder().decode(
+          await tools.run([tools.ffprobe(), "-v", "error", "-print_format", "json", "-show_streams", "-count_packets", "-select_streams", "v:0", path], signal === undefined ? {} : { signal }),
+        ),
+      ) as { streams?: Record<string, unknown>[] };
+      const v0 = counted.streams?.find((one) => one.codec_type === "video");
+      frames = v0 === undefined ? null : numberOf(v0.nb_read_packets);
+    }
+  }
   const sound = streams.find((one) => one.codec_type === "audio");
   const width = numberOf(video.width) ?? 0;
   const height = numberOf(video.height) ?? 0;
@@ -171,7 +181,6 @@ export async function inspect(path: string, count = false, signal?: AbortSignal)
   const stretched = sar.num > 0 && sar.den > 0 ? Math.round((width * sar.num) / sar.den) : width;
   const format = parsed.format ?? {};
   const duration = numberOf(video.duration) ?? numberOf(format.duration) ?? 0;
-  const frames = count ? numberOf(video.nb_read_packets) : null;
   const total = numberOf(format.bit_rate);
   const audioRate = sound === undefined ? 0 : (numberOf(sound.bit_rate) ?? 0);
   const videoBitrate = numberOf(video.bit_rate) ?? (total !== null ? Math.max(total - audioRate, 0) : null);
@@ -198,6 +207,7 @@ export async function inspect(path: string, count = false, signal?: AbortSignal)
     frames,
     videoBitrate: videoBitrate !== null && videoBitrate > 0 ? videoBitrate : null,
     audio: sound === undefined ? null : { codec: textOf(sound.codec_name), duration: soundEnd !== null && soundEnd > soundStart ? soundEnd - soundStart : (numberOf(sound.duration) ?? duration), start: soundStart, sampleRate },
+    anamorphic: sar.num !== sar.den,
     bytes: numberOf(format.size) ?? 0,
   };
 }
@@ -279,6 +289,8 @@ export type Plan =
       retimed: boolean;
       /** Its picture made smaller. */
       shrunk: boolean;
+      /** Needs explicit scale filter (shrunk or non-square pixels). */
+      rescale?: boolean;
       audio: "copy" | "aac" | "none";
       /** The most bits a second its picture may take (the ceiling), or null with no ceiling. */
       maxrate: number | null;
@@ -289,12 +301,13 @@ export function plan(info: Info): Plan {
   const rate = masterRate(info);
   const size = masterSize(info.shownWidth, info.shownHeight);
   const shrunk = size.width !== info.shownWidth || size.height !== info.shownHeight;
+  const rescale = shrunk || info.anamorphic === true;
   const retimed = info.variable || !sameRate(rate, info.rate);
   const hevc = info.codec === "hevc";
   if (hevc && !shrunk && !retimed) return { skip: `already H.265 at ${info.shownWidth}x${info.shownHeight}, ${rateText(info.rate)} fps` };
   const audio = info.audio === null ? "none" : info.audio.codec === "aac" ? "copy" : "aac";
   const maxrate = info.videoBitrate === null ? null : Math.max(Math.round(info.videoBitrate * CEILING), 64_000);
-  return { width: size.width, height: size.height, rate, retimed, shrunk, audio, maxrate };
+  return { width: size.width, height: size.height, rate, retimed, shrunk, rescale, audio, maxrate };
 }
 
 /** A master's probe as the media record keeps it, from its source's: the master's size and rate, the same length. */
@@ -391,15 +404,61 @@ export function encoders(card: gpuCard.Slot | null = null): Encoder[] {
   return out;
 }
 
-/** FFmpeg's whole command for a master of `input` into `out` with `encoder`. */
-export function command(input: string, out: string, made: Exclude<Plan, { skip: string }>, encoder: Encoder, seconds = 0): string[] {
+/** Optional second output in the same FFmpeg decode pass: the 720p short-GOP H.264 working copy (`local_first.ts`). */
+export interface WorkingOutput {
+  out: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate: number;
+  audio: string;
+  keyframe_s: number;
+  hasAudio: boolean;
+}
+
+function workingCodec(encoder: Encoder, bitrate: number, card: gpuCard.Slot | null): string[] {
+  const kbps = Math.round(bitrate / 1000);
+  if (encoder.name === "hevc_videotoolbox") {
+    return ["-c:v", "h264_videotoolbox", "-prio_speed", "1", "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`];
+  }
+  if (encoder.name === "hevc_nvenc") {
+    return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-maxrate", `${kbps}k`, "-bufsize", `${kbps * 2}k`];
+  }
+  return [...tools.h264(card), "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`];
+}
+
+/** FFmpeg's whole command for a master of `input` into `out` with `encoder` (optionally emitting `working` in the same decode pass). */
+export function command(
+  input: string,
+  out: string,
+  made: Exclude<Plan, { skip: string }>,
+  encoder: Encoder,
+  seconds = 0,
+  working?: WorkingOutput,
+  card: gpuCard.Slot | null = null,
+): string[] {
   // The picture never past the source's (its sound is never cut): at a lower rate the last frames' rounding ran a
   // 60 fps file's master 50 ms long. The `fps` filter alone sets the rate: `-r` (or `-fps_mode cfr`) also filled a
   // picture that starts after its sound with copies of its first frame from 0 (Dec 10, JJ's WatchGuard `.ts` excerpts:
   // every master 0.1–0.3 s long, refused by its check on both encoders, on every retry); it keeps its own start instead.
-  const filters = [`scale=${made.width}:${made.height}:flags=lanczos`, "setsar=1", `fps=${rateText(made.rate)}`, ...(seconds > 0 ? [`trim=duration=${seconds.toFixed(6)}`] : []), "format=yuv420p"];
+  const baseFilters = [
+    ...(made.rescale !== false && (made.shrunk || made.rescale === true) ? [`scale=${made.width}:${made.height}:flags=lanczos`] : []),
+    "setsar=1",
+    `fps=${rateText(made.rate)}`,
+    ...(seconds > 0 ? [`trim=duration=${seconds.toFixed(6)}`] : []),
+    "format=yuv420p",
+  ];
   const sound = made.audio === "copy" ? ["-c:a", "copy"] : made.audio === "aac" ? ["-c:a", "aac", "-b:a", AUDIO_RATE] : [];
-  return [
+  const masterVideo = [
+    ...encoder.args(made),
+    "-g",
+    String(Math.max(1, Math.round((made.rate.num / made.rate.den) * KEYFRAME_SECONDS))),
+    "-profile:v",
+    "main",
+    "-tag:v",
+    "hvc1",
+  ];
+  const head = [
     tools.ffmpeg(),
     "-hide_banner",
     "-nostdin",
@@ -415,26 +474,72 @@ export function command(input: string, out: string, made: Exclude<Plan, { skip: 
     tools.protocols(input),
     "-i",
     input,
+  ];
+  if (working === undefined) {
+    return [
+      ...head,
+      "-map",
+      "0:v:0",
+      ...(made.audio === "none" ? [] : ["-map", "0:a:0"]),
+      "-map_chapters",
+      "-1",
+      "-vf",
+      baseFilters.join(","),
+      ...masterVideo,
+      ...sound,
+      "-movflags",
+      "+faststart",
+      "-f",
+      "mp4",
+      out,
+    ];
+  }
+  const wGop = String(Math.max(1, Math.round(working.fps * working.keyframe_s)));
+  const wScale = `scale=w=${working.width}:h=${working.height}:out_color_matrix=bt709:out_range=tv,format=yuv420p`;
+  const graph = `[0:v:0]${baseFilters.join(",")},split=2[mv][wv];[wv]${wScale}[wout]`;
+  return [
+    ...head,
+    "-filter_complex",
+    graph,
     "-map",
-    "0:v:0",
+    "[mv]",
     ...(made.audio === "none" ? [] : ["-map", "0:a:0"]),
     "-map_chapters",
     "-1",
-    "-vf",
-    filters.join(","),
-    ...encoder.args(made),
-    "-g",
-    String(Math.max(1, Math.round((made.rate.num / made.rate.den) * KEYFRAME_SECONDS))),
-    "-profile:v",
-    "main",
-    "-tag:v",
-    "hvc1",
+    ...masterVideo,
     ...sound,
     "-movflags",
     "+faststart",
     "-f",
     "mp4",
     out,
+    "-map",
+    "[wout]",
+    ...(working.hasAudio ? ["-map", "0:a:0?", "-c:a", "aac", "-b:a", working.audio, "-ac", "2"] : ["-an"]),
+    "-sn",
+    "-dn",
+    "-map_chapters",
+    "-1",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-color_range",
+    "tv",
+    ...workingCodec(encoder, working.bitrate, card),
+    "-g",
+    wGop,
+    "-bf",
+    "0",
+    "-force_key_frames",
+    `expr:gte(t,n_forced*${working.keyframe_s})`,
+    "-movflags",
+    "+faststart",
+    "-f",
+    "mp4",
+    working.out,
   ];
 }
 
@@ -580,7 +685,7 @@ export async function make(
   source: Info,
   out: string,
   made: Exclude<Plan, { skip: string }>,
-  options: { what: string; project?: string; tell?: Tell; signal?: AbortSignal; before?: (info: Info, partial: string) => Promise<boolean> } = { what: "the footage" },
+  options: { what: string; project?: string; tell?: Tell; signal?: AbortSignal; before?: (info: Info, partial: string) => Promise<boolean>; workingOut?: string } = { what: "the footage" },
 ): Promise<Made | null> {
   showMaking();
   const id = String(nextMaking++);
@@ -593,33 +698,71 @@ export async function make(
   // The card with a slot of the machine's (gpu.ts), given back as the master's made; else libx265.
   const card = gpuCard.video(`the master of ${options.what}`);
   const partial = `${out}.partial.mp4`;
+  const workingFinal = options.workingOut;
+  const workingPartial = workingFinal !== undefined && !isFile(workingFinal) ? `${workingFinal}.partial.mp4` : null;
   if (parent(out) !== null) fs.mkdirSync(parent(out)!, { recursive: true });
+  if (workingPartial !== null && parent(workingPartial) !== null) fs.mkdirSync(parent(workingPartial)!, { recursive: true });
+  const makeWorkingSpec = (): WorkingOutput | undefined => {
+    if (workingPartial === null) return undefined;
+    const [w, h] = localFirst.workingSize(made.width, made.height);
+    const fps = localFirst.workingFps(rateValue(made.rate));
+    return {
+      out: workingPartial,
+      width: w,
+      height: h,
+      fps,
+      bitrate: localFirst.workingRate(source.bytes, source.duration),
+      audio: localFirst.WORKING.audio,
+      keyframe_s: localFirst.WORKING.keyframe_s,
+      hasAudio: source.audio !== null,
+    };
+  };
   try {
     let last: unknown = null;
     for (const way of encoders(card)) {
-      const began = Date.now();
-      one.share = 0;
-      try {
-        await encode(command(input, partial, made, way, source.duration), source.duration, (share) => {
-          one.share = share;
-          const spent = (Date.now() - began) / 1000;
-          one.etaS = share > 0.02 ? Math.max(0, Math.round((spent / share) * (1 - share))) : null;
-          options.tell?.(share, one.etaS);
-        }, stop.signal);
-        const info = await verify(source, partial, made, stop.signal);
-        // What has to happen before a master is taken (its source kept), or it isn't wanted after all.
-        if (options.before !== undefined && !(await options.before(info, partial))) {
+      // Try single-decode dual-output first when requested; if dual-output fails on a hardware encoder,
+      // retry master-only on the same hardware encoder before falling back to libx265.
+      const workingSpec = makeWorkingSpec();
+      const tries: (WorkingOutput | undefined)[] = workingSpec !== undefined ? [workingSpec, undefined] : [undefined];
+      for (const working of tries) {
+        const began = Date.now();
+        one.share = 0;
+        try {
+          await encode(command(input, partial, made, way, source.duration, working, card), source.duration, (share) => {
+            one.share = share;
+            const spent = (Date.now() - began) / 1000;
+            one.etaS = share > 0.02 ? Math.max(0, Math.round((spent / share) * (1 - share))) : null;
+            options.tell?.(share, one.etaS);
+          }, stop.signal);
+          const info = await verify(source, partial, made, stop.signal);
+          // What has to happen before a master is taken (its source kept), or it isn't wanted after all.
+          if (options.before !== undefined && !(await options.before(info, partial))) {
+            fs.rmSync(partial, { force: true });
+            if (workingPartial !== null) fs.rmSync(workingPartial, { force: true });
+            return null;
+          }
+          fs.renameSync(partial, out);
+          if (working !== undefined && workingFinal !== undefined && isFile(working.out) && !isFile(workingFinal)) {
+            try {
+              fs.renameSync(working.out, workingFinal);
+              storage.ledger.note(workingFinal);
+            } catch {
+              fs.rmSync(working.out, { force: true });
+            }
+          }
+          options.tell?.(1, 0);
+          return { info, encoder: way.name, ms: Date.now() - began };
+        } catch (error) {
           fs.rmSync(partial, { force: true });
-          return null;
+          if (workingPartial !== null) fs.rmSync(workingPartial, { force: true });
+          if (stop.signal.aborted) throw error;
+          last = error;
+          if (working !== undefined) {
+            diag.warn("masters", `${options.what}: dual master+working encode on ${way.name} failed (${tools.saidOf(error).slice(0, 160)}); retrying master alone on ${way.name}`);
+            continue;
+          }
+          diag.warn("masters", `${options.what}: its master on ${way.name} ${error instanceof NotVerified ? "didn't pass its check" : "failed"} (${tools.saidOf(error).slice(0, 200)})${way === X265 ? "" : "; made with libx265 instead"}`);
         }
-        fs.renameSync(partial, out);
-        options.tell?.(1, 0);
-        return { info, encoder: way.name, ms: Date.now() - began };
-      } catch (error) {
-        fs.rmSync(partial, { force: true });
-        if (stop.signal.aborted) throw error;
-        last = error;
-        diag.warn("masters", `${options.what}: its master on ${way.name} ${error instanceof NotVerified ? "didn't pass its check" : "failed"} (${tools.saidOf(error).slice(0, 200)})${way === X265 ? "" : "; made with libx265 instead"}`);
       }
     }
     throw last instanceof Error ? last : new Error(String(last));
@@ -673,6 +816,8 @@ export interface Landing {
   /** The data folder, for the source's upload behind (cloud_media `uploadLater`). */
   home: string;
   cache: string;
+  /** Optional path to also emit the 720p short-GOP H.264 working copy in the same FFmpeg decode pass (`local_first.ts`). */
+  workingOut?: string;
   project?: string;
   tell?: Tell;
   signal?: AbortSignal;
@@ -710,6 +855,7 @@ export async function land(one: Landing): Promise<Landed | null> {
     ...(one.project === undefined ? {} : { project: one.project }),
     ...(one.tell === undefined ? {} : { tell: one.tell }),
     ...(one.signal === undefined ? {} : { signal: one.signal }),
+    ...(one.workingOut === undefined ? {} : { workingOut: one.workingOut }),
     before: async (master) => {
       if (!worthIt(info, master, made)) {
         diag.info("masters", `${one.name}: stored as it came (its master came out at ${Math.round(master.bytes / 1e6)} MB, no smaller than the source's ${Math.round(info.bytes / 1e6)} MB)`);

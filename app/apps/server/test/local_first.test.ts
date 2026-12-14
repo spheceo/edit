@@ -303,16 +303,14 @@ test("a YouTube import on a new channel project keeps the original, answers befo
     expect(fs.readFileSync(cloudMedia.localPath(cache, sourceKey))).toEqual(fs.readFileSync(farApart));
     expect(cloudMedia.localOriginal(cache, media.cloud!.original)).toBe(original);
     expect(footageUp()).toEqual([]);
-    // Played before its working copy is made: the window reads the original itself.
-    const before = (await (await nativeSources(fixture.app, project)).json()) as { sources: Record<string, string>; sounds: Record<string, string> };
-    expect(before.sources[media.id]).toBe(original);
-    expect(before.sounds[media.id]).toBe(original);
-    // The working copy made: the window is told and reads it from then on.
-    letMake();
+    // Single-decode dual-output (masters.ts) already produced the 720p H.264 working copy in the same pass as
+    // the H.265 master, so Edit.app's window immediately reads the ready working copy with zero second encode pass.
     const at = cloudMedia.localPath(cache, media.cloud!.proxy!);
-    await until(() => fs.existsSync(at) && !localFirst.isStandIn(at, original));
-    const after = (await (await nativeSources(fixture.app, project)).json()) as { sources: Record<string, string> };
+    expect(fs.existsSync(at) && !localFirst.isStandIn(at, original)).toBe(true);
+    const after = (await (await nativeSources(fixture.app, project)).json()) as { sources: Record<string, string>; sounds: Record<string, string> };
     expect(after.sources[media.id]).toBe(at);
+    expect(after.sounds[media.id]).toBe(at);
+    letMake();
     // All go up behind, the source and the master before the working copy; the registry's own proxy left for today's
     // path, and the source on a record of its own.
     letUp();

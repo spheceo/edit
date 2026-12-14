@@ -3818,9 +3818,23 @@ async function originalHere(
   // Stored as its master (masters.ts), the download kept beside it as the source and sent up behind; the same video
   // imported twice at once shares one download (youtube.ts), and the second finds the first's master made.
   const master = masters.masterKeyOf(key);
+  const workingKey = localFirst.workingKey(source);
+  const workingOut = workingKey !== null ? place(workingKey) : undefined;
   if (!isFileHere(place(master)) && isFileHere(got.path)) {
     const landed = await trace.timed("script", "script: youtube master", "youtube master", file, () =>
-      masters.land({ source, originalKey: key, file: got.path, name, out: place(master), own: true, keep: true, home: app.store.home, cache, ...(converting === undefined ? {} : { tell: converting }) }),
+      masters.land({
+        source,
+        originalKey: key,
+        file: got.path,
+        name,
+        out: place(master),
+        own: true,
+        keep: true,
+        home: app.store.home,
+        cache,
+        ...(workingOut === undefined ? {} : { workingOut }),
+        ...(converting === undefined ? {} : { tell: converting }),
+      }),
     );
     if (landed !== null) {
       fs.rmSync(dir, { recursive: true, force: true });

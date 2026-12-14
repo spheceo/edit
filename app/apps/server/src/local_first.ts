@@ -219,8 +219,14 @@ export async function media(home: string, cache: string, here: Here): Promise<cl
   }
   if (!own) {
     const at = cloudMedia.localPath(cache, proxy);
-    standIn(at, here.path);
-    if (isStandIn(at, here.path)) void makeBehind(home, cache, { source: here.source, original: here.key, input: here.path, proxy, probe });
+    if (isFile(at) && !isStandIn(at, here.path)) {
+      // Working copy was already produced in the same decode pass as the master (masters.ts): upload it behind the import.
+      storage.ledger.note(at);
+      void upLater(home, cache, { source: here.source, original: here.key, input: here.path, proxy, probe });
+    } else {
+      standIn(at, here.path);
+      if (isStandIn(at, here.path)) void makeBehind(home, cache, { source: here.source, original: here.key, input: here.path, proxy, probe });
+    }
   }
   diag.info("cloud", `${here.name}: local, ${own ? "its own working copy" : "its working copy made behind the import"}${here.upload ? ", its upload behind" : ""}`);
   return { path: cloudMedia.previewOf(cache, proxy), name: here.name, probe, cloud: { source: here.source, original: here.key, proxy, size: here.size } };
@@ -375,9 +381,9 @@ export function stretchCommand(input: string, probe: Probe, n: number, out: stri
   const frames = Math.max(1, end - first);
   const gop = String(Math.max(1, Math.round(fps * WORKING.keyframe_s)));
   const kbps = Math.round(bitrate / 1000);
-  // On a Mac, VideoToolbox (its speed first, as the pieces' encode: proxy_pieces.ts); on Linux NVENC, quality-targeted
-  // VBR under the bitrate cap so copies match VideoToolbox's size instead of filling the whole cap; else libx264.
+  // Hardware decode + encode when available (VideoToolbox on Mac, CUDA/NVENC on Linux), else libx264 on CPU.
   const hw = tools.videoHardware(card);
+  const decode = hw === "videotoolbox" ? ["-hwaccel", "videotoolbox"] : hw === "nvenc" ? ["-hwaccel", "cuda"] : [];
   const codec =
     hw === "videotoolbox"
       ? ["-c:v", "h264_videotoolbox", "-prio_speed", "1", "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`]
@@ -386,6 +392,7 @@ export function stretchCommand(input: string, probe: Probe, n: number, out: stri
         : [...tools.h264(card), "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`];
   return [
     tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "4",
+    ...decode,
     ...(from > 0 ? ["-ss", from.toFixed(6)] : []),
     "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
     "-vf", `scale=w=${width}:h=${height}:out_color_matrix=bt709:out_range=tv,format=yuv420p`,

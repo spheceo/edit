@@ -34,3 +34,30 @@ impl Frames {
         }
     }
 }
+
+/// Frames `frames` of `live` as its export draws them, at most `max` px on the long side (0: the edit's own size):
+/// each coded effect whose render isn't of its code yet drawn live from its code in it (effects/live.rs, #48), as ever
+/// where that can't be. Whether any was drawn live (its code changes without the project's version).
+pub async fn frames_with_effects(
+    app: &Arc<crate::App>,
+    live: &crate::store::Live,
+    frames: Vec<i64>,
+    max: u32,
+) -> Result<(Vec<edit_engine::render::RgbaImage>, bool), String> {
+    let renderer = app.frames.renderer();
+    let Some((projects, shown)) = crate::effects::live::projects_for(app, live, &frames).await
+    else {
+        return Ok((
+            renderer
+                .render((*live.project).clone(), frames, max)
+                .await?,
+            false,
+        ));
+    };
+    let mut images = Vec::with_capacity(frames.len());
+    for (frame, project) in frames.iter().zip(projects) {
+        let project = project.unwrap_or_else(|| (*live.project).clone());
+        images.extend(renderer.render(project, vec![*frame], max).await?);
+    }
+    Ok((images, !shown.live.is_empty()))
+}

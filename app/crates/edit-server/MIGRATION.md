@@ -229,7 +229,7 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
 **CLI fix**
 - `edit do`: `cli.ts:482` posts to `/agent/send`, which no server has. Point it at `POST /api/projects/{id}/agent`.
 
-### S6c — Coded effects and headless Chrome (needs S2, S3)
+### S6c — Coded effects and headless Chrome (done: `edit-webkit`, native `fast_effect`, Chrome fallback, live `/frame/{n}`, `/v1/3dtiles/*`, 7 core effect tools; remaining 12 teaching/library/input tools wire in S6a)
 
 - **Chrome:** `chrome_devtools.ts` (headless shell fetched to `<home>/bin`, DevTools over pipes on fds 3/4), `browser_slots`, `frame_capture` (`edit capture-frames`).
 - **Effects (`effects.ts`):**

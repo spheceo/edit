@@ -332,12 +332,11 @@ async fn frame(
         let app = Arc::clone(&app);
         blocking(move || live_or_404(&app, &id)).await??
     };
-    let images = app
-        .frames
-        .renderer()
-        .render((*live.project).clone(), vec![number], max.unwrap_or(0))
-        .await
-        .map_err(failed)?;
+    // A coded effect whose render isn't of its code yet is drawn live from its code (effects/live.rs).
+    let (images, drawn_live) =
+        crate::render::frames_with_effects(&app, &live, vec![number], max.unwrap_or(0))
+            .await
+            .map_err(failed)?;
     let image = images
         .into_iter()
         .next()
@@ -347,7 +346,8 @@ async fn frame(
         .map_err(failed)?;
     let mut response = ([(header::CONTENT_TYPE, "image/png")], png).into_response();
     // `v` names the project's version: a picture of it can be kept, so a revisit renders nothing.
-    if keep {
+    // Not one drawn live: its code changes without the project's version.
+    if keep && !drawn_live {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("private, max-age=86400"),

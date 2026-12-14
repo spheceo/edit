@@ -32,7 +32,9 @@ pub async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) ->
     let path = request.uri().path().to_owned();
     let query = request.uri().query().map(str::to_owned);
     let allowed = app.allowed_hosts.read().clone();
-    let mut response = if let Some(refused) = check_host(&method, &path, &headers, &allowed) {
+    // The effects' files (effects/mod.rs): their addresses hold a key made anew each start, told only to Edit's page.
+    let keys = Some(app.effects.base());
+    let mut response = if let Some(refused) = check_host(&method, &path, &headers, &allowed, keys) {
         refused
     } else if let Some(preflight) = sibling_preflight(&method, &path, &headers) {
         preflight
@@ -42,6 +44,7 @@ pub async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) ->
         query.as_deref(),
         &headers,
         app.api_token.as_deref(),
+        keys,
     ) {
         refused
     } else {
@@ -108,11 +111,13 @@ fn header(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> O
 }
 
 /// Refuses a request that names a host this server doesn't answer to, comes from another site's page, or says it's cross-site.
+/// `strangers`: the one path a page with no origin may read from (GET), the effects' files under their key.
 pub fn check_host(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
     allowed: &[String],
+    strangers: Option<&str>,
 ) -> Option<Response> {
     let host = header(headers, header::HOST).unwrap_or("");
     let Some((name, _)) = authority(host) else {
@@ -150,6 +155,14 @@ pub fn check_host(
     {
         return None;
     }
+    // A coded effect's page has no origin of its own, so what it loads from its own folder comes as a stranger's request
+    // would (an Origin of "null" or none, cross-site, no Referer): let in by the path alone, which holds the key.
+    if get
+        && origin.is_none_or(|origin| origin == "null")
+        && strangers.is_some_and(|prefix| path.starts_with(prefix))
+    {
+        return None;
+    }
     // Opening Edit from a link in another app: a top-level navigation, never the API.
     if get
         && origin.is_none()
@@ -175,13 +188,15 @@ pub fn check_host(
     None
 }
 
-/// Refuses direct callers to internal `/api/*` routes without the home's token.
+/// Refuses direct callers to internal `/api/*` routes without the home's token. `keyed`: a path whose own address
+/// carries this run's secret key (the effects' files), let by whatever the method.
 pub fn check_api_access(
     method: &Method,
     path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
     token: Option<&str>,
+    keyed: Option<&str>,
 ) -> Option<Response> {
     let token = token?;
     if !path.starts_with("/api/") {
@@ -190,6 +205,9 @@ pub fn check_api_access(
     let get = method == Method::GET;
     let read = get || method == Method::HEAD;
     if get && (path == "/api/health" || path == "/api/window/next") {
+        return None;
+    }
+    if keyed.is_some_and(|prefix| path.starts_with(prefix)) {
         return None;
     }
     // Cloud footage's streams: credential-free addresses FFmpeg and the players read (Host and Origin checked first).

@@ -1303,6 +1303,8 @@ async fn a_re_export_reuses_the_chunks_that_did_not_change() {
         })
     };
     let second = live.export(&id, &out.join("Second")).await.unwrap();
+    // Wait for the watcher (which ignores the first export's timestamp) before reading the final state.
+    let made = watch.await.unwrap();
     let done = live.ended(&id).await;
     assert_eq!(done["state"], "done", "{done}");
     let after = chunk_keys(&cache, &id);
@@ -1310,7 +1312,6 @@ async fn a_re_export_reuses_the_chunks_that_did_not_change() {
     assert_ne!(after[0], before[0], "the changed chunk is made again");
     assert_eq!(after[1..], before[1..], "the rest are the same chunks");
     // Two thirds of it were copied out of the first export, not rendered again.
-    let made = watch.await.unwrap();
     assert!((made - 2.0 / 3.0).abs() < 0.02, "{made}");
     let records = records(home.path(), &id);
     let reused = records

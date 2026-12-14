@@ -1,0 +1,1162 @@
+//! Rendering effects (effects.ts `renderSoon`, `startRenders`, `renderNow`, `place`): once an effect's code has
+//! stayed the same for six seconds, each effect on the timeline whose render isn't of its code now is drawn frame by
+//! frame at the project's size and made into a video, which takes its still's place under the same media id
+//! (`Media::effect_key` its code's version), so the engine plays and exports it as footage.
+//!
+//! One render draws at a time, the rest wait their turn in the order asked. Each is drawn the first way that applies:
+//! - **Edit's compositor** (`edit_engine::fast_effect`): a folder of `scene.json` (text and solids) and no page, drawn
+//!   on the GPU and streamed straight into FFmpeg;
+//! - **WebKit** (`browser::webkit`): never a map, and on Linux never a page that plays footage (WebKitGTK plays no
+//!   H.264 without gstreamer1.0-libav); on a Mac the helper makes the video itself on VideoToolbox (`encode`, plain
+//!   first, stacked again only when a frame came out see-through), elsewhere it writes the frames for FFmpeg;
+//! - **Chrome**, for maps and wherever WebKit isn't there or failed (a render failing in WebKit is drawn in Chrome).
+//!
+//! What it makes is what effects.ts made: H.264 at the project's size and rate, BT.709 TV range, a keyframe every half
+//! second, no B-frames, at most twice the best export's bitrate; with see-through parts stacked (the picture with its
+//! colour premultiplied above its alpha as grey, `Media::stacked_alpha`). A stacked render whose alpha is clear on
+//! every frame is never placed: it's drawn again in Chrome, or its code is told.
+//!
+//! Not here yet (Bun's render pipeline did these; see the slice's notes): chunked renders that give way between
+//! projects and go on from their chunks, renders brought from or sent up to the cloud, the library's versions kept,
+//! what's beneath an effect made from the timeline first, and the render's job rows and traces.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+
+use super::{folder, look, Frame, ENTRY, FAST_ENTRY};
+use crate::browser::{self, Opening, Page, Stuck, WAITS};
+use crate::events::Severity;
+use crate::App;
+
+/// How long an effect's code stays unchanged before it's rendered: the agent saves a page several times a minute.
+pub const SETTLE: Duration = Duration::from_secs(6);
+/// A failed render stands this long before it's tried again by itself.
+const FAILED_FOR: Duration = Duration::from_secs(5 * 60);
+/// Alpha at most this bright (of 255) on every frame: nothing drawn.
+pub const CLEAR_ALPHA_LUMA: u32 = 18;
+/// The profile prefix of the Chromes renders are drawn in.
+const PROFILE: &str = "edit-effect-render-";
+
+/// One render under way.
+pub struct Running {
+    pub project: String,
+    pub name: String,
+    pub key: String,
+    cancelled: AtomicBool,
+    pub drawn: AtomicU64,
+    pub frames: AtomicU64,
+    pub engine: Mutex<&'static str>,
+    placing: AtomicBool,
+    started: AtomicBool,
+}
+
+impl Running {
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// The renders here.
+pub struct Renders {
+    running: Mutex<HashMap<String, Arc<Running>>>,
+    /// Failed renders by `project/name/key`: what was said and when.
+    failed: Mutex<HashMap<String, (String, Instant)>>,
+    settling: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    slot: Arc<tokio::sync::Semaphore>,
+    stopped: AtomicBool,
+}
+
+impl Default for Renders {
+    fn default() -> Self {
+        Self {
+            running: Mutex::new(HashMap::new()),
+            failed: Mutex::new(HashMap::new()),
+            settling: Mutex::new(HashMap::new()),
+            slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            stopped: AtomicBool::new(false),
+        }
+    }
+}
+
+fn id(project: &str, name: &str, key: &str) -> String {
+    format!("{project}/{name}/{key}")
+}
+
+impl Renders {
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Every render cancelled and every settle dropped (the server is stopping).
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        for running in self.running.lock().values() {
+            running.cancelled.store(true, Ordering::Release);
+        }
+        for (_, waiting) in self.settling.lock().drain() {
+            waiting.abort();
+        }
+        self.slot.close();
+    }
+
+    /// `project`'s renders (only `name`'s when given) cancelled; how many. All of a project's also drops its settle.
+    pub fn cancel(&self, project: &str, name: Option<&str>) -> usize {
+        let mut count = 0;
+        for running in self.running.lock().values() {
+            if running.project != project
+                || name.is_some_and(|name| running.name != name)
+                || running.cancelled()
+            {
+                continue;
+            }
+            running.cancelled.store(true, Ordering::Release);
+            count += 1;
+        }
+        if name.is_none() {
+            if let Some(waiting) = self.settling.lock().remove(project) {
+                waiting.abort();
+            }
+        }
+        count
+    }
+
+    /// The render of `project/name/key` under way, if any.
+    pub fn running(&self, project: &str, name: &str, key: &str) -> Option<Arc<Running>> {
+        self.running.lock().get(&id(project, name, key)).cloned()
+    }
+
+    /// What an effect's render is doing, for the agent and the person: None when there's nothing to say.
+    pub fn state(&self, project: &str, name: &str, key: &str) -> Option<String> {
+        if let Some(running) = self.running(project, name, key) {
+            if running.placing.load(Ordering::Acquire) {
+                return Some("placing its rendered video in the edit".to_owned());
+            }
+            if !running.started.load(Ordering::Acquire) {
+                return Some("waiting behind another effect's render".to_owned());
+            }
+            let frames = running.frames.load(Ordering::Acquire);
+            if frames == 0 {
+                return Some("preparing (opening its pages and reading what it needs)".to_owned());
+            }
+            return Some(format!(
+                "rendering, {} of {frames} frames",
+                running.drawn.load(Ordering::Acquire)
+            ));
+        }
+        let failed = self.failed.lock();
+        let (said, at) = failed.get(&id(project, name, key))?;
+        (at.elapsed() < FAILED_FOR).then(|| format!("its render failed: {said}"))
+    }
+}
+
+/// Renders `project`'s effects once its code has settled (`SETTLE` after the last call).
+pub fn render_soon(app: &Arc<App>, project: &str) {
+    let renders = &app.effects.renders;
+    if renders.stopped() {
+        return;
+    }
+    let Some(runtime) = app.effects.runtime() else {
+        return;
+    };
+    let weak = Arc::downgrade(app);
+    let id = project.to_owned();
+    let task = runtime.spawn(async move {
+        tokio::time::sleep(SETTLE).await;
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        app.effects.renders.settling.lock().remove(&id);
+        if let Err(error) = start_renders(&app, &id, None, false, false).await {
+            crate::diag::warn("effects", &format!("{id}: starting its renders: {error}"));
+        }
+    });
+    if let Some(before) = renders
+        .settling
+        .lock()
+        .insert(project.to_owned(), task.abort_handle())
+    {
+        before.abort();
+    }
+}
+
+/// What `start_renders` answers.
+pub type Started = Value;
+
+/// Starts each effect on the timeline (only `only` when given) whose render isn't of its code now: `{started,
+/// rendering, fresh, failed: [{name, state}], fonts_missing?}`. `retry_failed`: one that failed is tried again now;
+/// `force`: drawn again whatever is made of it.
+pub async fn start_renders(
+    app: &Arc<App>,
+    project: &str,
+    only: Option<&str>,
+    retry_failed: bool,
+    force: bool,
+) -> Result<Started, StartError> {
+    let in_scope = |app: &Arc<App>| -> Vec<super::Needed> {
+        app.effects
+            .needed(&app.store, project)
+            .into_iter()
+            .filter(|one| only.is_none_or(|only| one.name == only))
+            .collect()
+    };
+    let scoped = {
+        let app = Arc::clone(app);
+        let project = project.to_owned();
+        let only = only.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            app.effects
+                .needed(&app.store, &project)
+                .into_iter()
+                .filter(|one| only.as_deref().is_none_or(|only| one.name == only))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| StartError::Failed(error.to_string()))?
+    };
+    if let Some(only) = only {
+        if scoped.is_empty() {
+            return Err(StartError::NotOnTimeline(format!(
+                "the {only} effect isn't on the timeline"
+            )));
+        }
+    }
+    let mut forced: Vec<String> = Vec::new();
+    if force {
+        for one in &scoped {
+            let Some(current) = &one.current else {
+                continue;
+            };
+            if app
+                .effects
+                .renders
+                .running(project, &one.name, &current.key)
+                .is_some()
+            {
+                continue;
+            }
+            app.effects
+                .renders
+                .failed
+                .lock()
+                .remove(&id(project, &one.name, &current.key));
+            let out = renders_dir(app, project).join(format!("{}-{}.mp4", one.name, current.key));
+            let _ = std::fs::remove_file(out);
+            forced.push(one.name.clone());
+        }
+    }
+    // The fonts they name and haven't fetched first, which makes one to draw again when one comes (#107).
+    let names: Vec<String> = scoped.iter().map(|one| one.name.clone()).collect();
+    app.effects
+        .fetch_named_fonts(&app.store, project, &names)
+        .await;
+    let scoped = in_scope(app);
+    let fresh: Vec<String> = scoped
+        .iter()
+        .filter(|one| one.fresh && !forced.contains(&one.name))
+        .map(|one| one.name.clone())
+        .collect();
+    let mut started = Vec::new();
+    let mut rendering = Vec::new();
+    let mut failed = Vec::new();
+    for one in scoped
+        .iter()
+        .filter(|one| !one.fresh || forced.contains(&one.name))
+    {
+        let Some(current) = &one.current else {
+            failed.push(json!({ "name": one.name, "state": "made on another computer and never rendered there" }));
+            continue;
+        };
+        if app
+            .effects
+            .renders
+            .running(project, &one.name, &current.key)
+            .is_some()
+        {
+            rendering.push(one.name.clone());
+            continue;
+        }
+        let key = id(project, &one.name, &current.key);
+        if retry_failed {
+            app.effects.renders.failed.lock().remove(&key);
+        } else if let Some(state) = app.effects.renders.state(project, &one.name, &current.key) {
+            if state.starts_with("its render failed") {
+                failed.push(json!({ "name": one.name, "state": state }));
+                continue;
+            }
+        }
+        render_now(app, project, &one.name, &current.key);
+        started.push(one.name.clone());
+    }
+    let mut answer =
+        json!({ "started": started, "rendering": rendering, "fresh": fresh, "failed": failed });
+    let missing: Vec<Value> = scoped
+        .iter()
+        .map(|one| {
+            (
+                one.name.clone(),
+                app.effects.fonts_missing(&app.store, project, &one.name),
+            )
+        })
+        .filter(|(_, fonts)| !fonts.is_empty())
+        .map(|(name, fonts)| json!({ "name": name, "fonts": fonts }))
+        .collect();
+    if !missing.is_empty() {
+        if let Some(object) = answer.as_object_mut() {
+            object.insert("fonts_missing".into(), Value::Array(missing));
+        }
+    }
+    Ok(answer)
+}
+
+/// Why renders couldn't start.
+#[derive(Debug)]
+pub enum StartError {
+    NotOnTimeline(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotOnTimeline(why) | Self::Failed(why) => formatter.write_str(why),
+        }
+    }
+}
+
+/// Where a project's renders are kept.
+pub fn renders_dir(app: &App, project: &str) -> PathBuf {
+    app.store.uploads_dir(project).join("effect-renders")
+}
+
+/// Starts effect `name`'s render of code `key` (one at a time: it waits its turn), unless one is under way.
+pub fn render_now(app: &Arc<App>, project: &str, name: &str, key: &str) -> Option<Arc<Running>> {
+    let renders = &app.effects.renders;
+    if renders.stopped() {
+        return None;
+    }
+    let running = {
+        let mut all = renders.running.lock();
+        if let Some(running) = all.get(&id(project, name, key)) {
+            return Some(Arc::clone(running));
+        }
+        let running = Arc::new(Running {
+            project: project.to_owned(),
+            name: name.to_owned(),
+            key: key.to_owned(),
+            cancelled: AtomicBool::new(false),
+            drawn: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            engine: Mutex::new(""),
+            placing: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+        });
+        all.insert(id(project, name, key), Arc::clone(&running));
+        running
+    };
+    let missing = app.effects.fonts_missing(&app.store, project, name);
+    if !missing.is_empty() {
+        crate::diag::warn(
+            "effects",
+            &format!(
+                "{project}: {name} is rendered with fonts it names and hasn't, in a stand-in: {}",
+                missing.join(", ")
+            ),
+        );
+    }
+    let app = Arc::clone(app);
+    let render = Arc::clone(&running);
+    tokio::spawn(async move {
+        let result = run(&app, &render).await;
+        app.effects
+            .renders
+            .running
+            .lock()
+            .remove(&id(&render.project, &render.name, &render.key));
+        match result {
+            Ok(()) => {}
+            Err(Ended::Cancelled) => crate::diag::info(
+                "effects",
+                &format!("{}: {}'s render was cancelled", render.project, render.name),
+            ),
+            Err(Ended::Outdated) => {
+                // Its code changed under it: drawn again once the code has settled.
+                render_soon(&app, &render.project);
+            }
+            Err(Ended::Failed(said)) => {
+                crate::diag::warn(
+                    "effects",
+                    &format!("{}: {} didn't render: {said}", render.project, render.name),
+                );
+                app.effects.renders.failed.lock().insert(
+                    id(&render.project, &render.name, &render.key),
+                    (said.clone(), Instant::now()),
+                );
+                app.feed.publish_about(
+                    "render",
+                    &format!("{} didn't render: {said}", render.name),
+                    Some(&render.project),
+                    Severity::Error,
+                    Some(json!({ "effect": render.name })),
+                );
+            }
+        }
+    });
+    Some(running)
+}
+
+enum Ended {
+    Cancelled,
+    Outdated,
+    Failed(String),
+}
+
+async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
+    let slot = Arc::clone(&app.effects.renders.slot);
+    let _turn = slot.acquire_owned().await.map_err(|_| Ended::Cancelled)?;
+    if render.cancelled() {
+        return Err(Ended::Cancelled);
+    }
+    render.started.store(true, Ordering::Release);
+    let drawn = {
+        let app = Arc::clone(app);
+        let render = Arc::clone(render);
+        tokio::task::spawn_blocking(move || draw(&app, &render))
+            .await
+            .map_err(|error| Ended::Failed(format!("its render crashed ({error})")))?
+    };
+    let out = match drawn {
+        Ok(out) => out,
+        Err(_) if render.cancelled() => return Err(Ended::Cancelled),
+        Err(said) => return Err(Ended::Failed(said)),
+    };
+    if render.cancelled() {
+        return Err(Ended::Cancelled);
+    }
+    render.placing.store(true, Ordering::Release);
+    let app = Arc::clone(app);
+    let render = Arc::clone(render);
+    tokio::task::spawn_blocking(move || place(&app, &render, &out))
+        .await
+        .map_err(|error| Ended::Failed(format!("putting its render in crashed ({error})")))?
+}
+
+/// Whether WebKit draws effect folder `dir` here: everywhere but Linux, and there never a page whose code plays one of
+/// its folder's videos.
+pub fn webkit_draws(dir: &Path) -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    let Ok(files) = super::files_in(dir) else {
+        return false;
+    };
+    let footage = |path: &str| {
+        let lower = path.to_lowercase();
+        [".mp4", ".m4v", ".mov", ".webm", ".mkv"]
+            .iter()
+            .any(|kind| lower.ends_with(kind))
+    };
+    let videos: Vec<&str> = files
+        .iter()
+        .map(|one| one.0.as_str())
+        .filter(|path| footage(path))
+        .collect();
+    if videos.is_empty() {
+        return true;
+    }
+    let code: Vec<&str> = files
+        .iter()
+        .filter(|one| {
+            let lower = one.0.to_lowercase();
+            lower.ends_with(".html")
+                || lower.ends_with(".htm")
+                || lower.ends_with(".js")
+                || lower.ends_with(".mjs")
+        })
+        .filter(|one| one.1 <= 2 * 1024 * 1024)
+        .map(|one| one.0.as_str())
+        .collect();
+    if code.is_empty() {
+        return false;
+    }
+    let combined: String = code
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(dir.join(path)).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    !videos.iter().any(|video| {
+        let base = video.rsplit('/').next().unwrap_or(video);
+        combined.contains(video) || combined.contains(base)
+    })
+}
+
+/// The video hardware's H.264 encoder and its speed setting here, with the card's slot it holds (Linux): VideoToolbox
+/// on a Mac, NVENC with a slot of the card's, else None (libx264).
+fn hardware(label: &str) -> (Option<Vec<String>>, Option<edit_engine::gpu::Slot>) {
+    if cfg!(target_os = "macos") {
+        return (
+            Some(
+                ["-c:v", "h264_videotoolbox", "-prio_speed", "1"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            None,
+        );
+    }
+    if !edit_engine::export::encoders().nvenc {
+        return (None, None);
+    }
+    match edit_engine::gpu::take(label) {
+        Some(slot) => (
+            Some(
+                ["-c:v", "h264_nvenc", "-preset", "p3"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            Some(slot),
+        ),
+        None => (None, None),
+    }
+}
+
+/// A render's bitrate and keyframe interval (effects.ts `videoRate`).
+pub fn video_rate(frame: Frame, stacked: bool) -> (u64, u64) {
+    let cap = (f64::from(frame.width) * f64::from(frame.height) * frame.fps * 0.14 * 2.0).round();
+    let bitrate = if stacked { (cap * 1.5).round() } else { cap };
+    (bitrate as u64, (frame.fps / 2.0).round().max(1.0) as u64)
+}
+
+fn even(value: f64) -> u32 {
+    ((value / 2.0).round() * 2.0).max(2.0) as u32
+}
+
+const TO_VIDEO: &str = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
+const TAGGED: &str = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
+/// FFmpeg's arguments after its PNG input (effects.ts `encodeArgs`, straight-alpha frames).
+pub fn encode_args(frame: Frame, stacked: bool, hardware: Option<&[String]>) -> Vec<String> {
+    let (rate, gop) = video_rate(frame, stacked);
+    let shrink = (4096.0 / (f64::from(frame.height) * 2.0)).min(1.0);
+    let mut args: Vec<String> = Vec::new();
+    if stacked {
+        let shrunk = if shrink < 1.0 {
+            format!(
+                ",scale={}:{}",
+                even(f64::from(frame.width) * shrink),
+                even(f64::from(frame.height) * 2.0 * shrink)
+            )
+        } else {
+            String::new()
+        };
+        args.push("-filter_complex".into());
+        args.push(format!(
+            "[0:v]format=rgba,split[c][m];[c]premultiply=inplace=1,{TO_VIDEO}[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2{shrunk},{TAGGED}"
+        ));
+    } else {
+        args.push("-vf".into());
+        args.push(format!("{TO_VIDEO},{TAGGED}"));
+    }
+    match hardware {
+        Some(hardware) => {
+            args.extend(hardware.iter().cloned());
+            args.extend([
+                "-b:v".into(),
+                rate.to_string(),
+                "-maxrate".into(),
+                rate.to_string(),
+                "-bufsize".into(),
+                (rate * 2).to_string(),
+            ]);
+        }
+        None => args.extend(
+            [
+                "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-maxrate",
+            ]
+            .map(str::to_owned)
+            .into_iter()
+            .chain([rate.to_string(), "-bufsize".into(), (rate * 2).to_string()]),
+        ),
+    }
+    args.extend(["-g".into(), gop.to_string(), "-bf".into(), "0".into()]);
+    args.extend(
+        [
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+        ]
+        .map(str::to_owned),
+    );
+    args
+}
+
+/// A fast effect's scene, at the project's size and rate.
+fn fast_effect(scene: &str, frame: Frame) -> Result<edit_engine::fast_effect::FastEffect, String> {
+    let mut value: Value =
+        serde_json::from_str(scene).map_err(|error| format!("its {FAST_ENTRY}: {error}"))?;
+    if let Some(object) = value.as_object_mut() {
+        // Drawn at the project's size and rate, whatever it says: what its render's key is of.
+        object.insert("width".into(), json!(frame.width));
+        object.insert("height".into(), json!(frame.height));
+        object.insert("fps".into(), json!(frame.fps));
+    }
+    edit_engine::fast_effect::FastEffect::parse(&value.to_string())
+        .map_err(|error| format!("its {FAST_ENTRY}: {error}"))
+}
+
+/// Frames `indexes` of a fast effect drawn by Edit's compositor into `out` as PNGs (straight alpha), for frames drawn
+/// live.
+pub fn fast_frames(
+    scene: &str,
+    frame: Frame,
+    indexes: &[u64],
+    out: &Path,
+) -> Result<Vec<(u64, PathBuf)>, String> {
+    let effect = fast_effect(scene, frame)?;
+    let mut renderer = edit_engine::render::new_renderer(effect.width, effect.height)?;
+    renderer.set_see_through(effect.stacked());
+    let last = effect.frames().saturating_sub(1);
+    let mut files = Vec::new();
+    for &index in indexes {
+        renderer.render(&effect.scene_at(index.min(last)));
+        let mut pixels = renderer.read_output()?;
+        // Premultiplied as drawn: straight for the PNG, as a page's screenshot is.
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = pixel[3];
+            if alpha > 0 && alpha < 255 {
+                for channel in pixel.iter_mut().take(3) {
+                    *channel = ((u32::from(*channel) * 255 + u32::from(alpha) / 2)
+                        / u32::from(alpha))
+                    .min(255) as u8;
+                }
+            }
+        }
+        let (width, height) = renderer.picture_size();
+        let png = edit_engine::render::encode_png(&edit_engine::render::RgbaImage {
+            width,
+            height,
+            pixels,
+        })?;
+        let path = out.join(crate::browser::capture::frame_name(index));
+        crate::files::write_atomic(&path, &png).map_err(|error| error.to_string())?;
+        files.push((index, path));
+    }
+    Ok(files)
+}
+
+/// Draws `render` into its video (blocking): its path.
+fn draw(app: &Arc<App>, render: &Running) -> Result<PathBuf, String> {
+    let dir = folder(&app.store, &render.project, &render.name)?;
+    let live = app
+        .store
+        .get(&render.project)
+        .ok_or("the project is gone")?;
+    let frame = Frame::of(&live.project);
+    let renders = renders_dir(app, &render.project);
+    std::fs::create_dir_all(&renders).map_err(|error| error.to_string())?;
+    let out = renders.join(format!("{}-{}.mp4", render.name, render.key));
+    // Made already (drawn here before, the same code at the same size).
+    if out.exists() {
+        return Ok(out);
+    }
+    let started = Instant::now();
+    if let (Ok(scene), false) = (
+        std::fs::read_to_string(dir.join(FAST_ENTRY)),
+        dir.join(ENTRY).exists(),
+    ) {
+        *render.engine.lock() = "Edit's compositor";
+        let effect = fast_effect(&scene, frame)?;
+        render.frames.store(effect.frames(), Ordering::Release);
+        let partial = renders.join(format!("{}-{}.partial.mp4", render.name, render.key));
+        let (hardware, _slot) = hardware(&format!("rendering {}", render.name));
+        let mut renderer = edit_engine::render::new_renderer(effect.width, effect.height)?;
+        let total = effect.frames();
+        let done = edit_engine::fast_effect::render_to(
+            &effect,
+            &mut renderer,
+            &partial,
+            hardware.as_deref(),
+            |share| {
+                render
+                    .drawn
+                    .store((share * total as f64) as u64, Ordering::Release);
+            },
+        )?;
+        std::fs::rename(&partial, &out).map_err(|error| error.to_string())?;
+        render.drawn.store(done.frames, Ordering::Release);
+        crate::diag::info(
+            "effects",
+            &format!(
+                "{}: {} rendered by Edit's compositor ({} frames in {:.1} s)",
+                render.project,
+                render.name,
+                done.frames,
+                started.elapsed().as_secs_f64()
+            ),
+        );
+        return Ok(out);
+    }
+    let map = look::is_map(&dir);
+    let webkit = webkit_draws(&dir) && !map && app.effects.browsers.webkit_helper().is_some();
+    let drawn = if webkit {
+        match in_browser(app, render, frame, &out, true) {
+            Ok(()) => Ok(()),
+            Err(_) if render.cancelled() => return Err("cancelled".to_owned()),
+            Err(error) => {
+                crate::diag::warn(
+                    "effects",
+                    &format!(
+                        "{}: {}'s render failed in WebKit ({error}); drawing it in Chrome",
+                        render.project, render.name
+                    ),
+                );
+                in_browser(app, render, frame, &out, false)
+            }
+        }
+    } else {
+        in_browser(app, render, frame, &out, false)
+    };
+    drawn?;
+    crate::diag::info(
+        "effects",
+        &format!(
+            "{}: {} rendered in {} ({} frames in {:.1} s)",
+            render.project,
+            render.name,
+            render.engine.lock(),
+            render.frames.load(Ordering::Acquire),
+            started.elapsed().as_secs_f64()
+        ),
+    );
+    Ok(out)
+}
+
+/// Draws the render's page in WebKit (`webkit`) or Chrome and makes its video at `out`.
+fn in_browser(
+    app: &Arc<App>,
+    render: &Running,
+    frame: Frame,
+    out: &Path,
+    webkit: bool,
+) -> Result<(), String> {
+    let opening = Opening {
+        profile: PROFILE,
+        width: frame.width,
+        height: frame.height,
+        gpu: true,
+        what: format!("Rendering the {} effect", render.name),
+        webkit,
+        spare: false,
+    };
+    let page = browser::open(&app.effects.browsers, &opening).map_err(|error| error.to_string())?;
+    if webkit && page.webkit().is_none() {
+        return Err("WebKit didn't start".to_owned());
+    }
+    *render.engine.lock() = page.engine();
+    let token = format!("{}-{}", crate::files::now_ms(), render.key);
+    let url = format!(
+        "http://{}{}{ENTRY}?render={token}",
+        look::page_host(app),
+        app.effects.address_of(&render.project, &render.name)
+    );
+    let since = crate::files::now_ms();
+    let missed = || {
+        app.effects
+            .served
+            .misses_since(&render.project, &render.name, since)
+    };
+    let loaded = browser::load(
+        &page,
+        &url,
+        &token,
+        &Stuck {
+            name: &render.name,
+            missed: &missed,
+        },
+        WAITS,
+    )?;
+    browser::see_through(&page)?;
+    let said = browser::said(&page)?;
+    if let Some(rejected) = said
+        .errors
+        .iter()
+        .find(|error| error.starts_with("window.ready was rejected"))
+    {
+        return Err(format!("its {rejected}"));
+    }
+    if !loaded.seek {
+        return Err("its page has no window.seek(t)".to_owned());
+    }
+    if loaded.duration <= 0.0 {
+        return Err("its page has no window.duration".to_owned());
+    }
+    let count = (loaded.duration * frame.fps - 1e-6).ceil().max(1.0) as u64;
+    render.frames.store(count, Ordering::Release);
+    render.drawn.store(0, Ordering::Release);
+    let indexes: Vec<u64> = (0..count).collect();
+    let partial = out.with_extension("partial.mp4");
+    let rate = rate_arg(app, &render.project);
+    // A Mac's WebKit makes the video itself: plain first, stacked once a frame comes out see-through.
+    if let Some(helper) = page.webkit().filter(|_| cfg!(target_os = "macos")) {
+        let (bitrate, gop) = video_rate(frame, false);
+        let landed = |_: crate::browser::webkit::Landed| {
+            render.drawn.fetch_add(1, Ordering::AcqRel);
+        };
+        let restack = helper.encode(
+            &indexes, frame.fps, &rate, &partial, false, bitrate, gop, WAITS.seek, landed,
+        )?;
+        if restack {
+            render.drawn.store(0, Ordering::Release);
+            let (bitrate, gop) = video_rate(frame, true);
+            let landed = |_: crate::browser::webkit::Landed| {
+                render.drawn.fetch_add(1, Ordering::AcqRel);
+            };
+            helper.encode(
+                &indexes, frame.fps, &rate, &partial, true, bitrate, gop, WAITS.seek, landed,
+            )?;
+        }
+        return std::fs::rename(&partial, out).map_err(|error| error.to_string());
+    }
+    let frames_dir = out.with_extension("frames");
+    let _ = std::fs::remove_dir_all(&frames_dir);
+    std::fs::create_dir_all(&frames_dir).map_err(|error| error.to_string())?;
+    let mut alpha = false;
+    let result = (|| {
+        match page.webkit() {
+            Some(helper) => {
+                helper.frames(&indexes, frame.fps, &frames_dir, WAITS.seek, |landed| {
+                    render.drawn.fetch_add(1, Ordering::AcqRel);
+                    alpha |= landed.alpha.unwrap_or(false);
+                    if render.cancelled() {
+                        helper.close();
+                    }
+                })?
+            }
+            None => crate::browser::capture::frames(
+                &page,
+                &indexes,
+                frame.fps,
+                frame.width,
+                frame.height,
+                &frames_dir,
+                WAITS,
+                &|| render.cancelled(),
+                |drawn, _| {
+                    render.drawn.fetch_add(1, Ordering::AcqRel);
+                    alpha |= drawn.alpha;
+                },
+            )?,
+        }
+        drop(page);
+        if render.cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        // A helper that says nothing of alpha: read from the frames.
+        if !alpha {
+            alpha = indexes.iter().any(|index| {
+                std::fs::read(frames_dir.join(crate::browser::capture::frame_name(*index)))
+                    .is_ok_and(|png| crate::browser::capture::png_has_alpha(&png))
+            });
+        }
+        encode_pngs(
+            &frames_dir,
+            frame,
+            &rate,
+            alpha,
+            &partial,
+            count,
+            &render.name,
+        )?;
+        std::fs::rename(&partial, out).map_err(|error| error.to_string())
+    })();
+    let _ = std::fs::remove_dir_all(&frames_dir);
+    result
+}
+
+/// The project's rate as FFmpeg reads it.
+fn rate_arg(app: &App, project: &str) -> String {
+    app.store
+        .get(project)
+        .map_or_else(|| "30".to_owned(), |live| Frame::rate_arg(&live.project))
+}
+
+/// The frames in `dir` made into the render's H.264 at `out`.
+fn encode_pngs(
+    dir: &Path,
+    frame: Frame,
+    rate: &str,
+    stacked: bool,
+    out: &Path,
+    count: u64,
+    name: &str,
+) -> Result<(), String> {
+    let (hardware, _slot) = hardware(&format!("rendering {name}"));
+    let mut argv: Vec<String> = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
+    argv.extend(["-hide_banner", "-loglevel", "error", "-y", "-framerate"].map(str::to_owned));
+    argv.push(rate.to_owned());
+    argv.extend(["-start_number".to_owned(), "0".to_owned(), "-i".to_owned()]);
+    argv.push(dir.join("frame-%05d.png").to_string_lossy().into_owned());
+    argv.extend(["-frames:v".to_owned(), count.to_string()]);
+    argv.extend(encode_args(frame, stacked, hardware.as_deref()));
+    argv.extend(["-an", "-movflags", "+faststart", "-f", "mp4"].map(str::to_owned));
+    argv.push(out.to_string_lossy().into_owned());
+    let done = crate::process::run(
+        &crate::process::heavy_command(&argv, crate::process::HeavyKind::Render),
+        Duration::from_secs(3600),
+    )
+    .map_err(|error| format!("ffmpeg: {error}"))?;
+    if !done.status.success() {
+        let _ = std::fs::remove_file(out);
+        return Err(format!(
+            "ffmpeg: {}",
+            crate::process::last_line(&done.stderr_text(), "it stopped")
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a stacked render shows nothing at all: its alpha (the lower half) no brighter than `CLEAR_ALPHA_LUMA` on
+/// its keyframes, then on every frame.
+pub fn sees_nothing(path: &Path) -> bool {
+    let brightest = |keyframes: bool| -> Option<u32> {
+        let mut argv: Vec<String> =
+            vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
+        argv.extend(["-hide_banner", "-loglevel", "error"].map(str::to_owned));
+        if keyframes {
+            argv.extend(["-skip_frame".to_owned(), "nokey".to_owned()]);
+        }
+        argv.extend(["-i".to_owned(), path.to_string_lossy().into_owned()]);
+        argv.extend(
+            [
+                "-vf",
+                "crop=iw:ih/2:0:ih/2,signalstats,metadata=print:key=lavfi.signalstats.YMAX:file=-",
+                "-f",
+                "null",
+                "-",
+            ]
+            .map(str::to_owned),
+        );
+        let said = crate::process::run(&argv, Duration::from_secs(600))
+            .ok()?
+            .stdout_text();
+        said.split("YMAX=")
+            .skip(1)
+            .filter_map(|rest| {
+                rest.split(|char: char| !char.is_ascii_digit())
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .max()
+    };
+    match brightest(true) {
+        Some(keys) if keys <= CLEAR_ALPHA_LUMA => {
+            brightest(false).is_some_and(|all| all <= CLEAR_ALPHA_LUMA)
+        }
+        _ => false,
+    }
+}
+
+/// The render put in the edit (blocking): its media's path, size and key the render's, its previews made, and said.
+fn place(app: &Arc<App>, render: &Running, out: &Path) -> Result<(), Ended> {
+    let live = app
+        .store
+        .get(&render.project)
+        .ok_or_else(|| Ended::Failed("the project is gone".to_owned()))?;
+    let frame = Frame::of(&live.project);
+    let probe = edit_engine::media::probe(out).map_err(|error| {
+        Ended::Failed(format!("its render isn't a video Edit can read ({error})"))
+    })?;
+    if probe.kind != edit_core::MediaKind::Video || probe.duration <= 0.0 {
+        let _ = std::fs::remove_file(out);
+        return Err(Ended::Failed(
+            "its render isn't a video Edit can read".to_owned(),
+        ));
+    }
+    // A stacked render is twice as tall as the frame is for its width.
+    let stacked = probe.width > 0
+        && (f64::from(probe.height) / f64::from(probe.width)
+            - 2.0 * f64::from(frame.height) / f64::from(frame.width))
+        .abs()
+            < 0.01;
+    if stacked && sees_nothing(out) {
+        let _ = std::fs::remove_file(out);
+        return Err(Ended::Failed(format!(
+            "its render came out fully transparent, nothing drawn on any of its {} frames, though its page loaded and seeked: check that seek(t) draws every moment once what it shows (pictures, fonts, video) has loaded, with look_at_effect",
+            render.frames.load(Ordering::Acquire)
+        )));
+    }
+    // Code changed while the video was made: the next render takes over.
+    if app
+        .effects
+        .code_now(&app.store, &render.project, &render.name, true)
+        .as_deref()
+        != Some(render.key.as_str())
+    {
+        return Err(Ended::Outdated);
+    }
+    let path = out.to_string_lossy().into_owned();
+    let name = render.name.clone();
+    let key = render.key.clone();
+    let placed = app
+        .store
+        .update(&render.project, "effects", |edited| {
+            let mut placed = false;
+            for media in edited
+                .media
+                .iter_mut()
+                .filter(|media| media.effect.as_deref() == Some(name.as_str()))
+            {
+                media.path.clone_from(&path);
+                media.kind = probe.kind;
+                media.duration = probe.duration;
+                media.width = if stacked { frame.width } else { probe.width };
+                media.height = if stacked { frame.height } else { probe.height };
+                media.fps = probe.fps;
+                media.has_audio = probe.has_audio;
+                media.effect_key = Some(key.clone());
+                media.stacked_alpha = stacked;
+                media.cloud = None;
+                placed = true;
+            }
+            Ok(placed)
+        })
+        .map_err(Ended::Failed)?
+        .1;
+    if !placed {
+        return Ok(());
+    }
+    prune(app, &render.project, &render.name, out);
+    app.media.ensure(&path, &probe, true);
+    app.feed.publish_about(
+        "render",
+        &format!(
+            "{} rendered ({} frames)",
+            render.name,
+            render.frames.load(Ordering::Acquire)
+        ),
+        Some(&render.project),
+        Severity::Info,
+        Some(json!({ "effect": render.name, "done": true })),
+    );
+    Ok(())
+}
+
+/// The effect's older renders here go once a new one is placed.
+fn prune(app: &App, project: &str, name: &str, kept: &Path) {
+    let Ok(entries) = std::fs::read_dir(renders_dir(app, project)) else {
+        return;
+    };
+    let prefix = format!("{name}-");
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(key) = file
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".mp4"))
+        else {
+            continue;
+        };
+        if key.ends_with(".partial")
+            || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || entry.path() == kept
+        {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
+/// What the agent is told of an effect's render (effects.ts `renderLine`): None while it isn't on the timeline.
+pub fn render_line(app: &App, project: &str, name: &str) -> Option<String> {
+    let effect = app
+        .effects
+        .needed(&app.store, project)
+        .into_iter()
+        .find(|one| one.name == name)?;
+    let fonts = super::fonts_missing_line(&app.effects.fonts_missing(&app.store, project, name));
+    let with_fonts = |line: String| {
+        if fonts.is_empty() {
+            line
+        } else {
+            format!("{line} {fonts}")
+        }
+    };
+    if effect.fresh {
+        return Some(with_fonts(
+            "Its render is of this code: that's what plays and exports.".to_owned(),
+        ));
+    }
+    let state = effect
+        .current
+        .as_ref()
+        .and_then(|current| app.effects.renders.state(project, name, &current.key));
+    Some(with_fonts(match state {
+        None => "Its render follows a few seconds after the code stops changing; until then the viewer plays the code live, and Edit's frames (render_frame, contact_sheet) draw it live from its code.".to_owned(),
+        Some(state) => format!("Its render: {state}."),
+    }))
+}
+
+/// Every render under way, for status: `{effect, project, state, drawn, frames}`.
+pub fn under_way(app: &App) -> Vec<Value> {
+    app.effects
+        .renders
+        .running
+        .lock()
+        .values()
+        .map(|running| {
+            json!({
+                "project": running.project,
+                "effect": running.name,
+                "engine": *running.engine.lock(),
+                "drawn": running.drawn.load(Ordering::Acquire),
+                "frames": running.frames.load(Ordering::Acquire),
+            })
+        })
+        .collect()
+}
+
+/// `page` (tests): its engine's name.
+pub fn engine_of(page: &Page) -> &'static str {
+    page.engine()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_args_are_effects_ts() {
+        let frame = Frame {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        assert_eq!(video_rate(frame, false), (17_418_240, 15));
+        let plain = encode_args(frame, false, None).join(" ");
+        assert_eq!(
+            plain,
+            "-vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709 -c:v libx264 -preset medium -crf 17 -maxrate 17418240 -bufsize 34836480 -g 15 -bf 0 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"
+        );
+        let stacked = encode_args(
+            Frame {
+                width: 3840,
+                height: 2160,
+                fps: 30.0,
+            },
+            true,
+            Some(&["-c:v".to_owned(), "h264_nvenc".to_owned()]),
+        )
+        .join(" ");
+        assert!(stacked.contains("vstack=inputs=2,scale=3640:4096,setparams"));
+        assert!(stacked.contains("-c:v h264_nvenc -b:v "));
+    }
+}

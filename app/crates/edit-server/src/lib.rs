@@ -9,8 +9,10 @@
 //! it's told to stop.
 
 pub mod accounts;
+pub mod agent_library;
 pub mod avatars;
 pub mod awake;
+pub mod browser;
 pub mod cache_cleanup;
 pub mod changes;
 pub mod channel_marks;
@@ -20,6 +22,8 @@ pub mod clean_view;
 pub mod cloud;
 pub mod config;
 pub mod diag;
+pub mod effect_tools;
+pub mod effects;
 pub mod events;
 pub mod export_bar;
 pub mod export_capacity;
@@ -117,6 +121,8 @@ pub struct App {
     pub media: media::Processor,
     pub library: library::Library,
     pub cleans: clean::Cleans,
+    /// Slice 6c: coded effects (their pages served, watched and rendered) and the browsers they're drawn in.
+    pub effects: effects::Effects,
 }
 
 impl App {
@@ -141,6 +147,7 @@ impl App {
             media: media::Processor::new(store.cache_dir(), store.events.clone()),
             library: library::Library::default(),
             cleans: clean::Cleans::default(),
+            effects: effects::Effects::new(&home),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
@@ -185,6 +192,7 @@ impl Server {
         }
         playback::stop(&self.app);
         self.app.exports.stop_all();
+        effects::stop(&self.app);
         self.app.frames.stop();
         self.app.media.stop();
         self.app.jobs.stop();
@@ -243,6 +251,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     slowed::warm(app.store.home().to_path_buf());
     let router = http::router(Arc::clone(&app));
     platform::Platform::start(&app);
+    effects::start(&app);
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         axum::serve(

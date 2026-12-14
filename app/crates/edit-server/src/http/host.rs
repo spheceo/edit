@@ -214,6 +214,10 @@ pub fn check_api_access(
     if read && (path == PLAYBACK_ROUTE || path.starts_with(READER_PREFIX)) {
         return None;
     }
+    // An idea's case video FFmpeg reads for frames: its random token is the key (the route 404s any other).
+    if read && idea_frames(path) {
+        return None;
+    }
     let host = header(headers, header::HOST).unwrap_or("");
     if (read || method == Method::OPTIONS) && media_path(path) {
         let page = header(headers, header::ORIGIN)
@@ -247,6 +251,13 @@ pub fn check_api_access(
         )
             .into_response(),
     )
+}
+
+/// `/api/ideas/frames/{token}/video.mp4` (ideas/frames.rs).
+fn idea_frames(path: &str) -> bool {
+    path.strip_prefix("/api/ideas/frames/")
+        .and_then(|rest| rest.strip_suffix("/video.mp4"))
+        .is_some_and(|token| !token.is_empty() && !token.contains('/'))
 }
 
 /// `/api/writer/scripts/{id}/proxy`.

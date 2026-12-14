@@ -256,7 +256,7 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
 - Transcription: Apple speech through the `edit-speech` helper, then Scribe.
 - Sources and integrations: yt-dlp, Trello, Google Docs.
 
-### S8 — Ideas and Thumbnails (needs S4, S6b; runs alongside S7)
+### S8 — Ideas and Thumbnails (done: ~41 routes, `/mcp/ideas/{token}` & `/mcp/thumbnails/{token}`, OpenArt relay, renderer & macOS cutout, frames `video.mp4` exemption)
 
 - **Ideas:** `ideas/` (20 routes, `/mcp/ideas/{token}`). The `/api/ideas/frames/{token}/video.mp4` forwarder is read by FFmpeg without a token, so it must be exempt from the token check; Bun may have this bug today.
 - **Thumbnails:** `thumbnails/` (21 routes, `/mcp/thumbnails/{token}`). Covers OpenArt MCP through the relay, Chrome rendering of `/api/thumbnails/renderer`, and `subjectCutout`.

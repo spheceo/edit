@@ -56,6 +56,7 @@ pub mod hearing;
 pub mod hearing_log;
 pub mod house_rules;
 pub mod http;
+pub mod ideas;
 pub mod import;
 pub mod in_language;
 pub mod jobs;
@@ -92,6 +93,7 @@ pub mod render;
 pub mod research_cloud;
 pub mod reviews;
 pub mod routes;
+pub mod run_lease;
 pub mod service;
 pub mod slowed;
 pub mod speakers;
@@ -100,7 +102,11 @@ pub mod store;
 pub mod storyboard;
 pub mod subtitles;
 pub mod subtitles_tools;
+pub mod team_docs;
 pub mod team_feed;
+pub mod team_lanes;
+pub mod team_turn;
+pub mod thumbnails;
 pub mod timeline_media;
 pub mod trace;
 pub mod trace_read;
@@ -186,6 +192,10 @@ pub struct App {
     /// Slice 6a-3: the small questions asked of Claude (a stand-in in tests), and pyannote's voices.
     pub asks: ask_claude::Asks,
     pub voicing: voices::Voicing,
+    /// Slice 8: ideas (the team's, kept in the cloud) and Claude's runs on them.
+    pub ideas: ideas::Ideas,
+    /// Slice 8: thumbnails (the team's, kept in the cloud), Claude's turns on them, OpenArt and the renderer.
+    pub thumbnails: thumbnails::Thumbnails,
 }
 
 impl App {
@@ -227,6 +237,8 @@ impl App {
             agent: agent::Agents::open(&home),
             asks: ask_claude::Asks::default(),
             voicing: voices::Voicing::default(),
+            ideas: ideas::Ideas::default(),
+            thumbnails: thumbnails::Thumbnails::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
@@ -270,6 +282,8 @@ impl Server {
             task.abort();
         }
         agent::shutdown(&self.app, None);
+        ideas::stop(&self.app);
+        thumbnails::stop(&self.app);
         tunnel::stop(&self.app);
         team_feed::stop(&self.app);
         self.app.machines.close_all();
@@ -340,6 +354,8 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(reviews::resumers(&app));
             resumers.extend(drive_import::resumers(&app));
             resumers.extend(agent::resumers(&app));
+            resumers.extend(ideas::resumers(&app));
+            resumers.extend(thumbnails::resumers(&app));
             cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }
@@ -348,6 +364,8 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     cloud_projects::start(&app);
     research_cloud::start(&app);
     effect_cloud::start(&app);
+    ideas::start(&app);
+    thumbnails::start(&app);
     // A trial server (`EDIT_TRIALS=1`) follows no archives and folds no old copies.
     if std::env::var("EDIT_TRIALS").as_deref() != Ok("1") {
         archive::start(&app);

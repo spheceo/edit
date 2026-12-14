@@ -244,7 +244,7 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
   - live-drawn frames for `/frame/{n}` (S1's gap).
 - **Effect MCP tools:** `effect_tools.ts` (19 tools) and the library (`agent_library.ts`, skills).
 
-### S7 — Script mode, the Writer (needs S5, S6b)
+### S7 — Script mode, the Writer (S7a done: store, cloud sync/locks, storage rounds, streamed R2, speech/YouTube/Trello/Docs, project script & research routes; S7b next: writer agent turns, `/mcp/writer*`, `script_tools`, handoff, auto-edit, `reset_edit`)
 
 **Scope:** `script/` (65 files, 24.6k lines); `script.ts`, `script_sync.ts`, `script_pull.ts`, `script_tools.ts` (21 tools), `writer_handoff.ts`, `writer_auto_edit.ts`; 79 routes under `/api/writer/*`, `/api/scripts/preview` and `/api/projects/{id}/{script,research,…}`.
 

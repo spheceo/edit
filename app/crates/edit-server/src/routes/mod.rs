@@ -19,10 +19,12 @@ pub mod media;
 pub mod playback;
 pub mod projects;
 pub mod reviews;
+pub mod scripts;
 pub mod shell;
 pub mod streams;
 pub mod thumbnails;
 pub mod waits;
+pub mod writer;
 pub mod youtube;
 
 use std::sync::Arc;
@@ -56,6 +58,8 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(effects::routes())
         .merge(cloud::routes())
         .merge(hearing::routes())
+        .merge(writer::routes())
+        .merge(scripts::routes())
         .merge(crate::mcp::routes())
         .merge(crate::edit_notes::routes())
         .merge(reviews::routes())

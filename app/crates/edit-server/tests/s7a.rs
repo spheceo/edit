@@ -1,0 +1,2392 @@
+//! Slice 7a: Script mode's core. Scripts on disk as the Bun server keeps them (listed, read, renamed, noted, marked
+//! test, deleted), the producer's edits and versions, two machines sharing a script through the cloud (push, pull,
+//! the lock, take-over, delete), `/api/scripts/preview`, a YouTube original streamed to R2 (and a whole YouTube
+//! import where FFmpeg is here), Trello and Google Docs through the relay, and a project's script and research
+//! routes. Everything answers from a mock relay, R2, Convex, Trello, Google and image search in this process; each
+//! Edit runs on a temporary home.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
+
+mod common;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post, put};
+use axum::{Json, Router};
+use base64::Engine;
+use common::{Client, Home};
+use edit_core::ScriptBlock;
+use edit_server::writer::locks::State as LockState;
+use edit_server::writer::{cloud as script_cloud, speech, streamed};
+use serde_json::{json, Value};
+
+/// What a test waits for at most.
+const PATIENCE: Duration = Duration::from_secs(90);
+
+/// The image search, the speech helper and Docs' exports are the process's: tests take turns.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const SCRIPT: &str = "0d1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+const DOC: &str = "1DocAbCdEfGhIjKlMn";
+const FOOTAGE: &str = "1AbCdEfGhIjKlMnOp";
+
+/// A Google Doc as Docs exports it: a heading, two narrations and two linked ranges, one with a comment.
+const DOC_HTML: &str = r##"<html><head><title>INTERRO Jane Doe</title><style>.c1{font-weight:700}</style></head><body>
+<p><span>INTERRO Jane Doe - The Interview</span></p>
+<p><span>In March a woman walked into the station and asked to speak with a detective about her neighbour.</span></p>
+<p><a href="https://www.google.com/url?q=https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view&amp;sa=D">(00:10 - 00:20)</a><a href="#cmnt1" id="cmnt_ref1">[a]</a></p>
+<p><span>She sat down and the questions began right away.</span></p>
+<p>(00:30 - 00:42)</p>
+<div><p><a href="#cmnt_ref1" id="cmnt1">[a]</a>so I....went home</p></div>
+</body></html>"##;
+
+/// The same script copied out of the Doc with its links, as a person pastes it.
+const PASTED: &str = "INTERRO Jane Doe - The Interview
+In March a woman walked into the station and asked to speak with a detective about her neighbour.
+[(00:10 - 00:20)](https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view)
+She sat down and the questions began right away.
+[(00:30 - 00:42)](https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view)";
+
+// ── The mock relay, R2, Convex, Trello, Google and image search ──
+
+#[derive(Clone, Debug)]
+struct Lock {
+    holder: String,
+    token: String,
+    until: u64,
+}
+
+#[derive(Default)]
+struct World {
+    base: String,
+    objects: HashMap<String, Vec<u8>>,
+    uploads: HashMap<String, HashMap<u64, Vec<u8>>>,
+    creates: u32,
+    locks: HashMap<String, Lock>,
+    tokens: u32,
+    media: BTreeMap<String, Value>,
+    /// Script mode's rows (`writer:*`), by script id.
+    scripts: BTreeMap<String, Value>,
+    calls: Vec<(String, Value)>,
+    moves: Vec<Value>,
+    /// Docs a script is read from: id → (name, HTML).
+    docs: HashMap<String, (String, String)>,
+    folder: Option<String>,
+    exported: Vec<Value>,
+    images: HashMap<String, Vec<u8>>,
+    /// What the image search finds: (image, page, title).
+    hits: Vec<(String, String, String)>,
+    /// Requests the relay heard without the person's sign-in.
+    unsigned: Vec<String>,
+}
+
+type Shared = Arc<StdMutex<World>>;
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn refused(status: StatusCode, error: &str) -> Response {
+    (status, Json(json!({ "error": error }))).into_response()
+}
+
+/// A key as it travels in a URL.
+fn escaped(key: &str) -> String {
+    key.replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('[', "%5B")
+        .replace(']', "%5D")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+}
+
+/// A query string read back (`%XX` and `+`).
+fn decoded(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match (bytes[at], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                at += 3;
+            }
+            (b'+', _) => {
+                out.push(b' ');
+                at += 1;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_value(raw: &str, name: &str) -> Option<String> {
+    raw.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| decoded(value))
+    })
+}
+
+fn signed(world: &Shared, headers: &HeaderMap, what: &str) {
+    let ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        == Some("Bearer test-token");
+    if !ok {
+        world.lock().unwrap().unsigned.push(what.to_owned());
+    }
+}
+
+async fn r2(
+    State(world): State<Shared>,
+    Path(route): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    let key = body["key"].as_str().unwrap_or_default().to_owned();
+    let base = world.base.clone();
+    let answer = match route.as_str() {
+        "url" => json!({ "url": format!("{base}/r2/{}", escaped(&key)) }),
+        "head" => match world.objects.get(&key) {
+            Some(bytes) => {
+                json!({ "exists": true, "size": bytes.len(), "etag": format!("\"e{}\"", bytes.len()) })
+            }
+            None => json!({ "exists": false }),
+        },
+        "list" => {
+            let prefix = body["prefix"].as_str().unwrap_or_default();
+            let mut objects: Vec<Value> = world
+                .objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, bytes)| json!({ "key": key, "size": bytes.len() }))
+                .collect();
+            objects.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+            json!({ "objects": objects })
+        }
+        "delete" => {
+            for key in body["keys"].as_array().into_iter().flatten() {
+                world.objects.remove(key.as_str().unwrap_or_default());
+            }
+            json!({ "ok": true })
+        }
+        "multipart/create" => {
+            world.creates += 1;
+            let id = format!("upload-{}", world.creates);
+            world.uploads.insert(id.clone(), HashMap::new());
+            json!({ "uploadId": id })
+        }
+        "multipart/urls" => {
+            let id = body["uploadId"].as_str().unwrap_or_default();
+            let urls: serde_json::Map<String, Value> = body["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| (n.to_string(), json!(format!("{base}/part/{id}/{n}"))))
+                .collect();
+            json!({ "urls": urls })
+        }
+        "multipart/complete" => {
+            let id = body["uploadId"].as_str().unwrap_or_default();
+            let Some(parts) = world.uploads.remove(id) else {
+                return refused(StatusCode::NOT_FOUND, "NoSuchUpload");
+            };
+            let mut numbers: Vec<u64> = parts.keys().copied().collect();
+            numbers.sort_unstable();
+            let joined: Vec<u8> = numbers.iter().flat_map(|n| parts[n].clone()).collect();
+            let size = joined.len();
+            world.objects.insert(key, joined);
+            json!({ "size": size })
+        }
+        "multipart/abort" => {
+            let id = body["uploadId"].as_str().unwrap_or_default().to_owned();
+            world.uploads.remove(&id);
+            json!({ "ok": true })
+        }
+        "idle" => json!({ "idle": [], "fresh": body["fresh"] }),
+        _ => return refused(StatusCode::NOT_FOUND, "not found"),
+    };
+    Json(answer).into_response()
+}
+
+async fn object_put(
+    State(world): State<Shared>,
+    Path(key): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let etag = format!("\"e{}\"", bytes.len());
+    world.lock().unwrap().objects.insert(key, bytes.to_vec());
+    ([(header::ETAG, etag)], "").into_response()
+}
+
+/// An object, or the range asked of it (206).
+async fn object_get(
+    State(world): State<Shared>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let world = world.lock().unwrap();
+    let Some(bytes) = world.objects.get(&key).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let etag = format!("\"e{}\"", bytes.len());
+    let size = bytes.len() as u64;
+    let Some((from, to)) = range
+        .strip_prefix("bytes=")
+        .and_then(|range| range.split_once('-'))
+    else {
+        return ([(header::ETAG, etag)], bytes).into_response();
+    };
+    let from: u64 = from.parse().unwrap();
+    let to: u64 = if to.is_empty() {
+        size - 1
+    } else {
+        to.parse::<u64>().unwrap().min(size - 1)
+    };
+    if from >= size {
+        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+    }
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [
+            (header::ETAG, etag),
+            (header::CONTENT_RANGE, format!("bytes {from}-{to}/{size}")),
+            (header::ACCEPT_RANGES, "bytes".to_owned()),
+        ],
+        bytes[from as usize..=to as usize].to_vec(),
+    )
+        .into_response()
+}
+
+async fn part_put(
+    State(world): State<Shared>,
+    Path((id, n)): Path<(String, u64)>,
+    bytes: Bytes,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    let Some(upload) = world.uploads.get_mut(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    upload.insert(n, bytes.to_vec());
+    ([(header::ETAG, format!("\"p{n}\""))], "").into_response()
+}
+
+fn failed(code: &str, message: &str) -> Response {
+    Json(json!({ "status": "error", "errorMessage": message, "errorData": { "code": code } }))
+        .into_response()
+}
+
+fn lock_of(world: &World, id: &str) -> Option<Lock> {
+    world
+        .locks
+        .get(id)
+        .filter(|lock| lock.until > now_ms())
+        .cloned()
+}
+
+/// Edit's own Convex functions: the leases (a script's is `writer-<id>`) and the media registry.
+async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
+    let mut world = world.lock().unwrap();
+    let path = body["path"].as_str().unwrap_or_default().to_owned();
+    let args = body["args"].clone();
+    world.calls.push((path.clone(), args.clone()));
+    let id = args["projectId"].as_str().unwrap_or_default().to_owned();
+    let value = match path.as_str() {
+        "edit:acquireLock" => {
+            let holder = args["holder"].as_str().unwrap_or_default().to_owned();
+            match lock_of(&world, &id) {
+                Some(lock) if lock.holder != holder && args["force"] != json!(true) => {
+                    json!({ "acquired": false, "heldBy": lock.holder })
+                }
+                _ => {
+                    world.tokens += 1;
+                    let token = format!("token-{}", world.tokens);
+                    world.locks.insert(
+                        id,
+                        Lock {
+                            holder,
+                            token: token.clone(),
+                            until: now_ms() + 3_000,
+                        },
+                    );
+                    json!({ "acquired": true, "token": token })
+                }
+            }
+        }
+        "edit:renewLock" => {
+            let token = args["lockToken"].as_str().unwrap_or_default();
+            match world.locks.get_mut(&id) {
+                Some(lock) if lock.token == token => {
+                    lock.until = now_ms() + 3_000;
+                    json!({ "renewed": true })
+                }
+                Some(lock) => {
+                    json!({ "renewed": false, "until": lock.until, "heldBy": lock.holder })
+                }
+                None => json!({ "renewed": false }),
+            }
+        }
+        "edit:releaseLock" => {
+            let token = args["lockToken"].as_str().unwrap_or_default();
+            if world.locks.get(&id).is_some_and(|lock| lock.token == token) {
+                world.locks.remove(&id);
+            }
+            Value::Null
+        }
+        "edit:getMedia" => world
+            .media
+            .get(args["source"].as_str().unwrap_or_default())
+            .cloned()
+            .unwrap_or(Value::Null),
+        "edit:listMedia" => {
+            let found: Vec<Value> = args["sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|source| {
+                    world
+                        .media
+                        .get(source.as_str().unwrap_or_default())
+                        .cloned()
+                })
+                .collect();
+            json!(found)
+        }
+        "edit:putMedia" => {
+            let source = args["source"].as_str().unwrap_or_default().to_owned();
+            let record = world.media.entry(source).or_insert_with(|| json!({}));
+            for (name, value) in args.as_object().unwrap() {
+                record[name] = value.clone();
+            }
+            Value::Null
+        }
+        _ => Value::Null,
+    };
+    Json(json!({ "status": "success", "value": value })).into_response()
+}
+
+/// The R2 keys a script row names: its body and its files.
+fn row_keys(row: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = row["bodyKey"]
+        .as_str()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    for file in row["files"].as_array().into_iter().flatten() {
+        if let Some(key) = file["key"].as_str() {
+            keys.push(key.to_owned());
+        }
+    }
+    keys
+}
+
+/// Script mode's Convex functions (`writer:*`), as the relay's `/v1/cloud/writer/convex` reaches them.
+async fn writer_convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
+    let mut world = world.lock().unwrap();
+    let path = body["path"].as_str().unwrap_or_default().to_owned();
+    let args = body["args"].clone();
+    world.calls.push((path.clone(), args.clone()));
+    let id = args["scriptId"].as_str().unwrap_or_default().to_owned();
+    let value = match path.as_str() {
+        "writer:scriptChanges" => {
+            let rows: Vec<Value> = world.scripts.values().cloned().collect();
+            json!({ "full": true, "cursor": now_ms(), "scripts": rows, "gone": [] })
+        }
+        "writer:listScripts" => json!(world.scripts.values().cloned().collect::<Vec<_>>()),
+        "writer:getScript" => world.scripts.get(&id).cloned().unwrap_or(Value::Null),
+        "writer:commitScript" => {
+            let had = world.scripts.get(&id).cloned();
+            let rev = had
+                .as_ref()
+                .map_or(0, |row| row["rev"].as_i64().unwrap_or(0));
+            if rev != args["baseRev"].as_i64().unwrap_or(0) {
+                return failed("conflict", "another computer saved it first");
+            }
+            let row = json!({
+                "scriptId": id,
+                "rev": rev + 1,
+                "title": args["title"],
+                "bodyKey": args["bodyKey"],
+                "bodySize": args["bodySize"],
+                "files": args["files"],
+                "summary": args["summary"],
+                "updatedBy": args["holder"],
+                "updatedAt": now_ms(),
+            });
+            let kept = row_keys(&row);
+            let stale: Vec<String> = had
+                .as_ref()
+                .map(row_keys)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|key| !kept.contains(key))
+                .collect();
+            world.scripts.insert(id, row);
+            json!({ "rev": rev + 1, "stale": stale })
+        }
+        "writer:deleteScript" => match world.scripts.get_mut(&id) {
+            Some(row) => {
+                let keys = row_keys(row);
+                row["deletedAt"] = json!(now_ms());
+                row["updatedAt"] = json!(now_ms());
+                json!({ "keys": keys })
+            }
+            None => json!({ "keys": [] }),
+        },
+        _ => Value::Null,
+    };
+    Json(json!({ "status": "success", "value": value })).into_response()
+}
+
+async fn trello_cards(
+    State(world): State<Shared>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    signed(&world, &headers, "trello cards");
+    match query_value(&query.unwrap_or_default(), "list").as_deref() {
+        Some("raw") => Json(json!({
+            "list": "Raw Channels",
+            "cards": [
+                {
+                    "id": "c1",
+                    "name": "Officer stops a speeding driver",
+                    "desc": "Footage: https://drive.google.com/drive/folders/1FolderAbCdEfGhIjK\nStory: https://news.example.com/2026/stop",
+                    "labels": ["Bodycam"],
+                    "url": "https://trello.com/c/AbCdEf12/officer",
+                    "board": "b1",
+                    "boardName": "Cases",
+                    "list": "l1",
+                    "listName": "Raw Channels"
+                },
+                { "id": "c2", "name": "No footage yet", "desc": "", "labels": ["Missing footage"] },
+                {
+                    "id": "c3",
+                    "name": "Interview with Jane",
+                    "desc": "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view",
+                    "labels": []
+                }
+            ]
+        }))
+        .into_response(),
+        _ => refused(StatusCode::BAD_REQUEST, "unknown list"),
+    }
+}
+
+async fn trello_card(
+    State(world): State<Shared>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    signed(&world, &headers, "trello card");
+    match query_value(&query.unwrap_or_default(), "card").as_deref() {
+        Some("AbCdEf12") => Json(json!({
+            "id": "AbCdEf12",
+            "name": "Two stops",
+            "desc": "Case 1: https://www.youtube.com/watch?v=aaaaaaaaaaa\nCase 2: https://youtu.be/bbbbbbbbbbb",
+            "url": "https://trello.com/c/AbCdEf12/two-stops"
+        }))
+        .into_response(),
+        _ => refused(StatusCode::NOT_FOUND, "That card isn't on Trello."),
+    }
+}
+
+async fn trello_move(
+    State(world): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    signed(&world, &headers, "trello move");
+    if body["list"] != "Scripted" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "No list by that name on the card's board.", "lists": ["Raw Channels", "Scripted"] })),
+        )
+            .into_response();
+    }
+    world.lock().unwrap().moves.push(body.clone());
+    Json(json!({ "ok": true, "list": "Scripted" })).into_response()
+}
+
+fn google_refused(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": { "message": message } }))).into_response()
+}
+
+/// Google's Drive API through the relay's gateway (`/v1/google/<host>/<path>`): the "Writer scripts" folder, Docs
+/// exported into it (their metadata, comments), and Docs a script is read from.
+async fn google(
+    State(world): State<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Path(rest): Path<String>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    signed(&world, &headers, &rest);
+    let query = decoded(&query.unwrap_or_default());
+    let mut world = world.lock().unwrap();
+    let files = "www.googleapis.com/drive/v3/files";
+    if rest == "www.googleapis.com/upload/drive/v3/files" && method == Method::POST {
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let start = text.find("\r\n\r\n").unwrap() + 4;
+        let end = start + text[start..].find("\r\n--").unwrap();
+        let metadata: Value = serde_json::from_str(&text[start..end]).unwrap();
+        let id = format!("1DocExport{:06}", world.exported.len() + 1);
+        world.exported.push(json!({
+            "id": id,
+            "name": metadata["name"],
+            "createdTime": "2026-12-14T10:00:00.000Z",
+            "trashed": false,
+            "appProperties": metadata["appProperties"],
+            "parents": metadata["parents"],
+            "mimeType": metadata["mimeType"],
+            "docx": text.contains("PK-fake-docx"),
+        }));
+        return Json(json!({ "id": id, "name": metadata["name"], "createdTime": "2026-12-14T10:00:00.000Z" }))
+            .into_response();
+    }
+    if rest == files {
+        if method == Method::POST {
+            world.folder = Some("folder1".to_owned());
+            return Json(json!({ "id": "folder1" })).into_response();
+        }
+        if query.contains("'root' in parents") {
+            let found: Vec<Value> = world.folder.iter().map(|id| json!({ "id": id })).collect();
+            return Json(json!({ "files": found })).into_response();
+        }
+        if query.contains("writerScript") {
+            let found: Vec<Value> = world
+                .exported
+                .iter()
+                .filter(|doc| {
+                    let script = doc["appProperties"]["writerScript"]
+                        .as_str()
+                        .unwrap_or_default();
+                    query.contains(&format!("value='{script}'"))
+                        && doc["parents"][0].as_str() == world.folder.as_deref()
+                })
+                .cloned()
+                .collect();
+            return Json(json!({ "files": found })).into_response();
+        }
+        return google_refused(StatusCode::BAD_REQUEST, "Invalid query");
+    }
+    let Some(file) = rest.strip_prefix("www.googleapis.com/drive/v3/files/") else {
+        return google_refused(StatusCode::NOT_FOUND, "Not found");
+    };
+    let (doc, tail) = file.split_once('/').unwrap_or((file, ""));
+    match tail {
+        "permissions" if method == Method::POST => {
+            Json(json!({ "id": "anyoneWithLink" })).into_response()
+        }
+        "comments" => Json(json!({
+            "comments": [{
+                "id": "k1",
+                "author": { "displayName": "Reviewer" },
+                "content": "Tighten this part",
+                "quotedFileContent": { "value": "the questions began" },
+                "resolved": false,
+                "createdTime": "2026-12-14T11:00:00.000Z",
+                "replies": []
+            }]
+        }))
+        .into_response(),
+        "export" => match world.docs.get(doc) {
+            Some((_, html)) => {
+                ([(header::CONTENT_TYPE, "text/html")], html.clone()).into_response()
+            }
+            None => google_refused(StatusCode::NOT_FOUND, "File not found"),
+        },
+        "" if query.contains("appProperties") => {
+            match world.exported.iter().find(|one| one["id"] == doc) {
+                Some(one) => Json(
+                    json!({ "appProperties": one["appProperties"], "parents": one["parents"] }),
+                )
+                .into_response(),
+                None => Json(json!({ "appProperties": {}, "parents": ["someone-elses"] }))
+                    .into_response(),
+            }
+        }
+        "" => match world.docs.get(doc) {
+            Some((name, _)) => Json(json!({ "name": name })).into_response(),
+            None => google_refused(StatusCode::NOT_FOUND, "File not found"),
+        },
+        _ => google_refused(StatusCode::NOT_FOUND, "Not found"),
+    }
+}
+
+/// Bing's images page: each hit an `iusc` anchor whose `m` attribute is its JSON.
+async fn bing_search(State(world): State<Shared>) -> Response {
+    let world = world.lock().unwrap();
+    let mut page = String::from("<html><body>");
+    for (image, from, title) in &world.hits {
+        let meta = json!({ "murl": image, "purl": from, "t": title }).to_string();
+        let attribute = meta.replace('&', "&amp;").replace('"', "&quot;");
+        page.push_str(&format!(
+            "<a class=\"iusc\" m=\"{attribute}\" href=\"/images\">x</a>"
+        ));
+    }
+    page.push_str("</body></html>");
+    ([(header::CONTENT_TYPE, "text/html")], page).into_response()
+}
+
+async fn bing_more() -> Response {
+    ([(header::CONTENT_TYPE, "text/html")], "<html></html>").into_response()
+}
+
+async fn image(State(world): State<Shared>, Path(name): Path<String>) -> Response {
+    match world.lock().unwrap().images.get(&name) {
+        Some(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes.clone()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The mock, listening on loopback: its base URL and its world.
+async fn mock() -> (String, Shared) {
+    let world: Shared = Arc::default();
+    let router = Router::new()
+        .route("/v1/cloud/r2/{*route}", post(r2))
+        .route("/v1/cloud/writer/r2/{*route}", post(r2))
+        .route("/v1/cloud/convex", post(convex))
+        .route("/v1/cloud/writer/convex", post(writer_convex))
+        .route("/r2/{*key}", put(object_put).get(object_get))
+        .route("/part/{id}/{n}", put(part_put))
+        .route("/v1/trello/cards", get(trello_cards))
+        .route("/v1/trello/card", get(trello_card))
+        .route("/v1/trello/card/move", post(trello_move))
+        .route("/v1/google/{*rest}", any(google))
+        .route("/bing/images/search", get(bing_search))
+        .route("/bing/images/async", get(bing_more))
+        .route("/img/{name}", get(image))
+        .with_state(Arc::clone(&world));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    world.lock().unwrap().base = base.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (base, world)
+}
+
+/// The cloud's settings on `client`: signed in (a relay token) and asking the mock, with short waits.
+fn sign_in(client: &Client, base: &str, on: bool) {
+    let app = &client.app;
+    app.accounts.configure(|settings| {
+        settings.url = base.to_owned();
+        settings.relay_token = on.then(|| "test-token".to_owned());
+        settings.open_browser = false;
+        settings.desktop_notices = false;
+    });
+    app.relay.set_url(base);
+}
+
+/// An Edit on a temporary home with the cloud on, asking the mock, with short waits.
+fn open(home: &Home, base: &str) -> Client {
+    let client = Client::open(home);
+    sign_in(&client, base, true);
+    let app = &client.app;
+    app.relay.set_unchecked_wait(Duration::from_millis(0));
+    app.cloud.set_timing(|timing| {
+        timing.retry_unit = Duration::from_millis(1);
+        timing.file_part = 1 << 20;
+        timing.resumable_from = 1 << 20;
+        timing.query_retry = Duration::from_millis(10);
+    });
+    app.cloud_projects.set_timing(|t| {
+        t.heartbeat = 400;
+        t.viewer_ttl = 1_000;
+        t.renew_every = 300;
+        t.lease = 3_000;
+        t.quick = 1_000;
+        t.renew_call = 800;
+        t.renew_retry = 100;
+        t.slow = 5_000;
+        t.quit_budget = 1_000;
+        t.quit_call = 500;
+        t.linger = 300;
+        t.debounce = 100;
+        t.check_every = 300;
+        t.backoff_max = 500;
+        t.nap = 20;
+        t.prefetch_after = 50;
+    });
+    app.writer.sync.set_timing(|t| {
+        t.tick_ms = 100;
+        t.pull_every_ms = 300;
+        t.settle_ms = 0;
+    });
+    client
+}
+
+/// Script mode's sync running on `client`, as it does from Edit's start.
+fn start_sync(client: &Client) {
+    let data = data_of(client);
+    client.app.writer.locks.start(&data);
+    script_cloud::start(&client.app);
+}
+
+/// Waits until `check` holds, saying `what` when it never does.
+async fn until(what: &str, mut check: impl FnMut() -> bool) {
+    let began = std::time::Instant::now();
+    while !check() {
+        assert!(began.elapsed() < PATIENCE, "never happened: {what}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+async fn until_async<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let began = std::time::Instant::now();
+    while !check().await {
+        assert!(began.elapsed() < PATIENCE, "never happened: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A script page with `id` open on `client`'s machine, saying so as the page does (until dropped).
+struct Viewer(tokio::task::JoinHandle<()>);
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn view(client: &Client, id: &str, page: &str) -> Viewer {
+    let (app, id, page) = (Arc::clone(&client.app), id.to_owned(), page.to_owned());
+    Viewer(tokio::spawn(async move {
+        loop {
+            app.writer.locks.viewing(&id, &page);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }))
+}
+
+fn data_of(client: &Client) -> PathBuf {
+    client.app.store.home().join("writer")
+}
+
+fn script_dir(client: &Client, id: &str) -> PathBuf {
+    data_of(client).join("scripts").join(id)
+}
+
+fn read_json(path: &FsPath) -> Value {
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    serde_json::from_str(&text).unwrap()
+}
+
+/// A footage script as the Bun server wrote it: three words, the whole footage as one clip, and a field only it
+/// knows (kept as it is).
+fn bun_script(id: &str, title: &str) -> Value {
+    json!({
+        "id": id,
+        "title": title,
+        "sourceKind": "youtube",
+        "sourceUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "originalPath": "",
+        "status": "ready",
+        "progress": 100,
+        "error": null,
+        "durationMs": 10000,
+        "words": [
+            { "id": "w00000", "text": "so", "startMs": 0, "endMs": 400 },
+            { "id": "w00001", "text": "I", "startMs": 400, "endMs": 600 },
+            { "id": "w00002", "text": "went", "startMs": 600, "endMs": 900 }
+        ],
+        "clips": [{ "id": "c1", "startMs": 0, "endMs": 10000 }],
+        "overview": [],
+        "parts": [],
+        "notes": [],
+        "kind": "interrogation",
+        "revision": 1,
+        "createdAt": 1_700_000_000_000_u64,
+        "updatedAt": 1_700_000_000_000_u64,
+        "keptByBun": { "field": [1, 2] }
+    })
+}
+
+/// Writes `script` where Script mode keeps it, as Bun's `JSON.stringify(script, null, 2)` does.
+fn put_script(client: &Client, script: &Value) -> PathBuf {
+    let dir = script_dir(client, script["id"].as_str().unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("script.json"),
+        serde_json::to_string_pretty(script).unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+async fn rows(client: &Client) -> Vec<Value> {
+    let listed = client.get("/api/writer/scripts").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    listed.json().as_array().unwrap().clone()
+}
+
+fn error_of(answer: &common::Answer) -> String {
+    answer.json()["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// FFmpeg and FFprobe, when this machine has them (an import's preview and probes need both).
+fn media_tools() -> bool {
+    let has = |tool: &str| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    common::ffmpeg().is_some() && has("ffprobe")
+}
+
+/// A short test video (picture and sound), made by FFmpeg.
+fn test_video(dir: &FsPath) -> PathBuf {
+    let path = dir.join("source.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440",
+            "-t",
+            "2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    path
+}
+
+/// A PNG of `width`×`height`: a real one where FFmpeg is here, else only its header (enough to be measured).
+fn png(dir: &FsPath, width: u32, height: u32, color: &str) -> Vec<u8> {
+    if common::ffmpeg().is_some() {
+        let path = dir.join(format!("{color}-{width}x{height}.png"));
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!("color=c={color}:s={width}x{height}"))
+            .args(["-frames:v", "1"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        return std::fs::read(path).unwrap();
+    }
+    let mut bytes = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+    ];
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(height.to_be_bytes());
+    bytes.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend(color.as_bytes());
+    bytes
+}
+
+/// A stand-in yt-dlp at `<home>/bin/yt-dlp`: it says the video's title, or "downloads" it by copying `source`.
+fn fake_ytdlp(client: &Client, source: &FsPath) -> PathBuf {
+    let bin = client.app.store.home().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("yt-dlp");
+    let script = format!(
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--skip-download" ]; then echo "A Test Video"; exit 0; fi
+done
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+echo "[download]  42.0% of 1.00MiB"
+cp "{}" "$out"
+echo "[download] 100.0% of 1.00MiB"
+"#,
+        source.display()
+    );
+    std::fs::write(&path, script).unwrap();
+    executable(&path);
+    path
+}
+
+fn executable(path: &FsPath) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A project on `client` that only this machine has (made while the cloud was off).
+async fn local_project(client: &Client, base: &str, name: &str) -> String {
+    sign_in(client, base, false);
+    let id = client.new_project(name).await;
+    sign_in(client, base, true);
+    id
+}
+
+fn script_of(client: &Client, id: &str) -> Vec<ScriptBlock> {
+    client
+        .app
+        .store
+        .get(id)
+        .and_then(|live| live.project.script.clone())
+        .map(|script| script.blocks)
+        .unwrap_or_default()
+}
+
+async fn job_of(client: &Client, id: &str) -> Value {
+    let job = client.get(&format!("/api/projects/{id}/script/job")).await;
+    assert_eq!(job.status, StatusCode::OK, "{}", job.text());
+    job.json()
+}
+
+/// Asks with `ask` until `done` holds of the answer: that answer.
+async fn poll<F, Fut>(what: &str, mut ask: F, done: impl Fn(&Value) -> bool) -> Value
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Value>,
+{
+    let began = std::time::Instant::now();
+    loop {
+        let answer = ask().await;
+        if done(&answer) {
+            return answer;
+        }
+        assert!(
+            began.elapsed() < PATIENCE,
+            "never happened: {what}: {answer}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits for a project's script import to end (on this server it ends failed: its runner is S7b's).
+async fn import_ended(client: &Client, id: &str) -> Value {
+    let ended = poll(
+        "the import ends",
+        || job_of(client, id),
+        |job| job["job"]["state"] == "failed",
+    )
+    .await;
+    until("the import lets go of the project", || {
+        !client.app.project_scripts.working(id)
+    })
+    .await;
+    ended
+}
+
+// ── Scripts on disk ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scripts_on_disk_are_listed_read_renamed_noted_marked_and_deleted_as_bun_keeps_them() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    let dir = put_script(&client, &bun_script(SCRIPT, "Interview with Jane"));
+
+    // Listed as Home lists it, the list kept in Bun's own index.
+    let listed = rows(&client).await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let row = &listed[0];
+    assert_eq!(row["id"], SCRIPT);
+    assert_eq!(row["title"], "Interview with Jane");
+    assert_eq!(row["status"], "unwritten", "{row}");
+    assert_eq!(row["wordCount"], 3);
+    assert_eq!(row["clipCount"], 1);
+    assert_eq!(row["cutInCount"], 0);
+    assert_eq!(row["kind"], "interrogation");
+    assert_eq!(row["compilation"], false);
+    assert_eq!(row["building"], false);
+    assert_eq!(row["docBehind"], false);
+    let index = read_json(&data_of(&client).join("scripts-index.json"));
+    assert_eq!(index["v"], 1);
+    assert!(index["entries"][SCRIPT].is_object(), "{index}");
+
+    // Read as the page reads it; what only Bun wrote is kept.
+    let read = client.get(&format!("/api/writer/scripts/{SCRIPT}")).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text());
+    let script = read.json();
+    assert_eq!(script["status"], "unwritten");
+    assert_eq!(script["importStatus"], "ready");
+    assert_eq!(script["proxyPath"], Value::Null);
+    assert_eq!(script["keptByBun"], json!({ "field": [1, 2] }));
+    assert_eq!(script["words"].as_array().unwrap().len(), 3);
+    let missing = client
+        .get("/api/writer/scripts/0d1f2a3b-0000-4e6f-8a9b-0c1d2e3f4a5b")
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(error_of(&missing), "That script is missing.");
+    let malformed = client.get("/api/writer/scripts/nothex").await;
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_of(&malformed), "Unknown script.");
+
+    // Renamed: a new revision, saved pretty as Bun saves it, nothing of this Mac's in the file.
+    let renamed = client
+        .put(
+            &format!("/api/writer/scripts/{SCRIPT}/title"),
+            json!({ "title": "  The Jane Doe interview  " }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text());
+    assert_eq!(renamed.json()["title"], "The Jane Doe interview");
+    assert_eq!(renamed.json()["revision"], 2);
+    let text = std::fs::read_to_string(dir.join("script.json")).unwrap();
+    assert!(text.starts_with("{\n  \""), "{text}");
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(saved["title"], "The Jane Doe interview");
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["keptByBun"], json!({ "field": [1, 2] }));
+    assert!(saved.get("proxyPath").is_none(), "{saved}");
+    assert!(saved.get("importStatus").is_none(), "{saved}");
+    let refused = client
+        .put(
+            &format!("/api/writer/scripts/{SCRIPT}/title"),
+            json!({ "title": "  " }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error_of(&refused),
+        "Give it a title of up to 180 characters."
+    );
+    let not_json = client
+        .send(
+            axum::http::Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/writer/scripts/{SCRIPT}/title"))
+                .header(header::HOST, common::HOST)
+                .header("x-edit-token", &client.token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from("{title"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        not_json.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        not_json.text()
+    );
+
+    // A note: one line, kept beside the script so it syncs; too long is refused.
+    let noted = client
+        .put(
+            &format!("/api/writer/scripts/{SCRIPT}/note"),
+            json!({ "note": " check\nthe   ending " }),
+        )
+        .await;
+    assert_eq!(noted.status, StatusCode::OK, "{}", noted.text());
+    assert_eq!(noted.json(), json!({ "note": "check the   ending" }));
+    assert_eq!(
+        read_json(&dir.join("note.json"))["note"],
+        "check the   ending"
+    );
+    let long = client
+        .put(
+            &format!("/api/writer/scripts/{SCRIPT}/note"),
+            json!({ "note": "x".repeat(501) }),
+        )
+        .await;
+    assert_eq!(long.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_of(&long), "Keep a note to 500 characters.");
+    assert_eq!(rows(&client).await[0]["note"], "check the   ending");
+
+    // A test script, brought forth, hidden and promoted, each kept in test.json.
+    for (how, test, shown) in [
+        ("test", true, false),
+        ("show", true, true),
+        ("hide", true, false),
+    ] {
+        let marked = client
+            .post(&format!("/api/writer/scripts/{SCRIPT}/{how}"), json!({}))
+            .await;
+        assert_eq!(marked.json(), json!({ "ok": true }), "{how}");
+        let kept = read_json(&dir.join("test.json"));
+        assert_eq!(kept["test"], test, "{how}: {kept}");
+        assert_eq!(kept["shown"], shown, "{how}: {kept}");
+    }
+    let row = rows(&client).await[0].clone();
+    assert_eq!(row["test"], true);
+    assert!(row.get("shown").is_none(), "{row}");
+    let promoted = client
+        .post(&format!("/api/writer/scripts/{SCRIPT}/promote"), json!({}))
+        .await;
+    assert_eq!(promoted.json(), json!({ "ok": true }));
+    assert_eq!(read_json(&dir.join("test.json"))["test"], false);
+    assert!(rows(&client).await[0].get("test").is_none());
+    let not_test = client
+        .post(&format!("/api/writer/scripts/{SCRIPT}/show"), json!({}))
+        .await;
+    assert_eq!(not_test.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error_of(&not_test),
+        "Not a test script: it's on Home already."
+    );
+
+    // Its chat, build, edit and the imports running: nothing yet.
+    let chat = client
+        .get(&format!("/api/writer/scripts/{SCRIPT}/chat"))
+        .await;
+    assert_eq!(chat.json(), json!([]));
+    let cleared = client
+        .delete(&format!("/api/writer/scripts/{SCRIPT}/chat"))
+        .await;
+    assert_eq!(cleared.json(), json!({ "ok": true }));
+    let build = client
+        .get(&format!("/api/writer/scripts/{SCRIPT}/build"))
+        .await;
+    assert_eq!(build.json(), Value::Null);
+    let edit = client
+        .get(&format!("/api/writer/scripts/{SCRIPT}/edit"))
+        .await;
+    assert_eq!(edit.json(), json!({ "project": null }));
+    assert_eq!(client.get("/api/writer/progress").await.json(), json!([]));
+    let no_preview = client
+        .get(&format!("/api/writer/scripts/{SCRIPT}/proxy"))
+        .await;
+    assert_eq!(no_preview.status, StatusCode::NOT_FOUND);
+
+    // Deleted: gone from disk and from the list.
+    let deleted = client
+        .delete(&format!("/api/writer/scripts/{SCRIPT}"))
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    assert_eq!(deleted.json(), json!({ "ok": true }));
+    assert!(!dir.exists());
+    assert!(rows(&client).await.is_empty());
+}
+
+// ── Edits and versions ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_check_the_revision_and_every_save_is_a_version_that_can_be_restored() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    let dir = put_script(&client, &bun_script(SCRIPT, "Interview with Jane"));
+    let at = |route: &str| format!("/api/writer/scripts/{SCRIPT}/{route}");
+
+    // The timeline: footage, a cut-in, a comment on a clip.
+    let clips = json!([
+        { "id": "c1", "startMs": 0, "endMs": 4000 },
+        { "id": "n1", "kind": "cut-in", "startMs": 0, "endMs": 3000, "narration": "Here is what happened next." },
+        { "id": "c2", "startMs": 5000, "endMs": 9000, "notes": [{ "id": "k1", "text": "Keep the pause" }] }
+    ]);
+    let saved = client
+        .put(&at("clips"), json!({ "revision": 1, "clips": clips }))
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text());
+    let saved = saved.json();
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["status"], "ready");
+    assert_eq!(saved["clips"], clips);
+    assert_eq!(read_json(&dir.join("script.json"))["clips"], clips);
+
+    // A save against an older revision, or a malformed timeline, is refused.
+    for (body, said) in [
+        (
+            json!({ "revision": 1, "clips": clips }),
+            "This script changed. Reload it.",
+        ),
+        (
+            json!({ "revision": 2, "clips": [{ "id": "x", "startMs": 5, "endMs": 5 }] }),
+            "A clip has invalid boundaries.",
+        ),
+        (
+            json!({ "revision": 2, "clips": [{ "id": "x", "startMs": 0, "endMs": 20000 }] }),
+            "A clip has invalid boundaries.",
+        ),
+        (
+            json!({ "revision": 2, "clips": [{ "id": "x", "kind": "title", "startMs": 0, "endMs": 10 }] }),
+            "Unknown timeline item.",
+        ),
+        (
+            json!({ "revision": 2, "clips": [{ "id": "x", "startMs": 0, "endMs": 10, "narration": "no" }] }),
+            "Only a cut-in holds narration.",
+        ),
+    ] {
+        let refused = client.put(&at("clips"), body).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{said}");
+        assert_eq!(error_of(&refused), said);
+    }
+
+    // A respelled word, then the heading.
+    let fixed = client
+        .put(
+            &at("corrections"),
+            json!({ "revision": 2, "word": "w00001", "text": "I'd" }),
+        )
+        .await
+        .json();
+    assert_eq!(fixed["corrections"], json!({ "w00001": "I'd" }), "{fixed}");
+    assert_eq!(fixed["revision"], 3);
+    let unknown = client
+        .put(
+            &at("corrections"),
+            json!({ "revision": 3, "word": "w99999", "text": "x" }),
+        )
+        .await;
+    assert_eq!(error_of(&unknown), "That word is not in the transcript.");
+    let headed = client
+        .put(
+            &at("heading"),
+            json!({ "revision": 3, "heading": "The night of the call" }),
+        )
+        .await
+        .json();
+    assert_eq!(headed["heading"], "The night of the call", "{headed}");
+    assert_eq!(headed["revision"], 4);
+    let two_lines = client
+        .put(&at("heading"), json!({ "revision": 4, "heading": "a\nb" }))
+        .await;
+    assert_eq!(
+        error_of(&two_lines),
+        "Keep the heading to one line of up to 300 characters."
+    );
+
+    // The versions: the script before the first edit, then this person's edits merged into one.
+    let versions = client.get(&at("versions")).await.json();
+    let versions = versions.as_array().unwrap().clone();
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    assert_eq!(versions[0]["author"], "before");
+    assert_eq!(versions[1]["author"], "you");
+    let line = versions[1]["summary"].as_str().unwrap().to_lowercase();
+    assert!(line.contains("heading changed"), "{line}");
+    assert!(line.contains("spelling fixed"), "{line}");
+    let first = versions[0]["id"].as_str().unwrap().to_owned();
+    assert!(dir.join("versions").join(format!("{first}.json")).is_file());
+    let snapshot = client.get(&at(&format!("versions/{first}"))).await.json();
+    assert_eq!(
+        snapshot,
+        json!({ "clips": [{ "id": "c1", "startMs": 0, "endMs": 10000 }], "corrections": {}, "heading": null })
+    );
+    let bad = client.get(&at("versions/xyz")).await;
+    assert_eq!(error_of(&bad), "Unknown version.");
+    let gone = client.get(&at("versions/0000-aaaa")).await;
+    assert_eq!(error_of(&gone), "That version is missing.");
+
+    // Restored: the cut as it was, a new revision, and a version of its own.
+    let stale = client
+        .post(
+            &at(&format!("versions/{first}/restore")),
+            json!({ "revision": 3 }),
+        )
+        .await;
+    assert_eq!(error_of(&stale), "This script changed. Reload it.");
+    let restored = client
+        .post(
+            &at(&format!("versions/{first}/restore")),
+            json!({ "revision": 4 }),
+        )
+        .await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.text());
+    let restored = restored.json();
+    assert_eq!(restored["revision"], 5);
+    assert_eq!(
+        restored["clips"],
+        json!([{ "id": "c1", "startMs": 0, "endMs": 10000 }])
+    );
+    assert!(restored.get("heading").is_none(), "{restored}");
+    assert_eq!(restored["corrections"], json!({}));
+    assert_eq!(restored["status"], "unwritten");
+    let versions = client.get(&at("versions")).await.json();
+    assert_eq!(versions.as_array().unwrap().len(), 3, "{versions}");
+    assert_eq!(read_json(&dir.join("versions/index.json")), versions);
+}
+
+// ── Two machines ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_machines_share_a_script_through_the_cloud_under_its_lock() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let (home_a, home_b) = (Home::new(), Home::new());
+    let a = open(&home_a, &base);
+    let b = open(&home_b, &base);
+    let holder_a = a.app.cloud_projects.holder().to_owned();
+    let holder_b = b.app.cloud_projects.holder().to_owned();
+    assert_ne!(holder_a, holder_b);
+    let lock_key = format!("writer-{SCRIPT}");
+    let holds = |holder: &str| {
+        world
+            .lock()
+            .unwrap()
+            .locks
+            .get(&lock_key)
+            .is_some_and(|lock| lock.holder == holder && lock.until > now_ms())
+    };
+    let rev = || {
+        world
+            .lock()
+            .unwrap()
+            .scripts
+            .get(SCRIPT)
+            .map_or(0, |row| row["rev"].as_i64().unwrap_or(0))
+    };
+
+    // A has the script open: pushed under A's lock, its body on R2 and the commit in Convex.
+    let dir_a = put_script(&a, &bun_script(SCRIPT, "Interview with Jane"));
+    let page_a = view(&a, SCRIPT, "page-a");
+    let opened = a
+        .post(
+            &format!("/api/writer/scripts/{SCRIPT}/open"),
+            json!({ "client": "page-a" }),
+        )
+        .await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.text());
+    assert_eq!(opened.json()["writable"], true);
+    start_sync(&a);
+    start_sync(&b);
+    until("A's first push", || rev() == 1).await;
+    until("A holds the lock", || holds(&holder_a)).await;
+    let body_key = {
+        let world = world.lock().unwrap();
+        let row = &world.scripts[SCRIPT];
+        assert_eq!(row["title"], "Interview with Jane");
+        assert_eq!(row["summary"]["wordCount"], 3, "{row}");
+        let key = row["bodyKey"].as_str().unwrap().to_owned();
+        assert!(
+            key.starts_with(&format!("writer/scripts/{SCRIPT}/body/1-")),
+            "{key}"
+        );
+        let body: Value = serde_json::from_slice(&world.objects[&key]).unwrap();
+        assert_eq!(body["keptByBun"], json!({ "field": [1, 2] }));
+        key
+    };
+    until("A's ledger", || {
+        std::fs::read_to_string(data_of(&a).join("cloud/ledger.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|ledger| ledger["scripts"][SCRIPT]["rev"] == 1)
+    })
+    .await;
+    until("A keeps its lock's token", || {
+        std::fs::read_to_string(data_of(&a).join("cloud/locks.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|tokens| tokens[SCRIPT].is_string())
+    })
+    .await;
+
+    // B brings it down and lists it; opened there it's read-only while A has it.
+    let dir_b = script_dir(&b, SCRIPT);
+    until("B pulls it", || dir_b.join("script.json").is_file()).await;
+    assert_eq!(
+        read_json(&dir_b.join("script.json"))["keptByBun"],
+        json!({ "field": [1, 2] })
+    );
+    let listed = rows(&b).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["title"], "Interview with Jane");
+    let page_b = view(&b, SCRIPT, "page-b");
+    until("B sees A holds it", || {
+        b.app.writer.locks.state(SCRIPT) == Some(LockState::Elsewhere)
+    })
+    .await;
+    let status = b
+        .post(
+            &format!("/api/writer/scripts/{SCRIPT}/open"),
+            json!({ "client": "page-b" }),
+        )
+        .await
+        .json();
+    assert_eq!(status["writable"], false, "{status}");
+    assert!(status["holder"].is_string(), "{status}");
+    let locked = b
+        .put(
+            &format!("/api/writer/scripts/{SCRIPT}/title"),
+            json!({ "title": "Too soon" }),
+        )
+        .await;
+    assert_eq!(locked.status, StatusCode::LOCKED, "{}", locked.text());
+    assert!(
+        error_of(&locked).ends_with("is editing this script, so it's read-only here until they close it (or you take over)."),
+        "{}",
+        locked.text()
+    );
+
+    // A renames it: pushed as rev 2, B takes it, and the old body leaves R2.
+    let renamed = a
+        .put(
+            &format!("/api/writer/scripts/{SCRIPT}/title"),
+            json!({ "title": "Second title" }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text());
+    until("A's second push", || rev() == 2).await;
+    until("B pulls rev 2", || {
+        std::fs::read_to_string(dir_b.join("script.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|script| script["title"] == "Second title")
+    })
+    .await;
+    assert!(!world.lock().unwrap().objects.contains_key(&body_key));
+
+    // B takes over: B may write, A can't, and B's change comes to A.
+    let taken = b
+        .post(&format!("/api/writer/scripts/{SCRIPT}/takeover"), json!({}))
+        .await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.text());
+    assert_eq!(taken.json()["writable"], true, "{}", taken.text());
+    assert_eq!(taken.json()["holder"], Value::Null);
+    assert!(holds(&holder_b));
+    let by_b = b
+        .put(
+            &format!("/api/writer/scripts/{SCRIPT}/title"),
+            json!({ "title": "Third title" }),
+        )
+        .await;
+    assert_eq!(by_b.status, StatusCode::OK, "{}", by_b.text());
+    until("B's push", || rev() == 3).await;
+    until("A sees B took it", || {
+        a.app.writer.locks.state(SCRIPT) == Some(LockState::Elsewhere)
+    })
+    .await;
+    until("A pulls rev 3", || {
+        read_json(&dir_a.join("script.json"))["title"] == "Third title"
+    })
+    .await;
+    let refused = a
+        .put(
+            &format!("/api/writer/scripts/{SCRIPT}/title"),
+            json!({ "title": "Mine again" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::LOCKED, "{}", refused.text());
+    assert!(world.lock().unwrap().scripts[SCRIPT]["updatedBy"].is_string());
+
+    // B deletes it: gone from the cloud (its files too) and from A.
+    drop(page_a);
+    drop(page_b);
+    let deleted = b.delete(&format!("/api/writer/scripts/{SCRIPT}")).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    until("the cloud's delete", || {
+        let world = world.lock().unwrap();
+        world.scripts[SCRIPT]["deletedAt"].is_number()
+            && !world
+                .objects
+                .keys()
+                .any(|key| key.starts_with(&format!("writer/scripts/{SCRIPT}/")))
+    })
+    .await;
+    until("A deletes it too", || !dir_a.exists()).await;
+    assert!(rows(&a).await.is_empty());
+    assert!(world.lock().unwrap().unsigned.is_empty());
+    a.app.writer.sync.stop();
+    b.app.writer.sync.stop();
+}
+
+// ── The preview ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_reads_a_pasted_script_a_doc_and_a_compilation() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    world.lock().unwrap().docs.insert(
+        DOC.to_owned(),
+        ("INTERRO Jane Doe".to_owned(), DOC_HTML.to_owned()),
+    );
+    let home = Home::new();
+    let client = open(&home, &base);
+
+    // A Doc, read through the relay's Google gateway with the person's sign-in.
+    let doc = client
+        .post(
+            "/api/scripts/preview",
+            json!({ "url": format!("https://docs.google.com/document/d/{DOC}/edit") }),
+        )
+        .await;
+    assert_eq!(doc.status, StatusCode::OK, "{}", doc.text());
+    let doc = doc.json();
+    assert_eq!(doc["title"], "INTERRO Jane Doe", "{doc}");
+    assert_eq!(doc["files"], 1, "{doc}");
+    assert_eq!(doc["footage"], 2, "{doc}");
+    assert_eq!(doc["narration"], 2, "{doc}");
+    assert_eq!(doc["seconds"], 28, "{doc}");
+    assert_eq!(doc["style"], "interrogation", "{doc}");
+
+    // The same script pasted: no title of its own (only a Doc's <title> names one, as Bun's parse reads it).
+    let pasted = client
+        .post("/api/scripts/preview", json!({ "url": PASTED }))
+        .await;
+    assert_eq!(pasted.status, StatusCode::OK, "{}", pasted.text());
+    let pasted = pasted.json();
+    assert_eq!(pasted["files"], 1, "{pasted}");
+    assert_eq!(pasted["footage"], 2, "{pasted}");
+    assert_eq!(pasted["narration"], 2, "{pasted}");
+    assert_eq!(pasted["seconds"], 28, "{pasted}");
+    assert_eq!(pasted["title"], "", "{pasted}");
+    assert_eq!(pasted["style"], "interrogation", "{pasted}");
+
+    // A compilation of two videos, each played whole.
+    let compilation = client
+        .post(
+            "/api/scripts/preview",
+            json!({ "url": "Case 1: https://www.youtube.com/watch?v=abcdefghijk\nCase 2: https://youtu.be/bbbbbbbbbbb" }),
+        )
+        .await;
+    assert_eq!(compilation.status, StatusCode::OK, "{}", compilation.text());
+    let compilation = compilation.json();
+    assert_eq!(compilation["title"], "Compilation", "{compilation}");
+    assert_eq!(compilation["files"], 2, "{compilation}");
+    assert_eq!(compilation["footage"], 2, "{compilation}");
+    assert_eq!(compilation["whole"], 2, "{compilation}");
+    assert_eq!(compilation["narration"], 0, "{compilation}");
+    assert_eq!(compilation["seconds"], 0, "{compilation}");
+
+    // What isn't a script.
+    let nothing = client
+        .post("/api/scripts/preview", json!({ "url": "hello there" }))
+        .await;
+    assert_eq!(nothing.status, StatusCode::BAD_REQUEST);
+    assert!(
+        error_of(&nothing).starts_with("Paste Google Docs scripts"),
+        "{}",
+        nothing.text()
+    );
+    let shapeless = client.post("/api/scripts/preview", json!({})).await;
+    assert_eq!(
+        shapeless.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shapeless.text()
+    );
+    let number = client
+        .post("/api/scripts/preview", json!({ "url": 5 }))
+        .await;
+    assert_eq!(
+        number.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        number.text()
+    );
+    assert!(world.lock().unwrap().unsigned.is_empty());
+}
+
+// ── Footage streamed to the cloud ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_youtube_original_goes_to_r2_once_and_is_read_from_there_after() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("video.mp4");
+    let bytes: Vec<u8> = (0..300_000_u32).map(|at| (at % 251) as u8).collect();
+    std::fs::write(&source, &bytes).unwrap();
+    let ytdlp = fake_ytdlp(&client, &source);
+    let dir = script_dir(&client, SCRIPT);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    let report: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(|percent| assert!(percent <= 100));
+    let original = streamed::from_youtube(&client.app, &dir, url, Some(report))
+        .await
+        .unwrap();
+    let name = "A Test Video [dQw4w9WgXcQ].mp4";
+    let key = format!("edit/originals/youtube/dQw4w9WgXcQ/{name}");
+    assert_eq!(original.source, "youtube:dQw4w9WgXcQ");
+    assert_eq!(original.key, key);
+    assert_eq!(original.name, name);
+    assert_eq!(original.size, bytes.len() as u64);
+    assert!(
+        original.url.starts_with(&format!("{base}/r2/")),
+        "{}",
+        original.url
+    );
+    let here = original.here.clone().unwrap();
+    assert_eq!(here, dir.join(".originals/youtube-dQw4w9WgXcQ").join(name));
+    assert_eq!(std::fs::read(&here).unwrap(), bytes);
+    {
+        let world = world.lock().unwrap();
+        assert_eq!(world.objects.get(&key), Some(&bytes));
+        let record = &world.media["youtube:dQw4w9WgXcQ"];
+        assert_eq!(record["originalReady"], true, "{record}");
+        assert_eq!(record["originalKey"], key.as_str());
+        assert_eq!(record["size"], bytes.len());
+        assert_eq!(record["name"], name);
+    }
+    assert_eq!(
+        read_json(&dir.join("edit-shared.json")),
+        json!([{ "source": "youtube:dQw4w9WgXcQ", "key": key, "file": format!(".originals/youtube-dQw4w9WgXcQ/{name}") }])
+    );
+
+    // Another script of the same video reads the cloud's copy: nothing is downloaded again.
+    std::fs::remove_file(&ytdlp).unwrap();
+    let other = script_dir(&client, "1d1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b");
+    std::fs::create_dir_all(&other).unwrap();
+    let again = streamed::from_youtube(&client.app, &other, url, None)
+        .await
+        .unwrap();
+    assert_eq!(again.key, key);
+    assert!(again.here.is_none());
+    assert!(!other.join(".originals").exists());
+    assert_eq!(
+        read_json(&other.join("edit-shared.json"))[0]["file"],
+        Value::Null
+    );
+
+    // Not a YouTube link.
+    let wrong =
+        streamed::from_youtube(&client.app, &other, "https://example.com/v.mp4", None).await;
+    assert_eq!(
+        wrong.err().as_deref(),
+        Some("https://example.com/v.mp4 isn't a YouTube video link.")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_from_a_youtube_video_imports_its_footage_preview_and_words() {
+    if !media_tools() {
+        eprintln!("skipped: FFmpeg and FFprobe aren't on this machine");
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let scratch = tempfile::tempdir().unwrap();
+    let video = test_video(scratch.path());
+    fake_ytdlp(&client, &video);
+    // The on-device recogniser, as edit-speech answers.
+    let helper = scratch.path().join("edit-speech");
+    std::fs::write(
+        &helper,
+        "#!/bin/sh\necho 'speech: 50%' >&2\necho '{\"words\":[{\"text\":\"hello\",\"start\":0.1,\"end\":0.4},{\"text\":\"there\",\"start\":0.5,\"end\":0.9}],\"language\":\"en-US\",\"ms\":12}'\n",
+    )
+    .unwrap();
+    executable(&helper);
+    speech::use_helper(Some(helper));
+
+    // Refused before anything is made.
+    let not_youtube = client
+        .post(
+            "/api/writer/scripts/youtube",
+            json!({ "url": "https://example.com/v" }),
+        )
+        .await;
+    assert_eq!(
+        not_youtube.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        not_youtube.text()
+    );
+    let person = client
+        .post(
+            "/api/writer/scripts/youtube",
+            json!({ "url": "https://youtu.be/aBcDeFgHiJk", "person": true }),
+        )
+        .await;
+    assert_eq!(person.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_of(&person), "Choose a channel for this script.");
+
+    let made = client
+        .post(
+            "/api/writer/scripts/youtube",
+            json!({ "url": "http://youtu.be/aBcDeFgHiJk", "title": "Bodycam test", "build": "Keep it short" }),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let made = made.json();
+    let id = made["id"].as_str().unwrap().to_owned();
+    assert_eq!(made["title"], "Bodycam test");
+    assert_eq!(made["sourceUrl"], "https://youtu.be/aBcDeFgHiJk");
+    assert_eq!(made["importStatus"], "processing");
+    assert_eq!(made["kind"], "interrogation");
+    assert_eq!(made["firstBuild"], json!({ "note": "Keep it short" }));
+    let dir = script_dir(&client, &id);
+    assert_eq!(read_json(&dir.join("test.json"))["test"], true);
+
+    let mut last = Value::Null;
+    until("the import ends", || {
+        last = read_json(&dir.join("script.json"));
+        last["status"] == "ready" || last["status"] == "error"
+    })
+    .await;
+    speech::use_helper(None);
+    assert_eq!(last["status"], "ready", "{last}");
+    assert_eq!(last["progress"], 100);
+    assert_eq!(last["rough"], true);
+    let words = last["words"].as_array().unwrap();
+    assert_eq!(words.len(), 2, "{last}");
+    assert_eq!(words[0]["id"], "w00000");
+    assert_eq!(words[0]["text"], "hello");
+    assert_eq!(words[0]["startMs"], 100.0);
+    assert_eq!(words[1]["endMs"], 900.0);
+    let duration = last["durationMs"].as_f64().unwrap();
+    assert!((1500.0..=2600.0).contains(&duration), "{duration}");
+    assert_eq!(last["clips"].as_array().unwrap().len(), 1);
+    assert!(dir.join("proxy.mp4").is_file());
+    assert!(dir.join("transcript/whole/transcript.json").is_file());
+    assert!(world.lock().unwrap().media["youtube:aBcDeFgHiJk"]["originalReady"] == true);
+    until_async("the import leaves the progress list", || async {
+        client.get("/api/writer/progress").await.json() == json!([])
+    })
+    .await;
+    let detail = client
+        .get(&format!("/api/writer/scripts/{id}"))
+        .await
+        .json();
+    assert_eq!(detail["status"], "unwritten", "{detail}");
+    assert!(detail["proxyPath"].as_str().unwrap().ends_with("proxy.mp4"));
+    let preview = client.get(&format!("/api/writer/scripts/{id}/proxy")).await;
+    assert_eq!(preview.status, StatusCode::OK);
+    assert_eq!(preview.bytes, std::fs::read(dir.join("proxy.mp4")).unwrap());
+}
+
+// ── Trello and Google Docs ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trello_and_google_docs_answer_through_the_relay() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let dir = put_script(&client, &bun_script(SCRIPT, "Interview with Jane"));
+
+    // A list's cards, each read for what a script needs; a script made already is marked.
+    let raw = client.get("/api/writer/trello/raw").await;
+    assert_eq!(raw.status, StatusCode::OK, "{}", raw.text());
+    let raw = raw.json();
+    assert_eq!(raw["list"], "Raw Channels");
+    let cards = raw["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 2, "{raw}");
+    assert_eq!(cards[0]["id"], "c1");
+    assert_eq!(cards[0]["kind"], "case");
+    assert_eq!(
+        cards[0]["footage"],
+        "https://drive.google.com/drive/folders/1FolderAbCdEfGhIjK"
+    );
+    assert_eq!(cards[0]["article"], "https://news.example.com/2026/stop");
+    assert_eq!(cards[0]["problem"], Value::Null);
+    assert_eq!(cards[0]["scripted"], false);
+    assert_eq!(cards[0]["boardName"], "Cases");
+    assert_eq!(cards[1]["id"], "c3");
+    assert_eq!(cards[1]["scripted"], true);
+    assert_eq!(
+        cards[1]["footage"],
+        format!("https://drive.google.com/file/d/{FOOTAGE}/view")
+    );
+    let other = client.get("/api/writer/trello/other").await;
+    assert_eq!(other.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error_of(&other),
+        "Choose the Raw Channels list or the compilation list."
+    );
+
+    // A pasted card: a compilation of its videos.
+    let card = client
+        .post(
+            "/api/writer/trello/card",
+            json!({ "link": "https://trello.com/c/AbCdEf12/two-stops" }),
+        )
+        .await;
+    assert_eq!(card.status, StatusCode::OK, "{}", card.text());
+    let card = card.json();
+    assert_eq!(card["kind"], "compilation", "{card}");
+    assert_eq!(card["videos"], 2);
+    assert_eq!(card["reuses"], 0);
+    assert_eq!(card["lines"].as_array().unwrap().len(), 2);
+    let unknown = client
+        .post(
+            "/api/writer/trello/card",
+            json!({ "link": "https://trello.com/c/ZzZzZz99/gone" }),
+        )
+        .await;
+    assert_eq!(error_of(&unknown), "That card isn't on Trello.");
+    let not_trello = client
+        .post(
+            "/api/writer/trello/card",
+            json!({ "link": "https://example.com" }),
+        )
+        .await;
+    assert_eq!(
+        error_of(&not_trello),
+        "That isn't a Trello card link (trello.com/c/…)."
+    );
+
+    // A card moved to another list; a list the board doesn't have says which it has.
+    let moved = client
+        .post(
+            "/api/writer/trello/move",
+            json!({ "link": "https://trello.com/c/AbCdEf12/two-stops", "list": "Scripted" }),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.text());
+    assert_eq!(moved.json()["list"], "Scripted");
+    assert_eq!(
+        world.lock().unwrap().moves,
+        vec![json!({ "card": "AbCdEf12", "list": "Scripted" })]
+    );
+    let nowhere = client
+        .post(
+            "/api/writer/trello/move",
+            json!({ "link": "https://trello.com/c/AbCdEf12/two-stops", "list": "Nope" }),
+        )
+        .await;
+    assert_eq!(
+        error_of(&nowhere),
+        "No list by that name on the card's board. Its lists are: Raw Channels, Scripted."
+    );
+
+    // Exported to a new Doc in the "Writer scripts" folder (made the first time), shared by link.
+    let docx = base64::engine::general_purpose::STANDARD.encode(b"PK-fake-docx bytes");
+    let exported = client
+        .post(
+            &format!("/api/writer/scripts/{SCRIPT}/docs"),
+            json!({ "docx": docx.as_str(), "draft": false }),
+        )
+        .await;
+    assert_eq!(exported.status, StatusCode::OK, "{}", exported.text());
+    let exported = exported.json();
+    let doc_id = "1DocExport000001";
+    assert_eq!(
+        exported,
+        json!({
+            "id": doc_id,
+            "url": format!("https://docs.google.com/document/d/{doc_id}/edit"),
+            "name": "Interview with Jane",
+            "draft": false,
+            "createdAt": "2026-12-14T10:00:00.000Z",
+            "state": "live"
+        })
+    );
+    {
+        let world = world.lock().unwrap();
+        assert_eq!(world.folder.as_deref(), Some("folder1"));
+        let made = &world.exported[0];
+        assert_eq!(
+            made["appProperties"],
+            json!({ "writerScript": SCRIPT, "writerKind": "script" })
+        );
+        assert_eq!(made["parents"], json!(["folder1"]));
+        assert_eq!(made["mimeType"], "application/vnd.google-apps.document");
+        assert_eq!(made["docx"], true);
+    }
+    let saved = read_json(&dir.join("script.json"));
+    assert_eq!(saved["docExport"]["id"], doc_id, "{saved}");
+    assert_eq!(saved["docExport"]["revision"], 1);
+    assert_eq!(saved["revision"], 2);
+    // A draft isn't remembered as the script's Doc.
+    let draft = client
+        .post(
+            &format!("/api/writer/scripts/{SCRIPT}/docs"),
+            json!({ "docx": docx.as_str(), "draft": true }),
+        )
+        .await
+        .json();
+    assert_eq!(draft["name"], "(DRAFT) Interview with Jane");
+    assert_eq!(draft["draft"], true);
+    assert_eq!(
+        read_json(&dir.join("script.json"))["docExport"]["id"],
+        doc_id
+    );
+    let empty = client
+        .post(
+            &format!("/api/writer/scripts/{SCRIPT}/docs"),
+            json!({ "docx": "" }),
+        )
+        .await;
+    assert_eq!(error_of(&empty), "That script is too large to export.");
+
+    // The Docs exported from it, and the comments left on the latest.
+    let listed = client
+        .get(&format!("/api/writer/scripts/{SCRIPT}/docs"))
+        .await
+        .json();
+    let listed = listed.as_array().unwrap().clone();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(listed[0]["id"], doc_id);
+    assert_eq!(listed[0]["draft"], false);
+    assert_eq!(listed[1]["draft"], true);
+    let comments = client
+        .get(&format!("/api/writer/scripts/{SCRIPT}/docs/comments"))
+        .await;
+    assert_eq!(comments.status, StatusCode::OK, "{}", comments.text());
+    let comments = comments.json();
+    assert_eq!(comments["doc"], doc_id);
+    assert_eq!(comments["comments"][0]["content"], "Tighten this part");
+    let theirs = client
+        .get(&format!(
+            "/api/writer/scripts/{SCRIPT}/docs/1OtherDocAbCdEfGh/comments"
+        ))
+        .await;
+    assert_eq!(
+        error_of(&theirs),
+        "That Doc is not one of this script's exports."
+    );
+    let which = client
+        .get(&format!("/api/writer/scripts/{SCRIPT}/docs/short/comments"))
+        .await;
+    assert_eq!(error_of(&which), "Which Doc?");
+    assert!(world.lock().unwrap().unsigned.is_empty());
+}
+
+// ── A project's script and research ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_attaches_a_script_holds_narration_and_pulls_its_doc() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    world.lock().unwrap().docs.insert(
+        DOC.to_owned(),
+        ("INTERRO Jane Doe".to_owned(), DOC_HTML.to_owned()),
+    );
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = local_project(&client, &base, "Pasted").await;
+
+    // A pasted script: attached, and its import started (here it ends saying it can't run yet).
+    let attached = client
+        .post(
+            &format!("/api/projects/{id}/script"),
+            json!({ "url": PASTED }),
+        )
+        .await;
+    assert_eq!(attached.status, StatusCode::OK, "{}", attached.text());
+    let attached = attached.json();
+    assert!(attached["rev"].as_u64().unwrap() >= 1);
+    assert_eq!(attached["project"]["script"]["source"], PASTED);
+    let state = attached["job"]["state"].as_str().unwrap();
+    assert!(state == "downloading" || state == "failed", "{attached}");
+    let blocks = script_of(&client, &id);
+    assert_eq!(blocks.len(), 4, "{blocks:?}");
+    assert!(blocks.iter().any(
+        |block| matches!(block, ScriptBlock::Footage { file, start, end, .. } if file == FOOTAGE && *start == 10.0 && *end == 20.0)
+    ));
+    let ended = import_ended(&client, &id).await;
+    assert_eq!(
+        ended["job"]["error"],
+        "Importing a script's footage isn't on this version of Edit's server yet."
+    );
+    assert_eq!(ended["unfinished"], true);
+    for (body, status) in [
+        (json!({ "url": "hello there" }), StatusCode::BAD_REQUEST),
+        (json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let refused = client
+            .post(&format!("/api/projects/{id}/script"), body)
+            .await;
+        assert_eq!(refused.status, status, "{}", refused.text());
+    }
+
+    // Carried on (and its query read as a bool).
+    let resumed = client
+        .post(&format!("/api/projects/{id}/script/job"), json!({}))
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.text());
+    import_ended(&client, &id).await;
+    let bad_query = client
+        .post(
+            &format!("/api/projects/{id}/script/job?recut=maybe"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        bad_query.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_query.text()
+    );
+    let unknown = client
+        .get("/api/projects/00000000-0000-0000-0000-000000000000/script/job")
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+
+    // The narration held, then let go, kept in narration-holds.json.
+    let held = client
+        .post(&format!("/api/projects/{id}/narration-hold"), json!({}))
+        .await;
+    assert_eq!(held.json(), json!({ "hold": true, "ok": true }));
+    let holds = client.app.store.home().join("narration-holds.json");
+    assert!(read_json(&holds)[&id]["since_ms"].is_u64());
+    assert!(read_json(&holds)[&id].get("approved_ms").is_none());
+    let approved = client
+        .post(
+            &format!("/api/projects/{id}/narration-hold"),
+            json!({ "hold": false }),
+        )
+        .await;
+    assert_eq!(approved.json(), json!({ "hold": false, "ok": true }));
+    assert!(read_json(&holds)[&id]["approved_ms"].is_u64());
+
+    // A pasted script has no Doc to pull.
+    let changes = client
+        .get(&format!("/api/projects/{id}/script/pull"))
+        .await
+        .json();
+    assert_eq!(
+        changes,
+        json!({ "doc": "", "ranges": [], "narration": [], "added": [], "removed": [] })
+    );
+    let pulled = client
+        .post(&format!("/api/projects/{id}/script/pull"), json!({}))
+        .await;
+    assert_eq!(
+        error_of(&pulled),
+        "This edit wasn't made from a script Doc, so there's nothing to pull."
+    );
+
+    // Footage that didn't come: another link for it, or go on without it.
+    let neither = client
+        .post(&format!("/api/projects/{id}/script/footage"), json!({}))
+        .await;
+    assert_eq!(error_of(&neither), "give url (another link) or skip: true");
+    let folder = client
+        .post(
+            &format!("/api/projects/{id}/script/footage"),
+            json!({ "file": FOOTAGE, "url": "https://drive.google.com/drive/folders/1FolderAbCdEfGhIjK" }),
+        )
+        .await;
+    assert_eq!(
+        error_of(&folder),
+        "Give a link to one video: a Google Drive file or a YouTube video (not a folder or a Doc)."
+    );
+    let replaced = client
+        .post(
+            &format!("/api/projects/{id}/script/footage"),
+            json!({ "file": FOOTAGE, "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }),
+        )
+        .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    let footage: Vec<(String, Vec<String>)> = script_of(&client, &id)
+        .into_iter()
+        .filter_map(|block| match block {
+            ScriptBlock::Footage { file, notes, .. } => Some((file, notes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(footage.len(), 2);
+    for (file, notes) in &footage {
+        assert_eq!(file, "youtube:dQw4w9WgXcQ");
+        assert!(notes.contains(&format!("Replaced: {FOOTAGE}")), "{notes:?}");
+    }
+    import_ended(&client, &id).await;
+    let only = client
+        .post(
+            &format!("/api/projects/{id}/script/footage"),
+            json!({ "file": "youtube:dQw4w9WgXcQ", "skip": true }),
+        )
+        .await;
+    assert_eq!(
+        error_of(&only),
+        "That's the only footage in the script: give another link for it instead."
+    );
+    let none = client
+        .post(
+            &format!("/api/projects/{id}/script/footage"),
+            json!({ "file": "*", "skip": true }),
+        )
+        .await;
+    assert_eq!(error_of(&none), "Nothing is waiting to be skipped.");
+
+    // A script read from a Doc: the Doc changed since is compared, then its changed range taken.
+    let from_doc = local_project(&client, &base, "From a Doc").await;
+    let doc_url = format!("https://docs.google.com/document/d/{DOC}/edit");
+    let attached = client
+        .post(
+            &format!("/api/projects/{from_doc}/script"),
+            json!({ "url": doc_url.as_str() }),
+        )
+        .await;
+    assert_eq!(attached.status, StatusCode::OK, "{}", attached.text());
+    import_ended(&client, &from_doc).await;
+    let unchanged = client
+        .get(&format!("/api/projects/{from_doc}/script/pull"))
+        .await
+        .json();
+    assert_eq!(unchanged["doc"], doc_url.as_str());
+    assert_eq!(unchanged["ranges"], json!([]), "{unchanged}");
+    world.lock().unwrap().docs.insert(
+        DOC.to_owned(),
+        (
+            "INTERRO Jane Doe".to_owned(),
+            DOC_HTML.replace("(00:30 - 00:42)", "(00:31 - 00:45)"),
+        ),
+    );
+    let compared = client
+        .post(&format!("/api/projects/{from_doc}/script/pull"), json!({}))
+        .await;
+    assert_eq!(compared.status, StatusCode::OK, "{}", compared.text());
+    let compared = compared.json();
+    let ranges = compared["ranges"].as_array().unwrap();
+    assert_eq!(ranges.len(), 1, "{compared}");
+    assert_eq!(ranges[0]["was"], "00:30 - 00:42");
+    assert_eq!(ranges[0]["now"], "00:31 - 00:45");
+    let taken = client
+        .post(
+            &format!("/api/projects/{from_doc}/script/pull"),
+            json!({ "apply": true }),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.text());
+    assert!(script_of(&client, &from_doc).iter().any(
+        |block| matches!(block, ScriptBlock::Footage { start, end, label, .. } if *start == 31.0 && *end == 45.0 && label == "00:31 - 00:45")
+    ));
+    let after = client
+        .get(&format!("/api/projects/{from_doc}/script/pull"))
+        .await
+        .json();
+    assert_eq!(after["ranges"], json!([]), "{after}");
+    assert!(world.lock().unwrap().unsigned.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn research_collects_found_images_for_review() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = local_project(&client, &base, "Research").await;
+    let scratch = tempfile::tempdir().unwrap();
+    let wide = png(scratch.path(), 640, 480, "red");
+    let tall = png(scratch.path(), 480, 800, "blue");
+    let small = png(scratch.path(), 100, 100, "green");
+    {
+        let mut world = world.lock().unwrap();
+        world.images.insert("wide.png".to_owned(), wide.clone());
+        world.images.insert("tall.png".to_owned(), tall.clone());
+        world.images.insert("small.png".to_owned(), small);
+        world.hits = vec![
+            (
+                format!("{base}/img/wide.png"),
+                "https://news.example.com/court".to_owned(),
+                "Courthouse at night".to_owned(),
+            ),
+            (
+                format!("{base}/img/small.png"),
+                "https://news.example.com/tiny".to_owned(),
+                "Too small".to_owned(),
+            ),
+            (
+                "https://www.shutterstock.com/image-photo/court.jpg".to_owned(),
+                "https://www.shutterstock.com/court".to_owned(),
+                "Stock".to_owned(),
+            ),
+            (
+                format!("{base}/img/missing.png"),
+                "https://news.example.com/gone".to_owned(),
+                "Gone".to_owned(),
+            ),
+            (
+                format!("{base}/img/tall.png"),
+                "https://news.example.com/steps".to_owned(),
+                "The steps".to_owned(),
+            ),
+        ];
+    }
+
+    let empty = client.get(&format!("/api/projects/{id}/research")).await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.text());
+    assert_eq!(
+        empty.json(),
+        json!({ "articles": [], "collecting": false, "items": [] })
+    );
+    for (body, status) in [
+        (json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({ "queries": "court" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (json!({ "queries": [5] }), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({ "queries": ["  "] }), StatusCode::BAD_REQUEST),
+    ] {
+        let refused = client
+            .post(&format!("/api/projects/{id}/research"), body.clone())
+            .await;
+        assert_eq!(refused.status, status, "{body}: {}", refused.text());
+    }
+    let blank = client
+        .post(
+            &format!("/api/projects/{id}/research"),
+            json!({ "queries": [""] }),
+        )
+        .await;
+    assert_eq!(error_of(&blank), "say what to search for");
+
+    // Collected in the background: stock, small and missing images left out.
+    edit_server::research::use_search(Some(format!("{base}/bing")));
+    let started = client
+        .post(
+            &format!("/api/projects/{id}/research"),
+            json!({ "queries": ["courthouse at night"], "per_query": 10 }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    assert_eq!(started.json(), json!({ "started": true }));
+    let listing = format!("/api/projects/{id}/research");
+    let found = poll(
+        "the images are collected",
+        || async { client.get(&listing).await.json() },
+        |found| {
+            found["collecting"] == false
+                && found["items"]
+                    .as_array()
+                    .is_some_and(|items| items.len() == 2)
+        },
+    )
+    .await;
+    edit_server::research::use_search(None);
+    let items = found["items"].as_array().unwrap().clone();
+    let wide_item = items
+        .iter()
+        .find(|item| item["title"] == "Courthouse at night")
+        .unwrap()
+        .clone();
+    assert_eq!(wide_item["width"], 640);
+    assert_eq!(wide_item["height"], 480);
+    assert_eq!(wide_item["status"], "new");
+    assert_eq!(wide_item["query"], "courthouse at night");
+    assert_eq!(wide_item["page"], "https://news.example.com/court");
+    assert_eq!(wide_item["image"], format!("{base}/img/wide.png"));
+    let item = wide_item["id"].as_str().unwrap().to_owned();
+    assert_eq!(item.len(), 16);
+    let research = client.app.store.home().join("research");
+    assert_eq!(
+        wide_item["file"],
+        research
+            .join(&id)
+            .join(format!("{item}.png"))
+            .to_string_lossy()
+            .into_owned()
+    );
+    assert!(research
+        .join(".images")
+        .join(format!("{item}.png"))
+        .is_file());
+    assert!(items
+        .iter()
+        .any(|item| item["title"] == "The steps" && item["height"] == 800));
+
+    // Its image, served as found.
+    let served = client
+        .get(&format!("/api/projects/{id}/research/{item}/image"))
+        .await;
+    assert_eq!(served.status, StatusCode::OK);
+    assert_eq!(served.bytes, wide);
+    let nowhere = client
+        .get(&format!(
+            "/api/projects/{id}/research/0000000000000000/image"
+        ))
+        .await;
+    assert_eq!(nowhere.status, StatusCode::NOT_FOUND);
+    assert_eq!(error_of(&nowhere), "no such found image");
+
+    // Reviewed: rejected, new again; a status that isn't one is refused.
+    let bogus = client
+        .post(
+            &format!("/api/projects/{id}/research/{item}"),
+            json!({ "status": "maybe", "origin": "page" }),
+        )
+        .await;
+    assert_eq!(error_of(&bogus), "status is new, kept or rejected");
+    let unknown = client
+        .post(
+            &format!("/api/projects/{id}/research/0000000000000000"),
+            json!({ "status": "new", "origin": "page" }),
+        )
+        .await;
+    assert_eq!(error_of(&unknown), "no such found image");
+    for status in ["rejected", "new"] {
+        let reviewed = client
+            .post(
+                &format!("/api/projects/{id}/research/{item}"),
+                json!({ "status": status, "origin": "page" }),
+            )
+            .await;
+        assert_eq!(reviewed.status, StatusCode::OK, "{}", reviewed.text());
+        let reviewed = reviewed.json();
+        assert_eq!(reviewed["item"]["status"], status);
+        assert_eq!(reviewed["project"]["id"], id.as_str());
+        assert!(reviewed["rev"].is_u64());
+    }
+
+    // Kept: into the media bin, named after its caption (a real picture is needed to import).
+    if media_tools() {
+        let kept = client
+            .post(
+                &format!("/api/projects/{id}/research/{item}"),
+                json!({ "status": "kept", "origin": "page" }),
+            )
+            .await;
+        assert_eq!(kept.status, StatusCode::OK, "{}", kept.text());
+        let kept = kept.json();
+        let media = kept["item"]["media"].as_str().unwrap().to_owned();
+        let named = kept["project"]["media"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|one| one["id"] == media.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(named["name"], "Courthouse at night");
+    }
+
+    // Off the image search, a private address is never fetched.
+    let folder = scratch.path().join("guarded");
+    std::fs::create_dir_all(&folder).unwrap();
+    let hit = (format!("{base}/img/wide.png"), String::new(), String::new());
+    assert!(edit_server::research::download(&folder, &hit, "q")
+        .await
+        .is_none());
+}

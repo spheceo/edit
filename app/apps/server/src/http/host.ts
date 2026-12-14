@@ -166,8 +166,7 @@ export function mediaPath(pathname: string): boolean {
   return (
     /^\/api\/projects\/[^/]+\/media\//.test(pathname) ||
     /^\/api\/projects\/[^/]+\/playback\.mp4$/.test(pathname) ||
-    /^\/api\/projects\/[^/]+\/playback\/(segment\/|sound$|file$)/.test(pathname) ||
-    /^\/api\/projects\/[^/]+\/scrub\/[^/]+\/[^/]+$/.test(pathname)
+    /^\/api\/projects\/[^/]+\/playback\/(segment\/|sound$|file$)/.test(pathname)
   );
 }
 

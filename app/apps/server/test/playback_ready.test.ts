@@ -5,7 +5,6 @@ import * as path from "node:path";
 
 import { BLOCK } from "../src/cloud_blocks.ts";
 import { localPath } from "../src/cloud_media.ts";
-import * as pieces from "../src/proxy_pieces.ts";
 import { keeping, readyStretches } from "../src/playback_ready.ts";
 import * as storage from "../src/storage.ts";
 import { scratch } from "./helpers/home.ts";
@@ -160,35 +159,3 @@ test("a clip running a tenth of a second past its file's length (edit_plan allow
   }
 });
 
-test("a pieced proxy whose sound outlasts its picture is ready to its sound's end once its last piece is here; a piece not here is still missing", async () => {
-  const home = scratch("playback-ready-pieced");
-  try {
-    const cache = home.dir;
-    const source = "hash:sound-outlasts-picture";
-    const base = pieces.baseKey(source);
-    const key = pieces.proxyKeyOf(source);
-    // Two one-minute pieces of picture (3,600 frames at 30 fps, 120 s); its sound runs to 120.4 s.
-    const layout: pieces.Layout = {
-      v: 1, source, original: "edit/originals/x", duration: 120.4, fps: 30, frames: 3600, perPiece: 1800, pieces: 2,
-      width: 320, height: 180, bitrate: 1_000_000, slot: 1 << 20, audio: { frames: 5644, slot: 1 << 16 }, head: 4096, total: 4096 + 2 * ((1 << 20) + (1 << 16)),
-    };
-    const at = (k: string) => {
-      const file = localPath(cache, k);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      return file;
-    };
-    fs.writeFileSync(at(`${base}/layout.json`), JSON.stringify(layout));
-    fs.writeFileSync(at(`${base}/video/0.m4s`), "piece");
-    const project = newProject();
-    project.settings.fps = 30;
-    project.media.push(media({ id: "s", name: "s", path: stream(key), kind: "video", duration: 120.4, cloud: { proxy: key } } as never));
-    // Its picture to 120 s, its sound to 120.4 s.
-    project.clips.push(clip("c1", "s", 0, 3600), clip("c2", "s", 0, 3612, 0, "audio"));
-    // The second piece not here: its minute is missing, picture and sound.
-    expect(await readyStretches(cache, project, path.join(cache, "cloud", "blocks"))).toEqual([[0, 1800]]);
-    fs.writeFileSync(at(`${base}/video/1.m4s`), "piece");
-    expect(await readyStretches(cache, project, path.join(cache, "cloud", "blocks"))).toEqual([[0, 3612]]);
-  } finally {
-    home.cleanup();
-  }
-});

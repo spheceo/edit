@@ -589,33 +589,3 @@ test("a file's picture and its own sound are one file read once: not counted twi
     home.cleanup();
   }
 });
-
-test("a long video's pieces the disk has no room to keep (nothing will bring them before a play) aren't waited on: the dialog is ready on a slow line, not up for good (JJ's case, Nov 19)", async () => {
-  const home = scratch("footage-ready-pieced");
-  try {
-    const cache = home.dir;
-    const root = path.join(cache, "cloud", "blocks");
-    footageReady.hooks.root = () => root;
-    let now = 1_000_000;
-    footageReady.hooks.now = () => now;
-    let received = 0;
-    footageReady.hooks.received = () => received;
-    // Blocks are kept (over the work's floor and its margin) but there's no room for a piece over the open project's floor.
-    storage.diskHooks.free = () => storage.WORK_FLOOR_BYTES + 512 * MB;
-    const key = "edit/pieces/drive/long/proxy.mp4";
-    const project = newProject();
-    project.settings.fps = 30;
-    project.media.push(media({ id: "a", name: "a", path: stream(key), kind: "video", duration: 1800, cloud: { proxy: key } } as never));
-    project.clips.push(clip("ca", "a", 0, 54_000));
-    const app = appOf(cache, project);
-    await readiness(app, project.id, false);
-    // 1 MB/s: far too slow to stream a 30-minute proxy smoothly.
-    received += 2_000_000;
-    now += 2_000;
-    const answer = await readiness(app, project.id, true);
-    expect(answer.ready).toBe(true);
-    expect(answer.steps.find((step) => step.kind === "rest")).toMatchObject({ state: "done", streams: true });
-  } finally {
-    home.cleanup();
-  }
-});

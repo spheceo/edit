@@ -147,7 +147,7 @@ import { pinned } from "./file_pins.ts";
 import * as ledgerOf from "./ledger.ts";
 import { isSourceCopy } from "./masters.ts";
 import type { Entry } from "./ledger.ts";
-import { evicted as nativeEvicted, oldCuts } from "./native_preview.ts";
+import { evicted as nativeEvicted } from "./native_preview.ts";
 import { openedTimes } from "./opened.ts";
 import { join } from "./paths.ts";
 import * as folderAccess from "./folder_access.ts";
@@ -1523,13 +1523,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
   const names = yield* listOf(cache);
   if (names === null) return report;
   const inUse = yield* used(app, pendingUploads(app.store.home));
-  // The window's copies of a long video's pieces cut the old way (native_preview.ts `oldCuts`: every frame from the
-  // video's start, up to 955 MB a minute, never read since Nov 18), whatever their age: cut again small if wanted.
-  for (const path of oldCuts(cache)) {
-    // A folder goes once its files have (one pinned stays, and so does its folder).
-    if ((yield* namesIn(path)).length > 0) continue;
-    yield* remove(path);
-  }
+  // Leftover `cloud/pieces/` and `cloud/scrub/` files from retired tiers go via `KEYED` cleanup below.
   // Footage Edit downloaded from Drive (drive_import.ts) whose original is in
   // the cloud: the copy only speeds exports up, so it goes once unused a while.
   const known = readLocalOriginals(cache);

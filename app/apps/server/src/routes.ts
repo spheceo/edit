@@ -59,7 +59,6 @@ import * as playbackRender from "./playback_render.ts";
 import * as cutPlayback from "./script/cut_playback.ts";
 import * as playbackReady from "./playback_ready.ts";
 import * as footageReady from "./footage_ready.ts";
-import * as scrub from "./scrub.ts";
 import * as ranges from "./ranges.ts";
 import * as storyboard from "./storyboard.ts";
 import * as reviews from "./reviews.ts";
@@ -125,7 +124,6 @@ export function buildRouter(): Router<App> {
   cutPlayback.routes(router);
   playbackReady.routes(router);
   footageReady.routes(router);
-  scrub.routes(router);
   ranges.routes(router);
   storyboard.routes(router);
   firstPrompt.routes(router);

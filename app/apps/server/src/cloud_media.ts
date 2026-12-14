@@ -72,10 +72,9 @@ import { prepLine } from "./export_prep.ts";
 import * as speeds from "./export_speeds.ts";
 import { openedTimes } from "./opened.ts";
 import * as mp4 from "./mp4_index.ts";
-import * as pieces from "./proxy_pieces.ts";
 import * as cloud from "./cloud.ts";
 import * as effectCloud from "./effect_cloud.ts";
-import { PLAYBACK_ROUTE, playbackKey, playbackPath } from "./cloud_playback.ts";
+import { playbackKey, playbackPath } from "./cloud_playback.ts";
 import * as diag from "./diag.ts";
 import * as trace from "./trace.ts";
 import * as encoder from "./encoder.ts";
@@ -250,10 +249,12 @@ export const previewOf = previewPath;
 /** Where cloud previews' blocks are kept (cloud_blocks.ts), once playback is configured. */
 let playbackBlocks: string | null = null;
 
-/** This Mac's pieced proxies (proxy_pieces.ts): where they're kept and what reads them, by cache. */
-const piecesContexts = new Map<string, pieces.Context>();
+/** The whole proxy's bitrate for a picture of this size (media.rs `cloud_proxy_bitrate`). */
+export function bitrateFor(width: number, height: number): number {
+  return Math.min(Math.max(Math.floor((4_000_000 * width * height) / (1920 * 1080)), 800_000), 4_000_000);
+}
 
-/** What a pieced proxy's pieces are made from: the original's file while it's on this Mac and unchanged, else R2's. */
+/** What a media's full-quality original is read from: the local file while it's on this Mac and unchanged, else R2's. */
 function originalFor(cache: string, key: string): Promise<string> {
   const here = localOriginal(cache, key);
   return here !== null ? Promise.resolve(here) : getUrl(key, 6 * HOUR);
@@ -294,7 +295,7 @@ export async function renderSource(cache: string, media: Pick<Media, "path">, si
   if (key === null) return { how: "file", path: media.path };
   const here = localPath(cache, key);
   if (isFile(here)) return { how: "here", path: here };
-  if (pieces.baseOf(key) !== null || !cloud.enabled()) return { how: "stream", path: media.path };
+  if (!cloud.enabled()) return { how: "stream", path: media.path };
   try {
     return { how: "cloud", path: await sign(key) };
   } catch (error) {
@@ -351,20 +352,6 @@ export async function renderExcerpts(
   return [...whole, ...cut];
 }
 
-/** This Mac's pieced proxies' context (where pieces are kept, how they're made): for native_preview.ts. */
-export function piecesHere(cache: string): pieces.Context {
-  return piecesContext(cache);
-}
-
-function piecesContext(cache: string): pieces.Context {
-  let context = piecesContexts.get(cache);
-  if (context === undefined) {
-    context = pieces.cloudContext(cache, (key) => localPath(cache, key), (key) => originalFor(cache, key), fetchKey, () => false);
-    piecesContexts.set(cache, context);
-  }
-  return context;
-}
-
 export function configurePlayback(app: App): void {
   keepHashesIn(join(app.store.home, "hashes.json"));
   playbackPorts.set(app.store.cacheDir(), app.port);
@@ -376,17 +363,10 @@ export function configurePlayback(app: App): void {
   cloudBlocks.laneHooks.measured = (bytes, seconds) => speeds.noteDownload(app.store.home, bytes, seconds);
   // A project the editor says is open keeps its footage as work (storage.ts `footageFloor`), as the cleaner keeps it.
   storage.openHooks.isOpen = (id) => Date.now() - (openedTimes(app.store.home)[id] ?? 0) < 10 * 60_000;
-  piecesContexts.set(cache, pieces.cloudContext(cache, (key) => localPath(cache, key), (key) => originalFor(cache, key), fetchKey, () => app.exports.localRunning?.() ?? false));
-  // A pieced proxy's thumbnails, waveform and censored stretches come from its original: reading the proxy would make every piece.
-  mediaHooks.analysisInput = async (source) => {
-    const base = pieces.baseOf(playbackKey(source) ?? "");
-    if (base === null) return null;
-    return originalFor(cache, (await pieces.layoutOf(piecesContext(cache), base)).original);
-  };
   // The censor check reads a streamed preview's whole copy here, never the stream (media.ts `censorLater`).
   mediaHooks.censorInput = (source) => {
     const key = playbackKey(source);
-    if (key === null || pieces.baseOf(key) !== null) return null;
+    if (key === null) return null;
     return localPreviews.whenHere(key, localPath(cache, key));
   };
   app.store.setMediaResolver((project) => {
@@ -1185,10 +1165,9 @@ export function noteOriginalsGoingUp(home: string): void {
 
 /** A noted upload a restart cut short (jobs.ts), started again while its files are still here. */
 export function resumeUpload(home: string, args: Record<string, unknown>): void {
-  // A short import's pieces behind it (`piecesBehind`): the ones not made or not up yet.
-  if (typeof args.pieces === "string" && typeof args.cache === "string") {
-    void piecesBehind(home, args.cache, args.pieces);
-    return;
+  // Retired pieced-proxy job rows from older builds: drop cleanly on startup.
+  if (typeof args.pieces === "string") {
+    throw new jobs.Gone("pieced proxies retired");
   }
   // A local-first working copy being made behind its import (local_first.ts).
   if (typeof args.working === "string") {
@@ -1207,79 +1186,6 @@ export function resumeUpload(home: string, args: Record<string, unknown>): void 
     throw new jobs.Gone(`${gone} is gone`);
   }
   uploadLater(home, upload);
-}
-
-/** Each short import's pieces being made behind it now (`piecesBehind`), by source. */
-const piecesGoing = new Map<string, Promise<void>>();
-
-/**
- * Every piece of `source`'s pieced proxy made here (or brought from R2 where another Mac made it) and put in the
- * cloud, behind the import of a short file that answered with its first piece (`putHashed`; Nov 21: its whole proxy
- * was made before the answer, over two minutes for 14.6 minutes of footage on a MacBook Air). One piece at a time,
- * giving way to any piece someone waits on, and waiting while a local export holds the encoder (proxy_pieces.ts
- * `fill`). Its own `upload` row in the job table says what it's on and notes each piece, so a restart carries on with
- * what isn't made or up yet (`resumeUpload`); a failure, or a disk too full for the next piece, waits and is tried
- * again by itself (jobs.ts `wait`), and a pieced proxy gone from here and the cloud crosses it off.
- */
-export function piecesBehind(home: string, cache: string, source: string): Promise<void> {
-  const running = piecesGoing.get(source);
-  if (running !== undefined) return running;
-  const key = jobs.begin(home, "upload", "-", { pieces: source, cache }, `${source}#pieces`, "making its pieces");
-  const done: Promise<void> = makeEveryPiece(home, key, cache, source)
-    .then(
-      () => jobs.end(home, key),
-      (error: unknown) => {
-        if (error instanceof jobs.Gone) {
-          diag.warn("pieces", `${source}: ${diag.messageOf(error)}; its pieces aren't made behind the import`);
-          jobs.end(home, key);
-          return;
-        }
-        diag.warn("pieces", `${source}: its pieces behind the import: ${scrub(failure(error))}; tried again by itself`);
-        jobs.wait(home, key, error);
-      },
-    )
-    .finally(() => {
-      if (piecesGoing.get(source) === done) piecesGoing.delete(source);
-    });
-  piecesGoing.set(source, done);
-  return done;
-}
-
-async function makeEveryPiece(home: string, key: string, cache: string, source: string): Promise<void> {
-  const context = piecesContext(cache);
-  const base = pieces.baseKey(source);
-  let layout: pieces.Layout;
-  try {
-    layout = await pieces.layoutOf(context, base);
-  } catch (error) {
-    // Neither here nor in the cloud (its cache cleared before it was ever put up): nothing to make pieces of.
-    if ((await context.head(pieces.layoutKeyOf(base)).catch(() => undefined)) === null) throw new jobs.Gone(`${base} has no layout here or in the cloud`);
-    throw error;
-  }
-  let exportSaid = false;
-  for (const n of pieces.missingHere(context, base, layout)) {
-    if (storage.spare(cache, PIECE_ROOM, storage.footageFloor(cache, base)) < 0) throw new NoRoom(PIECE_ROOM, "The disk is too full for the footage's next piece");
-    // The fill waits while an export holds the encoder: the row says so, then says it's making pieces again.
-    if (context.exporting() !== exportSaid) {
-      exportSaid = !exportSaid;
-      jobs.step(home, key, exportSaid ? "waiting for the export to end" : "making its pieces");
-    }
-    // Getting further only when a piece was really made (Nov 21, audit I8.a: said after every fill, which forgave the
-    // row's waits, so a piece that failed each time waited a minute every time, an encode a minute for good). The fill
-    // logs a piece's failure and goes on, as playback's own filling needs; nothing made, the throw below waits longer each time.
-    if ((await fillHooks.fill(context, [{ base, seconds: (n * layout.perPiece) / layout.fps }], () => false)) > 0) jobs.progressed(home, key);
-  }
-  if (exportSaid) jobs.step(home, key, "making its pieces");
-  const left = pieces.missingHere(context, base, layout);
-  if (left.length > 0) throw new Error(`piece${left.length === 1 ? "" : "s"} ${left.join(", ")} of ${layout.pieces} weren't made (the log says why)`);
-  // Up as its whole proxy went up, one file at a time; each one's share under way is waited on, never sent twice.
-  // Further only for a piece this try sent: the ones up already counted too, so a piece whose upload kept failing
-  // waited a minute every time (Nov 21 audit).
-  for (let n = 0; n < layout.pieces; n++) {
-    let sent = false;
-    for (const one of pieces.pieceKeys(base, layout, n)) if (await pieces.upNow(context, one)) sent = true;
-    if (sent) jobs.progressed(home, key);
-  }
 }
 
 async function publish(
@@ -1363,41 +1269,15 @@ export interface As {
 }
 
 /**
- * Whether a file from a disk gets a pieced proxy (proxy_pieces.ts): every video an import answers before its uploads
- * (`later`) from two minutes long (`PIECED_BEHIND_FROM`), and otherwise one of `PIECED_FROM` or more. Until Nov 21 a disk's file under 20
- * minutes had its whole proxy made before the import answered: on a MacBook Air three files of about 14.6 minutes
- * kept the file browser busy 2 min 14 s, 2 min 17 s and 2 min 23 s, while a 20.75-minute one answered in 13.6 s.
- */
-function piecedFromDisk(probe: Probe, later: string | null): boolean {
-  return probe.kind === "video" && ((later !== null && probe.duration >= PIECED_BEHIND_FROM) || probe.duration >= PIECED_FROM);
-}
-
-/**
- * Under two minutes a file's whole proxy is still made before the import answers, as it always was: that is at most
- * about 20 s on the slowest Mac the team has (the MacBook Air made 14.6 minutes in 2 min 14 s to 2 min 23 s, about
- * 9.5 s a minute of footage), and it keeps every short clip (a script's excerpts, the agent's cut-ins, Edit's own
- * renders) on the one whole-file path the player, the thumbnails and other Macs already read. From two minutes the
- * wait is what someone feels, and the file is pieced.
- */
-const PIECED_BEHIND_FROM = 120;
-
-/**
  * `importLocal`; `own`: the file goes up as it is and is its own proxy
  * (sounds, pictures, short renders Edit made), else it gets a proxy. With
  * `later` (the data folder), footage's uploads finish in the background.
  */
 async function putLocal(cache: string, path: string, probe: Probe, name: string, own: boolean, later: string | null = null, as?: As): Promise<Made> {
-  // A pieced proxy's first piece made while the file is read for its hash (proxy_pieces.ts): playable once it's known.
-  const first = !own && piecedFromDisk(probe, later) ? pieces.startFirst(piecesContext(cache), path, probe) : null;
-  try {
-    return await putHashed(cache, path, probe, name, own, later, first, as);
-  } finally {
-    // Taken by the pieced proxy, or not wanted (a whole proxy was there already).
-    first?.discard();
-  }
+  return putHashed(cache, path, probe, name, own, later, as);
 }
 
-async function putHashed(cache: string, path: string, probe: Probe, name: string, own: boolean, later: string | null, first: pieces.FirstPiece | null, as?: As): Promise<Made> {
+async function putHashed(cache: string, path: string, probe: Probe, name: string, own: boolean, later: string | null, as?: As): Promise<Made> {
   const hex = as?.hex ?? (await sha256File(path));
   const source = `sha256:${hex}`;
   const size = sizeOf(path);
@@ -1420,26 +1300,6 @@ async function putHashed(cache: string, path: string, probe: Probe, name: string
   rememberLocalOriginal(cache, originalKey, path);
   if (probe.has_audio) shareSound(cache, path, originalKey);
   const ready = readyProxy(record);
-  // A pieced proxy made a piece at a time (proxy_pieces.ts), read from this file while it's here; its upload goes on
-  // behind. A short file's other pieces are all made behind the answer too (`piecesBehind`), the work its whole proxy
-  // was before the answer: a long one's are made as they're read (`fillPieces`), as before.
-  if (ready === null && piecedFromDisk(probe, later)) {
-    const layout = await pieces.tryCreate(piecesContext(cache), source, originalKey, probe, first);
-    if (layout !== null) {
-      if (later !== null && probe.duration < PIECED_FROM) void piecesBehind(later, cache, source);
-      if (needOriginal && later !== null) {
-        uploadLater(later, { file: path, source, size, duration: probe.duration, originalKey, uploadOriginal: true, proxy: null, local: null });
-      } else if (needOriginal) {
-        await cloud.uploadFile(path, originalKey);
-        await putRecord({ source, originalReady: true, size, duration: probe.duration });
-      }
-      const pieced = pieces.proxyKeyOf(source);
-      const made = previewPath(cache, pieced);
-      log.knownAs([source, pieced, originalKey, made], name);
-      carryAnalysis(cache, path, made);
-      return { path: made, name, probe, cloud: { source, original: originalKey, proxy: pieced, size } };
-    }
-  }
   const proxy = ready ?? proxyKey(source);
   if (proxy === null) throw new Error("no proxy key");
   const local = localPath(cache, proxy);
@@ -2563,29 +2423,12 @@ function joinBytes(chunks: Uint8Array[]): Uint8Array {
 
 /** Excerpts of one file made at once from a file here (from the cloud's address, one at a time: `excerptsOf`). */
 export const EXCERPTS_AT_ONCE = 3;
-/**
- * Files at least this long (seconds) get a pieced proxy when read from R2 (a Drive file's) or put up by the backfill;
- * a shorter one's whole proxy is made instead. A disk's file an import answers is pieced whatever its length
- * (`piecedFromDisk`), and under this its pieces are all made behind the answer (`piecesBehind`).
- */
-const PIECED_FROM = 1200;
 
 /** The whole Drive file as one media: its proxy made straight from R2. */
 async function wholeMedia(cache: string, original: Original, url: string): Promise<Made> {
   const probe = await probeUrl(url);
   const record = await getRecord(original.source);
   const ready = readyProxy(record);
-  // A long file's proxy made a piece at a time as it's read (proxy_pieces.ts),
-  // unless a whole one is there already; the whole one, as before, when that
-  // can't be made. The registry keeps no pieced key (a Mac on an older build
-  // makes its own whole proxy).
-  if (ready === null && probe.kind === "video" && probe.duration >= PIECED_FROM) {
-    const layout = await pieces.tryCreate(piecesContext(cache), original.source, original.key, probe);
-    if (layout !== null) {
-      const proxy = pieces.proxyKeyOf(original.source);
-      return { path: previewPath(cache, proxy), name: original.name, probe, cloud: { source: original.source, original: original.key, proxy, size: original.size } };
-    }
-  }
   const proxy = ready ?? proxyKey(original.source);
   if (proxy === null) throw new Error("no proxy key");
   const local = localPath(cache, proxy);
@@ -2963,10 +2806,12 @@ export async function fetchFootageAgain(app: App, id: string, files: { source: s
 // Opening a cloud project here.
 
 /** The R2 key playback streams for a cloud medium: its proxy (sound and light views use it too). */
-export function streamKey(cloudMedia: { proxy?: string } | null | undefined, kind: string): string | null {
+export function streamKey(cloudMedia: { proxy?: string; original?: string } | null | undefined, kind: string): string | null {
   if (cloudMedia === null || cloudMedia === undefined) return null;
   if (kind !== "proxy" && kind !== "audio" && kind !== "light") return null;
-  const key = cloudMedia.proxy ?? null;
+  const raw = cloudMedia.proxy ?? null;
+  // Retired pieced-proxy keys (`edit/pieces/…/proxy.mp4`) fall back to the original object in R2.
+  const key = raw !== null && raw.startsWith("edit/pieces/") ? (cloudMedia.original ?? null) : raw;
   return key !== null && cloud.validKey(key) ? key : null;
 }
 
@@ -3022,7 +2867,7 @@ export function fromLocalCopy(request: Request, cache: string, key: string): Res
  * and the preview sat on "Loading frame…" until the file happened to come
  * down (Oct 24). Null when it has no proxy in the cloud.
  */
-export async function streamFromCloud(request: Request, cloudMedia: { proxy?: string } | null | undefined, kind: string): Promise<Response | null> {
+export async function streamFromCloud(request: Request, cloudMedia: { proxy?: string; original?: string } | null | undefined, kind: string): Promise<Response | null> {
   const key = streamKey(cloudMedia, kind);
   if (key === null) return null;
   // A proxy made on this Mac and still here (its upload behind the import): read from here.
@@ -3031,19 +2876,6 @@ export async function streamFromCloud(request: Request, cloudMedia: { proxy?: st
     if (here !== null) return here;
   }
   if (!cloud.enabled()) return null;
-  // A pieced proxy (proxy_pieces.ts) is answered from its pieces, made as they're read.
-  const pieced = pieces.baseOf(key);
-  if (pieced !== null && playbackBlocks !== null) {
-    const context = piecesContext(parent(parent(playbackBlocks)!)!);
-    // The page's reads (not the preview path's, FFmpeg's) are answered 503 past 15 s, and ask again. A
-    // background render's (`behind`) are made like the fill's pieces, giving way to anyone waiting.
-    const url = new URL(request.url);
-    const native = url.pathname === PLAYBACK_ROUTE;
-    return pieces.serve(context, request, pieced, native ? null : 15_000, url.searchParams.get("behind") !== "1").catch((error: unknown) => {
-      diag.warn("pieces", `reading ${key}: ${diag.scrub(diag.messageOf(error))}`);
-      return new Response(diag.scrub(diag.messageOf(error)), { status: 503, headers: { "retry-after": "5" } });
-    });
-  }
   const range = request.headers.get("range");
   // The page's bounded reads come from big blocks read once and kept a while (cloud_blocks.ts); anything else straight from R2.
   if (playbackBlocks !== null) {
@@ -3077,105 +2909,6 @@ export async function streamFromCloud(request: Request, cloudMedia: { proxy?: st
   }
 }
 
-/** The fill of pieces under way per project, and the frame it began from. */
-const fills = new Map<string, { from: number; stopped: boolean }>();
-
-/** Whether project `id`'s long videos' pieces are being brought here now (`fillPieces`). */
-export function filling(id: string): boolean {
-  return fills.has(id);
-}
-
-/** About what a piece of a long video takes on the disk (a minute of a 1080p proxy, with room to spare). */
-const PIECE_ROOM = 150_000_000;
-
-/** Seams for tests. */
-export const fillHooks = {
-  fill: (context: pieces.Context, wants: { base: string; seconds: number }[], stop: () => boolean): Promise<number> => pieces.fill(context, wants, stop),
-};
-
-/**
- * Brings the pieces of every pieced proxy (proxy_pieces.ts: a video of 20
- * minutes or more) that project `id`'s timeline plays onto this Mac, in the
- * timeline's order from frame `from`, behind the viewer; one fill a project
- * (asked again from the same frame while one runs: nothing; from another: the
- * older stops). For the page's player and Edit.app's window alike: from
- * Nov 9 to 10 a project the window drew got none (the block prefetch was
- * turned off for it, and this was inside it), so on a Mac without the footage
- * each minute of a long video came from R2 at the moment it was first played.
- */
-export function fillPieces(app: App, id: string, from = 0): void {
-  if (playbackBlocks === null || !cloud.enabled()) return;
-  const live = app.store.get(id);
-  if (live === null) return;
-  const running = fills.get(id);
-  if (running !== undefined) {
-    if (running.from === from) return;
-    running.stopped = true;
-  }
-  const project = live.project;
-  const fps = project.settings.fps > 0 ? project.settings.fps : 30;
-  const wants: { base: string; seconds: number }[] = [];
-  // The pieces the timeline plays in the next minute from `from` (the playhead, as a play warms every 5 s): they come
-  // during a play however slow the line, as the next minute's whole copies do (local_previews.ts `SOON_SECONDS`).
-  const soon: { base: string; seconds: number }[] = [];
-  for (const clip of [...project.clips].sort((a, b) => a.start - b.start)) {
-    if ((clip.type !== "video" && clip.type !== "audio") || clip.start + clip.duration <= from) continue;
-    const media = mediaOf(project, clip.media);
-    const base = pieces.baseOf(streamKey(media?.cloud, "proxy") ?? "");
-    if (base === null) continue;
-    const speed = clip.speed ?? 1;
-    // Half a piece of the source at a time (a fast clip passes through more of it): every piece it plays, once.
-    const step = Math.max(1, Math.floor((pieces.PIECE_SECONDS / 2 / Math.max(speed, 1)) * fps));
-    for (let frame = Math.max(clip.start, from); frame < clip.start + clip.duration; frame += step) {
-      const want = { base, seconds: (clip.source_in ?? 0) + ((frame - clip.start) / fps) * speed };
-      (frame < from + SOON_PIECES_SECONDS * fps ? soon : wants).push(want);
-    }
-  }
-  if (wants.length === 0 && soon.length === 0) {
-    fills.delete(id);
-    return;
-  }
-  const mine = { from, stopped: false };
-  fills.set(id, mine);
-  const stop = () => mine.stopped;
-  const cache = app.store.cacheDir();
-  const floorKey = (soon[0] ?? wants[0])!.base;
-  // Behind the viewer like the block prefetch: making pieces reads R2 too, so it starts only once the viewer rests.
-  // While a play is shown the next minute's pieces still come; the rest come only where the line has room beside the
-  // play (cloud_blocks.ts `fillsAllowed`), else wait between pieces until it has, or the play stops or holds (until
-  // Nov 20 every piece waited for a pause). It stops where a piece would take the disk under its floor (storage.ts
-  // `footageFloor`: the open project's footage down to the work's floor), as whole copies do.
-  const thin = () => playing.showing() && cloudBlocks.fillsAllowed() === 0;
-  void (async () => {
-    for (;;) {
-      if (!(await cloudBlocks.waitForViewerRest(stop))) return;
-      let paused = false;
-      let full = false;
-      const enough = (later: boolean) => () => {
-        if (mine.stopped) return true;
-        if (later && thin()) return (paused = true);
-        if (storage.spare(cache, PIECE_ROOM, storage.footageFloor(cache, floorKey)) < 0) return (full = true);
-        return false;
-      };
-      // At rest, one fill in the timeline's order; beside a play on a thin line, the next minute's first, on their own.
-      const first = thin() ? soon : [];
-      const rest = first.length > 0 ? wants : [...soon, ...wants];
-      if (first.length > 0) await fillHooks.fill(piecesContext(cache), first, enough(false));
-      if (!full && !mine.stopped && rest.length > 0) await fillHooks.fill(piecesContext(cache), rest, enough(true));
-      if (full) diag.info("pieces", `${id}: its long videos' pieces stream on, the disk too full to keep them`);
-      if (!paused || mine.stopped) return;
-      while (!mine.stopped && thin()) await Bun.sleep(playing.hooks.pollMs);
-    }
-  })()
-    .catch((error: unknown) => diag.warn("pieces", `${id}: ${diag.messageOf(error)}`))
-    .finally(() => {
-      if (fills.get(id) === mine) fills.delete(id);
-    });
-}
-
-/** Seconds of the timeline from the playhead whose long videos' pieces come during a play however slow the line. */
-const SOON_PIECES_SECONDS = 60;
-
 /**
  * Projects being got ready to open on this Mac (footage_ready.ts, while its dialog is up): the frames its first step
  * brings (`head`), until when that holds (the dialog asks again every second; one closed lets it lapse).
@@ -3201,18 +2934,12 @@ function partStarts(project: Project): number[] {
 /**
  * The footage project `id`'s timeline plays, brought here from frame `from` on (where its viewer last was, else
  * the start): each file whole, in the order a person is likely to watch from there (local_previews.ts
- * `fetchInPlayheadOrder`: the next half minute, the edit's start, each part's start, then on), and a long video's
- * pieces (`fillPieces`). For both players: Edit.app's window reads the same whole copies (native_preview.ts), and
- * until Nov 16 a jump in it moved only the one file it was reading up. Until Nov 15 this read 2 MiB blocks of the
- * next ten minutes of the timeline (and at most 600 MB) behind the viewer, and nothing further. How many files were
- * queued.
+ * `fetchInPlayheadOrder`: the next half minute, the edit's start, each part's start, then on).
  */
 export async function prefetchProject(app: App, id: string, from?: number): Promise<number> {
   if (playbackBlocks === null || !cloud.enabled()) return 0;
   const at = from ?? viewerAt.get(id) ?? 0;
   if (from !== undefined) viewerAt.set(id, from);
-  // A long video's pieces are the one footage form both players read, so they come down for either.
-  fillPieces(app, id, at);
   const live = app.store.get(id);
   if (live === null) return 0;
   // Being watched here: its footage is work, kept down to the work's floor (storage.ts `footageFloor`).
@@ -3229,15 +2956,12 @@ export async function prefetchProject(app: App, id: string, from?: number): Prom
   return queued;
 }
 
-/** Every stream key `project`'s footage is read by, and each long video's base (its pieces'). */
+/** Every stream key `project`'s footage is read by. */
 function footageKeys(project: Project): string[] {
   const out: string[] = [];
   for (const media of project.media) {
     const key = streamKey(media.cloud, "proxy");
-    if (key === null) continue;
-    out.push(key);
-    const base = pieces.baseOf(key);
-    if (base !== null) out.push(base);
+    if (key !== null) out.push(key);
   }
   return out;
 }

@@ -5,7 +5,6 @@ import * as os from "node:os";
 import { join } from "node:path";
 
 import * as cloud from "../src/cloud.ts";
-import * as cloudBlocks from "../src/cloud_blocks.ts";
 import * as localPreviews from "../src/local_previews.ts";
 import * as cloudMedia from "../src/cloud_media.ts";
 import * as effectCloud from "../src/effect_cloud.ts";
@@ -22,9 +21,7 @@ import { mediaKey, sharedSourceOf } from "../src/media.ts";
 import type { Media, Probe, Project } from "../src/model.ts";
 import { useNative, wrap } from "../src/native/index.ts";
 import { createStub } from "../src/native/stub.ts";
-import * as player from "../src/player.ts";
 import { newProject } from "../src/project.ts";
-import * as pieces from "../src/proxy_pieces.ts";
 import { cacheKey, watchWindow } from "../src/watch.ts";
 import { fixtureHome, type Fixture } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
@@ -1550,99 +1547,14 @@ test("a streamed proxy whose key the cloud doesn't have is failed, not ready, an
   }
 });
 
-test("a long video's pieces come down behind the viewer for a project Edit.app's window draws too, one fill a project", async () => {
-  const fixture = home("fill-pieces");
-  const { app, store, cleanup } = fixture;
-  player.reset();
-  // The viewer at rest (a test before this one read through the blocks): a fill waits for that.
-  cloudBlocks.noteViewerMiss(1);
-  const asked: { wants: { base: string; seconds: number }[]; stop: () => boolean; done: () => void }[] = [];
-  const filling = spyOn(cloudMedia.fillHooks, "fill").mockImplementation((_context, wants, stop) => new Promise<number>((resolve) => asked.push({ wants, stop, done: () => resolve(0) })));
-  try {
-    const key = pieces.proxyKeyOf("youtube:longVIDEO01");
-    const base = pieces.baseOf(key)!;
-    const id = store.create("p", SETTINGS).project.id;
-    await store.update(id, "test", (p) => {
-      p.media.push(media("long", playbackPath(key, app.port), { duration: 7200, cloud: { source: "youtube:longVIDEO01", original: "edit/originals/youtube/longVIDEO01/a.mp4", proxy: key, size: 3 } }));
-      p.media.push(media("short", playbackPath("edit/proxies/drive/SHORTabcdef1.mp4", app.port), { cloud: { source: "drive:SHORTabcdef1", original: "edit/originals/drive/SHORTabcdef1/a.mp4", proxy: "edit/proxies/drive/SHORTabcdef1.mp4", size: 3 } }));
-      // Two minutes of the long one from 1:05 of it, then a short one (no pieces), then the long one again further in.
-      p.clips.push(
-        { type: "video", id: "c1", track: "v1", media: "long", start: 0, duration: 3600, source_in: 65, speed: 1 } as never,
-        { type: "video", id: "c2", track: "v1", media: "short", start: 3600, duration: 60, source_in: 0, speed: 1 } as never,
-        { type: "video", id: "c3", track: "v1", media: "long", start: 3660, duration: 300, source_in: 3000, speed: 1 } as never,
-      );
-    });
-    // The window's (where it reads from was asked: native-sources): its whole copies come in the same order as the
-    // page's (since Nov 16), the short one here; the long one's pieces through the fill.
-    player.markNative(id);
-    expect(await cloudMedia.prefetchProject(app, id, 0)).toBe(1);
-    await Bun.sleep(5);
-    expect(asked.length).toBe(1);
-    expect(asked[0]!.wants.every((want) => want.base === base)).toBe(true);
-    // Every half minute of what's played, in the timeline's order.
-    expect(asked[0]!.wants.map((want) => Math.round(want.seconds))).toEqual([65, 95, 125, 155, 3000]);
-    // Asked again while it runs (the page asks every 15 s while anything streams): nothing new.
-    cloudMedia.fillPieces(app, id);
-    await Bun.sleep(5);
-    expect(asked.length).toBe(1);
-    expect(asked[0]!.stop()).toBe(false);
-    // From further on: the older one stops.
-    cloudMedia.fillPieces(app, id, 3660);
-    await Bun.sleep(5);
-    expect(asked.length).toBe(2);
-    expect(asked[0]!.stop()).toBe(true);
-    expect(asked[1]!.wants.map((want) => Math.round(want.seconds))).toEqual([3000]);
-    // Done: the next ask starts one again (a clip added since is then filled).
-    asked[1]!.done();
-    await Bun.sleep(5);
-    cloudMedia.fillPieces(app, id, 3660);
-    await Bun.sleep(5);
-    expect(asked.length).toBe(3);
-  } finally {
-    for (const one of asked) one.done();
-    filling.mockRestore();
-    player.reset();
-    cleanup();
-  }
-});
-
-test("beside a play shown on a slow line a long video's next minute of pieces still comes, the rest waits for the line or the play's end; on a fast line it all comes (Nov 20: every piece waited for a pause)", async () => {
-  const playing = await import("../src/playing.ts");
-  const fixture = home("fill-pieces-playing");
-  const { app, store, cleanup } = fixture;
-  cloudBlocks.noteViewerMiss(1);
-  const realSpeed = cloudBlocks.laneHooks.downloadBytesPerSecond;
-  const asked: { wants: number[]; stop: () => boolean; done: () => void }[] = [];
-  const filling = spyOn(cloudMedia.fillHooks, "fill").mockImplementation((_context, wants, stop) => new Promise<number>((resolve) => asked.push({ wants: wants.map((want) => Math.round(want.seconds)), stop, done: () => resolve(0) })));
-  try {
-    const key = pieces.proxyKeyOf("youtube:longVIDEO02");
-    const id = store.create("p", SETTINGS).project.id;
-    await store.update(id, "test", (p) => {
-      p.media.push(media("long", playbackPath(key, app.port), { duration: 7200, cloud: { source: "youtube:longVIDEO02", original: "edit/originals/youtube/longVIDEO02/a.mp4", proxy: key, size: 3 } }));
-      p.clips.push({ type: "video", id: "c1", track: "v1", media: "long", start: 0, duration: 3600, source_in: 0, speed: 1 } as never);
-    });
-    // A play shown, the line not measured: the next minute's pieces on their own, nothing holding them.
-    cloudBlocks.laneHooks.downloadBytesPerSecond = () => null;
-    playing.note(id, true);
-    cloudMedia.fillPieces(app, id, 0);
-    for (let tries = 0; tries < 100 && asked.length < 1; tries++) await Bun.sleep(5);
-    expect(asked[0]!.wants).toEqual([0, 30]);
-    expect(asked[0]!.stop()).toBe(false);
-    // Then the rest, which gives way between pieces while the line has no room beside the play.
-    asked[0]!.done();
-    for (let tries = 0; tries < 100 && asked.length < 2; tries++) await Bun.sleep(5);
-    expect(asked[1]!.wants).toEqual([60, 90]);
-    expect(asked[1]!.stop()).toBe(true);
-    // A fast line: they go on beside the play.
-    cloudBlocks.laneHooks.downloadBytesPerSecond = () => 50_000_000 / 8;
-    expect(asked[1]!.stop()).toBe(false);
-  } finally {
-    cloudBlocks.laneHooks.downloadBytesPerSecond = realSpeed;
-    playing.reset();
-    for (const one of asked) one.done();
-    filling.mockRestore();
-    cleanup();
-  }
+test("retired pieced-proxy keys transparently fall back to the original object in R2", () => {
+  expect(
+    cloudMedia.streamKey(
+      { proxy: "edit/pieces/v3/drive/longFile0001/proxy.mp4", original: "edit/originals/drive/longFile0001/long.mp4" },
+      "proxy",
+    ),
+  ).toBe("edit/originals/drive/longFile0001/long.mp4");
+  expect(cloudMedia.streamKey({ proxy: "edit/pieces/v3/drive/longFile0001/proxy.mp4" }, "proxy")).toBeNull();
 });
 
 // Nov 18–19, JJ's Axon bodycam (its index after 6.3 GB of footage): its excerpt's keyframe took over two minutes to

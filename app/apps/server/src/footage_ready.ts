@@ -49,7 +49,6 @@ import { isFile } from "./paths.ts";
 import * as playbackReady from "./playback_ready.ts";
 import * as playing from "./playing.ts";
 import { duration as projectDuration, fps as projectFps } from "./project.ts";
-import * as pieces from "./proxy_pieces.ts";
 import * as storage from "./storage.ts";
 import * as thread from "./thread.ts";
 import { THIS_MACHINE } from "./machine.ts";
@@ -121,7 +120,7 @@ interface FileState {
 function guessBytes(media: Media, key: string): number {
   const said = localPreviews.previewBytes(media, key);
   if (said > 0) return said;
-  return (Math.max(media.duration, 0) * (pieces.bitrateFor(media.width || 1920, media.height || 1080) + 160_000)) / 8;
+  return (Math.max(media.duration, 0) * (cloudMedia.bitrateFor(media.width || 1920, media.height || 1080) + 160_000)) / 8;
 }
 
 /** Seams for tests: the clock, where blocks are kept, and the bytes read from the cloud so far (the speed's measure). */
@@ -148,9 +147,8 @@ async function filesOf(cache: string, project: Project, root: string | null): Pr
     if (key === null || isFile(media.path) || seen.has(key)) continue;
     seen.add(key);
     const graphic = typeof media.effect === "string" && media.effect !== "";
-    const pieced = pieces.baseOf(key) !== null;
     const local = cloudMedia.localPath(cache, key);
-    if (!pieced && isFile(local)) {
+    if (isFile(local)) {
       let size = 0;
       try {
         size = fs.statSync(local).size;
@@ -162,16 +160,6 @@ async function filesOf(cache: string, project: Project, root: string | null): Pr
       continue;
     }
     const size = (root === null ? null : cloudBlocks.sizeOf(root, key)) ?? guessBytes(media, key);
-    if (pieced) {
-      const has = await playbackReady.hereOf(cache, root, media);
-      const seconds = has === "all" ? media.duration : has.reduce((sum, [a, b]) => sum + (b - a), 0);
-      const share = media.duration > 0 ? Math.min(1, seconds / media.duration) : 0;
-      const here = has === "all" || share >= 0.999;
-      // Its pieces keep to the open project's floor (storage.ts `footageFloor`), as the fill keeps them (cloud_media.ts `fillPieces`).
-      const stuck = !here && storage.spare(cache, 150_000_000, storage.footageFloor(cache, pieces.baseOf(key))) < 0;
-      out.push({ media, key, graphic, size, done: here ? size : share * size, here, stuck, never: stuck });
-      continue;
-    }
     const done = root === null ? 0 : Math.min(size, cloudBlocks.bytesHere(root, key));
     out.push({ media, key, graphic, size, done, here: false, stuck: localPreviews.wontCome(local), never: localPreviews.failedLately(local) });
   }
@@ -310,8 +298,7 @@ export async function readiness(app: App, id: string, waiting: boolean): Promise
   // Asked by its editor: it's open, so its footage is kept as work (storage.ts `footageFloor`), before anything is looked at.
   storage.noteOpenFootage(id, project.media.flatMap((media) => {
     const key = cloudMedia.streamKey(media.cloud, "proxy");
-    const base = key === null ? null : pieces.baseOf(key);
-    return key === null ? [] : base === null ? [key] : [key, base];
+    return key === null ? [] : [key];
   }));
   const files = await filesOf(cache, project, root);
   if (files.length === 0) {
@@ -414,12 +401,10 @@ export async function coming(app: App, id: string): Promise<FootageComing | null
   const cache = app.store.cacheDir();
   // Coming means in the queue: a whole copy fetched or waiting its turn, or a long video's pieces filling. A cloud
   // project never opened here isn't (it comes when it opens), and the queue is looked at before any file is.
-  const queued =
-    cloudMedia.filling(id) ||
-    project.media.some((media) => {
-      const key = cloudMedia.streamKey(media.cloud, "proxy");
-      return key !== null && pieces.baseOf(key) === null && !isFile(media.path) && localPreviews.coming(cloudMedia.localPath(cache, key));
-    });
+  const queued = project.media.some((media) => {
+    const key = cloudMedia.streamKey(media.cloud, "proxy");
+    return key !== null && !isFile(media.path) && localPreviews.coming(cloudMedia.localPath(cache, key));
+  });
   if (!queued) return null;
   const files = await filesOf(cache, project, root);
   const left = files.filter((file) => !file.here && !file.stuck);
@@ -482,7 +467,7 @@ async function walkHead(app: App, id: string): Promise<void> {
     const chunks: { media: Media; key: string; from: number; to: number }[] = [];
     for (const one of missing) {
       const key = cloudMedia.streamKey(one.media.cloud, "proxy");
-      if (key === null || pieces.baseOf(key) !== null) continue;
+      if (key === null) continue;
       // Only as far into the file as the first minutes reach.
       const [f0, f1] = one.frames;
       const [s0, s1] = one.seconds;

@@ -133,24 +133,26 @@ const gapOf = async (path: string, duration: number) => {
   return localFirst.keyframeGap(path, duration);
 };
 
-test("the switch: a new channel project takes the local path at its first import, and nothing else ever does", async () => {
+test("the switch: every new project takes the local path at its first import; pre-existing cloud projects keep their path", async () => {
   const fixture = home("local-first-switch");
   try {
     const fresh = channelProject(fixture);
     expect(await localFirst.settle(fixture.app, fresh)).toBe(true);
     expect(fixture.store.get(fresh)!.project.local_media).toBe(true);
-    // Projects without a channel.
+    // New projects without a channel also take the unified 2-tier local-first path.
     const v1 = fixture.store.create("v1", { width: 1280, height: 720, fps: 30 }).project.id;
-    expect(await localFirst.settle(fixture.app, v1)).toBe(false);
+    expect(await localFirst.settle(fixture.app, v1)).toBe(true);
+    expect(fixture.store.get(v1)!.project.local_media).toBe(true);
     const bare = fixture.store.createAs("bare", "bodycam", { width: 1280, height: 720, fps: 30 }).project.id;
-    expect(await localFirst.settle(fixture.app, bare)).toBe(false);
-    // A channel project that already has cloud footage keeps today's path for good.
+    expect(await localFirst.settle(fixture.app, bare)).toBe(true);
+    expect(fixture.store.get(bare)!.project.local_media).toBe(true);
+    // A project that already has cloud footage from an older build keeps its path for good.
     const old = channelProject(fixture, "old");
     await fixture.store.update(old, "test", (project) => {
       project.media.push({ id: "m1", name: "a.mp4", path: "x", kind: "video", duration: 5, width: 1280, height: 720, fps: 30, has_audio: true, cloud: { source: "youtube:aaaaaaaaaaa", original: "edit/originals/youtube/aaaaaaaaaaa/a.mp4", proxy: "edit/proxies/youtube/aaaaaaaaaaa.mp4", size: 1 } });
     });
     expect(await localFirst.settle(fixture.app, old)).toBe(false);
-    for (const id of [v1, bare, old]) expect(fixture.store.get(id)!.project.local_media).toBeUndefined();
+    expect(fixture.store.get(old)!.project.local_media).toBeUndefined();
     // A whole save from a page that read the project before the choice never takes it back.
     const before = structuredClone(fixture.store.get(fresh)!.project) as Project;
     delete before.local_media;

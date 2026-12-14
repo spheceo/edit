@@ -47,7 +47,6 @@ test("the viewer reads media from a sibling loopback host, so slow media cannot 
   expect(mediaPath("/api/projects/p1/playback/file")).toBe(true);
   expect(mediaPath("/api/projects/p1/playback/segment/abc")).toBe(true);
   expect(mediaPath("/api/projects/p1/playback/sound")).toBe(true);
-  expect(mediaPath("/api/projects/p1/scrub/m1/3")).toBe(true);
   // Control calls stay on the page's own host.
   expect(mediaPath("/api/projects/p1/playback/stream")).toBe(false);
   expect(mediaPath("/api/projects/p1/playback")).toBe(false);

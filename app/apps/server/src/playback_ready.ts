@@ -32,7 +32,6 @@ import type { Media, Project } from "./model.ts";
 import { isFile } from "./paths.ts";
 import { duration as projectDuration, fps as projectFps } from "./project.ts";
 import * as playing from "./playing.ts";
-import * as pieces from "./proxy_pieces.ts";
 import { breather } from "./thread.ts";
 
 /** Seconds of the timeline from a jump (or the playhead, as it plays) whose streamed footage is read into blocks at once. */
@@ -69,27 +68,6 @@ export async function hereOf(cache: string, root: string | null, media: Media): 
   const key = cloudMedia.streamKey(media.cloud, "proxy");
   if (key === null || isFile(media.path)) return "all";
   if (isFile(cloudMedia.localPath(cache, key))) return "all";
-  const base = pieces.baseOf(key);
-  if (base !== null) {
-    try {
-      const context = cloudMedia.piecesHere(cache);
-      const layout = await pieces.layoutOf(context, base);
-      const out: Spans = [];
-      for (let n = 0; n < layout.pieces; n++) {
-        if (!pieces.pictureHere(context, base, n)) continue;
-        const [first, end] = pieces.framesOf(layout, n);
-        // The last piece holds the file to its end, sound that outlasts the picture too (Nov 21, audit P9: held to the
-        // picture's frames, a sound clip to the file's end was never ready).
-        const span: [number, number] = [first / layout.fps, n === layout.pieces - 1 ? Math.max(end / layout.fps, layout.duration, media.duration) : end / layout.fps];
-        const last = out.at(-1);
-        if (last !== undefined && Math.abs(last[1] - span[0]) < 1e-6) last[1] = span[1];
-        else out.push(span);
-      }
-      return out;
-    } catch {
-      return [];
-    }
-  }
   const blocks = root === null ? null : cloudBlocks.blocksHere(root, key);
   if (blocks === null || !blocks.here.has(0) || !(media.duration > 0)) return [];
   // The same blocks of the same object (its size) and the same length as last time: the same seconds.
@@ -227,7 +205,7 @@ export async function warm(app: App, id: string, frame: number): Promise<void> {
       if (clip.start >= until || clip.start + clip.duration <= from) continue;
       const one = media.get(clip.media);
       const key = one === undefined ? null : cloudMedia.streamKey(one.cloud, "proxy");
-      if (one === undefined || key === null || pieces.baseOf(key) !== null || isFile(one.path) || isFile(cloudMedia.localPath(cache, key)) || !(one.duration > 0)) continue;
+      if (one === undefined || key === null || isFile(one.path) || isFile(cloudMedia.localPath(cache, key)) || !(one.duration > 0)) continue;
       const speed = clip.speed ?? 1;
       const start = (clip.source_in ?? 0) + ((Math.max(from, clip.start) - clip.start) / fps) * speed;
       const end = (clip.source_in ?? 0) + ((Math.min(until, clip.start + clip.duration) - clip.start) / fps) * speed;

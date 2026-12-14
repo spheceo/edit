@@ -148,19 +148,15 @@ function setUp(fixture: Fixture): () => void {
   };
 }
 
-test("a compilation's import sends Scribe no more on the local path than today's excerpts did, never the whole source", async () => {
+test("a compilation's import sends Scribe only the used ranges with handles, never the whole source", async () => {
   const fixture = home("minutes-both-paths");
   const undo = setUp(fixture);
   try {
-    const today = await imported(fixture, "todayPath01", false);
     const local = await imported(fixture, "localPath01", true);
     const project = fixture.store.get(local.id)!.project;
     expect(project.local_media).toBe(true);
     expect(project.media.length).toBe(1);
-    // Today: each excerpt (the range, 10 s either side, from the keyframe before) heard whole: 3 × 40 s.
-    expect(today.seconds).toBe(120);
-    // Local: the same ranges with the same handles, heard once, joined (a second of quiet between): 3 × 38 s + 2 s.
-    expect(local.seconds).toBeLessThanOrEqual(today.seconds);
+    // Local: the three ranges with handles, heard once, joined (a second of quiet between): 3 × 38 s + 2 s.
     expect(local.seconds).toBe(116);
     // What it heard is what the edit keeps; nothing else of the 12 minutes has words.
     const transcript = JSON.parse(fs.readFileSync(fixture.app.media.paths(project.media[0]!.path).transcript, "utf8")) as transcribe.Transcript;

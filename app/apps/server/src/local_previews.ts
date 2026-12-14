@@ -23,7 +23,6 @@ import type { Media, Project } from "./model.ts";
 import * as outages from "./outages.ts";
 import { isFile, parent } from "./paths.ts";
 import * as playing from "./playing.ts";
-import * as pieces from "./proxy_pieces.ts";
 import * as storage from "./storage.ts";
 import * as thread from "./thread.ts";
 
@@ -97,7 +96,7 @@ export function previewBytes(media: Media, key: string): number {
   const original = media.cloud?.size;
   const known = typeof original === "number" && original > 0 ? original : Number.POSITIVE_INFINITY;
   if (key === media.cloud?.original) return Number.isFinite(known) ? known : 0;
-  const made = (Math.max(media.duration, 0) * (pieces.bitrateFor(media.width || 1920, media.height || 1080) + 160_000)) / 8;
+  const made = (Math.max(media.duration, 0) * (cloudMedia.bitrateFor(media.width || 1920, media.height || 1080) + 160_000)) / 8;
   return Math.min(known, made);
 }
 
@@ -345,7 +344,7 @@ function onFailed(listener: (key: string, error: string) => void): () => void {
 
 /** A file the page's player is reading from R2 this moment (a jump past what's here) comes down whole at once, as a jump in the window's does (`hurry`). */
 export function fetchNow(key: string, local: string): void {
-  if (pieces.baseOf(key) !== null || isFile(local) || fetching.has(local) || failedLately(local) || backingOff(local)) return;
+  if (isFile(local) || fetching.has(local) || failedLately(local) || backingOff(local)) return;
   if (!waiting.some((one) => one.local === local)) waiting.push({ key, local, bytes: 0 });
   hurry(key);
 }
@@ -424,7 +423,7 @@ export function fetchInPlayheadOrder(cache: string, project: Project, from: numb
     for (const clip of project.clips) {
       if ((clip.type !== "video" && clip.type !== "audio") || !overlaps(clip, from, SOON_SECONDS)) continue;
       const key = cloudMedia.streamKey(byId.get(clip.media)?.cloud, "proxy");
-      if (key !== null && pieces.baseOf(key) === null) next.add(key);
+      if (key !== null) next.add(key);
     }
     soonByProject.set(project.id, next);
     tellSoon();
@@ -434,7 +433,7 @@ export function fetchInPlayheadOrder(cache: string, project: Project, from: numb
   for (const { media: id } of ranked) {
     const media = byId.get(id);
     const key = media === undefined ? null : cloudMedia.streamKey(media.cloud, "proxy");
-    if (media === undefined || key === null || pieces.baseOf(key) !== null || isFile(media.path) || seen.has(key)) continue;
+    if (media === undefined || key === null || isFile(media.path) || seen.has(key)) continue;
     seen.add(key);
     const local = cloudMedia.localPath(cache, key);
     if (isFile(local) || fetching.has(local) || failedLately(local) || backingOff(local)) continue;
@@ -469,14 +468,11 @@ export function hurry(key: string): void {
 }
 
 /**
- * A cloud media's preview key, when its whole file can be kept here: a made
- * proxy, or footage that's its own proxy (256 MB at most); not a pieced
- * proxy, which is no file (proxy_pieces.ts).
+ * A cloud media's preview key, when its whole file can be kept here.
  */
 function previewKey(media: Media): string | null {
   if (media.kind !== "video") return null;
-  const key = cloudMedia.streamKey(media.cloud, "proxy");
-  return key !== null && pieces.baseOf(key) === null ? key : null;
+  return cloudMedia.streamKey(media.cloud, "proxy");
 }
 
 /** Queues every cloud preview `project` reads that isn't here yet. */

@@ -19,7 +19,6 @@ import * as media from "./media.ts";
 import type { Clip, ClipColor, Media, Project } from "./model.ts";
 import { fileName, join } from "./paths.ts";
 import { duration, fps, freshId, mediaOf } from "./project.ts";
-import { bitrateFor } from "./proxy_pieces.ts";
 import { cloudEnabled } from "./relay.ts";
 import * as localFirst from "./local_first.ts";
 import * as seams from "./seams.ts";
@@ -274,16 +273,13 @@ async function importNow(app: App, id: string, paths: string[], place: boolean, 
   return [rev, added, errors, failed];
 }
 
-/** A video's whole proxy is made here only under 20 minutes (cloud_media.ts `PIECED_FROM`); a longer one's pieces come as they're read: its first 20 minutes are counted. */
-const PIECED_COUNTED_S = 1200;
-
-/** About how much the proxies of these files take (proxy_pieces.ts `bitrateFor`, the sound at 160 kbit/s). */
+/** About how much the proxies of these files take (`cloudMedia.bitrateFor`, the sound at 160 kbit/s). */
 export function proxiesBytes(probes: media.Probe[]): number {
   let total = 0;
   for (const probe of probes) {
     if (probe.kind !== "video") continue;
-    const seconds = Math.min(Math.max(probe.duration, 0), PIECED_COUNTED_S);
-    total += (seconds * (bitrateFor(probe.width, probe.height) + (probe.has_audio ? 160_000 : 0))) / 8;
+    const seconds = Math.max(probe.duration, 0);
+    total += (seconds * (cloudMedia.bitrateFor(probe.width, probe.height) + (probe.has_audio ? 160_000 : 0))) / 8;
   }
   return Math.ceil(total);
 }

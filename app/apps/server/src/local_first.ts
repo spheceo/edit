@@ -77,10 +77,11 @@ const AUDIO_BITS = 128_000;
 export const WORKING_KEYS = "edit/proxies/v720/";
 
 /**
- * Who takes the local path for a project's first import (Nov 22: new channel projects, Edit V2). Widening it later is
- * this one line; a project that already has its footage keeps the path it took.
+ * Who takes the local path for a project's first import: every new project uses the unified
+ * 2-tier low-storage model (compact H.265 master in R2 + one 720p short-GOP working copy locally).
+ * Pre-existing projects that already have cloud footage keep the path they took.
  */
-const takesLocalMedia = (project: Project): boolean => typeof project.channel === "string" && project.channel !== "";
+const takesLocalMedia = (_project: Project): boolean => true;
 // In released builds since Nov 25: run on the M1 Air (PR #12's trial: VideoToolbox's copy, the window's switch to it,
 // a Drive file on today's path, caption removal waiting for the upload, an 8/2 Mbit/s line).
 

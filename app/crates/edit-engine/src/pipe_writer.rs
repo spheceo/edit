@@ -59,7 +59,7 @@ pub struct Writer {
 }
 
 /// FFmpeg's `-framerate` for `fps`: NTSC rates as their exact fraction.
-fn rate(fps: f64) -> String {
+pub(crate) fn rate(fps: f64) -> String {
     let ntsc = (fps * 1001.0).round();
     if (fps - fps.round()).abs() > 1e-6 && (ntsc / 1001.0 - fps).abs() < 1e-6 {
         format!("{}/1001", ntsc as i64)

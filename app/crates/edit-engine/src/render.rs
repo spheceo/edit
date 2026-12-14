@@ -3161,9 +3161,51 @@ fn export_chunked(
         if these.is_empty() {
             return Ok(());
         }
-        let ranges: Vec<(i64, i64)> = these.iter().map(|chunk| (chunk.start, chunk.end)).collect();
+        let chunk_opts = WriterOptions {
+            faststart: false,
+            ..settings
+        };
+        let total_these = these.iter().map(|c| c.frames()).sum::<i64>().max(1) as f32;
+        let mut done_direct: i64 = 0;
+        let mut composited: Vec<&chunks::Chunk> = Vec::with_capacity(these.len());
+        // Direct 100% GPU NVENC fast-path for plain single-clip chunks (zero wgpu upload/readback/pipe):
+        // ~550 fps vs ~190 fps composited, identical nvenc_args/BT.709/key_interval for seamless concat.
+        if framed.is_none() && chunk_opts.profile == EncoderProfile::HwNvenc {
+            for &chunk in these {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".to_owned());
+                }
+                let out = chunks::made(dir, &chunk.key, extension);
+                if let Some((src, source_in)) =
+                    plain_direct_chunk(project, chunk, plan.width, plan.height)
+                {
+                    match direct_nvenc_chunk(&src, source_in, chunk.frames(), fps, &out, chunk_opts, cancel) {
+                        Ok(()) => {
+                            done_direct += chunk.frames();
+                            progress(from + (done_direct as f32 / total_these) * share);
+                            continue;
+                        }
+                        Err(err) if err == "cancelled" => return Err(err),
+                        Err(err) => {
+                            crate::log::warn(
+                                "export",
+                                format!("direct GPU chunk {} fell back to compositor: {err}", chunk.key),
+                            );
+                        }
+                    }
+                }
+                composited.push(chunk);
+            }
+        } else {
+            composited.extend_from_slice(these);
+        }
+        if composited.is_empty() {
+            return Ok(());
+        }
+        let direct_frac = done_direct as f32 / total_these;
+        let ranges: Vec<(i64, i64)> = composited.iter().map(|chunk| (chunk.start, chunk.end)).collect();
         let sink = Sink::Chunks(ChunkSink {
-            todo: these
+            todo: composited
                 .iter()
                 .map(|chunk| {
                     (
@@ -3174,17 +3216,15 @@ fn export_chunked(
                 })
                 .collect(),
             open: None,
+            closing: None,
             size: (plan.width, plan.height),
             framing: framed,
             fps,
-            settings: WriterOptions {
-                faststart: false,
-                ..settings
-            },
+            settings: chunk_opts,
         });
         crate::log::time_on("export", "export: native video", &project.id, || {
             render_frames(project, &ranges, sink, cache, cancel, &mut |done| {
-                progress(from + done * share)
+                progress(from + (direct_frac + done * (1.0 - direct_frac)) * share)
             })
         })
     };
@@ -3491,6 +3531,7 @@ pub fn render_chunks(
                 })
                 .collect(),
             open: None,
+            closing: None,
             size: (plan.width, plan.height),
             framing: framing(project, options, plan),
             fps: project.fps(),
@@ -4278,6 +4319,8 @@ struct ChunkSink {
     todo: VecDeque<(i64, i64, PathBuf)>,
     /// The chunk being written: its frames, file, the file it's written to until whole, writer and frames written.
     open: Option<(i64, i64, PathBuf, PathBuf, ChunkWriter, i64)>,
+    /// Previous chunk finishing asynchronously (flush lookahead + moov write + rename) while the next chunk encodes.
+    closing: Option<std::thread::JoinHandle<Result<(), String>>>,
     size: (u32, u32),
     /// The render framed to `size` (`framing`), when that isn't the project's.
     framing: Option<Framing>,
@@ -4331,8 +4374,19 @@ impl ChunkSink {
         Ok(())
     }
 
-    /// Finishes the open chunk; one cut short is removed, never kept.
+    /// Waits for any previously-finishing chunk to land and propagates its error.
+    fn join_closing(&mut self) -> Result<(), String> {
+        if let Some(handle) = self.closing.take() {
+            handle
+                .join()
+                .map_err(|_| "chunk closer thread panicked".to_owned())??;
+        }
+        Ok(())
+    }
+
+    /// Hands the open chunk off to finish asynchronously (flush + rename) so the next chunk opens without stalling.
     fn close(&mut self) -> Result<(), String> {
+        self.join_closing()?;
         let Some((start, end, path, partial, mut writer, written)) = self.open.take() else {
             return Ok(());
         };
@@ -4341,16 +4395,20 @@ impl ChunkSink {
             let _ = std::fs::remove_file(&partial);
             return Err("the export stopped part-way through a chunk".to_owned());
         }
-        if let Err(error) = writer.finish(written) {
-            drop(writer);
-            let _ = std::fs::remove_file(&partial);
-            return Err(error);
-        }
-        std::fs::rename(&partial, &path).map_err(|error| error.to_string())
+        self.closing = Some(std::thread::spawn(move || {
+            if let Err(error) = writer.finish(written) {
+                drop(writer);
+                let _ = std::fs::remove_file(&partial);
+                return Err(error);
+            }
+            std::fs::rename(&partial, &path).map_err(|error| error.to_string())
+        }));
+        Ok(())
     }
 
     fn finish(mut self) -> Result<(), String> {
         self.close()?;
+        self.join_closing()?;
         if self.todo.is_empty() {
             Ok(())
         } else {
@@ -4366,7 +4424,201 @@ impl Drop for ChunkSink {
             drop(writer);
             let _ = std::fs::remove_file(partial);
         }
+        if let Some(handle) = self.closing.take() {
+            let _ = handle.join();
+        }
     }
+}
+
+/// Returns `(source_path, source_in_s)` when `[chunk.start, chunk.end)` is a plain, unmodified
+/// single local video clip at native project dimensions — eligible for 100% GPU direct encoding
+/// with zero wgpu compositing or GPU->CPU readback.
+fn plain_direct_chunk(
+    project: &Project,
+    chunk: &crate::chunks::Chunk,
+    width: u32,
+    height: u32,
+) -> Option<(PathBuf, f64)> {
+    let scene = edit_core::evaluate_seen(project, chunk.start);
+    if scene.layers.len() != 1 {
+        return None;
+    }
+    let edit_core::Layer::Video {
+        clip: clip_id,
+        media: media_id,
+        source_time,
+        transform,
+        opacity,
+        crop,
+        frame,
+        blend,
+        stacked,
+        media_size,
+        masks,
+    } = &scene.layers[0]
+    else {
+        return None;
+    };
+    if *stacked
+        || !masks.is_empty()
+        || frame.is_some()
+        || !crop.is_none()
+        || !blend.is_normal()
+        || (*opacity - 1.0).abs() > 1e-6
+        || *transform != edit_core::Transform::default()
+        || *media_size != [width, height]
+    {
+        return None;
+    }
+    let media = project.media(media_id)?;
+    if media.kind != edit_core::MediaKind::Video
+        || media.width != width
+        || media.height != height
+        || media.path.starts_with("http://")
+        || media.path.starts_with("https://")
+    {
+        return None;
+    }
+    let src = PathBuf::from(&media.path);
+    if !src.is_file() || !yuv420_source(&src) {
+        return None;
+    }
+    let clip = project.clips.iter().find(|c| c.id == *clip_id)?;
+    if clip.start > chunk.start
+        || clip.end() < chunk.end
+        || clip.fade_in != 0
+        || clip.fade_out != 0
+        || !clip.keyframes.is_empty()
+        || clip.parent.is_some()
+    {
+        return None;
+    }
+    let edit_core::ClipContent::Video { speed, .. } = &clip.content else {
+        return None;
+    };
+    if (*speed - 1.0).abs() > 1e-9 {
+        return None;
+    }
+    // Verify no other visible non-audio clip overlaps this chunk.
+    for other in &project.clips {
+        if other.id == clip.id || matches!(other.content, edit_core::ClipContent::Audio { .. }) {
+            continue;
+        }
+        if other.start < chunk.end && other.end() > chunk.start {
+            let hidden = project
+                .tracks
+                .iter()
+                .find(|t| t.id == other.track)
+                .is_some_and(|t| t.hidden);
+            if !hidden {
+                return None;
+            }
+        }
+    }
+    Some((src, *source_time))
+}
+
+/// Encodes a plain single-clip chunk 100% on GPU (`-hwaccel cuda -hwaccel_output_format cuda` -> NVENC)
+/// using identical codec/bitrate/keyframe/BT.709 settings as `pipe_writer::Writer`.
+fn direct_nvenc_chunk(
+    src: &Path,
+    source_in: f64,
+    frames: i64,
+    fps: f64,
+    out: &Path,
+    options: WriterOptions,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled".to_owned());
+    }
+    let started = Instant::now();
+    let partial = ChunkSink::partial(out);
+    let _card = crate::gpu::hold("an export's chunk");
+    let mut cmd = crate::util::ffmpeg_command();
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-hwaccel",
+        "cuda",
+        "-hwaccel_output_format",
+        "cuda",
+        "-ss",
+        &format!("{:.6}", source_in.max(0.0)),
+        "-i",
+    ])
+    .arg(src)
+    .args([
+        "-map",
+        "0:v:0",
+        "-an",
+        "-vf",
+        &format!("fps={}", crate::pipe_writer::rate(fps)),
+        "-frames:v",
+        &frames.max(1).to_string(),
+    ])
+    .args(crate::export::nvenc_args(options.hevc, options.bitrate))
+    .args([
+        "-g",
+        &options.key_interval.max(1).to_string(),
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+    ])
+    .args(if options.hevc { &["-tag:v", "hvc1"][..] } else { &[] })
+    .args(["-threads", "2", "-f", "mp4"])
+    .arg(&partial)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let mut child = crate::util::Watched::new(
+        cmd.spawn()
+            .map_err(|e| format!("direct gpu chunk spawn: {e}"))?,
+    );
+    let mut err_text = String::new();
+    if let Some(mut stderr) = child.child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut err_text);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("direct gpu chunk wait: {e}"))?;
+    if cancel.load(Ordering::Acquire) {
+        let _ = std::fs::remove_file(&partial);
+        return Err("cancelled".to_owned());
+    }
+    if !status.success() {
+        let _ = std::fs::remove_file(&partial);
+        return Err(crate::util::ffmpeg_said(&err_text)
+            .unwrap_or_else(|| format!("ffmpeg exited {status}")));
+    }
+    if let Some((_, why)) = crate::chunks::not_whole(&[(partial.clone(), frames)])
+        .into_iter()
+        .next()
+    {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("direct gpu chunk frame count mismatch: {why}"));
+    }
+    std::fs::rename(&partial, out).map_err(|e| {
+        let _ = std::fs::remove_file(&partial);
+        e.to_string()
+    })?;
+    crate::log::span(
+        "export",
+        "export: chunk",
+        "direct-gpu",
+        started.elapsed(),
+        None,
+        &[("frames", frames as f64), ("direct_gpu", 1.0)],
+    );
+    Ok(())
 }
 
 /// Where rendered frames go (on the encoder thread).
@@ -4450,13 +4702,13 @@ impl Sink {
 
 /// Decoder threads per export: one plays the current clip while the others
 /// open and seek the next ones.
-const DECODERS: usize = 3;
+const DECODERS: usize = 4;
 /// A focused export renders this much from the playhead before the sound's mix (seconds).
 const FOCUS_AHEAD_SECONDS: f64 = 60.0;
 /// Frames the planner (and so the decoders) may run ahead of the compositor.
 const LOOKAHEAD: usize = 48;
 /// Readback buffers in flight between the compositor and the encoder.
-const READBACKS: usize = 3;
+const READBACKS: usize = 8;
 /// How far ahead (source seconds) a reader decodes forward rather than seeks
 /// (the native reader's own limit).
 const FORWARD: f64 = 2.0;

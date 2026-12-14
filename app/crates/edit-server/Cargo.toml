@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 edit-core.workspace = true
 edit-engine.workspace = true
+edit-render = { workspace = true, features = ["bundled-fonts"] }
 serde.workspace = true
 # float_roundtrip: project files and bodies read exactly as the Bun server's
 # addon reads them; raw_value: a project's saved text is answered as it is.

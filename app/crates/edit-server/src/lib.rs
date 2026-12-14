@@ -8,18 +8,30 @@
 //! tests); `run` is the `edit-server serve` command: its own runtime, until
 //! it's told to stop.
 
+pub mod awake;
+pub mod cache_cleanup;
 pub mod changes;
 pub mod config;
 pub mod diag;
 pub mod events;
 pub mod exports;
 pub mod files;
+pub mod folder_access;
+pub mod headroom;
+pub mod house_rules;
 pub mod http;
 pub mod jobs;
+pub mod ledger;
+pub mod local;
+pub mod memory;
+pub mod memory_record;
 pub mod patch;
+pub mod platform;
+pub mod process;
 pub mod render;
 pub mod routes;
 pub mod store;
+pub mod window;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -43,6 +55,8 @@ pub struct App {
     pub feed: events::Feed,
     pub exports: exports::Exports,
     pub frames: render::Frames,
+    /// The machine's side: the window, memory, the cache, folders that may ask.
+    pub platform: platform::Platform,
     /// This computer's name, as teammates see it.
     pub machine: String,
     pub allowed_hosts: RwLock<Vec<String>>,
@@ -71,6 +85,7 @@ impl App {
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
             frames: render::Frames::new(store.cache_dir()),
+            platform: platform::Platform::new(&home),
             api_token: config.token.then(|| config::api_token(&home)),
             web: config.web_dir(),
             started: Instant::now(),
@@ -108,6 +123,7 @@ impl Server {
         }
         self.app.exports.stop_all();
         self.app.frames.stop();
+        self.app.platform.stop();
         if self.app.api_token.is_some() {
             config::mark_quit(self.app.store.home());
         }
@@ -144,6 +160,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         ),
     );
     let router = http::router(Arc::clone(&app));
+    platform::Platform::start(&app);
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         axum::serve(listener, router)
@@ -177,7 +194,11 @@ pub fn run(config: Config) -> std::io::Result<()> {
         .build()?;
     runtime.block_on(async move {
         let server = serve(config).await?;
-        quit_signal().await;
+        let app = Arc::clone(&server.app);
+        tokio::select! {
+            () = quit_signal() => {}
+            () = app.platform.stop_asked() => {}
+        }
         diag::info("edit", "stopping");
         server.stop().await;
         Ok(())

@@ -1,0 +1,804 @@
+//! Slice 6c: coded effects. Render keys as the Bun server's to the byte, an effect's files served by this start's key
+//! alone (no host or token), map tiles through a mock relay, an effect rendered by Edit's compositor and by WebKit (a
+//! mock edit-webkit speaking its protocol), the render and cancel routes, `/frame/{n}` drawing an effect live from its
+//! code before its render lands, and the effect tools. Tests needing the GPU, FFmpeg or Python skip without them.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
+use common::{Client, Home, HOST};
+use edit_server::effect_tools::{self, Call, Content};
+use edit_server::effects;
+use serde_json::{json, Value};
+
+/// What a render is waited for at most.
+const PATIENCE: Duration = Duration::from_secs(180);
+
+/// A new project at `width`×`height`, 30 frames a second (NTSC's 29.97 with `ntsc`).
+async fn project(client: &Client, name: &str, width: u32, height: u32, ntsc: bool) -> String {
+    let id = client.new_project(name).await;
+    client
+        .app
+        .store
+        .update(&id, "test", |project| {
+            project.settings.width = width;
+            project.settings.height = height;
+            project.settings.fps = 30;
+            project.settings.ntsc = ntsc;
+            Ok(())
+        })
+        .unwrap();
+    id
+}
+
+fn folder(client: &Client, id: &str, name: &str) -> PathBuf {
+    let dir = effects::folder(&client.app.store, id, name).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Effect tool `name` called on project `id`.
+async fn tool(client: &Client, id: &str, name: &str, args: Value) -> Result<Vec<Content>, String> {
+    let call = Call {
+        app: Arc::clone(&client.app),
+        project: id.to_owned(),
+        args,
+    };
+    effect_tools::dispatch(name, call)
+        .await
+        .expect("an effect tool")
+}
+
+fn words(answer: &[Content]) -> String {
+    answer
+        .iter()
+        .filter_map(|content| match content {
+            Content::Text(text) => Some(text.as_str()),
+            Content::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Effect `name` added among the project's media (add_effect) and placed on its first video track from frame 0 for
+/// `frames`: its media id.
+async fn placed(client: &Client, id: &str, name: &str, frames: i64) -> String {
+    let added = tool(client, id, "add_effect", json!({ "name": name }))
+        .await
+        .unwrap();
+    let said = words(&added);
+    assert!(said.starts_with(&format!("{name} is media ")), "{said}");
+    let media = said
+        .trim_start_matches(&format!("{name} is media "))
+        .split(':')
+        .next()
+        .unwrap()
+        .to_owned();
+    place(client, id, name, &media, frames).await;
+    media
+}
+
+/// Effect `name` among the project's media as add_effect puts it, without looking at its page (`seconds` long).
+async fn added_unseen(client: &Client, id: &str, name: &str, seconds: f64) -> String {
+    let still = effects::look::clear_still(&client.app, id, name).unwrap();
+    let imported = {
+        let (app, id) = (Arc::clone(&client.app), id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            edit_server::import::import_paths(
+                &app,
+                &id,
+                &[still.to_string_lossy().into_owned()],
+                false,
+                "test",
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let media = imported.added[0].clone();
+    let owned = (media.clone(), name.to_owned());
+    client
+        .app
+        .store
+        .update(id, "test", move |project| {
+            let found = project
+                .media
+                .iter_mut()
+                .find(|one| one.id == owned.0)
+                .unwrap();
+            found.effect = Some(owned.1.clone());
+            found.name = owned.1;
+            found.duration = seconds;
+            Ok(())
+        })
+        .unwrap();
+    media
+}
+
+/// `media` placed on the project's first video track from frame 0 for `frames`.
+async fn place(client: &Client, id: &str, name: &str, media: &str, frames: i64) {
+    let read = client.get(&format!("/api/projects/{id}")).await.json();
+    let mut project = read["project"].clone();
+    let track = project["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|track| track["kind"] == "video")
+        .map(|track| track["id"].as_str().unwrap().to_owned())
+        .unwrap_or_else(|| {
+            project["tracks"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "id": "v-effects", "kind": "video" }));
+            "v-effects".to_owned()
+        });
+    project["clips"].as_array_mut().unwrap().push(json!({
+        "id": format!("clip-{name}"), "track": track, "type": "video", "media": media,
+        "start": 0, "duration": frames, "source_in": 0,
+    }));
+    let saved = client
+        .put(
+            &format!("/api/projects/{id}"),
+            json!({ "project": project, "base_rev": read["rev"] }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text());
+}
+
+/// The effect's media in the project now.
+fn media_of(client: &Client, id: &str, name: &str) -> edit_core::Media {
+    client
+        .app
+        .store
+        .get(id)
+        .unwrap()
+        .project
+        .media
+        .iter()
+        .find(|media| media.effect.as_deref() == Some(name))
+        .unwrap()
+        .clone()
+}
+
+/// Waits for effect `name`'s render of its code now to take its media's place.
+async fn rendered(client: &Client, id: &str, name: &str) -> edit_core::Media {
+    let started = Instant::now();
+    loop {
+        let media = media_of(client, id, name);
+        let key = client
+            .app
+            .effects
+            .code_now(&client.app.store, id, name, true)
+            .unwrap();
+        if media.effect_key.as_deref() == Some(key.as_str()) && media.path.ends_with(".mp4") {
+            return media;
+        }
+        if let Some(state) = client.app.effects.renders.state(id, name, &key) {
+            assert!(!state.starts_with("its render failed"), "{state}");
+        }
+        assert!(started.elapsed() < PATIENCE, "{name} never rendered");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The colour at the middle of a PNG.
+fn middle(png_bytes: &[u8]) -> [u8; 4] {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut pixels).unwrap();
+    let channels = frame.color_type.samples();
+    let at = ((frame.height / 2 * frame.width + frame.width / 2) as usize) * channels;
+    let mut colour = [0, 0, 0, 255];
+    for (index, value) in pixels[at..at + channels].iter().enumerate() {
+        colour[index] = *value;
+    }
+    colour
+}
+
+fn near(colour: [u8; 4], wanted: [u8; 3]) -> bool {
+    colour
+        .iter()
+        .zip(wanted)
+        .all(|(got, wanted)| got.abs_diff(wanted) <= 24)
+}
+
+fn gpu() -> bool {
+    match edit_engine::render::new_renderer(64, 64) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("skipped: no GPU here ({error})");
+            false
+        }
+    }
+}
+
+// ── Render keys ──
+
+/// effects.test.ts's renderer key, and two folders' keys as the Bun server's effects.ts made them for the same files
+/// (bun, Dec 14): a change to either redraws every effect of every project on every team Mac.
+#[tokio::test]
+async fn render_keys_are_the_bun_servers() {
+    assert_eq!(effects::RENDERER.as_str(), "c5cddc666fd4");
+    let home = Home::new();
+    let client = Client::open(&home);
+    for (name, width, height, ntsc, wanted) in [
+        ("Parity plain", 1920, 1080, false, "26fb4e8b3485"),
+        ("Parity ntsc", 1080, 1920, true, "e425125f6e5e"),
+    ] {
+        let id = project(&client, name, width, height, ntsc).await;
+        let dir = folder(&client, &id, "title-card");
+        std::fs::create_dir_all(dir.join("img")).unwrap();
+        std::fs::write(
+            dir.join("scene.html"),
+            r#"<!doctype html><html><body><h1 style="font-family: 'Inter'">Hi</h1><img src="img/a.png"><script>window.duration = 2; window.seek = (t) => {};</script></body></html>"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("img/a.png"), "not really a png").unwrap();
+        std::fs::write(dir.join("notes.txt"), "plain words").unwrap();
+        let listed = client.app.effects.list(&client.app.store, &id);
+        let effect = listed.iter().find(|one| one.name == "title-card").unwrap();
+        assert_eq!(effect.key, wanted, "{name}");
+        assert_eq!(
+            client
+                .app
+                .effects
+                .code_now(&client.app.store, &id, "title-card", true)
+                .as_deref(),
+            Some(wanted)
+        );
+        let answer = client.get(&format!("/api/projects/{id}/effects")).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+        assert_eq!(answer.json()["effects"][0]["key"], wanted);
+    }
+}
+
+// ── Files, by key ──
+
+#[tokio::test]
+async fn an_effects_files_are_served_by_this_starts_key_alone() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = project(&client, "Served", 320, 180, false).await;
+    let dir = folder(&client, &id, "title-card");
+    std::fs::write(
+        dir.join("scene.html"),
+        "<!doctype html><html><body><p id=marker>hello effect</p></body></html>",
+    )
+    .unwrap();
+    std::fs::write(dir.join("data.json"), r#"{"a":1}"#).unwrap();
+    let key = client.app.effects.key.clone();
+    let page = format!("/api/effects/{key}/{id}/title-card/scene.html");
+
+    // A page with no origin (its sandbox) and no token: its own files alone.
+    let sandboxed = client
+        .send(common::bare(
+            Method::GET,
+            &page,
+            &[("host", HOST), ("origin", "null")],
+        ))
+        .await;
+    assert_eq!(sandboxed.status, StatusCode::OK, "{}", sandboxed.text());
+    let text = sandboxed.text();
+    assert!(text.contains("hello effect"));
+    assert!(text.contains("__edit"), "the runtime is put into the page");
+    assert!(sandboxed
+        .header("content-security-policy")
+        .is_some_and(|policy| policy.contains("default-src")));
+    let data = client
+        .send(common::bare(
+            Method::GET,
+            &format!("/api/effects/{key}/{id}/title-card/data.json"),
+            &[("host", HOST)],
+        ))
+        .await;
+    assert_eq!(data.status, StatusCode::OK, "{}", data.text());
+    assert_eq!(data.text(), r#"{"a":1}"#);
+
+    // Another start's key, another path or a way out of the folder: nothing.
+    let wrong = client
+        .send(common::bare(
+            Method::GET,
+            &format!("/api/effects/0123456789abcdef0123456789abcdef/{id}/title-card/scene.html"),
+            &[("host", HOST), ("origin", "null")],
+        ))
+        .await;
+    assert_ne!(wrong.status, StatusCode::OK);
+    assert!(!wrong.text().contains("hello effect"));
+    let tokenless = client
+        .send(common::bare(
+            Method::GET,
+            &format!("/api/projects/{id}"),
+            &[("host", HOST), ("origin", "null")],
+        ))
+        .await;
+    assert_ne!(tokenless.status, StatusCode::OK);
+    let outside = client
+        .send(common::bare(
+            Method::GET,
+            &format!("/api/effects/{key}/{id}/title-card/..%2F..%2Fproject.json"),
+            &[("host", HOST)],
+        ))
+        .await;
+    assert_eq!(outside.status, StatusCode::NOT_FOUND);
+    let missing = client
+        .send(common::bare(
+            Method::GET,
+            &format!("/api/effects/{key}/{id}/title-card/nothing.png"),
+            &[("host", HOST)],
+        ))
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let stranger = client
+        .send(common::bare(
+            Method::GET,
+            &format!("/api/effects/{key}/{id}/title-card/scene.html"),
+            &[("host", "evil.example:7700")],
+        ))
+        .await;
+    assert_ne!(stranger.status, StatusCode::OK);
+}
+
+// ── Map tiles, through a mock relay ──
+
+async fn tiles_relay() -> String {
+    let router = Router::new().route(
+        "/v1/3dtiles/{*rest}",
+        get(|uri: axum::http::Uri| async move {
+            (
+                [(header::CONTENT_TYPE, "model/gltf-binary")],
+                format!("tile {}", uri.path()),
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    base
+}
+
+#[tokio::test]
+async fn map_tiles_are_forwarded_to_the_relay() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let base = tiles_relay().await;
+    let app = &client.app;
+    app.accounts.configure(|settings| {
+        settings.url = base.clone();
+        settings.relay_token = Some("tiles-test".to_owned());
+        settings.open_browser = false;
+        settings.desktop_notices = false;
+    });
+    app.relay.set_url(&base);
+    app.relay.set_unchecked_wait(Duration::from_millis(0));
+
+    let tile = client
+        .get("/v1/3dtiles/datasets/a/files/b.glb?session=s1&key=k")
+        .await;
+    assert_eq!(tile.status, StatusCode::OK, "{}", tile.text());
+    assert_eq!(tile.text(), "tile /v1/3dtiles/datasets/a/files/b.glb");
+    assert_eq!(tile.header("content-type"), Some("model/gltf-binary"));
+
+    // A map effect's page asks for them inside its own folder.
+    let id = project(&client, "Map", 320, 180, false).await;
+    let dir = folder(&client, &id, "city-map");
+    std::fs::write(dir.join("scene.html"), "<!doctype html><p>map</p>").unwrap();
+    let key = client.app.effects.key.clone();
+    let inside = client
+        .send(common::bare(
+            Method::GET,
+            &format!(
+                "/api/effects/{key}/{id}/city-map/edit-map/v1/3dtiles/datasets/c.glb?session=s2"
+            ),
+            &[("host", HOST), ("origin", "null")],
+        ))
+        .await;
+    assert_eq!(inside.status, StatusCode::OK, "{}", inside.text());
+    assert_eq!(inside.text(), "tile /v1/3dtiles/datasets/c.glb");
+}
+
+// ── Rendering ──
+
+const FAST_SCENE: &str = r#"{"width": 2, "height": 2, "fps": 1, "duration": 1, "background": [0.0, 0.0, 1.0, 1.0],
+  "layers": [{"kind": "solid", "color": [1.0, 0.0, 0.0, 1.0], "from": 0.5}]}"#;
+
+/// An effect of text and solids is drawn by Edit's compositor: live in `/frame/{n}` before its render, then rendered
+/// and placed by the render route, its frames then the render's. The routes' refusals and the effect tools with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fast_effect_is_drawn_live_then_rendered_by_edits_compositor() {
+    if !gpu() || common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = project(&client, "Fast", 320, 180, false).await;
+    let dir = folder(&client, &id, "title-card");
+    std::fs::write(dir.join("scene.json"), FAST_SCENE).unwrap();
+    let media = placed(&client, &id, "title-card", 30).await;
+    assert!(media_of(&client, &id, "title-card").effect_key.is_none());
+
+    // Before its render: drawn live from its code, so never kept by the page.
+    let early = client.get(&format!("/api/projects/{id}/frame/5?v=1")).await;
+    assert_eq!(early.status, StatusCode::OK, "{}", early.text());
+    assert!(
+        near(middle(&early.bytes), [0, 0, 255]),
+        "{:?}",
+        middle(&early.bytes)
+    );
+    assert_eq!(early.header("cache-control"), None);
+    let late = client
+        .get(&format!("/api/projects/{id}/frame/20?v=1"))
+        .await;
+    assert!(
+        near(middle(&late.bytes), [255, 0, 0]),
+        "{:?}",
+        middle(&late.bytes)
+    );
+
+    // The routes' refusals.
+    let nowhere = client
+        .post(
+            &format!("/api/projects/{id}/effects/render"),
+            json!({ "name": "nope" }),
+        )
+        .await;
+    assert_eq!(nowhere.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        nowhere.json()["error"],
+        "the nope effect isn't on the timeline"
+    );
+    let unknown = client
+        .post("/api/projects/nothing-here/effects/render", json!({}))
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    let cancelled = client
+        .post(
+            &format!("/api/projects/{id}/effects/cancel"),
+            json!({ "name": "nope" }),
+        )
+        .await;
+    assert_eq!(cancelled.json(), json!({ "cancelled": 0 }));
+
+    let started = client
+        .post(
+            &format!("/api/projects/{id}/effects/render"),
+            json!({ "name": "title-card" }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let started = started.json();
+    assert!(
+        started["started"] == json!(["title-card"])
+            || started["rendering"] == json!(["title-card"]),
+        "{started}"
+    );
+    let done = rendered(&client, &id, "title-card").await;
+    assert_eq!(done.id, media);
+    assert!(Path::new(&done.path).exists());
+    assert!(!done.stacked_alpha, "its background makes it opaque");
+    assert_eq!((done.width, done.height), (320, 180));
+    let probe = edit_engine::media::probe(Path::new(&done.path)).unwrap();
+    assert!((probe.duration - 1.0).abs() < 0.1, "{}", probe.duration);
+
+    // Rendered: the render is what's drawn, and a page may keep it.
+    let after = client
+        .get(&format!("/api/projects/{id}/frame/20?v=1"))
+        .await;
+    assert!(
+        near(middle(&after.bytes), [255, 0, 0]),
+        "{:?}",
+        middle(&after.bytes)
+    );
+    assert!(after.header("cache-control").is_some());
+    let again = client
+        .post(&format!("/api/projects/{id}/effects/render"), json!({}))
+        .await
+        .json();
+    assert_eq!(again["fresh"], json!(["title-card"]));
+    assert_eq!(again["started"], json!([]));
+
+    // The tools.
+    let looked = tool(
+        &client,
+        &id,
+        "look_at_effect",
+        json!({ "name": "title-card", "beside": { "media_id": "x" } }),
+    )
+    .await;
+    assert!(looked
+        .unwrap_err()
+        .contains("isn't on this Edit server yet"));
+    let versions = tool(
+        &client,
+        &id,
+        "effect_versions",
+        json!({ "name": "title-card" }),
+    )
+    .await;
+    assert!(versions.unwrap_err().contains("signed in"));
+    let sound = tool(&client, &id, "make_sound", json!({ "name": "boom" })).await;
+    assert!(sound.unwrap_err().contains("isn't on this Edit server yet"));
+    std::fs::write(dir.join("notes.txt"), "x".repeat(1500)).unwrap();
+    let kept = tool(
+        &client,
+        &id,
+        "remove_effect_files",
+        json!({ "name": "title-card", "paths": ["scene.json"] }),
+    )
+    .await;
+    assert!(kept.unwrap_err().contains("is the effect itself"));
+    let removed = tool(
+        &client,
+        &id,
+        "remove_effect_files",
+        json!({ "name": "title-card", "paths": ["./notes.txt"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        words(&removed),
+        "Taken out of effects/title-card/: notes.txt (2 KB). Look at it again if its page used one; save_to_library keeps it as its next version, without them."
+    );
+    assert!(!dir.join("notes.txt").exists());
+    assert!(tool(&client, &id, "add_effect", json!({}))
+        .await
+        .unwrap_err()
+        .contains("name is required"));
+    let picture = tool(
+        &client,
+        &id,
+        "effect_picture",
+        json!({ "name": "title-card", "media_id": media }),
+    )
+    .await;
+    assert!(picture.unwrap_err().contains("is an effect itself"));
+    assert_eq!(effect_tools::TOOLS.len(), 19);
+}
+
+/// A mock edit-webkit: the helper's protocol (JSON lines) with every frame a solid colour, and each op it was asked
+/// noted in `ops.log` beside it.
+const MOCK_WEBKIT: &str = r#"#!/usr/bin/env python3
+import base64, json, os, struct, sys, zlib
+width, height = int(sys.argv[1]), int(sys.argv[2])
+log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ops.log")
+def png(w, h, rgba):
+    raw = b"".join(b"\x00" + bytes(rgba) * w for _ in range(h))
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+def say(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    message = json.loads(line)
+    ask, op = message.get("id"), message.get("op")
+    with open(log, "a") as noted:
+        noted.write(op + "\n")
+    if op == "eval":
+        expression = message["expression"]
+        if expression == "1":
+            say({"id": ask, "value": 1})
+        elif "waiting()" in expression:
+            say({"id": ask, "value": {"quiet": 0, "unheard": 0, "errors": [], "done": {"duration": 1, "seek": True, "longest": 0}}})
+        elif "problems" in expression:
+            say({"id": ask, "value": {"problems": [], "errors": []}})
+        else:
+            say({"id": ask, "value": None})
+    elif op == "load":
+        say({"id": ask, "ok": True})
+        say({"event": "load"})
+    elif op == "frames":
+        for index in message["indexes"]:
+            data = png(width, height, (0, 200, 0, 255))
+            with open(os.path.join(message["dir"], "frame-%05d.png" % index), "wb") as out:
+                out.write(data)
+            say({"id": ask, "frame": index, "bytes": len(data), "alpha": False, "seek_ms": 1, "shot_ms": 1, "write_ms": 1})
+        say({"id": ask, "ok": True})
+    elif op == "shot":
+        say({"id": ask, "data": base64.b64encode(png(width, height, (0, 200, 0, 255))).decode()})
+    elif op == "alpha":
+        say({"id": ask, "alpha": False})
+    else:
+        say({"id": ask, "ok": True})
+"#;
+
+fn python() -> bool {
+    std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|done| done.status.success())
+}
+
+/// An effect's page rendered in WebKit: the helper draws its frames, FFmpeg makes the video, and it's placed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_is_rendered_in_webkit() {
+    if !python() || common::ffmpeg().is_none() {
+        eprintln!("skipped: no python3 or FFmpeg here");
+        return;
+    }
+    let home = Home::new();
+    let client = Client::open(&home);
+    let helper_dir = tempfile::tempdir().unwrap();
+    let helper = helper_dir.path().join("edit-webkit");
+    std::fs::write(&helper, MOCK_WEBKIT).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    client.app.effects.browsers.use_webkit(Some(helper.clone()));
+
+    let id = project(&client, "WebKit", 320, 180, false).await;
+    let dir = folder(&client, &id, "green-card");
+    std::fs::write(
+        dir.join("scene.html"),
+        "<!doctype html><body style=background:#0c0><script>window.duration = 1; window.seek = () => {};</script></body>",
+    )
+    .unwrap();
+    let media = added_unseen(&client, &id, "green-card", 1.0).await;
+    place(&client, &id, "green-card", &media, 30).await;
+    let started = client
+        .post(&format!("/api/projects/{id}/effects/render"), json!({}))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    assert_eq!(started.json()["started"], json!(["green-card"]));
+    let done = rendered(&client, &id, "green-card").await;
+    assert!(!done.stacked_alpha);
+    let ops = std::fs::read_to_string(helper_dir.path().join("ops.log")).unwrap();
+    assert!(ops.lines().any(|op| op == "load"), "{ops}");
+    assert!(ops.lines().any(|op| op == "frames"), "{ops}");
+    let frame = client.get(&format!("/api/projects/{id}/frame/10")).await;
+    assert!(
+        near(middle(&frame.bytes), [0, 200, 0]),
+        "{:?}",
+        middle(&frame.bytes)
+    );
+    // Nothing left of its frames beside the render.
+    let renders = home.path().join("uploads");
+    let leftovers: Vec<PathBuf> = walk(&renders)
+        .into_iter()
+        .filter(|path| path.to_string_lossy().contains(".frames"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        found.push(entry.path());
+        if entry.path().is_dir() {
+            found.extend(walk(&entry.path()));
+        }
+    }
+    found
+}
+
+/// Cancelling a project's renders with nothing under way says none, and a body that isn't JSON is no name.
+#[tokio::test]
+async fn cancel_takes_any_body() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = project(&client, "Cancel", 320, 180, false).await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/projects/{id}/effects/cancel"))
+        .header(header::HOST, HOST)
+        .header("x-edit-token", &client.token)
+        .body(Body::from("not json"))
+        .unwrap();
+    let answer = client.send(request).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    assert_eq!(answer.json(), json!({ "cancelled": 0 }));
+}
+
+/// A page looked at, added and rendered in Chrome (headless, over its DevTools pipe), from a server answering on a
+/// port of its own as Edit's does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_is_looked_at_added_and_rendered_in_chrome() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let server = edit_server::serve(home.config()).await.unwrap();
+    let app = Arc::clone(&server.app);
+    if !app.effects.browsers.has_chrome() {
+        eprintln!("skipped: no Chrome here");
+        return;
+    }
+    app.effects.browsers.use_webkit(None);
+    app.effects.browsers.allow_gpu(false);
+    let client = Client {
+        router: edit_server::http::router(Arc::clone(&app)),
+        token: app.api_token.clone().unwrap(),
+        app,
+    };
+    let id = project(&client, "Chrome", 320, 180, false).await;
+    let dir = folder(&client, &id, "red-card");
+    std::fs::write(
+        dir.join("scene.html"),
+        r##"<!doctype html><html><body style="margin:0;background:#c00"><script>
+window.duration = 2;
+window.ready = Promise.resolve();
+window.seek = (t) => { document.body.style.background = t < 1 ? "#cc0000" : "#0000cc"; };
+</script></body></html>"##,
+    )
+    .unwrap();
+
+    let looked = tool(
+        &client,
+        &id,
+        "look_at_effect",
+        json!({ "name": "red-card", "times": [0.5, 1.5] }),
+    )
+    .await
+    .unwrap();
+    let pictures = looked
+        .iter()
+        .filter(|content| matches!(content, Content::Image { data, .. } if !data.is_empty()))
+        .count();
+    assert_eq!(pictures, 2, "{}", words(&looked));
+    assert!(
+        words(&looked).contains("red-card: 2.00 s long."),
+        "{}",
+        words(&looked)
+    );
+    assert!(!words(&looked).contains("ERRORS"), "{}", words(&looked));
+    assert!(
+        !words(&looked).contains("BREAKS THE EFFECT CONTRACT"),
+        "{}",
+        words(&looked)
+    );
+
+    placed(&client, &id, "red-card", 60).await;
+    let started = client
+        .post(
+            &format!("/api/projects/{id}/effects/render"),
+            json!({ "name": "red-card" }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let done = rendered(&client, &id, "red-card").await;
+    assert!(!done.stacked_alpha, "its page paints every pixel");
+    let first = client.get(&format!("/api/projects/{id}/frame/10")).await;
+    assert!(
+        near(middle(&first.bytes), [204, 0, 0]),
+        "{:?}",
+        middle(&first.bytes)
+    );
+    let second = client.get(&format!("/api/projects/{id}/frame/50")).await;
+    assert!(
+        near(middle(&second.bytes), [0, 0, 204]),
+        "{:?}",
+        middle(&second.bytes)
+    );
+    // Its Chromes closed. Not `server.stop()`: the frame renderer stopped as the process ends crashes in NVIDIA's
+    // driver (as it does with no effect at all: serve, one frame, stop).
+    let app = Arc::clone(&client.app);
+    tokio::task::spawn_blocking(move || effects::stop(&app))
+        .await
+        .unwrap();
+    assert_eq!(client.app.effects.looks.count(), 0);
+    drop(server);
+}

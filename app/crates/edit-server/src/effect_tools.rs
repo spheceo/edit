@@ -1,0 +1,879 @@
+//! The agent's tools for coded effects (effect_tools.ts), ready for the MCP dispatcher (S6a) to register: each is a
+//! name and a handler taking `Call` (the app, the project, the arguments) to the tool's answer as `Content` (text,
+//! and pictures with their captions), or the error the agent is told. The agent writes an effect's code itself with
+//! its own file tools in the project's effects folder; these do what code can't from there: see the page drawn,
+//! bring a picture of the project's into its folder, put it among the project's media, and the library's versions.
+//!
+//! Each of the 19 is here by its name (`TOOLS`). Those that rest on what isn't on this server yet answer so in
+//! words (`not_here`), naming what they wait on:
+//! - `look_at_effect` beside a reference, zoomed or gridded (frame_compare.ts), and a long stretch read by the looker
+//!   (effect_looker.ts): stills and every-frame sheets are here;
+//! - the library's listing, use, save and putting away by a channel's places (`library`, `use_from_library`,
+//!   `save_to_library`, `archive_in_library`), skills and teaching (`read_skill`, `remember`, `draft_teaching`,
+//!   `teach_drafted`): channels' places, lanes and teaching (S6a);
+//! - `make_sound`, `effect_footage`, `effect_track`, `effect_beneath`: sound effects and an effect's inputs.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::agent_library as library;
+use crate::effects::{self, look, render};
+use crate::App;
+
+/// Part of a tool's answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    Text(String),
+    Image { data: Vec<u8>, mime: &'static str },
+}
+
+impl Content {
+    /// As MCP says it: `{type: "text", text}` or `{type: "image", data (base64), mimeType}`.
+    pub fn to_json(&self) -> Value {
+        use base64::Engine;
+        match self {
+            Self::Text(text) => serde_json::json!({ "type": "text", "text": text }),
+            Self::Image { data, mime } => serde_json::json!({
+                "type": "image",
+                "data": base64::engine::general_purpose::STANDARD.encode(data),
+                "mimeType": mime,
+            }),
+        }
+    }
+}
+
+/// A tool's answer as text.
+pub fn text(value: impl Into<String>) -> Vec<Content> {
+    vec![Content::Text(value.into())]
+}
+
+/// A picture and its caption.
+pub fn image(data: Vec<u8>, caption: impl Into<String>, mime: &'static str) -> Vec<Content> {
+    vec![Content::Image { data, mime }, Content::Text(caption.into())]
+}
+
+/// A call of one of these tools.
+pub struct Call {
+    pub app: Arc<App>,
+    pub project: String,
+    pub args: Value,
+}
+
+impl Call {
+    fn string(&self, name: &str) -> Option<&str> {
+        self.args.get(name).and_then(Value::as_str)
+    }
+
+    fn number(&self, name: &str) -> Option<f64> {
+        self.args
+            .get(name)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.args.get(name) == Some(&Value::Bool(true))
+    }
+
+    fn given(&self, name: &str) -> bool {
+        self.args.get(name).is_some_and(|value| !value.is_null())
+    }
+
+    /// The effect's name, which every effect tool needs.
+    fn named(&self) -> Result<String, String> {
+        match self.string("name") {
+            Some(name) if !name.is_empty() => Ok(name.to_owned()),
+            _ => Err("name is required: the effect's folder under effects/".to_owned()),
+        }
+    }
+
+    fn fps(&self) -> Result<f64, String> {
+        self.app
+            .store
+            .get(&self.project)
+            .map(|live| live.project.fps())
+            .ok_or_else(|| "no such project".to_owned())
+    }
+}
+
+/// What a tool answers.
+pub type Answer = Result<Vec<Content>, String>;
+type Handler = fn(Call) -> std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send>>;
+
+macro_rules! handler {
+    ($name:ident) => {
+        |call| Box::pin($name(call))
+    };
+}
+
+/// Every effect tool by name, in effect_tools.ts's order.
+pub const TOOLS: [(&str, Handler); 19] = [
+    ("effect_track", handler!(effect_track)),
+    ("effect_beneath", handler!(effect_beneath)),
+    ("effect_versions", handler!(effect_versions)),
+    ("restore_effect", handler!(restore_effect)),
+    ("library", handler!(library_tool)),
+    ("use_from_library", handler!(use_from_library)),
+    ("save_to_library", handler!(save_to_library)),
+    ("remove_effect_files", handler!(remove_effect_files)),
+    ("archive_in_library", handler!(archive_in_library)),
+    ("remember", handler!(remember)),
+    ("draft_teaching", handler!(draft_teaching)),
+    ("teach_drafted", handler!(teach_drafted)),
+    ("read_skill", handler!(read_skill)),
+    ("make_sound", handler!(make_sound)),
+    ("effect_footage", handler!(effect_footage)),
+    ("look_at_effect", handler!(look_at_effect)),
+    ("fetch_font", handler!(fetch_font)),
+    ("add_effect", handler!(add_effect)),
+    ("effect_picture", handler!(effect_picture)),
+];
+
+/// Calls tool `name`; None when it isn't one of these.
+pub async fn dispatch(name: &str, call: Call) -> Option<Answer> {
+    let (_, handler) = TOOLS.iter().find(|(tool, _)| *tool == name)?;
+    Some(handler(call).await)
+}
+
+fn fixed(value: f64, places: usize) -> String {
+    format!("{value:.places$}")
+}
+
+/// What a tool resting on what isn't on this server yet answers.
+fn not_here(tool: &str, waits_on: &str) -> Answer {
+    Err(format!(
+        "{tool} isn't on this Edit server yet ({waits_on}): say so to the person and go on without it."
+    ))
+}
+
+/// Work on files and browsers, off the async workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("it crashed ({error}); this is a bug in Edit"))?
+}
+
+// ── Looking ──
+
+/// The browser's words for a WebGL not started (effects.ts `NO_WEBGL`).
+const NO_WEBGL: &str = "(this computer's browser has no WebGL)";
+const NO_WEBGL_LINE: &str = "THIS COMPUTER'S BROWSER COULDN'T START WEBGL: nothing in the effect's code to fix, and no other look in its place. If you changed its code, put it back exactly as it was: the render Edit kept of that code then plays again, without being drawn. Leave its clips on the timeline as they are, report_problem, and say it's FAILED in your summary: Edit's to fix, and the change waits on it.";
+const STARVED_TILES_LINE: &str = "THE MAP'S 3D TILES WERE STARVED OR TIMED OUT (this computer or the connection was busy): this is NOT a black render and NOT a bug in the map's code. Do NOT remove the map from the timeline or rewrite it as a 2D graphic; leave it as it is and look again once other renders or heavy work finish.";
+
+fn no_webgl(said: &str) -> bool {
+    said.contains(NO_WEBGL)
+}
+
+fn starved_tiles(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    [
+        "tiles stopped coming",
+        "tiles didn't come",
+        "map's tiles failed",
+    ]
+    .iter()
+    .any(|words| lower.contains(words))
+}
+
+/// A look that failed because the browser couldn't start WebGL or a map's tiles were starved: never the code's.
+fn told_of_webgl(said: String) -> String {
+    if no_webgl(&said) {
+        return format!("{NO_WEBGL_LINE}\nWhat its page said: {said}");
+    }
+    if starved_tiles(&said) {
+        return format!("{STARVED_TILES_LINE}\nWhat its page said: {said}");
+    }
+    said
+}
+
+fn error_lines(errors: &[String]) -> Vec<String> {
+    let listed = |errors: &[&String]| {
+        errors
+            .iter()
+            .map(|error| format!("- {error}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let computer: Vec<&String> = errors.iter().filter(|error| no_webgl(error)).collect();
+    let tiles: Vec<&String> = errors
+        .iter()
+        .filter(|error| !no_webgl(error) && starved_tiles(error))
+        .collect();
+    let own: Vec<&String> = errors
+        .iter()
+        .filter(|error| !no_webgl(error) && !starved_tiles(error))
+        .collect();
+    let mut lines = Vec::new();
+    if !computer.is_empty() {
+        lines.push(format!(
+            "{NO_WEBGL_LINE}\nWhat its page said:\n{}",
+            listed(&computer)
+        ));
+    }
+    if !tiles.is_empty() {
+        lines.push(format!(
+            "{STARVED_TILES_LINE}\nWhat its page said:\n{}",
+            listed(&tiles)
+        ));
+    }
+    if !own.is_empty() {
+        lines.push(format!(
+            "ERRORS its page threw (fix these first):\n{}",
+            listed(&own)
+        ));
+    }
+    lines
+}
+
+/// Code running this long without a break while a page gets ready is said (ms).
+const UNBROKEN_MS: f64 = 2_000.0;
+
+fn ready_line(look: &look::Look) -> Option<String> {
+    let (ms, longest) = look.ready?;
+    (longest >= UNBROKEN_MS).then(|| format!(
+        "ITS CODE RAN {} s WITHOUT A BREAK getting ready ({} s in all). It may take as long as it needs, but the person's viewer loads the same page, where a long stretch can hold up Edit's window: do that work in slices of about 50 ms, with await new Promise((go) => setTimeout(go)) between them.",
+        fixed(longest / 1000.0, 1),
+        fixed(ms as f64 / 1000.0, 1)
+    ))
+}
+
+/// What a frame's cost means for playing it: the video's own frame time is what it's held to.
+fn cost_line(look: &look::Look, fps: f64) -> Option<String> {
+    let frame = 1000.0 / fps;
+    if look.stills.is_empty() {
+        return None;
+    }
+    if !look.measured {
+        return Some("What a frame costs to play wasn't measured: someone was watching a play on this computer meanwhile, which a look runs below. Look again to measure it.".to_owned());
+    }
+    let slow: Vec<&look::Still> = look
+        .stills
+        .iter()
+        .filter(|still| still.cost > frame + look.interval / 2.0)
+        .collect();
+    if slow.is_empty() {
+        let most = look
+            .stills
+            .iter()
+            .map(|still| still.cost)
+            .fold(0.0, f64::max);
+        return Some(format!(
+            "It plays live on this computer: a frame took {} ms at most to draw from the moments looked at, and the video's frames are {} ms apart.",
+            fixed(most, 0),
+            fixed(frame, 0)
+        ));
+    }
+    let moments: Vec<String> = slow
+        .iter()
+        .map(|still| {
+            format!(
+                "{} s ({} ms a frame, about {} a second)",
+                fixed(still.time, 2),
+                fixed(still.cost, 0),
+                fixed(1000.0 / still.cost, 0)
+            )
+        })
+        .collect();
+    Some(format!(
+        "ITS LIVE PREVIEW WILL STUTTER at {} on this computer: the video's frames are {} ms apart. The finished render still plays every frame; make those moments lighter so the viewer and effect checks stay responsive (whole-frame blurs and filters, big blurred shadows and thousands of things redrawn each frame are what cost).",
+        moments.join(", "),
+        fixed(frame, 0)
+    ))
+}
+
+/// Frames a look at a stretch shows, each one, at most (1.6 s at 30 fps); 16 to a sheet, 4 across.
+pub const EFFECT_FRAMES_MOST: usize = 48;
+const PER_SHEET: usize = 16;
+/// A frame's width on a sheet (px).
+const SHEET_FRAME: u32 = 480;
+
+async fn look_at_effect(call: Call) -> Answer {
+    let name = call.named()?;
+    if call.given("beside") || call.given("zoom") || call.flag("grid") {
+        return not_here(
+            "look_at_effect beside a reference, zoomed or with a grid",
+            "its side-by-side sheets",
+        );
+    }
+    let fps = call.fps()?;
+    if call.flag("every_frame") {
+        return look_at_stretch(&call, &name, fps).await;
+    }
+    let times: Option<Vec<f64>> = match call.args.get("times") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(given)) => {
+            let times: Vec<f64> = given
+                .iter()
+                .filter_map(Value::as_f64)
+                .filter(|time| time.is_finite() && *time >= 0.0)
+                .collect();
+            if times.len() != given.len() {
+                return Err("times is a list of seconds into the effect, each 0 or more".to_owned());
+            }
+            if times.len() > 8 {
+                return Err("times: at most 8 moments a look".to_owned());
+            }
+            Some(times)
+        }
+        Some(_) => {
+            return Err("times is a list of seconds into the effect, each 0 or more".to_owned())
+        }
+    };
+    let full = call.string("detail") == Some("full");
+    let looked = {
+        let (app, project, name) = (Arc::clone(&call.app), call.project.clone(), name.clone());
+        blocking(move || {
+            look::look(
+                &app,
+                &project,
+                &name,
+                times.as_deref(),
+                if full { 0 } else { 960 },
+                true,
+            )
+            .map_err(told_of_webgl)
+        })
+        .await?
+    };
+    let mut out = Vec::new();
+    for still in &looked.stills {
+        out.extend(image(
+            still.picture.clone(),
+            format!(
+                "{name} at {} s{}",
+                fixed(still.time, 2),
+                if full { ", at full size" } else { "" }
+            ),
+            still.mime,
+        ));
+    }
+    let mut lines = vec![format!(
+        "{name}: {}.",
+        if looked.duration > 0.0 {
+            format!("{} s long", fixed(looked.duration, 2))
+        } else {
+            "no length (window.duration)".to_owned()
+        }
+    )];
+    if looked.stills.iter().any(|still| still.see_through) {
+        lines.push("See-through where the checkerboard shows: there it plays over whatever is beneath it on the timeline. Paint a background if it should fill the frame.".to_owned());
+    }
+    lines.extend(error_lines(&looked.errors));
+    lines.extend(ready_line(&looked));
+    if !looked.problems.is_empty() {
+        lines.push(format!(
+            "BREAKS THE EFFECT CONTRACT:\n{}",
+            looked
+                .problems
+                .iter()
+                .map(|problem| format!("- {problem}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    lines.extend(cost_line(&looked, fps));
+    let (app, project) = (Arc::clone(&call.app), call.project.clone());
+    if let Some(line) = blocking(move || Ok(render::render_line(&app, &project, &name))).await? {
+        lines.push(line);
+    }
+    out.extend(text(lines.join("\n")));
+    Ok(out)
+}
+
+/// Every frame of a stretch, drawn by the page and tiled into sheets four across with FFmpeg.
+async fn look_at_stretch(call: &Call, name: &str, fps: f64) -> Answer {
+    let start = call
+        .number("start")
+        .filter(|start| *start >= 0.0)
+        .unwrap_or(0.0);
+    let end = call
+        .number("end")
+        .filter(|end| *end > start)
+        .unwrap_or(start + 1.0);
+    let first = (start * fps).round() as u64;
+    let last = first.max(((end * fps).round() as u64).saturating_sub(1));
+    let count = usize::try_from(last - first + 1)
+        .unwrap_or(EFFECT_FRAMES_MOST)
+        .min(EFFECT_FRAMES_MOST);
+    let times: Vec<f64> = (0..count)
+        .map(|index| (first + index as u64) as f64 / fps)
+        .collect();
+    let (app, project, effect) = (Arc::clone(&call.app), call.project.clone(), name.to_owned());
+    let sheets = blocking(move || {
+        let looked = look::look(&app, &project, &effect, Some(&times), SHEET_FRAME, false)
+            .map_err(told_of_webgl)?;
+        let dir = effects::Scratch::new(&app.store.cache_dir(), "effect-frames-")
+            .map_err(|error| error.to_string())?;
+        let mut sheets = Vec::new();
+        for (sheet, part) in looked.stills.chunks(PER_SHEET).enumerate() {
+            for (index, still) in part.iter().enumerate() {
+                std::fs::write(dir.path().join(format!("f{index:03}.jpg")), &still.picture)
+                    .map_err(|error| error.to_string())?;
+            }
+            let out = dir.path().join(format!("sheet-{sheet}.jpg"));
+            tile(dir.path(), part.len(), &out)?;
+            let from = first + (sheet * PER_SHEET) as u64;
+            let to = from + part.len() as u64 - 1;
+            sheets.push((
+                std::fs::read(&out).map_err(|error| error.to_string())?,
+                format!(
+                    "{effect}: every frame, {from}–{to} ({}–{} s), left-to-right then down",
+                    fixed(from as f64 / fps, 2),
+                    fixed(to as f64 / fps, 2)
+                ),
+            ));
+            for index in 0..part.len() {
+                let _ = std::fs::remove_file(dir.path().join(format!("f{index:03}.jpg")));
+            }
+        }
+        Ok((sheets, looked))
+    })
+    .await?;
+    let (sheets, looked) = sheets;
+    let mut out = Vec::new();
+    for (data, caption) in sheets {
+        out.extend(image(data, caption, "image/jpeg"));
+    }
+    let mut lines = error_lines(&looked.errors);
+    lines.extend(ready_line(&looked));
+    if !looked.problems.is_empty() {
+        lines.push(format!(
+            "BREAKS THE EFFECT CONTRACT:\n{}",
+            looked
+                .problems
+                .iter()
+                .map(|problem| format!("- {problem}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !lines.is_empty() {
+        out.extend(text(lines.join("\n")));
+    }
+    Ok(out)
+}
+
+/// `count` numbered JPEGs in `dir` (f000.jpg…) tiled four across into `out`.
+fn tile(dir: &Path, count: usize, out: &Path) -> Result<(), String> {
+    let rows = count.div_ceil(4).max(1);
+    let argv: Vec<String> = [
+        crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-framerate".into(),
+        "1".into(),
+        "-i".into(),
+        dir.join("f%03d.jpg").to_string_lossy().into_owned(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        format!("tile=4x{rows}:padding=4"),
+        "-q:v".into(),
+        "3".into(),
+        out.to_string_lossy().into_owned(),
+    ]
+    .into();
+    let done = crate::process::run(&argv, Duration::from_secs(120))
+        .map_err(|error| format!("ffmpeg: {error}"))?;
+    if !done.status.success() {
+        return Err(format!(
+            "ffmpeg: {}",
+            crate::process::last_line(&done.stderr_text(), "it stopped")
+        ));
+    }
+    Ok(())
+}
+
+// ── Making ──
+
+async fn fetch_font(call: Call) -> Answer {
+    let family = call
+        .string("family")
+        .map(str::trim)
+        .filter(|family| !family.is_empty())
+        .ok_or("family is required: its name on Google Fonts (\"Reenie Beanie\", \"Caveat\")")?;
+    let weights: Vec<u32> = call
+        .args
+        .get("weights")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|weight| u32::try_from(weight).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let font =
+        effects::fonts::fetch_google(&call.app.store, &call.project, family, &weights).await?;
+    let faces: Vec<String> = font
+        .faces
+        .iter()
+        .map(|face| {
+            format!(
+                "{}{}",
+                face.weight,
+                if face.style == "italic" {
+                    " italic"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+    Ok(text(format!(
+        "\"{family}\" ({faces}) is this project's ({slug}): use it in any effect by that name, as font-family \"{family}\" (await document.fonts.load in ready). {source}. Compare it with the reference (look_at_effect beside, zoomed) before settling on it; save_to_library kind font name {slug} keeps it for every agent when the person says to.",
+        family = font.family,
+        faces = faces.join(", "),
+        slug = font.slug,
+        source = font.source,
+    )))
+}
+
+async fn add_effect(call: Call) -> Answer {
+    let name = call.named()?;
+    let fps = call.fps()?;
+    let (media, duration) = look::add(&call.app, &call.project, &name).await?;
+    let frames = ((duration * fps - 1e-6).ceil()).max(1.0);
+    Ok(text(format!(
+        "{name} is media {media}: {} s ({frames} frames). Place it like a video (add_clip or apply_edit_plan with media {media}); the viewer plays its page live wherever its clip is, and a change to its code shows there at once. Edit's frames (render_frame, contact_sheet) show it at once too, drawn live from its code until its render lands.",
+        fixed(duration, 2)
+    )))
+}
+
+/// A file's stem as effects.ts names a picture handed to an effect: lower-case words and hyphens, at most 40.
+fn stem_of(given: &str) -> String {
+    let without = match given.rsplit_once('.') {
+        Some((stem, extension))
+            if !extension.is_empty()
+                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
+        {
+            stem
+        }
+        _ => given,
+    };
+    let mut stem = String::new();
+    for char in without.to_lowercase().chars() {
+        if char.is_ascii_lowercase() || char.is_ascii_digit() {
+            stem.push(char);
+        } else if !stem.ends_with('-') {
+            stem.push('-');
+        }
+    }
+    let stem: String = stem.trim_matches('-').chars().take(40).collect();
+    if stem.is_empty() {
+        "picture".to_owned()
+    } else {
+        stem
+    }
+}
+
+async fn effect_picture(call: Call) -> Answer {
+    let name = call.named()?;
+    let media_id = call
+        .string("media_id")
+        .ok_or("media_id is required")?
+        .to_owned();
+    let time = call.number("time");
+    let as_name = call
+        .string("as")
+        .filter(|given| !given.is_empty())
+        .map(str::to_owned);
+    let (app, project) = (Arc::clone(&call.app), call.project.clone());
+    let effect = name.clone();
+    let (file, width, height) = blocking(move || {
+        let live = app.store.get(&project).ok_or("no such project")?;
+        let media = live
+            .project
+            .media
+            .iter()
+            .find(|one| one.id == media_id)
+            .ok_or_else(|| format!("no media {media_id}"))?;
+        if media.kind == edit_core::MediaKind::Audio {
+            return Err(format!("{media_id} is a sound: an effect takes pictures"));
+        }
+        if media.effect.is_some() {
+            return Err(format!("{media_id} is an effect itself"));
+        }
+        let dir = effects::folder(&app.store, &project, &effect)?;
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let stem = stem_of(as_name.as_deref().unwrap_or(&media.name));
+        if media.kind == edit_core::MediaKind::Image {
+            let extension = Path::new(&media.path).extension().map_or_else(
+                || "png".to_owned(),
+                |extension| extension.to_string_lossy().to_lowercase(),
+            );
+            let file = format!("{stem}.{extension}");
+            std::fs::copy(&media.path, dir.join(&file)).map_err(|error| error.to_string())?;
+            return Ok((file, media.width, media.height));
+        }
+        let Some(time) = time.filter(|time| *time >= 0.0 && *time <= media.duration) else {
+            return Err(format!(
+                "{media_id} is a video: give the second of the frame to take (0 to {})",
+                fixed(media.duration, 2)
+            ));
+        };
+        let file = format!("{stem}.png");
+        let argv: Vec<String> = vec![
+            crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
+            "-v".into(),
+            "error".into(),
+            "-y".into(),
+            "-ss".into(),
+            format!("{time:.3}"),
+            "-i".into(),
+            media.path.clone(),
+            "-frames:v".into(),
+            "1".into(),
+            dir.join(&file).to_string_lossy().into_owned(),
+        ];
+        let done = crate::process::run(&argv, Duration::from_secs(120))
+            .map_err(|error| format!("ffmpeg: {error}"))?;
+        if !done.status.success() {
+            return Err(format!(
+                "its frame couldn't be taken: {}",
+                crate::process::last_line(&done.stderr_text(), "ffmpeg stopped")
+            ));
+        }
+        Ok((file, media.width, media.height))
+    })
+    .await?;
+    Ok(text(format!(
+        "effects/{name}/{file} ({width}x{height}): load it in the page as \"{file}\"."
+    )))
+}
+
+/// effect_kept.ts `sizeText`.
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        let places = if bytes >= 10_000_000 { 0 } else { 1 };
+        format!("{} MB", fixed(bytes as f64 / 1_000_000.0, places))
+    } else {
+        format!("{} KB", ((bytes as f64 / 1000.0).round() as u64).max(1))
+    }
+}
+
+async fn remove_effect_files(call: Call) -> Answer {
+    let name = call.named()?;
+    let paths: Vec<String> = match call.args.get("paths").and_then(Value::as_array) {
+        Some(given) if !given.is_empty() && given.iter().all(Value::is_string) => given
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => return Err(
+            "paths is a list of the effect's files to take out, by their paths inside its folder"
+                .to_owned(),
+        ),
+    };
+    let (app, project) = (Arc::clone(&call.app), call.project.clone());
+    let effect = name.clone();
+    let gone = blocking(move || {
+        let dir = effects::folder(&app.store, &project, &effect)?;
+        if !dir.is_dir() {
+            return Err(format!("there's no effect {effect} in this project (effects/{effect}/)"));
+        }
+        let all: Vec<String> = effects::files_in(&dir).map_err(|error| error.to_string())?.into_iter().map(|file| file.0).collect();
+        let normal = |path: &str| path.trim_start_matches("./").to_owned();
+        for one in &paths {
+            let path = normal(one);
+            if path == effects::ENTRY || path == effects::FAST_ENTRY {
+                return Err(format!("{path} is the effect itself: it stays (archive_in_library puts a kept one away)"));
+            }
+            if !all.contains(&path) {
+                return Err(format!("there's no {one} in the effect's folder: nothing was taken out"));
+            }
+        }
+        let mut gone = Vec::new();
+        for one in &paths {
+            let path = normal(one);
+            let size = std::fs::metadata(dir.join(&path)).map(|meta| meta.len()).unwrap_or(0);
+            std::fs::remove_file(dir.join(&path)).map_err(|error| error.to_string())?;
+            gone.push(format!("{path} ({})", size_text(size)));
+        }
+        Ok(gone)
+    })
+    .await?;
+    Ok(text(format!(
+        "Taken out of effects/{name}/: {}. Look at it again if its page used one; save_to_library keeps it as its next version, without them.",
+        gone.join(", ")
+    )))
+}
+
+// ── The library's versions of an effect ──
+
+fn cloud_on(app: &App) -> Result<(), String> {
+    if library::enabled(app) {
+        Ok(())
+    } else {
+        Err("The library needs this computer signed in to Edit: nothing is kept or shared signed out".to_owned())
+    }
+}
+
+/// A time as effect_tools.ts says it: "2026-12-14 15:30" (UTC).
+fn when(at_ms: f64) -> String {
+    let seconds = (at_ms / 1000.0).floor() as i64;
+    let days = seconds.div_euclid(86_400);
+    let of_day = seconds.rem_euclid(86_400);
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        of_day / 3600,
+        (of_day % 3600) / 60
+    )
+}
+
+async fn effect_versions(call: Call) -> Answer {
+    let name = call.named()?;
+    cloud_on(&call.app)?;
+    let key = library::effect_key(&call.project, &name);
+    let listed = library::versions(&call.app, &key, false).await?;
+    if listed.is_empty() {
+        return Ok(text(format!("{name} has no versions in Edit's library yet: one is kept each time its code settles and renders.")));
+    }
+    let current = library::version(&call.app, &key, None)
+        .await?
+        .map(|found| found.item.current);
+    Ok(text(
+        listed
+            .iter()
+            .map(|one| {
+                format!(
+                    "- version {}{}: {}, {}{}{}, {} files",
+                    one.n,
+                    if Some(one.n) == current {
+                        " (in use)"
+                    } else {
+                        ""
+                    },
+                    when(one.at),
+                    library::who_is(one.by.as_ref()),
+                    one.reason
+                        .as_deref()
+                        .filter(|reason| !reason.is_empty())
+                        .map(|reason| format!(", {reason}"))
+                        .unwrap_or_default(),
+                    one.from
+                        .as_ref()
+                        .map(|from| format!(", from {} version {}", from.key, from.n))
+                        .unwrap_or_default(),
+                    one.files.as_ref().map_or(0, Vec::len),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ))
+}
+
+async fn restore_effect(call: Call) -> Answer {
+    let name = call.named()?;
+    cloud_on(&call.app)?;
+    let n = call
+        .args
+        .get("version")
+        .and_then(Value::as_u64)
+        .filter(|n| *n >= 1)
+        .ok_or("version is required: a version's number (effect_versions lists them)")?;
+    let key = library::effect_key(&call.project, &name);
+    let dir = effects::folder(&call.app.store, &call.project, &name)?;
+    let restored = library::fetch_into(&call.app, &key, Some(n), &dir)
+        .await?
+        .ok_or_else(|| format!("{name} has no version {n}"))?;
+    library::set_current(&call.app, &key, n).await?;
+    Ok(text(format!(
+        "{name} is version {n} again ({}{}): the viewer plays it now and it renders by itself. The newer versions are kept; effect_versions lists them.",
+        when(restored.at),
+        restored.reason.as_deref().filter(|reason| !reason.is_empty()).map(|reason| format!(", {reason}")).unwrap_or_default()
+    )))
+}
+
+// ── Not on this server yet ──
+
+const PLACES: &str =
+    "it reads a channel's places, lanes and teaching, which come with the agent's tools (S6a)";
+const INPUTS: &str = "an effect's inputs and sound effects come with the agent's tools (S6a)";
+
+async fn library_tool(_: Call) -> Answer {
+    not_here("library", PLACES)
+}
+
+async fn use_from_library(_: Call) -> Answer {
+    not_here("use_from_library", PLACES)
+}
+
+async fn save_to_library(_: Call) -> Answer {
+    not_here("save_to_library", PLACES)
+}
+
+async fn archive_in_library(_: Call) -> Answer {
+    not_here("archive_in_library", PLACES)
+}
+
+async fn remember(_: Call) -> Answer {
+    not_here("remember", PLACES)
+}
+
+async fn draft_teaching(_: Call) -> Answer {
+    not_here("draft_teaching", PLACES)
+}
+
+async fn teach_drafted(_: Call) -> Answer {
+    not_here("teach_drafted", PLACES)
+}
+
+async fn read_skill(_: Call) -> Answer {
+    not_here("read_skill", PLACES)
+}
+
+async fn make_sound(_: Call) -> Answer {
+    not_here("make_sound", INPUTS)
+}
+
+async fn effect_footage(_: Call) -> Answer {
+    not_here("effect_footage", INPUTS)
+}
+
+async fn effect_track(_: Call) -> Answer {
+    not_here("effect_track", INPUTS)
+}
+
+async fn effect_beneath(_: Call) -> Answer {
+    not_here("effect_beneath", INPUTS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_are_effect_tools_ts() {
+        assert_eq!(stem_of("Bodycam Still 2.JPG"), "bodycam-still-2");
+        assert_eq!(stem_of("---.png"), "picture");
+        assert_eq!(size_text(1_500), "2 KB");
+        assert_eq!(size_text(2_345_678), "2.3 MB");
+        assert_eq!(size_text(23_456_789), "23 MB");
+        assert_eq!(when(1_797_262_255_000.0), "2026-12-14 15:30");
+        assert_eq!(TOOLS.len(), 19);
+        assert!(starved_tiles("the map's tiles failed to load"));
+        assert!(told_of_webgl(format!("x {NO_WEBGL}")).starts_with("THIS COMPUTER'S"));
+    }
+}

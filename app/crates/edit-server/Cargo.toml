@@ -34,6 +34,13 @@ regex = "1"
 # Slice 4: the accounts site, the relay and R2 (rustls, the platform's roots); Chrome's cookie names (read-only).
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+# Slice 6c: each project's effects folder watched (inotify, FSEvents), Chrome's screenshots (base64), the headless
+# shell's download checked against Google's MD5.
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+base64 = "0.22"
+md-5 = "0.10"
+# Slice 6c: an effect's frames and stills read (their alpha, their size) as Chrome and WebKit write them.
+png = "0.18"
 
 [dev-dependencies]
 tempfile = "3"

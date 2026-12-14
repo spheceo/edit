@@ -3,8 +3,11 @@
 //! page and the `edit` command can't tell which server they're talking to.
 
 pub mod host;
+pub mod host_ops;
+pub mod local;
 pub mod logs;
 pub mod projects;
+pub mod shell;
 pub mod streams;
 pub mod waits;
 
@@ -25,6 +28,9 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(streams::routes())
         .merge(logs::routes())
         .merge(waits::routes())
+        .merge(shell::routes())
+        .merge(host_ops::routes())
+        .merge(local::routes())
 }
 
 /// Runs file and CPU work off the async workers; a panic in it answers 500.

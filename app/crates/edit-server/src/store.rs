@@ -205,6 +205,11 @@ impl Store {
         )
     }
 
+    /// The project if it's loaded already (never reads a file).
+    pub fn cached(&self, id: &str) -> Option<Live> {
+        self.projects.lock().get(id).cloned()
+    }
+
     /// The project as saved now, loaded from its file the first time.
     pub fn get(&self, id: &str) -> Option<Live> {
         if !valid_id(id) {
@@ -541,7 +546,14 @@ impl Store {
         id.clone_into(&mut project.id);
         // Whether it's a test project, and shown, is the server's: a whole project's save can't change it.
         keep_test_mark(&current.project, &mut project);
+        // The house rules (house_rules.rs); a reserved name is read before Edit lays its own, and said after a bad save's own problem.
+        let reserved =
+            crate::house_rules::reserved_refusal(Some(&current.project), &project, origin);
+        crate::house_rules::enforce(Some(&current.project), &mut project, &self.cache_dir());
         project.validate().map_err(UpdateError::Invalid)?;
+        if let Some(reserved) = reserved {
+            return Err(UpdateError::Refused(reserved));
+        }
         self.commit_locked(id, &current, project, origin)
     }
 
@@ -563,6 +575,12 @@ impl Store {
         let mut project = (*current.project).clone();
         let value = edit(&mut project)?;
         id.clone_into(&mut project.id);
+        if let Some(reserved) =
+            crate::house_rules::reserved_refusal(Some(&current.project), &project, origin)
+        {
+            return Err(reserved);
+        }
+        crate::house_rules::enforce(Some(&current.project), &mut project, &self.cache_dir());
         project.validate()?;
         match self.commit_locked(id, &current, project, origin) {
             Ok(live) => Ok((live, value)),

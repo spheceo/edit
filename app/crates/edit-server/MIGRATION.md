@@ -83,7 +83,7 @@ Each test is ported from `apps/server/test/` where the Bun suite covers the same
 
 Each slice says what comes over. `apps/server/src/` file names are given so a delegate can read the source directly.
 
-### S2 — Platform (everything else stands on it)
+### S2 — Platform (done: S2a + S2b)
 
 **Jobs**
 - `jobs.ts` runner: 30 s beat, `cutShortUnowned`, `still()` at 15 min, wake on due, `held-work.json`, `restart.json`, `endedListeners`.

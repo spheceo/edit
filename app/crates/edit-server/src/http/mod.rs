@@ -6,6 +6,7 @@
 pub mod assets;
 pub mod body;
 pub mod error;
+pub mod files;
 pub mod host;
 
 use std::any::Any;
@@ -85,6 +86,10 @@ fn panicked(payload: Box<dyn Any + Send + 'static>) -> Response {
 /// Every route, the UI behind them, and the guard in front.
 pub fn router(app: Arc<App>) -> Router {
     crate::routes::routes()
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&app),
+            crate::folder_access::before_route,
+        ))
         .fallback(assets::fallback)
         .layer(CompressionLayer::new().compress_when(Compressible.and(SizeAbove::new(SMALLEST))))
         .layer(CatchPanicLayer::custom(panicked))

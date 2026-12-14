@@ -25,6 +25,7 @@
 // A JSC context of this program's own stalls WebKit's answers to script calls, so commands are read by a small JSON
 // reader here.
 
+#define _GNU_SOURCE
 #include <cairo.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -330,6 +331,9 @@ static gpointer stream_writer(gpointer data) {
         fd = open(f->fifo, O_WRONLY);
       } while (fd < 0 && errno == EINTR);
       if (fd < 0) open_err = g_strdup(g_strerror(errno));
+#ifdef F_SETPIPE_SZ
+      else (void)fcntl(fd, F_SETPIPE_SZ, 1024 * 1024);
+#endif
     }
     if (open_err != NULL) {
       w->error = g_strdup_printf("raw pipe open failed: %s", open_err);

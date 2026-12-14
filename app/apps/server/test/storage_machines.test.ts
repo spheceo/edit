@@ -295,6 +295,20 @@ test("on the team's machines: the pages an effect's render draws in, by cores an
   console.log(lines.join("\n"));
 });
 
+test("on the team's machines: extra software-only effect render slots beside the GPU slot", async () => {
+  const effects = await import("../src/effects.ts");
+  const cores: Record<string, number> = { "kenobi (the test M1)": 8, "Sphe's M4 Air": 10, "JJ's MacBook Pro (M4 Pro)": 12, "mandalorian (Linux)": 32 };
+  const lines: string[] = [];
+  for (const machine of MEMORY) {
+    const slots = effects.softwareRenderSlots({ cores: cores[machine.who]!, totalBytes: machine.total });
+    if (machine.who.includes("mandalorian")) expect(slots).toBe(2);
+    else if (machine.who.includes("M4 Pro")) expect(slots).toBe(1);
+    else expect(slots).toBe(0);
+    lines.push(`${machine.who} (${machine.total / GiB} GB, ${cores[machine.who]} cores): ${slots} extra software render slot${slots === 1 ? "" : "s"}`);
+  }
+  console.log(lines.join("\n"));
+});
+
 test("on the team's Macs: whether a clean goes or is refused as it starts, how long its chunks stay, and how long --wait waits out a restart", async () => {
   const { cleanNeed, cleanRefusal } = await import("../src/clean.ts");
   const { CLEAN_CHUNKS_KEEP_MS } = await import("../src/cache_cleanup.ts");

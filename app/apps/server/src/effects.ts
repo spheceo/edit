@@ -2197,7 +2197,22 @@ export function webkitDraws(dir: string, map: boolean): boolean {
   if (map) return false;
   if (process.platform !== "linux") return true;
   try {
-    return !fs.readdirSync(dir, { recursive: true, encoding: "utf8" }).some((name) => FOOTAGE.test(name));
+    const entries = fs.readdirSync(dir, { recursive: true, encoding: "utf8" });
+    const videos = entries.filter((name) => FOOTAGE.test(name));
+    if (videos.length === 0) return true;
+    // Ignore leftover/reference clips (e.g. ref.mp4 or call.mp4 used only to build call.wave.js) that the effect's code never references.
+    const codeFiles = entries.filter((name) => /\.(?:html?|m?js)$/iu.test(name));
+    if (codeFiles.length === 0) return false;
+    let combined = "";
+    for (const file of codeFiles) {
+      const full = join(dir, file);
+      if (fs.statSync(full).size <= 2 * 2 ** 20) combined += "\n" + fs.readFileSync(full, "utf8");
+    }
+    return !videos.some((video) => {
+      const norm = video.replaceAll("\\", "/");
+      const base = norm.split("/").pop() ?? norm;
+      return combined.includes(norm) || combined.includes(base);
+    });
   } catch {
     return false;
   }
@@ -2674,6 +2689,7 @@ const untold = new Map<string, string>();
 const settling = new Map<string, ReturnType<typeof setTimeout>>();
 /** Extra software-only render slots this machine can afford beside the GPU-capable one: multi-core and 16 GB or more. */
 export function softwareRenderSlots(machine: { cores: number; totalBytes: number } = { cores: os.cpus().length, totalBytes: os.totalmem() }): number {
+  if (machine.cores >= 24 && machine.totalBytes >= 32 * 2 ** 30) return 2;
   return machine.cores >= 12 && machine.totalBytes >= 16 * 2 ** 30 ? 1 : 0;
 }
 
@@ -4103,7 +4119,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
         const input = ["-framerate", rate, "-start_number", String(first), "-i", join(frames, "frame-%05d.png")];
         const limit = ["-frames:v", String(end - first)];
         try {
-          if (!stacked && (await seeThrough(input, limit))) {
+          if (!stacked && !map && pngsHaveAlphaChannel(frames, first, end) && (await seeThrough(input, limit))) {
             stacked = true;
             writeAtomic(statePath, JSON.stringify({ stacked: true, software }));
             for (let m = 0; m < count; m++) {
@@ -4560,12 +4576,13 @@ function encodeArgs(frame: { width: number; height: number; fps: number }, stack
   const shrink = Math.min(1, 4096 / (frame.height * 2));
   const gop = ["-g", String(Math.max(1, Math.round(frame.fps / 2))), "-bf", "0"];
   const encode = hardware === null ? ["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-maxrate", String(rate), "-bufsize", String(rate * 2)] : [...hardware, "-b:v", String(rate), "-maxrate", String(rate), "-bufsize", String(rate * 2)];
+  const shrinkScale = shrink < 1 ? `,scale=${even(frame.width * shrink)}:${even(frame.height * 2 * shrink)}` : "";
   const picture = stacked
     ? [
         "-filter_complex",
         premultipliedBgra
-          ? `[0:v]split[c][m];[c]format=rgb24[p];[m]alphaextract,format=rgb24[a];[p][a]vstack=inputs=2${shrink < 1 ? `,scale=${even(frame.width * shrink)}:${even(frame.height * 2 * shrink)}` : ""},${TO_VIDEO}`
-          : `[0:v]format=rgba,split[c][m];[c]premultiply=inplace=1,format=rgb24[p];[m]alphaextract,format=rgb24[a];[p][a]vstack=inputs=2${shrink < 1 ? `,scale=${even(frame.width * shrink)}:${even(frame.height * 2 * shrink)}` : ""},${TO_VIDEO}`,
+          ? `[0:v]split[c][m];[c]${TO_VIDEO}[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2${shrinkScale}`
+          : `[0:v]format=rgba,split[c][m];[c]premultiply=inplace=1,${TO_VIDEO}[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2${shrinkScale}`,
       ]
     : ["-vf", TO_VIDEO];
   return [...picture, ...encode, ...gop, ...VIDEO_TAGS];
@@ -4592,6 +4609,26 @@ const VIDEO_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color
 /** Even, as H.264's 4:2:0 wants a size. */
 function even(value: number): number {
   return Math.max(2, Math.round(value / 2) * 2);
+}
+
+/** Fast PNG IHDR color-type check: skips the extra FFmpeg `seeThrough` pass when no PNG in `[first, end)` carries an alpha channel. */
+function pngsHaveAlphaChannel(dir: string, first: number, end: number): boolean {
+  const header = Buffer.allocUnsafe(26);
+  for (let index = first; index < end; index++) {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(join(dir, frameName(index)), "r");
+      const n = fs.readSync(fd, header, 0, 26, 0);
+      // PNG signature (8) + IHDR length/type (8) + width/height (8) + bitDepth (1) + colorType (1) at offset 25.
+      // Color types 3 (palette/tRNS), 4 (gray+alpha), 6 (RGBA) can carry transparency; 0 (gray) and 2 (RGB) cannot.
+      if (n < 26 || header[25] !== 2) return true;
+    } catch {
+      return true;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+  return false;
 }
 
 /** Whether any of the frames (`input`: FFmpeg's arguments for them, `limit` how many) has a pixel less than opaque. */

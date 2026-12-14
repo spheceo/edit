@@ -630,9 +630,8 @@ export declare function subjectCutout(input: string, output: string, point?: Arr
 
 /**
  * The laid-out size [width, height] of `text` in Geist (or `family`) at `px`,
- * as the renderer lays it out (the desktop profile's Notepad lines);
- * `tracking`, `max_width` and `family` as a text clip's style has them (a
- * translation's words).
+ * as the renderer lays it out; `tracking`, `max_width` and `family` as a text
+ * clip's style has them (used for measuring translated captions/titles).
  */
 export declare function textBlock(text: string, px: number, weight: number, lineHeight: number, tracking?: number | undefined | null, maxWidth?: number | undefined | null, family?: string | undefined | null): [number, number]
 

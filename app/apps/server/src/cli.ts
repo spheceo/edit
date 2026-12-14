@@ -479,7 +479,7 @@ export async function main(args: string[]): Promise<void> {
         }
         if (parsed.get("model") !== undefined) turn.model = parsed.get("model");
         if (parsed.get("effort") !== undefined) turn.effort = parsed.get("effort");
-        const res = await api<Record<string, unknown>>("POST", `/api/projects/${encodeURIComponent(found.id)}/agent/send`, turn);
+        const res = await api<Record<string, unknown>>("POST", `/api/projects/${encodeURIComponent(found.id)}/agent`, turn);
         if (parsed.json) console.log(JSON.stringify(res, null, 2));
         else console.log(`Started agent turn on ${found.name} (${found.shortId}).`);
         if (parsed.has("wait")) await (await import("./cli_wait.ts")).run(["agent", found.id]);

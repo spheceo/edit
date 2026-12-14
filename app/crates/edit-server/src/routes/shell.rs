@@ -11,7 +11,6 @@
 //!   GET  /api/memory                 {low: false} or {low: true, critical, app}
 //!   GET  /api/memory/record          the memory record: now, peak, snapshot, isolation, estimates
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,47 +79,11 @@ fn runs(argv: &[&str]) -> bool {
     crate::process::run(&argv, CHECK_TIME).is_ok_and(|output| output.status.success())
 }
 
-/// The user's `claude`: on PATH or where its installers put it (claude.ts `findClaude`).
-fn find_claude() -> Option<String> {
-    let home = crate::files::user_home();
-    let candidates: Vec<PathBuf> = [
-        crate::process::which("claude"),
-        Some(home.join(".local/bin/claude")),
-        Some(home.join(".claude/local/claude")),
-        Some(PathBuf::from("/opt/homebrew/bin/claude")),
-        Some(PathBuf::from("/usr/local/bin/claude")),
-        Some(home.join(".npm-global/bin/claude")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    candidates
-        .into_iter()
-        .filter(|path| path.is_file())
-        .map(|path| path.to_string_lossy().into_owned())
-        .find(|path| runs(&[path, "--version"]))
-}
-
-/// Claude Code: installed, and signed in (`claude auth status`'s `loggedIn`). (ready, logged out)
-fn claude_state() -> (bool, bool) {
-    let Some(binary) = find_claude() else {
-        return (false, false);
-    };
-    let argv = vec![binary, "auth".to_owned(), "status".to_owned()];
-    let said: Value = crate::process::run(&argv, CHECK_TIME)
-        .ok()
-        .and_then(|output| serde_json::from_str(output.stdout_text().trim()).ok())
-        .unwrap_or(Value::Null);
-    let signed_in = said.get("loggedIn").and_then(Value::as_bool) == Some(true);
-    (signed_in, !signed_in)
-}
-
-async fn setup() -> ApiResult<Response> {
+async fn setup(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let ffmpeg = tokio::task::spawn_blocking(|| {
         let tool = crate::config::tool("ffmpeg").to_string_lossy().into_owned();
         runs(&[&tool, "-version"])
     });
-    let claude = tokio::task::spawn_blocking(claude_state);
     let chrome = tokio::task::spawn_blocking(|| {
         CHROMES
             .iter()
@@ -128,7 +91,10 @@ async fn setup() -> ApiResult<Response> {
     });
     let ffmpeg = ffmpeg.await.unwrap_or(false);
     let chrome = chrome.await.unwrap_or(false);
-    let (ready, logged_out) = claude.await.unwrap_or((false, false));
+    // Claude Code as the agent panel sees it (agent.rs `status`, claude.rs).
+    let agent = crate::agent::status(&app).await;
+    let ready = agent.get("ready").and_then(Value::as_bool) == Some(true);
+    let logged_out = agent.get("state").and_then(Value::as_str) == Some("logged_out");
     Ok(Json(json!({ "checks": [
         {
             "fix": "curl -fsSL https://raw.githubusercontent.com/spheceo/edit/main/install.sh | sh",

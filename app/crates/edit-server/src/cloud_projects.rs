@@ -23,9 +23,9 @@
 //! A test build (not a release, or a home that isn't `~/.edit`) talking to the team's relay opens the team's
 //! projects read-only (`guards_team_projects`); `EDIT_PROD_LOCKS=1` lets it on purpose.
 //!
-//! Left for later slices: agent turns and Edit's own work keeping a lock (`working_here`/`keeping_here`: S6/S6c's
-//! agent and effects), the agent stopping its turn when someone takes over (S6), and the teaching draft brought down
-//! beside a downloaded project (S6).
+//! An agent turn running here keeps the lock (`working_here`), and stops when someone else takes over (agent.rs).
+//! Left for later slices: Edit's own work keeping a lock (`keeping_here`: S6c's effects), script imports (S7) and
+//! the teaching draft brought down beside a downloaded project (S6).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1283,7 +1283,7 @@ impl CloudProjects {
         let entries = self.entries.lock();
         let entry = entries.get(id)?;
         let working =
-            entry.lock == Lock::Held && (rescue || (!entry.saved.worked && working_here(id)));
+            entry.lock == Lock::Held && (rescue || (!entry.saved.worked && working_here(self, id)));
         entry.background_refusal(on, working, now, &t)
     }
 
@@ -1386,9 +1386,13 @@ impl CloudProjects {
     }
 }
 
-/// Whether an agent turn or a script import is running on project `id` here (S6's agent; nothing here yet).
-fn working_here(_id: &str) -> bool {
-    false
+/// Whether an agent turn is running on project `id` here (its lock is kept meanwhile). Script imports: S7.
+fn working_here(projects: &CloudProjects, id: &str) -> bool {
+    projects
+        .app
+        .get()
+        .and_then(Weak::upgrade)
+        .is_some_and(|app| app.agent.running_projects().iter().any(|one| one == id))
 }
 
 /// Whether Edit's own work on project `id` runs here (S6c's renders; nothing here yet).
@@ -1769,7 +1773,9 @@ async fn run_loop(app: Arc<App>) {
                         entry.renewing = true;
                         alive.push(id.clone());
                     }
-                    if let Some(step) = entry.step(at, working_here(id), keeping_here(id), &t) {
+                    if let Some(step) =
+                        entry.step(at, working_here(&projects, id), keeping_here(id), &t)
+                    {
                         entry.busy = Some(step);
                         due.push((id.clone(), step));
                     }
@@ -2179,6 +2185,8 @@ async fn lost(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
     projects.with(id, |entry| entry.elsewhere(holder.to_owned(), now));
     if held {
         took_over(app, id, holder);
+        // The agent stops its turn there and says who took over (agent.rs `lock_lost`).
+        crate::agent::lock_lost(app, id, &display_name(holder));
     }
     let newer = match remote_get(app, id).await {
         Ok(meta) => meta.is_some_and(|meta| meta.rev > projects.saved_rev(id)),
@@ -2395,7 +2403,7 @@ pub fn held_here(app: &App) -> Vec<Value> {
         if entry.watched(at, &t) {
             keeping.push("open in the editor here");
         }
-        if working_here(&id) {
+        if working_here(projects, &id) {
             keeping.push("an agent turn or an import here");
         }
         if keeping_here(&id) {
@@ -2459,7 +2467,7 @@ pub async fn release_here(app: &Arc<App>, id: &str) -> Result<Value, Refused> {
     if !matches!(lock, Lock::Held | Lock::Provisional) {
         return Ok(json!({ "released": false, "held": false, "lock": lock.kind() }));
     }
-    if working_here(id) {
+    if working_here(projects, id) {
         return Err(Refused::new(
             409,
             "an agent turn or an import runs on it here: stop it first (edit agents, edit jobs)",
@@ -2687,7 +2695,10 @@ async fn download(app: &Arc<App>, id: &str) -> Result<(), Refused> {
             let (what, result) = match which {
                 0 => ("footage", crate::cloud_media::ensure_local(&app, &id).await),
                 1 => ("research", crate::research_cloud::pull(&app, &id).await),
-                _ => ("chat", crate::chat_sync::pull(&app, &id, false).await),
+                _ => (
+                    "chat",
+                    crate::chat_sync::pull(&app, &id, app.agent.chat_loaded(&id)).await,
+                ),
             };
             if let Err(why) = result {
                 diag::warn("cloud", &format!("fetching {id}'s {what}: {why}"));

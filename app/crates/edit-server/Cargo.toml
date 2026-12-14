@@ -22,7 +22,7 @@ serde.workspace = true
 # addon reads them; raw_value: a project's saved text is answered as it is.
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws", "matched-path"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["compression-gzip", "compression-br", "catch-panic"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

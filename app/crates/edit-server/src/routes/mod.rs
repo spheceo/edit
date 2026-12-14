@@ -3,6 +3,7 @@
 //! page and the `edit` command can't tell which server they're talking to.
 
 pub mod accounts;
+pub mod agent;
 pub mod channels;
 pub mod clean;
 pub mod cloud;
@@ -34,6 +35,7 @@ use crate::App;
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .merge(projects::routes())
+        .merge(agent::routes())
         .merge(exports::routes())
         .merge(playback::routes())
         .merge(host::routes())

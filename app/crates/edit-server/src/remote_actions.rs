@@ -735,6 +735,10 @@ pub fn busy_with(app: &App) -> Vec<String> {
             out.push(format!("{} {}", job.kind, job.project));
         }
     }
+    // An agent turn someone may be watching as it's written (a queued message or a retry about to go counts).
+    if app.agent.has_running_turns(&app.jobs) {
+        out.push("an agent turn".to_owned());
+    }
     out
 }
 

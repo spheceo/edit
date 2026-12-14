@@ -2389,8 +2389,25 @@ impl Cleans {
         self.abort_except(key, None)
     }
 
-    fn running(&self, key: &str) -> usize {
+    /// How many runs of `key` are under way here.
+    pub fn running(&self, key: &str) -> usize {
         self.runs.lock().get(key).map_or(0, Vec::len)
+    }
+
+    /// Cancels every run of `key`, each noted as cancelled for `cause` (an agent's newer ask); whether there was one.
+    pub fn cancel_because(&self, key: &str, cause: &str) -> bool {
+        let runs: Vec<String> = self
+            .runs
+            .lock()
+            .get(key)
+            .map(|list| list.iter().map(|(run, _)| run.clone()).collect())
+            .unwrap_or_default();
+        let mut causes = self.causes.lock();
+        for run in &runs {
+            causes.insert(run.clone(), cause.to_owned());
+        }
+        drop(causes);
+        self.abort_except(key, None)
     }
 
     /// The clean holding the machine's turn, by its project's name.

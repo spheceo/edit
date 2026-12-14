@@ -8,6 +8,7 @@ pub mod clean;
 pub mod cloud;
 pub mod effects;
 pub mod exports;
+pub mod hearing;
 pub mod host;
 pub mod host_ops;
 pub mod local;
@@ -50,6 +51,7 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(clean::routes())
         .merge(effects::routes())
         .merge(cloud::routes())
+        .merge(hearing::routes())
         .merge(crate::mcp::routes())
         .merge(crate::edit_notes::routes())
         .merge(reviews::routes())

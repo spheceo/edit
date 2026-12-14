@@ -47,6 +47,8 @@ pub mod files;
 pub mod folder_access;
 pub mod footage_map;
 pub mod headroom;
+pub mod hearing;
+pub mod hearing_log;
 pub mod house_rules;
 pub mod http;
 pub mod import;
@@ -69,6 +71,7 @@ pub mod missing_media;
 pub mod mp4_index;
 pub mod native_sources;
 pub mod old_copies;
+pub mod paid;
 pub mod patch;
 pub mod platform;
 pub mod playback;
@@ -91,6 +94,7 @@ pub mod team_feed;
 pub mod timeline_media;
 pub mod trace;
 pub mod trace_read;
+pub mod transcribe;
 pub mod tunnel;
 pub mod update;
 pub mod uploads;
@@ -163,6 +167,8 @@ pub struct App {
     pub log_ship: log_ship::LogShip,
     pub team_feed: team_feed::TeamFeed,
     pub reviews: reviews::Reviews,
+    /// Slice 6a-2: each file's words (transcription through the relay, its waits and refinements).
+    pub hearing: hearing::Hearing,
 }
 
 impl App {
@@ -200,6 +206,7 @@ impl App {
             log_ship: log_ship::LogShip::default(),
             team_feed: team_feed::TeamFeed::default(),
             reviews: reviews::Reviews::default(),
+            hearing: hearing::Hearing::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
@@ -253,6 +260,7 @@ impl Server {
         effects::stop(&self.app);
         self.app.frames.stop();
         self.app.media.stop();
+        self.app.hearing.stop();
         self.app.jobs.stop();
         self.app.platform.stop();
         let _ = tokio::task::spawn_blocking(trace::flush).await;

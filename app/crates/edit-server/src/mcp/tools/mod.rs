@@ -1,20 +1,24 @@
 //! Who answers each of the 133 MCP tools (registry.ts's `registerTool` calls, gathered in one table): the editing
-//! tools (`edit`, `plan`, `review`, `look`, `work`, `history`, `batch`), the media and library tools (`media`), the
-//! report, log, export-range and add-on tools (`reports`), and S6c's effect tools (`effect_tools::dispatch`).
+//! tools (`edit`, `plan`, `review`, `look`, `work`, `history`, `batch`), the media and library tools (`media`), what's
+//! heard in the footage (`hearing`: `transcribe`, `media_transcript`, `read_transcript`, `find_in_footage`, `listen`),
+//! the footage's own tools (`footage`: `clean_detect`, `clean_footage`, `set_loudness`, `level_footage`,
+//! `smooth_slow_motion`), the report, log, export-range and add-on tools (`reports`), and S6c's effect tools
+//! (`effect_tools::dispatch`).
 //!
 //! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
 //! the person and goes on: S5's reviews and shares, S6b's agent panel and the library read for each turn
 //! (`set_addon`, `other_channels`, `channel_uses`, `new_chat`, `reset_edit`), S7's script and research tools, and the
-//! B-roll, references, links and uploads tools. Not ported yet either: everything that hears or speaks through the
-//! relay (`transcribe`, `read_transcript`, `media_transcript`, `find_in_footage`, `find_camera_time`, `listen`,
-//! `watch_footage`, `remove_music`, `bring_back_sound`, `translate_edit`, `set_in_language`), the captions and
-//! subtitles (`caption_speakers`, `place_captions`, `add_subtitles`, `place_subtitles`, `one_line_subtitles`,
-//! `repack_subtitles`, `set_segments`, `redo_speakers`, `mute_house_words`), framing (`reframe`, `track_region`),
-//! `set_loudness`, `level_footage`, `extend_clip`, `smooth_slow_motion`, `clean_detect` and `clean_footage`.
+//! B-roll, references, links and uploads tools. Not ported yet either: what asks Claude about the footage or speaks
+//! through the relay (`find_camera_time`, `watch_footage`, `remove_music`, `bring_back_sound`, `translate_edit`,
+//! `set_in_language`), the captions and subtitles (`caption_speakers`, `place_captions`, `add_subtitles`,
+//! `place_subtitles`, `one_line_subtitles`, `repack_subtitles`, `set_segments`, `redo_speakers`, `mute_house_words`),
+//! framing (`reframe`, `track_region`, `cover_cut_in`) and `extend_clip`.
 
 pub mod batch;
 pub mod common;
 pub mod edit;
+pub mod footage;
+pub mod hearing;
 pub mod history;
 pub mod look;
 pub mod media;
@@ -77,6 +81,14 @@ fn waits_on(tool: &str) -> &'static str {
         | "import_link" | "read_upload" | "youtube_reference" | "tweet_reference" | "capture_evidence"
         | "check_shots" | "review_motion" | "commentary_reverb_out" | "import_music" => {
             "B-roll, links, uploads and references come with a later slice"
+        }
+        "caption_speakers" | "place_captions" | "redo_speakers" | "add_subtitles" | "place_subtitles"
+        | "one_line_subtitles" | "repack_subtitles" | "set_segments" | "mute_house_words" => {
+            "the captions and subtitles haven't been ported from the Bun server yet"
+        }
+        "watch_footage" | "find_camera_time" | "remove_music" | "bring_back_sound" | "translate_edit"
+        | "set_in_language" => {
+            "what asks Claude about the footage, takes its music out or makes it in another language hasn't been ported from the Bun server yet"
         }
         _ => "it hasn't been ported from the Bun server yet",
     }
@@ -141,6 +153,18 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add("voice_polish", handler!(media::voice_polish));
     add("measure_audio", handler!(media::measure_audio));
     add("media_masks", handler!(media::media_masks));
+    // captions_tools.ts, media_tools.ts `listen` (S6a-2)
+    add("transcribe", handler!(hearing::transcribe));
+    add("media_transcript", handler!(hearing::media_transcript));
+    add("read_transcript", handler!(hearing::read_transcript));
+    add("find_in_footage", handler!(hearing::find_in_footage));
+    add("listen", handler!(hearing::listen));
+    // clean_tools.ts, media_tools.ts (S6a-2)
+    add("clean_detect", handler!(footage::clean_detect));
+    add("clean_footage", handler!(footage::clean_footage));
+    add("set_loudness", handler!(footage::set_loudness));
+    add("level_footage", handler!(footage::level_footage));
+    add("smooth_slow_motion", handler!(footage::smooth_slow_motion));
     // changes.ts
     add("edit_history", handler!(history::edit_history));
     add("undo_changes", handler!(history::undo_changes));

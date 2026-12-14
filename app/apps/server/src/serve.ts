@@ -530,7 +530,6 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     busy.registerProjectWork((id) => effects.renderingLine(id) !== null || effects.waitingHere(id));
     phase("cache cleaning", () => startCleaning(app));
     exportRoom.make = (wanted) => makeRoomAsync(app, wanted).then(() => {});
-    seams.broll.stopLeftoverMaps?.();
     // Tools register here; the subtitles' and captions' register as their modules load (through seams).
     registerEditingTools();
     registerMediaTools();
@@ -984,9 +983,8 @@ async function resumeJobs(app: App): Promise<void> {
     playback: () => {
       throw new jobs.Gone("made again when it's wanted");
     },
-    map: (job) => {
-      const { first } = job.args as { first: string };
-      if (!seams.broll.resumeMap?.(app, job.project, first)) throw new jobs.Gone("its stand-in or job file is gone");
+    map: () => {
+      throw new jobs.Gone("V1 map renderer removed");
     },
   });
 }

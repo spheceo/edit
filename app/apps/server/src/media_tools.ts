@@ -20,8 +20,7 @@ import { cachedTranscripts } from "./edit_tools.ts";
 import * as footageLevels from "./footage_levels.ts";
 import { isBug } from "./guard.ts";
 import { ApiError, bad, notFound } from "./http/errors.ts";
-import { keyedPath } from "./http/host.ts";
-import { badShape, readBytes, readJson, type RouteContext, type Router } from "./http/router.ts";
+import { badShape, readJson, type RouteContext, type Router } from "./http/router.ts";
 import * as library from "./library.ts";
 import * as listening from "./listen.ts";
 import * as modelChoice from "./model_choice.ts";
@@ -808,28 +807,6 @@ async function agentStopRoute(context: RouteContext<App>): Promise<Response> {
   return sortedJson({ ok: true, dropped });
 }
 
-/** Map pages' bodies (a moving shot's frames, its picture) may be large. */
-const MAP_LIMIT = 64 << 20;
-
-function mapPageRoute(context: RouteContext<App>): Response {
-  return broll.mapPage(context.params.token ?? "");
-}
-
-async function mapShotRoute(context: RouteContext<App>): Promise<Response> {
-  const bytes = await readBytes(context.request, context.bodyLimit);
-  return new Response(null, { status: broll.mapShot(context.params.token ?? "", context.request.headers, bytes) });
-}
-
-async function mapFrameRoute(context: RouteContext<App>): Promise<Response> {
-  const given = context.params.index ?? "";
-  const index = /^\+?\d+$/.test(given) ? Number(given.replace("+", "")) : Number.NaN;
-  if (!(index >= 0 && index <= 0xffff_ffff)) {
-    throw new ApiError(400, `Invalid URL: Cannot parse \`${given}\` to a \`u32\``, true);
-  }
-  const bytes = await readBytes(context.request, context.bodyLimit);
-  return new Response(null, { status: broll.mapFrame(context.params.token ?? "", index, bytes) });
-}
-
 /** A picture in Edit's chat (chat_pictures.ts): kept by content, so it never changes; one shown on another computer comes from the cloud. */
 async function chatPictureRoute({ app, params }: RouteContext<App>): Promise<Response> {
   const id = params.id ?? "";
@@ -860,9 +837,4 @@ export function routes(router: Router<App>): void {
   router.post("/api/projects/{id}/agent/resume", agentResumeRoute);
   router.post("/api/projects/{id}/agent/queue/{qid}/cancel", agentQueueCancelRoute);
   router.post("/api/projects/{id}/agent/queue/{qid}/steer", agentQueueSteerRoute);
-  // A map shot's page, opened by Chrome with no API token: its own address's token is the key (Dec 3: gated, refused).
-  keyedPath("/api/maps/");
-  router.get("/api/maps/{token}", mapPageRoute, { bodyLimit: MAP_LIMIT });
-  router.post("/api/maps/{token}", mapShotRoute, { bodyLimit: MAP_LIMIT });
-  router.post("/api/maps/{token}/frame/{index}", mapFrameRoute, { bodyLimit: MAP_LIMIT });
 }

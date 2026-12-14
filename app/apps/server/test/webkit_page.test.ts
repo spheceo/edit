@@ -78,9 +78,10 @@ test("a page drawing its frames slower than its limit in all, but each within it
   }
 });
 
-// Linux's helper (scripts/edit-webkit-linux.c, WebKitGTK), run for real where it's built and there's a display to draw
-// on: the same protocol as the Mac's, and what it sets right of WebKitGTK's drawing (Dec 3).
-const linuxHelper = process.platform === "linux" ? await webkit.helper().catch(() => null) : null;
+// The real helper (the Mac's scripts/edit-webkit.swift, or Linux's scripts/edit-webkit-linux.c on WebKitGTK), run where
+// it's built and there's a display to draw on: one protocol on both, and on Linux what it sets right of WebKitGTK's
+// drawing (Dec 3).
+const realHelper = process.platform === "linux" || process.platform === "darwin" ? await webkit.helper().catch(() => null) : null;
 const FONT = join(import.meta.dir, "../../../crates/edit-render/fonts/Geist-Bold.ttf");
 const PAGE = `<!doctype html><style>@font-face { font-family: Probe; src: url(probe.ttf); }</style>
 <body style="margin:0"><canvas id="c" width="64" height="36"></canvas><script>
@@ -110,7 +111,7 @@ function pixel(path: string, x: number, y: number): number[] {
   return [...Bun.spawnSync(["ffmpeg", "-v", "error", "-i", path, "-vf", `crop=1:1:${x}:${y}`, "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).stdout];
 }
 
-test.skipIf(linuxHelper === null)("Linux's WebKit helper loads a page, answers its scripts and draws a render's frames as the Mac's does", async () => {
+test.skipIf(realHelper === null)("the WebKit helper loads a page, answers its scripts, draws a render's frames and streams them raw", async () => {
   const { dir, cleanup } = scratch("webkit-linux");
   const server = Bun.serve({
     port: 0,
@@ -121,17 +122,17 @@ test.skipIf(linuxHelper === null)("Linux's WebKit helper loads a page, answers i
   try {
     // On the card, through the machine's budget (gpu.ts): it draws there whatever it's asked.
     gpuCard.allow(true);
-    const card = gpuCard.card("test: Linux's WebKit helper");
+    const card = gpuCard.card("test: the WebKit helper");
     gpuCard.allow(false);
     if (card === null) {
       console.warn("webkit_page: the graphics card is full or not responding here");
       return;
     }
     try {
-      page = await webkit.open(linuxHelper!, { profile: "edit-test-", width: 64, height: 36, what: "Rendering an effect" }, card);
+      page = await webkit.open(realHelper!, { profile: "edit-test-", width: 64, height: 36, what: "Rendering an effect" }, card);
     } catch (error) {
       // Built, but no display to draw on here (a machine with no desktop session): renders are Chrome's there.
-      console.warn(`webkit_page: Linux's helper didn't start here (${String(error)})`);
+      console.warn(`webkit_page: the helper didn't start here (${String(error)})`);
       return;
     }
     const loaded = new Promise<void>((resolve) => page!.on("Page.loadEventFired", () => resolve()));
@@ -141,10 +142,13 @@ test.skipIf(linuxHelper === null)("Linux's WebKit helper loads a page, answers i
     expect(await page.evaluate("({ a: [1, 'é'], b: null })")).toEqual({ a: [1, "é"], b: null });
     // A thrown error's words come back (Chrome's say "Error: boom" too).
     await expect(page.evaluate("(() => { throw new Error('boom'); })()")).rejects.toThrow("boom");
-    // Canvas text on its middle baseline sits where Chrome puts it (Geist Bold at 100 px: 27.31 px over the alphabetic one; WebKitGTK alone, 36).
-    expect(Math.abs((await page.evaluate<number>("window.middle")) - 27.31)).toBeLessThan(0.1);
-    // A generic family is Chrome's face for it.
-    expect(await page.evaluate("(() => { const x = document.createElement('canvas').getContext('2d'); const w = (f) => { x.font = '40px ' + f; return x.measureText('Hamburgefontsiv').width; }; return w('serif') === w('\"Times New Roman\"') && w('sans-serif') === w('Arial'); })()")).toBe(true);
+    if (process.platform === "linux") {
+      // Linux's shim: canvas text on its middle baseline sits where Chrome puts it (Geist Bold at 100 px: 27.31 px over
+      // the alphabetic one; WebKitGTK alone, and the Mac's WebKit, 36).
+      expect(Math.abs((await page.evaluate<number>("window.middle")) - 27.31)).toBeLessThan(0.1);
+      // A generic family is Chrome's face for it.
+      expect(await page.evaluate("(() => { const x = document.createElement('canvas').getContext('2d'); const w = (f) => { x.font = '40px ' + f; return x.measureText('Hamburgefontsiv').width; }; return w('serif') === w('\"Times New Roman\"') && w('sans-serif') === w('Arial'); })()")).toBe(true);
+    }
     // Its frames: written whole with their alpha, each told with its times.
     const landed: number[] = [];
     await page.frames({ indexes: [0, 2], fps: 3, dir, seekMs: 10_000 }, (index, bytes, times) => {
@@ -180,6 +184,15 @@ test.skipIf(linuxHelper === null)("Linux's WebKit helper loads a page, answers i
     // Pixel (48, 8): fully transparent -> [0, 0, 0, 0].
     const p2 = 64 * 36 * 4 + (8 * 64 + 48) * 4;
     expect([raw[p2], raw[p2 + 1], raw[p2 + 2], raw[p2 + 3]]).toEqual([0, 0, 0, 0]);
+    if (process.platform === "darwin") {
+      // A WebGL canvas is in the frame (edit-webkit.swift: with WebGL in the GPU process and canvas in the page's, it
+      // was drawn but came out fully transparent, Dec 14).
+      await page.evaluate("(() => { const c = document.createElement('canvas'); c.width = 16; c.height = 16; c.style.cssText = 'position:absolute;left:40px;top:0'; document.body.appendChild(c); const gl = c.getContext('webgl2', { preserveDrawingBuffer: true }); gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); })()");
+      const shot = (await page.call("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: 64, height: 36, scale: 1 } })) as { data: string };
+      const png = join(dir, "webgl.png");
+      fs.writeFileSync(png, Buffer.from(shot.data, "base64"));
+      expect(pixel(png, 48, 8)).toEqual([0, 255, 0, 255]);
+    }
     // What a seek says went wrong ends the frames with it.
     await expect(page.frames({ indexes: [3], fps: 3, dir, seekMs: 10_000 }, () => {})).rejects.toThrow("its page threw at 1.00 s: drawn wrong at 1");
     // A page that won't load says why (a port nothing listens on; one WebKit bars, as 9, loads a blank page instead).

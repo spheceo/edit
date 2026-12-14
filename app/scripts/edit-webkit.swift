@@ -26,7 +26,11 @@
 //   the page's detached canvases are kept in a hidden holder (SHIM);
 // - canvas drawn in WebKit's GPU process ignores `globalAlpha` under a shadow (a fading caption came out solid), and in
 //   the page's own process does so when the shadow was set after the alpha: canvas is drawn in the page's process and
-//   the alpha set again before each draw while a shadow is on (SHIM).
+//   the alpha set again before each draw while a shadow is on (SHIM);
+// - WebGL left in the GPU process with canvas in the page's is drawn but never seen: a snapshot, and drawImage() of
+//   its canvas, came back fully transparent (Dec 14, an M1 on macOS 26.3: a WebGL2 clear to red read [255,0,0,255]
+//   by readPixels, [0,0,0,0] in the frame; red-quote, v1-burn and film-look grade through WebGL), so WebGL is drawn
+//   in the page's process too.
 
 import AppKit
 import Darwin
@@ -108,7 +112,7 @@ final class Page: NSObject, WKNavigationDelegate {
     config.mediaTypesRequiringUserActionForPlayback = []
     setBool(config.preferences, "_setHiddenPageDOMTimerThrottlingEnabled:", false)
     setBool(config.preferences, "_setPageVisibilityBasedProcessSuppressionEnabled:", false)
-    setFeatures(config.preferences, ["CanvasFiltersEnabled": true, "AcceleratedFiltersEnabled": true, "UseGPUProcessForCanvasRenderingEnabled": false])
+    setFeatures(config.preferences, ["CanvasFiltersEnabled": true, "AcceleratedFiltersEnabled": true, "UseGPUProcessForCanvasRenderingEnabled": false, "UseGPUProcessForWebGLEnabled": false])
     config.userContentController.addUserScript(WKUserScript(source: SHIM, injectionTime: .atDocumentStart, forMainFrameOnly: false))
     web = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: config)
     // Nothing behind the page: what it leaves unpainted is see-through, as Chrome's renders.

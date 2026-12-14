@@ -186,8 +186,23 @@ export function blurSizeIssues(project: Project): BlurIssue[] {
     if (!shown(project, clip)) continue;
     const box = stillBlurBox(project, clip);
     if (box === null) continue;
-    still.push({ clip, box });
     const [w, h] = [box.x1 - box.x0, box.y1 - box.y0];
+    const fullFrame = clip.type === "adjustment" && w >= 0.95 && h >= 0.95;
+    // A full-frame rect blur is an intentional whole-frame backdrop (e.g. behind a narration card), same as omitting
+    // width/height; a full-frame ellipse leaves the four corners sharp (#199).
+    if (fullFrame && clip.blur?.shape === "rect") continue;
+    if (fullFrame) {
+      const px = `${Math.round(w * project.settings.width)}×${Math.round(h * project.settings.height)} px`;
+      issues.push({
+        kind: "blur_too_big",
+        clip: clip.id,
+        start: clip.start,
+        size: `${px}, ${Math.round(w * 100)}% × ${Math.round(h * 100)}% of the frame`,
+        fix: 'full-frame blur is an oval and leaves the four corners sharp: set shape: "rect" or omit width/height for a whole-frame blur',
+      });
+      continue;
+    }
+    still.push({ clip, box });
     if (w > WIDE || h > TALL || w * h > AREA) {
       const px = `${Math.round(w * project.settings.width)}×${Math.round(h * project.settings.height)} px`;
       issues.push({

@@ -797,3 +797,33 @@ test("a_plan_moves_only_what_it_placed_and_a_parented_blur_lands_just_above_its_
   expect(p.clips.find((one) => one.id === "roll")!.track).toBe(v3);
   valid(p);
 });
+
+test("full-frame_background_blur_defaults_to_rect_and_select_media_matches_smoothed_copies", () => {
+  const p = project("plan");
+  p.media.push(
+    media({ id: "m1", name: "bodycam.mp4", path: "/bodycam.mp4", kind: "video", duration: 600, width: 1920, height: 1080, has_audio: true }),
+    media({ id: "m1-slow", name: "bodycam (0.7× smooth).mp4", path: "/bodycam-slow.mp4", kind: "video", duration: 850, width: 1920, height: 1080, has_audio: false, markers: [{ time: 0, name: "smoothed slow motion", note: JSON.stringify({ of: "m1", source_in: 0, speed: 0.7 }) }] }),
+  );
+  const [v1] = p.tracks.filter((track) => track.kind === "video").map((track) => track.id) as [string];
+  p.clips.push(
+    clip({ id: "c1", type: "video", track: v1, start: 0, duration: 90, media: "m1" }),
+    clip({ id: "c2", type: "video", track: v1, start: 90, duration: 90, media: "m1-slow" }),
+  );
+  // #199: full-frame background blur with explicit 1920x1080 and no shape defaults to rect (not ellipse).
+  apply(p, [
+    { op: "add", clip: { type: "adjustment", track: "new", start: 0, duration: 90, name: "Card BG", blur: { radius: 24, x: 0, y: 0, width: 1920, height: 1080 } } },
+    { op: "add", clip: { type: "adjustment", track: "new", start: 90, duration: 90, name: "Explicit Oval", blur: { radius: 24, x: 0, y: 0, width: 1920, height: 1080, shape: "ellipse" } } },
+    { op: "add", clip: { type: "adjustment", track: "new", start: 0, duration: 90, name: "Face Oval", blur: { radius: 24, x: 100, y: 0, width: 220, height: 260 } } },
+  ]);
+  expect((clipNamed(p, "Card BG") as { blur?: { shape?: string } }).blur?.shape).toBe("rect");
+  expect((clipNamed(p, "Explicit Oval") as { blur?: { shape?: string } }).blur?.shape ?? "ellipse").toBe("ellipse");
+  expect((clipNamed(p, "Face Oval") as { blur?: { shape?: string } }).blur?.shape ?? "ellipse").toBe("ellipse");
+
+  // #195: selecting by source media also updates clips backed by smoothed copies of that source.
+  apply(p, [{ op: "update", select: { media: "m1" }, patch: { transform: { x: 0, y: 0, scale: 1.08 } } }]);
+  const c1 = p.clips.find((c) => c.id === "c1")!;
+  const c2 = p.clips.find((c) => c.id === "c2")!;
+  expect(c1.type === "video" ? c1.transform.scale : 0).toBeCloseTo(1.08, 3);
+  expect(c2.type === "video" ? c2.transform.scale : 0).toBeCloseTo(1.08, 3);
+  valid(p);
+});

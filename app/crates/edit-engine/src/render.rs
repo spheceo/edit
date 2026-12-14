@@ -4457,7 +4457,7 @@ fn plain_direct_chunk(
     if scene.layers.len() != 1 {
         return None;
     }
-    let edit_core::Layer::Video {
+    let Some(edit_core::Layer::Video {
         clip: clip_id,
         media: media_id,
         source_time,
@@ -4469,7 +4469,7 @@ fn plain_direct_chunk(
         stacked,
         media_size,
         masks,
-    } = &scene.layers[0]
+    }) = scene.layers.first()
     else {
         return None;
     };

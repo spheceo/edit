@@ -150,3 +150,18 @@ test("edit script versions lists newest first, says who made each, and how to br
   expect(HELP).toContain("edit script restore <id|link> <version>");
   expect(versionsText([], "x")).toBe("No saved versions yet");
 });
+
+test("edit scripts --all shows cloud scripts on other machines and help lists script pull (#196)", () => {
+  const rendered = scriptsTable(
+    [
+      { ...script, here: true },
+      { ...script, id: "22222222-2222-4222-8222-222222222222", short: "badm", title: "Bad Moms", here: false, holder: "MacBook-Air" },
+    ],
+    140,
+  );
+  expect(rendered).toContain("where");
+  expect(rendered).toContain("here");
+  expect(rendered).toContain("cloud (MacBook-Air)");
+  expect(HELP).toContain("edit scripts [--all]");
+  expect(HELP).toContain("edit script pull <id|title|link>");
+});

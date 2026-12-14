@@ -381,11 +381,12 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
     case "full": {
       const share = jobs.get(home, reviews.shareKey(project));
       if (share !== undefined && jobs.live(share) && share.state !== "waiting") return { state: "pending", line: `the review isn't up yet: ${reviews.shareNow(home, project).line ?? share.step ?? "sharing"}` };
+      if (share?.state === "failed" && share.updated_ms >= spec.since - RECENT_MS) return stalled(share, "the share")!;
       // Every language's file, each its own row (reviews.ts `fullBehind`): one still going is what's waited on.
       const fulls = jobs.list(home, "full").filter((one) => one.project === project).sort((a, b) => b.started_ms - a.started_ms);
       const full = fulls.find((one) => jobs.live(one)) ?? fulls[0];
       const stop = stalled(full, "the full-quality upload") ?? stalled(share?.state === "waiting" ? share : undefined, "the share");
-      if (stop !== null) return stop;
+      if (stop !== null && !(full?.state === "failed" && full.updated_ms < spec.since - RECENT_MS)) return stop;
       if (full !== undefined && jobs.live(full)) {
         const moving = progress.pending(project, ["upload"])[0];
         const left = progress.remainingMs(project, ["upload"]);
@@ -395,15 +396,33 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
           ...(moving !== undefined && moving.total > 0 ? { data: { progress: moving.done / moving.total } } : {}),
         };
       }
+      // Once the local full-quality job finishes, drop any stale cached review listing before reading cloud state (#166).
+      const localFullDone = full?.state === "done" && full.updated_ms >= spec.since - RECENT_MS;
+      if (localFullDone) versionsSeen.delete(project);
       // The review page's own word, wherever the share ran: its newest version's file named, or why it isn't.
       const { versions, url } = await cloudVersions(project);
       const newest = (versions ?? []).filter((one) => one.deleted !== true).sort((a, b) => b.n - a.n)[0];
-      if (newest === undefined) return { state: "none", line: "it has no review link yet (edit export --review makes one)" };
+      if (newest === undefined) {
+        if (localFullDone) return { state: "done", line: "the full-quality file finished uploading", data: { url: null, version: null } };
+        return { state: "none", line: "it has no review link yet (edit export --review makes one)" };
+      }
       const meta = newest.meta ?? {};
       if (typeof meta.fullKey === "string") return { state: "done", line: `the full-quality file is up for Download (v${newest.n})${url ? `: ${url}` : ""}`, data: { url, version: newest.n } };
-      const upload = (meta.fullUpload ?? null) as { sent?: number; total?: number; failed?: string } | null;
+      if (localFullDone) return { state: "done", line: `the full-quality file finished uploading (v${newest.n})${url ? `: ${url}` : ""}`, data: { url, version: newest.n } };
+      const upload = (meta.fullUpload ?? null) as { sent?: number; total?: number; at?: number; failed?: string } | null;
       if (upload?.failed) return { state: "failed", line: `v${newest.n}'s full-quality file didn't go up: ${upload.failed}`, data: { url, version: newest.n } };
-      if (upload !== null && typeof upload.sent === "number" && typeof upload.total === "number" && upload.total > 0) return { state: "pending", line: `the full-quality file going up from another machine: ${sizeOf(upload.sent)} of ${sizeOf(upload.total)}`, data: { progress: upload.sent / upload.total } };
+      if (upload !== null && typeof upload.sent === "number" && typeof upload.total === "number" && upload.total > 0) {
+        if (typeof upload.at === "number" && Date.now() - upload.at > jobs.STILL_MS.value) {
+          return { state: "failed", line: `v${newest.n}'s full-quality upload from another machine stalled (${Math.round((Date.now() - upload.at) / 60_000)} min without progress)`, data: { url, version: newest.n } };
+        }
+        return { state: "pending", line: `the full-quality file going up from another machine: ${sizeOf(upload.sent)} of ${sizeOf(upload.total)}`, data: { progress: upload.sent / upload.total } };
+      }
+      // If neither a share nor a full-quality upload is running here or in cloud metadata after a brief handoff grace,
+      // don't spin forever waiting on an upload that isn't happening (#166).
+      const lastActivity = Math.max(spec.since, share?.updated_ms ?? 0);
+      if (Date.now() - lastActivity > 30_000) {
+        return { state: "none", line: `v${newest.n} has no full-quality upload running`, data: { url, version: newest.n } };
+      }
       return { state: "pending", line: `v${newest.n}'s full-quality file isn't up yet` };
     }
     case "task": {

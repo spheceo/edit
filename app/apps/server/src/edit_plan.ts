@@ -43,6 +43,7 @@ import {
 import { isBug } from "./guard.ts";
 import { asInt, compareStrings, f32Saved as f32, idiv, jsonForSerde, round, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
+import { smoothedInfo } from "./slowed_media.ts";
 import * as addons from "./addons.ts";
 import { continues as musicContinues } from "./music_audit.ts";
 import { framingAt } from "./frames_fill.ts";
@@ -303,6 +304,23 @@ export function pointerOf(value: Json, pointer: string): Json | undefined {
   return here;
 }
 
+/**
+ * A full-frame adjustment blur created or updated with explicit frame-sized width/height (e.g. 1920×1080) and no
+ * explicit `shape` defaults to `rect` instead of `ellipse`, so its four corners stay blurred (#199).
+ */
+function fixFullFrameBlurShape(project: Project, clip: Clip, rawInput: Args): void {
+  if (clip.type !== "adjustment" || clip.blur == null) return;
+  const rawBlur = rawInput.blur;
+  if (typeof rawBlur === "object" && rawBlur !== null && !Array.isArray(rawBlur) && "shape" in rawBlur && (rawBlur as Args).shape !== undefined) return;
+  const { width: fw, height: fh } = project.settings;
+  if (!(fw > 0 && fh > 0)) return;
+  const blur = clip.blur;
+  if ((blur.radius ?? 0) <= 0 && (blur.mosaic ?? 0) <= 0 && blur.style !== "smooth") return;
+  if ((blur.width ?? 0) >= fw * 0.95 && (blur.height ?? 0) >= fh * 0.95 && (blur.shape ?? "ellipse") === "ellipse") {
+    blur.shape = "rect";
+  }
+}
+
 function clipOrSay(fields: Args, prefix: string): Clip {
   try {
     return clipFrom(fields);
@@ -352,6 +370,7 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
       const carried = kind === "audio" && str((given as Args).id) === null ? soundOf(project, fields) : undefined;
       if (carried !== undefined) return carried.id;
       const adding = clipOrSay(fields, "clip: ");
+      fixFullFrameBlurShape(project, adding, given as Args);
       const compounded = compoundedSlowdown(project, adding);
       if (compounded !== null) throw new Error(compounded);
       project.clips.push(adding);
@@ -377,6 +396,7 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
         const value = mergeClip(structuredClone(clip) as unknown as Args, structuredClone(patch));
         value.id = clip.id;
         const next = clipOrSay(value, "clip: ");
+        fixFullFrameBlurShape(project, next, patch);
         const compounded = compoundedSlowdown(project, next, clip);
         if (compounded !== null) throw new Error(compounded);
         keepLeftEdge(clip, next, patch);
@@ -1209,12 +1229,22 @@ export function selected(project: Project, select: unknown): string[] {
     const missing = ids.find((id) => clipOf(project, id) === undefined);
     if (missing !== undefined) throw new Error(`no clip ${missing}`);
   }
+  // Per-source selectors (`select: { media: "m1" }`) also cover slowed/smoothed derived copies of that source (#195).
+  const matchedMedia = picked.media === null ? null : new Set<string>([picked.media]);
+  if (matchedMedia !== null) {
+    for (const media of project.media) {
+      if (smoothedInfo(media)?.of === picked.media) matchedMedia.add(media.id);
+    }
+  }
   const result = new Set<string>();
   for (const clip of project.clips) {
     if (ids !== null && !ids.includes(clip.id)) continue;
     if (picked.track !== null && clip.track !== picked.track) continue;
     if (picked.label !== null && !(clip.type === "text" && clip.style?.label?.text === picked.label)) continue;
-    if (picked.media !== null && clipMedia(clip) !== picked.media) continue;
+    if (matchedMedia !== null) {
+      const mediaId = clipMedia(clip);
+      if (mediaId === null || !matchedMedia.has(mediaId)) continue;
+    }
     if (picked.name_prefix !== null && !(typeof clip.name === "string" && clip.name.startsWith(picked.name_prefix))) continue;
     if (picked.start !== null && clip.start < picked.start) continue;
     if (picked.end !== null && clip.start >= picked.end) continue;

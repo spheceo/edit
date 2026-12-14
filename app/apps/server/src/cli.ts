@@ -21,6 +21,7 @@ import { BUILD } from "./version.ts";
 import { runSupport } from "./support_cli.ts";
 import { run as footageCli } from "./cli_footage.ts";
 import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop.ts";
+import { budgetProblem } from "./turn_budget.ts";
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 // After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
 import { ago, api, apiHeaders, cancelWords, channelNames, channelWords, checkFlags, find, flags, health, machineWords, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, thisMachine, waitFor, wantHelp, width } from "./cli_client.ts";
@@ -59,10 +60,12 @@ USAGE
                           keeps one channel's (its name in any case, or its id)
   edit project <id|link>  One project: its footage per machine, exports, review link, jobs, and what
                           goes on: its import and questions, agent, lock holder, renders, farm tasks
-  edit scripts            Writer scripts: short id · title · channel · status · review link · full id
+  edit scripts [--all]    Writer scripts: short id · title · channel · status · review link · full id (--all includes cloud scripts on other machines)
   edit script <id|link> [--outline]
                           One Writer script: stage, revision, footage length, pending proposals, review version
                           (--outline: cut-ins with role, clips with length and spoken words)
+  edit script pull <id|title|link>
+                          Pull a cloud Writer script onto this machine so edit new works here
   edit clips <id> [--at t | --range a-b] [--type …] [--effect …] [--json]
                           The timeline's clips: type, track, timeline frames/seconds, media@source seconds, speed
   edit media <id> [--json]  The project's media: file, local path, used source ranges, scale and speed
@@ -140,18 +143,12 @@ USAGE
   edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
                           each project's latest turn ran on and spent; --refresh asks Claude Code now
   edit open <id|link>     Open a project in Edit's window
-  edit export <id> [<id2> …] [--review [--into <review>]] [--to <drive folder> [--replace]] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify]
-                          Export (or make a review link) on this machine. Answers its task id at once;
-                          --wait follows it (a review through its full-quality upload, or =review to
-                          stop at the link); --out: the file put there once it's done (fetched here when
-                          another machine made it)
-  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait] [--hold-narration]
+  edit export <id> [--review [--into <review>]] [--wait[=review|full]] [--json]
+                          Export (or make a review link) on this machine; --wait follows it
+                          (a review through its full-quality upload with --wait=full, or =review to stop at the link)
+  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--wait] [--hold-narration]
                           An agent turn on the project, on this machine (edit models: the names and
                           efforts it takes; an unknown one is refused at once)
-                          Both go to the farm only when asked: --on one of your machines, or --anywhere
-                          (any free one, an export split over several when that's sooner)
-  edit tasks [-f] [--all] The farm's queue, each task's place in its machine's line (-f: live)
-  edit task <id> [logs [-f]|cancel|retry|move <machine>]
   edit machines           Your machines: load, idle, power, encoders, disk, footage, task, up/down
   edit machine <name> kick|unkick|drain|undrain|rename <new>
                           kick: no more work, and signed out of Edit there until an admin unkicks it
@@ -446,12 +443,15 @@ export async function main(args: string[]): Promise<void> {
           const res = await api<{ started?: boolean; url?: string }>("POST", `/api/projects/${encodeURIComponent(found.id)}/share`, { ...(parsed.get("into") ? { into: parsed.get("into") } : {}) });
           if (parsed.json) console.log(JSON.stringify(res, null, 2));
           else console.log(res.url ?? `Sharing ${found.name} (${found.shortId}) for review.`);
-          if (parsed.has("wait")) await (await import("./cli_wait.ts")).run(["review", found.id]);
+          if (parsed.has("wait")) {
+            const mode = parsed.get("wait") === "full" ? "full" : "review";
+            await (await import("./cli_wait.ts")).run([mode, found.id, ...(parsed.json ? ["--json"] : [])]);
+          }
         } else {
           const res = await api<{ started?: boolean; path?: string }>("POST", `/api/projects/${encodeURIComponent(found.id)}/export`, {});
           if (parsed.json) console.log(JSON.stringify(res, null, 2));
           else console.log(res.path ?? `Exporting ${found.name} (${found.shortId}).`);
-          if (parsed.has("wait")) await (await import("./cli_wait.ts")).run(["export", found.id]);
+          if (parsed.has("wait")) await (await import("./cli_wait.ts")).run(["export", found.id, ...(parsed.json ? ["--json"] : [])]);
         }
       } catch (error) { fail(diag.messageOf(error)); }
       return;
@@ -473,7 +473,8 @@ export async function main(args: string[]): Promise<void> {
         const budget = parsed.get("budget");
         if (budget !== undefined) {
           const amount = Number(budget.replace(/^\$/u, ""));
-          if (!Number.isFinite(amount) || amount < 5) fail("--budget is US dollars (at least $5).");
+          const problem = budgetProblem(amount);
+          if (problem !== null) fail(`--budget: ${problem}`);
           turn.budget_usd = amount;
         }
         if (parsed.get("model") !== undefined) turn.model = parsed.get("model");

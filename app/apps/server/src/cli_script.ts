@@ -20,9 +20,10 @@ import { shortId } from "./short_id.ts";
 
 export { needsFirstBuild } from "./cli_writer_start.ts";
 
-export const SCRIPTS_USAGE = "usage: edit scripts [--json]";
+export const SCRIPTS_USAGE = "usage: edit scripts [--all] [--json]";
 export const SCRIPT_USAGE = `usage:
   edit script <id|review link> [--outline] [--json]
+  edit script pull <id|title|review link> [--json]
   edit script new <youtube|drive|trello url…> [--channel <name>] [--title <title>] [--note <note>] [--wait] [--timeout 8h] [--notify] [--json]
   edit script build <id|review link> [--note <note>] [--no-review] [--wait] [--timeout 8h] [--notify] [--json]
   edit script revise <id|review link> "<request>" [--wait] [--timeout 1h] [--notify] [--json]
@@ -92,6 +93,7 @@ function clock(ms: number): string {
 /** `edit scripts`: a line each, its channel by name; the title, review link and full id cut first, then left out from the full id. */
 export function scriptsTable(scripts: readonly WriterScriptRef[], room = width(), channels = new Map<string, string>()): string {
   if (scripts.length === 0) return "No Writer scripts yet";
+  const showWhere = scripts.some((one) => one.here === false);
   return table(
     scripts.map((one) => ({
       short: one.short,
@@ -99,11 +101,12 @@ export function scriptsTable(scripts: readonly WriterScriptRef[], room = width()
       title: one.title,
       channel: one.channel === null ? "" : (channels.get(one.channel) ?? one.channel),
       status: one.done === true ? "done" : one.building ? "writing" : one.sharing ? "sharing" : one.proposalsCount > 0 ? `${one.status} (${one.proposalsCount} prop.)` : one.status,
+      ...(showWhere ? { where: one.here === false ? (one.holder ? `cloud (${one.holder})` : "cloud") : "here" } : {}),
       review: one.reviewUrl ?? "",
       changed: ago(one.updatedAt),
     })),
-    ["short", "title", "channel", "status", "review", "changed", "id"],
-    ["title", "review", "id", "channel"],
+    showWhere ? ["short", "title", "channel", "status", "where", "review", "changed", "id"] : ["short", "title", "channel", "status", "review", "changed", "id"],
+    ["title", "review", "id", "channel", ...(showWhere ? ["where"] : [])],
     room,
     ["id", "changed", "review"],
   );
@@ -222,9 +225,10 @@ export async function run(args: string[]): Promise<void> {
       console.log(SCRIPTS_USAGE);
       return;
     }
-    checkFlags(given, [], SCRIPTS_USAGE);
+    checkFlags(given, ["all"], SCRIPTS_USAGE);
     if (given.rest.length > 0) throw new Error(SCRIPTS_USAGE);
-    const [{ scripts }, doneKeys] = await Promise.all([api<{ scripts: WriterScriptRef[] }>("GET", "/api/host/writer-scripts"), import("./cli_done.ts").then((own) => own.doneKeys())]);
+    const listUrl = given.has("all") ? "/api/host/writer-scripts?all=1" : "/api/host/writer-scripts";
+    const [{ scripts }, doneKeys] = await Promise.all([api<{ scripts: WriterScriptRef[] }>("GET", listUrl), import("./cli_done.ts").then((own) => own.doneKeys())]);
     const rows = scripts.map((one) => ({ ...one, done: doneKeys.has(`script:${one.id}`) || (one.editProject !== null && doneKeys.has(`edit:${one.editProject.id}`)) }));
     console.log(given.json ? JSON.stringify(rows, null, 2) : scriptsTable(rows, width(), await channelNames()));
     return;
@@ -235,6 +239,15 @@ export async function run(args: string[]): Promise<void> {
   }
   const [first, ...more] = given.rest;
   if (first === undefined) throw new Error(SCRIPT_USAGE);
+
+  if (first === "pull") {
+    checkFlags(given, [], SCRIPT_USAGE);
+    const ref = more.join(" ").trim();
+    if (ref === "") throw new Error("usage: edit script pull <id|title|review link> [--json]");
+    const pulled = await api<WriterScriptRef>("POST", "/api/host/writer-scripts/pull", { ref });
+    console.log(given.json ? JSON.stringify(pulled, null, 2) : `${pulled.title} (${pulled.short}): pulled to this machine (${pulled.id}).`);
+    return;
+  }
 
   if (first === "new") {
     checkFlags(given, ["channel", "title", "note", "wait", "timeout", "notify"], SCRIPT_USAGE);

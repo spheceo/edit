@@ -362,10 +362,14 @@ export interface WriterScriptRow {
   sharing: string | null;
   editProject: { id: string; short: string; name: string } | null;
   updatedAt: number;
+  /** Whether the script's files are on this machine (false when listed from the cloud via `--all`, #196). */
+  here?: boolean;
+  /** Which machine last saved or holds the lock on this script in the cloud, when known (#196). */
+  holder?: string | null;
 }
 
-/** Reads every local Writer script's metadata gently (off the main thread via `readAsync` + `breather`). */
-export async function listWriterScripts(app: App): Promise<WriterScriptRow[]> {
+/** Reads every local Writer script's metadata gently (off the main thread via `readAsync` + `breather`). When `includeCloud` is true, appends cloud scripts not yet on this machine (#196). */
+export async function listWriterScripts(app: App, includeCloud = false): Promise<WriterScriptRow[]> {
   const data = writerStore.dataDir(app.store.home);
   const ids = writerStore.ids(data);
   const pause = breather();
@@ -395,9 +399,48 @@ export async function listWriterScripts(app: App): Promise<WriterScriptRow[]> {
         sharing: share.sharing ? String(share.sharing) : null,
         editProject,
         updatedAt: s.updatedAt ?? 0,
+        here: true,
+        holder: null,
       });
     } catch {
       // Unreadable or being written: skipped.
+    }
+  }
+  if (includeCloud && cloud.enabled()) {
+    const localIds = new Set(rows.map((row) => row.id));
+    const listed = await writerCloud.convex("query", "writer:listScripts", {}).catch(() => null);
+    const cloudRows = listed !== null && listed.ok && Array.isArray(listed.value) ? (listed.value as Record<string, unknown>[]) : [];
+    for (const raw of cloudRows) {
+      if (raw.deletedAt != null || typeof raw.scriptId !== "string" || localIds.has(raw.scriptId)) continue;
+      const id = raw.scriptId;
+      const summary = typeof raw.summary === "object" && raw.summary !== null ? (raw.summary as Record<string, unknown>) : {};
+      const lock = typeof raw.lock === "object" && raw.lock !== null ? (raw.lock as Record<string, unknown>) : null;
+      const holder =
+        typeof lock?.holder === "string" && lock.holder.trim() !== ""
+          ? lock.holder
+          : typeof raw.updatedBy === "string" && raw.updatedBy.trim() !== ""
+            ? raw.updatedBy
+            : null;
+      rows.push({
+        id,
+        short: shortId(id),
+        title: typeof raw.title === "string" && raw.title !== "" ? raw.title : typeof summary.title === "string" ? summary.title : id,
+        channel: typeof raw.channel === "string" ? raw.channel : typeof summary.channel === "string" ? summary.channel : null,
+        trello: typeof summary.trello === "string" ? summary.trello : null,
+        status: typeof summary.status === "string" ? summary.status : "cloud",
+        stage: typeof summary.stage === "string" ? summary.stage : null,
+        revision: typeof raw.rev === "number" ? raw.rev : 0,
+        reviewUrl: typeof summary.reviewUrl === "string" ? summary.reviewUrl : null,
+        reviewToken: null,
+        reviewVersion: typeof summary.reviewVersion === "number" ? summary.reviewVersion : null,
+        proposalsCount: typeof summary.proposalsCount === "number" ? summary.proposalsCount : 0,
+        building: false,
+        sharing: null,
+        editProject: null,
+        updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : typeof summary.updatedAt === "number" ? summary.updatedAt : 0,
+        here: false,
+        holder,
+      });
     }
   }
   return rows.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -679,7 +722,15 @@ export function routes(router: Router<App>): void {
     .get("/api/host/note-project", ({ app, query }) => Response.json(noteProject(app, query.get("note") ?? "")))
     .get("/api/host/review-project", async ({ app, query }) => Response.json(await reviewProject(app, query.get("link") ?? "")))
     .get("/api/host/projects/{id}/feedback", async ({ app, params }) => Response.json({ notes: await feedbackOf(app, params.id ?? "") }))
-    .get("/api/host/writer-scripts", async ({ app }) => Response.json({ scripts: await listWriterScripts(app) }))
+    .get("/api/host/writer-scripts", async ({ app, query }) => Response.json({ scripts: await listWriterScripts(app, query.get("all") === "1") }))
+    .post("/api/host/writer-scripts/pull", async (context) => {
+      const given = await readJson<{ ref?: unknown }>(context);
+      const ref = typeof given?.ref === "string" ? given.ref.trim() : "";
+      if (ref === "") throw bad("ref (a script id, short id, title, or review link) is required");
+      const found = await resolveWriterScript(context.app, ref);
+      if (found === null) throw notFound(`no Writer script matches "${ref}" (edit scripts --all lists scripts across machines)`);
+      return Response.json(found);
+    })
     .get("/api/host/writer-scripts/resolve", async ({ app, query }) => {
       const found = await resolveWriterScript(app, query.get("ref") ?? "");
       if (found === null) throw notFound(`no Writer script matches "${query.get("ref") ?? ""}" (edit scripts lists them)`);

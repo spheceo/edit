@@ -167,6 +167,14 @@ test("edit wait export: a failed export from before the wait isn't this one's, a
   expect(await waits.check(appWith(), { what: "export", project: "p1", since: Date.now() })).toMatchObject({ state: "failed", line: "the export failed: yesterday's disk was full" });
 });
 
+test("edit wait full fails on a failed share and ends cleanly when full upload finishes or none is running (#166)", async () => {
+  const since = Date.now();
+  const shareKey = jobs.begin(home, "share", "p-full", {});
+  jobs.settle(home, shareKey, "failed", { error: "relay rejected" });
+  expect(await waits.check(appWith(), { what: "full", project: "p-full", since })).toMatchObject({ state: "failed", line: "the share failed: relay rejected" });
+  jobs.end(home, shareKey);
+});
+
 test("edit wait clean and edit wait <job key>: a removal, and any row edit jobs lists, to its end (#98)", async () => {
   const app = appWith();
   const since = Date.now();

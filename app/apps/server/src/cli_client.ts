@@ -510,6 +510,8 @@ export interface WriterScriptRef {
   sharing: string | null;
   editProject: { id: string; short: string; name: string } | null;
   updatedAt: number;
+  here?: boolean;
+  holder?: string | null;
 }
 
 /** Resolves a Writer script by review link, full UUID, short id, unique prefix, or title (#50, #54). */

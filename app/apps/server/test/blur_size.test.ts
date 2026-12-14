@@ -114,3 +114,35 @@ test("blur checks read only overlapping sources once per audit, including missin
     cleanup();
   }
 });
+
+test("full-frame ellipse blur is flagged because it leaves corners sharp (#199)", () => {
+  const { store, cleanup } = fixtureHome("blur-full-ellipse");
+  try {
+    const project = structuredClone(store.createAs("Cuffed", "bodycam", SETTINGS).project) as Project;
+    project.clips.push(
+      clip({
+        id: "bg-oval",
+        type: "adjustment",
+        track: project.tracks[1]!.id,
+        name: "Card BG",
+        start: 0,
+        duration: 60,
+        blur: { radius: 24, shape: "ellipse", x: 0, y: 0, width: 1920, height: 1080 },
+      }),
+      clip({
+        id: "bg-rect",
+        type: "adjustment",
+        track: project.tracks[1]!.id,
+        name: "Card BG rect",
+        start: 100,
+        duration: 60,
+        blur: { radius: 24, shape: "rect", x: 0, y: 0, width: 1920, height: 1080 },
+      }),
+    );
+    const issues = blurSizeIssues(project);
+    expect(issues).toMatchObject([{ kind: "blur_too_big", clip: "bg-oval" }]);
+    expect(issues[0]!.fix).toContain('shape: "rect"');
+  } finally {
+    cleanup();
+  }
+});

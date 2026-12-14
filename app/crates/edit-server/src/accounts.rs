@@ -1404,6 +1404,13 @@ impl Accounts {
         self.state.lock().expires = now_ms() + in_ms;
     }
 
+    /// Tests: `access` held as the signed-in person's token for a day (what a whole sign-in has).
+    pub fn hold_token_for_tests(&self, access: &str) {
+        let mut state = self.state.lock();
+        state.access = Some(access.to_owned());
+        state.expires = now_ms() + 24 * 3_600_000;
+    }
+
     /// Someone signed in with these perms, no token held (tests; kinds read them).
     pub fn signed_in_for_tests(&self, perms: &[&str], admin: bool) {
         {

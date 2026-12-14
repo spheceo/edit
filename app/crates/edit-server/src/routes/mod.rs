@@ -15,6 +15,7 @@ pub mod logs;
 pub mod media;
 pub mod playback;
 pub mod projects;
+pub mod reviews;
 pub mod shell;
 pub mod streams;
 pub mod waits;
@@ -49,6 +50,8 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(clean::routes())
         .merge(effects::routes())
         .merge(cloud::routes())
+        .merge(crate::edit_notes::routes())
+        .merge(reviews::routes())
 }
 
 /// Runs file and CPU work off the async workers; a panic in it answers 500.

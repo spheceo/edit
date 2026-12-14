@@ -27,6 +27,9 @@ pub mod cloud_media;
 pub mod cloud_projects;
 pub mod config;
 pub mod diag;
+pub mod drive;
+pub mod drive_import;
+pub mod edit_notes;
 pub mod effect_cloud;
 pub mod effect_tools;
 pub mod effects;
@@ -54,6 +57,8 @@ pub mod ledger;
 pub mod library;
 pub mod local;
 pub mod log_read;
+pub mod log_ship;
+pub mod machines_line;
 pub mod map_tiles;
 pub mod media;
 pub mod memory;
@@ -66,20 +71,26 @@ pub mod patch;
 pub mod platform;
 pub mod playback;
 pub mod playback_stream;
+pub mod problem_reports;
 pub mod process;
 pub mod ranges;
 pub mod relay;
+pub mod remote_actions;
 pub mod render;
 pub mod research_cloud;
+pub mod reviews;
 pub mod routes;
 pub mod service;
 pub mod slowed;
 pub mod stills;
 pub mod store;
 pub mod storyboard;
+pub mod team_feed;
 pub mod timeline_media;
 pub mod trace;
 pub mod trace_read;
+pub mod tunnel;
+pub mod update;
 pub mod uploads;
 pub mod waits;
 pub mod window;
@@ -140,6 +151,14 @@ pub struct App {
     pub blocks: Arc<cloud_blocks::Blocks>,
     pub archive: archive::Archive,
     pub footage: footage_map::Footage,
+    /// Slice 5b: the team's live line (one socket per relay), this computer's tunnel and its door, self-update and
+    /// the log's shipping to the team's cloud.
+    pub machines: machines_line::Lines,
+    pub tunnel: tunnel::Tunnel,
+    pub updater: update::Updater,
+    pub log_ship: log_ship::LogShip,
+    pub team_feed: team_feed::TeamFeed,
+    pub reviews: reviews::Reviews,
 }
 
 impl App {
@@ -170,6 +189,12 @@ impl App {
             blocks: Arc::new(cloud_blocks::Blocks::new(&store.cache_dir())),
             archive: archive::Archive::default(),
             footage: footage_map::Footage::default(),
+            machines: machines_line::Lines::default(),
+            tunnel: tunnel::Tunnel::default(),
+            updater: update::Updater::default(),
+            log_ship: log_ship::LogShip::default(),
+            team_feed: team_feed::TeamFeed::default(),
+            reviews: reviews::Reviews::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
@@ -212,6 +237,10 @@ impl Server {
             // Streams that never end (a page's socket, `edit events --follow`): let go of them.
             task.abort();
         }
+        tunnel::stop(&self.app);
+        team_feed::stop(&self.app);
+        self.app.machines.close_all();
+        log_ship::finish(&self.app).await;
         cloud_projects::shutdown(&self.app).await;
         self.app.cloud_projects.stop();
         playback::stop(&self.app);
@@ -246,6 +275,9 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     let listener = tokio::net::TcpListener::bind((host.as_str(), config.port)).await?;
     let addr = listener.local_addr()?;
     app.port.store(addr.port(), Ordering::Relaxed);
+    // How the last run ended, read before this run marks itself running (log_ship.rs ships it).
+    app.log_ship
+        .note_stopped(log_ship::last_stop(app.store.home()));
     if let Some(token) = app.api_token.as_deref() {
         config::mark_running(app.store.home(), addr.port(), token);
     }
@@ -269,6 +301,8 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(missing_media::resumers(&app));
             resumers.extend(clean::resumers(&app));
             resumers.extend(cloud_media::resumers(&app));
+            resumers.extend(reviews::resumers(&app));
+            resumers.extend(drive_import::resumers(&app));
             cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }
@@ -283,6 +317,13 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         old_copies::start(&app);
     }
     slowed::warm(app.store.home().to_path_buf());
+    // Slice 5b: the team's live feed, this computer's tunnel, the log and report kept in the cloud, and the
+    // update-when-idle watch (each skips what a trial server or a test's home shouldn't do).
+    team_feed::start(&app);
+    reviews::start(&app);
+    tunnel::start(&app);
+    remote_actions::keep_latest(&app);
+    remote_actions::watch_idle(&app);
     let router = http::router(Arc::clone(&app));
     platform::Platform::start(&app);
     effects::start(&app);
@@ -320,7 +361,7 @@ pub fn run(config: Config) -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async move {
+    let ran = runtime.block_on(async move {
         let server = serve(config).await?;
         let app = Arc::clone(&server.app);
         tokio::select! {
@@ -330,7 +371,12 @@ pub fn run(config: Config) -> std::io::Result<()> {
         diag::info("edit", "stopping");
         server.stop().await;
         Ok(())
-    })
+    });
+    drop(runtime);
+    drop(_held);
+    // An update swapped in (update.rs): this process becomes the new build, with the same arguments.
+    update::exec_if_asked();
+    ran
 }
 
 async fn quit_signal() {

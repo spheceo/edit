@@ -1,6 +1,6 @@
 //! A project's small asks on this machine, answered as the Bun server answers
 //! them signed out (dev_projects.ts, reset.ts, first_prompt.ts, seen.ts,
-//! later.ts, background.ts, edit_notes.ts):
+//! later.ts, background.ts; notes are edit_notes.rs's):
 //!
 //!   POST /api/projects/{id}/promote|test|show|hide     {ok}: a test project's mark
 //!   GET  /api/projects/{id}/reset                      {pending: {asked_ms} | null}
@@ -8,14 +8,13 @@
 //!   POST /api/projects/{id}/first-prompt               {text} → {ok}: sent once its import is done
 //!   GET  /api/projects/{id}/background                 {lines}
 //!   POST /api/projects/{id}/background/{key}/stop      {lines, said}
-//!   GET|POST /api/projects/{id}/notes, PUT|DELETE …/notes/{note}: notes need Edit's cloud
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use edit_core::Project;
 use serde_json::{json, Value};
@@ -24,9 +23,6 @@ use crate::http::body::Body;
 use crate::http::error::{bad, not_found, ApiError, ApiResult};
 use crate::routes::blocking;
 use crate::App;
-
-/// What a note says signed out (edit_notes.ts `need`).
-const NOTES_NEED_CLOUD: &str = "notes on an edit need Edit's cloud: sign in first";
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -44,8 +40,6 @@ pub fn routes() -> Router<Arc<App>> {
             "/api/projects/{id}/background/{key}/stop",
             post(background_stop),
         )
-        .route("/api/projects/{id}/notes", get(notes).post(add_note))
-        .route("/api/projects/{id}/notes/{note}", put(notes).delete(notes))
 }
 
 /// A field as JSON, whatever its type (`None`: not there or unreadable).
@@ -202,24 +196,4 @@ async fn background_stop(
         .stop(&key, &id)
         .ok_or_else(|| not_found("nothing of that kind runs in the background"))?;
     Ok(Json(json!({ "lines": app.platform.background.lines(&id), "said": said })).into_response())
-}
-
-async fn notes() -> ApiResult<Response> {
-    Err(bad(NOTES_NEED_CLOUD))
-}
-
-async fn add_note(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> ApiResult<Response> {
-    let body = lenient(request).await;
-    here(&app, &id).await?;
-    let frame = lenient_field(body.as_ref(), "frame")
-        .and_then(|frame| frame.as_f64())
-        .filter(|frame| frame.is_finite());
-    if frame.is_none() {
-        return Err(bad("frame (a number) is required"));
-    }
-    Err(bad(NOTES_NEED_CLOUD))
 }

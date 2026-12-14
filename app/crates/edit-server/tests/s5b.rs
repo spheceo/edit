@@ -1,0 +1,2019 @@
+//! Slice 5b: the team's live line and feed (the relay's `Machines` socket), reviews, shares and notes on an edit,
+//! Google Drive (uploads, links, imports), problem reports and the shipped log, the computer's self-check, the
+//! self-update, and the tunnel's door (RS256 tokens against the accounts site's keys, its session cookie and
+//! `/remote/*`). Everything answers from a mock relay, R2, Convex, Google gateway, GitHub and accounts site in this
+//! process; each Edit runs on a temporary home.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
+
+mod common;
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::rsa::KeySize;
+use aws_lc_rs::signature::{KeyPair as _, RsaKeyPair, RSA_PKCS1_SHA256};
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post, put};
+use axum::{Json, Router};
+use base64::Engine as _;
+use common::{Answer, Client, Home};
+use edit_server::exports::ExportRecord;
+use edit_server::{
+    drive, drive_import, log_ship, machines_line, problem_reports, remote_actions, reviews,
+    team_feed, tunnel,
+};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+use tower::ServiceExt;
+
+/// What a test waits for at most.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Drive's upload cache, the updater's restart and the log are the process's: tests take turns.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// ── The mock relay, R2, Convex, Google, GitHub and accounts site ──
+
+#[derive(Default)]
+struct World {
+    base: String,
+    objects: HashMap<String, Vec<u8>>,
+    uploads: HashMap<String, HashMap<u64, Vec<u8>>>,
+    creates: u32,
+    calls: Vec<(String, Value)>,
+    // Reviews.
+    versions: HashMap<String, i64>,
+    open: HashMap<String, Value>,
+    review_notes: Vec<Value>,
+    // Notes on an edit.
+    edit_notes: Vec<Value>,
+    next_note: u32,
+    // The machines line.
+    sockets: u32,
+    pings: u32,
+    subs: Vec<Value>,
+    unsubs: Vec<String>,
+    machine_calls: Vec<Value>,
+    // Google Drive: files by id (name, bytes), a folder's listing, sessions (name, parents, replacing).
+    drive_files: HashMap<String, (String, Vec<u8>)>,
+    folder: Vec<(String, String, String)>,
+    sessions: HashMap<String, (String, Value, Option<String>)>,
+    made: u32,
+    permissions: Vec<String>,
+    // GitHub and the accounts site.
+    releases: Value,
+    bad_releases: Value,
+    archive: Vec<u8>,
+    jwks: Value,
+}
+
+type Shared = Arc<StdMutex<World>>;
+
+#[derive(Clone)]
+struct Mock {
+    world: Shared,
+    push: broadcast::Sender<String>,
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn refused(status: StatusCode, error: &str) -> Response {
+    (status, Json(json!({ "error": error }))).into_response()
+}
+
+async fn r2(
+    State(mock): State<Mock>,
+    Path(route): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut world = mock.world.lock().unwrap();
+    let key = body["key"].as_str().unwrap_or_default().to_owned();
+    let base = world.base.clone();
+    let answer = match route.as_str() {
+        "url" => json!({ "url": format!("{base}/r2/{key}") }),
+        "head" => match world.objects.get(&key) {
+            Some(bytes) => {
+                json!({ "exists": true, "size": bytes.len(), "etag": format!("\"e{}\"", bytes.len()) })
+            }
+            None => json!({ "exists": false }),
+        },
+        "list" => {
+            let prefix = body["prefix"].as_str().unwrap_or_default();
+            let mut objects: Vec<Value> = world
+                .objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, bytes)| json!({ "key": key, "size": bytes.len() }))
+                .collect();
+            objects.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+            json!({ "objects": objects })
+        }
+        "delete" => {
+            for key in body["keys"].as_array().into_iter().flatten() {
+                world.objects.remove(key.as_str().unwrap_or_default());
+            }
+            json!({ "ok": true })
+        }
+        "copy" => {
+            let from = body["from"].as_str().unwrap_or_default().to_owned();
+            let to = body["to"].as_str().unwrap_or_default().to_owned();
+            match world.objects.get(&from).cloned() {
+                Some(bytes) => {
+                    let size = bytes.len();
+                    world.objects.insert(to, bytes);
+                    json!({ "size": size })
+                }
+                None => return refused(StatusCode::NOT_FOUND, "NoSuchKey"),
+            }
+        }
+        "multipart/create" => {
+            world.creates += 1;
+            let id = format!("upload-{}", world.creates);
+            world.uploads.insert(id.clone(), HashMap::new());
+            json!({ "uploadId": id })
+        }
+        "multipart/urls" => {
+            let id = body["uploadId"].as_str().unwrap_or_default();
+            let urls: serde_json::Map<String, Value> = body["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| (n.to_string(), json!(format!("{base}/part/{id}/{n}"))))
+                .collect();
+            json!({ "urls": urls })
+        }
+        "multipart/complete" => {
+            let id = body["uploadId"].as_str().unwrap_or_default();
+            let Some(parts) = world.uploads.remove(id) else {
+                return refused(StatusCode::NOT_FOUND, "NoSuchUpload");
+            };
+            let mut numbers: Vec<u64> = parts.keys().copied().collect();
+            numbers.sort_unstable();
+            let joined: Vec<u8> = numbers.iter().flat_map(|n| parts[n].clone()).collect();
+            let size = joined.len();
+            world.objects.insert(key, joined);
+            json!({ "size": size })
+        }
+        "multipart/abort" => {
+            let id = body["uploadId"].as_str().unwrap_or_default().to_owned();
+            world.uploads.remove(&id);
+            json!({ "ok": true })
+        }
+        _ => return refused(StatusCode::NOT_FOUND, "not found"),
+    };
+    Json(answer).into_response()
+}
+
+async fn object_put(State(mock): State<Mock>, Path(key): Path<String>, bytes: Bytes) -> Response {
+    let etag = format!("\"e{}\"", bytes.len());
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(key, bytes.to_vec());
+    ([(header::ETAG, etag)], "").into_response()
+}
+
+/// An object, or the range asked of it (206).
+fn ranged(bytes: Vec<u8>, headers: &HeaderMap) -> Response {
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let etag = format!("\"e{}\"", bytes.len());
+    let size = bytes.len() as u64;
+    let Some((from, to)) = range
+        .strip_prefix("bytes=")
+        .and_then(|range| range.split_once('-'))
+    else {
+        return ([(header::ETAG, etag)], bytes).into_response();
+    };
+    let from: u64 = from.parse().unwrap();
+    let to: u64 = if to.is_empty() {
+        size - 1
+    } else {
+        to.parse::<u64>().unwrap().min(size - 1)
+    };
+    if from >= size {
+        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+    }
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [
+            (header::ETAG, etag),
+            (header::CONTENT_RANGE, format!("bytes {from}-{to}/{size}")),
+        ],
+        bytes[from as usize..=to as usize].to_vec(),
+    )
+        .into_response()
+}
+
+async fn object_get(
+    State(mock): State<Mock>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(bytes) = mock.world.lock().unwrap().objects.get(&key).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    ranged(bytes, &headers)
+}
+
+async fn part_put(
+    State(mock): State<Mock>,
+    Path((id, n)): Path<(String, u64)>,
+    bytes: Bytes,
+) -> Response {
+    let mut world = mock.world.lock().unwrap();
+    let Some(upload) = world.uploads.get_mut(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    upload.insert(n, bytes.to_vec());
+    ([(header::ETAG, format!("\"p{n}\""))], "").into_response()
+}
+
+fn store_said(message: &str) -> Response {
+    Json(json!({ "status": "error", "errorMessage": message, "errorData": {} })).into_response()
+}
+
+async fn convex(State(mock): State<Mock>, Json(body): Json<Value>) -> Response {
+    let mut world = mock.world.lock().unwrap();
+    let path = body["path"].as_str().unwrap_or_default().to_owned();
+    let args = body["args"].clone();
+    world.calls.push((path.clone(), args.clone()));
+    let source = args["sourceId"].as_str().unwrap_or_default().to_owned();
+    let value = match path.as_str() {
+        "reviews:publish" => {
+            let version = {
+                let version = world.versions.entry(source.clone()).or_insert(0);
+                *version += 1;
+                *version
+            };
+            let review = format!("rev-{source}");
+            world.open.insert(
+                source.clone(),
+                json!({ "reviewId": review, "sourceId": source, "approved": null }),
+            );
+            json!({ "reviewId": review, "url": format!("https://review.test/r/c{version}x"), "version": version })
+        }
+        "reviews:changes" => {
+            let cursor = usize::try_from(args["cursor"].as_u64().unwrap_or(0)).unwrap();
+            let notes: Vec<Value> = world.review_notes.iter().skip(cursor).cloned().collect();
+            json!({ "notes": notes, "cursor": world.review_notes.len(), "more": false })
+        }
+        "reviews:open" => {
+            let rows: Vec<Value> = world.open.values().cloned().collect();
+            json!(rows)
+        }
+        "reviews:get" => {
+            let notes: Vec<Value> = world
+                .review_notes
+                .iter()
+                .filter(|note| note["sourceId"] == json!(source))
+                .cloned()
+                .collect();
+            json!({ "notes": notes, "title": "a review" })
+        }
+        "reviews:approve" => {
+            let approved = json!({ "version": args["version"], "by": args["by"], "at": now_ms() });
+            if let Some(row) = world.open.get_mut(&source) {
+                row["approved"] = approved.clone();
+            }
+            json!({ "approved": approved })
+        }
+        "reviews:remove" => {
+            let removed = world.open.remove(&source).is_some();
+            let keys: Vec<String> = world
+                .objects
+                .keys()
+                .filter(|key| {
+                    key.starts_with(&format!("edit/reviews/{source}/"))
+                        && key.ends_with("video.mp4")
+                })
+                .cloned()
+                .collect();
+            let notes = world.review_notes.len();
+            json!({ "removed": removed, "versions": 1, "notes": notes, "keys": keys })
+        }
+        "edit:listNotes" => {
+            let notes: Vec<Value> = world
+                .edit_notes
+                .iter()
+                .filter(|note| note["projectId"] == args["projectId"])
+                .cloned()
+                .collect();
+            json!(notes)
+        }
+        "edit:addNote" => {
+            world.next_note += 1;
+            let mut note = args.clone();
+            note["id"] = json!(format!("note-{}", world.next_note));
+            note["author"] = json!("Test Person");
+            world.edit_notes.push(note.clone());
+            note
+        }
+        "edit:editNote" => {
+            let Some(note) = world
+                .edit_notes
+                .iter_mut()
+                .find(|note| note["id"] == args["id"])
+            else {
+                return store_said("no such note");
+            };
+            note["text"] = args["text"].clone();
+            note.clone()
+        }
+        "edit:removeNote" => {
+            world.edit_notes.retain(|note| note["id"] != args["id"]);
+            Value::Null
+        }
+        _ => Value::Null,
+    };
+    Json(json!({ "status": "success", "value": value })).into_response()
+}
+
+async fn machines_call(State(mock): State<Mock>, Json(body): Json<Value>) -> Json<Value> {
+    mock.world.lock().unwrap().machine_calls.push(body.clone());
+    Json(json!({ "status": "success", "value": { "read": true, "name": body["name"] } }))
+}
+
+async fn machines_socket(State(mock): State<Mock>, upgrade: WebSocketUpgrade) -> Response {
+    upgrade.on_upgrade(move |socket| serve_socket(socket, mock))
+}
+
+fn text(value: &Value) -> Message {
+    Message::Text(value.to_string().into())
+}
+
+/// `Machines` as the relay keeps it: hello with the feed, pongs with what each watch was sent, a value per sub, and
+/// whatever the test pushes (`__close__` drops the socket as a restarting relay does).
+async fn serve_socket(mut socket: WebSocket, mock: Mock) {
+    let mut pushes = mock.push.subscribe();
+    mock.world.lock().unwrap().sockets += 1;
+    let mut seqs: HashMap<String, u64> = HashMap::new();
+    if socket
+        .send(text(&json!({ "t": "hello", "feed": true })))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        tokio::select! {
+            got = socket.recv() => {
+                let Some(Ok(Message::Text(said))) = got else {
+                    if matches!(got, Some(Ok(_))) {
+                        continue;
+                    }
+                    return;
+                };
+                let said: Value = serde_json::from_str(said.as_str()).unwrap_or(Value::Null);
+                let id = said["id"].as_str().unwrap_or_default().to_owned();
+                let answer = match said["t"].as_str() {
+                    Some("ping") => {
+                        mock.world.lock().unwrap().pings += 1;
+                        Some(json!({ "t": "pong", "upstream": true, "seqs": seqs }))
+                    }
+                    Some("sub") => {
+                        mock.world.lock().unwrap().subs.push(said.clone());
+                        let seq = seqs.entry(id.clone()).or_insert(0);
+                        *seq += 1;
+                        Some(json!({ "t": "value", "id": id, "seq": *seq, "value": { "pushed": *seq } }))
+                    }
+                    Some("unsub") => {
+                        seqs.remove(&id);
+                        mock.world.lock().unwrap().unsubs.push(id);
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(answer) = answer {
+                    if socket.send(text(&answer)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            pushed = pushes.recv() => {
+                let Ok(pushed) = pushed else { return };
+                if pushed == "__close__" {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame { code: 1012, reason: "restarting".into() })))
+                        .await;
+                    return;
+                }
+                let value: Value = serde_json::from_str(&pushed).unwrap();
+                if let (Some(id), Some(seq)) = (value["id"].as_str(), value["seq"].as_u64()) {
+                    seqs.insert(id.to_owned(), seq);
+                }
+                if socket.send(Message::Text(pushed.into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Google's Drive API through the relay's gateway (`/v1/google/www.googleapis.com/…`).
+async fn google(
+    State(mock): State<Mock>,
+    method: Method,
+    Path(rest): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let mut world = mock.world.lock().unwrap();
+    let base = world.base.clone();
+    if let Some(target) = rest.strip_prefix("www.googleapis.com/upload/drive/v3/files") {
+        let target = target.trim_start_matches('/').to_owned();
+        if let Some(session) = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("upload_id="))
+        {
+            if method != Method::PUT {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            }
+            let Some((name, _, replacing)) = world.sessions.get(session).cloned() else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let id = replacing.unwrap_or_else(|| {
+                world.made += 1;
+                format!("upfile{:08}", world.made)
+            });
+            world.drive_files.insert(id.clone(), (name, body.to_vec()));
+            return Json(json!({ "id": id })).into_response();
+        }
+        if !target.is_empty() && !world.drive_files.contains_key(&target) {
+            return refused(StatusCode::NOT_FOUND, "File not found");
+        }
+        let meta: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        world.made += 1;
+        let session = format!("session{}", world.made);
+        world.sessions.insert(
+            session.clone(),
+            (
+                meta["name"].as_str().unwrap_or_default().to_owned(),
+                meta["parents"].clone(),
+                (!target.is_empty()).then_some(target),
+            ),
+        );
+        let location = format!(
+            "{base}/v1/google/www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id={session}"
+        );
+        return (StatusCode::OK, [(header::LOCATION, location)], "").into_response();
+    }
+    let Some(file) = rest.strip_prefix("www.googleapis.com/drive/v3/files") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let file = file.trim_start_matches('/');
+    if file.is_empty() {
+        let files: Vec<Value> = world
+            .folder
+            .iter()
+            .map(|(id, name, kind)| {
+                let size = world
+                    .drive_files
+                    .get(id)
+                    .map(|(_, bytes)| bytes.len().to_string());
+                json!({ "id": id, "name": name, "mimeType": kind, "size": size })
+            })
+            .collect();
+        return Json(json!({ "files": files })).into_response();
+    }
+    if let Some(id) = file.strip_suffix("/permissions") {
+        world.permissions.push(id.to_owned());
+        return Json(json!({ "id": "anyoneWithLink" })).into_response();
+    }
+    let Some((name, bytes)) = world.drive_files.get(file).cloned() else {
+        return refused(StatusCode::NOT_FOUND, "File not found");
+    };
+    if query.contains("alt=media") {
+        return ranged(bytes, &headers);
+    }
+    if query.contains("fields=trashed") {
+        return Json(json!({ "trashed": false })).into_response();
+    }
+    Json(json!({ "name": name })).into_response()
+}
+
+async fn releases(State(mock): State<Mock>) -> Json<Value> {
+    Json(mock.world.lock().unwrap().releases.clone())
+}
+
+async fn bad_releases(State(mock): State<Mock>) -> Json<Value> {
+    Json(mock.world.lock().unwrap().bad_releases.clone())
+}
+
+async fn archive(State(mock): State<Mock>) -> Vec<u8> {
+    mock.world.lock().unwrap().archive.clone()
+}
+
+async fn jwks(State(mock): State<Mock>) -> Json<Value> {
+    Json(mock.world.lock().unwrap().jwks.clone())
+}
+
+/// The mock, listening on loopback: its base URL and its world.
+async fn mock() -> (String, Mock) {
+    let (push, _) = broadcast::channel(64);
+    let mock = Mock {
+        world: Arc::default(),
+        push,
+    };
+    let router = Router::new()
+        .route("/v1/cloud/r2/{*route}", post(r2))
+        .route("/v1/cloud/convex", post(convex))
+        .route("/v1/machines/call", post(machines_call))
+        .route("/v1/machines/socket", get(machines_socket))
+        .route("/v1/google/{*rest}", any(google))
+        .route("/r2/{*key}", put(object_put).get(object_get))
+        .route("/part/{id}/{n}", put(part_put))
+        .route("/gh/releases", get(releases))
+        .route(
+            "/gh/releases/latest",
+            get(|| async { StatusCode::NOT_FOUND }),
+        )
+        .route("/gh-bad/releases", get(bad_releases))
+        .route("/gh/download/edit.tar.gz", get(archive))
+        .route("/.well-known/jwks.json", get(jwks))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    mock.world.lock().unwrap().base = base.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (base, mock)
+}
+
+/// An Edit on a temporary home with the cloud on (a relay token), asking the mock, with short waits.
+fn open(home: &Home, base: &str) -> Client {
+    let client = Client::open(home);
+    let app = &client.app;
+    app.accounts.configure(|settings| {
+        settings.url = base.to_owned();
+        settings.relay_token = Some("test-token".to_owned());
+        settings.open_browser = false;
+        settings.desktop_notices = false;
+    });
+    app.relay.set_url(base);
+    app.relay.set_unchecked_wait(Duration::from_millis(0));
+    app.cloud.set_timing(|timing| {
+        timing.retry_unit = Duration::from_millis(1);
+        timing.file_part = 1 << 20;
+        timing.resumable_from = 1 << 20;
+        timing.query_retry = Duration::from_millis(10);
+    });
+    app.machines.set_times(|times| {
+        times.tick = 50;
+        times.ping = 200;
+        times.pong = 5_000;
+        times.backoff = vec![100];
+        times.idle = 60_000;
+        times.fallback = Some(1_000);
+        times.connect = 5_000;
+    });
+    client
+}
+
+/// Waits until `check` holds, saying `what` when it never does.
+async fn until(what: &str, mut check: impl FnMut() -> bool) {
+    let began = std::time::Instant::now();
+    while !check() {
+        assert!(began.elapsed() < PATIENCE, "never happened: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn called(mock: &Mock, path: &str) -> Vec<Value> {
+    mock.world
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|(one, _)| one == path)
+        .map(|(_, args)| args.clone())
+        .collect()
+}
+
+fn noise(size: usize, seed: u8) -> Vec<u8> {
+    (0..size)
+        .map(|at| (at as u8).wrapping_mul(31).wrapping_add(seed) ^ ((at >> 9) as u8))
+        .collect()
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn gunzip(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(bytes)
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+/// A test pattern with a tone, `seconds` long, 320×240 at 30 fps (H.264 and AAC), when this machine has FFmpeg.
+fn footage(dir: &FsPath, name: &str, seconds: u32) -> Option<PathBuf> {
+    common::ffmpeg()?;
+    std::fs::create_dir_all(dir).unwrap();
+    let out = dir.join(name);
+    let picture = format!("testsrc=size=320x240:rate=30:duration={seconds}");
+    let sound = format!("sine=frequency=440:duration={seconds}");
+    let done = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(&picture)
+        .args(["-f", "lavfi", "-i"])
+        .arg(&sound)
+        .args([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&out)
+        .status()
+        .ok()?;
+    done.success().then_some(out)
+}
+
+/// `path` listed as one of project `id`'s whole exports, `frames` long at 30 fps.
+fn remember(client: &Client, id: &str, path: &FsPath, frames: i64) {
+    let record: ExportRecord = serde_json::from_value(json!({
+        "path": path.to_string_lossy(),
+        "name": path.file_name().unwrap().to_string_lossy(),
+        "finished_ms": now_ms(),
+        "seconds": frames as f64 / 30.0,
+        "bytes": std::fs::metadata(path).unwrap().len(),
+        "frames": frames,
+        "whole": true,
+        "format": "mp4",
+    }))
+    .unwrap();
+    client
+        .app
+        .exports
+        .remember(client.app.store.home(), id, record);
+}
+
+fn reviews_json(home: &Home) -> Value {
+    std::fs::read(home.path().join("reviews.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null)
+}
+
+// ── The machines line and the team's feed ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_line_watches_pings_reconnects_and_carries_the_teams_feed() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+
+    // Signed out, a call says so without asking anyone.
+    let signed_out = Client::open(&home);
+    let refused =
+        machines_line::call(&signed_out.app, &base, "farm", "query", "jobs", &json!({})).await;
+    assert_eq!(
+        refused.unwrap_err(),
+        machines_line::CallError::Line("Sign in to Edit first.".to_owned())
+    );
+    drop(signed_out);
+
+    let other = Home::new();
+    let client = open(&other, &base);
+    let app = Arc::clone(&client.app);
+    let called = machines_line::call(&app, &base, "farm", "mutation", "claim", &json!({ "n": 1 }))
+        .await
+        .unwrap();
+    assert_eq!(called, json!({ "read": true, "name": "claim" }));
+    assert_eq!(
+        mock.world.lock().unwrap().machine_calls[0],
+        json!({ "area": "farm", "kind": "mutation", "name": "claim", "args": { "n": 1 } })
+    );
+
+    // A watch hears what it's read and what the socket pushes, newest only.
+    let heard: Arc<StdMutex<Vec<Value>>> = Arc::default();
+    let line = machines_line::line(&app, &base);
+    let watch = {
+        let heard = Arc::clone(&heard);
+        line.watch(
+            "farm",
+            "jobs",
+            json!({ "mine": true }),
+            Arc::new(move |value| heard.lock().unwrap().push(value)),
+            Arc::new(|error| panic!("the watch ended: {error}")),
+        )
+    };
+    until("the socket's first value", || {
+        heard
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|value| value["pushed"] == json!(1))
+    })
+    .await;
+    until("pings answered", || mock.world.lock().unwrap().pings >= 2).await;
+    assert!(line.healthy());
+    assert_eq!(line.watching(), 1);
+    let sub = mock.world.lock().unwrap().subs[0].clone();
+    assert_eq!(sub["area"], "farm");
+    assert_eq!(sub["name"], "jobs");
+    assert_eq!(sub["args"], json!({ "mine": true }));
+    let id = sub["id"].as_str().unwrap().to_owned();
+    mock.push
+        .send(json!({ "t": "value", "id": id, "seq": 5, "value": { "pushed": 5 } }).to_string())
+        .unwrap();
+    until("a pushed value", || {
+        heard
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|value| value["pushed"] == json!(5))
+    })
+    .await;
+    // An older one is dropped.
+    mock.push
+        .send(json!({ "t": "value", "id": id, "seq": 4, "value": { "pushed": 4 } }).to_string())
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!heard
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|value| value["pushed"] == json!(4)));
+
+    // The team's feed: live on the same line, a notice runs the topic's refresh and tells the pages.
+    let refreshed = Arc::new(AtomicUsize::new(0));
+    let on = {
+        let refreshed = Arc::clone(&refreshed);
+        team_feed::on(
+            &app,
+            "reviews",
+            Arc::new(move || {
+                refreshed.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+    };
+    assert!(!team_feed::live(&app), "not live before it's started");
+    assert_eq!(team_feed::every(&app, 120_000), 120_000);
+    team_feed::start(&app);
+    until("the feed is live", || team_feed::live(&app)).await;
+    assert_eq!(team_feed::every(&app, 120_000), team_feed::RECONCILE_MS);
+    let mut events = app.store.events.subscribe();
+    mock.push
+        .send(json!({ "t": "changed", "topics": ["reviews"] }).to_string())
+        .unwrap();
+    until("the reviews refresh ran", || {
+        refreshed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let told = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            let value: Value = serde_json::from_str(&event.text).unwrap();
+            if value["type"] == "team" {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(told, json!({ "type": "team", "topics": ["reviews"] }));
+
+    // The relay restarting: the socket comes back by itself, the watch is asked for again, and every topic is read
+    // once (anything may have changed meanwhile).
+    mock.push.send("__close__".to_owned()).unwrap();
+    until("the socket opened again", || {
+        mock.world.lock().unwrap().sockets >= 2
+    })
+    .await;
+    until("the watch subscribed again", || {
+        mock.world
+            .lock()
+            .unwrap()
+            .subs
+            .iter()
+            .filter(|one| one["id"] == json!(id))
+            .count()
+            >= 2
+    })
+    .await;
+    until("the feed is live again", || team_feed::live(&app)).await;
+    until("every topic read after the drop", || {
+        refreshed.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert!(machines_line::report(&app).is_empty());
+
+    // A watch stopped is unsubscribed; the feed stopped is no longer live.
+    drop(watch);
+    until("unsubscribed", || {
+        mock.world.lock().unwrap().unsubs.contains(&id)
+    })
+    .await;
+    drop(on);
+    team_feed::stop(&app);
+    assert!(!team_feed::live(&app));
+    app.machines.close_all();
+}
+
+// ── Notes on an edit ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notes_on_an_edit_need_the_cloud_and_round_trip_through_it() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let out_home = Home::new();
+    let signed_out = Client::open(&out_home);
+    let id = signed_out.new_project("No cloud").await;
+    let notes = signed_out.get(&format!("/api/projects/{id}/notes")).await;
+    assert_eq!(notes.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        notes.json()["error"],
+        "notes on an edit need Edit's cloud: sign in first"
+    );
+
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = client.new_project("Noted").await;
+    let path = format!("/api/projects/{id}/notes");
+    assert_eq!(client.get(&path).await.json(), json!([]));
+    let no_words = client
+        .post(&path, json!({ "frame": 3, "text": "  " }))
+        .await;
+    assert_eq!(no_words.status, StatusCode::BAD_REQUEST);
+    assert_eq!(no_words.json()["error"], "a note needs words");
+    let added = client
+        .post(
+            &path,
+            json!({ "frame": 12, "end_frame": 40, "text": "tighter here", "box": { "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4 } }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.text());
+    let added = added.json();
+    assert_eq!(added["text"], "tighter here");
+    assert_eq!(added["now"], 12);
+    assert_eq!(added["nowEnd"], 40);
+    let sent = called(&mock, "edit:addNote").remove(0);
+    assert_eq!(sent["projectId"], json!(id));
+    assert_eq!(sent["frame"], 12);
+    assert_eq!(sent["endFrame"], 40);
+    assert_eq!(
+        sent["box"],
+        json!({ "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4 })
+    );
+    assert!(sent["fps"].as_f64().unwrap() > 0.0);
+    let note = added["id"].as_str().unwrap().to_owned();
+    let listed = client.get(&path).await.json();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["now"], 12);
+
+    let edited = client
+        .put(&format!("{path}/{note}"), json!({ "text": "looser" }))
+        .await;
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.text());
+    assert_eq!(edited.json()["text"], "looser");
+    let missing = client
+        .put(&format!("{path}/note-404"), json!({ "text": "x" }))
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    assert!(missing.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("no such note"));
+
+    let removed = client.delete(&format!("{path}/{note}")).await;
+    assert_eq!(removed.json(), json!({ "removed": true }));
+    assert_eq!(client.get(&path).await.json(), json!([]));
+}
+
+// ── Reviews and shares ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+
+    // Signed out: nothing is shared.
+    let out_home = Home::new();
+    let signed_out = Client::open(&out_home);
+    let lone = signed_out.new_project("Alone").await;
+    let refused = signed_out
+        .post(&format!("/api/projects/{lone}/review/share"), json!({}))
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        refused.json()["error"],
+        "sharing needs Edit's cloud (the relay token)"
+    );
+
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = client.new_project("Review me").await;
+    let none = client
+        .post(&format!("/api/projects/{id}/review/share"), json!({}))
+        .await;
+    assert_eq!(none.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        none.json()["error"],
+        "export the whole edit first: a review shares an export"
+    );
+    let other_language = client
+        .post(
+            &format!("/api/projects/{id}/share"),
+            json!({ "languages": ["es"] }),
+        )
+        .await;
+    assert_eq!(other_language.status, StatusCode::NOT_IMPLEMENTED);
+    let bad_language = client
+        .post(
+            &format!("/api/projects/{id}/share"),
+            json!({ "languages": ["en", "en"] }),
+        )
+        .await;
+    assert_eq!(bad_language.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        client
+            .post(&format!("/api/projects/{id}/share/cancel"), json!({}))
+            .await
+            .json(),
+        json!({ "cancelled": false })
+    );
+
+    // Its cloud copy, by name: not up yet, then up.
+    let cloud = format!("/api/projects/{id}/exports/cloud");
+    assert_eq!(client.get(&cloud).await.status, StatusCode::BAD_REQUEST);
+    let not_yet = client.get(&format!("{cloud}?name=cut.mp4")).await;
+    assert_eq!(not_yet.status, StatusCode::NOT_FOUND);
+    assert_eq!(not_yet.json()["error"], "cut.mp4 isn't in the cloud yet");
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(format!("edit/exports/{id}/cut.mp4"), vec![7; 1234]);
+    let up = client.get(&format!("{cloud}?name=cut.mp4")).await.json();
+    assert_eq!(up["bytes"], 1234);
+    assert!(up["url"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("edit/exports/{id}/cut.mp4")));
+
+    let Some(exported) = footage(&home.path().join("exports"), "Review me.mp4", 2) else {
+        eprintln!("no FFmpeg here: the share itself isn't tried");
+        return;
+    };
+    remember(&client, &id, &exported, 60);
+    let started = client
+        .post(&format!("/api/projects/{id}/review/share"), json!({}))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    until("the share is published", || {
+        reviews_json(&home)["shared"][&id]["url"].is_string()
+    })
+    .await;
+    let state = reviews_json(&home);
+    let shared = &state["shared"][&id];
+    assert_eq!(shared["reviewId"], format!("rev-{id}"));
+    assert_eq!(shared["url"], "https://review.test/r/c1x");
+    assert_eq!(shared["versions"][0]["n"], 1);
+    assert_eq!(
+        shared["versions"][0]["path"],
+        json!(exported.to_string_lossy())
+    );
+    let timeline = shared["versions"][0]["timeline"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prefix = format!("edit/reviews/{id}/{timeline}");
+    {
+        let world = mock.world.lock().unwrap();
+        let copy = &world.objects[&format!("{prefix}/video.mp4")];
+        assert!(copy.len() > 1000);
+        assert!(world.objects.contains_key(&format!("{prefix}/poster.jpg")));
+    }
+    let published = called(&mock, "reviews:publish").remove(0);
+    assert_eq!(published["sourceId"], json!(id));
+    assert_eq!(published["title"], "Review me");
+    assert_eq!(published["kind"], "video");
+    assert_eq!(published["key"], format!("{prefix}/video.mp4"));
+    assert_eq!(published["posterKey"], format!("{prefix}/poster.jpg"));
+    assert_eq!(published["meta"]["timeline"], json!(timeline));
+    assert_eq!(published["meta"]["durationMs"], 2000);
+
+    // The export itself goes up behind it, at full quality, and the review is told.
+    until("the full-quality upload is told", || {
+        called(&mock, "reviews:setMeta")
+            .iter()
+            .any(|args| args["meta"]["fullKey"].is_string() && args["meta"]["fullUpload"].is_null())
+    })
+    .await;
+    let told = called(&mock, "reviews:setMeta")
+        .into_iter()
+        .find(|args| args["meta"]["fullKey"].is_string())
+        .unwrap();
+    let full_key = told["meta"]["fullKey"].as_str().unwrap().to_owned();
+    assert_eq!(told["version"], 1);
+    assert_eq!(
+        full_key,
+        reviews::full_key_of(&prefix, &exported.to_string_lossy())
+    );
+    assert_eq!(
+        mock.world.lock().unwrap().objects[&full_key],
+        std::fs::read(&exported).unwrap()
+    );
+
+    let view = client
+        .get(&format!("/api/projects/{id}/review"))
+        .await
+        .json();
+    assert_eq!(view["review"]["url"], "https://review.test/r/c1x");
+    assert_eq!(
+        view["review"]["versions"],
+        json!([{ "n": 1, "path": exported.to_string_lossy() }])
+    );
+    assert_eq!(view["notes"], json!([]));
+    assert_eq!(view["next"]["replace"], true, "{view}");
+
+    // A reviewer's note is heard: it's on the review and counts as feedback.
+    mock.world.lock().unwrap().review_notes.push(json!({
+        "noteId": "n1", "sourceId": id, "reviewId": format!("rev-{id}"), "version": 1, "text": "Cut the pause",
+        "author": "Sam", "status": "open", "anchor": { "kind": "time", "ms": 500 }, "createdAt": 1, "updatedAt": 2,
+    }));
+    reviews::poll(&client.app).await.unwrap();
+    let view = client
+        .get(&format!("/api/projects/{id}/review"))
+        .await
+        .json();
+    assert_eq!(view["notes"][0]["id"], "n1");
+    assert_eq!(view["notes"][0]["text"], "Cut the pause");
+    assert_eq!(view["notes"][0]["author"], "Sam");
+    assert_eq!(view["notes"][0]["status"], "open");
+    // A note on the latest version: the next share is a new version (the edit, unchanged, still says so).
+    assert_eq!(
+        view["next"],
+        json!({ "version": 1, "replace": false, "unchanged": true })
+    );
+    assert_eq!(reviews::next_share(&client.app, &id), (2, false));
+    assert_eq!(reviews::open_counts(&client.app).get(&id), Some(&1));
+    assert_eq!(reviews_json(&home)["notes"]["n1"]["project"], json!(id));
+    assert_eq!(reviews_json(&home)["cursor"], 1);
+    // A note the cursor missed is found by the reconciliation.
+    mock.world.lock().unwrap().review_notes.insert(
+        0,
+        json!({ "noteId": "n0", "sourceId": id, "version": 1, "text": "Missed", "author": "Kim", "status": "open" }),
+    );
+    assert_eq!(reviews::reconcile(&client.app).await, vec![id.clone()]);
+    assert_eq!(reviews::open_counts(&client.app).get(&id), Some(&2));
+
+    // The reviewer's own file comes down beside the export.
+    let pulled = client
+        .post(&format!("/api/projects/{id}/review/pull"), json!({}))
+        .await;
+    assert_eq!(pulled.status, StatusCode::OK, "{}", pulled.text());
+    let pulled = pulled.json();
+    assert_eq!(pulled["version"], 1);
+    assert!(pulled["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("Review me-review-v1.mp4"));
+    assert!(pulled["bytes"].as_u64().unwrap() > 1000);
+
+    // Approved: the cloud notes it and so does reviews.json.
+    let approved = client
+        .post(&format!("/api/projects/{id}/review/approve"), json!({}))
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text());
+    assert_eq!(approved.json(), json!({ "version": 1, "deleted": [] }));
+    assert_eq!(reviews_json(&home)["shared"][&id]["approved"]["version"], 1);
+    assert_eq!(reviews::approved_version(&client.app, &id), Some(1));
+
+    // Deleted for good: the cloud's review, its files and what this computer kept of it.
+    let removed = client.delete(&format!("/api/projects/{id}/review")).await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.text());
+    let removed = removed.json();
+    assert_eq!(removed["removed"], true);
+    assert!(removed["files"].as_u64().unwrap() >= 2);
+    let state = reviews_json(&home);
+    assert!(state["shared"].get(&id).is_none());
+    assert!(state["notes"].as_object().unwrap().is_empty());
+    assert!(!mock
+        .world
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .any(|key| key.starts_with(&format!("edit/reviews/{id}/"))));
+    assert!(exported.exists(), "the export itself stays");
+    let gone = client.delete(&format!("/api/projects/{id}/review")).await;
+    assert_eq!(gone.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        gone.json()["error"],
+        "this project has no review link to delete"
+    );
+}
+
+// ── Google Drive ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drive_uploads_exports_checks_links_and_imports_a_folders_videos() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    drive::forget();
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = client.new_project("Drive me").await;
+    let exports = home.path().join("exports");
+    std::fs::create_dir_all(&exports).unwrap();
+    let file = exports.join("Drive me.mp4");
+    std::fs::write(&file, noise(300_000, 3)).unwrap();
+    remember(&client, &id, &file, 60);
+
+    // Into a folder, then again over the same file (its link kept).
+    let folder = "https://drive.google.com/drive/folders/FOLDERabc123456";
+    let route = format!("/api/projects/{id}/exports/drive");
+    let up = client
+        .post(
+            &route,
+            json!({ "path": file.to_string_lossy(), "folder": folder }),
+        )
+        .await;
+    assert_eq!(up.status, StatusCode::OK, "{}", up.text());
+    let up = up.json();
+    let file_id = up["file_id"].as_str().unwrap().to_owned();
+    assert_eq!(up["url"], drive::view_url(&file_id));
+    assert_eq!(up["name"], "Drive me.mp4");
+    {
+        let world = mock.world.lock().unwrap();
+        assert_eq!(world.drive_files[&file_id].1, noise(300_000, 3));
+        assert_eq!(world.permissions, vec![file_id.clone()]);
+        let (name, parents, replacing) = world.sessions.values().next().unwrap().clone();
+        assert_eq!(name, "Drive me.mp4");
+        assert_eq!(parents, json!(["FOLDERabc123456"]));
+        assert_eq!(replacing, None);
+    }
+    std::fs::write(&file, noise(200_000, 9)).unwrap();
+    let again = client
+        .post(
+            &route,
+            json!({ "path": file.to_string_lossy(), "folder": folder, "replace": true }),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    assert_eq!(again.json()["file_id"], json!(file_id));
+    {
+        let world = mock.world.lock().unwrap();
+        assert_eq!(world.drive_files[&file_id].1, noise(200_000, 9));
+        assert_eq!(
+            world.permissions.len(),
+            1,
+            "a replaced file was shared already"
+        );
+    }
+    let stranger = client
+        .post(
+            &route,
+            json!({ "path": "/nowhere/else.mp4", "folder": folder }),
+        )
+        .await;
+    assert_eq!(stranger.status, StatusCode::BAD_REQUEST);
+    let no_folder = client
+        .post(
+            &route,
+            json!({ "path": file.to_string_lossy(), "folder": "a folder?" }),
+        )
+        .await;
+    assert_eq!(no_folder.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        no_folder.json()["error"],
+        "the Drive folder as its link or id"
+    );
+
+    // The project's own Drive link: kept while the file is there, cleared once it's gone.
+    let link = format!("/api/projects/{id}/drive");
+    assert_eq!(client.get(&link).await.json(), json!({ "drive": null }));
+    let set = |file: &str| {
+        let file = file.to_owned();
+        client
+            .app
+            .store
+            .update(&id, "test", move |project| {
+                project.drive = Some(edit_core::DriveFile {
+                    url: drive::view_url(&file),
+                    file_id: file,
+                    name: "Drive me.mp4".to_owned(),
+                    uploaded_ms: 1,
+                });
+                Ok(())
+            })
+            .unwrap();
+    };
+    set(&file_id);
+    assert_eq!(
+        client.get(&link).await.json()["drive"]["file_id"],
+        json!(file_id)
+    );
+    set("gonefile123456");
+    assert_eq!(client.get(&link).await.json(), json!({ "drive": null }));
+    assert!(client.app.store.get(&id).unwrap().project.drive.is_none());
+
+    // Footage from a link: neither a folder nor a file is refused.
+    let import = format!("/api/projects/{id}/import-drive");
+    let neither = client
+        .post(&import, json!({ "url": "https://example.com/video" }))
+        .await;
+    assert_eq!(neither.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        neither.json()["error"],
+        "that isn't a Google Drive folder or file link"
+    );
+    let empty = client
+        .post(
+            &import,
+            json!({ "url": "https://drive.google.com/drive/folders/EMPTYabc1234567" }),
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        empty.json()["error"],
+        "there's no video in that Drive folder"
+    );
+
+    let Some(clip) = footage(&home.path().join("made"), "clip.mp4", 2) else {
+        eprintln!("no FFmpeg here: the import itself isn't tried");
+        return;
+    };
+    {
+        let mut world = mock.world.lock().unwrap();
+        world.drive_files.insert(
+            "vidfile0000001".to_owned(),
+            ("clip one.mp4".to_owned(), std::fs::read(&clip).unwrap()),
+        );
+        world.drive_files.insert(
+            "docfile0000001".to_owned(),
+            ("Notes".to_owned(), b"the doc".to_vec()),
+        );
+        world.folder = vec![
+            (
+                "docfile0000001".to_owned(),
+                "Notes".to_owned(),
+                "application/vnd.google-apps.document".to_owned(),
+            ),
+            (
+                "vidfile0000001".to_owned(),
+                "clip one.mp4".to_owned(),
+                "video/mp4".to_owned(),
+            ),
+        ];
+    }
+    let url = "https://drive.google.com/drive/folders/IMPORTabc12345";
+    let imported = client.post(&import, json!({ "url": url })).await;
+    assert_eq!(imported.status, StatusCode::OK, "{}", imported.text());
+    let imported = imported.json();
+    assert_eq!(imported["added"].as_array().unwrap().len(), 1, "{imported}");
+    assert_eq!(imported["errors"], json!([]));
+    assert!(!imported["project"]["clips"].as_array().unwrap().is_empty());
+    let landed = client
+        .app
+        .store
+        .uploads_dir(&id)
+        .join("drive")
+        .join("vidfile0000001")
+        .join("clip one.mp4");
+    assert_eq!(
+        std::fs::read(&landed).unwrap(),
+        std::fs::read(&clip).unwrap()
+    );
+    assert!(!client
+        .app
+        .store
+        .uploads_dir(&id)
+        .join("drive")
+        .join("docfile0000001")
+        .exists());
+    let key = drive_import::import_key(&id, url);
+    assert!(client.app.jobs.get(&key).is_none_or(|job| !job.live()));
+
+    // One file by its link: named as Drive names it.
+    let one = client
+        .post(
+            &import,
+            json!({ "url": "https://drive.google.com/file/d/vidfile0000001/view", "place": false }),
+        )
+        .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.text());
+}
+
+// ── Problem reports, the log and the self-check ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reports_go_to_the_team_and_only_admins_read_them() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = Arc::clone(&client.app);
+    assert_eq!(
+        problem_reports::send(&app, "It froze").await.unwrap_err(),
+        "Sign in to Edit to send a report."
+    );
+    let not_admin = client.get("/api/reports").await;
+    assert_eq!(not_admin.status, StatusCode::BAD_REQUEST);
+    assert_eq!(not_admin.json()["error"], problem_reports::ADMINS_ONLY);
+
+    app.accounts.signed_in_for_tests(&[], false);
+    app.accounts.hold_token_for_tests("test-access");
+    assert_eq!(
+        problem_reports::send(&app, "   ").await.unwrap_err(),
+        "the report is empty"
+    );
+    let key = problem_reports::send(&app, "It froze\non the second cut\n\nthen came back")
+        .await
+        .unwrap();
+    assert!(key.starts_with("edit/reports/2"), "{key}");
+    let sent = String::from_utf8(mock.world.lock().unwrap().objects[&key].clone()).unwrap();
+    assert!(
+        sent.starts_with("From: Test Person <test@example.com>\nMac: "),
+        "{sent}"
+    );
+    assert!(sent.ends_with("It froze\non the second cut\n\nthen came back"));
+    let kept = std::fs::read_dir(home.path().join("reports-sent"))
+        .unwrap()
+        .count();
+    assert_eq!(kept, 1);
+    problem_reports::publish_latest(&app, "the latest report")
+        .await
+        .unwrap();
+    assert!(mock
+        .world
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .any(|key| key.starts_with("edit/reports/latest/")));
+    assert_eq!(
+        client.get("/api/reports/latest").await.json()["error"],
+        problem_reports::ADMINS_ONLY
+    );
+
+    app.accounts.signed_in_for_tests(&[], true);
+    let pulled = client.get("/api/reports?days=1").await;
+    assert_eq!(pulled.status, StatusCode::OK, "{}", pulled.text());
+    let reports = pulled.json()["reports"].clone();
+    assert_eq!(reports.as_array().unwrap().len(), 1, "{reports}");
+    assert_eq!(reports[0]["key"], json!(key));
+    assert_eq!(reports[0]["from"], "Test Person <test@example.com>");
+    assert_eq!(reports[0]["mac"], json!(app.machine));
+    assert_eq!(
+        reports[0]["summary"],
+        "It froze on the second cut then came back"
+    );
+    let latest = client.get("/api/reports/latest").await.json()["reports"].clone();
+    assert_eq!(latest.as_array().unwrap().len(), 1);
+    assert!(latest[0]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("the latest report"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_is_shipped_once_a_line_and_the_self_check_says_what_it_sees() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = Arc::clone(&client.app);
+    let logs = home.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let log = logs.join("edit.log");
+    std::fs::write(&log, "first line shipped\nsecond line shipped\npartial").unwrap();
+    let crashes = tempfile::tempdir().unwrap();
+    log_ship::start(&app, Some(crashes.path().to_path_buf()));
+    let shipped = |mock: &Mock| -> Vec<String> {
+        let world = mock.world.lock().unwrap();
+        let mut keys: Vec<&String> = world
+            .objects
+            .keys()
+            .filter(|key| key.starts_with(log_ship::LOGS) && !key.contains("timings"))
+            .collect();
+        keys.sort();
+        keys.iter()
+            .map(|key| gunzip(&world.objects[*key]))
+            .collect()
+    };
+    until("the log is shipped", || {
+        shipped(&mock)
+            .iter()
+            .any(|text| text.contains("second line shipped"))
+    })
+    .await;
+    let first = shipped(&mock).join("");
+    assert!(first.contains("first line shipped"));
+    assert!(
+        !first.contains("partial"),
+        "a line still being written waits"
+    );
+    let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    std::io::Write::write_all(&mut file, b" now whole\nthird line shipped\n").unwrap();
+    drop(file);
+    log_ship::ship(&app).await;
+    let all = shipped(&mock);
+    let last = all
+        .iter()
+        .find(|text| text.contains("third line shipped"))
+        .unwrap();
+    assert!(last.contains("partial now whole"));
+    assert!(!last.contains("first line shipped"), "each line once");
+
+    // The self-check: Edit's own rules against this computer.
+    let free = edit_server::cache_cleanup::free_bytes(home.path());
+    app.cloud_media
+        .keep_free
+        .store(free + 10_000_000_000, Ordering::Relaxed);
+    let said = remote_actions::self_check(&app);
+    assert!(
+        said.iter()
+            .any(|line| line.contains("nothing new is kept on this computer, footage streams")),
+        "{said:?}"
+    );
+    app.cloud_media.keep_free.store(0, Ordering::Relaxed);
+    let said = remote_actions::self_check(&app);
+    assert_eq!(
+        said.iter()
+            .any(|line| line.contains("nothing new is kept on this computer")),
+        free < 2_000_000_000,
+        "{said:?}"
+    );
+}
+
+// ── Self-update ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_update_is_found_per_channel_checked_and_swapped_in() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let work = tempfile::tempdir().unwrap();
+    let package = work.path().join("package");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("edit"), "#!/bin/sh\necho new\n").unwrap();
+    std::fs::write(package.join("edit-helper"), "#!/bin/sh\necho helper\n").unwrap();
+    #[cfg(unix)]
+    for name in ["edit", "edit-helper"] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(package.join(name), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let tarball = work.path().join("edit.tar.gz");
+    let made = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&package)
+        .args(["edit", "edit-helper"])
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let bytes = std::fs::read(&tarball).unwrap();
+    let asset = format!("edit-{}.tar.gz", edit_server::update::asset_target());
+    let release = |tag: &str, published: &str, digest: &str| {
+        json!({
+            "tag_name": tag,
+            "published_at": published,
+            "draft": false,
+            "assets": [{
+                "name": asset,
+                "browser_download_url": format!("{base}/gh/download/edit.tar.gz"),
+                "size": bytes.len(),
+                "digest": format!("sha256:{digest}"),
+            }],
+        })
+    };
+    {
+        let mut world = mock.world.lock().unwrap();
+        world.releases = json!([
+            release("nightly-5", "2026-01-01T00:00:00Z", &hex_of(&bytes)),
+            release("nightly-99999", "2026-12-01T00:00:00Z", &hex_of(&bytes)),
+            { "tag_name": "nightly-100000", "published_at": "2026-12-02T00:00:00Z", "assets": [] },
+        ]);
+        world.bad_releases = json!([release(
+            "nightly-99999",
+            "2026-12-01T00:00:00Z",
+            &"0".repeat(64)
+        )]);
+        world.archive = bytes.clone();
+    }
+    let bin = work.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("edit");
+    std::fs::write(&exe, "old").unwrap();
+
+    // A download that doesn't match its checksum is refused, and nothing is swapped.
+    let bad_home = Home::new();
+    let bad = Client::open(&bad_home);
+    let untouched = bin.join("untouched");
+    std::fs::write(&untouched, "old").unwrap();
+    bad.app.updater.use_sources(|sources| {
+        sources.api = format!("{base}/gh-bad/releases");
+        sources.feed = None;
+        sources.enabled = Some(true);
+        sources.exe = Some(untouched.clone());
+    });
+    assert_eq!(
+        bad.get("/api/update").await.json()["latest"],
+        "nightly-99999"
+    );
+    assert_eq!(
+        bad.post("/api/update", json!({})).await.json()["phase"],
+        "downloading"
+    );
+    let began = std::time::Instant::now();
+    let failed = loop {
+        let now = bad.get("/api/update").await.json();
+        if now["phase"] == "idle" {
+            break now;
+        }
+        assert!(
+            began.elapsed() < PATIENCE,
+            "the bad update never ended: {now}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("the download is corrupt"),
+        "{failed}"
+    );
+    assert_eq!(std::fs::read_to_string(&untouched).unwrap(), "old");
+
+    let home = Home::new();
+    let client = Client::open(&home);
+    client.app.updater.use_sources(|sources| {
+        sources.api = format!("{base}/gh/releases");
+        sources.feed = None;
+        sources.enabled = Some(true);
+        sources.exe = Some(exe.clone());
+    });
+    let status = client.get("/api/update").await.json();
+    assert_eq!(status["latest"], "nightly-99999", "{status}");
+    assert_eq!(status["channel"], "nightly");
+    assert_eq!(status["phase"], "idle");
+    assert_eq!(status["enabled"], true);
+
+    let wrong = client
+        .put("/api/update/channel", json!({ "channel": "beta" }))
+        .await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        wrong.json()["error"],
+        "no such channel: beta (nightly or stable)"
+    );
+    let stable = client
+        .put("/api/update/channel", json!({ "channel": "stable" }))
+        .await
+        .json();
+    assert_eq!(stable["channel"], "stable");
+    assert_eq!(stable["latest"], Value::Null, "no stable release yet");
+    assert_eq!(edit_server::update::read_channel(home.path()), "stable");
+    let nightly = client
+        .put("/api/update/channel", json!({ "channel": "nightly" }))
+        .await
+        .json();
+    assert_eq!(nightly["latest"], "nightly-99999");
+
+    let installing = client.post("/api/update", json!({})).await;
+    assert_eq!(installing.status, StatusCode::OK, "{}", installing.text());
+    assert_eq!(installing.json()["phase"], "downloading");
+    let began = std::time::Instant::now();
+    loop {
+        let now = client.get("/api/update").await.json();
+        if now["phase"] == "restarting" {
+            break;
+        }
+        assert_eq!(now["error"], Value::Null, "{now}");
+        assert!(began.elapsed() < PATIENCE, "never installed: {now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&exe).unwrap(),
+        "#!/bin/sh\necho new\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(bin.join("edit.prev")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        std::fs::read_to_string(bin.join("edit-helper")).unwrap(),
+        "#!/bin/sh\necho helper\n"
+    );
+    until("the restart is asked for", edit_server::update::restarting).await;
+}
+
+// ── The tunnel's door ──
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The modulus and exponent of an RSAPublicKey (RFC 8017 DER).
+fn rsa_parts(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn length(der: &[u8], at: &mut usize) -> usize {
+        let first = der[*at];
+        *at += 1;
+        if first < 0x80 {
+            return usize::from(first);
+        }
+        let mut length = 0;
+        for _ in 0..(first & 0x7f) {
+            length = (length << 8) | usize::from(der[*at]);
+            *at += 1;
+        }
+        length
+    }
+    fn integer(der: &[u8], at: &mut usize) -> Vec<u8> {
+        assert_eq!(der[*at], 0x02);
+        *at += 1;
+        let size = length(der, at);
+        let bytes = der[*at..*at + size].to_vec();
+        *at += size;
+        let first = bytes
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(bytes.len());
+        bytes[first..].to_vec()
+    }
+    let mut at = 0;
+    assert_eq!(der[at], 0x30);
+    at += 1;
+    length(der, &mut at);
+    let n = integer(der, &mut at);
+    let e = integer(der, &mut at);
+    (n, e)
+}
+
+fn jwt(key: &RsaKeyPair, kid: &str, claims: &Value) -> String {
+    let head = b64(json!({ "alg": "RS256", "typ": "JWT", "kid": kid })
+        .to_string()
+        .as_bytes());
+    let body = b64(claims.to_string().as_bytes());
+    let signing = format!("{head}.{body}");
+    let mut signature = vec![0; key.public_modulus_len()];
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        signing.as_bytes(),
+        &mut signature,
+    )
+    .unwrap();
+    format!("{signing}.{}", b64(&signature))
+}
+
+/// A request through the door, as the tunnel brings it.
+async fn knock(
+    door: &Router,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> Answer {
+    let mut request = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let body = match body {
+        Some(body) => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = door
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    Answer {
+        status,
+        headers,
+        bytes,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_door_takes_good_tokens_keeps_a_session_and_answers_remote() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let key = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let stranger_key = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let (n, e) = rsa_parts(key.public_key().as_ref());
+    let jwks = json!({ "keys": [{ "kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig", "n": b64(&n), "e": b64(&e) }] });
+    mock.world.lock().unwrap().jwks = jwks.clone();
+    let now = now_ms() / 1000;
+    let claims = |sub: &str, admin: bool| json!({ "iss": base, "aud": "edit", "sub": sub, "exp": now + 3600, "iat": now, "admin": admin, "name": "Ada" });
+
+    // The keys and the checks, on their own.
+    let keys = tunnel::parse_jwks(&jwks);
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].n, n);
+    let good = jwt(&key, "k1", &claims("person-test", false));
+    let verified = tunnel::verify(&good, &keys, &base, "edit", now_ms()).unwrap();
+    assert_eq!(verified.sub, "person-test");
+    assert!(!verified.admin);
+    assert_eq!(verified.name.as_deref(), Some("Ada"));
+    assert!(tunnel::verify(&good, &keys, "https://elsewhere.test", "edit", now_ms()).is_err());
+    assert!(tunnel::verify(&good, &keys, &base, "edit", now_ms() + 2 * 3_600_000).is_err());
+    assert_eq!(
+        tunnel::verify(
+            &jwt(&key, "k9", &claims("person-test", false)),
+            &keys,
+            &base,
+            "edit",
+            now_ms()
+        ),
+        Err(tunnel::Refused::NoKey)
+    );
+    let forged = jwt(&stranger_key, "k1", &claims("person-test", true));
+    assert!(tunnel::verify(&forged, &keys, &base, "edit", now_ms()).is_err());
+    let mut tampered: Vec<&str> = good.split('.').collect();
+    let admin_body = b64(claims("person-test", true).to_string().as_bytes());
+    tampered[1] = &admin_body;
+    assert!(tunnel::verify(&tampered.join("."), &keys, &base, "edit", now_ms()).is_err());
+
+    let home = Home::new();
+    let client = open(&home, &base);
+    assert_eq!(
+        client.get("/api/host/status").await.json()["tunnel"],
+        Value::Null
+    );
+    let door = tunnel::door_router(Arc::clone(&client.app));
+    let hello = "/remote/hello";
+    assert_eq!(
+        knock(&door, Method::GET, hello, &[], None).await.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "nobody signed in here"
+    );
+    client.app.accounts.signed_in_for_tests(&[], false);
+    let unsigned = knock(&door, Method::GET, hello, &[], None).await;
+    assert_eq!(unsigned.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unsigned.header("cache-control"), Some("no-store"));
+    let bearer = |token: &str| format!("Bearer {token}");
+    for token in [
+        "nonsense".to_owned(),
+        forged.clone(),
+        tampered.join("."),
+        jwt(
+            &key,
+            "k1",
+            &json!({ "iss": base, "aud": "other", "sub": "person-test", "exp": now + 60 }),
+        ),
+        jwt(
+            &key,
+            "k1",
+            &json!({ "iss": base, "aud": "edit", "sub": "person-test", "exp": now - 3600 }),
+        ),
+    ] {
+        let answer = knock(
+            &door,
+            Method::GET,
+            hello,
+            &[("authorization", &bearer(&token))],
+            None,
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{token}");
+    }
+    let someone = jwt(&key, "k1", &claims("someone-else", false));
+    let elsewhere = knock(
+        &door,
+        Method::GET,
+        hello,
+        &[("authorization", &bearer(&someone))],
+        None,
+    )
+    .await;
+    assert_eq!(elsewhere.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        elsewhere.json()["error"],
+        "This computer's Edit is signed in to someone else."
+    );
+
+    // The owner: hello, then a session cookie that stands for the token.
+    let owner = bearer(&good);
+    let said = knock(
+        &door,
+        Method::GET,
+        hello,
+        &[("authorization", &owner)],
+        None,
+    )
+    .await;
+    assert_eq!(said.status, StatusCode::OK, "{}", said.text());
+    let said = said.json();
+    assert_eq!(said["name"], json!(client.app.machine));
+    assert_eq!(said["person"], "test@example.com");
+    assert!(said["build"].is_string());
+    let session = knock(
+        &door,
+        Method::POST,
+        "/remote/session",
+        &[("authorization", &owner)],
+        None,
+    )
+    .await;
+    assert_eq!(session.status, StatusCode::OK);
+    assert_eq!(
+        session.json(),
+        json!({ "ok": true, "expires_in": tunnel::SESSION_MS / 1000 })
+    );
+    let cookie = session.header("set-cookie").unwrap().to_owned();
+    assert!(cookie.starts_with("edit_remote="));
+    assert!(
+        cookie.contains("HttpOnly")
+            && cookie.contains("Secure")
+            && cookie.contains("Max-Age=43200")
+    );
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let by_cookie = knock(&door, Method::GET, hello, &[("cookie", &cookie)], None).await;
+    assert_eq!(by_cookie.status, StatusCode::OK);
+    let no_new = knock(
+        &door,
+        Method::POST,
+        "/remote/session",
+        &[("cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(no_new.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        no_new.json()["error"],
+        "A session is made with the access token."
+    );
+    let unknown_cookie = knock(
+        &door,
+        Method::GET,
+        hello,
+        &[("cookie", "edit_remote=made-up")],
+        None,
+    )
+    .await;
+    assert_eq!(unknown_cookie.status, StatusCode::UNAUTHORIZED);
+    // Behind the door, Edit's own routes.
+    let routed = knock(
+        &door,
+        Method::GET,
+        "/api/host/status",
+        &[("cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(routed.status, StatusCode::OK, "{}", routed.text());
+    assert_eq!(routed.json()["tunnel"], Value::Null);
+
+    // Admin-only answers.
+    for (method, path) in [
+        (Method::GET, "/remote/diagnostics"),
+        (Method::GET, "/remote/logs"),
+        (Method::POST, "/remote/admin"),
+    ] {
+        let refused = knock(
+            &door,
+            method,
+            path,
+            &[("authorization", &owner)],
+            Some(json!({ "do": "say" })),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(refused.json()["error"], "Admins only.");
+    }
+    let admin = bearer(&jwt(&key, "k1", &claims("admin-person", true)));
+    let diagnostics = knock(
+        &door,
+        Method::GET,
+        "/remote/diagnostics",
+        &[("authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(diagnostics.status, StatusCode::OK);
+    assert!(diagnostics
+        .header("content-type")
+        .unwrap()
+        .starts_with("text/plain"));
+    assert!(!diagnostics.text().is_empty());
+    let logs = knock(
+        &door,
+        Method::GET,
+        "/remote/logs?since=1h&lines=5",
+        &[("authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(logs.status, StatusCode::OK, "{}", logs.text());
+    assert!(logs.json()["lines"].is_array());
+    let mut events = client.app.store.events.subscribe();
+    let say = knock(
+        &door,
+        Method::POST,
+        "/remote/admin",
+        &[("authorization", &admin)],
+        Some(json!({ "do": "say", "message": "Looking at your exports" })),
+    )
+    .await;
+    assert_eq!(say.json(), json!({ "ok": true, "detail": "shown" }));
+    let told = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            let value: Value = serde_json::from_str(&event.text).unwrap();
+            if value["type"] == "remote-say" {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        told,
+        json!({ "type": "remote-say", "by": "Ada", "text": "Looking at your exports" })
+    );
+    let unknown = knock(
+        &door,
+        Method::POST,
+        "/remote/admin",
+        &[("authorization", &admin)],
+        Some(json!({ "do": "dance" })),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+    assert_eq!(unknown.json()["error"], "unknown admin action \"dance\"");
+    let not_json = knock(
+        &door,
+        Method::POST,
+        "/remote/admin",
+        &[("authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(not_json.status, StatusCode::BAD_REQUEST);
+    let missing = knock(
+        &door,
+        Method::GET,
+        "/remote/nothing",
+        &[("authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}

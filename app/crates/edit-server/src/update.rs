@@ -1,0 +1,833 @@
+//! Self-update from the repo's GitHub Releases (update.ts): releases (`v0.0.1`) and nightlies (`nightly-12`). The
+//! channel (`<home>/update.json`, Settings → Updates) picks which: Nightly offers whichever of the two came out last,
+//! Stable releases only.
+//!
+//!   GET  /api/update          whether a newer build is out: {current, latest, channel, phase, progress, error, enabled}
+//!   POST /api/update          downloads it, checks its SHA-256, swaps it in (the one it replaces kept as `<exe>.prev`)
+//!                             and starts again in place once the server has stopped cleanly (an exec: same pid,
+//!                             flags and ports)
+//!   PUT  /api/update/channel  `{channel: "nightly" | "stable"}`
+//!
+//! Each look reads the releases' Atom feed, which GitHub's API limit doesn't cover; the API is asked only when the
+//! feed's tags change (or every 30 min, every 3 while a tag is still building). Only release builds (`EDIT_BUILD`
+//! set) update themselves; a source build would otherwise swap out cargo's.
+//!
+//! Edit.app's zip (macOS bundles, signature checked) and the release archive's layout for the Rust server are Slice
+//! 10's (MIGRATION.md): this installs the `edit-<target>.tar.gz` archive's binary named as the running one.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use parking_lot::{Mutex, RwLock};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::config::BUILD;
+use crate::files::now_ms;
+use crate::{diag, App};
+
+const REPO: &str = "spheceo/edit";
+/// A new release shows up within this long of the editor asking.
+const CHECK_EVERY: Duration = Duration::from_secs(60);
+/// A tag still building is waited on sooner for this long after it appeared.
+const BUILDING_MOST_MS: u64 = 90 * 60_000;
+/// The API is asked again after this long even with the feed unchanged...
+const ASK_ANYWAY_MS: u64 = 30 * 60_000;
+/// ...or this soon while the feed has a tag the API's answer lacks (its build is still uploading).
+const ASK_WHILE_BUILDING_MS: u64 = 3 * 60_000;
+
+/// The newest release with a build for this machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone)]
+struct Answered {
+    tags: String,
+    release: Option<Release>,
+    at: u64,
+    since: u64,
+}
+
+struct State {
+    latest: Option<Release>,
+    checked: Option<Instant>,
+    checking: bool,
+    phase: &'static str,
+    progress: f64,
+    error: Option<String>,
+    channel: Option<String>,
+}
+
+/// Where it asks (tests point these at their own server) and what it installs over.
+#[derive(Clone, Debug)]
+pub struct Sources {
+    pub api: String,
+    pub feed: Option<String>,
+    /// Whether this build updates itself (`None`: release builds only).
+    pub enabled: Option<bool>,
+    /// The binary an install replaces (`None`: the running one).
+    pub exe: Option<PathBuf>,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            api: format!("https://api.github.com/repos/{REPO}/releases"),
+            feed: Some(format!("https://github.com/{REPO}/releases.atom")),
+            enabled: None,
+            exe: None,
+        }
+    }
+}
+
+pub struct Updater {
+    state: Mutex<State>,
+    sources: RwLock<Sources>,
+    answered: Mutex<HashMap<String, Answered>>,
+}
+
+impl Default for Updater {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State {
+                latest: None,
+                checked: None,
+                checking: false,
+                phase: "idle",
+                progress: 0.0,
+                error: None,
+                channel: None,
+            }),
+            sources: RwLock::new(Sources::default()),
+            answered: Mutex::default(),
+        }
+    }
+}
+
+impl Updater {
+    /// Tests: where it asks, and what it installs over.
+    pub fn use_sources(&self, change: impl FnOnce(&mut Sources)) {
+        change(&mut self.sources.write());
+        let mut state = self.state.lock();
+        state.latest = None;
+        state.checked = None;
+    }
+
+    fn enabled(&self) -> bool {
+        self.sources.read().enabled.unwrap_or_else(release_build)
+    }
+}
+
+/// Whether this build installs updates itself: a release build, not on Windows.
+pub fn release_build() -> bool {
+    !cfg!(windows) && option_env!("EDIT_BUILD").is_some()
+}
+
+/// This build's version ("0.2.0"), and its nightly number when it's one.
+fn version() -> &'static str {
+    BUILD.strip_prefix('v').unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+fn nightly() -> Option<u64> {
+    BUILD.strip_prefix("nightly-")?.parse().ok()
+}
+
+/// The release archive for this machine, as the release workflow names it.
+pub fn asset_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", _) => "x86_64-apple-darwin",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => "x86_64-unknown-linux-gnu",
+    }
+}
+
+fn asset_name() -> String {
+    format!("edit-{}.tar.gz", asset_target())
+}
+
+/// The channel set in `<home>/update.json`: nightly unless set to stable.
+pub fn read_channel(home: &Path) -> String {
+    let stable = std::fs::read(home.join("update.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|value| value.get("channel").and_then(Value::as_str) == Some("stable"));
+    if stable { "stable" } else { "nightly" }.to_owned()
+}
+
+fn write_channel(home: &Path, channel: &str) -> Result<(), String> {
+    let path = home.join("update.json");
+    std::fs::create_dir_all(home)
+        .and_then(|()| std::fs::write(&path, format!("{}\n", json!({ "channel": channel }))))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Whether `version` ("0.2.0") is newer than `current`.
+pub fn newer(version: &str, current: &str) -> bool {
+    let parse = |text: &str| -> Option<Vec<u128>> {
+        let parts: Vec<&str> = text.trim_start_matches('v').split('.').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        parts
+            .iter()
+            .map(|part| {
+                let digits = part.strip_prefix('+').unwrap_or(part);
+                (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+                    .then(|| digits.parse::<u128>().ok())
+                    .flatten()
+            })
+            .collect()
+    };
+    match (parse(version), parse(current)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+/// Whether `tag` ("v0.0.1", "nightly-12") is ahead of this build: a nightly by its number, a release by its version.
+pub fn ahead(tag: &str, version: &str, nightly: Option<u64>) -> bool {
+    match tag
+        .strip_prefix("nightly-")
+        .and_then(|number| number.parse::<u64>().ok())
+    {
+        Some(number) => nightly.is_none_or(|mine| number > mine),
+        None => newer(tag, version),
+    }
+}
+
+/// Whether the feed's `tags` have a build for `channel` ahead of this one and of `answer` (the API's newest):
+/// pushed, not yet published.
+pub fn building(
+    tags: &str,
+    channel: &str,
+    answer: Option<&str>,
+    version: &str,
+    nightly: Option<u64>,
+) -> bool {
+    let number = |tag: &str| {
+        tag.strip_prefix("nightly-")
+            .and_then(|n| n.parse::<u64>().ok())
+    };
+    tags.split(' ')
+        .filter(|tag| {
+            !tag.is_empty()
+                && Some(*tag) != answer
+                && (channel == "nightly" || tag.starts_with('v'))
+        })
+        .any(|tag| {
+            if !ahead(tag, version, nightly) {
+                return false;
+            }
+            let Some(answer) = answer else { return true };
+            match (number(tag), number(answer)) {
+                (Some(mine), Some(theirs)) => mine > theirs,
+                (None, None) => newer(tag, answer),
+                _ => false,
+            }
+        })
+}
+
+/// The release or nightly published last that has a build for this machine.
+pub fn latest_build(releases: &[Value], name: &str) -> Option<Value> {
+    let mut newest: Option<&Value> = None;
+    for release in releases {
+        if release.get("draft") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Some(published) = release.get("published_at").and_then(Value::as_str) else {
+            continue;
+        };
+        let has = release
+            .get("assets")
+            .and_then(Value::as_array)
+            .is_some_and(|assets| {
+                assets
+                    .iter()
+                    .any(|asset| asset.get("name").and_then(Value::as_str) == Some(name))
+            });
+        if !has {
+            continue;
+        }
+        let later = newest.is_none_or(|kept| {
+            kept.get("published_at")
+                .and_then(Value::as_str)
+                .is_none_or(|kept| published > kept)
+        });
+        if later {
+            newest = Some(release);
+        }
+    }
+    newest.cloned()
+}
+
+fn client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("edit-updater")
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+/// GETs `url`: its status and body.
+async fn fetch_text(url: &str) -> Result<(u16, String), String> {
+    let answer = client()
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|error| format!("could not reach GitHub: {}", crate::service::words(&error)))?;
+    let status = answer.status().as_u16();
+    let body = answer
+        .text()
+        .await
+        .map_err(|error| format!("could not reach GitHub: {}", crate::service::words(&error)))?;
+    Ok((status, body))
+}
+
+/// Every tag in the releases' feed, sorted and joined.
+async fn feed_tags(url: &str) -> Result<String, String> {
+    let (code, body) = fetch_text(url).await?;
+    if code != 200 {
+        return Err(format!("the releases feed answered {code}"));
+    }
+    let tag =
+        regex::Regex::new(r#"/releases/tag/([^"<\s]+)"#).map_err(|error| error.to_string())?;
+    let mut tags: Vec<&str> = tag
+        .captures_iter(&body)
+        .filter_map(|found| found.get(1).map(|one| one.as_str()))
+        .collect();
+    tags.sort_unstable();
+    Ok(tags.join(" "))
+}
+
+fn parse(body: &str) -> Result<Value, String> {
+    serde_json::from_str(body).map_err(|error| format!("unexpected answer: {error}"))
+}
+
+/// `value` (a GitHub release) as an update, when it's ahead of this build.
+async fn offered(value: &Value, only_ahead: bool) -> Result<Option<Release>, String> {
+    let tag = value
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .ok_or("a release without a tag")?;
+    if only_ahead && !ahead(tag, version(), nightly()) {
+        return Ok(None);
+    }
+    let name = asset_name();
+    let asset = value
+        .get("assets")
+        .and_then(Value::as_array)
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|asset| asset.get("name").and_then(Value::as_str) == Some(name.as_str()))
+        });
+    let Some(asset) = asset else { return Ok(None) };
+    let url = asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .ok_or("an asset without a download link")?;
+    // GitHub hashes uploads itself; the .sha256 beside the archive is the fallback.
+    let digest = asset
+        .get("digest")
+        .and_then(Value::as_str)
+        .and_then(|digest| digest.strip_prefix("sha256:"));
+    let sha256 = match digest {
+        Some(digest) => digest.to_owned(),
+        None => {
+            let (code, body) = fetch_text(&format!("{url}.sha256")).await?;
+            let first = body.split_whitespace().next().unwrap_or("");
+            if code != 200 || first.is_empty() {
+                return Err(format!("{tag} has no checksum for {name}"));
+            }
+            first.to_owned()
+        }
+    };
+    Ok(Some(Release {
+        tag: tag.to_owned(),
+        url: url.to_owned(),
+        size: asset.get("size").and_then(Value::as_u64).unwrap_or(0),
+        sha256,
+    }))
+}
+
+async fn ask(channel: &str, api: &str) -> Result<Option<Release>, String> {
+    if channel == "stable" {
+        let (code, body) = fetch_text(&format!("{api}/latest")).await?;
+        if code == 404 {
+            return Ok(None);
+        }
+        if code != 200 {
+            return Err(format!("GitHub answered {code}: {}", body.trim()));
+        }
+        let value = parse(&body)?;
+        if !value.is_object() {
+            return Err("unexpected answer: not a release".to_owned());
+        }
+        return offered(&value, true).await;
+    }
+    let (code, body) = fetch_text(&format!("{api}?per_page=30")).await?;
+    if code != 200 {
+        return Err(format!("GitHub answered {code}: {}", body.trim()));
+    }
+    let list = parse(&body)?;
+    let list = list
+        .as_array()
+        .ok_or("unexpected answer: not a list of releases")?;
+    match latest_build(list, &asset_name()) {
+        Some(newest) => offered(&newest, true).await,
+        None => Ok(None),
+    }
+}
+
+/// The newest build on `channel` ahead of this one; `None` when this one is current.
+async fn check(updater: &Updater, channel: &str) -> Result<Option<Release>, String> {
+    let (api, feed) = {
+        let sources = updater.sources.read();
+        (sources.api.clone(), sources.feed.clone())
+    };
+    let tags = match &feed {
+        Some(feed) => feed_tags(feed).await.ok(),
+        None => None,
+    };
+    let key = format!("{channel} {api}");
+    let last = updater.answered.lock().get(&key).cloned();
+    let now = now_ms();
+    if let (Some(tags), Some(last)) = (&tags, &last) {
+        let building = now.saturating_sub(last.since) < BUILDING_MOST_MS
+            && building(
+                &last.tags,
+                channel,
+                last.release.as_ref().map(|release| release.tag.as_str()),
+                version(),
+                nightly(),
+            );
+        let again = if building {
+            ASK_WHILE_BUILDING_MS
+        } else {
+            ASK_ANYWAY_MS
+        };
+        if last.tags == *tags && now.saturating_sub(last.at) < again {
+            return Ok(last.release.clone());
+        }
+    }
+    let release = ask(channel, &api).await?;
+    if let Some(tags) = tags {
+        let since = match &last {
+            Some(last) if last.tags == tags => last.since,
+            _ => now,
+        };
+        updater.answered.lock().insert(
+            key,
+            Answered {
+                tags,
+                release: release.clone(),
+                at: now,
+                since,
+            },
+        );
+    }
+    Ok(release)
+}
+
+fn channel_of(app: &App) -> String {
+    let mut state = app.updater.state.lock();
+    state
+        .channel
+        .get_or_insert_with(|| read_channel(app.store.home()))
+        .clone()
+}
+
+fn snapshot(app: &App) -> Value {
+    let channel = channel_of(app);
+    let state = app.updater.state.lock();
+    json!({
+        "current": BUILD,
+        "latest": state.latest.as_ref().map(|release| release.tag.clone()),
+        "channel": channel,
+        "phase": state.phase,
+        "progress": state.progress,
+        "error": state.error,
+        "enabled": app.updater.enabled(),
+    })
+}
+
+/// The current state, asking GitHub first if it's been a while.
+pub async fn status(app: &App) -> Value {
+    let updater = &app.updater;
+    let due = updater.enabled() && {
+        let mut state = updater.state.lock();
+        let due = !state.checking
+            && state.phase == "idle"
+            && state.checked.is_none_or(|at| at.elapsed() >= CHECK_EVERY);
+        if due {
+            state.checking = true;
+        }
+        due
+    };
+    if due {
+        // Offline or a GitHub hiccup just means no update to offer; asked again next time.
+        let found = check(updater, &channel_of(app)).await;
+        let mut state = updater.state.lock();
+        state.checking = false;
+        if let Ok(found) = found {
+            state.latest = found;
+            state.checked = Some(Instant::now());
+        }
+    }
+    snapshot(app)
+}
+
+/// Switches channel and asks GitHub again.
+pub async fn set_channel(app: &App, channel: &str) -> Result<Value, String> {
+    if channel != "nightly" && channel != "stable" {
+        return Err(format!("no such channel: {channel} (nightly or stable)"));
+    }
+    write_channel(app.store.home(), channel)?;
+    {
+        let mut state = app.updater.state.lock();
+        if state.channel.as_deref() != Some(channel) {
+            state.channel = Some(channel.to_owned());
+            state.latest = None;
+            state.checked = None;
+        }
+    }
+    Ok(status(app).await)
+}
+
+/// Starts installing the newest release; the server starts again into it when done (`can_restart` asked again just
+/// before, as work may have started meanwhile).
+pub async fn install(
+    app: &Arc<App>,
+    can_restart: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> Result<Value, String> {
+    if !app.updater.enabled() {
+        return Err("this build doesn't update itself; pull and rebuild".to_owned());
+    }
+    let release = {
+        let mut state = app.updater.state.lock();
+        if state.phase != "idle" {
+            drop(state);
+            return Ok(snapshot(app));
+        }
+        let Some(release) = state.latest.clone() else {
+            return Err("Edit is up to date".to_owned());
+        };
+        state.phase = "downloading";
+        state.progress = 0.0;
+        state.error = None;
+        release
+    };
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        let Some(app) = weak.upgrade() else { return };
+        let staged = app.store.home().join("updates");
+        let exe = app.updater.sources.read().exe.clone();
+        let done = install_release(&app, &release, &staged, exe).await;
+        match done {
+            Ok(exe) => {
+                app.updater.state.lock().phase = "restarting";
+                diag::info("update", &format!("updated to {}; restarting", release.tag));
+                // Let the request that started this (and a status poll) answer first.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                while can_restart.as_ref().is_some_and(|can| !can()) {
+                    tokio::time::sleep(Duration::from_millis(1_000)).await;
+                }
+                restart_into(&app, exe);
+            }
+            Err(said) => {
+                diag::error(
+                    "update",
+                    &format!("update to {} failed: {said}", release.tag),
+                );
+                let mut state = app.updater.state.lock();
+                state.phase = "idle";
+                state.progress = 0.0;
+                state.error = Some(said);
+            }
+        }
+    });
+    Ok(snapshot(app))
+}
+
+/// Downloads, verifies and swaps in `release`; the binary to start again into.
+async fn install_release(
+    app: &Arc<App>,
+    release: &Release,
+    staged: &Path,
+    exe: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let _ = std::fs::remove_dir_all(staged);
+    std::fs::create_dir_all(staged).map_err(|error| format!("{}: {error}", staged.display()))?;
+    let archive = staged.join("edit.tar.gz");
+    download(app, &release.url, &archive, release.size).await?;
+    let digest = {
+        let archive = archive.clone();
+        tokio::task::spawn_blocking(move || sha256_of(&archive))
+            .await
+            .map_err(|error| error.to_string())??
+    };
+    if !digest.eq_ignore_ascii_case(&release.sha256) {
+        return Err(format!(
+            "the download is corrupt (SHA-256 {digest}, expected {})",
+            release.sha256
+        ));
+    }
+    let staged = staged.to_path_buf();
+    let exe = match exe {
+        Some(exe) => exe,
+        None => std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|error| format!("could not find the running binary: {error}"))?,
+    };
+    let swapped = tokio::task::spawn_blocking(move || {
+        let unpacked = staged.join("unpacked");
+        std::fs::create_dir_all(&unpacked).map_err(|error| error.to_string())?;
+        let out = crate::process::run(
+            &[
+                "tar".to_owned(),
+                "-xzf".to_owned(),
+                archive.to_string_lossy().into_owned(),
+                "-C".to_owned(),
+                unpacked.to_string_lossy().into_owned(),
+            ],
+            Duration::from_secs(300),
+        )
+        .map_err(|error| format!("tar: {error}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "could not unpack the update: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let exe = swap_all(&unpacked, &exe)?;
+        let _ = std::fs::remove_dir_all(&staged);
+        Ok(exe)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    app.updater.state.lock().progress = 1.0;
+    Ok(swapped)
+}
+
+async fn download(app: &App, url: &str, path: &Path, size: u64) -> Result<(), String> {
+    use futures_util::StreamExt;
+    use std::io::Write;
+    let answer = client()
+        .get(url)
+        .timeout(Duration::from_secs(1800))
+        .send()
+        .await
+        .map_err(|error| format!("download failed: {}", crate::service::words(&error)))?;
+    if !answer.status().is_success() {
+        return Err(format!(
+            "download failed: GitHub answered {}",
+            answer.status().as_u16()
+        ));
+    }
+    let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
+    let mut have = 0_u64;
+    let mut stream = answer.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|error| format!("download failed: {}", crate::service::words(&error)))?;
+        file.write_all(&chunk).map_err(|error| error.to_string())?;
+        have += u64::try_from(chunk.len()).unwrap_or(0);
+        app.updater.state.lock().progress = (have as f64 / size.max(1) as f64).min(0.99);
+    }
+    file.flush().map_err(|error| error.to_string())
+}
+
+fn sha256_of(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|error| error.to_string())?;
+    Ok(crate::tunnel::hex(&hasher.finalize()))
+}
+
+/// The programs in an unpacked release besides the server itself: every executable file at its top, sorted.
+fn programs(unpacked: &Path, server: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(unpacked).map_err(|error| error.to_string())? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if name == server || name.starts_with('.') || !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        let executable = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+        #[cfg(not(unix))]
+        let executable = false;
+        if executable || name == "edit-ffmpeg" || name == "edit-ffprobe" {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Swaps every program in `unpacked` in beside `running`: the others first, then the server itself over `running`,
+/// the one it replaces kept as `<running>.prev`. The binary to start again into.
+pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
+    let name = running
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "edit".to_owned());
+    let binary = [name.as_str(), "edit"]
+        .iter()
+        .map(|one| unpacked.join(one))
+        .find(|path| path.is_file())
+        .ok_or("the update has no edit binary")?;
+    let server = binary
+        .file_name()
+        .map(|one| one.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = running.parent().ok_or("the running binary has no folder")?;
+    for one in programs(unpacked, &server)? {
+        swap_in(&unpacked.join(&one), dir, &dir.join(&one), &one)?;
+    }
+    let previous = PathBuf::from(format!("{}.prev", running.display()));
+    let _ = std::fs::remove_file(&previous);
+    if std::fs::hard_link(running, &previous).is_err() {
+        if let Err(error) = std::fs::copy(running, &previous) {
+            diag::warn(
+                "update",
+                &format!(
+                    "couldn't keep {} as {}: {error}",
+                    running.display(),
+                    previous.display()
+                ),
+            );
+        }
+    }
+    swap_in(&binary, dir, running, &name)?;
+    Ok(running.to_path_buf())
+}
+
+fn swap_in(fresh: &Path, dir: &Path, exe: &Path, name: &str) -> Result<(), String> {
+    let temp = dir.join(format!(".{name}-update"));
+    let unwritable = |error: std::io::Error| {
+        format!(
+            "can't write to {} ({error}); reinstall with the install script",
+            dir.display()
+        )
+    };
+    std::fs::copy(fresh, &temp).map_err(unwritable)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))
+            .map_err(unwritable)?;
+    }
+    if let Err(error) = std::fs::rename(&temp, exe) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(unwritable(error));
+    }
+    Ok(())
+}
+
+// ── Starting again in place ──
+
+static RESTART_INTO: Mutex<Option<PathBuf>> = Mutex::new(None);
+static RESTARTING: AtomicBool = AtomicBool::new(false);
+
+/// Starts this Edit again as `exe` once the server has stopped cleanly (lib.rs `run` execs it).
+pub fn restart_into(app: &App, exe: PathBuf) {
+    *RESTART_INTO.lock() = Some(exe);
+    RESTARTING.store(true, Ordering::Release);
+    app.platform.ask_stop();
+}
+
+/// Starts this Edit again where it runs, after `after` (remote support's restart).
+pub fn restart_soon(app: &Arc<App>, after: Duration) {
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        let Some(app) = weak.upgrade() else { return };
+        match std::env::current_exe() {
+            Ok(exe) => restart_into(&app, exe),
+            Err(error) => diag::error("update", &format!("could not restart: {error}")),
+        }
+    });
+}
+
+/// Whether a restart was asked for (the window and `edit status` say "restarting").
+pub fn restarting() -> bool {
+    RESTARTING.load(Ordering::Acquire)
+}
+
+/// After a clean stop (lib.rs `run`): becomes the binary a restart asked for, with the same arguments. Every socket
+/// and file Rust opens is close-on-exec, so the new server binds the same ports. Returns only when it couldn't.
+pub fn exec_if_asked() {
+    let Some(exe) = RESTART_INTO.lock().take() else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(&exe)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        diag::error(
+            "update",
+            &format!("could not restart into {}: {error}", exe.display()),
+        );
+    }
+    #[cfg(not(unix))]
+    diag::error(
+        "update",
+        &format!(
+            "could not restart into {}: not on this system",
+            exe.display()
+        ),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare() {
+        assert!(newer("v0.2.0", "0.1.9"));
+        assert!(!newer("v0.1.0", "0.1.0"));
+        assert!(!newer("nonsense", "0.1.0"));
+        assert!(ahead("nightly-13", "0.0.0", Some(12)));
+        assert!(!ahead("nightly-12", "0.0.0", Some(12)));
+        assert!(ahead("nightly-1", "0.0.0", None));
+    }
+
+    #[test]
+    fn a_pushed_tag_is_building() {
+        assert!(building(
+            "nightly-13 nightly-14",
+            "nightly",
+            Some("nightly-13"),
+            "0.0.0",
+            Some(12)
+        ));
+        assert!(!building(
+            "nightly-13",
+            "nightly",
+            Some("nightly-13"),
+            "0.0.0",
+            Some(12)
+        ));
+        assert!(!building("nightly-14", "stable", None, "0.0.0", Some(12)));
+    }
+}

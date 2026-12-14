@@ -27,10 +27,12 @@
 
 #include <cairo.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <png.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,9 +197,40 @@ static void shot_answered(cairo_surface_t *surface, const char *error, gpointer 
   g_free(ask);
 }
 
+/** Fast scan: whether any pixel in `surface` (ARGB32) has alpha < 255. */
+static gboolean surface_has_alpha(cairo_surface_t *surface) {
+  cairo_surface_flush(surface);
+  if (cairo_image_surface_get_format(surface) != CAIRO_FORMAT_ARGB32) return FALSE;
+  int w = cairo_image_surface_get_width(surface), h = cairo_image_surface_get_height(surface);
+  int stride = cairo_image_surface_get_stride(surface);
+  const unsigned char *data = cairo_image_surface_get_data(surface);
+  for (int y = 0; y < h; y++) {
+    const guint32 *row = (const guint32 *)(data + (gsize)y * stride);
+    for (int x = 0; x < w; x++) {
+      if ((row[x] >> 24) != 0xff) return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static void alpha_answered(cairo_surface_t *surface, const char *error, gpointer data) {
+  gint64 id = GPOINTER_TO_SIZE(data);
+  if (surface == NULL) {
+    say_error(id, error);
+    return;
+  }
+  cairo_surface_t *part = cropped(surface, 0, 0, width, height, 1);
+  gboolean alpha = surface_has_alpha(part);
+  cairo_surface_destroy(part);
+  cairo_surface_destroy(surface);
+  char line[96];
+  snprintf(line, sizeof line, "{\"id\":%" G_GINT64_FORMAT ",\"alpha\":%s}", id, alpha ? "true" : "false");
+  say(line);
+}
+
 // ---- frames
 
-/** Frames being made PNGs at once, at most: each holds its picture (8 MB at 1080p) until it's written. */
+/** Frames being written at once, at most: each holds its picture (8 MB at 1080p) until written. */
 #define WRITING_MOST 4
 
 typedef struct {
@@ -205,6 +238,9 @@ typedef struct {
   GArray *indexes;
   double fps;
   char *dir;
+  char *fifo;         // Non-NULL for raw BGRA streaming directly into FFmpeg (zero PNGs)
+  GAsyncQueue *queue; // Ordered queue for the single raw-FIFO writer thread
+  GThread *writer;    // Dedicated ordered writer thread for raw BGRA streaming
   int seek_ms;
   guint at;
   int writing;
@@ -224,19 +260,24 @@ typedef struct {
   char *path;
   double began, sought, shot, done;
   gint64 bytes;
+  gboolean alpha;
   char *error;
 } Write;
 
 static void frames_unref(Frames *f) {
   if (--f->refs > 0) return;
+  if (f->writer) g_thread_join(f->writer);
+  if (f->queue) g_async_queue_unref(f->queue);
   g_array_unref(f->indexes);
   g_free(f->dir);
+  g_free(f->fifo);
   g_free(f);
 }
 
 static void frames_fail(Frames *f, const char *error) {
   if (f->ended) return;
   f->ended = TRUE;
+  if (f->queue) g_async_queue_push(f->queue, GINT_TO_POINTER(1)); // sentinel to close FIFO
   say_error(f->id, error);
 }
 
@@ -248,9 +289,9 @@ static gboolean written(gpointer data) {
   f->writing--;
   if (w->error != NULL) frames_fail(f, w->error);
   else if (!f->ended) {
-    char line[256];
-    snprintf(line, sizeof line, "{\"id\":%" G_GINT64_FORMAT ",\"frame\":%d,\"bytes\":%" G_GINT64_FORMAT ",\"seek_ms\":%.1f,\"shot_ms\":%.1f,\"write_ms\":%.1f}", f->id, w->index, w->bytes,
-             tenth(w->sought - w->began), tenth(w->shot - w->sought), tenth(w->done - w->shot));
+    char line[280];
+    snprintf(line, sizeof line, "{\"id\":%" G_GINT64_FORMAT ",\"frame\":%d,\"bytes\":%" G_GINT64_FORMAT ",\"alpha\":%s,\"seek_ms\":%.1f,\"shot_ms\":%.1f,\"write_ms\":%.1f}", f->id, w->index, w->bytes,
+             w->alpha ? "true" : "false", tenth(w->sought - w->began), tenth(w->shot - w->sought), tenth(w->done - w->shot));
     say(line);
   }
   frames_next(f);
@@ -259,6 +300,72 @@ static gboolean written(gpointer data) {
   g_free(w->path);
   g_free(w);
   return G_SOURCE_REMOVE;
+}
+
+static gboolean write_all(int fd, const unsigned char *buf, size_t len, char **error) {
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, buf + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      *error = g_strdup(g_strerror(errno));
+      return FALSE;
+    }
+    off += (size_t)n;
+  }
+  return TRUE;
+}
+
+/** Dedicated single-threaded ordered writer for raw premultiplied BGRA frames to `f->fifo`. */
+static gpointer stream_writer(gpointer data) {
+  Frames *f = data;
+  int fd = -1;
+  char *open_err = NULL;
+  for (;;) {
+    gpointer item = g_async_queue_pop(f->queue);
+    if (item == GINT_TO_POINTER(1)) break;
+    Write *w = item;
+    if (fd < 0 && open_err == NULL) {
+      do {
+        fd = open(f->fifo, O_WRONLY);
+      } while (fd < 0 && errno == EINTR);
+      if (fd < 0) open_err = g_strdup(g_strerror(errno));
+    }
+    if (open_err != NULL) {
+      w->error = g_strdup_printf("raw pipe open failed: %s", open_err);
+      cairo_surface_destroy(w->surface);
+    } else {
+      cairo_surface_flush(w->surface);
+      int sw = cairo_image_surface_get_width(w->surface);
+      int sh = cairo_image_surface_get_height(w->surface);
+      int stride = cairo_image_surface_get_stride(w->surface);
+      const unsigned char *pixels = cairo_image_surface_get_data(w->surface);
+      w->alpha = surface_has_alpha(w->surface);
+      char *why = NULL;
+      gboolean ok = TRUE;
+      if (stride == sw * 4) {
+        ok = write_all(fd, pixels, (size_t)sw * (size_t)sh * 4, &why);
+      } else {
+        for (int y = 0; y < sh && ok; y++) {
+          ok = write_all(fd, pixels + (gsize)y * stride, (size_t)sw * 4, &why);
+        }
+      }
+      cairo_surface_destroy(w->surface);
+      if (!ok) {
+        w->error = g_strdup_printf("frame %d raw write failed: %s", w->index, why ? why : "unknown");
+        g_free(why);
+        if (fd >= 0) close(fd), fd = -1;
+        open_err = g_strdup("pipe closed");
+      } else {
+        w->bytes = (gint64)sw * (gint64)sh * 4;
+      }
+    }
+    w->done = now_ms();
+    g_idle_add(written, w);
+  }
+  if (fd >= 0) close(fd);
+  g_free(open_err);
+  return NULL;
 }
 
 /**
@@ -325,6 +432,7 @@ static gpointer write_frame(gpointer data) {
   Write *w = data;
   char *partial = g_strconcat(w->path, ".partial", NULL);
   char *why = NULL;
+  w->alpha = surface_has_alpha(w->surface);
   gboolean ok = write_png(w->surface, partial, &why);
   cairo_surface_destroy(w->surface);
   if (ok && rename(partial, w->path) != 0) why = g_strdup(g_strerror(errno)), ok = FALSE;
@@ -361,14 +469,18 @@ static void frame_shot(cairo_surface_t *surface, const char *error, gpointer dat
   w->surface = cropped(surface, 0, 0, width, height, 1);
   cairo_surface_destroy(surface);
   w->index = f->index;
-  w->path = g_strdup_printf("%s/frame-%05d.png", f->dir, f->index);
   w->began = f->began;
   w->sought = f->sought;
   w->shot = now_ms();
   f->at++;
   f->writing++;
   f->refs++;
-  g_thread_unref(g_thread_new("edit-webkit-write", write_frame, w));
+  if (f->fifo != NULL) {
+    g_async_queue_push(f->queue, w);
+  } else {
+    w->path = g_strdup_printf("%s/frame-%05d.png", f->dir, f->index);
+    g_thread_unref(g_thread_new("edit-webkit-write", write_frame, w));
+  }
   frames_next(f);
   frames_unref(f);
 }
@@ -437,6 +549,11 @@ static void frames_next(Frames *f) {
   if (f->at >= f->indexes->len) {
     if (f->writing == 0) {
       f->ended = TRUE;
+      if (f->queue) g_async_queue_push(f->queue, GINT_TO_POINTER(1));
+      if (f->writer) {
+        g_thread_join(f->writer);
+        f->writer = NULL;
+      }
       say_ok(f->id);
     }
     return;
@@ -670,12 +787,26 @@ static void handle(const char *line) {
     ask->h = number(command, "height", height);
     ask->scale = number(command, "scale", 1);
     snapshot(shot_answered, ask);
-  } else if (strcmp(op, "frames") == 0) {
+  } else if (strcmp(op, "alpha") == 0) {
+    snapshot(alpha_answered, GSIZE_TO_POINTER(id));
+  } else if (strcmp(op, "frames") == 0 || strcmp(op, "stream") == 0) {
     Frames *f = g_new0(Frames, 1);
     f->refs = 1;
     f->id = id;
     f->fps = number(command, "fps", 30);
     f->dir = g_strdup(text(command, "dir") ? text(command, "dir") : ".");
+    if (strcmp(op, "stream") == 0) {
+      const char *fifo = text(command, "fifo");
+      if (fifo == NULL || fifo[0] == 0) {
+        say_error(id, "stream requires fifo");
+        frames_unref(f);
+        command_free(command);
+        return;
+      }
+      f->fifo = g_strdup(fifo);
+      f->queue = g_async_queue_new();
+      f->writer = g_thread_new("edit-webkit-stream", stream_writer, f);
+    }
     f->seek_ms = (int)number(command, "seekMs", 60000);
     f->indexes = command->indexes ? g_array_ref(command->indexes) : g_array_new(FALSE, FALSE, sizeof(int));
     frames_next(f);
@@ -761,12 +892,27 @@ static void terminated(WebKitWebView *v, WebKitWebProcessTerminationReason reaso
 static void find_display(void) {
   if (g_getenv("WAYLAND_DISPLAY") != NULL || g_getenv("DISPLAY") != NULL) return;
   const char *runtime = g_getenv("XDG_RUNTIME_DIR");
-  char *path = g_build_filename(runtime != NULL ? runtime : "", "wayland-0", NULL);
-  if (runtime != NULL && g_file_test(path, G_FILE_TEST_EXISTS)) g_setenv("WAYLAND_DISPLAY", "wayland-0", TRUE);
-  g_free(path);
+  char fallback_runtime[64];
+  if (runtime == NULL) {
+    snprintf(fallback_runtime, sizeof fallback_runtime, "/run/user/%u", (unsigned)getuid());
+    runtime = fallback_runtime;
+    g_setenv("XDG_RUNTIME_DIR", runtime, FALSE);
+  }
+  const char *candidates[] = {"wayland-0", "wayland-1", "wayland-2", NULL};
+  for (int i = 0; candidates[i] != NULL; i++) {
+    char *path = g_build_filename(runtime, candidates[i], NULL);
+    gboolean exists = g_file_test(path, G_FILE_TEST_EXISTS);
+    g_free(path);
+    if (exists) {
+      g_setenv("WAYLAND_DISPLAY", candidates[i], TRUE);
+      return;
+    }
+  }
+  if (g_file_test("/tmp/.X11-unix/X0", G_FILE_TEST_EXISTS)) g_setenv("DISPLAY", ":0", TRUE);
 }
 
 int main(int argc, char **argv) {
+  signal(SIGPIPE, SIG_IGN);
   if (argc > 1 && atoi(argv[1]) > 0) width = atoi(argv[1]);
   if (argc > 2 && atoi(argv[2]) > 0) height = atoi(argv[2]);
   find_display();

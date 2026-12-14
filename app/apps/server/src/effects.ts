@@ -4171,9 +4171,157 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
           throw new Error(`its frames didn't join into a video: ${tools.saidOf(error)}`);
         }
       };
-      // One chunk drawn while the one before it is encoded: at most two chunks' frames on the disk. A stage of its own,
-      // each chunk's drawing counted (`chunk drawn`), its waits for a play and for the encoder said as waits, and what
-      // each page drew (frames, its seeks, screenshots and writes) and the encoding's time its facts (`drawnFacts`).
+      /**
+       * Streams chunk `n` directly from a WebKit page's raw premultiplied BGRA FIFO into FFmpeg —
+       * zero PNG encode, zero disk frames, zero PNG decode, zero `seeThrough()` pass.
+       * Returns `"restack"` if an opaque chunk encountered a transparent frame and must be re-encoded stacked.
+       */
+      const streamChunk = async (page: webkit.WebKitPage, pageIdx: number, n: number): Promise<"ok" | "restack"> => {
+        checkStop();
+        const [first, end] = rangeOf(n);
+        const indexes = Array.from({ length: end - first }, (_, k) => first + k);
+        const partial = join(frames, `chunk-${String(n).padStart(5, "0")}.partial.mp4`);
+        const stackedHere = stacked;
+        let chunkDrawn = 0;
+        let attempt = 0;
+        const runStream = async (): Promise<"ok" | "restack"> => {
+          const fifo = join(frames, `stream-${n}-${process.pid}-${Date.now()}-${pageIdx}-${++attempt}.bgra`);
+          fs.rmSync(fifo, { force: true });
+          const mk = Bun.spawn(["mkfifo", fifo], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+          const [mkCode, mkErr] = await Promise.all([mk.exited, new Response(mk.stderr).text()]);
+          if (mkCode !== 0) throw new Error(`mkfifo failed: ${mkErr.trim()}`);
+          const unblockFifo = () => {
+            try {
+              const fd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+              fs.closeSync(fd);
+            } catch {
+              // Already closed or removed.
+            }
+          };
+          const began = performance.now();
+          const card = software ? null : encoderHooks.card(`${name}'s render`, onCard);
+          const hardware = software ? null : encoderHooks.hardware(card);
+          if (hardware === null && !software) {
+            if (onCard) throw new Error("the graphics card isn't responding");
+            software = true;
+            writeAtomic(statePath, JSON.stringify({ stacked, software }));
+          }
+          if (hardware !== null) {
+            onCard = true;
+            madeOn = hardware[1]!;
+          }
+          const rawInput = ["-f", "rawvideo", "-pix_fmt", "bgra", "-s", `${frame.width}x${frame.height}`, "-framerate", rate, "-i", fifo];
+          const ffCmd = [tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", ...rawInput, "-frames:v", String(indexes.length), ...encodeArgs(frame, stackedHere, software ? null : hardware, true), "-an", partial];
+          const ff = Bun.spawn(playing.belowCommand(ffCmd), { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+          const ffStderr = new Response(ff.stderr).text();
+          let sawAlpha = false;
+          let stale = false;
+          let lastAt = performance.now();
+          let counted = 0;
+          const killPair = () => {
+            try { ff.kill(); } catch {}
+            unblockFifo();
+            page.close();
+          };
+          killActive.add(killPair);
+          try {
+            const streamWork = page.stream!({ indexes, fps: frame.fps, fifo, seekMs: waits.seekMs }, (_idx, _bytes, times, alpha) => {
+              const now = performance.now();
+              noteFrame(stats, pageIdx, now - lastAt, times);
+              lastAt = now;
+              render.drawn += 1;
+              chunkDrawn += 1;
+              render.progressedAt = Date.now();
+              noteRenderHeavy(app.store.home, render);
+              if (!stackedHere && alpha === true) {
+                sawAlpha = true;
+                try { ff.kill(); } catch {}
+                unblockFifo();
+              }
+              if (++counted % 60 === 0 && keyOf(app.store, id, folder(app.store, id, name), frame) !== key) {
+                stale = true;
+                killPair();
+              }
+            });
+            const [streamResult, ffCode, errText] = await Promise.all([
+              streamWork.then(() => null, (err: unknown) => err),
+              ff.exited,
+              ffStderr,
+            ]);
+            if (stale) throw new Outdated();
+            checkStop();
+            if (sawAlpha) return "restack";
+            if (streamResult !== null) {
+              try { ff.kill(); } catch {}
+              throw streamResult;
+            }
+            if (ffCode !== 0) {
+              throw new Error(tools.ffmpegSaid(errText) ?? `ffmpeg exited ${ffCode}`);
+            }
+            return "ok";
+          } finally {
+            killActive.delete(killPair);
+            card?.release();
+            stats.encode.n += 1;
+            stats.encode.ms += performance.now() - began;
+            unblockFifo();
+            fs.rmSync(fifo, { force: true });
+          }
+        };
+        try {
+          let outcome: "ok" | "restack";
+          try {
+            outcome = await runStream();
+          } catch (error) {
+            if (error instanceof Outdated || error instanceof DiskShort || error instanceof Cancelled || error instanceof RenderLimit) throw error;
+            if (software || !onCard || outOfSpace(error) || outOfSpace(tools.saidOf(error))) throw error;
+            // Hardware encoder refused: fall back to libx264 on a clean FIFO.
+            software = true;
+            writeAtomic(statePath, JSON.stringify({ stacked, software }));
+            render.drawn -= chunkDrawn;
+            chunkDrawn = 0;
+            let again = 0;
+            for (let m = 0; m < count; m++) {
+              if (m === n || !fs.existsSync(chunkPath(m, stacked))) continue;
+              hold(-fs.statSync(chunkPath(m, stacked)).size);
+              fs.rmSync(chunkPath(m, stacked), { force: true });
+              const [a, b] = rangeOf(m);
+              render.drawn -= b - a;
+              queue.push(m);
+              again += 1;
+            }
+            diag.warn("effects", `${id}: ${name}'s raw stream didn't encode on ${madeOn} (${tools.saidOf(error)}): made with libx264 instead${again > 0 ? `, its ${again} chunks before drawn again` : ""}`);
+            fs.rmSync(partial, { force: true });
+            outcome = await runStream();
+          }
+          if (outcome === "restack" || (!stackedHere && stacked)) {
+            fs.rmSync(partial, { force: true });
+            if (!stacked) {
+              stacked = true;
+              writeAtomic(statePath, JSON.stringify({ stacked: true, software }));
+              for (let m = 0; m < count; m++) {
+                if (m === n || !fs.existsSync(chunkPath(m, false))) continue;
+                hold(-fs.statSync(chunkPath(m, false)).size);
+                fs.rmSync(chunkPath(m, false), { force: true });
+                const [a, b] = rangeOf(m);
+                render.drawn -= b - a;
+                queue.push(m);
+              }
+            }
+            render.drawn -= chunkDrawn;
+            queue.unshift(n);
+            return "restack";
+          }
+          fs.renameSync(partial, chunkPath(n, stackedHere));
+          hold(fs.statSync(chunkPath(n, stackedHere)).size);
+          return "ok";
+        } finally {
+          fs.rmSync(partial, { force: true });
+        }
+      };
+      // One chunk drawn while the one before it is encoded: at most two chunks' frames on the disk.
+      // When all opened pages are WebKit with raw BGRA FIFO streaming, each page streams whole contiguous chunks
+      // directly into FFmpeg in parallel (zero PNGs, zero temp frame disk usage, zero `seeThrough()` pass).
       let encoding: Promise<void> = Promise.resolve();
       let drawnThisTurn = 0;
       drawingSince = Date.now();
@@ -4193,7 +4341,59 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
             const took = performance.now() - began;
             if (took >= 1) tally?.add(took, took);
           };
+          const canStreamWebKit =
+            opened.length > 0 &&
+            opened.every((page) => webkit.isWebKit(page) && typeof page.stream === "function" && typeof page.probeAlpha === "function") &&
+            Bun.which("mkfifo") !== null;
+          let useRawStream = canStreamWebKit;
+          if (useRawStream && !stacked && queue.length > 0) {
+            // Probe frame 0's alpha once (~10 ms) so transparent effects start stacked on the very first chunk.
+            try {
+              const [firstFrame] = rangeOf(queue[0]!);
+              const firstPage = opened[0] as webkit.WebKitPage;
+              await seekIn(firstPage, firstFrame / frame.fps);
+              if (await firstPage.probeAlpha!()) {
+                stacked = true;
+                writeAtomic(statePath, JSON.stringify({ stacked: true, software }));
+              }
+            } catch (error) {
+              // Older pre-built edit-webkit binary without `op: "alpha"` / `op: "stream"`: fall back seamlessly to PNGs.
+              if (/unknown op/i.test(diag.messageOf(error))) {
+                useRawStream = false;
+              } else {
+                throw error;
+              }
+            }
+          }
           try {
+            if (useRawStream) {
+              let yielded = false;
+              await inWebKit(render, async () => {
+                await Promise.all(
+                  opened.map(async (page, pageIdx) => {
+                    const wk = page as webkit.WebKitPage;
+                    for (;;) {
+                      checkStop();
+                      if (drawnThisTurn > 0 && turn.shouldYield()) {
+                        yielded = true;
+                        return;
+                      }
+                      const n = queue.shift();
+                      if (n === undefined) return;
+                      await waitedOn(forPlay, () => giveWayToPlay(render.project, render.name));
+                      checkStop();
+                      const began = performance.now();
+                      const result = await streamChunk(wk, pageIdx, n);
+                      const took = performance.now() - began;
+                      drawing?.add(took);
+                      stats.drawMs += took;
+                      if (result === "ok") drawnThisTurn += 1;
+                    }
+                  }),
+                );
+              });
+              return yielded;
+            }
             for (;;) {
               checkStop();
               if (queue.length === 0) {
@@ -4346,14 +4546,19 @@ export const encoderHooks = {
   hardware: (card: gpuCard.Slot | null): string[] | null => tools.hardwareH264(card),
 };
 
-function encodeArgs(frame: { width: number; height: number; fps: number }, stacked: boolean, hardware: string[] | null): string[] {
+function encodeArgs(frame: { width: number; height: number; fps: number }, stacked: boolean, hardware: string[] | null, premultipliedBgra = false): string[] {
   const cap = Math.round(frame.width * frame.height * frame.fps * 0.14 * 2);
   const rate = stacked ? Math.round(cap * 1.5) : cap;
   const shrink = Math.min(1, 4096 / (frame.height * 2));
   const gop = ["-g", String(Math.max(1, Math.round(frame.fps / 2))), "-bf", "0"];
   const encode = hardware === null ? ["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-maxrate", String(rate), "-bufsize", String(rate * 2)] : [...hardware, "-b:v", String(rate), "-maxrate", String(rate), "-bufsize", String(rate * 2)];
   const picture = stacked
-    ? ["-filter_complex", `[0:v]format=rgba,split[c][m];[c]premultiply=inplace=1,format=rgb24[p];[m]alphaextract,format=rgb24[a];[p][a]vstack=inputs=2${shrink < 1 ? `,scale=${even(frame.width * shrink)}:${even(frame.height * 2 * shrink)}` : ""},${TO_VIDEO}`]
+    ? [
+        "-filter_complex",
+        premultipliedBgra
+          ? `[0:v]split[c][m];[c]format=rgb24[p];[m]alphaextract,format=rgb24[a];[p][a]vstack=inputs=2${shrink < 1 ? `,scale=${even(frame.width * shrink)}:${even(frame.height * 2 * shrink)}` : ""},${TO_VIDEO}`
+          : `[0:v]format=rgba,split[c][m];[c]premultiply=inplace=1,format=rgb24[p];[m]alphaextract,format=rgb24[a];[p][a]vstack=inputs=2${shrink < 1 ? `,scale=${even(frame.width * shrink)}:${even(frame.height * 2 * shrink)}` : ""},${TO_VIDEO}`,
+      ]
     : ["-vf", TO_VIDEO];
   return [...picture, ...encode, ...gop, ...VIDEO_TAGS];
 }

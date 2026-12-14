@@ -25,8 +25,18 @@ export interface FramesSpec {
   seekMs: number;
 }
 
+/** A render's frames streamed directly as raw premultiplied BGRA into a POSIX FIFO (zero PNGs, zero disk writes). */
+export interface StreamSpec {
+  indexes: number[];
+  fps: number;
+  fifo: string;
+  seekMs: number;
+}
+
 export interface WebKitPage extends Page {
-  frames(spec: FramesSpec, landed: (index: number, bytes: number, times: FrameTimes) => void): Promise<void>;
+  frames(spec: FramesSpec, landed: (index: number, bytes: number, times: FrameTimes, alpha?: boolean) => void): Promise<void>;
+  stream?(spec: StreamSpec, landed: (index: number, bytes: number, times: FrameTimes, alpha?: boolean) => void): Promise<void>;
+  probeAlpha?(waitMs?: number): Promise<boolean>;
 }
 
 /** A frame's times as the helper tells them (ms): the render's timings (effects.ts `drawnFacts`). An older helper tells none. */
@@ -73,7 +83,7 @@ async function prepare(path: string, build: string[] | null): Promise<string | n
   return (await Bun.file(path).exists()) ? path : null;
 }
 
-type Answer = { id?: number; ok?: boolean; error?: string; value?: unknown; data?: string; frame?: number; bytes?: number; event?: string } & FrameTimes;
+type Answer = { id?: number; ok?: boolean; error?: string; value?: unknown; data?: string; frame?: number; bytes?: number; alpha?: boolean; event?: string } & FrameTimes;
 
 /** The page in a new edit-webkit at `opening`'s size (`card`: its slot of the machine's card, gpu.ts, given back as it ends). */
 export async function open(binary: string, opening: Opening, card: { until(done: Promise<unknown>): void } | null = null): Promise<WebKitPage> {
@@ -193,10 +203,6 @@ export async function open(binary: string, opening: Opening, card: { until(done:
       child.kill();
     },
     async frames(spec, landed) {
-      // Ends with the helper's answer, or when no frame has come for `quietMs` (the helper's own per-seek limit and
-      // `FRAMES_QUIET_MS` more): its page is closed and the share fails as timed out, so the render draws it again
-      // (in Chrome: effects.ts). The helper's limit starts only at a seek; a page stalled before its first (Dec 2, an 8 GB
-      // M1 Air, the fifth of six pages) drew nothing and its render sat still for 11 minutes until killed.
       const quietMs = spec.seekMs + framesHooks.quietMs;
       let timedOut = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -212,7 +218,7 @@ export async function open(binary: string, opening: Opening, card: { until(done:
         await ask({ op: "frames", ...spec }, null, (message) => {
           if (message.frame === undefined) return true;
           arm();
-          landed(message.frame, message.bytes ?? 0, { seek_ms: message.seek_ms, shot_ms: message.shot_ms, write_ms: message.write_ms });
+          landed(message.frame, message.bytes ?? 0, { seek_ms: message.seek_ms, shot_ms: message.shot_ms, write_ms: message.write_ms }, message.alpha);
           return false;
         });
       } catch (error) {
@@ -221,6 +227,36 @@ export async function open(binary: string, opening: Opening, card: { until(done:
       } finally {
         clearTimeout(timer);
       }
+    },
+    async stream(spec, landed) {
+      const quietMs = spec.seekMs + framesHooks.quietMs;
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          timedOut = true;
+          page.close();
+        }, quietMs);
+      };
+      arm();
+      try {
+        await ask({ op: "stream", ...spec }, null, (message) => {
+          if (message.frame === undefined) return true;
+          arm();
+          landed(message.frame, message.bytes ?? 0, { seek_ms: message.seek_ms, shot_ms: message.shot_ms, write_ms: message.write_ms }, message.alpha);
+          return false;
+        });
+      } catch (error) {
+        if (timedOut) throw new Error(`${opening.what}: WebKit drew no frame in ${Math.round(quietMs / 1000)} s (timed out)`);
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    async probeAlpha(waitMs = 30_000) {
+      const answer = await ask({ op: "alpha" }, waitMs);
+      return answer.alpha === true;
     },
   };
   // Started: the page answers before anything is asked of it.

@@ -157,6 +157,29 @@ test.skipIf(linuxHelper === null)("Linux's WebKit helper loads a page, answers i
     const drawn = join(dir, "frame-00002.png");
     expect(pixel(drawn, 8, 8)).toEqual([255, 0, 0, 128]);
     expect(pixel(drawn, 48, 8)).toEqual([0, 0, 0, 0]);
+    // Raw premultiplied BGRA streaming into a POSIX FIFO: zero PNGs, same premultiplied pixels & alpha reporting.
+    expect(await page.probeAlpha!()).toBe(true);
+    const fifo = join(dir, "frames.bgra");
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    const rawOut = join(dir, "raw.bgra");
+    const reader = Bun.spawn(["cat", fifo], { stdout: Bun.file(rawOut) });
+    const streamed: Array<{ index: number; alpha: boolean | undefined; bytes: number }> = [];
+    await page.stream!({ indexes: [0, 2], fps: 3, fifo, seekMs: 10_000 }, (index, bytes, _times, alpha) => {
+      streamed.push({ index, alpha, bytes });
+    });
+    expect(await reader.exited).toBe(0);
+    expect(streamed).toEqual([
+      { index: 0, alpha: true, bytes: 64 * 36 * 4 },
+      { index: 2, alpha: true, bytes: 64 * 36 * 4 },
+    ]);
+    const raw = new Uint8Array(await Bun.file(rawOut).arrayBuffer());
+    expect(raw.byteLength).toBe(2 * 64 * 36 * 4);
+    // Frame 1 (index 2), pixel (8, 8): rgba(255, 0, 0, 0.5) premultiplied BGRA -> [B=0, G=0, R=128, A=128].
+    const p1 = 64 * 36 * 4 + (8 * 64 + 8) * 4;
+    expect([raw[p1], raw[p1 + 1], raw[p1 + 2], raw[p1 + 3]]).toEqual([0, 0, 128, 128]);
+    // Pixel (48, 8): fully transparent -> [0, 0, 0, 0].
+    const p2 = 64 * 36 * 4 + (8 * 64 + 48) * 4;
+    expect([raw[p2], raw[p2 + 1], raw[p2 + 2], raw[p2 + 3]]).toEqual([0, 0, 0, 0]);
     // What a seek says went wrong ends the frames with it.
     await expect(page.frames({ indexes: [3], fps: 3, dir, seekMs: 10_000 }, () => {})).rejects.toThrow("its page threw at 1.00 s: drawn wrong at 1");
     // A page that won't load says why (a port nothing listens on; one WebKit bars, as 9, loads a blank page instead).

@@ -29,6 +29,7 @@
 //   the alpha set again before each draw while a shadow is on (SHIM).
 
 import AppKit
+import Darwin
 import WebKit
 
 /// A private WebKit setter taking a Bool, called only when this WebKit has it.
@@ -187,6 +188,54 @@ func png(_ image: CGImage) -> Data? {
   return CGImageDestinationFinalize(out) ? data as Data : nil
 }
 
+/// Extracts raw premultiplied BGRA bytes (little-endian 32-bit, matching Cairo ARGB32 and FFmpeg `-pix_fmt bgra`)
+/// and reports whether any pixel has alpha < 255.
+func rawBgra(_ image: CGImage) -> (data: Data, alpha: Bool)? {
+  let w = image.width, h = image.height
+  let byteCount = w * h * 4
+  var data = Data(count: byteCount)
+  let ok = data.withUnsafeMutableBytes { buf -> Bool in
+    guard let base = buf.baseAddress,
+          let ctx = CGContext(
+            data: base,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+          ) else { return false }
+    ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return true
+  }
+  guard ok else { return nil }
+  let hasAlpha = data.withUnsafeBytes { buf -> Bool in
+    let px = buf.bindMemory(to: UInt32.self)
+    for p in px {
+      if (p >> 24) != 0xff { return true }
+    }
+    return false
+  }
+  return (data, hasAlpha)
+}
+
+func writeAll(_ fd: Int32, _ data: Data) -> String? {
+  return data.withUnsafeBytes { buf -> String? in
+    guard let base = buf.baseAddress else { return nil }
+    var off = 0
+    while off < data.count {
+      let n = Darwin.write(fd, base.advanced(by: off), data.count - off)
+      if n < 0 {
+        if errno == EINTR { continue }
+        return String(cString: strerror(errno))
+      }
+      off += n
+    }
+    return nil
+  }
+}
+
 let output = FileHandle.standardOutput
 func say(_ message: [String: Any]) {
   guard let data = try? JSONSerialization.data(withJSONObject: message, options: [.fragmentsAllowed]) else {
@@ -210,8 +259,10 @@ let page = Page(width: Int(arguments.count > 1 ? arguments[1] : "") ?? 1920, hei
 /// the PNG of a 1080p frame took the main thread between two seeks, a page drawing nothing for that time; on an 8 GB M1
 /// Air a hearing screen at two pages went from 13.6 to 20.1 frames a second, the same video byte for byte).
 let writing = DispatchQueue(label: "edit-webkit.frames", qos: .userInitiated, attributes: .concurrent)
-/// Frames being made PNGs at once, at most: each holds its picture (8 MB at 1080p) until it's written.
-let WRITING_MOST = 2
+/// Serial ordered writer queue for raw BGRA streaming directly into FFmpeg (zero PNG encode/decode).
+let streaming = DispatchQueue(label: "edit-webkit.stream", qos: .userInitiated)
+/// Frames in flight to the writer at once, at most: each holds its picture (8 MB at 1080p) until written.
+let WRITING_MOST = 4
 
 /// The time from `from` to `to` in ms, to a tenth.
 func msBetween(_ from: DispatchTime, _ to: DispatchTime) -> Double {
@@ -221,27 +272,35 @@ func msBetween(_ from: DispatchTime, _ to: DispatchTime) -> Double {
 
 /// Writes each frame of `indexes`: seeks the page's runtime to it, draws it, and writes its PNG whole (a frame cut short
 /// by a quit is never there half-written), one line a frame once it's written; the next frame drawn while it's written.
-func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs: Int) {
+func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs: Int, _ fifo: String? = nil) {
   // All of these are the main thread's alone: a frame written elsewhere comes back to it to say so.
   var at = 0
   var writingNow = 0
   var drawing = false
   var ended = false
+  var fifoFd: Int32 = -1
+  var fifoOpenErr: String? = nil
+  func closeFifo(_ then: @escaping () -> Void) {
+    guard fifo != nil else { return then() }
+    streaming.async {
+      if fifoFd >= 0 { Darwin.close(fifoFd); fifoFd = -1 }
+      DispatchQueue.main.async { then() }
+    }
+  }
   func fail(_ error: String) {
     guard !ended else { return }
     ended = true
-    say(["id": id, "error": error])
+    closeFifo { say(["id": id, "error": error]) }
   }
   func next() {
     guard !ended, !drawing else { return }
     guard at < indexes.count else {
       if writingNow == 0 {
         ended = true
-        say(["id": id, "ok": true])
+        closeFifo { say(["id": id, "ok": true]) }
       }
       return
     }
-    // Two frames still being written: the next is drawn once one of them is.
     guard writingNow < WRITING_MOST else { return }
     let index = indexes[at]
     let time = Double(index) / fps
@@ -272,28 +331,61 @@ func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs:
         let shot = DispatchTime.now()
         at += 1
         writingNow += 1
-        writing.async {
-          let path = (dir as NSString).appendingPathComponent(String(format: "frame-%05d.png", index))
-          var said: [String: Any] = ["id": id, "frame": index]
-          if let data = png(image) {
-            do {
-              try data.write(to: URL(fileURLWithPath: path + ".partial"))
-              _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: path + ".partial"))
-              said["bytes"] = data.count
-              said["seek_ms"] = msBetween(began, sought)
-              said["shot_ms"] = msBetween(sought, shot)
-              said["write_ms"] = msBetween(shot, DispatchTime.now())
-            } catch {
-              said = ["error": "frame \(index) couldn't be written: \(error.localizedDescription)"]
+        if let fifoPath = fifo {
+          streaming.async {
+            var said: [String: Any] = ["id": id, "frame": index]
+            if fifoFd < 0 && fifoOpenErr == nil {
+              var fd: Int32 = -1
+              repeat { fd = Darwin.open(fifoPath, O_WRONLY) } while fd < 0 && errno == EINTR
+              if fd < 0 { fifoOpenErr = String(cString: strerror(errno)) } else { fifoFd = fd }
             }
-          } else {
-            said = ["error": "WebKit drew nothing at \(when) s"]
+            if let err = fifoOpenErr {
+              said = ["error": "raw pipe open failed: \(err)"]
+            } else if let raw = rawBgra(image) {
+              if let err = writeAll(fifoFd, raw.data) {
+                Darwin.close(fifoFd); fifoFd = -1; fifoOpenErr = "pipe closed"
+                said = ["error": "frame \(index) raw write failed: \(err)"]
+              } else {
+                said["bytes"] = raw.data.count
+                said["alpha"] = raw.alpha
+                said["seek_ms"] = msBetween(began, sought)
+                said["shot_ms"] = msBetween(sought, shot)
+                said["write_ms"] = msBetween(shot, DispatchTime.now())
+              }
+            } else {
+              said = ["error": "WebKit drew nothing at \(when) s"]
+            }
+            DispatchQueue.main.async {
+              writingNow -= 1
+              if let error = said["error"] as? String { return fail(error) }
+              if !ended { say(said) }
+              next()
+            }
           }
-          DispatchQueue.main.async {
-            writingNow -= 1
-            if let error = said["error"] as? String { return fail(error) }
-            if !ended { say(said) }
-            next()
+        } else {
+          writing.async {
+            let path = (dir as NSString).appendingPathComponent(String(format: "frame-%05d.png", index))
+            var said: [String: Any] = ["id": id, "frame": index]
+            if let data = png(image) {
+              do {
+                try data.write(to: URL(fileURLWithPath: path + ".partial"))
+                _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: path + ".partial"))
+                said["bytes"] = data.count
+                said["seek_ms"] = msBetween(began, sought)
+                said["shot_ms"] = msBetween(sought, shot)
+                said["write_ms"] = msBetween(shot, DispatchTime.now())
+              } catch {
+                said = ["error": "frame \(index) couldn't be written: \(error.localizedDescription)"]
+              }
+            } else {
+              said = ["error": "WebKit drew nothing at \(when) s"]
+            }
+            DispatchQueue.main.async {
+              writingNow -= 1
+              if let error = said["error"] as? String { return fail(error) }
+              if !ended { say(said) }
+              next()
+            }
           }
         }
         next()
@@ -326,13 +418,22 @@ func handle(_ line: String) {
       guard let image, let data = png(image) else { return say(["id": id, "error": error ?? "WebKit drew nothing"]) }
       say(["id": id, "data": data.base64EncodedString()])
     }
+  case "alpha":
+    page.snapshot(NSRect(x: 0, y: 0, width: page.width, height: page.height), 1) { image, error in
+      guard let image, let raw = rawBgra(image) else { return say(["id": id, "error": error ?? "WebKit drew nothing"]) }
+      say(["id": id, "alpha": raw.alpha])
+    }
   case "frames":
-    frames(id, command["indexes"] as? [Int] ?? [], command["fps"] as? Double ?? 30, command["dir"] as? String ?? ".", command["seekMs"] as? Int ?? 60_000)
+    frames(id, command["indexes"] as? [Int] ?? [], command["fps"] as? Double ?? 30, command["dir"] as? String ?? ".", command["seekMs"] as? Int ?? 60_000, nil)
+  case "stream":
+    guard let fifo = command["fifo"] as? String, !fifo.isEmpty else { return say(["id": id, "error": "stream requires fifo"]) }
+    frames(id, command["indexes"] as? [Int] ?? [], command["fps"] as? Double ?? 30, ".", command["seekMs"] as? Int ?? 60_000, fifo)
   default:
     say(["id": id, "error": "unknown op \(op)"])
   }
 }
 
+signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 // Never in the Dock, never the app in front.
 app.setActivationPolicy(.prohibited)

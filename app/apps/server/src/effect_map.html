@@ -533,6 +533,7 @@
       const settling = (async () => {
         await sleep(0);
         render();
+        let idleTicks = 0;
         while (!tileset.tilesLoaded && mine === drawing) {
           if (tiles.refused !== null) throw new Error(tiles.refused);
           const now = Date.now();
@@ -540,6 +541,19 @@
           if (now - started > 45000) {
             const waiting = tiles.waiting > 0 ? `, ${tiles.waiting} asked for and unanswered` : "";
             throw new Error(`the map's tiles didn't finish loading in 45 s${waiting}; the frame wasn't drawn`);
+          }
+          // WebKitGTK can hold tilesLoaded=false on low-priority off-screen tiles after all visible tiles finish.
+          if (!/Chrome\//.test(navigator.userAgent) && tiles.came > 0) {
+            const stats = tileset.statistics ?? {};
+            const visibleReady = (stats.selected ?? 0) > 0 && (stats.numberOfTrianglesSelected ?? 0) > 0;
+            const queueEmpty = ((stats.numberOfPendingRequests ?? 0) + (stats.numberOfAttemptedRequests ?? 0) + (stats.numberOfTilesProcessing ?? 0)) === 0;
+            if (visibleReady && queueEmpty && tiles.waiting === 0) {
+              if (++idleTicks >= 3) break;
+            } else if (visibleReady && tiles.waiting === 0 && now - Math.max(tiles.came, started) > 2500) {
+              break;
+            } else {
+              idleTicks = 0;
+            }
           }
           await sleep(25);
           render();

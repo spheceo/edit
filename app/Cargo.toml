@@ -63,10 +63,13 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
+# Thin here, so `just native` and `just wasm` stay quick; what ships is built
+# with fat LTO in one unit (scripts/build-native.sh).
 lto = "thin"
 # Function names kept, debug info dropped: a crash report from a Mac then says
 # which function failed (Nov 18: the M4's abort and kenobi's at shutdown gave
-# only addresses). The addon is ~3 MB bigger (15.1 to 18.4 MB).
+# only addresses). The addon is ~3 MB bigger (15.1 to 18.4 MB); stripping them
+# too took the fat-LTO Linux addon from 56.7 to 51.4 MB (Dec 14).
 strip = "debuginfo"
 
 # Proc macros and build scripts unstripped: macOS 27's dyld refuses a stripped

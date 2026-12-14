@@ -5,7 +5,15 @@
 # engine-cache.yml, which keeps engine/ by a hash of the Rust sources so a
 # release without Rust changes reuses it (not target/: rust-cache prunes the
 # workspace's own outputs there before a later step could save them).
+#
+# What ships is optimised as one program: fat LTO in a single codegen unit
+# (Dec 14, the Linux addon on mandalorian: 69.7 MB with Cargo.toml's thin LTO,
+# 56.7 MB like this, every native test passing; 72 s to 286 s from clean, paid
+# once per Rust change by engine-cache.yml). Only here, so `just native` and
+# `just wasm` keep their speed (with it, the WASM engine's rebuild after a
+# change to edit-render went from 4 s to 8 s).
 set -euo pipefail
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 target="$1"
 # Linux: the addon alone (the window there is Chrome's, apps/server/src/window.ts),
 # unsigned, through Bun (napi's CLI wants Node otherwise).

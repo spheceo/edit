@@ -12,10 +12,13 @@ pub mod accounts;
 pub mod addons;
 pub mod agent_library;
 pub mod archive;
+pub mod ask_claude;
 pub mod avatars;
 pub mod awake;
 pub mod browser;
 pub mod cache_cleanup;
+pub mod captions;
+pub mod captions_core;
 pub mod changes;
 pub mod channel_marks;
 pub mod channels;
@@ -56,6 +59,7 @@ pub mod in_language;
 pub mod jobs;
 pub mod keychain;
 pub mod kinds;
+pub mod languages;
 pub mod ledger;
 pub mod library;
 pub mod local;
@@ -69,6 +73,7 @@ pub mod memory;
 pub mod memory_record;
 pub mod missing_media;
 pub mod mp4_index;
+pub mod music_removal;
 pub mod native_sources;
 pub mod old_copies;
 pub mod paid;
@@ -87,9 +92,12 @@ pub mod reviews;
 pub mod routes;
 pub mod service;
 pub mod slowed;
+pub mod speakers;
 pub mod stills;
 pub mod store;
 pub mod storyboard;
+pub mod subtitles;
+pub mod subtitles_tools;
 pub mod team_feed;
 pub mod timeline_media;
 pub mod trace;
@@ -98,6 +106,8 @@ pub mod transcribe;
 pub mod tunnel;
 pub mod update;
 pub mod uploads;
+pub mod voice;
+pub mod voices;
 pub mod waits;
 pub mod window;
 pub mod wyhash;
@@ -169,6 +179,9 @@ pub struct App {
     pub reviews: reviews::Reviews,
     /// Slice 6a-2: each file's words (transcription through the relay, its waits and refinements).
     pub hearing: hearing::Hearing,
+    /// Slice 6a-3: the small questions asked of Claude (a stand-in in tests), and pyannote's voices.
+    pub asks: ask_claude::Asks,
+    pub voicing: voices::Voicing,
 }
 
 impl App {
@@ -207,6 +220,8 @@ impl App {
             team_feed: team_feed::TeamFeed::default(),
             reviews: reviews::Reviews::default(),
             hearing: hearing::Hearing::default(),
+            asks: ask_claude::Asks::default(),
+            voicing: voices::Voicing::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),

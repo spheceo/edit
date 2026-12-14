@@ -110,7 +110,7 @@ pub fn is_subtitle(clip: &Clip) -> bool {
 }
 
 /// The fonts Edit draws with, as the renderer has them.
-fn font_book() -> &'static FontBook {
+pub fn font_book() -> &'static FontBook {
     static BOOK: OnceLock<FontBook> = OnceLock::new();
     BOOK.get_or_init(|| {
         let mut book = FontBook::default();
@@ -292,7 +292,7 @@ fn pieces<'a>(look: &Look, words: &[&'a str]) -> Option<Vec<Vec<&'a str>>> {
 /// The two-line subtitle at `index` split into one-line cues (in place): the
 /// first keeps its id, the rest follow it on its track. False when it fits,
 /// or can't be split (a word wider than the box, or too short to share).
-fn split_to_one_line(project: &mut Project, index: usize) -> bool {
+pub fn split_to_one_line(project: &mut Project, index: usize) -> bool {
     let Some(clip) = project.clips.get(index).cloned() else {
         return false;
     };

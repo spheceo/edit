@@ -677,7 +677,7 @@ async fn the_captions_and_subtitles_say_they_are_not_here_yet() {
     let id = client.new_project("Pending").await;
     for name in [
         "caption_speakers",
-        "add_subtitles",
+        "place_captions",
         "reframe",
         "watch_footage",
     ] {

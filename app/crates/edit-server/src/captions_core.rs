@@ -1,0 +1,222 @@
+//! What captions, subtitles, the watch and music removal all read (captions_core.ts): a media's words, heard first if
+//! need be (`transcript_of`), "#rrggbb" as a colour (`hex`), a speaker's short name (`subtitle_name`), where
+//! subtitles sit (`subtitle_row`) and a caption's rough size (`caption_size`).
+//!
+//! `transcript_of` waits for the words: they're in, the hearing failed or waits on the plan, or 20 minutes passed.
+//! Sound with its music taken out is its source's: the words are the source's. Heard before pyannote's voices were on,
+//! a transcript is given them now, once (voices.rs), and its voices named again (speakers.rs).
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use edit_core::{Media, Project, Rgba, TextStyle};
+
+use crate::media::Stage;
+use crate::transcribe::Transcript;
+use crate::{diag, hearing, App};
+
+/// How long `transcript_of` waits for a transcription before giving up.
+const TRANSCRIBE_LIMIT: Duration = Duration::from_secs(20 * 60);
+
+pub use crate::mcp::tools::footage::sound_source;
+
+/// The id of the media a sound really plays.
+pub fn sound_source_id(project: &Project, id: &str) -> String {
+    project.media(id).map_or_else(
+        || id.to_owned(),
+        |media| sound_source(project, media).id.clone(),
+    )
+}
+
+/// A media's transcript, transcribing it first if needed; given the project, Scribe listens for the case's names.
+pub async fn transcript_of(
+    app: &Arc<App>,
+    media: &Media,
+    project: Option<&Project>,
+) -> Result<Transcript, String> {
+    let media = match project {
+        Some(project) => sound_source(project, media).clone(),
+        None => media.clone(),
+    };
+    let path = media.path.clone();
+    let voiceover = project.is_some_and(|project| {
+        project.clips.iter().any(|clip| {
+            clip.media_id() == Some(media.id.as_str())
+                && crate::mcp::tools::footage::is_voiceover(project, clip)
+        })
+    });
+    let names = match project {
+        Some(project) if media.has_audio && !voiceover => {
+            crate::mcp::tools::hearing::case_names(app, &project.id)
+        }
+        _ => Vec::new(),
+    };
+    hearing::transcribe(app, &path, media.has_audio, &names, false, false);
+    let started = Instant::now();
+    let mut revoiced = false;
+    loop {
+        let status = app.media.status(&path);
+        match status.transcript {
+            Stage::Ready => {
+                let target = app.media.paths(&path).transcript;
+                let read = target.clone();
+                let transcript = tokio::task::spawn_blocking(move || Transcript::read(&read))
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| format!("{}'s transcript couldn't be read", media.name))?;
+                if !revoiced && transcript.voices.as_deref() != Some(crate::voices::MODEL) {
+                    revoiced = true;
+                    let cloud = media.cloud.as_ref().map(|cloud| cloud.source.clone());
+                    if crate::voices::revoice(app, &path, &target, cloud.as_deref(), false).await {
+                        if let Err(error) = crate::speakers::name_now(app, &path).await {
+                            diag::warn(
+                                "speakers",
+                                &format!("{}: naming pyannote's voices: {error}", media.name),
+                            );
+                        }
+                        continue;
+                    }
+                }
+                return Ok(transcript);
+            }
+            Stage::Waiting => {
+                return Err(format!(
+                    "{} has no words yet: {}",
+                    media.name,
+                    status.transcript_error.unwrap_or_else(|| {
+                        "its transcription waits and Edit tries it again by itself.".to_owned()
+                    })
+                ));
+            }
+            Stage::Failed => {
+                return Err(match status.transcript_error {
+                    Some(why) => format!("{} couldn't be transcribed: {why}", media.name),
+                    None => format!("{} couldn't be transcribed", media.name),
+                });
+            }
+            _ => {
+                if started.elapsed() > TRANSCRIBE_LIMIT {
+                    return Err("transcription took too long".to_owned());
+                }
+                tokio::time::sleep(app.hearing.poll()).await;
+            }
+        }
+    }
+}
+
+/// A media's transcript if it's already made (None when not, or unreadable): never heard or refined.
+pub fn cached_transcript(app: &App, media: &Media) -> Option<Transcript> {
+    let file = app.media.paths(&media.path).transcript;
+    if !file.is_file() {
+        return None;
+    }
+    let read = Transcript::read(&file);
+    if read.is_none() {
+        diag::warn(
+            "media",
+            &format!("{}: its transcript couldn't be read", media.name),
+        );
+    }
+    read
+}
+
+/// A transcript at `path`, read as it is.
+pub fn read_transcript(path: &Path) -> Option<Transcript> {
+    Transcript::read(path)
+}
+
+/// "#00e5c7" → a colour.
+pub fn hex(text: &str) -> Option<Rgba> {
+    let digits = text.strip_prefix('#')?;
+    if digits.is_empty() || digits.len() > 8 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    #[allow(clippy::cast_precision_loss)]
+    let channel = |shift: u32| ((value >> shift) & 0xff) as f32 / 255.0;
+    Some(Rgba([channel(16), channel(8), channel(0), 1.0]))
+}
+
+/// "#rrggbb" of a colour.
+pub fn hex_of(color: Rgba) -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(color.0[0]),
+        byte(color.0[1]),
+        byte(color.0[2])
+    )
+}
+
+/// A known speaker's first name; a short role kept when no name is known ("Child 2" stays: another person).
+pub fn subtitle_name(given: &str) -> String {
+    let head = given.split(" (").next().unwrap_or(given).trim();
+    let name = head.trim_end_matches(':').to_owned();
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let first = words.first().copied().unwrap_or("Speaker");
+    let rest = words.get(1..).unwrap_or_default();
+    if !rest.is_empty()
+        && rest
+            .iter()
+            .all(|word| word.chars().all(|c| c.is_ascii_digit()))
+    {
+        return name;
+    }
+    if ["Officer", "Deputy", "Detective", "Sergeant", "Sgt.", "Det."].contains(&first) {
+        return match words.get(1) {
+            Some(next) if !next.chars().all(|c| c.is_ascii_digit()) => (*next).to_owned(),
+            _ => name,
+        };
+    }
+    first.to_owned()
+}
+
+/// Where subtitles sit (their box's centre, project pixels below the frame's centre): the bottom of a 16:9 frame; a
+/// little below the middle of a 9:16 one.
+pub fn subtitle_row(frame: (f32, f32)) -> f32 {
+    if frame.1 > frame.0 {
+        0.05 * frame.1
+    } else {
+        0.4 * frame.1
+    }
+}
+
+/// A caption's rough size (project pixels): wrapped at the style's width.
+pub fn caption_size(text: &str, style: &TextStyle) -> (f32, f32) {
+    let size = style.size;
+    #[allow(clippy::cast_precision_loss)]
+    let width = text.chars().count() as f32 * size * 0.56;
+    let max = style.max_width.unwrap_or(f32::MAX);
+    let lines = (width / max).ceil().max(1.0);
+    let pad = style.background.as_ref().map_or((0.0, 0.0), |background| {
+        (background.pad_x, background.pad_y)
+    });
+    (
+        width.min(max) + pad.0 * 2.0,
+        lines * size * style.line_height + pad.1 * 2.0,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_speakers_short_name() {
+        assert_eq!(subtitle_name("Officer Smith (speaker_0)"), "Smith");
+        assert_eq!(subtitle_name("Child 2"), "Child 2");
+        assert_eq!(subtitle_name("Kimberly Jones"), "Kimberly");
+        assert_eq!(subtitle_name("Officer"), "Officer");
+    }
+
+    #[test]
+    fn colours_read_from_hex() {
+        let teal = hex("#00e5c7").unwrap_or(Rgba([0.0; 4]));
+        assert!((teal.0[1] - 229.0 / 255.0).abs() < 1e-6);
+        assert_eq!(hex_of(teal), "#00e5c7");
+        assert!(hex("00e5c7").is_none());
+    }
+}

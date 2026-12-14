@@ -10,7 +10,7 @@
 //!   (effect_looker.ts): stills and every-frame sheets are here;
 //! - the library's listing, use, save and putting away by a channel's places (`library`, `use_from_library`,
 //!   `save_to_library`, `archive_in_library`), skills and teaching (`read_skill`, `remember`, `draft_teaching`,
-//!   `teach_drafted`): channels' places, lanes and teaching (S6a);
+//!   `teach_drafted`): channels' places, lanes and teaching, read for each turn (S6b);
 //! - `make_sound`, `effect_footage`, `effect_track`, `effect_beneath`: sound effects and an effect's inputs.
 
 use std::path::Path;
@@ -809,8 +809,8 @@ async fn restore_effect(call: Call) -> Answer {
 // ── Not on this server yet ──
 
 const PLACES: &str =
-    "it reads a channel's places, lanes and teaching, which come with the agent's tools (S6a)";
-const INPUTS: &str = "an effect's inputs and sound effects come with the agent's tools (S6a)";
+    "it reads a channel's places, lanes and teaching, which come with the library read for each turn (S6b)";
+const INPUTS: &str = "an effect's inputs and sound effects come with a later slice";
 
 async fn library_tool(_: Call) -> Answer {
     not_here("library", PLACES)

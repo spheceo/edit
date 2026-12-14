@@ -12,6 +12,7 @@ pub mod exports;
 pub mod hearing;
 pub mod host;
 pub mod host_ops;
+pub mod ideas;
 pub mod local;
 pub mod logs;
 pub mod media;
@@ -20,6 +21,7 @@ pub mod projects;
 pub mod reviews;
 pub mod shell;
 pub mod streams;
+pub mod thumbnails;
 pub mod waits;
 pub mod youtube;
 
@@ -57,6 +59,8 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(crate::mcp::routes())
         .merge(crate::edit_notes::routes())
         .merge(reviews::routes())
+        .merge(ideas::routes())
+        .merge(thumbnails::routes())
 }
 
 /// Runs file and CPU work off the async workers; a panic in it answers 500.

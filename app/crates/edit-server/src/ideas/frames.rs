@@ -1,0 +1,644 @@
+//! The case's own video as pictures, for the thumbnail guide (ideas/frames.ts; Sphe, Nov 2: "we pick the base frame
+//! e.g outside the house… and we pick the subjects, e.g the father, the child"). Two looks: YouTube's storyboard (the
+//! small pictures its scrubber shows, nine to a sheet) to see the whole video cheaply, then a full-size frame at the
+//! moments chosen, the sharpest of the second and a half around each.
+//!
+//! As the case's words, through the YouTube proxy first; the pictures come through the same proxy address (YouTube's
+//! links work only from the address that asked for them). FFmpeg can't take the proxy itself, so it reads the video
+//! from a forwarder on Edit's own port that asks for each range that way: `/api/ideas/frames/<token>/video.mp4`, a
+//! token only that grab knows. FFmpeg sends no Edit token, so the address itself is the key (http/host.rs lets it
+//! by). The proxy's address is a credential: never in a line.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Path as UrlPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::Value;
+use tokio::io::AsyncReadExt;
+
+use super::sources::clock;
+use super::youtube::{self, Way};
+use crate::team_turn::Stop;
+use crate::App;
+
+/// A storyboard sheet: its picture, the second its first tile shows, and its tiles.
+#[derive(Clone, Debug)]
+pub struct Sheet {
+    pub url: String,
+    pub start: f64,
+    pub tiles: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Video {
+    pub id: String,
+    pub duration: f64,
+    /// Seconds between two storyboard tiles.
+    pub every: f64,
+    pub columns: u64,
+    pub rows: u64,
+    pub sheets: Vec<Sheet>,
+    /// The picture alone (H.264 up to 1080p over HTTPS), for frames; None when YouTube offers none.
+    pub stream: Option<String>,
+    pub way: Way,
+    /// The proxy's address it was asked through ("" straight).
+    pub proxy: String,
+}
+
+/// What yt-dlp says of the video: its duration and formats, and how it was asked.
+pub struct Info {
+    pub duration: f64,
+    pub formats: Vec<Value>,
+    pub way: Way,
+    pub proxy: String,
+}
+
+async fn info(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Info, String> {
+    let hook = app.ideas.hooks.lock().info.clone();
+    if let Some(hook) = hook {
+        return hook(id.to_owned()).await;
+    }
+    let args: Vec<String> = ["--no-playlist", "--no-warnings", "-J"]
+        .iter()
+        .map(|one| (*one).to_owned())
+        .collect();
+    let asked = youtube::ask(app, id, &args, |tried| tried.code == 0, Some(stop))
+        .await
+        .map_err(|error| {
+            format!(
+                "YouTube didn't give the video ({})",
+                error.message.chars().take(200).collect::<String>()
+            )
+        })?;
+    let json: Value = serde_json::from_str(&asked.stdout)
+        .map_err(|error| format!("yt-dlp's details: {error}"))?;
+    Ok(Info {
+        duration: json.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        formats: json
+            .get("formats")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        way: asked.way,
+        proxy: asked.proxy,
+    })
+}
+
+fn num(value: &Value, field: &str) -> f64 {
+    value.get(field).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+/// The video's storyboard and its picture stream, from yt-dlp's formats.
+pub fn video_of(id: &str, info: Info) -> Video {
+    let mut boards: Vec<&Value> = info
+        .formats
+        .iter()
+        .filter(|one| {
+            one.get("format_id")
+                .and_then(Value::as_str)
+                .is_some_and(|format| format.starts_with("sb"))
+                && one
+                    .get("fragments")
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| !list.is_empty())
+                && num(one, "width") > 0.0
+        })
+        .collect();
+    boards.sort_by(|a, b| {
+        num(b, "width")
+            .partial_cmp(&num(a, "width"))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let board = boards.first();
+    let mut sheets = Vec::new();
+    let mut every = 0.0;
+    if let Some(board) = board {
+        let per = (num(board, "rows").max(1.0) * num(board, "columns").max(1.0)).max(1.0);
+        let fragments = board
+            .get("fragments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let full = fragments
+            .first()
+            .and_then(|one| one.get("duration"))
+            .and_then(Value::as_f64)
+            .unwrap_or(info.duration / fragments.len().max(1) as f64);
+        every = full / per;
+        let mut start = 0.0;
+        for one in &fragments {
+            let span = one.get("duration").and_then(Value::as_f64).unwrap_or(full);
+            let tiles = if every > 0.0 {
+                (span / every).round().clamp(1.0, per) as usize
+            } else {
+                1
+            };
+            sheets.push(Sheet {
+                url: one
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                start,
+                tiles,
+            });
+            start += span;
+        }
+    }
+    let mut streams: Vec<&Value> = info
+        .formats
+        .iter()
+        .filter(|one| {
+            one.get("url").is_some_and(Value::is_string)
+                && one.get("protocol").and_then(Value::as_str) == Some("https")
+                && one
+                    .get("acodec")
+                    .and_then(Value::as_str)
+                    .is_none_or(|codec| codec == "none")
+                && one
+                    .get("vcodec")
+                    .and_then(Value::as_str)
+                    .is_some_and(|codec| codec.starts_with("avc1"))
+                && num(one, "height") <= 1080.0
+        })
+        .collect();
+    streams.sort_by(|a, b| {
+        num(b, "height")
+            .partial_cmp(&num(a, "height"))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Video {
+        id: id.to_owned(),
+        duration: info.duration,
+        every,
+        columns: board.map_or(0, |one| num(one, "columns") as u64),
+        rows: board.map_or(0, |one| num(one, "rows") as u64),
+        sheets,
+        stream: streams
+            .first()
+            .and_then(|one| one.get("url"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        way: info.way,
+        proxy: info.proxy,
+    }
+}
+
+/// The video, looked up once a run.
+pub async fn video(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Video, String> {
+    Ok(video_of(id, info(app, id, stop).await?))
+}
+
+/// Seconds from "m:ss", "h:mm:ss", "[m:ss]" or a number; None when it's neither.
+pub fn seconds_of(value: &Value) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        return (number.is_finite() && number >= 0.0).then_some(number);
+    }
+    let text = value.as_str()?.trim();
+    let text = text.strip_prefix('[').unwrap_or(text);
+    let text = text.strip_suffix(']').unwrap_or(text);
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return text.parse().ok();
+    }
+    let parts = crate::re!(r"^(?:(\d+):)?(\d{1,2}):(\d{2}(?:\.\d+)?)$")?.captures(text)?;
+    let hours: f64 = parts
+        .get(1)
+        .map_or(Some(0.0), |one| one.as_str().parse().ok())?;
+    let minutes: f64 = parts.get(2)?.as_str().parse().ok()?;
+    let seconds: f64 = parts.get(3)?.as_str().parse().ok()?;
+    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
+/// Sheets at most in one look: about thirteen minutes of a video at 5 s a tile.
+pub const MAX_SHEETS: usize = 16;
+
+/// A sheet saved here: its file and the times it covers.
+pub struct Scanned {
+    pub path: PathBuf,
+    pub start: f64,
+    pub end: f64,
+    pub tiles: usize,
+}
+
+/// The sheets within `from`..`to`.
+pub fn within(found: &Video, from: f64, to: f64) -> Vec<(usize, &Sheet)> {
+    found
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(_, one)| one.start + one.tiles as f64 * found.every > from && one.start < to)
+        .collect()
+}
+
+/// The storyboard's sheets from `from` to `to` (seconds), at most MAX_SHEETS: every one when they fit, else spread
+/// evenly over the stretch. Each saved in `dir`, with the times it covers.
+pub async fn scan(
+    app: &Arc<App>,
+    found: &Video,
+    dir: &Path,
+    from: f64,
+    to: f64,
+) -> Result<Vec<Scanned>, String> {
+    if found.sheets.is_empty() {
+        return Err("YouTube has no storyboard for this video: grab frames at the transcript's times instead.".to_owned());
+    }
+    let inside = within(found, from, to);
+    let picked: Vec<(usize, &Sheet)> = if inside.len() <= MAX_SHEETS {
+        inside
+    } else {
+        (0..MAX_SHEETS)
+            .filter_map(|n| {
+                let at =
+                    ((n * (inside.len() - 1)) as f64 / (MAX_SHEETS - 1) as f64).round() as usize;
+                inside.get(at).copied()
+            })
+            .collect()
+    };
+    let _ = std::fs::create_dir_all(dir);
+    let mut out = Vec::new();
+    for (index, sheet) in picked {
+        let path = dir.join(format!("storyboard-{:02}.jpg", index + 1));
+        if !path.exists() {
+            let answer = fetch(app, &sheet.url, found.way, &found.proxy, None).await?;
+            if !answer.status().is_success() {
+                return Err(format!(
+                    "YouTube refused a storyboard sheet ({})",
+                    answer.status().as_u16()
+                ));
+            }
+            let bytes = answer.bytes().await.map_err(|error| error.to_string())?;
+            std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+        }
+        out.push(Scanned {
+            path,
+            start: sheet.start,
+            end: found
+                .duration
+                .min(sheet.start + sheet.tiles as f64 * found.every),
+            tiles: sheet.tiles,
+        });
+    }
+    Ok(out)
+}
+
+/// How a sheet is read, for Claude: which second each tile shows.
+pub fn sheet_text(found: &Video, sheet: &Scanned) -> String {
+    format!(
+        "{}: {}–{}, {} tiles ({} across), one every {:.1} s from {}, left to right then down",
+        sheet.path.display(),
+        clock(sheet.start),
+        clock(sheet.end),
+        sheet.tiles,
+        found.columns,
+        found.every,
+        clock(sheet.start)
+    )
+}
+
+/// Bytes the way the video's details came (a storyboard sheet, or a range of the video).
+async fn fetch(
+    app: &App,
+    url: &str,
+    way: Way,
+    proxy: &str,
+    range: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let client = if way == Way::Proxy {
+        let proxy = if proxy.is_empty() {
+            youtube::session(&youtube::proxy_url(app).await)
+        } else {
+            proxy.to_owned()
+        };
+        if proxy.is_empty() {
+            return Err("The YouTube proxy isn't available just now.".to_owned());
+        }
+        reqwest::Client::builder()
+            .proxy(
+                reqwest::Proxy::all(&proxy)
+                    .map_err(|_| "the YouTube proxy's address is wrong".to_owned())?,
+            )
+            .build()
+            .map_err(|error| error.to_string())?
+    } else {
+        app.relay.http().clone()
+    };
+    let mut request = client.get(url).timeout(Duration::from_secs(60));
+    if let Some(range) = range {
+        request = request.header("range", range);
+    }
+    request.send().await.map_err(|error| {
+        let said = error.to_string();
+        crate::diag::scrub(&crate::team_docs::replaced(
+            crate::re!(r"https?://[^\s@]*@[^\s]*"),
+            &said,
+            "<proxy>",
+        ))
+    })
+}
+
+/// Frames at most in one grab.
+pub const MAX_FRAMES: usize = 6;
+/// The stretch around each time looked through for its sharpest frame, and how many frames a second.
+const WINDOW: f64 = 1.5;
+const RATE: f64 = 6.0;
+
+/// A grab's video, read by FFmpeg through Edit's port.
+#[derive(Clone)]
+pub struct Forwarding {
+    pub stream: String,
+    pub way: Way,
+    pub proxy: String,
+}
+
+/// A frame grabbed: the second asked, the second it shows, its file.
+pub struct Grabbed {
+    pub asked: f64,
+    pub at: f64,
+    pub path: PathBuf,
+}
+
+/// Full-size frames (up to 1080p) at these seconds: for each, the sharpest of the frames in the second and a half
+/// around it, as a JPEG in `dir`.
+pub async fn grab(
+    app: &Arc<App>,
+    found: &Video,
+    times: &[f64],
+    dir: &Path,
+    stop: &Stop,
+) -> Result<Vec<Grabbed>, String> {
+    let Some(stream) = found.stream.clone() else {
+        return Err(
+            "YouTube offers no picture stream for this video to take frames from.".to_owned(),
+        );
+    };
+    let port = app.port();
+    if port == 0 {
+        return Err("Edit isn't listening on a port for FFmpeg to read the video from.".to_owned());
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let token = super::types::hex_token(16);
+    app.ideas.forwarding.lock().insert(
+        token.clone(),
+        Forwarding {
+            stream,
+            way: found.way,
+            proxy: found.proxy.clone(),
+        },
+    );
+    let source = format!(
+        "http://127.0.0.1:{port}{}",
+        FORWARD_ROUTE.replace("{token}", &token)
+    );
+    let mut out = Vec::new();
+    let mut failed = None;
+    // Three at a time: each is its own reads of the video.
+    for chunk in times.chunks(3) {
+        let done = futures_util::future::join_all(
+            chunk
+                .iter()
+                .map(|at| sharpest(&source, *at, found.duration, dir, stop)),
+        )
+        .await;
+        for one in done {
+            match one {
+                Ok(one) => out.push(one),
+                Err(error) => failed = Some(error),
+            }
+        }
+        if failed.is_some() {
+            break;
+        }
+    }
+    app.ideas.forwarding.lock().remove(&token);
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(out),
+    }
+}
+
+/// The forwarder's route on Edit's port: a grab's video, a range at a time.
+pub const FORWARD_ROUTE: &str = "/api/ideas/frames/{token}/video.mp4";
+
+/// One range FFmpeg asks of a grab's video, fetched the way the video's details came.
+pub async fn forward(
+    State(app): State<Arc<App>>,
+    UrlPath(token): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(video) = app.ideas.forwarding.lock().get(&token).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let range = headers
+        .get("range")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let answer = match fetch(
+        &app,
+        &video.stream,
+        video.way,
+        &video.proxy,
+        range.as_deref(),
+    )
+    .await
+    {
+        Ok(answer) => answer,
+        Err(error) => return (StatusCode::BAD_GATEWAY, error).into_response(),
+    };
+    let status = StatusCode::from_u16(answer.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder().status(status);
+    for name in [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges",
+    ] {
+        if let Some(value) = answer.headers().get(name) {
+            builder = builder.header(name, value.clone());
+        }
+    }
+    // FFmpeg seeks with a new request on the same connection: one connection each.
+    builder = builder.header("connection", "close");
+    builder
+        .body(Body::from_stream(answer.bytes_stream()))
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+/// The sharpest frame around `asked`: one FFmpeg run writes the frames full size and a small grey copy of each.
+async fn sharpest(
+    source: &str,
+    asked: f64,
+    duration: f64,
+    dir: &Path,
+    stop: &Stop,
+) -> Result<Grabbed, String> {
+    const W: usize = 160;
+    const H: usize = 90;
+    let start = (asked - WINDOW / 2.0)
+        .min((duration - WINDOW).max(0.0))
+        .max(0.0);
+    let tag = format!("frame-{}", (asked * 10.0).round() as i64);
+    let stem = dir.join(&tag);
+    let mut child = tokio::process::Command::new(crate::config::tool("ffmpeg"))
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss"])
+        .arg(format!("{start:.3}"))
+        .args(["-t", &WINDOW.to_string(), "-i", source, "-filter_complex"])
+        .arg(format!(
+            "[0:v]fps={RATE},split[a][b];[b]scale={W}:{H},format=gray[g]"
+        ))
+        .args(["-map", "[a]", "-q:v", "2"])
+        .arg(format!("{}-%02d.jpg", stem.display()))
+        .args(["-map", "[g]", "-f", "rawvideo", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("FFmpeg didn't start: {error}"))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let read = async {
+        let mut grey = Vec::new();
+        let mut said = String::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = out.read_to_end(&mut grey).await;
+        }
+        if let Some(err) = stderr.as_mut() {
+            let _ = err.read_to_string(&mut said).await;
+        }
+        let status = child.wait().await.ok();
+        (grey, said, status)
+    };
+    let (grey, said, status) = tokio::select! {
+        done = tokio::time::timeout(Duration::from_secs(90), read) => done.map_err(|_| format!("no frame at {}: FFmpeg took too long", clock(asked)))?,
+        () = stop.wait() => return Err("Stopped.".to_owned()),
+    };
+    let mut made: Vec<String> = std::fs::read_dir(dir)
+        .map_err(|error| error.to_string())?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(&format!("{tag}-")) && name.ends_with(".jpg"))
+        .collect();
+    made.sort();
+    if made.is_empty() {
+        let why = if status.is_some_and(|status| status.success()) {
+            String::new()
+        } else {
+            format!(
+                " ({})",
+                said.trim()
+                    .lines()
+                    .last()
+                    .unwrap_or("FFmpeg failed")
+                    .chars()
+                    .take(160)
+                    .collect::<String>()
+            )
+        };
+        return Err(format!("no frame at {}{why}", clock(asked)));
+    }
+    let scores: Vec<f64> = (0..made.len())
+        .map(|n| {
+            grey.get(n * W * H..(n + 1) * W * H)
+                .map_or(0.0, |pixels| sharpness(pixels, W, H))
+        })
+        .collect();
+    let best = scores
+        .iter()
+        .enumerate()
+        .fold((0, f64::MIN), |kept, (index, score)| {
+            if *score > kept.1 {
+                (index, *score)
+            } else {
+                kept
+            }
+        })
+        .0;
+    let path = PathBuf::from(format!("{}.jpg", stem.display()));
+    if let Some(name) = made.get(best) {
+        std::fs::rename(dir.join(name), &path).map_err(|error| error.to_string())?;
+    }
+    for (n, name) in made.iter().enumerate() {
+        if n != best {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+    Ok(Grabbed {
+        asked,
+        at: start + best as f64 / RATE,
+        path,
+    })
+}
+
+/// How sharp a grey picture is: the variance of its Laplacian (a blur has little edge left).
+pub fn sharpness(pixels: &[u8], width: usize, height: usize) -> f64 {
+    if pixels.len() < width * height {
+        return 0.0;
+    }
+    let at = |index: usize| f64::from(pixels.get(index).copied().unwrap_or(0));
+    let (mut sum, mut squares, mut count) = (0.0, 0.0, 0.0);
+    for y in 1..height.saturating_sub(1) {
+        for x in 1..width.saturating_sub(1) {
+            let index = y * width + x;
+            let value = 4.0 * at(index)
+                - at(index - 1)
+                - at(index + 1)
+                - at(index - width)
+                - at(index + width);
+            sum += value;
+            squares += value * value;
+            count += 1.0;
+        }
+    }
+    if count == 0.0 {
+        return 0.0;
+    }
+    let mean = sum / count;
+    squares / count - mean * mean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn times_are_read() {
+        assert_eq!(seconds_of(&json!("4:12")), Some(252.0));
+        assert_eq!(seconds_of(&json!("[1:02:03]")), Some(3723.0));
+        assert_eq!(seconds_of(&json!("12.5")), Some(12.5));
+        assert_eq!(seconds_of(&json!(7)), Some(7.0));
+        assert_eq!(seconds_of(&json!("soon")), None);
+    }
+
+    #[test]
+    fn storyboards_and_streams_are_found() {
+        let found = video_of(
+            "abcdefghijk",
+            Info {
+                duration: 100.0,
+                formats: vec![
+                    json!({ "format_id": "sb0", "width": 320, "rows": 3, "columns": 3, "fragments": [
+                        { "url": "https://sb/1", "duration": 45 }, { "url": "https://sb/2", "duration": 45 }, { "url": "https://sb/3", "duration": 10 },
+                    ] }),
+                    json!({ "format_id": "137", "url": "https://v/1080", "protocol": "https", "vcodec": "avc1.640028", "acodec": "none", "height": 1080 }),
+                    json!({ "format_id": "136", "url": "https://v/720", "protocol": "https", "vcodec": "avc1.4d401f", "acodec": "none", "height": 720 }),
+                ],
+                way: Way::Straight,
+                proxy: String::new(),
+            },
+        );
+        assert_eq!(found.sheets.len(), 3);
+        assert!((found.every - 5.0).abs() < 1e-9);
+        assert_eq!(found.sheets[2].tiles, 2);
+        assert_eq!(found.stream.as_deref(), Some("https://v/1080"));
+    }
+}

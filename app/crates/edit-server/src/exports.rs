@@ -25,9 +25,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::events::{Named, Severity};
 use crate::files::{is_file, now_ms, user_home, write_atomic};
-use crate::jobs::{key_of, State};
+use crate::jobs::{key_of, Job, Resume, Resumers, State};
 use crate::App;
 
 /// Whole exports a project keeps listed, and parts of it (spans, stretches), apart.
@@ -346,7 +345,7 @@ fn format_name(options: &ExportOptions) -> String {
         .unwrap_or_else(|| "h264".to_owned())
 }
 
-/// Says an export's state to the page, and to the feed when it starts or ends.
+/// Says an export's state to the page; the `edit` command's feed hears it from that event (events.rs `attach`).
 fn tell(
     app: &App,
     project: &Project,
@@ -354,7 +353,6 @@ fn tell(
     state: &'static str,
     progress: f64,
     error: Option<&str>,
-    first: bool,
 ) {
     let mut event = json!({ "type": "export", "id": project.id, "state": state, "progress": progress, "path": path });
     if let (Some(error), Some(map)) = (error, event.as_object_mut()) {
@@ -370,39 +368,6 @@ fn tell(
         updated_ms: now_ms(),
         error: error.map(str::to_owned),
     });
-    let named = Some(Named {
-        id: project.id.clone(),
-        name: project.name.clone(),
-    });
-    match state {
-        "running" if first => {
-            app.feed
-                .publish("export", "exporting", named, Severity::Info, None);
-        }
-        "done" => {
-            app.feed.publish(
-                "export",
-                &format!("export done: {path}"),
-                named,
-                Severity::Info,
-                Some(json!({ "path": path })),
-            );
-        }
-        "failed" => {
-            app.feed.publish(
-                "export",
-                &format!("export failed: {}", error.unwrap_or("?")),
-                named,
-                Severity::Error,
-                None,
-            );
-        }
-        "cancelled" => {
-            app.feed
-                .publish("export", "export cancelled", named, Severity::Warn, None);
-        }
-        _ => {}
-    }
 }
 
 /// Starts exporting project `id` as it is now to `output` (its format's extension added); answers the file it writes.
@@ -416,7 +381,28 @@ pub fn start(
         .store
         .get(id)
         .ok_or_else(|| "no such project".to_owned())?;
-    let project = (*live.project).clone();
+    start_from(
+        app,
+        (*live.project).clone(),
+        Some(live.rev),
+        timeline_hash(&live.json),
+        options,
+        output,
+    )
+}
+
+/// Starts exporting `project` as it was asked for (now, or as a restart kept it: `resume`); `timeline` is its
+/// hash, `rev` its revision when it's the edit as saved. Reads and writes files: off the async workers.
+pub fn start_from(
+    app: &Arc<App>,
+    project: Project,
+    rev: Option<u64>,
+    timeline: String,
+    options: ExportOptions,
+    output: &Path,
+) -> Result<PathBuf, String> {
+    let owned_id = project.id.clone();
+    let id = owned_id.as_str();
     let plan = edit_engine::render::export_plan(&project, &options)?;
     let path = edit_engine::export::with_extension(output, options.format);
     if let Some(folder) = path
@@ -443,17 +429,46 @@ pub fn start(
     ) {
         old.stop.store(true, Ordering::Release);
     }
+    // The timeline it's started with, kept so a restart carries it on as asked, never edits made since.
+    let snapshot = snapshot_file(app.store.home(), id);
+    let kept = serde_json::to_vec(&project)
+        .map_err(|error| error.to_string())
+        .and_then(|text| {
+            std::fs::create_dir_all(app.store.home().join("jobs"))
+                .and_then(|()| write_atomic(&snapshot, &text))
+                .map_err(|error| error.to_string())
+        });
+    if let Err(error) = kept {
+        app.exports.running.lock().remove(id);
+        return Err(format!(
+            "couldn't keep this export's timeline for a restart: {error}"
+        ));
+    }
     let mut args = Map::new();
-    args.insert("output".to_owned(), Value::String(shown_path.clone()));
     args.insert(
         "options".to_owned(),
         serde_json::to_value(&options).unwrap_or(Value::Null),
     );
+    args.insert("output".to_owned(), Value::String(shown_path.clone()));
+    args.insert(
+        "snapshot".to_owned(),
+        Value::String(snapshot.to_string_lossy().into_owned()),
+    );
     let key = app.jobs.begin("export", id, args, "", Some("rendering"));
-    tell(app, &project, &shown_path, "running", 0.0, None, true);
+    tell(app, &project, &shown_path, "running", 0.0, None);
+    // Its timings: the export as a job, the engine's stages of this project under it (`edit timeline`).
+    let span = crate::trace::job(
+        "export",
+        "export",
+        crate::trace::Options {
+            key: Some(key.clone()),
+            subject: Some(id.to_owned()),
+            title: Some(project.name.clone()),
+            ..crate::trace::Options::default()
+        },
+    );
+    let unstarted = span.clone();
     let cache = app.store.cache_dir();
-    let rev = live.rev;
-    let timeline = timeline_hash(&live.json);
     let spawned = std::thread::Builder::new()
         .name(format!("export {id}"))
         .spawn({
@@ -461,6 +476,7 @@ pub fn start(
             let app = Arc::clone(app);
             move || {
                 let started = Instant::now();
+                let claim = crate::trace::engine_into(&project.id, &span);
                 let contents = contents_of(&project);
                 let sounds = HashMap::new();
                 let mut said = (Instant::now(), 0.0_f64);
@@ -478,20 +494,13 @@ pub fn start(
                             let progress = f64::from(progress).clamp(0.0, 1.0);
                             if said.0.elapsed() >= PROGRESS_EVERY || progress - said.1 >= 0.01 {
                                 said = (Instant::now(), progress);
-                                tell(
-                                    &app,
-                                    &project,
-                                    &shown_path,
-                                    "running",
-                                    progress,
-                                    None,
-                                    false,
-                                );
+                                tell(&app, &project, &shown_path, "running", progress, None);
                             }
                         },
                     )
                 })
                 .and_then(|result| result);
+                claim.release();
                 let replaced = app
                     .exports
                     .running
@@ -502,6 +511,9 @@ pub fn start(
                     app.exports.running.lock().remove(&project.id);
                 }
                 let cancelled = stop.load(Ordering::Acquire);
+                if !replaced {
+                    let _ = std::fs::remove_file(snapshot_file(app.store.home(), &project.id));
+                }
                 match result {
                     Ok(()) if !cancelled => {
                         let took = started.elapsed().as_secs_f64();
@@ -515,7 +527,7 @@ pub fn start(
                                 path.display()
                             ),
                         );
-                        tell(&app, &project, &shown_path, "done", 1.0, None, false);
+                        tell(&app, &project, &shown_path, "done", 1.0, None);
                         app.exports.remember(
                             app.store.home(),
                             &project.id,
@@ -536,23 +548,33 @@ pub fn start(
                                 subtitles: None,
                                 timeline: Some(timeline),
                                 cloud_key: None,
-                                rev: Some(rev),
+                                rev,
                                 language: None,
                                 rest: Map::new(),
                             },
                         );
                         app.jobs.end(&key);
+                        span.end("ok", None);
                     }
                     // Cancelled (or replaced): the file it was writing is the engine's to remove.
                     Ok(()) | Err(_) if cancelled => {
+                        span.end(
+                            "cancelled",
+                            Some(if replaced {
+                                "another export of it took its place"
+                            } else {
+                                "cancelled"
+                            }),
+                        );
                         if !replaced {
                             app.jobs.cancelled(&key);
                             app.jobs.end(&key);
-                            tell(&app, &project, &shown_path, "cancelled", 0.0, None, false);
+                            tell(&app, &project, &shown_path, "cancelled", 0.0, None);
                         }
                     }
-                    Ok(()) => {}
+                    Ok(()) => span.end("cancelled", Some("another export of it took its place")),
                     Err(error) => {
+                        span.fail(&error);
                         crate::diag::warn("export", &format!("{}: {error}", project.name));
                         app.jobs.settle(
                             &key,
@@ -560,21 +582,15 @@ pub fn start(
                             Some(&error),
                             Some(crate::config::BUILD),
                         );
-                        tell(
-                            &app,
-                            &project,
-                            &shown_path,
-                            "failed",
-                            0.0,
-                            Some(&error),
-                            false,
-                        );
+                        tell(&app, &project, &shown_path, "failed", 0.0, Some(&error));
                     }
                 }
             }
         });
     if let Err(error) = spawned {
+        unstarted.fail(&format!("couldn't start the export: {error}"));
         app.exports.running.lock().remove(id);
+        let _ = std::fs::remove_file(snapshot_file(app.store.home(), id));
         app.jobs.settle(
             &key_of("export", id, ""),
             State::Failed,
@@ -584,6 +600,118 @@ pub fn start(
         return Err(format!("couldn't start the export: {error}"));
     }
     Ok(path)
+}
+
+/// Where an export's timeline is kept while it runs (exports.ts `snapshotFile`), removed as it ends.
+pub fn snapshot_file(home: &Path, id: &str) -> PathBuf {
+    home.join("jobs").join(format!("export-{id}.json"))
+}
+
+/// The project an export a restart cut short was started with, if it was kept: only the file Edit keeps for it,
+/// whatever else jobs.json names.
+fn resume_snapshot(home: &Path, id: &str, args: &Map<String, Value>) -> Option<Project> {
+    let path = args.get("snapshot").and_then(Value::as_str)?;
+    if Path::new(path) != snapshot_file(home, id) {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// A kept timeline the last run left for an export its share carries on (the share keeps its own): removed. One
+/// this run wrote is newer than this process, and stays.
+fn drop_left_snapshot(app: &App, id: &str, args: &Map<String, Value>) {
+    let Some(path) = args.get("snapshot").and_then(Value::as_str) else {
+        return;
+    };
+    if Path::new(path) != snapshot_file(app.store.home(), id) {
+        return;
+    }
+    let started = std::time::SystemTime::now()
+        .checked_sub(app.started.elapsed())
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let old = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|written| written < started);
+    if old {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Starts again an export a restart cut short (serve.ts `resumeExport`): with the timeline it was started with, not
+/// edits made since (the edit as it is now when that couldn't be read, and said so). A share's export is its
+/// share's to carry on; one whose share isn't running is kept failed for a build that has shares (Slice 3) to try
+/// again. Reads and writes files: off the async workers.
+pub fn resume(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
+    let Some(live) = app.store.get(&job.project) else {
+        return Err(Resume::Gone("the project is gone".to_owned()));
+    };
+    let home = app.store.home();
+    let kept = resume_snapshot(home, &job.project, &job.args);
+    if job.args.get("share") == Some(&Value::Bool(true)) {
+        let owner = app.jobs.get(&key_of("share", &job.project, ""));
+        if owner.is_some_and(|owner| owner.live()) {
+            drop_left_snapshot(app, &job.project, &job.args);
+            return Err(Resume::Gone("its share carries it on".to_owned()));
+        }
+        app.jobs.settle(
+            &job.key,
+            State::Failed,
+            Some("cut short by a restart, and shares carry on in a later Edit: share it again"),
+            Some(crate::config::BUILD),
+        );
+        return Ok(());
+    }
+    let options = options_of(job.args.get("options")).map_err(Resume::from)?;
+    let output = job
+        .args
+        .get("output")
+        .and_then(Value::as_str)
+        .map_or_else(|| default_export_path(home, &live.project), PathBuf::from);
+    let started = match kept {
+        Some(project) => {
+            let timeline = timeline_hash(&serde_json::to_string(&project).unwrap_or_default());
+            start_from(app, project, None, timeline, options, &output)
+        }
+        None => {
+            crate::diag::warn(
+                "export",
+                &format!(
+                    "{} (key {}): Exported as the edit is now: the timeline it was started with couldn't be read after the restart.",
+                    job.project, job.key
+                ),
+            );
+            start_from(
+                app,
+                (*live.project).clone(),
+                Some(live.rev),
+                timeline_hash(&live.json),
+                options,
+                &output,
+            )
+        }
+    };
+    started.map(|_| ()).map_err(Resume::from)
+}
+
+/// What starts exports again after a restart (`Jobs::resume`). Holds the app weakly: the table it's kept in is the app's.
+pub fn resumers(app: &Arc<App>) -> Resumers {
+    let weak = Arc::downgrade(app);
+    let mut out: Resumers = HashMap::new();
+    out.insert(
+        "export".to_owned(),
+        Arc::new(move |job: Job| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let Some(app) = weak.upgrade() else {
+                    return Err(Resume::Gone("Edit is stopping".to_owned()));
+                };
+                tokio::task::spawn_blocking(move || resume(&app, &job))
+                    .await
+                    .map_err(|error| Resume::from(format!("its restart crashed ({error})")))?
+            })
+        }),
+    );
+    out
 }
 
 /// Project `id`'s exports as `GET …/exports` lists them (routes.ts `exportsOf`).

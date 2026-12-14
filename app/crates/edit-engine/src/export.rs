@@ -251,6 +251,11 @@ pub struct ExportOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub encoder: Option<EncoderProfile>,
+    /// Explicit keyframe interval in frames (e.g. 10 for seekable beneath-effect copies);
+    /// when absent, half a second for YouTube, else two seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub key_interval: Option<i32>,
 }
 
 impl ExportOptions {
@@ -281,8 +286,11 @@ impl ExportOptions {
         self.loudness.or(self.youtube().then_some(YOUTUBE_LUFS))
     }
 
-    /// Frames between keyframes at `fps`: half a second for YouTube, else two seconds.
+    /// Frames between keyframes at `fps`: explicit `key_interval` when given, else half a second for YouTube, else two seconds.
     pub fn key_interval(&self, fps: f64) -> i32 {
+        if let Some(frames) = self.key_interval {
+            return frames.max(1);
+        }
         let seconds = if self.youtube() { 0.5 } else { 2.0 };
         ((fps * seconds).round() as i32).max(1)
     }
@@ -306,6 +314,7 @@ impl Default for ExportOptions {
             chapters: Vec::new(),
             preset: Preset::default(),
             encoder: None,
+            key_interval: None,
         }
     }
 }

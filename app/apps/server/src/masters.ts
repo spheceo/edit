@@ -422,7 +422,7 @@ function workingCodec(encoder: Encoder, bitrate: number, card: gpuCard.Slot | nu
     return ["-c:v", "h264_videotoolbox", "-prio_speed", "1", "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`];
   }
   if (encoder.name === "hevc_nvenc") {
-    return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-maxrate", `${kbps}k`, "-bufsize", `${kbps * 2}k`];
+    return ["-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-maxrate", `${kbps}k`, "-bufsize", `${kbps * 2}k`];
   }
   return [...tools.h264(card), "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`];
 }

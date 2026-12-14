@@ -46,4 +46,9 @@ preset: Preset,
  * The chunks' encoder, when the export says (the farm's split exports:
  * `sw-x264`); else this machine's own (`render::chunk_profile`).
  */
-encoder?: EncoderProfile, };
+encoder?: EncoderProfile, 
+/**
+ * Explicit keyframe interval in frames (e.g. 10 for seekable beneath-effect copies);
+ * when absent, half a second for YouTube, else two seconds.
+ */
+key_interval?: number, };

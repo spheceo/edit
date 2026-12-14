@@ -157,8 +157,8 @@ export function videoHardware(slot: gpuCard.Slot | null = null): VideoHardware |
  */
 export function hardwareH264(slot: gpuCard.Slot | null = null): string[] | null {
   const found = videoHardware(slot);
-  if (found === "videotoolbox") return ["-c:v", "h264_videotoolbox"];
-  if (found === "nvenc") return ["-c:v", "h264_nvenc", "-preset", "p4"];
+  if (found === "videotoolbox") return ["-c:v", "h264_videotoolbox", "-prio_speed", "1"];
+  if (found === "nvenc") return ["-c:v", "h264_nvenc", "-preset", "p3"];
   return null;
 }
 

@@ -1839,14 +1839,15 @@ export async function reviewCopyFromChunks(cache: string, project: string, sourc
         if (fs.existsSync(piece)) return;
         const partial = `${piece}.partial.mp4`;
         // No chapters: the export's run to its end and would count in the piece's length (review_runtime.py).
-        const common = ["-v", "error", "-nostdin", "-y", "-ss", (chunk.at / last.fps).toFixed(6), "-i", source, "-frames:v", String(chunk.frames), "-an", "-map_chapters", "-1", "-vf", "scale=-2:720"];
+        const inputArgs = ["-ss", (chunk.at / last.fps).toFixed(6), "-i", source];
+        const outputArgs = ["-frames:v", String(chunk.frames), "-an", "-map_chapters", "-1"];
         // FFmpeg's report is a share of the whole video's length (`shareRun`): of all the frames, this piece's made.
         const piecesOwn = tell === undefined ? undefined : (share: number) => {
           making.set(chunk.key, Math.min(chunk.frames, Math.max(0, share * frames)));
           say();
         };
         try {
-          encoders.add(await encodeReview(common, partial, run, piecesOwn));
+          encoders.add(await encodeReview(inputArgs, outputArgs, partial, run, piecesOwn));
         } finally {
           making.delete(chunk.key);
         }
@@ -1880,23 +1881,36 @@ export async function reviewCopyFromChunks(cache: string, project: string, sourc
 /** The review copy made whole from `source` (720p, its sound): picture and sound only. */
 export async function reviewCopy(source: string, dest: string, run: ShareRun = plainRun, tell?: (share: number) => void): Promise<void> {
   const partial = `${dest}.partial.mp4`;
-  const common = ["-v", "error", "-nostdin", "-y", "-i", source, "-map_chapters", "-1", "-vf", "scale=-2:720", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
   const began = Date.now();
-  const encoder = await encodeReview(common, partial, run, tell);
+  const encoder = await encodeReview(["-i", source], ["-map_chapters", "-1", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"], partial, run, tell);
   fs.renameSync(partial, dest);
   // Which encoder made it, and how long it took (Nov 21: a share's copy took 2 min 14 s on a MacBook Air and the log
   // couldn't say whether it was on the hardware or libx264 after it).
   diag.info("review", `review copy made whole with ${encoder} in ${diag.human(Date.now() - began)}`);
 }
 
-/** A review copy's picture at 3 Mbit/s on the video hardware, else libx264 at CRF 26; the encoder that made it. */
-async function encodeReview(common: string[], partial: string, run: ShareRun = plainRun, tell?: (share: number) => void): Promise<string> {
+/** A review copy's picture at 3 Mbit/s on the video hardware (100% GPU decode+scale on NVIDIA, hw decode on macOS), else libx264 at CRF 26; the encoder that made it. */
+async function encodeReview(inputArgs: string[], outputArgs: string[], partial: string, run: ShareRun = plainRun, tell?: (share: number) => void): Promise<string> {
+  const head = [tools.ffmpeg(), "-v", "error", "-nostdin", "-y"];
   // NVENC with a slot of the machine's card (gpu.ts), else libx264.
   const card = gpuCard.video("a review copy");
   const hardware = tools.hardwareH264(card);
+  const hw = tools.videoHardware(card);
   if (hardware !== null) {
     try {
-      await run([tools.ffmpeg(), ...common, ...hardware, "-b:v", "3M", partial], partial, tell);
+      if (hw === "nvenc") {
+        // Keep 1080p->720p decode, scale, and encode 100% on GPU (zero GPU->CPU->GPU frame transfer).
+        try {
+          await run([...head, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", ...inputArgs, "-vf", "scale_cuda=-2:720", ...outputArgs, ...hardware, "-b:v", "3M", partial], partial, tell);
+          return hardware[1]!;
+        } catch (gpuError) {
+          if (diag.messageOf(gpuError) === "the share was cancelled") throw gpuError;
+          // Fallback: hw decode + CPU scale on same NVENC slot (handles exotic pixel formats scale_cuda rejects).
+          await run([...head, "-hwaccel", "cuda", ...inputArgs, "-vf", "scale=-2:720", ...outputArgs, ...hardware, "-b:v", "3M", partial], partial, tell);
+          return hardware[1]!;
+        }
+      }
+      await run([...head, ...tools.hardwareDecode(card), ...inputArgs, "-vf", "scale=-2:720", ...outputArgs, ...hardware, "-b:v", "3M", partial], partial, tell);
       return hardware[1]!;
     } catch (error) {
       // Cancelled: nothing more. Else libx264 below (a hardware session that stood still too).
@@ -1907,7 +1921,7 @@ async function encodeReview(common: string[], partial: string, run: ShareRun = p
     }
   }
   card?.release();
-  await run([tools.ffmpeg(), ...common, "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", partial], partial, tell);
+  await run([...head, ...inputArgs, "-vf", "scale=-2:720", ...outputArgs, "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", partial], partial, tell);
   return "libx264";
 }
 

@@ -163,7 +163,7 @@ function hardwareEncoder(card: gpuCard.Slot | null): string | null {
 const HARDWARE_DECODE = (card: gpuCard.Slot | null): string[] => hardwareDecode(card);
 /** The hardware encoder at a quality close to libx264's CRF 27, a key frame a second, High profile, TV range (`RANGE`). */
 function hardwareEncode(found: VideoHardware = HERE): string[] {
-  const quality = found === "nvenc" ? ["-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0"] : ["-q:v", "65"];
+  const quality = found === "nvenc" ? ["-preset", "p3", "-rc", "vbr", "-cq", "28", "-b:v", "0"] : ["-prio_speed", "1", "-q:v", "65"];
   return ["-c:v", encoderName(found), "-profile:v", "high", ...quality, "-g", "30", "-pix_fmt", "yuv420p", "-color_range", "tv"];
 }
 /**

@@ -40,7 +40,6 @@ import { jsonForSerde } from "./rust.ts";
 import * as seams from "./seams.ts";
 import { stableStringify } from "./stable.ts";
 import * as thread from "./thread.ts";
-import * as tools from "./tools.ts";
 import * as trace from "./trace.ts";
 
 type Box = [number, number, number, number];
@@ -506,7 +505,8 @@ async function beneathNow(app: App, projectId: string, name: string, forRender: 
   const partial = join(dir, `${BENEATH}.partial.mp4`);
   try {
     const fine = seconds <= BENEATH_FINE_SECONDS;
-    const asked = { ...native().exportDefaults(), format: "h264" as const, size: null, range: [found.start, found.end] as [number, number], quality: "high" as const, audio: false, loudness: null };
+    // Keyframe every 10 frames directly during export so no second CPU libx264 "seekable copy" re-encode pass is needed.
+    const asked = { ...native().exportDefaults(), format: "h264" as const, size: null, range: [found.start, found.end] as [number, number], quality: "high" as const, audio: false, loudness: null, key_interval: 10 };
     thread.note(`beneath ${name}: the project as JSON for its render`);
     const input = { json: jsonForSerde(missingMedia.playable(app.store.home, found.project)) };
     // Planned off the server's thread (native/index.ts `planOffThread`, Nov 21): sent as JSON, a long edit's plan
@@ -545,9 +545,15 @@ async function beneathNow(app: App, projectId: string, name: string, forRender: 
       },
       { silent: true, attrs: { frames: plan.end - plan.start } },
     );
-    // Seekable as the page plays it: a keyframe every third of a second, as effect_footage's.
-    await trace.step("seekable copy", () => tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-i", exported, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", fine ? "12" : "18", "-g", "10", "-pix_fmt", "yuv420p", "-movflags", "+faststart", partial]), { silent: true });
-    fs.renameSync(partial, join(dir, BENEATH));
+    // Already encoded with key_interval: 10 and index-at-front directly by ExportJob — move straight into place (zero double-encode).
+    const dest = join(dir, BENEATH);
+    try {
+      fs.renameSync(exported, dest);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+      await fs.promises.copyFile(exported, partial);
+      fs.renameSync(partial, dest);
+    }
     // The video alone when the mark still holds (it's never kept in the cloud: made again on each computer).
     if (!holds || early) {
       const mark = JSON.stringify(early ? { key: found.key, over_stand_in: true } : { key: found.key });

@@ -944,8 +944,8 @@ export interface Upload {
 
 /** Uploads imports left running, by the file imported: whether they all went up. */
 const uploading = new Map<string, { key: string; home: string; upload: Upload; done: Promise<boolean>; landed: boolean }>();
-/** One at a time, beside whatever else uses the network. */
-const uploadSlot = new Semaphore(1);
+/** Two concurrent import uploads so a huge master never stalls small working-copy or audio uploads. */
+const uploadSlot = new Semaphore(2);
 
 /**
  * Resolves once the uploads importing `file` started are done (at once when

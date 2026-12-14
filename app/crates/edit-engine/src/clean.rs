@@ -1810,10 +1810,15 @@ fn encode_untouched_chunk(
         } else {
             format!("fps={fps:.6},scale={w}:{h}")
         };
+        let cuda_direct = hw_dec && exact_src_size && matches!(enc_profile, ChunkEncoder::Nvenc);
         let mut cmd = crate::util::ffmpeg_command();
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
-            .args(hw_decode_args(hw_dec))
-            .args(["-ss", &format!("{c_start:.6}"), "-i"])
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        if cuda_direct {
+            cmd.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+        } else {
+            cmd.args(hw_decode_args(hw_dec));
+        }
+        cmd.args(["-ss", &format!("{c_start:.6}"), "-i"])
             .arg(input)
             .args([
                 "-map",
@@ -1825,9 +1830,13 @@ fn encode_untouched_chunk(
                 &target_frames.max(1).to_string(),
             ]);
         enc_profile.push_codec_args(&mut cmd);
+        if matches!(enc_profile, ChunkEncoder::VideoToolbox) {
+            cmd.args(["-prio_speed", "1"]);
+        }
+        if !cuda_direct {
+            cmd.args(["-pix_fmt", "yuv420p"]);
+        }
         cmd.args([
-            "-pix_fmt",
-            "yuv420p",
             "-video_track_timescale",
             "90000",
             "-f",
@@ -2051,7 +2060,7 @@ impl ChunkEncoder {
                     "-c:v",
                     "h264_nvenc",
                     "-preset",
-                    "p4",
+                    "p3",
                     "-cq",
                     "18",
                     "-b:v",

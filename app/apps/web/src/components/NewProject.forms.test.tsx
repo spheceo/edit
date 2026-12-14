@@ -44,7 +44,7 @@ vi.mock("../lib/account", () => ({
   writesScripts: () => true,
 }));
 
-vi.mock("../writer/can", () => ({
+vi.mock("../script/can", () => ({
   CAN: { commentary: "writer.commentary" },
   useGrants: () => ({ singleKinds: ["foia", "interrogation", "courtroom"], compilationKinds: ["foia", "interrogation", "courtroom"], has: () => true }),
 }));

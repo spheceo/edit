@@ -8,8 +8,8 @@ import * as service from "../src/effect/service.ts";
 import * as failure from "../src/failure.ts";
 import { DownloadFailed } from "../src/youtube.ts";
 import { AllowanceUsedUp } from "../src/transcribe.ts";
-import { DriveNotShared, DownloadShort } from "../src/writer/drive.ts";
-import { FootageMissing, FootageUnusable, ImportStopped } from "../src/writer/imports.ts";
+import { DriveNotShared, DownloadShort } from "../src/script/drive.ts";
+import { FootageMissing, FootageUnusable, ImportStopped } from "../src/script/imports.ts";
 
 afterEach(() => {
   delete process.env.EDIT_BAD_DAY_SPEED;

@@ -4,10 +4,10 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import { join } from "node:path";
 
-import type { Script } from "@edit/types/writer";
+import type { Script } from "@edit/types/script";
 
 import { caseNames } from "../src/names.ts";
-import * as writerStore from "../src/writer/store.ts";
+import * as writerStore from "../src/script/store.ts";
 import { carryResearch, importScript, resolveWriterCases, styleOf, toParsed, type WriterScript } from "../src/writer_handoff.ts";
 import { reusedScriptBlock } from "../src/project.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -149,7 +149,7 @@ test("a script's research and case names go to the edit made from it, so neither
 
 test(`a script deleted on ${THIS_MACHINE} leaves Home's list at once, before its delete reaches the cloud (Nov 1: its row stayed until the next sync)`, async () => {
   const { MockServer } = await import("./mocks/server.ts");
-  const writerCloud = await import("../src/writer/cloud.ts");
+  const writerCloud = await import("../src/script/cloud.ts");
   const { list } = await import("../src/writer_handoff.ts");
   const mock = MockServer.start();
   const restore = mock.useEnv({ EDIT_RELAY_TOKEN: "cloud-token" });

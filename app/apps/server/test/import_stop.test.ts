@@ -8,7 +8,7 @@ import { expect, test } from "bun:test";
 import { Effect } from "effect";
 
 import { runtime } from "../src/effect/runtime.ts";
-import * as imports from "../src/writer/imports.ts";
+import * as imports from "../src/script/imports.ts";
 
 test("a stopped import's steps keep seeing it stopped, and one that ended by itself leaves none behind", async () => {
   const stoppedId = "import-stop-a";

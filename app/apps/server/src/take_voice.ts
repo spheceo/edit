@@ -30,7 +30,7 @@ import type { Router } from "./http/router.ts";
 import type { Media, Project, SpokenBy } from "./model.ts";
 import { clipOf, clipEnd, mediaOf } from "./project.ts";
 import type { Take } from "./voice.ts";
-import * as writerStore from "./writer/store.ts";
+import * as writerStore from "./script/store.ts";
 
 /** Edit's own takes, as `send` and `revoice` name them ("<project> (voice-over) - Cut-in 3 (t17…).mp3"). */
 const EDITS_TAKE = /\((?:voice-over|case [^)]*)\) - (?:Cut-in|Added case line) \d+/u;

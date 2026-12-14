@@ -5,7 +5,7 @@
 
 import { afterAll, afterEach, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
-import type { Script } from "@edit/types/writer";
+import type { Script } from "@edit/types/script";
 import fs from "node:fs";
 import { join } from "node:path";
 
@@ -29,8 +29,8 @@ import { hooks as importHooks } from "../src/import.ts";
 import * as teachingConflicts from "../src/teaching_conflicts.ts";
 import * as teachingQueue from "../src/teaching_queue.ts";
 import * as agentLibrary from "../src/agent_library.ts";
-import * as lessonNote from "../src/writer/lesson_note.ts";
-import * as writerStore from "../src/writer/store.ts";
+import * as lessonNote from "../src/script/lesson_note.ts";
+import * as writerStore from "../src/script/store.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { clip } from "./helpers/model.ts";
 import { MockServer } from "./mocks/server.ts";

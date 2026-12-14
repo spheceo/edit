@@ -12,8 +12,8 @@ import * as jobs from "./jobs.ts";
 import * as progress from "./progress.ts";
 import * as seams from "./seams.ts";
 import * as thumbnailRuns from "./thumbnails/run.ts";
-import * as writerImports from "./writer/imports.ts";
-import * as writerJobs from "./writer/jobs.ts";
+import * as writerImports from "./script/imports.ts";
+import * as writerJobs from "./script/jobs.ts";
 
 /** Others' work this computer is doing (reviews' fixes): each says what runs, or nothing. */
 const others = new Set<() => string | null>();

@@ -6,15 +6,15 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 
-import type { ChatTurn, Script } from "@edit/types/writer";
+import type { ChatTurn, Script } from "@edit/types/script";
 
 import * as accounts from "../src/accounts.ts";
 import { dispatch, TOOLS } from "../src/mcp/index.ts";
 import * as otherProjects from "../src/other_projects.ts";
 import * as reviewGuard from "../src/review_guard.ts";
-import { researchLine, withNoteProjects } from "../src/writer/scripting.ts";
-import * as writerStore from "../src/writer/store.ts";
-import * as turnTools from "../src/writer/turn_tools.ts";
+import { researchLine, withNoteProjects } from "../src/script/scripting.ts";
+import * as writerStore from "../src/script/store.ts";
+import * as turnTools from "../src/script/turn_tools.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 const SIZE = { width: 1920, height: 1080, fps: 30 };

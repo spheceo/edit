@@ -5,13 +5,13 @@
 
 import { afterAll, expect, test } from "bun:test";
 
-import type { Script } from "@edit/types/writer";
+import type { Script } from "@edit/types/script";
 
 import { registerEditingTools } from "../src/edit_tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { catchUpComments, linkOf, start } from "../src/script_sync.ts";
-import { saveClips } from "../src/writer/edits.ts";
-import * as writerStore from "../src/writer/store.ts";
+import { saveClips } from "../src/script/edits.ts";
+import * as writerStore from "../src/script/store.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { clip } from "./helpers/model.ts";
 

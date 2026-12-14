@@ -13,7 +13,7 @@
 // ends says where the time went.
 
 import { TIMING } from "./sync_core.ts";
-import * as writerLocks from "./writer/locks.ts";
+import * as writerLocks from "./script/locks.ts";
 import type { Server } from "bun";
 import * as fs from "node:fs";
 
@@ -74,7 +74,7 @@ import * as teamFeed from "./team_feed.ts";
 import * as firstPrompt from "./first_prompt.ts";
 import * as researchCloud from "./research_cloud.ts";
 import * as playbackRender from "./playback_render.ts";
-import * as cutPlayback from "./writer/cut_playback.ts";
+import * as cutPlayback from "./script/cut_playback.ts";
 import * as endCheck from "./end_check.ts";
 import * as stereoPass from "./stereo_pass.ts";
 import * as houseWordsPass from "./house_words_pass.ts";
@@ -91,11 +91,11 @@ import * as tools from "./tools.ts";
 import * as update from "./update.ts";
 import * as paidWork from "./paid.ts";
 import { windowPid } from "./window.ts";
-import * as exactAfter from "./writer/exact_after.ts";
-import * as writer from "./writer/index.ts";
-import * as writerImports from "./writer/imports.ts";
-import * as writerMissing from "./writer/missing.ts";
-import * as writerStore from "./writer/store.ts";
+import * as exactAfter from "./script/exact_after.ts";
+import * as writer from "./script/index.ts";
+import * as writerImports from "./script/imports.ts";
+import * as writerMissing from "./script/missing.ts";
+import * as writerStore from "./script/store.ts";
 import * as ideas from "./ideas/index.ts";
 import * as thumbnails from "./thumbnails/index.ts";
 import * as thumbnailRender from "./thumbnails/render.ts";
@@ -972,7 +972,7 @@ async function resumeJobs(app: App): Promise<void> {
       void writerMissing.tryAgain(job.project, true).catch(settleBehind(app.store.home, job.key, "writer", `${job.project}: trying its missing recordings again`, () => !writerStore.ids(data).includes(job.project)));
     },
     // Claude on a Writer script (a build, a revision, review fixes…): started again from what it was started with and kept.
-    writer: async (job) => (await import("./writer/work.ts")).carryOn(app, job),
+    writer: async (job) => (await import("./script/work.ts")).carryOn(app, job),
     idea: (job) => ideas.resumeRun(app, job),
     thumbnail: (job) => thumbnails.resumeRun(app, job),
     // Footage from a Drive link into an edit: downloaded on from what came down, then added.

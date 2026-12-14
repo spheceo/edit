@@ -12,7 +12,7 @@ import type { ChangeCard, Idea, IdeaImage, IdeaPlace, IdeaRow, IdeaSource, Ideas
 import { creator } from "../accounts.ts";
 import type { App } from "../app.ts";
 import * as diag from "../diag.ts";
-import * as imports from "../writer/imports.ts";
+import * as imports from "../script/imports.ts";
 import { ApiError, bad, empty, json, notFound } from "../http/errors.ts";
 import { scopedRequest } from "../mcp/scoped.ts";
 import { readBytes, readJson, type RouteContext, type Router } from "../http/router.ts";

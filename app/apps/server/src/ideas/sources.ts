@@ -16,7 +16,7 @@ import * as relay from "../relay.ts";
 import type { Transcript } from "../transcribe.ts";
 import * as youtube from "../youtube.ts";
 import * as youtubeWords from "../youtube_words.ts";
-import * as research from "../writer/research.ts";
+import * as research from "../script/research.ts";
 
 /** How much of a transcript goes to Claude (Sphe Research's cap: the hook is rarely in the tail). */
 export const TRANSCRIPT_CHARS = 60_000;

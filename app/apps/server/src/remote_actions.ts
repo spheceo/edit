@@ -53,10 +53,10 @@ import * as relay from "./relay.ts";
 import * as script from "./script.ts";
 import { restartSelf } from "./update.ts";
 import { BUILD } from "./version.ts";
-import * as writerCloud from "./writer/cloud.ts";
-import * as writerImports from "./writer/imports.ts";
-import * as writerJobs from "./writer/jobs.ts";
-import * as writerStore from "./writer/store.ts";
+import * as writerCloud from "./script/cloud.ts";
+import * as writerImports from "./script/imports.ts";
+import * as writerJobs from "./script/jobs.ts";
+import * as writerStore from "./script/store.ts";
 import { THIS_MACHINE } from "./machine.ts";
 
 /** Idle: nobody has used the window this long (presence.ts); every kind of work carries on after an update. */

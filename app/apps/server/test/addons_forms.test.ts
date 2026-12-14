@@ -21,7 +21,7 @@ import type { Project, Style } from "../src/model.ts";
 import { buildRouter } from "../src/routes.ts";
 import * as script from "../src/script.ts";
 import * as agentLibrary from "../src/agent_library.ts";
-import * as writerStore from "../src/writer/store.ts";
+import * as writerStore from "../src/script/store.ts";
 import { importScript } from "../src/writer_handoff.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { project as newProject, stubNative } from "./helpers/model.ts";

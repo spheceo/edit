@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import type { Script } from "@edit/types/writer";
+import type { Script } from "@edit/types/script";
 
 import * as changes from "../src/changes.ts";
 import * as jobs from "../src/jobs.ts";
@@ -13,8 +13,8 @@ import type { Project } from "../src/model.ts";
 import { fold } from "../src/old_copies.ts";
 import * as seams from "../src/seams.ts";
 import { OLD_COPY } from "../src/sync_core.ts";
-import * as scripts from "../src/writer/store.ts";
-import * as versions from "../src/writer/versions.ts";
+import * as scripts from "../src/script/store.ts";
+import * as versions from "../src/script/versions.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 const SETTINGS_1080 = { width: 1920, height: 1080, fps: 30 };

@@ -16,7 +16,7 @@ import { handlerFor } from "../src/mcp/registry.ts";
 import "../src/motion_review.ts";
 import * as thumbnails from "../src/thumbnails/render.ts";
 import * as tools from "../src/tools.ts";
-import * as claude from "../src/writer/claude.ts";
+import * as claude from "../src/script/claude.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { clip, media } from "./helpers/model.ts";
 

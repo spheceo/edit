@@ -9,7 +9,7 @@ import * as os from "node:os";
 import * as usage from "../src/claude_usage.ts";
 import * as planLimit from "../src/plan_limit.ts";
 import { join } from "../src/paths.ts";
-import { explain } from "../src/writer/claude.ts";
+import { explain } from "../src/script/claude.ts";
 
 const JJ = 'Claude Code returned an error result: You\'ve hit your 5-hour limit · resets 11:50pm (Asia/Dubai)';
 

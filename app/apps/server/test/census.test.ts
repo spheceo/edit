@@ -16,8 +16,8 @@ const CENSUS: { file: string; parks: string; asks: string }[] = [
   // Q1: the editor's import, a file that's really the person's (deleted, never shared, private, not a video); both answers keep the work.
   { file: "script.ts", parks: `until: "person"`, asks: "Use another link · Make the edit with its parts black" },
   // Q6: a fact about the footage, never a failure: no sound, or the hearing answered with no words.
-  { file: "writer/imports.ts", parks: `pause(dir, script, { kind: "no_speech"`, asks: "Open without a transcript · Cancel" },
-  { file: "writer/imports.ts", parks: `pause(dir, script, { kind: "no_speech"`, asks: "Open without a transcript · Cancel (no words heard)" },
+  { file: "script/imports.ts", parks: `pause(dir, script, { kind: "no_speech"`, asks: "Open without a transcript · Cancel" },
+  { file: "script/imports.ts", parks: `pause(dir, script, { kind: "no_speech"`, asks: "Open without a transcript · Cancel (no words heard)" },
 ];
 
 function sources(dir: string): string[] {

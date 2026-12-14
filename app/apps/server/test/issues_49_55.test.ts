@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import type { Script } from "@edit/types/writer";
+import type { Script } from "@edit/types/script";
 
 import { isOldRemoval, obsoleteToolsIn } from "../src/agent_library.ts";
 import { memoryLine, startsServer } from "../src/cli.ts";
@@ -19,7 +19,7 @@ import { listWriterScripts, resolveWriterScript, reviewProject, writerScriptFeed
 import { shortId } from "../src/short_id.ts";
 import { checkPrompt, projectSummaryOf } from "../src/teaching_read.ts";
 import { check, checkFeedback, DEFAULT_FEEDBACK_IDLE_MS, specOf } from "../src/waits.ts";
-import { blocksOf, outline } from "../src/writer/blocks.ts";
+import { blocksOf, outline } from "../src/script/blocks.ts";
 
 const temps: string[] = [];
 function tempHome(): string {

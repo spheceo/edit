@@ -620,7 +620,7 @@ const SYSTEM =
 export const hooks = {
   parse: (text: string): unknown => JSON.parse(text),
   ask: async (prompt: string): Promise<Record<string, unknown>> => {
-    const claude = await import("./writer/claude.ts");
+    const claude = await import("./script/claude.ts");
     return claude.structured("sonnet", SYSTEM, SCHEMA, prompt, undefined, "Claude sonnet checking a project's instructions against what its channel is taught");
   },
 };

@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 import * as accounts from "../src/accounts.ts";
 import * as script from "../src/script.ts";
-import * as writerStore from "../src/writer/store.ts";
+import * as writerStore from "../src/script/store.ts";
 import { importScript } from "../src/writer_handoff.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";

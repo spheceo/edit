@@ -11,9 +11,9 @@ import * as jobs from "../src/jobs.ts";
 import * as macSpeech from "../src/mac_speech.ts";
 import * as tools from "../src/tools.ts";
 import { timing } from "../src/transcribe.ts";
-import * as captionTurns from "../src/writer/caption_turns.ts";
-import * as imports from "../src/writer/imports.ts";
-import * as store from "../src/writer/store.ts";
+import * as captionTurns from "../src/script/caption_turns.ts";
+import * as imports from "../src/script/imports.ts";
+import * as store from "../src/script/store.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer, scribeAnswer } from "./mocks/server.ts";
 

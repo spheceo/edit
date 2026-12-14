@@ -92,7 +92,7 @@ const SYSTEM =
 /** The model's ask, which tests replace. */
 export const hooks = {
   ask: async (prompt: string): Promise<Record<string, unknown>> => {
-    const claude = await import("./writer/claude.ts");
+    const claude = await import("./script/claude.ts");
     return claude.structured("sonnet", SYSTEM, SCHEMA, prompt, undefined, "Claude sonnet checking a lesson against what's taught");
   },
 };

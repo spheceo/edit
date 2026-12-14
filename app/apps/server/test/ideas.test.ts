@@ -18,7 +18,7 @@ import * as runLease from "../src/run_lease.ts";
 import * as teamDocs from "../src/team_docs.ts";
 import * as run from "../src/ideas/run.ts";
 import * as sources from "../src/ideas/sources.ts";
-import * as live from "../src/writer/live.ts";
+import * as live from "../src/script/live.ts";
 import { scratch } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 import * as youtube from "../src/youtube.ts";

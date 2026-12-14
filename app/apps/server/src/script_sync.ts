@@ -39,7 +39,7 @@
 import * as fs from "node:fs";
 import { soundSourceId } from "./music_removed.ts";
 
-import type { Clip as ScriptClip, EditLink, Script, SyncedClip } from "@edit/types/writer";
+import type { Clip as ScriptClip, EditLink, Script, SyncedClip } from "@edit/types/script";
 
 import type { App } from "./app.ts";
 import { clipFrom } from "./clips.ts";
@@ -50,10 +50,10 @@ import { join } from "./paths.ts";
 import { clipEnd, clipOf, cutTime, footageIds, fps as fpsOf, freshId, insertTime, mediaOf } from "./project.ts";
 import { addCutIn } from "./script.ts";
 import * as voiceover from "./voiceover.ts";
-import { isCutIn } from "./writer/blocks.ts";
-import * as writerJobs from "./writer/jobs.ts";
-import * as writerStore from "./writer/store.ts";
-import * as versions from "./writer/versions.ts";
+import { isCutIn } from "./script/blocks.ts";
+import * as writerJobs from "./script/jobs.ts";
+import * as writerStore from "./script/store.ts";
+import * as versions from "./script/versions.ts";
 import { stableStringify } from "./stable.ts";
 import { commentsOf, recordingFiles, toParsed, type WriterScript } from "./writer_handoff.ts";
 

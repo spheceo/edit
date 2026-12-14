@@ -53,7 +53,7 @@ import { clipOf, duration, fps as fpsOf, mediaOf } from "./project.ts";
 import { round, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
 import { speakIn, type VoiceProject } from "./voice.ts";
-import * as claude from "./writer/claude.ts";
+import * as claude from "./script/claude.ts";
 
 /** How far a take may be sped or slowed to fit its cut-in, as revoice_cut_in's. */
 const SPEEDS: [number, number] = [0.85, 1.2];

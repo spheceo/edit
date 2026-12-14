@@ -41,7 +41,7 @@ import { isSubtitled } from "./store.ts";
 import * as tools from "./tools.ts";
 import * as aiClaude from "./ai_claude.ts";
 import * as planLimit from "./plan_limit.ts";
-import * as claudeAsk from "./writer/claude.ts";
+import * as claudeAsk from "./script/claude.ts";
 import { hearsAll, type Transcript, type Word } from "./transcribe.ts";
 import * as progress from "./progress.ts";
 

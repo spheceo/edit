@@ -337,7 +337,7 @@ const CLAUDE_SEARCH_SCHEMA = {
 
 /** Up to ten results for `query` from Claude's WebSearch, each as the search gave it (never made up). */
 async function claudeSearch(query: string): Promise<Found[]> {
-  const claude = await import("./writer/claude.ts");
+  const claude = await import("./script/claude.ts");
   const answer = await claude.askPatiently({
     model: "haiku",
     system: "You are a web search. Run WebSearch for the query exactly as given (one search, more only if it found nothing). Return up to ten of its results, best first, each with its title, its URL exactly as the search gave it, and a one- or two-sentence snippet of what the page says. Never invent a result or a URL.",

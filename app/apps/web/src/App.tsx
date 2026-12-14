@@ -6,7 +6,7 @@ import { ContextMenuHost } from "./components/ContextMenu";
 import { Editor } from "./components/Editor";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Home } from "./components/Home";
-import { ScriptMode, scriptOf } from "./writer/script-mode";
+import { ScriptMode, scriptOf } from "./script/script-mode";
 import { IdeaScreen } from "./ideas/page";
 import { ThumbnailScreen } from "./thumbnails/page";
 import { SignInGate } from "./components/SignInScreen";

@@ -39,13 +39,13 @@ import { shortId } from "./short_id.ts";
 import * as teachingGate from "./teaching_gate.ts";
 import { breather } from "./thread.ts";
 import { turnStatus, workingLine } from "./turn_status.ts";
-import * as writerBlocks from "./writer/blocks.ts";
-import * as writerCloud from "./writer/cloud.ts";
-import * as writerJobs from "./writer/jobs.ts";
-import * as writerPlan from "./writer/plan.ts";
-import * as writerRevise from "./writer/revise.ts";
-import * as writerReviews from "./writer/reviews.ts";
-import * as writerStore from "./writer/store.ts";
+import * as writerBlocks from "./script/blocks.ts";
+import * as writerCloud from "./script/cloud.ts";
+import * as writerJobs from "./script/jobs.ts";
+import * as writerPlan from "./script/plan.ts";
+import * as writerRevise from "./script/revise.ts";
+import * as writerReviews from "./script/reviews.ts";
+import * as writerStore from "./script/store.ts";
 import { projectFor as writerProjectFor } from "./writer_handoff.ts";
 
 export interface Question {

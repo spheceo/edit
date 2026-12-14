@@ -3,13 +3,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
 
-import type { Script } from "@edit/types/writer";
+import type { Script } from "@edit/types/script";
 
 import type { App } from "../src/app.ts";
 import * as presence from "../src/presence.ts";
 import * as jobs from "../src/jobs.ts";
 import { attention, busyWith, disk, IDLE_MS, idleNow, lastUsed, problems, restart, resume, unstick, updateWhenIdle } from "../src/remote_actions.ts";
-import * as store from "../src/writer/store.ts";
+import * as store from "../src/script/store.ts";
 import { THIS_MACHINE } from "../src/machine.ts";
 
 /** An Edit home with one script in Script mode's folder, and no projects. */

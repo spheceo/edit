@@ -12,7 +12,7 @@
 import * as fs from "node:fs";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 
-import type { Clip, Script, Word } from "@edit/types/writer";
+import type { Clip, Script, Word } from "@edit/types/script";
 
 import * as accounts from "../src/accounts.ts";
 import * as addons from "../src/addons.ts";
@@ -22,15 +22,15 @@ import * as agentLibrary from "../src/agent_library.ts";
 import * as macSpeech from "../src/mac_speech.ts";
 import * as tools from "../src/tools.ts";
 import { timing } from "../src/transcribe.ts";
-import * as captionTurns from "../src/writer/caption_turns.ts";
-import * as formats from "../src/writer/formats.ts";
-import * as imports from "../src/writer/imports.ts";
-import { rolesOf } from "../src/writer/naming.ts";
-import { pageCount } from "../src/writer/pages.ts";
-import { compile, formatOfScript, purposes, systemPrompt } from "../src/writer/plan.ts";
-import { systemPrompt as reviseSystem } from "../src/writer/revise.ts";
-import { freshEyesRequest } from "../src/writer/scripting.ts";
-import * as store from "../src/writer/store.ts";
+import * as captionTurns from "../src/script/caption_turns.ts";
+import * as formats from "../src/script/formats.ts";
+import * as imports from "../src/script/imports.ts";
+import { rolesOf } from "../src/script/naming.ts";
+import { pageCount } from "../src/script/pages.ts";
+import { compile, formatOfScript, purposes, systemPrompt } from "../src/script/plan.ts";
+import { systemPrompt as reviseSystem } from "../src/script/revise.ts";
+import { freshEyesRequest } from "../src/script/scripting.ts";
+import * as store from "../src/script/store.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer, scribeAnswer } from "./mocks/server.ts";
 

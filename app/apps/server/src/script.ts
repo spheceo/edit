@@ -19,7 +19,7 @@ import { clipFrom, textStyleFrom } from "./clips.ts";
 import * as diag from "./diag.ts";
 import * as trace from "./trace.ts";
 import * as endpoints from "./endpoints.ts";
-import { tokenRenewal } from "./writer/drive.ts";
+import { tokenRenewal } from "./script/drive.ts";
 import { nowMs } from "./files.ts";
 import * as framing from "./framing.ts";
 import { catchBugsAsync, crashed, isBug } from "./guard.ts";

@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 
 import { moveCard, pickList } from "../src/trello_stages.ts";
-import { NoSuchList } from "../src/writer/trello.ts";
+import { NoSuchList } from "../src/script/trello.ts";
 
 const board = (lists: string[]) => {
   const asked: string[] = [];

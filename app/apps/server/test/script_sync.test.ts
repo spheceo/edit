@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 
-import type { Script } from "@edit/types/writer";
+import type { Script } from "@edit/types/script";
 
 import type { Project } from "../src/model.ts";
 import { findAddon, useNative, wrap, type Native } from "../src/native/index.ts";

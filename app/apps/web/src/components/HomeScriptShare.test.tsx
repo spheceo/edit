@@ -10,14 +10,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAccount } from "../lib/account";
 import type { WriterScriptRow } from "../lib/api";
-import type { Script, ShareFailed, Sharing } from "../writer/types";
+import type { Script, ShareFailed, Sharing } from "../script/types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 delete (Element.prototype as { animate?: unknown }).animate;
 
 const shareScript = vi.fn<(id: string) => Promise<Script>>();
-vi.mock("../writer/api", async (original) => {
-  const real = await original<typeof import("../writer/api")>();
+vi.mock("../script/api", async (original) => {
+  const real = await original<typeof import("../script/api")>();
   return { ...real, shareScript: (id: string) => shareScript(id) };
 });
 const { ScriptTableRow } = await import("./Home");

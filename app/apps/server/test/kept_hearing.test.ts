@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, expect, mock, test } from "bun:test";
 import * as fs from "node:fs";
 
-import type { Script } from "@edit/types/writer";
+import type { Script } from "@edit/types/script";
 
 import * as realSpeech from "../src/mac_speech.ts";
 import { MockServer, scribeAnswer } from "./mocks/server.ts";
@@ -32,10 +32,10 @@ const { timing: waits, transcriptOf } = await import("../src/captions_core.ts");
 const kept = await import("../src/kept_hearing.ts");
 const transcribe = await import("../src/transcribe.ts");
 const tools = await import("../src/tools.ts");
-const handoff = await import("../src/writer/handoff.ts");
+const handoff = await import("../src/script/handoff.ts");
 const log = await import("../src/hearing_log.ts");
 const watch = await import("../src/watch.ts");
-const transcription = await import("../src/writer/transcription.ts");
+const transcription = await import("../src/script/transcription.ts");
 const { join } = await import("../src/paths.ts");
 const { clip } = await import("./helpers/model.ts");
 const { fixtureHome, scratch, write } = await import("./helpers/home.ts");

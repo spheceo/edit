@@ -3,8 +3,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import * as fs from "node:fs";
 
 import { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS } from "../src/media_extensions.ts";
-import { kind } from "../src/writer/drive.ts";
-import { isFootage } from "../src/writer/storage.ts";
+import { kind } from "../src/script/drive.ts";
+import { isFootage } from "../src/script/storage.ts";
 import * as encoder from "../src/encoder.ts";
 import { backgroundSlots, isImagePath, isLocalCopy, isMediaPath, makeThumbs, Processor, Semaphore } from "../src/media.ts";
 import type { MediaStatus } from "../src/media.ts";

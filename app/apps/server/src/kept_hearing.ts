@@ -24,8 +24,8 @@ import { covers } from "./names.ts";
 import { join } from "./paths.ts";
 import { ffmpeg, isUrl, protocols, urlArgs } from "./tools.ts";
 import type { SoundEvent, Transcript, Word } from "./transcribe.ts";
-import { cached, hear } from "./writer/hearing.ts";
-import { STOPPED } from "./writer/proc.ts";
+import { cached, hear } from "./script/hearing.ts";
+import { STOPPED } from "./script/proc.ts";
 
 /** Heard either side of a kept stretch, so its first and last words are heard whole. */
 export const PAD_MS = 3_000;

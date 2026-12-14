@@ -31,11 +31,11 @@ import * as jobs from "./jobs.ts";
 import type { ProjectSummary } from "./model.ts";
 import * as seams from "./seams.ts";
 import { OLD_COPY } from "./sync_core.ts";
-import * as writerCloud from "./writer/cloud.ts";
-import { importing } from "./writer/imports.ts";
-import * as writerJobs from "./writer/jobs.ts";
-import * as scripts from "./writer/store.ts";
-import * as versions from "./writer/versions.ts";
+import * as writerCloud from "./script/cloud.ts";
+import { importing } from "./script/imports.ts";
+import * as writerJobs from "./script/jobs.ts";
+import * as scripts from "./script/store.ts";
+import * as versions from "./script/versions.ts";
 
 const AFTER_START_MS = 60_000;
 /** A copy saved this long after it was made was worked in (its file is written once as it's made). */

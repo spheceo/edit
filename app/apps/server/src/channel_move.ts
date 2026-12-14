@@ -12,7 +12,7 @@ import type { Project } from "./model.ts";
 import { CHOOSE, destination, linkedChannel, MOVED, READY } from "./prepare_channel.ts";
 import { agentPanel } from "./seams.ts";
 import { refusalOf } from "./store.ts";
-import * as writer from "./writer/store.ts";
+import * as writer from "./script/store.ts";
 
 const hasChannel = (project: Project): boolean => typeof project.channel === "string" && project.channel !== "";
 

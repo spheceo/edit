@@ -152,7 +152,7 @@ import { openedTimes } from "./opened.ts";
 import { join } from "./paths.ts";
 import * as folderAccess from "./folder_access.ts";
 import * as research from "./research.ts";
-import * as writerStore from "./writer/store.ts";
+import * as writerStore from "./script/store.ts";
 import * as localRoom from "./local_first_room.ts";
 import type { Project } from "./model.ts";
 import { CACHE_FLOOR_BYTES, FREE_FLOOR_BYTES, diskHooks, keepFreeBytes, ledger } from "./storage.ts";

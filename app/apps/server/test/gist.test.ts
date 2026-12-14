@@ -4,10 +4,10 @@
 
 import { expect, test } from "bun:test";
 
-import type { Script } from "@edit/types/writer";
+import type { Script } from "@edit/types/script";
 
 import { gist } from "../src/diag.ts";
-import { summary } from "../src/writer/store.ts";
+import { summary } from "../src/script/store.ts";
 
 const FLOOD = ["[aac @ 0x1336043e0] channel element 0.0 duplicate"]
   .concat(Array.from({ length: 20_000 }, (_, i) => `[h264 @ 0x144204af0] Invalid NAL unit size (${16777217 + i} > ${175 + (i % 9)}).`))

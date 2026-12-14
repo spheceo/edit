@@ -8,7 +8,7 @@
 
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
-import * as trello from "./writer/trello.ts";
+import * as trello from "./script/trello.ts";
 
 export type Stage = "shared" | "done";
 

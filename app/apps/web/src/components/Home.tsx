@@ -18,12 +18,12 @@ import { ago, shortDuration } from "../lib/time";
 import { STYLES, type Creator, type ProjectSummary, type Style } from "../lib/types";
 import { CardTableRow, IdeaTableRow, ideaStage, NewIdea, NoIdeas, useIdeasHome } from "../ideas/home";
 import { makesIdeas } from "../lib/ideas";
-import { creeping, elapsed, STEPS, stepOf, stillLine } from "../writer/import-steps";
-import { prefetchScript } from "../writer/opened";
-import { useGrants } from "../writer/can";
-import { SHAPES, type Shape, shapeOf } from "../writer/several";
-import type { Choice, Decision, ShareFailed, Sharing } from "../writer/types";
-import { nowWords, stoppedWords } from "../writer/share-steps";
+import { creeping, elapsed, STEPS, stepOf, stillLine } from "../script/import-steps";
+import { prefetchScript } from "../script/opened";
+import { useGrants } from "../script/can";
+import { SHAPES, type Shape, shapeOf } from "../script/several";
+import type { Choice, Decision, ShareFailed, Sharing } from "../script/types";
+import { nowWords, stoppedWords } from "../script/share-steps";
 import { useKept } from "../lib/kept";
 import { ProblemView } from "./ProblemView";
 import { explain } from "@edit/types/problems";
@@ -1305,7 +1305,7 @@ export const NEEDS_A_FIX = "Retrying stops here again: this needs a fix in Edit.
 
 /** Answers a stopped import; it carries on in the background and Home follows it. Whether the server took the answer. */
 async function answerIssue(issue: ScriptIssueRow, choice: Choice): Promise<boolean> {
-  const writer = await import("../writer/api");
+  const writer = await import("../script/api");
   return writer.resumeImport(issue.id, choice).then(
     () => true,
     (cause) => {
@@ -1723,7 +1723,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
     event?.stopPropagation();
     setRefused(null);
     try {
-      const writer = await import("../writer/api");
+      const writer = await import("../script/api");
       const fresh = await writer.shareScript(script.id);
       if (fresh.sharing) setStarted(fresh.sharing);
       onChanged();
@@ -1746,7 +1746,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
     script.title || "Untitled script",
     here
       ? async (text) => {
-          const writer = await import("../writer/api");
+          const writer = await import("../script/api");
           await writer.setScriptNote(script.id, text);
           changedHere();
           onChanged();
@@ -1774,7 +1774,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
     setRenaming(null);
     if (title === "" || title === script.title) return;
     try {
-      const writer = await import("../writer/api");
+      const writer = await import("../script/api");
       await writer.renameScript(script.id, title);
       changedHere();
       onChanged();
@@ -1785,7 +1785,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
   const remove = async () => {
     setDeleting(false);
     try {
-      const writer = await import("../writer/api");
+      const writer = await import("../script/api");
       await writer.deleteScript(script.id);
       onChanged();
     } catch (error) {
@@ -1797,7 +1797,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
     event?.stopPropagation();
     setStarting(true);
     try {
-      const writer = await import("../writer/api");
+      const writer = await import("../script/api");
       await writer.startBuild(script.id, "");
       navigate(`/scripts/${script.id}`);
     } catch (error) {
@@ -2164,7 +2164,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     setReading(true);
     const timer = setTimeout(async () => {
       try {
-        const writer = await import("../writer/api");
+        const writer = await import("../script/api");
         const lines: string[] = [];
         for (const line of input.split(/\n+/).map((one) => one.trim()).filter(Boolean)) {
           if (TRELLO.test(line)) {
@@ -2329,7 +2329,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         return;
       }
       if (writing) {
-        const writer = await import("../writer/api");
+        const writer = await import("../script/api");
         if (trelloPlace.current !== null && typeof writer.rememberTrelloChannel === "function") await writer.rememberTrelloChannel({ ...trelloPlace.current, channel: channel.key }).catch(() => ({ ok: false }));
         // The script workflow starts once the footage is in when `build` is given; omitted, the import stops ready to script.
         const buildNote = autoStart ? extra : undefined;

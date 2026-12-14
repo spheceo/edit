@@ -21,7 +21,7 @@ import { useChannels } from "../lib/channels";
 import { FILE_MANAGER } from "../lib/platform";
 import { useEditor } from "../lib/store";
 import { formatBytes, shortDuration } from "../lib/time";
-import { cancelScriptShare } from "../writer/api";
+import { cancelScriptShare } from "../script/api";
 import { ChannelAvatar } from "./Channels";
 import { loadExportFolder, openExportFolder, useExportFolder } from "./ExportFolder";
 import { ExportSteps } from "./ExportSteps";

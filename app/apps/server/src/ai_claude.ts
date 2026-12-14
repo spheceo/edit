@@ -10,7 +10,7 @@ import * as os from "node:os";
 
 import { join } from "./paths.ts";
 import * as tools from "./tools.ts";
-import * as claude from "./writer/claude.ts";
+import * as claude from "./script/claude.ts";
 
 type Part = { type?: string; text?: string; image_url?: { url?: string }; file?: { filename?: string; file_data?: string } };
 type Message = { role?: string; content?: string | Part[] };

@@ -14,8 +14,8 @@ import * as firstPrompt from "./first_prompt.ts";
 import * as narrationHold from "./narration_hold.ts";
 import { join } from "./paths.ts";
 import { importScript, projectFor } from "./writer_handoff.ts";
-import * as jobs from "./writer/jobs.ts";
-import * as store from "./writer/store.ts";
+import * as jobs from "./script/jobs.ts";
+import * as store from "./script/store.ts";
 
 type Waiting = Record<string, { start: boolean; prompt?: string; card?: string; hold?: boolean; at: number }>;
 

@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import { knownAs, labelOf, nameOf } from "../src/hearing_log.ts";
 import { bringIn, bytesSaid, linkOf } from "../src/links.ts";
 import * as progress from "../src/progress.ts";
-import { footageLinks } from "../src/writer/links.ts";
+import { footageLinks } from "../src/script/links.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 const ffmpeg = Bun.which("ffmpeg");

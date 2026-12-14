@@ -26,7 +26,7 @@ import * as clean from "./clean.ts";
 import * as diag from "./diag.ts";
 import { fixTurns } from "./turns.ts";
 import { post as claudeAsk, spills as post } from "./ai_claude.ts";
-import * as claudeModels from "./writer/claude.ts";
+import * as claudeModels from "./script/claude.ts";
 import { ioMessage } from "./files.ts";
 import { isBug } from "./guard.ts";
 import type {

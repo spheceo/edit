@@ -43,7 +43,7 @@ vi.mock("../lib/api", async () => {
   };
 });
 
-vi.mock("../writer/api", () => ({
+vi.mock("../script/api", () => ({
   checkVideos: (...args: unknown[]) => mocks.checkVideos(...args),
   importYoutube: (...args: unknown[]) => mocks.importYoutube(...args),
   importDrive: (...args: unknown[]) => mocks.importDrive(...args),
@@ -63,7 +63,7 @@ vi.mock("../lib/account", () => ({
   writesScripts: () => true,
 }));
 
-vi.mock("../writer/can", () => ({
+vi.mock("../script/can", () => ({
   CAN: { commentary: "writer.commentary" },
   useGrants: () => ({
     singleKinds: ["foia", "interrogation", "courtroom"],

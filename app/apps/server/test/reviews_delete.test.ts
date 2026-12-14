@@ -11,8 +11,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import * as reviews from "../src/reviews.ts";
-import * as scriptReviews from "../src/writer/reviews.ts";
-import * as store from "../src/writer/store.ts";
+import * as scriptReviews from "../src/script/reviews.ts";
+import * as store from "../src/script/store.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 

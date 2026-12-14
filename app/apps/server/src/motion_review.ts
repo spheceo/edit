@@ -15,7 +15,7 @@ import { join } from "./paths.ts";
 import { jsonForSerde } from "./rust.ts";
 import * as seams from "./seams.ts";
 import * as tools from "./tools.ts";
-import * as claudeAsk from "./writer/claude.ts";
+import * as claudeAsk from "./script/claude.ts";
 import { stableStringify } from "./stable.ts";
 import * as thread from "./thread.ts";
 

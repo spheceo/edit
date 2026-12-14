@@ -10,7 +10,7 @@ import { scratch } from "./helpers/home.ts";
 import { Database } from "bun:sqlite";
 import { keyring, status as signInStatus, where as signInWhere } from "../src/youtube_signin.ts";
 import type { App } from "../src/app.ts";
-import { probe } from "../src/writer/youtube.ts";
+import { probe } from "../src/script/youtube.ts";
 
 // Every test starts with this Mac's address as good as new, no proxy unless it sets one, and no waits.
 const real = { pause: timing.pause, waveWaits: timing.waveWaits, proxy: process.env.PROXY_URL };

@@ -16,7 +16,7 @@ import { needsFirstBuild, scriptsTable, versionsText } from "../src/cli_script.t
 import type { TrelloCardForScript } from "../src/cli_writer_start.ts";
 import type { WriterScriptRef } from "../src/cli_client.ts";
 import * as autoEdit from "../src/writer_auto_edit.ts";
-import * as writerStore from "../src/writer/store.ts";
+import * as writerStore from "../src/script/store.ts";
 
 const script: WriterScriptRef = {
   id: "b6b323fd-81c0-4d6e-9c1f-123456789abc",

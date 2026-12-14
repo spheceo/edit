@@ -11,18 +11,18 @@
 
 import * as fs from "node:fs";
 
-import type { ChatTurn, Script } from "@edit/types/writer";
+import type { ChatTurn, Script } from "@edit/types/script";
 
 import * as channels from "./channels.ts";
 import type { ProjectSummary } from "./model.ts";
 import type { Store } from "./store.ts";
-import * as can from "./writer/can.ts";
-import * as writerChat from "./writer/chat.ts";
-import * as claude from "./writer/claude.ts";
-import { ASKED as REVIEW_FIX } from "./writer/fixing.ts";
-import { formatOfScript } from "./writer/plan.ts";
-import { current } from "./writer/revise.ts";
-import * as writerStore from "./writer/store.ts";
+import * as can from "./script/can.ts";
+import * as writerChat from "./script/chat.ts";
+import * as claude from "./script/claude.ts";
+import { ASKED as REVIEW_FIX } from "./script/fixing.ts";
+import { formatOfScript } from "./script/plan.ts";
+import { current } from "./script/revise.ts";
+import * as writerStore from "./script/store.ts";
 
 /** Which agent asks: the edit's reads an edit's clips with get_edit_context; the script's can't. */
 export type Asker = "edit" | "script";

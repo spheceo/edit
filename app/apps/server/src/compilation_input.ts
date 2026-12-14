@@ -5,7 +5,7 @@ import * as script from "./script.ts";
 import * as posts from "./posts.ts";
 import { LINK_PREFIX, lookUp, reviewCode } from "./finished.ts";
 import { folderId, videosIn } from "./drive_import.ts";
-import { trelloGet } from "./writer/trello.ts";
+import { trelloGet } from "./script/trello.ts";
 import type { Parsed } from "./seams.ts";
 import type { ScriptBlock } from "./model.ts";
 import { REUSED_SCRIPT_NOTE, reuseCaseOf, WHOLE_SOURCE_LABEL } from "./project.ts";

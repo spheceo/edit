@@ -37,10 +37,10 @@ import * as reviews from "./reviews.ts";
 import type { AgentPanel } from "./seams.ts";
 import { turnStatus, workingLine } from "./turn_status.ts";
 import { BUILD } from "./version.ts";
-import * as writerImports from "./writer/imports.ts";
-import * as writerJobs from "./writer/jobs.ts";
-import * as writerReviews from "./writer/reviews.ts";
-import * as writerStore from "./writer/store.ts";
+import * as writerImports from "./script/imports.ts";
+import * as writerJobs from "./script/jobs.ts";
+import * as writerReviews from "./script/reviews.ts";
+import * as writerStore from "./script/store.ts";
 
 export const WHATS = ["render", "renders", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script", "clean", "job"] as const;
 export type What = (typeof WHATS)[number];

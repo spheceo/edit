@@ -17,7 +17,7 @@ import { readSetting, writeSetting } from "../lib/storage";
 import { flushSave, useEditor } from "../lib/store";
 import { clock } from "../lib/time";
 import { rate } from "../lib/types";
-import { useGrants } from "../writer/can";
+import { useGrants } from "../script/can";
 import { askExportFolder } from "./ExportFolder";
 import { ExportSteps } from "./ExportSteps";
 import { ProblemView } from "./ProblemView";

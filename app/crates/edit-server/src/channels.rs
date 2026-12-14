@@ -807,6 +807,17 @@ pub async fn convert(app: &Arc<App>, id: &str, channel: &Value) -> ApiResult<Val
     let app = Arc::clone(app);
     let id = id.to_owned();
     blocking(move || {
+        if app.store.get(&id).is_none() {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "This edit isn't on this computer: open it here once, then move it.",
+            ));
+        }
+        // The cloud's lock first (taking a newer version from the cloud as it does), so what's checked below is what's
+        // moved (cloud_projects.rs).
+        app.cloud_projects
+            .may_write_blocking(&id, false, false)
+            .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
         let Some(before) = app.store.get(&id) else {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,

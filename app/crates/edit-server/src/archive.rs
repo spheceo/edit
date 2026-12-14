@@ -1,0 +1,452 @@
+//! Archived projects (apps/server/src/archive.ts): a member archives an Edit
+//! project on Repack's Projects page to free its big files; this machine,
+//! hearing it (the cloud's list, read every 5 minutes), deletes the project's
+//! exports and its footage here, keeping the project and what was paid to hear
+//! and watch (`<home>/cloud/archived.json`). A restore (on Repack, or the
+//! card's button) brings the footage back and tells the cloud it's back.
+//!
+//! Cleared footage: the footage sweep marks a project's row `footageCleared`
+//! once it's been done and untouched for 30 days. Opening it offers to bring
+//! the footage back (`/api/projects/{id}/footage`, `…/footage/check`,
+//! `…/footage/back`): each source checked, then fetched again as its import
+//! did, the progress said as an import's (`{type: "script", id, job}`).
+//!
+//! Not here yet: fetching footage again from Drive, YouTube and posts (later
+//! slices) — each such source fails with that said, so the cloud's mark stays
+//! and opening the project offers it again.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::cloud_media;
+use crate::diag;
+use crate::files::{now_ms, write_atomic};
+use crate::App;
+
+/// How often the cloud's list is read for archives and restores.
+pub const POLL_MS: u64 = 300_000;
+/// The first look, after the start.
+const FIRST_POLL: Duration = Duration::from_secs(8);
+
+/// What happened here to an archived project.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Here {
+    /// When it was archived here (its files freed).
+    pub at: u64,
+    /// Bytes freed on this machine.
+    pub freed: u64,
+    /// A restore under way, or why the last one failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Media a restore couldn't bring back (from a disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Vec<String>>,
+}
+
+/// This server's archive work.
+#[derive(Default)]
+pub struct Archive {
+    restoring: Mutex<HashSet<String>>,
+    file: Mutex<()>,
+    /// The projects whose footage is cleared, as the cloud last said.
+    cleared: Mutex<HashMap<String, Value>>,
+    /// Bringing footage back: each project's job, while it runs and once it's ended (until it's opened again).
+    back_jobs: Mutex<HashMap<String, Value>>,
+    bringing: Mutex<HashSet<String>>,
+    started: AtomicBool,
+}
+
+fn file(home: &Path) -> PathBuf {
+    home.join("cloud").join("archived.json")
+}
+
+/// The projects archived here, as `<home>/cloud/archived.json` has them.
+pub fn archived(home: &Path) -> BTreeMap<String, Here> {
+    std::fs::read_to_string(file(home))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn change(app: &App, edit: impl FnOnce(&mut BTreeMap<String, Here>)) {
+    let home = app.store.home();
+    let _held = app.archive.file.lock();
+    let mut all = archived(home);
+    edit(&mut all);
+    let written = std::fs::create_dir_all(home.join("cloud")).and_then(|()| {
+        write_atomic(
+            &file(home),
+            serde_json::to_string(&all).unwrap_or_default().as_bytes(),
+        )
+    });
+    if let Err(error) = written {
+        diag::warn("cloud", &format!("noting the archived projects: {error}"));
+    }
+}
+
+/// Frees an archived project here (blocking): its exports, then its footage and previews. Bytes freed.
+pub fn archive_here(app: &App, id: &str) -> u64 {
+    let home = app.store.home();
+    let mut freed = 0;
+    for (record, missing) in app.exports.list(home, id) {
+        if !missing {
+            freed += record.bytes.unwrap_or(0);
+        }
+        if let Err(why) = app.exports.delete(home, id, &record.path) {
+            diag::warn("cloud", &format!("archiving {id}: {}: {why}", record.path));
+        }
+    }
+    let here: HashSet<String> = archived(home).into_keys().collect();
+    freed += cloud_media::archive_here(app, id, &here);
+    change(app, |all| {
+        all.insert(
+            id.to_owned(),
+            Here {
+                at: now_ms(),
+                freed,
+                ..Here::default()
+            },
+        );
+    });
+    freed
+}
+
+/// Brings an archived project's footage back (once at a time per project), then tells the cloud it's back.
+pub async fn restore(app: &Arc<App>, id: &str) {
+    if !app.archive.restoring.lock().insert(id.to_owned()) {
+        return;
+    }
+    change(app, |all| {
+        if let Some(one) = all.get_mut(id) {
+            one.restoring = Some(true);
+            one.error = None;
+        }
+    });
+    match cloud_media::restore_here(app, id).await {
+        Ok(lost) => {
+            if let Err(failure) = app
+                .cloud
+                .mutation("edit:clearRestore", &json!({ "projectId": id }))
+                .await
+            {
+                diag::warn(
+                    "cloud",
+                    &format!("restore of {id}: telling the cloud: {}", failure.message()),
+                );
+            }
+            change(app, |all| {
+                all.remove(id);
+            });
+            let (app, owned) = (Arc::clone(app), id.to_owned());
+            tokio::spawn(async move {
+                let _ = cloud_media::ensure_local(&app, &owned).await;
+            });
+            diag::info(
+                "cloud",
+                &format!(
+                    "{id}: restored{}",
+                    if lost.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; can't come back: {}", lost.join(", "))
+                    }
+                ),
+            );
+        }
+        Err(why) => {
+            change(app, |all| {
+                if let Some(one) = all.get_mut(id) {
+                    one.restoring = Some(false);
+                    one.error = Some(why.clone());
+                }
+            });
+            diag::warn("cloud", &format!("restoring {id}: {why}"));
+        }
+    }
+    app.archive.restoring.lock().remove(id);
+}
+
+fn present(value: Option<&Value>) -> bool {
+    value.is_some_and(|value| !value.is_null())
+}
+
+/// One look at the cloud's list: archives freed here, restores asked for started, cleared footage known.
+pub async fn poll(app: &Arc<App>) -> Result<(), String> {
+    let rows = app
+        .cloud
+        .query("edit:listProjects", &json!({}))
+        .await
+        .map_err(|failure| failure.message())?;
+    let here = archived(app.store.home());
+    for row in rows.as_array().into_iter().flatten() {
+        let Some(id) = row.get("projectId").and_then(Value::as_str) else {
+            continue;
+        };
+        know(app, id, row.get("footageCleared"));
+        let exists = {
+            let (app, id) = (Arc::clone(app), id.to_owned());
+            tokio::task::spawn_blocking(move || app.store.get(&id).is_some())
+                .await
+                .unwrap_or(false)
+        };
+        if !exists {
+            continue;
+        }
+        let is_archived = present(row.get("archived"));
+        let asked = present(row.get("restore"));
+        let known = here.get(id);
+        if is_archived && known.is_none() && !asked {
+            let (app, id) = (Arc::clone(app), id.to_owned());
+            let _ = tokio::task::spawn_blocking(move || archive_here(&app, &id)).await;
+        }
+        let restoring = known.is_some_and(|one| one.restoring == Some(true));
+        if asked && known.is_some() && !restoring {
+            let (app, id) = (Arc::clone(app), id.to_owned());
+            tokio::spawn(async move { restore(&app, &id).await });
+        }
+        // Brought back from another machine: nothing archived here any more.
+        if !is_archived && !asked && known.is_some() && !restoring {
+            change(app, |all| {
+                all.remove(id);
+            });
+            cloud_media::set_no_footage(app.store.home(), id, false);
+        }
+    }
+    Ok(())
+}
+
+/// Follows archives and restores from the start, whenever the cloud is on.
+pub fn start(app: &Arc<App>) {
+    if app.archive.started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        tokio::time::sleep(FIRST_POLL).await;
+        loop {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if app.cloud.enabled() {
+                if let Err(why) = poll(&app).await {
+                    diag::warn("cloud", &format!("following archives: {why}"));
+                }
+            }
+            drop(app);
+            tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Cleared footage, brought back.
+
+fn know(app: &App, id: &str, value: Option<&Value>) {
+    let given = value.filter(|value| {
+        value.get("at").is_some_and(Value::is_number)
+            && value.get("media").is_some_and(Value::is_array)
+    });
+    let mut cleared = app.archive.cleared.lock();
+    match given {
+        Some(value) => {
+            cleared.insert(
+                id.to_owned(),
+                json!({ "at": value.get("at"), "media": value.get("media") }),
+            );
+        }
+        None => {
+            cleared.remove(id);
+        }
+    }
+}
+
+/// A project's cleared footage, as last heard; `None` when it isn't cleared.
+pub fn cleared_of(app: &App, id: &str) -> Option<Value> {
+    app.archive.cleared.lock().get(id).cloned()
+}
+
+/// Asks the cloud about `id` now (on opening); what it last said when it can't be reached.
+pub async fn look_up(app: &App, id: &str) -> Option<Value> {
+    if !app.cloud.enabled() {
+        return None;
+    }
+    match app
+        .cloud
+        .query("edit:getProject", &json!({ "projectId": id }))
+        .await
+    {
+        Ok(row) => know(app, id, row.get("footageCleared")),
+        Err(failure) => diag::warn(
+            "cloud",
+            &format!(
+                "{id}: asking whether its footage was cleared: {}",
+                failure.message()
+            ),
+        ),
+    }
+    cleared_of(app, id)
+}
+
+/// Whether `id`'s footage is coming back here now.
+pub fn back_running(app: &App, id: &str) -> bool {
+    app.archive.back_jobs.lock().get(id).is_some_and(|job| {
+        !matches!(
+            job.get("state").and_then(Value::as_str),
+            Some("done" | "failed")
+        )
+    })
+}
+
+/// The bring-back's job as the page last heard it, and whether it ended (then it's forgotten once read).
+pub fn back_job(app: &App, id: &str) -> Option<Value> {
+    let job = app.archive.back_jobs.lock().get(id).cloned();
+    if job.is_some() && !back_running(app, id) {
+        app.archive.back_jobs.lock().remove(id);
+    }
+    job
+}
+
+fn said(app: &App, id: &str, job: &Value) {
+    app.archive
+        .back_jobs
+        .lock()
+        .insert(id.to_owned(), job.clone());
+    app.store
+        .events
+        .emit_value(&json!({ "type": "script", "id": id, "job": job }));
+}
+
+/// Brings `id`'s cleared footage back (one at a time a project): each source fetched again from where it came from,
+/// those in `leave` left out. Once every one is back or left out, the cloud's mark goes.
+pub async fn bring_back(app: &Arc<App>, id: &str, leave: &HashSet<String>) -> Result<(), String> {
+    if !app.archive.bringing.lock().insert(id.to_owned()) {
+        return Err("Its footage is already coming back.".to_owned());
+    }
+    let result = bring_back_now(app, id, leave).await;
+    app.archive.bringing.lock().remove(id);
+    result
+}
+
+async fn bring_back_now(app: &Arc<App>, id: &str, leave: &HashSet<String>) -> Result<(), String> {
+    let project = app
+        .store
+        .get(id)
+        .map(|live| live.project)
+        .ok_or_else(|| "no such project".to_owned())?;
+    let groups = cloud_media::footage_by_source(&project);
+    let mut files = Vec::new();
+    for (source, media) in &groups {
+        if leave.contains(source) || cloud_media::file_of_source(source).is_none() {
+            continue;
+        }
+        let name = media
+            .first()
+            .map(|one| one.name.clone())
+            .unwrap_or_default();
+        files.push(json!({ "file": source, "name": name, "bytes": 0, "state": "queued" }));
+    }
+    let mut job = json!({ "state": "downloading", "back": true, "files": files });
+    said(app, id, &job);
+    let count = files_of(&job).len();
+    for at in 0..count {
+        if let Some(file) = job
+            .get_mut("files")
+            .and_then(Value::as_array_mut)
+            .and_then(|files| files.get_mut(at))
+        {
+            set(file, "state", json!("failed"));
+            set(file, "error", json!(cloud_media::NOT_FETCHED_AGAIN));
+        }
+        said(app, id, &job);
+    }
+    let failed: Vec<Value> = files_of(&job)
+        .into_iter()
+        .filter(|file| file.get("state").and_then(Value::as_str) == Some("failed"))
+        .collect();
+    if let Some(first) = failed.first() {
+        let error = if failed.len() == 1 {
+            format!(
+                "{}: {}",
+                first
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                first
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("it couldn't be fetched")
+            )
+        } else {
+            format!(
+                "{} files couldn't be fetched: open the project again to try them again.",
+                failed.len()
+            )
+        };
+        set(&mut job, "state", json!("failed"));
+        set(&mut job, "error", json!(error));
+        said(app, id, &job);
+        return Ok(());
+    }
+    app.cloud
+        .mutation("edit:clearRestore", &json!({ "projectId": id }))
+        .await
+        .map_err(|failure| failure.message())?;
+    app.archive.cleared.lock().remove(id);
+    diag::info(
+        "cloud",
+        &format!(
+            "{id}: its cleared footage is back ({count} sources{})",
+            if leave.is_empty() {
+                String::new()
+            } else {
+                format!(", {} left out", leave.len())
+            }
+        ),
+    );
+    set(&mut job, "state", json!("done"));
+    said(app, id, &job);
+    let (app, id) = (Arc::clone(app), id.to_owned());
+    tokio::spawn(async move {
+        let _ = cloud_media::ensure_local(&app, &id).await;
+    });
+    Ok(())
+}
+
+fn set(value: &mut Value, key: &str, to: Value) {
+    if let Some(map) = value.as_object_mut() {
+        map.insert(key.to_owned(), to);
+    }
+}
+
+fn files_of(job: &Value) -> Vec<Value> {
+    job.get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn here_reads_and_writes_as_bun_does() {
+        let here: BTreeMap<String, Here> =
+            serde_json::from_str(r#"{"p1-1":{"at":5,"freed":10,"restoring":true}}"#).unwrap();
+        assert_eq!(here.get("p1-1").unwrap().restoring, Some(true));
+        assert_eq!(
+            serde_json::to_string(&here).unwrap(),
+            r#"{"p1-1":{"at":5,"freed":10,"restoring":true}}"#
+        );
+    }
+}

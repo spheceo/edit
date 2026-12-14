@@ -147,6 +147,17 @@ pub struct Store {
     pub changes: Changes,
     /// Who's signed in and what they may work on (kinds.rs; accounts.rs sets it).
     pub signed: crate::kinds::Signed,
+    /// Cloud projects' say over every write (cloud_projects.rs), once they're started.
+    gate: std::sync::OnceLock<Arc<dyn WriteGate>>,
+}
+
+/// What a write asks of cloud projects (cloud_projects.rs): whether it may go now (asked before the project's write
+/// lock: it may wait on the network, on a blocking thread), that it went, and that a project was made here. Origin
+/// "cloud" is the cloud's own copy taken (`put`), which never asks.
+pub trait WriteGate: Send + Sync {
+    fn may_write(&self, id: &str, origin: &str) -> Result<(), String>;
+    fn wrote(&self, id: &str, origin: &str);
+    fn created(&self, id: &str);
 }
 
 impl Store {
@@ -167,7 +178,13 @@ impl Store {
             active: Mutex::new(None),
             events: Events::default(),
             signed: crate::kinds::Signed::default(),
+            gate: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Puts every write through `gate` from now on (the first one set stays).
+    pub fn set_gate(&self, gate: Arc<dyn WriteGate>) {
+        let _ = self.gate.set(gate);
     }
 
     pub fn home(&self) -> &Path {
@@ -496,7 +513,7 @@ impl Store {
         project.validate()?;
         let json = compact(&project)?;
         let lock = self.lock_for(&id);
-        let _held = lock.lock();
+        let held = lock.lock();
         self.write_file(&id, &json, FIRST_REV)
             .map_err(|error| error.to_string())?;
         let live = Live {
@@ -504,7 +521,11 @@ impl Store {
             project: Arc::new(project),
             json: json.into(),
         };
-        self.projects.lock().insert(id, live.clone());
+        self.projects.lock().insert(id.clone(), live.clone());
+        drop(held);
+        if let Some(gate) = self.gate.get() {
+            gate.created(&id);
+        }
         Ok(live)
     }
 
@@ -559,6 +580,9 @@ impl Store {
         mut project: Project,
         origin: &str,
     ) -> Result<Live, UpdateError> {
+        if let Some(gate) = self.gate.get() {
+            gate.may_write(id, origin).map_err(UpdateError::Refused)?;
+        }
         let lock = self.lock_for(id);
         let _held = lock.lock();
         let current = match self.load_locked(id) {
@@ -584,7 +608,11 @@ impl Store {
         if let Some(refused) = self.refusal(&current.project, &project) {
             return Err(UpdateError::Refused(refused));
         }
-        self.commit_locked(id, &current, project, origin)
+        let live = self.commit_locked(id, &current, project, origin)?;
+        if let Some(gate) = self.gate.get() {
+            gate.wrote(id, origin);
+        }
+        Ok(live)
     }
 
     /// Read-modify-write for the server's own edits and the agent's tools:
@@ -596,6 +624,9 @@ impl Store {
         origin: &str,
         edit: impl FnOnce(&mut Project) -> Result<T, String>,
     ) -> Result<(Live, T), String> {
+        if let Some(gate) = self.gate.get() {
+            gate.may_write(id, origin)?;
+        }
         let lock = self.lock_for(id);
         let _held = lock.lock();
         let current = match self.load_locked(id) {
@@ -616,7 +647,12 @@ impl Store {
             return Err(refused);
         }
         match self.commit_locked(id, &current, project, origin) {
-            Ok(live) => Ok((live, value)),
+            Ok(live) => {
+                if let Some(gate) = self.gate.get() {
+                    gate.wrote(id, origin);
+                }
+                Ok((live, value))
+            }
             Err(UpdateError::NotFound(_)) => Err("project was deleted while editing".to_owned()),
             Err(UpdateError::Conflict(..)) => {
                 Err("project changed while editing; retry".to_owned())

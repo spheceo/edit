@@ -1,0 +1,3034 @@
+//! Cloud media (apps/server/src/cloud_media.ts): a cloud project's footage,
+//! sounds and pictures, in R2 under keys every machine reads the same, and
+//! Convex's footage registry (`edit:getMedia`/`listMedia`/`putMedia`) saying
+//! what each source's original and proxy are and whether they're up.
+//!
+//! - Keys: a source's proxy `edit/proxies/<drive|youtube|post>/<id>[/<range>].mp4`
+//!   or `edit/proxies/sha256/<hex>.mp4`; an original from a disk
+//!   `edit/originals/sha256/<hex>/<name>`; this machine's copy of a key under
+//!   `<cache>/cloud/<key without edit/>`. A cloud medium's `path` here is this
+//!   server's loopback stream of its proxy (`/api/cloud/preview?key=…`), which
+//!   reads a whole copy here, else R2 in 2 MiB blocks (cloud_blocks.rs), else
+//!   R2 straight.
+//! - Uploads: an import's original and proxy go up as "upload" jobs, two at a
+//!   time, started again after a restart (`resumers`); a backfill after every
+//!   push puts up whatever a cloud project uses that has no cloud copy yet (a
+//!   file added while cloud was off, a smoothed shot), deduplicated by content.
+//! - Opening a cloud project from another machine (`ensure_local`): each
+//!   medium pointed at its proxy's stream, pictures fetched, the analysis other
+//!   machines paid for (transcripts, faces, the watcher's answers) fetched, and
+//!   files only their maker has named in the project's status.
+//! - The loopback reader (`/api/cloud/reader/<id>/<name>`): the credential-free
+//!   ranged reads an export's FFmpeg cuts a cloud original through, answered in
+//!   pieces that grow from 256 KiB to 8 MiB.
+//! - Archive: an archived project's footage and previews freed here, its paid
+//!   analysis kept; a restore checks what's still in the cloud.
+//!
+//! Not here yet (later slices): imports going to the cloud as they come in
+//! (masters, local-first working copies: imports stay on this machine and the
+//! backfill after the push puts them up), proxies and excerpts cut from Drive,
+//! YouTube and posts (and so bringing those back after an archive or a footage
+//! sweep), review copies' keys, and the reader's index-aware windows.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::Response;
+use edit_core::{CloudMedia as CloudCopy, Media, MediaKind, Project};
+use edit_engine::media::Probe;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::cloud::{valid_key, Verb};
+use crate::cloud_blocks::{Sign, Source};
+use crate::diag;
+use crate::files::{is_file, next_file_id, now_ms, write_atomic};
+use crate::http::host::{PLAYBACK_ROUTE, READER_PREFIX};
+use crate::jobs::{Job, Resume, Resumers};
+use crate::media::{cloud_local_path, playback_key, probe_of, stream_key};
+use crate::App;
+
+/// A video Edit made up to this size goes up as it is and is its own proxy; bigger is footage and gets a proxy.
+pub const OWN_FILE_MAX: u64 = 256 << 20;
+/// A file that failed to go up isn't tried again for this long (unless asked); nor is a source's analysis looked for.
+pub const RETRY_AFTER_MS: u64 = 600_000;
+/// Files fetched at once.
+const PARALLEL: usize = 3;
+/// Analysis files fetched at once per source (each a few KB).
+const ANALYSIS_AT_ONCE: usize = 8;
+/// How long the shared analysis's fetch waits for the viewer to rest before going anyway.
+const ANALYSIS_REST_MAX: Duration = Duration::from_secs(60);
+/// Hashes remembered in `<home>/hashes.json`.
+const HASHES_KEPT: usize = 2000;
+/// How long a signed URL is asked for (seconds), and kept here (until an hour before it lapses).
+const SIGN_SECONDS: u64 = 6 * 3600;
+const SIGNED_KEPT_MS: u64 = 5 * 3600 * 1000;
+/// Files left in `<cache>/cloud/tmp` by a run that died go after this long.
+const SCRATCH_KEPT_MS: u64 = 12 * 3600 * 1000;
+/// The reader's open-ended reads: answered in pieces from this size, doubling up to the most.
+const READ_PIECE_FIRST: u64 = 256 << 10;
+const READ_PIECE_MOST: u64 = 8 << 20;
+/// How long a picture's fetch holds a restore before it goes on.
+const RESTORE_WAIT: Duration = Duration::from_secs(20);
+
+/// A media cache folder's files another machine reuses rather than paying for again.
+const ANALYSIS: [&str; 6] = [
+    "transcript.json",
+    "transcript-kept.json",
+    "faces-v1.json",
+    "faces-yunet-v1.json",
+    "seats-v2.json",
+    "clean-v2.json",
+];
+/// The transcript's names: heard whole, or only in its kept stretches (shared_words.ts).
+const WHOLE: &str = "transcript.json";
+const KEPT: &str = "transcript-kept.json";
+/// What went up from (or came down to) a cache folder: file → `<size>-<mtime ms>`.
+const SHARED: &str = "cloud-shared.json";
+/// The media keys the watcher's answers in a cache folder were asked under.
+pub const WATCH_KEYS: &str = "watch/keys.json";
+/// What an archive keeps of a media's cache folder besides the analysis: cheap to keep, slow or paid to make again.
+const KEPT_ON_ARCHIVE: [&str; 6] = [
+    "watch",
+    SHARED,
+    "text-v1.json",
+    "cuts-v1.json",
+    "censor-v1.bin",
+    "loudness-v1.bin",
+];
+
+// ---------------------------------------------------------------------------
+// This server's state of the cloud's media.
+
+struct Uploading {
+    key: String,
+    upload: Upload,
+    landed: bool,
+}
+
+/// The cloud media's work under way on this server.
+pub struct CloudMedia {
+    uploading: Mutex<HashMap<String, Uploading>>,
+    upload_slots: Arc<tokio::sync::Semaphore>,
+    backfill_queued: Mutex<HashSet<String>>,
+    backfill_failed: Mutex<HashMap<String, u64>>,
+    backfill_slot: tokio::sync::Mutex<()>,
+    analysis_checked: Mutex<HashMap<String, u64>>,
+    fetching: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    ensuring: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    signed: Mutex<HashMap<String, (String, u64)>>,
+    readers: Mutex<HashMap<String, Reader>>,
+    sizes: Mutex<HashMap<String, u64>>,
+    secret: String,
+    hashes: Mutex<()>,
+    queue: Mutex<VecDeque<String>>,
+    queue_running: AtomicBool,
+    /// Bytes the whole copies coming down leave free at least (tests set 0).
+    pub keep_free: AtomicU64,
+}
+
+struct Reader {
+    key: String,
+    piece: u64,
+}
+
+impl Default for CloudMedia {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CloudMedia {
+    pub fn new() -> Self {
+        let mut seed = [0u8; 32];
+        if getrandom::fill(&mut seed).is_err() {
+            seed = Sha256::digest(format!(
+                "{}-{}-{}",
+                std::process::id(),
+                now_ms(),
+                next_file_id()
+            ))
+            .into();
+        }
+        Self {
+            uploading: Mutex::default(),
+            upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            backfill_queued: Mutex::default(),
+            backfill_failed: Mutex::default(),
+            backfill_slot: tokio::sync::Mutex::new(()),
+            analysis_checked: Mutex::default(),
+            fetching: Mutex::default(),
+            ensuring: Mutex::default(),
+            signed: Mutex::default(),
+            readers: Mutex::default(),
+            sizes: Mutex::default(),
+            secret: hex(&seed),
+            hashes: Mutex::new(()),
+            queue: Mutex::default(),
+            queue_running: AtomicBool::new(false),
+            keep_free: AtomicU64::new(crate::cache_cleanup::KEEP_FREE_BYTES),
+        }
+    }
+
+    /// The files going up now: (file, original's key, whether the original goes, proxy's key).
+    pub fn uploads_now(&self) -> Vec<(String, String, bool, Option<String>)> {
+        self.uploading
+            .lock()
+            .values()
+            .map(|one| {
+                (
+                    one.upload.file.clone(),
+                    one.upload.original_key.clone(),
+                    one.upload.upload_original,
+                    one.upload.proxy.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn uploading_now(&self, file: &str) -> bool {
+        self.uploading.lock().contains_key(file)
+    }
+
+    /// Whether `key` is a proxy going up from here now (a stream of it may wait for it).
+    pub fn going_up(&self, key: &str) -> bool {
+        self.uploading
+            .lock()
+            .values()
+            .any(|one| one.upload.proxy.as_deref() == Some(key))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn state(app: &App) -> &CloudMedia {
+    &app.cloud_media
+}
+
+// ---------------------------------------------------------------------------
+// Keys.
+
+/// A YouTube video's id in a source (`youtube:<11 chars>`).
+fn youtube_id_ok(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// A post's link in a source, base64url (posts.ts `urlOf`).
+fn post_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// A Drive file's id.
+pub fn drive_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// The proxy's key for a source.
+pub fn proxy_key(source: &str) -> Option<String> {
+    let kinds = ["drive:", "youtube:", "post:"];
+    let key = if let Some((kind, rest)) = kinds
+        .iter()
+        .find_map(|kind| source.strip_prefix(kind).map(|rest| (*kind, rest)))
+    {
+        let (id, range) = match rest.split_once('#') {
+            Some((id, range)) => (id, Some(range)),
+            None => (rest, None),
+        };
+        if kind == "youtube:" && !youtube_id_ok(id) || kind == "post:" && !post_id_ok(id) {
+            return None;
+        }
+        let dir = format!("edit/proxies/{}", kind.trim_end_matches(':'));
+        match range {
+            Some(range) => format!("{dir}/{id}/{range}.mp4"),
+            None => format!("{dir}/{id}.mp4"),
+        }
+    } else {
+        let hex = source.strip_prefix("sha256:")?;
+        format!("edit/proxies/sha256/{hex}.mp4")
+    };
+    valid_key(&key).then_some(key)
+}
+
+/// A file name's extension (after its last dot, not a leading one), as written.
+fn extension(name: &str) -> Option<&str> {
+    let at = name.rfind('.')?;
+    (at > 0).then(|| name.get(at + 1..)).flatten()
+}
+
+/// A file name fit for a key's last segment (and a file here): no control characters or slashes, 120 characters at
+/// most (its extension kept).
+pub fn segment(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '\0') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let safe = safe.trim().trim_start_matches('.');
+    let safe = if safe.is_empty() { "footage.mp4" } else { safe };
+    let cleaned: String = safe.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= 120 {
+        return trimmed.to_owned();
+    }
+    let kept = extension(trimmed)
+        .filter(|ext| ext.chars().count() < 10)
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    let stem: String = trimmed.chars().take(110).collect();
+    format!("{}{kept}", stem.trim())
+}
+
+/// A file extension fit for a key: letters and digits, else mp4.
+pub fn extension_of(name: &str) -> String {
+    match extension(name).map(str::to_ascii_lowercase) {
+        Some(ext)
+            if !ext.is_empty()
+                && ext.len() <= 8
+                && ext
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()) =>
+        {
+            ext
+        }
+        _ => "mp4".to_owned(),
+    }
+}
+
+/// A disk file's original's key.
+pub fn original_key(hex: &str, name: &str) -> String {
+    format!("edit/originals/sha256/{hex}/{}", segment(name))
+}
+
+/// This machine's copy of `key`.
+pub fn local_path(cache: &Path, key: &str) -> PathBuf {
+    cloud_local_path(cache, key)
+}
+
+/// `encodeURIComponent`.
+pub fn encode_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// This server's loopback address of `key` (cloud_playback.ts `playbackPath`).
+pub fn playback_path(key: &str, port: u16) -> String {
+    format!(
+        "http://127.0.0.1:{port}{PLAYBACK_ROUTE}?key={}",
+        encode_component(key)
+    )
+}
+
+/// Whether `/api/cloud/preview` serves `key`: footage, sounds and an effect's render, never exports or reviews.
+pub fn previewable(key: &str) -> bool {
+    if ["edit/proxies/", "edit/originals/", "edit/excerpts/"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+    {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix("edit/exports/") else {
+        return false;
+    };
+    if rest.starts_with("playback/") || rest.starts_with("results/") {
+        return false;
+    }
+    let mut parts = rest.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(project), Some(file), None) => {
+            !project.is_empty()
+                && file.starts_with("effect-")
+                && file.ends_with(".mp4")
+                && file.len() > "effect-.mp4".len()
+        }
+        _ => false,
+    }
+}
+
+/// `<cache>/cloud/tmp`, for files on their way up; what a run that died left there over half a day ago goes.
+pub fn scratch_dir(cache: &Path) -> Result<PathBuf, String> {
+    let dir = cache.join("cloud").join("tmp");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let now = std::time::SystemTime::now();
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let old = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age.as_millis() > u128::from(SCRATCH_KEPT_MS));
+        if old {
+            let path = entry.path();
+            let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+        }
+    }
+    Ok(dir)
+}
+
+/// Whether `id` is a cloud project on this machine (and cloud is on).
+pub fn cloud_project(app: &App, id: &str) -> bool {
+    app.cloud.enabled() && app.cloud_projects.is_cloud(id)
+}
+
+// ---------------------------------------------------------------------------
+// The footage registry.
+
+/// A registry record (`edit:getMedia`), as serde reads it: camelCase, each field defaulted.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Record {
+    pub source: String,
+    pub name: String,
+    pub original_key: String,
+    pub original_ready: bool,
+    pub proxy_key: Option<String>,
+    pub proxy_ready: bool,
+    pub size: f64,
+    pub duration: Option<f64>,
+}
+
+impl Record {
+    pub fn bytes(&self) -> u64 {
+        if self.size.is_finite() && self.size > 0.0 {
+            self.size as u64
+        } else {
+            0
+        }
+    }
+}
+
+pub fn ready_proxy(record: Option<&Record>) -> Option<String> {
+    let record = record?;
+    let key = record.proxy_key.as_deref()?;
+    (record.proxy_ready && valid_key(key)).then(|| key.to_owned())
+}
+
+pub fn ready_original(record: Option<&Record>) -> Option<String> {
+    let record = record?;
+    (record.original_ready && valid_key(&record.original_key)).then(|| record.original_key.clone())
+}
+
+pub async fn get_record(app: &App, source: &str) -> Result<Option<Record>, String> {
+    let value = app
+        .cloud
+        .query("edit:getMedia", &json!({ "source": source }))
+        .await
+        .map_err(|failure| failure.message())?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(|error| format!("the footage registry answered oddly: {error}"))
+}
+
+pub async fn list_records(app: &App, sources: &[String]) -> Result<Vec<Record>, String> {
+    let value = app
+        .cloud
+        .query("edit:listMedia", &json!({ "sources": sources }))
+        .await
+        .map_err(|failure| failure.message())?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|one| !one.is_null())
+        .filter_map(|one| serde_json::from_value(one.clone()).ok())
+        .collect())
+}
+
+/// Upserts a record by `fields.source` (a new one needs name, originalKey, size).
+async fn put_record(app: &App, fields: Value) -> Result<(), String> {
+    app.cloud
+        .mutation("edit:putMedia", &fields)
+        .await
+        .map(|_| ())
+        .map_err(|failure| failure.message())
+}
+
+// ---------------------------------------------------------------------------
+// Originals on this machine, and files' hashes.
+
+/// A cloud original's very file on this machine (it was imported from here), so an export reads it from the disk.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LocalOriginal {
+    pub path: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_ms: Option<u64>,
+}
+
+fn local_originals_file(cache: &Path) -> PathBuf {
+    cache.join("cloud").join("local-originals.json")
+}
+
+pub fn read_local_originals(cache: &Path) -> BTreeMap<String, LocalOriginal> {
+    let Ok(text) = std::fs::read_to_string(local_originals_file(cache)) else {
+        return BTreeMap::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return BTreeMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(key, value)| Some((key, serde_json::from_value(value).ok()?)))
+        .collect()
+}
+
+/// Written as JSON.stringify(known, null, 1) wrote it.
+pub fn write_local_originals(
+    cache: &Path,
+    known: &BTreeMap<String, LocalOriginal>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(cache.join("cloud")).map_err(|error| error.to_string())?;
+    let mut out = Vec::new();
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
+    let mut writer = serde_json::Serializer::with_formatter(&mut out, formatter);
+    known
+        .serialize(&mut writer)
+        .map_err(|error| error.to_string())?;
+    write_atomic(&local_originals_file(cache), &out).map_err(|error| error.to_string())
+}
+
+/// A file's modification time in ms, as Node's `mtimeMs` has it.
+fn mtime_ms(meta: &std::fs::Metadata) -> f64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.mtime() as f64 * 1000.0 + meta.mtime_nsec() as f64 / 1e6
+}
+
+fn ctime_ms(meta: &std::fs::Metadata) -> f64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ctime() as f64 * 1000.0 + meta.ctime_nsec() as f64 / 1e6
+}
+
+fn same_ms(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.001
+}
+
+/// Notes `path` as the original of `key` here (blocking).
+pub fn remember_local_original(cache: &Path, key: &str, path: &Path) {
+    let noted = std::fs::metadata(path)
+        .map_err(|error| error.to_string())
+        .and_then(|meta| {
+            let mut known = read_local_originals(cache);
+            known.insert(
+                key.to_owned(),
+                LocalOriginal {
+                    path: path.to_string_lossy().into_owned(),
+                    size: meta.len(),
+                    mtime_ms: mtime_ms(&meta),
+                    used_ms: Some(now_ms()),
+                },
+            );
+            write_local_originals(cache, &known)
+        });
+    if let Err(why) = noted {
+        diag::warn(
+            "cloud",
+            &format!(
+                "couldn't note {} as the original of {key}: {why}",
+                path.display()
+            ),
+        );
+    }
+}
+
+/// This machine's own file of original `key`, while it's unchanged (blocking); `used` notes an export read it.
+pub fn local_original(cache: &Path, key: &str, used: bool) -> Option<PathBuf> {
+    let mut known = read_local_originals(cache);
+    let entry = known.get_mut(key)?;
+    let meta = std::fs::metadata(&entry.path).ok()?;
+    if !(meta.is_file()
+        && meta.len() > 0
+        && meta.len() == entry.size
+        && same_ms(mtime_ms(&meta), entry.mtime_ms))
+    {
+        return None;
+    }
+    let path = PathBuf::from(&entry.path);
+    if used {
+        entry.used_ms = Some(now_ms());
+        let _ = write_local_originals(cache, &known);
+    }
+    Some(path)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Hashed {
+    size: u64,
+    mtime_ms: f64,
+    ctime_ms: f64,
+    ino: u64,
+    hex: String,
+    at: u64,
+}
+
+/// A file's SHA-256 (blocking), remembered by its size, times and inode in `<home>/hashes.json`.
+pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    let file = app.store.home().join("hashes.json");
+    let key = path.to_string_lossy().into_owned();
+    let read_all = || -> BTreeMap<String, Hashed> {
+        std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+            .map(|map| {
+                map.into_iter()
+                    .filter_map(|(path, one)| Some((path, serde_json::from_value(one).ok()?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    {
+        let _held = state(app).hashes.lock();
+        if let Some(one) = read_all().get(&key) {
+            if one.size == meta.len()
+                && same_ms(one.mtime_ms, mtime_ms(&meta))
+                && same_ms(one.ctime_ms, ctime_ms(&meta))
+                && one.ino == meta.ino()
+            {
+                return Ok(one.hex.clone());
+            }
+        }
+    }
+    let mut hasher = Sha256::new();
+    let mut handle = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut buffer = vec![0u8; 8 << 20];
+    loop {
+        let got = handle
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if got == 0 {
+            break;
+        }
+        hasher.update(buffer.get(..got).unwrap_or_default());
+    }
+    let hex = hex(&hasher.finalize());
+    let _held = state(app).hashes.lock();
+    let mut all = read_all();
+    all.insert(
+        key,
+        Hashed {
+            size: meta.len(),
+            mtime_ms: mtime_ms(&meta),
+            ctime_ms: ctime_ms(&meta),
+            ino: meta.ino(),
+            hex: hex.clone(),
+            at: now_ms(),
+        },
+    );
+    let mut newest: Vec<(String, Hashed)> = all.into_iter().collect();
+    newest.sort_by_key(|one| std::cmp::Reverse(one.1.at));
+    newest.truncate(HASHES_KEPT);
+    let kept: BTreeMap<String, Hashed> = newest.into_iter().collect();
+    if let Ok(text) = serde_json::to_vec(&kept) {
+        if let Err(error) = write_atomic(&file, &text) {
+            diag::warn(
+                "cloud",
+                &format!("keeping the hash of {}: {error}", path.display()),
+            );
+        }
+    }
+    Ok(hex)
+}
+
+fn size_of(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// A file here with something in it: an empty one is a copy that went wrong, never footage.
+fn has_bytes(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// Downloads `key` to `local` unless it's there already, one download per file at a time; an empty object refused.
+pub async fn fetch_key(app: &App, key: &str, local: &Path) -> Result<(), String> {
+    let gate = Arc::clone(
+        state(app)
+            .fetching
+            .lock()
+            .entry(local.to_path_buf())
+            .or_default(),
+    );
+    let held = gate.lock().await;
+    let result = async {
+        if has_bytes(local) {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(local);
+        if let Some(dir) = local.parent() {
+            std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+        }
+        app.cloud
+            .download(key, local, None)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        if !has_bytes(local) {
+            let _ = std::fs::remove_file(local);
+            return Err(format!(
+                "{key} is empty in the cloud, so it has to be brought in again"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    drop(held);
+    state(app).fetching.lock().remove(local);
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Uploads: an "upload" job each, two at a time.
+
+/// What an upload job carries (cloud_media.ts `Upload`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Upload {
+    pub file: String,
+    pub source: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub duration: f64,
+    pub original_key: String,
+    #[serde(default)]
+    pub upload_original: bool,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub local: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_after: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+fn args_of(upload: &Upload) -> Map<String, Value> {
+    match serde_json::to_value(upload) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+/// Sends `upload` up in the background, as a job started again after a restart.
+pub fn upload_later(app: &Arc<App>, upload: Upload) {
+    {
+        let uploading = state(app).uploading.lock();
+        if let Some(running) = uploading.get(&upload.file) {
+            let same = running.upload.original_key == upload.original_key
+                && running.upload.upload_original == upload.upload_original
+                && (upload.proxy.is_none() || running.upload.proxy == upload.proxy);
+            if same {
+                return;
+            }
+        }
+    }
+    let key = app
+        .jobs
+        .begin("upload", "-", args_of(&upload), &upload.source, None);
+    if upload.upload_original {
+        app.cloud.going_up(&upload.original_key);
+    }
+    state(app).uploading.lock().insert(
+        upload.file.clone(),
+        Uploading {
+            key: key.clone(),
+            upload: upload.clone(),
+            landed: false,
+        },
+    );
+    let app = Arc::clone(app);
+    tokio::spawn(async move {
+        let slots = Arc::clone(&state(&app).upload_slots);
+        let result = match slots.acquire_owned().await {
+            Ok(_slot) => run_upload(&app, &upload, &key).await,
+            Err(_) => Err("Edit is stopping".to_owned()),
+        };
+        let landed = state(&app)
+            .uploading
+            .lock()
+            .get(&upload.file)
+            .is_some_and(|one| one.landed);
+        let remove_after = state(&app)
+            .uploading
+            .lock()
+            .get(&upload.file)
+            .and_then(|one| one.upload.remove_after)
+            .unwrap_or(false);
+        match result {
+            Ok(()) => {
+                app.jobs.end(&key);
+                if remove_after {
+                    let _ = std::fs::remove_file(&upload.file);
+                }
+            }
+            Err(why) => {
+                let why = diag::scrub(&why);
+                let gone = (upload.upload_original && !landed && !is_file(Path::new(&upload.file)))
+                    || upload
+                        .local
+                        .as_deref()
+                        .is_some_and(|local| !is_file(Path::new(local)));
+                diag::error(
+                    "cloud",
+                    &format!(
+                        "uploading {}: {why}{}",
+                        upload.file,
+                        if gone {
+                            " (its file is gone: not tried again)"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                if gone {
+                    app.jobs.end(&key);
+                    if upload.upload_original && !landed {
+                        app.cloud.up_ended(&upload.original_key, false);
+                    }
+                } else {
+                    app.jobs.put_off(&key, &format!("its upload failed: {why}"));
+                }
+            }
+        }
+        let mut uploading = state(&app).uploading.lock();
+        if uploading
+            .get(&upload.file)
+            .is_some_and(|one| one.key == key)
+        {
+            uploading.remove(&upload.file);
+        }
+    });
+}
+
+async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), String> {
+    if upload.upload_original {
+        let there = match app.cloud.head(&upload.original_key).await {
+            Ok(there) => there,
+            Err(error) => {
+                diag::warn(
+                    "cloud",
+                    &format!(
+                        "{}: couldn't ask R2 whether it's up already, so it's sent: {}",
+                        upload.original_key,
+                        error.message()
+                    ),
+                );
+                None
+            }
+        };
+        if there.is_some_and(|there| there.size == upload.size) {
+            app.cloud.forget_upload(&upload.original_key).await;
+        } else {
+            let (jobs, key) = (app.jobs.shared(), job.to_owned());
+            let report: crate::cloud::Report = Arc::new(move |_, _| jobs.progressed(&key));
+            app.cloud
+                .upload_file(
+                    Path::new(&upload.file),
+                    &upload.original_key,
+                    Some(report),
+                    None,
+                )
+                .await
+                .map_err(|error| error.message().to_owned())?;
+        }
+        let ready = json!({
+            "source": upload.source,
+            "originalReady": true,
+            "size": upload.size,
+            "duration": upload.duration,
+        });
+        match &upload.name {
+            None => put_record(app, ready).await?,
+            Some(name) => match get_record(app, &upload.source).await? {
+                None => {
+                    put_record(
+                        app,
+                        json!({
+                            "source": upload.source,
+                            "name": name,
+                            "originalKey": upload.original_key,
+                            "originalReady": true,
+                            "size": upload.size,
+                            "duration": upload.duration,
+                        }),
+                    )
+                    .await?;
+                }
+                Some(record) if record.original_key == upload.original_key => {
+                    put_record(app, ready).await?;
+                }
+                Some(_) => {}
+            },
+        }
+        if let Some(one) = state(app).uploading.lock().get_mut(&upload.file) {
+            one.landed = true;
+        }
+        let mut patch = Map::new();
+        patch.insert("uploadOriginal".to_owned(), Value::Bool(false));
+        app.jobs.patch(job, patch);
+        app.cloud.up_ended(&upload.original_key, true);
+    }
+    if let (Some(proxy), Some(local)) = (&upload.proxy, &upload.local) {
+        app.cloud
+            .upload_file(Path::new(local), proxy, None, None)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        put_record(
+            app,
+            json!({ "source": upload.source, "proxyKey": proxy, "proxyReady": true }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Starts an upload job again after a restart.
+fn resume_upload(app: &Arc<App>, args: &Map<String, Value>) -> Result<(), Resume> {
+    if args.get("pieces").is_some_and(Value::is_string) {
+        return Err(Resume::Gone("pieced proxies retired".to_owned()));
+    }
+    if args.get("working").is_some_and(Value::is_string) {
+        return Err(Resume::from(
+            "a local-first working copy's upload isn't sent from this server yet".to_owned(),
+        ));
+    }
+    let upload: Upload = serde_json::from_value(Value::Object(args.clone()))
+        .map_err(|_| Resume::Gone("not an upload".to_owned()))?;
+    let gone = if upload.upload_original && !is_file(Path::new(&upload.file)) {
+        Some(upload.file.clone())
+    } else {
+        upload
+            .local
+            .clone()
+            .filter(|local| !is_file(Path::new(local)))
+    };
+    if let Some(gone) = gone {
+        if upload.upload_original {
+            app.cloud.up_ended(&upload.original_key, false);
+        }
+        return Err(Resume::Gone(format!("{gone} is gone")));
+    }
+    upload_later(app, upload);
+    Ok(())
+}
+
+/// What starts the uploads again after a restart.
+pub fn resumers(app: &Arc<App>) -> Resumers {
+    let weak = Arc::downgrade(app);
+    let mut out: Resumers = HashMap::new();
+    out.insert(
+        "upload".to_owned(),
+        Arc::new(move |job: Job| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let Some(app) = weak.upgrade() else {
+                    return Err(Resume::Gone("Edit is stopping".to_owned()));
+                };
+                resume_upload(&app, &job.args)
+            })
+        }),
+    );
+    out
+}
+
+/// Every upload job still to do whose original goes up: said to the cloud as going up (cloud.ts `goingUp`).
+pub fn note_originals_going_up(app: &App) {
+    for job in app.jobs.list_kind("upload") {
+        if !job.live() {
+            continue;
+        }
+        let original = job.args.get("originalKey").and_then(Value::as_str);
+        let goes = job.args.get("uploadOriginal") == Some(&Value::Bool(true));
+        if let (true, Some(key)) = (goes, original) {
+            app.cloud.going_up(key);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Putting a file here in the cloud.
+
+/// A file as the project names it once it's in the cloud.
+#[derive(Clone, Debug)]
+pub struct Made {
+    pub path: String,
+    pub name: String,
+    pub probe: Probe,
+    pub cloud: Option<CloudCopy>,
+}
+
+/// Uploads `path` to `key` and waits for it.
+async fn upload_now(app: &App, path: &Path, key: &str) -> Result<(), String> {
+    app.cloud
+        .upload_file(path, key, None, None)
+        .await
+        .map_err(|error| error.message().to_owned())
+}
+
+/// Puts a file Edit made itself (or one that never went up) in the cloud, deduplicated by content: a sound, a
+/// picture or a short render as the file itself, footage-sized video with a proxy.
+pub async fn upload_made(
+    app: &Arc<App>,
+    path: &Path,
+    probe: &Probe,
+    name: &str,
+) -> Result<Made, String> {
+    let own = probe.kind != MediaKind::Video || (is_file(path) && size_of(path) <= OWN_FILE_MAX);
+    put_hashed(app, path, probe, name, own).await
+}
+
+async fn put_hashed(
+    app: &Arc<App>,
+    path: &Path,
+    probe: &Probe,
+    name: &str,
+    own: bool,
+) -> Result<Made, String> {
+    let hex = {
+        let (app, path) = (Arc::clone(app), path.to_path_buf());
+        tokio::task::spawn_blocking(move || sha256_file(&app, &path))
+            .await
+            .map_err(|error| error.to_string())??
+    };
+    let source = format!("sha256:{hex}");
+    let size = size_of(path);
+    let record = get_record(app, &source).await?;
+    let known = record
+        .as_ref()
+        .map(|record| record.original_key.clone())
+        .filter(|key| valid_key(key));
+    let original = known.unwrap_or_else(|| original_key(&hex, name));
+    if record.is_none() {
+        put_record(
+            app,
+            json!({ "source": source, "name": name, "originalKey": original, "size": size }),
+        )
+        .await?;
+    }
+    let need_original = ready_original(record.as_ref()).is_none();
+    let cache = app.store.cache_dir();
+    if own {
+        if need_original {
+            upload_now(app, path, &original).await?;
+        }
+        if need_original || ready_proxy(record.as_ref()).is_none() {
+            put_record(
+                app,
+                json!({
+                    "source": source,
+                    "originalReady": true,
+                    "proxyKey": original,
+                    "proxyReady": true,
+                    "duration": probe.duration,
+                }),
+            )
+            .await?;
+        }
+        let made = if probe.kind == MediaKind::Image {
+            path.to_string_lossy().into_owned()
+        } else {
+            playback_path(&original, app.port())
+        };
+        carry_analysis(&cache, &path.to_string_lossy(), &made);
+        return Ok(Made {
+            path: made,
+            name: name.to_owned(),
+            probe: probe.clone(),
+            cloud: Some(CloudCopy {
+                source,
+                original: original.clone(),
+                proxy: Some(original),
+                size,
+            }),
+        });
+    }
+    remember_local_original(&cache, &original, path);
+    let ready = ready_proxy(record.as_ref());
+    let proxy = ready
+        .clone()
+        .or_else(|| proxy_key(&source))
+        .ok_or_else(|| "no proxy key".to_owned())?;
+    if ready.is_some() {
+        if need_original {
+            upload_now(app, path, &original).await?;
+            put_record(
+                app,
+                json!({ "source": source, "originalReady": true, "size": size }),
+            )
+            .await?;
+        }
+    } else {
+        let local = local_path(&cache, &proxy);
+        let made_here = !is_file(&local);
+        if made_here {
+            let (from, to, probe) = (path.to_path_buf(), local.clone(), probe.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Some(dir) = to.parent() {
+                    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+                }
+                edit_engine::media::make_cloud_proxy(&from, &probe, &to).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&to);
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        }
+        let sent = async {
+            if need_original {
+                upload_now(app, path, &original).await?;
+                put_record(
+                    app,
+                    json!({ "source": source, "originalReady": true, "size": size, "duration": probe.duration }),
+                )
+                .await?;
+            }
+            upload_now(app, &local, &proxy).await?;
+            put_record(
+                app,
+                json!({ "source": source, "proxyKey": proxy, "proxyReady": true }),
+            )
+            .await
+        }
+        .await;
+        if let Err(why) = sent {
+            if made_here {
+                let _ = std::fs::remove_file(&local);
+            }
+            return Err(why);
+        }
+    }
+    let made = playback_path(&proxy, app.port());
+    carry_analysis(&cache, &path.to_string_lossy(), &made);
+    Ok(Made {
+        path: made,
+        name: name.to_owned(),
+        probe: probe.clone(),
+        cloud: Some(CloudCopy {
+            source,
+            original,
+            proxy: Some(proxy),
+            size,
+        }),
+    })
+}
+
+/// Puts project `project`'s effect render at `path` in the cloud as the project's own file: its own preview
+/// whatever its size, this computer's copy of it the render itself, linked into the cache.
+pub async fn upload_render(
+    app: &Arc<App>,
+    project: &str,
+    path: &Path,
+    probe: &Probe,
+    name: &str,
+) -> Result<Made, String> {
+    let file = path
+        .file_name()
+        .map(|file| file.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let key = crate::effect_cloud::key_of(project, &file);
+    let size = size_of(path);
+    let hex = {
+        let (app, path) = (Arc::clone(app), path.to_path_buf());
+        tokio::task::spawn_blocking(move || sha256_file(&app, &path))
+            .await
+            .map_err(|error| error.to_string())??
+    };
+    let there = app
+        .cloud
+        .has(&key)
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    if !there {
+        upload_now(app, path, &key).await?;
+    }
+    let cache = app.store.cache_dir();
+    crate::effect_cloud::link_into(path, &cache, &key);
+    let made = playback_path(&key, app.port());
+    carry_analysis(&cache, &path.to_string_lossy(), &made);
+    Ok(Made {
+        path: made,
+        name: name.to_owned(),
+        probe: probe.clone(),
+        cloud: Some(CloudCopy {
+            source: format!("sha256:{hex}"),
+            original: key.clone(),
+            proxy: Some(key),
+            size,
+        }),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Streaming a cloud medium to the page, the players and FFmpeg.
+
+/// A signed URL for `key`, kept until an hour before it lapses: through the relay's edge for a proxy's blocks (bounded
+/// ranges of up to 8 MiB), R2's own for any other read.
+pub async fn streaming_url(app: &App, key: &str, edge: bool) -> Result<String, String> {
+    let kept = format!("{} {key}", if edge { "edge" } else { "r2" });
+    let now = now_ms();
+    if let Some((url, until)) = state(app).signed.lock().get(&kept) {
+        if now < *until {
+            return Ok(url.clone());
+        }
+    }
+    let url = app
+        .cloud
+        .presign(key, Verb::Get, Some(SIGN_SECONDS), edge)
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    state(app)
+        .signed
+        .lock()
+        .insert(kept, (url.clone(), now + SIGNED_KEPT_MS));
+    Ok(url)
+}
+
+/// Forgets `key`'s signed URLs (a lapsed or refused one is signed again).
+fn forget_streams(app: &App, key: &str) {
+    let mut signed = state(app).signed.lock();
+    signed.remove(&format!("edge {key}"));
+    signed.remove(&format!("r2 {key}"));
+}
+
+/// What `key`'s blocks are read from: the relay's edge, else R2.
+pub fn block_source(app: &Arc<App>, key: &str) -> Source {
+    use futures_util::FutureExt;
+    let sign = |edge: bool| -> Sign {
+        let (app, key) = (Arc::downgrade(app), key.to_owned());
+        Arc::new(move || {
+            let (app, key) = (app.clone(), key.clone());
+            async move {
+                let app = app.upgrade().ok_or_else(|| "Edit is stopping".to_owned())?;
+                streaming_url(&app, &key, edge).await
+            }
+            .boxed()
+        })
+    };
+    Source {
+        edge: sign(true),
+        direct: Some(sign(false)),
+    }
+}
+
+fn plain(status: StatusCode, message: &str) -> Response {
+    crate::http::error::text(status, message.to_owned())
+}
+
+/// A cloud medium's `kind` of file, from its whole copy here, else R2 (in blocks, else straight); `None` when it has
+/// none in the cloud or the cloud is off.
+pub async fn stream_from_cloud(
+    app: &Arc<App>,
+    method: &Method,
+    headers: &HeaderMap,
+    cloud: Option<&CloudCopy>,
+    kind: &str,
+) -> Option<Response> {
+    let key = stream_key(cloud, kind)?;
+    stream_key_from_cloud(app, method, headers, &key).await
+}
+
+/// `key`'s bytes, the range asked passed through: never a redirect (the bucket has no CORS policy for the page).
+pub async fn stream_key_from_cloud(
+    app: &Arc<App>,
+    method: &Method,
+    headers: &HeaderMap,
+    key: &str,
+) -> Option<Response> {
+    let local = local_path(&app.store.cache_dir(), key);
+    if is_file(&local) {
+        let mut response = crate::http::files::serve_file(method, headers, local).await;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Some(response);
+    }
+    if !app.cloud.enabled() {
+        return None;
+    }
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let source = block_source(app, key);
+    if let Some(served) = app.blocks.serve(key, range.as_deref(), &source).await {
+        return Some(served);
+    }
+    app.blocks.note_viewer_miss();
+    Some(straight(app, key, range.as_deref(), true).await)
+}
+
+/// `key` read from R2 itself (signed again once when R2 refuses a lapsed URL), its answer passed through.
+async fn straight(app: &App, key: &str, range: Option<&str>, uncached: bool) -> Response {
+    for attempt in 0..2 {
+        let url = match streaming_url(app, key, false).await {
+            Ok(url) => url,
+            Err(why) => return plain(StatusCode::BAD_GATEWAY, &diag::scrub(&why)),
+        };
+        let mut ask = app.relay.http().get(&url);
+        if let Some(range) = range {
+            ask = ask.header(header::RANGE, range);
+        }
+        let answer = match ask.send().await {
+            Ok(answer) => answer,
+            Err(error) => {
+                return plain(
+                    StatusCode::BAD_GATEWAY,
+                    &format!(
+                        "couldn't reach the cloud: {}",
+                        diag::scrub(&error.to_string())
+                    ),
+                )
+            }
+        };
+        if answer.status() == StatusCode::FORBIDDEN && attempt == 0 {
+            forget_streams(app, key);
+            continue;
+        }
+        let mut response = Response::builder().status(answer.status());
+        for name in [
+            header::CONTENT_TYPE,
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::ETAG,
+            header::LAST_MODIFIED,
+        ] {
+            if let Some(value) = answer.headers().get(&name) {
+                response = response.header(name, value.clone());
+            }
+        }
+        if uncached {
+            response = response.header(header::CACHE_CONTROL, "no-cache");
+        }
+        return response
+            .body(Body::from_stream(answer.bytes_stream()))
+            .unwrap_or_else(|_| {
+                plain(
+                    StatusCode::BAD_GATEWAY,
+                    "the cloud's answer couldn't be passed on",
+                )
+            });
+    }
+    plain(StatusCode::BAD_GATEWAY, "the cloud refused the read")
+}
+
+// ---------------------------------------------------------------------------
+// The loopback reader an export's FFmpeg cuts cloud originals through.
+
+fn reader_id(secret: &str, key: &str) -> String {
+    let digest = Sha256::digest(format!("{secret}\0{key}"));
+    hex(digest.get(..16).unwrap_or_default())
+}
+
+/// A credential-free address of `key` on this server, named `name` (FFmpeg reads the extension).
+pub fn reader_url(app: &App, key: &str, name: &str) -> String {
+    let id = reader_id(&state(app).secret, key);
+    state(app)
+        .readers
+        .lock()
+        .entry(id.clone())
+        .or_insert_with(|| Reader {
+            key: key.to_owned(),
+            piece: READ_PIECE_FIRST,
+        });
+    format!(
+        "http://127.0.0.1:{}{READER_PREFIX}{id}/{}",
+        app.port(),
+        encode_component(name)
+    )
+}
+
+async fn size_in_cloud(app: &App, key: &str) -> Result<Option<u64>, String> {
+    if let Some(size) = state(app).sizes.lock().get(key) {
+        return Ok(Some(*size));
+    }
+    let head = app
+        .cloud
+        .head(key)
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    if let Some(head) = &head {
+        state(app).sizes.lock().insert(key.to_owned(), head.size);
+    }
+    Ok(head.map(|head| head.size))
+}
+
+fn unsatisfiable(size: Option<u64>) -> Response {
+    let mut response = plain(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
+    if let Some(size) = size {
+        if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+            response.headers_mut().insert(header::CONTENT_RANGE, value);
+        }
+    }
+    response
+}
+
+/// `bytes=<from>-[<to>]`.
+fn read_range(asked: &str) -> Option<(u64, Option<u64>)> {
+    let (from, to) = asked.strip_prefix("bytes=")?.split_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(from) || !(to.is_empty() || digits(to)) {
+        return None;
+    }
+    let from = from.parse().ok()?;
+    let to = if to.is_empty() {
+        None
+    } else {
+        Some(to.parse().ok()?)
+    };
+    Some((from, to))
+}
+
+/// `GET /api/cloud/reader/<id>/<name>`: a range of the reader's key, from R2; an open-ended read answered in a piece.
+pub async fn answer_read(app: &Arc<App>, id: &str, headers: &HeaderMap) -> Response {
+    let key = state(app)
+        .readers
+        .lock()
+        .get(id)
+        .map(|reader| reader.key.clone());
+    let Some(key) = key else {
+        return plain(StatusCode::NOT_FOUND, "no such read");
+    };
+    if !app.cloud.enabled() {
+        return plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cloud footage needs Edit's cloud connection",
+        );
+    }
+    let size = match size_in_cloud(app, &key).await {
+        Ok(Some(size)) => size,
+        Ok(None) => return plain(StatusCode::NOT_FOUND, "it isn't in the cloud"),
+        Err(why) => return plain(StatusCode::BAD_GATEWAY, &diag::scrub(&why)),
+    };
+    let asked = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("bytes=0-");
+    let Some((from, to)) = read_range(asked) else {
+        return unsatisfiable(Some(size));
+    };
+    if from >= size {
+        return unsatisfiable(Some(size));
+    }
+    let last = size - 1;
+    let end = match to {
+        Some(to) => to.min(last),
+        None => {
+            let mut readers = state(app).readers.lock();
+            let piece = readers
+                .get(id)
+                .map_or(READ_PIECE_FIRST, |reader| reader.piece);
+            if let Some(reader) = readers.get_mut(id) {
+                reader.piece = (reader.piece * 2).min(READ_PIECE_MOST);
+            }
+            from.saturating_add(piece - 1).min(last)
+        }
+    };
+    if end < from {
+        return unsatisfiable(Some(size));
+    }
+    let answer = straight(app, &key, Some(&format!("bytes={from}-{end}")), false).await;
+    if !answer.status().is_success() {
+        return answer;
+    }
+    let (_, body) = answer.into_parts();
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, crate::cloud::content_type(&key))
+        .header(header::CONTENT_LENGTH, end - from + 1)
+        .header(header::CONTENT_RANGE, format!("bytes {from}-{end}/{size}"))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONNECTION, "close")
+        .body(body)
+        .unwrap_or_else(|_| plain(StatusCode::BAD_GATEWAY, "the read couldn't be answered"))
+}
+
+/// The edit an export reads: each cloud medium's full-quality original, from this machine's own file, its whole copy
+/// here, else through the loopback reader (blocking: it reads `local-originals.json`).
+pub fn for_export(app: &App, project: &Project) -> Project {
+    let mut out = project.clone();
+    let cache = app.store.cache_dir();
+    for media in &mut out.media {
+        if media.kind == MediaKind::Image || playback_key(&media.path).is_none() {
+            continue;
+        }
+        let Some(cloud) = &media.cloud else {
+            continue;
+        };
+        let original = cloud.original.clone();
+        if !valid_key(&original) {
+            continue;
+        }
+        let here = local_original(&cache, &original, true)
+            .or_else(|| Some(local_path(&cache, &original)).filter(|path| is_file(path)));
+        if let Some(here) = here {
+            media.path = here.to_string_lossy().into_owned();
+        } else if app.cloud.enabled() {
+            let name = format!("original.{}", extension_of(&original));
+            media.path = reader_url(app, &original, &name);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Whole copies ahead of the viewer.
+
+/// Each stream key `project`'s timeline reads, in the order it plays, then the rest.
+fn footage_in_order(project: &Project) -> Vec<String> {
+    let mut clips: Vec<_> = project.clips.iter().collect();
+    clips.sort_by_key(|clip| clip.start);
+    let mut ids: Vec<&str> = clips.iter().filter_map(|clip| clip.media_id()).collect();
+    ids.extend(project.media.iter().map(|media| media.id.as_str()));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(media) = project.media.iter().find(|media| media.id == id) else {
+            continue;
+        };
+        if !matches!(media.kind, MediaKind::Video | MediaKind::Audio) {
+            continue;
+        }
+        if let Some(key) = stream_key(media.cloud.as_ref(), "proxy") {
+            if seen.insert(key.clone()) {
+                out.push(key);
+            }
+        }
+    }
+    out
+}
+
+/// The footage project `id`'s timeline plays, brought here whole in the order it plays, as the disk has room.
+pub async fn prefetch_project(app: &Arc<App>, id: &str) -> Result<(), String> {
+    if !app.cloud.enabled() {
+        return Ok(());
+    }
+    let project = {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        tokio::task::spawn_blocking(move || app.store.get(&id).map(|live| live.project))
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    let Some(project) = project else {
+        return Ok(());
+    };
+    let cache = app.store.cache_dir();
+    let mut added = 0;
+    {
+        let mut queue = state(app).queue.lock();
+        for key in footage_in_order(&project) {
+            if !is_file(&local_path(&cache, &key)) && !queue.contains(&key) {
+                queue.push_back(key);
+                added += 1;
+            }
+        }
+    }
+    if added > 0 {
+        diag::info(
+            "cloud",
+            &format!(
+                "{id}: {added} files of its footage queued to come down whole as the disk has room"
+            ),
+        );
+    }
+    run_queue(app);
+    Ok(())
+}
+
+fn run_queue(app: &Arc<App>) {
+    if state(app).queue_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = Arc::clone(app);
+    tokio::spawn(async move {
+        loop {
+            let next = state(&app).queue.lock().pop_front();
+            let Some(key) = next else {
+                break;
+            };
+            if !app.cloud.enabled() {
+                state(&app).queue.lock().clear();
+                break;
+            }
+            match fetch_whole_copy(&app, &key).await {
+                Ok(()) => {}
+                Err(crate::cloud_blocks::FetchError::NoRoom) => {
+                    diag::info(
+                        "cloud",
+                        "the disk is short of room: footage stops coming down whole",
+                    );
+                    state(&app).queue.lock().clear();
+                    break;
+                }
+                Err(error) => diag::warn(
+                    "cloud",
+                    &format!(
+                        "bringing {key} here whole: {}",
+                        diag::scrub(&error.message())
+                    ),
+                ),
+            }
+        }
+        state(&app).queue_running.store(false, Ordering::SeqCst);
+        if !state(&app).queue.lock().is_empty() {
+            run_queue(&app);
+        }
+    });
+}
+
+/// A cloud preview's whole copy here, through its 2 MiB blocks in the fill's lane.
+pub async fn fetch_whole_copy(
+    app: &Arc<App>,
+    key: &str,
+) -> Result<(), crate::cloud_blocks::FetchError> {
+    let cache = app.store.cache_dir();
+    let local = local_path(&cache, key);
+    if is_file(&local) {
+        return Ok(());
+    }
+    let floor = state(app).keep_free.load(Ordering::Relaxed);
+    let room = move |left: u64, _size: u64| {
+        crate::cache_cleanup::free_bytes(&cache) >= left.saturating_add(floor)
+    };
+    app.blocks
+        .fetch_whole(key, &local, &block_source(app, key), &room)
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// A cloud project's media made ready on this machine.
+
+/// Media of `project` that aren't on this machine and have no cloud copy: only the machine that made them has them.
+pub fn stranded(project: &Project) -> Vec<String> {
+    project
+        .media
+        .iter()
+        .filter(|media| media.cloud.is_none() && !is_file(Path::new(&media.path)))
+        .map(|media| media.name.clone())
+        .collect()
+}
+
+/// Makes cloud project `id` playable here (one at a time a project): each medium pointed at its proxy's stream,
+/// pictures fetched, the shared analysis fetched, and what only another machine has said on the project's status.
+pub async fn ensure_local(app: &Arc<App>, id: &str) -> Result<(), String> {
+    let gate = Arc::clone(state(app).ensuring.lock().entry(id.to_owned()).or_default());
+    let _held = gate.lock().await;
+    let fetched = prepare_playback(app, id).await.err();
+    fetch_analysis(app, id).await;
+    let left = {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            app.store
+                .get(&id)
+                .map(|live| stranded(&live.project))
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let missing = match left.len() {
+        0 => None,
+        1 => Some(format!(
+            "1 file isn't on this machine and not in the cloud ({}): open the project on the machine that made it so it uploads",
+            left.join(", ")
+        )),
+        count => Some(format!(
+            "{count} files aren't on this machine and not in the cloud ({}): open the project on the machine that made them so they upload",
+            left.join(", ")
+        )),
+    };
+    app.cloud_projects.set_missing(id, missing.clone());
+    if let Some(missing) = &missing {
+        diag::warn("cloud", &format!("{id}: {missing}"));
+    }
+    match (fetched, missing) {
+        (None, None) => Ok(()),
+        (None, Some(missing)) => Err(missing),
+        (Some(fetched), None) => Err(fetched),
+        (Some(fetched), Some(missing)) => Err(format!("{fetched}; {missing}")),
+    }
+}
+
+async fn prepare_playback(app: &Arc<App>, id: &str) -> Result<(), String> {
+    let mut problem = None;
+    for round in 0..4 {
+        let (replaced, errors) = prepare_round(app, id).await?;
+        if !errors.is_empty() {
+            let said = errors.join("; ");
+            diag::warn("cloud", &format!("{id}: {said}"));
+            problem = Some(format!(
+                "some of the project's files couldn't be fetched: {said}"
+            ));
+        }
+        if replaced == 0 || round == 3 {
+            break;
+        }
+    }
+    problem.map_or(Ok(()), Err)
+}
+
+struct Wanted {
+    media: String,
+    name: String,
+    source: String,
+    proxy: Option<String>,
+    image: bool,
+}
+
+/// One round: how many media were replaced meanwhile (looked at again), and what couldn't be fetched.
+async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>), String> {
+    let port = app.port();
+    let cache = app.store.cache_dir();
+    let live = {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        tokio::task::spawn_blocking(move || app.store.get(&id))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    .ok_or_else(|| "no such project".to_owned())?;
+    let mut wanted = Vec::new();
+    for media in &live.project.media {
+        let Some(cloud) = &media.cloud else {
+            continue;
+        };
+        let image = media.kind == MediaKind::Image;
+        if image && is_file(Path::new(&media.path)) {
+            continue;
+        }
+        if !image
+            && cloud
+                .proxy
+                .as_deref()
+                .is_some_and(|proxy| media.path == playback_path(proxy, port))
+        {
+            continue;
+        }
+        wanted.push(Wanted {
+            media: media.id.clone(),
+            name: media.name.clone(),
+            source: cloud.source.clone(),
+            proxy: cloud.proxy.clone(),
+            image,
+        });
+    }
+    if wanted.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let enabled = app.cloud.enabled();
+    let unknown: Vec<String> = wanted
+        .iter()
+        .filter(|one| one.proxy.is_none())
+        .map(|one| one.source.clone())
+        .collect();
+    let records = if enabled && !unknown.is_empty() {
+        list_records(app, &unknown).await.unwrap_or_else(|why| {
+            diag::warn("cloud", &format!("listing proxies: {why}"));
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    let mut errors = Vec::new();
+    let mut unready = Vec::new();
+    let mut found: Vec<(String, String, String, String)> = Vec::new();
+    let mut fetches = Vec::new();
+    for one in wanted {
+        let key = one
+            .proxy
+            .clone()
+            .or_else(|| ready_proxy(records.iter().find(|record| record.source == one.source)))
+            .filter(|key| valid_key(key));
+        let Some(key) = key else {
+            unready.push(one.name);
+            continue;
+        };
+        if one.image {
+            fetches.push((one, key));
+        } else if !enabled {
+            errors.push(format!(
+                "{key} isn't on this machine and Edit isn't signed in (the cloud needs it)"
+            ));
+        } else {
+            found.push((
+                one.media,
+                key.clone(),
+                playback_path(&key, port),
+                one.source,
+            ));
+        }
+    }
+    let cache_here = cache.as_path();
+    for batch in fetches.chunks(PARALLEL) {
+        let results = futures_util::future::join_all(batch.iter().map(|(one, key)| async move {
+            let local = local_path(cache_here, key);
+            if !enabled && !is_file(&local) {
+                return Err(format!(
+                    "{key} isn't on this machine and Edit isn't signed in (the cloud needs it)"
+                ));
+            }
+            fetch_key(app, key, &local).await?;
+            Ok((
+                one.media.clone(),
+                key.clone(),
+                local.to_string_lossy().into_owned(),
+                one.source.clone(),
+            ))
+        }))
+        .await;
+        for result in results {
+            match result {
+                Ok(done) => found.push(done),
+                Err(why) => errors.push(why),
+            }
+        }
+    }
+    if !unready.is_empty() {
+        errors.insert(
+            0,
+            format!(
+                "still uploading from another machine: {}",
+                unready.join(", ")
+            ),
+        );
+    }
+    let mut replaced = 0;
+    if !found.is_empty() {
+        let changes = found.iter().any(|(media, key, local, source)| {
+            live.project.media.iter().any(|one| {
+                one.id == *media
+                    && one
+                        .cloud
+                        .as_ref()
+                        .is_some_and(|cloud| cloud.source == *source)
+                    && (one.path != *local
+                        || one.cloud.as_ref().and_then(|cloud| cloud.proxy.as_deref())
+                            != Some(key.as_str()))
+            })
+        });
+        let saved = if changes {
+            let (worker, id, found_now) = (Arc::clone(app), id.to_owned(), found.clone());
+            let cache = cache.clone();
+            tokio::task::spawn_blocking(move || {
+                worker.store.update(&id, "cloud", move |project| {
+                    let mut replaced = 0;
+                    for (media_id, key, local, source) in &found_now {
+                        let Some(media) = project.media.iter_mut().find(|one| one.id == *media_id)
+                        else {
+                            continue;
+                        };
+                        let Some(cloud) = media.cloud.as_mut() else {
+                            continue;
+                        };
+                        if cloud.source != *source {
+                            replaced += 1;
+                            continue;
+                        }
+                        cloud.proxy = Some(key.clone());
+                        carry_analysis(&cache, &media.path, local);
+                        media.path.clone_from(local);
+                    }
+                    Ok(replaced)
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())??
+        } else {
+            (live.clone(), 0)
+        };
+        replaced = saved.1;
+        for (media_id, ..) in &found {
+            if let Some(media) = saved.0.project.media(media_id) {
+                app.media.ensure(&media.path, &probe_of(media), false);
+            }
+        }
+    }
+    Ok((replaced, errors))
+}
+
+/// Puts back the pictures a project shows whose copies here are gone (held at most 20 s).
+pub async fn restore_stills(app: &Arc<App>, project: &Project) {
+    let own = app.store.cache_dir().join("cloud");
+    let gone: Vec<(String, String, PathBuf)> = project
+        .media
+        .iter()
+        .filter(|media| media.kind == MediaKind::Image && Path::new(&media.path).starts_with(&own))
+        .filter(|media| !is_file(Path::new(&media.path)))
+        .filter_map(|media| {
+            let cloud = media.cloud.as_ref()?;
+            let key = cloud
+                .proxy
+                .clone()
+                .unwrap_or_else(|| cloud.original.clone());
+            valid_key(&key).then(|| (media.name.clone(), key, PathBuf::from(&media.path)))
+        })
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    let fetched = futures_util::future::join_all(gone.iter().map(|(name, key, path)| async move {
+        if let Err(why) = fetch_key(app, key, path).await {
+            diag::warn("cloud", &format!("{name}: {why}"));
+        }
+    }));
+    let _ = tokio::time::timeout(RESTORE_WAIT, fetched).await;
+}
+
+// ---------------------------------------------------------------------------
+// The backfill: everything else a cloud project uses, put in the cloud.
+
+/// Cloud projects whose footage isn't to go up (`<home>/cloud/no-footage.json`): old projects moved to the cloud only
+/// to be listed and archived, and archived ones.
+pub fn no_footage(home: &Path) -> HashSet<String> {
+    std::fs::read_to_string(home.join("cloud").join("no-footage.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+pub fn set_no_footage(home: &Path, id: &str, on: bool) {
+    let mut ids = no_footage(home);
+    if on {
+        ids.insert(id.to_owned());
+    } else {
+        ids.remove(id);
+    }
+    let mut sorted: Vec<String> = ids.into_iter().collect();
+    sorted.sort();
+    let written = std::fs::create_dir_all(home.join("cloud")).and_then(|()| {
+        write_atomic(
+            &home.join("cloud").join("no-footage.json"),
+            serde_json::to_string(&sorted)
+                .unwrap_or_default()
+                .as_bytes(),
+        )
+    });
+    if let Err(error) = written {
+        diag::warn("cloud", &format!("noting {id}'s footage: {error}"));
+    }
+}
+
+/// Starts a backfill of cloud project `id` in the background (one waiting per project is enough): called after every
+/// push and wherever Edit makes media itself. Nothing happens for a project only on this machine.
+pub fn backfill_soon(app: &Arc<App>, id: &str) {
+    if !cloud_project(app, id) || no_footage(app.store.home()).contains(id) {
+        return;
+    }
+    if !state(app).backfill_queued.lock().insert(id.to_owned()) {
+        return;
+    }
+    let (app, id) = (Arc::clone(app), id.to_owned());
+    tokio::spawn(async move {
+        let _slot = state(&app).backfill_slot.lock().await;
+        state(&app).backfill_queued.lock().remove(&id);
+        match backfill_now(&app, &id, false).await {
+            Ok(_) => {}
+            Err(Backfill::NotHeld(why)) => {
+                diag::info("cloud", &format!("backfill {id} waits: {why}"))
+            }
+            Err(Backfill::Failed(why)) => diag::warn("cloud", &format!("backfill {id}: {why}")),
+        }
+    });
+}
+
+enum Backfill {
+    /// Not this machine's to change now: it goes up when this machine edits it again.
+    NotHeld(String),
+    Failed(String),
+}
+
+impl From<String> for Backfill {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+/// `POST /api/projects/{id}/cloud/backfill`: a backfill now, failed files tried again; answers what it did.
+pub async fn backfill(app: &Arc<App>, id: &str) -> Result<Value, String> {
+    let here = {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        tokio::task::spawn_blocking(move || app.store.get(&id).is_some())
+            .await
+            .unwrap_or(false)
+    };
+    if !here {
+        return Err("no such project".to_owned());
+    }
+    if !app.cloud.enabled() {
+        return Err("cloud is off here (this build has no cloud token)".to_owned());
+    }
+    if !cloud_project(app, id) {
+        return Err("this project is only on this machine, not in the cloud: POST /api/projects/{id}/cloud/upload puts it there first".to_owned());
+    }
+    let _slot = state(app).backfill_slot.lock().await;
+    backfill_now(app, id, true)
+        .await
+        .map_err(|error| match error {
+            Backfill::NotHeld(why) | Backfill::Failed(why) => why,
+        })
+}
+
+struct Todo {
+    media: String,
+    path: String,
+    probe: Probe,
+    name: String,
+    render: Option<String>,
+}
+
+async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Value, Backfill> {
+    let live = {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        tokio::task::spawn_blocking(move || app.store.get(&id))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    .ok_or_else(|| "no such project".to_owned())?;
+    let at = now_ms();
+    state(app)
+        .backfill_failed
+        .lock()
+        .retain(|_, when| at.saturating_sub(*when) < RETRY_AFTER_MS);
+    let mut skipped: Vec<String> = Vec::new();
+    let mut todo = Vec::new();
+    for media in &live.project.media {
+        if media.cloud.is_some() || !is_file(Path::new(&media.path)) {
+            continue;
+        }
+        if !retry_failed && state(app).backfill_failed.lock().contains_key(&media.path) {
+            continue;
+        }
+        todo.push(Todo {
+            media: media.id.clone(),
+            path: media.path.clone(),
+            probe: probe_of(media),
+            name: media.name.clone(),
+            render: media
+                .effect
+                .clone()
+                .filter(|_| media.kind == MediaKind::Video),
+        });
+    }
+    let missing = stranded(&live.project);
+    if !todo.is_empty() {
+        if retry_failed {
+            let (projects, id) = (Arc::clone(&app.cloud_projects), id.to_owned());
+            tokio::task::spawn_blocking(move || projects.may_write_blocking(&id, false, false))
+                .await
+                .map_err(|error| error.to_string())??;
+        } else if let Some(why) = app.cloud_projects.background_refusal(id, true) {
+            return Err(Backfill::NotHeld(why));
+        }
+    }
+    let mut uploaded = Vec::new();
+    let mut failed = Vec::new();
+    for one in todo {
+        let path = PathBuf::from(&one.path);
+        let made = match &one.render {
+            Some(_) => upload_render(app, id, &path, &one.probe, &one.name).await,
+            None => upload_made(app, &path, &one.probe, &one.name).await,
+        };
+        let made = match made {
+            Ok(made) => made,
+            Err(why) => {
+                state(app)
+                    .backfill_failed
+                    .lock()
+                    .insert(one.path.clone(), at);
+                failed.push(
+                    json!({ "error": diag::scrub(&why), "media": one.media, "name": one.name }),
+                );
+                continue;
+            }
+        };
+        let mut saved = None;
+        let mut problem = None;
+        for tries in 1.. {
+            let (worker, id, media_id, path, made_now) = (
+                Arc::clone(app),
+                id.to_owned(),
+                one.media.clone(),
+                one.path.clone(),
+                made.clone(),
+            );
+            // As Edit's own work (store.ts `update` with `background`): a person's backfill may take the lock, the one
+            // after a push only goes while it's held here; either way the change is marked to go up with the next push.
+            let result = tokio::task::spawn_blocking(move || {
+                if retry_failed {
+                    worker.cloud_projects.may_write_blocking(&id, false, false)?;
+                } else if let Some(why) = worker.cloud_projects.background_refusal(&id, true) {
+                    return Err(format!("Edit's own work on {id} waits until someone works on it on this computer ({why})"));
+                }
+                let saved = worker.store.update(&id, "cloud", move |project| {
+                    let Some(media) = project
+                        .media
+                        .iter_mut()
+                        .find(|item| item.id == media_id && item.path == path && item.cloud.is_none())
+                    else {
+                        return Ok(false);
+                    };
+                    media.path = made_now.path;
+                    media.cloud = made_now.cloud;
+                    Ok(true)
+                })?;
+                if saved.1 {
+                    worker.cloud_projects.wrote(&id, retry_failed);
+                }
+                Ok(saved)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            match result {
+                Ok((_, changed)) => saved = Some(changed),
+                Err(why) if tries < 3 && why.contains("retry") => continue,
+                Err(why) => problem = Some(why),
+            }
+            break;
+        }
+        if let Some(problem) = problem {
+            failed.push(json!({ "error": problem, "media": one.media, "name": one.name }));
+            break;
+        }
+        if saved == Some(true) {
+            if made.path != one.path {
+                app.media
+                    .ensure(&made.path, &one.probe, one.render.is_some());
+            }
+            if let (Some(render), Some(cloud)) = (&one.render, &made.cloud) {
+                let cached =
+                    crate::effect_cloud::cache_path(&app.store.cache_dir(), &cloud.original);
+                if is_file(&cached) && made.path != one.path {
+                    let _ = std::fs::remove_file(&one.path);
+                }
+                crate::effect_cloud::in_use(app, id, render, &cloud.original).await;
+            }
+            uploaded.push(json!({ "media": one.media, "name": one.name }));
+        } else {
+            skipped.push(format!("{} (changed meanwhile)", one.name));
+        }
+    }
+    if !failed.is_empty() {
+        diag::info(
+            "cloud",
+            &format!(
+                "{id}: backfill put {} media in the cloud, {} failed",
+                uploaded.len(),
+                failed.len()
+            ),
+        );
+    }
+    let shared = share_analysis(app, id).await;
+    let mut answer = json!({
+        "analysis_shared": shared,
+        "failed": failed,
+        "missing": missing,
+        "skipped": skipped,
+        "uploaded": uploaded,
+    });
+    if retry_failed && !no_footage(app.store.home()).contains(id) {
+        if let Some(map) = answer.as_object_mut() {
+            map.insert("originals".to_owned(), check_originals(app, id).await);
+        }
+    }
+    Ok(answer)
+}
+
+/// Each original of project `id` with a copy here, asked of R2: `held` (R2 has it at its size), `going_up` (put up
+/// from here now), `differs` (another size at its key: kept here, never sent over it) or `unknown` (R2 didn't answer).
+async fn check_originals(app: &Arc<App>, id: &str) -> Value {
+    let mut held = Vec::new();
+    let mut going_up = Vec::new();
+    let mut differs = Vec::new();
+    let mut unknown = Vec::new();
+    let Some(live) = app.store.cached(id).or_else(|| app.store.get(id)) else {
+        return json!({ "held": held, "going_up": going_up, "differs": differs, "unknown": unknown });
+    };
+    let cache = app.store.cache_dir();
+    let now_up: HashSet<String> = state(app)
+        .uploads_now()
+        .into_iter()
+        .filter(|one| one.2)
+        .map(|one| one.1)
+        .collect();
+    let mut seen = HashSet::new();
+    for media in &live.project.media {
+        let Some(cloud) = &media.cloud else {
+            continue;
+        };
+        let key = &cloud.original;
+        if !valid_key(key) || now_up.contains(key) || !seen.insert(key.clone()) {
+            continue;
+        }
+        let at_key = local_path(&cache, key);
+        let path = if is_file(&at_key) {
+            Some(at_key)
+        } else {
+            local_original(&cache, key, false)
+        };
+        let Some(path) = path else {
+            continue;
+        };
+        if state(app).uploading_now(&path.to_string_lossy()) {
+            continue;
+        }
+        let size = size_of(&path);
+        if size == 0 {
+            continue;
+        }
+        match app.cloud.head(key).await {
+            Err(error) => {
+                unknown.push(media.name.clone());
+                diag::warn(
+                    "cloud",
+                    &format!("{id}: couldn't ask R2 about {key}: {}", error.message()),
+                );
+            }
+            Ok(Some(there)) if there.size == size => held.push(media.name.clone()),
+            Ok(Some(_)) => differs.push(media.name.clone()),
+            Ok(None) => {
+                going_up.push(media.name.clone());
+                upload_later(
+                    app,
+                    Upload {
+                        file: path.to_string_lossy().into_owned(),
+                        source: cloud.source.clone(),
+                        size,
+                        duration: media.duration,
+                        original_key: key.clone(),
+                        upload_original: true,
+                        proxy: None,
+                        local: None,
+                        remove_after: None,
+                        name: Some(media.name.clone()),
+                    },
+                );
+            }
+        }
+    }
+    json!({ "held": held, "going_up": going_up, "differs": differs, "unknown": unknown })
+}
+
+// ---------------------------------------------------------------------------
+// Analysis that costs money to redo, shared beside the media.
+
+/// `edit/analysis/drive/<id>[/<s>-<e>]/` or `edit/analysis/sha256/<hex>/`.
+pub fn analysis_prefix(source: &str) -> Option<String> {
+    let proxy = proxy_key(source)?;
+    let inner = proxy.strip_prefix("edit/proxies/")?.strip_suffix(".mp4")?;
+    Some(format!("edit/analysis/{inner}/"))
+}
+
+/// Whether `name` (relative to a media's cache folder) is shared analysis.
+pub fn is_analysis(name: &str) -> bool {
+    if ANALYSIS.contains(&name) {
+        return true;
+    }
+    let Some(file) = name.strip_prefix("watch/") else {
+        return false;
+    };
+    file.ends_with(".json")
+        && !file.starts_with('.')
+        && file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// The name a transcript is shared under: kept-only when it heard only its kept stretches.
+fn kept_or_whole(path: &Path) -> &'static str {
+    let heard = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|value| value.get("heard").is_some_and(Value::is_array));
+    if heard {
+        KEPT
+    } else {
+        WHOLE
+    }
+}
+
+/// The shared analysis in a media's cache folder: (name, file).
+fn analysis_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut files: Vec<(String, PathBuf)> = ANALYSIS
+        .iter()
+        .map(|name| (*name, dir.join(name)))
+        .filter(|(_, path)| is_file(path))
+        .map(|(name, path)| {
+            let shared = if name == WHOLE {
+                kept_or_whole(&path)
+            } else {
+                name
+            };
+            (shared.to_owned(), path)
+        })
+        .collect();
+    let mut watched: Vec<String> = std::fs::read_dir(dir.join("watch"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| format!("watch/{}", entry.file_name().to_string_lossy()))
+        .collect();
+    watched.sort();
+    for name in watched {
+        let path = dir.join(&name);
+        if is_analysis(&name) && is_file(&path) {
+            files.push((name, path));
+        }
+    }
+    files
+}
+
+fn stamp(path: &Path) -> String {
+    std::fs::metadata(path).map_or_else(
+        |_| "0-0".to_owned(),
+        |meta| format!("{}-{}", meta.len(), mtime_ms(&meta).floor() as u64),
+    )
+}
+
+/// The paid analysis in a media's cache folder and whether R2 holds each as it is here.
+pub fn analysis_held(dir: &Path) -> (usize, bool) {
+    let files = analysis_files(dir);
+    let shared = read_shared(dir);
+    let held = files
+        .iter()
+        .all(|(name, path)| shared.get(name).and_then(Value::as_str) == Some(stamp(path).as_str()));
+    (files.len(), held)
+}
+
+fn read_shared(dir: &Path) -> Map<String, Value> {
+    std::fs::read_to_string(dir.join(SHARED))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_shared(dir: &Path, shared: &Map<String, Value>) {
+    if let Ok(text) = serde_json::to_vec(shared) {
+        let _ = std::fs::write(dir.join(SHARED), text);
+    }
+}
+
+/// The media keys named in a keys file (`{"keys": [...]}`).
+fn keys_in(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("keys").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|key| key.as_str().map(str::to_owned))
+        .collect()
+}
+
+pub fn watch_keys(dir: &Path) -> Vec<String> {
+    keys_in(&dir.join(WATCH_KEYS))
+}
+
+/// Adds `keys` to a cache folder's `watch/keys.json` (written only when it changes).
+fn add_watch_keys(dir: &Path, keys: &[String]) {
+    let had = watch_keys(dir);
+    let mut all = had.clone();
+    for key in keys {
+        if !all.contains(key) {
+            all.push(key.clone());
+        }
+    }
+    if all.len() == had.len() {
+        return;
+    }
+    let written = std::fs::create_dir_all(dir.join("watch")).and_then(|()| {
+        std::fs::write(
+            dir.join(WATCH_KEYS),
+            serde_json::to_vec(&json!({ "keys": all })).unwrap_or_default(),
+        )
+    });
+    if let Err(error) = written {
+        diag::warn(
+            "cloud",
+            &format!("noting the watcher's keys in {}: {error}", dir.display()),
+        );
+    }
+}
+
+fn media_key(path: &str) -> String {
+    edit_engine::media::media_key(Path::new(path))
+}
+
+/// Carries the analysis made for the file at `from` to the cache folder of `to` (the proxy it's now edited from),
+/// unless `to` has its own already; `from`'s media key noted beside the watcher's answers. Nothing is removed.
+pub fn carry_analysis(cache: &Path, from: &str, to: &str) -> usize {
+    if from == to {
+        return 0;
+    }
+    let from_key = media_key(from);
+    let from_dir = cache.join(&from_key);
+    let to_dir = cache.join(media_key(to));
+    if from_dir == to_dir {
+        return 0;
+    }
+    let mut carried = 0;
+    let mut watched = false;
+    for (name, path) in analysis_files(&from_dir) {
+        if name == WATCH_KEYS {
+            continue;
+        }
+        let dest = to_dir.join(&name);
+        if name.starts_with("watch/") {
+            watched = true;
+        }
+        if dest.exists() {
+            continue;
+        }
+        let copied = dest
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::copy(&path, &dest).map(|_| ()));
+        match copied {
+            Ok(()) => carried += 1,
+            Err(error) => diag::warn(
+                "cloud",
+                &format!("carrying {name} to {to}'s cache: {error}"),
+            ),
+        }
+    }
+    if watched {
+        let mut keys = vec![from_key];
+        keys.extend(watch_keys(&from_dir));
+        add_watch_keys(&to_dir, &keys);
+    }
+    if carried > 0 {
+        diag::info(
+            "cloud",
+            &format!("{to}: carried {carried} analysis files over from {from}"),
+        );
+    }
+    carried
+}
+
+/// `id`'s cloud footage and sounds: (source, cache folder, media key).
+fn analysis_dirs(app: &App, project: &Project) -> Vec<(String, PathBuf, String)> {
+    let cache = app.store.cache_dir();
+    project
+        .media
+        .iter()
+        .filter(|media| matches!(media.kind, MediaKind::Video | MediaKind::Audio))
+        .filter_map(|media| {
+            let cloud = media.cloud.as_ref()?;
+            let key = media_key(&media.path);
+            Some((cloud.source.clone(), cache.join(&key), key))
+        })
+        .collect()
+}
+
+/// Uploads the analysis of `id`'s cloud media made here since it last went up; how many files went.
+pub async fn share_analysis(app: &Arc<App>, id: &str) -> usize {
+    let Some(live) = app.store.cached(id) else {
+        return 0;
+    };
+    let mut sent = 0;
+    for (source, dir, key) in analysis_dirs(app, &live.project) {
+        let Some(prefix) = analysis_prefix(&source) else {
+            continue;
+        };
+        let mut shared = read_shared(&dir);
+        let mut changed = false;
+        let mut files = analysis_files(&dir);
+        let asked_here = files
+            .iter()
+            .any(|(name, _)| name.starts_with("watch/") && name != WATCH_KEYS);
+        if asked_here && !watch_keys(&dir).contains(&key) {
+            add_watch_keys(&dir, std::slice::from_ref(&key));
+            if !files.iter().any(|(name, _)| name == WATCH_KEYS) {
+                files.push((WATCH_KEYS.to_owned(), dir.join(WATCH_KEYS)));
+            }
+        }
+        for (name, path) in files {
+            let now = stamp(&path);
+            if shared.get(&name).and_then(Value::as_str) == Some(now.as_str()) {
+                continue;
+            }
+            match app
+                .cloud
+                .upload_file(&path, &format!("{prefix}{name}"), None, None)
+                .await
+            {
+                Ok(()) => {
+                    shared.insert(name, Value::String(now));
+                    changed = true;
+                    sent += 1;
+                }
+                Err(error) => diag::warn(
+                    "cloud",
+                    &format!(
+                        "sharing {name} of {source}: {}",
+                        diag::scrub(error.message())
+                    ),
+                ),
+            }
+        }
+        if changed {
+            write_shared(&dir, &shared);
+        }
+    }
+    sent
+}
+
+/// Fetches the analysis other machines shared for `id`'s cloud media (what's here is kept), each source looked up at
+/// most every ten minutes.
+async fn fetch_analysis(app: &Arc<App>, id: &str) {
+    if !app.cloud.enabled() {
+        return;
+    }
+    let Some(live) = app.store.cached(id) else {
+        return;
+    };
+    let at = now_ms();
+    let dirs: Vec<(String, PathBuf, String)> = {
+        let mut checked = state(app).analysis_checked.lock();
+        analysis_dirs(app, &live.project)
+            .into_iter()
+            .filter(|(source, ..)| {
+                let due = checked
+                    .get(source)
+                    .is_none_or(|last| at.saturating_sub(*last) >= RETRY_AFTER_MS);
+                if due {
+                    checked.insert(source.clone(), at);
+                }
+                due
+            })
+            .collect()
+    };
+    if dirs.is_empty() {
+        return;
+    }
+    let never = AtomicBool::new(false);
+    app.blocks
+        .wait_for_viewer_rest(&never, Some(ANALYSIS_REST_MAX))
+        .await;
+    let mut fetched = 0;
+    for batch in dirs.chunks(PARALLEL) {
+        let counts = futures_util::future::join_all(
+            batch
+                .iter()
+                .map(|(source, dir, _)| fetch_analysis_of(app, source, dir)),
+        )
+        .await;
+        fetched += counts.into_iter().sum::<usize>();
+    }
+    if fetched > 0 {
+        diag::info(
+            "cloud",
+            &format!("{id}: {fetched} analysis files from the cloud"),
+        );
+    }
+}
+
+async fn fetch_analysis_of(app: &App, source: &str, dir: &Path) -> usize {
+    let Some(prefix) = analysis_prefix(source) else {
+        return 0;
+    };
+    let objects = match app.cloud.list(&prefix).await {
+        Ok(objects) => objects,
+        Err(error) => {
+            diag::warn(
+                "cloud",
+                &format!("listing {source}'s analysis: {}", error.message()),
+            );
+            return 0;
+        }
+    };
+    let shared = Mutex::new(read_shared(dir));
+    let one = |key: String| {
+        let shared = &shared;
+        let prefix = &prefix;
+        async move {
+            let name = key.strip_prefix(prefix.as_str())?.to_owned();
+            if name == WHOLE || name == KEPT || !is_analysis(&name) {
+                return None;
+            }
+            let local = dir.join(&name);
+            let merge = name == WATCH_KEYS && local.exists();
+            if local.exists() && !merge {
+                return None;
+            }
+            if let Some(parent) = local.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let target = if merge {
+                dir.join(format!(
+                    "watch/.keys-{}-{}.json",
+                    std::process::id(),
+                    next_file_id()
+                ))
+            } else {
+                local.clone()
+            };
+            let result = app.cloud.download(&key, &target, None).await;
+            let done = match result {
+                Ok(()) => {
+                    if merge {
+                        add_watch_keys(dir, &keys_in(&target));
+                    } else {
+                        shared.lock().insert(name, Value::String(stamp(&local)));
+                    }
+                    Some(())
+                }
+                Err(error) => {
+                    diag::warn(
+                        "cloud",
+                        &format!("fetching {key}: {}", diag::scrub(error.message())),
+                    );
+                    None
+                }
+            };
+            if merge {
+                let _ = std::fs::remove_file(&target);
+            }
+            done
+        }
+    };
+    let keys: Vec<String> = objects.iter().map(|object| object.key.clone()).collect();
+    let mut fetched = 0;
+    for batch in keys.chunks(ANALYSIS_AT_ONCE) {
+        fetched += futures_util::future::join_all(batch.iter().cloned().map(one))
+            .await
+            .into_iter()
+            .flatten()
+            .count();
+    }
+    let words = dir.join(WHOLE);
+    let offered = |name: &str| keys.iter().any(|key| *key == format!("{prefix}{name}"));
+    if !words.exists() && (offered(WHOLE) || offered(KEPT)) {
+        if let Some((best, name)) = shared_words(app, &prefix, dir).await {
+            let written =
+                std::fs::create_dir_all(dir).and_then(|()| write_atomic(&words, best.as_bytes()));
+            if written.is_ok() {
+                shared
+                    .lock()
+                    .insert(name.to_owned(), Value::String(stamp(&words)));
+                fetched += 1;
+            }
+        }
+    }
+    if fetched > 0 {
+        write_shared(dir, &shared.lock());
+    }
+    fetched
+}
+
+/// The best shared transcript under `prefix` (shared_words.ts `read`): the whole one when Scribe heard it all, else
+/// whichever heard more; its text and the name it's shared under.
+async fn shared_words(app: &App, prefix: &str, scratch: &Path) -> Option<(String, &'static str)> {
+    async fn one(app: &App, key: String, scratch: &Path) -> Option<(String, Value)> {
+        if !app.cloud.has(&key).await.ok()? {
+            return None;
+        }
+        std::fs::create_dir_all(scratch).ok()?;
+        let copy = scratch.join(format!(
+            ".shared-{}-{}.json",
+            std::process::id(),
+            next_file_id()
+        ));
+        let fetched = app.cloud.download(&key, &copy, None).await;
+        let text = fetched
+            .ok()
+            .and_then(|()| std::fs::read_to_string(&copy).ok());
+        let _ = std::fs::remove_file(&copy);
+        let _ = std::fs::remove_file(crate::cloud::partial_path(&copy));
+        let text = text?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        (value.get("model").is_some_and(Value::is_string)
+            && value.get("words").is_some_and(Value::is_array))
+        .then_some((text, value))
+    }
+    let heard = |value: &Value| -> f64 {
+        value
+            .get("heard")
+            .and_then(Value::as_array)
+            .map_or(f64::INFINITY, |stretches| {
+                stretches
+                    .iter()
+                    .filter_map(|pair| Some(pair.get(1)?.as_f64()? - pair.get(0)?.as_f64()?))
+                    .sum()
+            })
+    };
+    let whole = one(app, format!("{prefix}{WHOLE}"), scratch).await;
+    if let Some((text, value)) = &whole {
+        let scribe = value
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(|model| model.starts_with("scribe"));
+        if value.get("heard").is_none() && scribe {
+            return Some((text.clone(), WHOLE));
+        }
+    }
+    let kept = one(app, format!("{prefix}{KEPT}"), scratch).await;
+    let name_of = |value: &Value| {
+        if value.get("heard").is_some_and(Value::is_array) {
+            KEPT
+        } else {
+            WHOLE
+        }
+    };
+    match (whole, kept) {
+        (None, None) => None,
+        (Some((text, value)), None) | (None, Some((text, value))) => {
+            let name = name_of(&value);
+            Some((text, name))
+        }
+        (Some(whole), Some(kept)) => {
+            let best = if heard(&kept.1) >= heard(&whole.1) {
+                kept
+            } else {
+                whole
+            };
+            let name = name_of(&best.1);
+            Some((best.0, name))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Archived projects, and footage fetched again.
+
+fn kept_on_archive(name: &str) -> bool {
+    ANALYSIS.contains(&name) || name == WATCH_KEYS || KEPT_ON_ARCHIVE.contains(&name)
+}
+
+/// Frees an archived project's footage and previews here (blocking): what no project still in use has, under Edit's
+/// own folders; its paid analysis kept. Bytes freed.
+pub fn archive_here(app: &App, id: &str, archived: &HashSet<String>) -> u64 {
+    let Some(live) = app.store.get(id) else {
+        return 0;
+    };
+    let home = app.store.home().to_path_buf();
+    let ours: Vec<String> = [
+        app.store.cache_dir(),
+        home.join("media"),
+        home.join("uploads"),
+    ]
+    .iter()
+    .map(|dir| format!("{}/", dir.display()))
+    .collect();
+    let mut elsewhere = HashSet::new();
+    for summary in app.store.list() {
+        if summary.id == id || archived.contains(&summary.id) {
+            continue;
+        }
+        if let Some(other) = app.store.get(&summary.id) {
+            elsewhere.extend(other.project.media.iter().map(|media| media.path.clone()));
+        }
+    }
+    let mut freed = 0;
+    let mut remove = |path: &Path| {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        let removed = if meta.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        if removed.is_ok() && !meta.is_dir() {
+            freed += meta.len();
+        }
+    };
+    for media in &live.project.media {
+        if media.kind == MediaKind::Image
+            || elsewhere.contains(&media.path)
+            || !ours.iter().any(|dir| media.path.starts_with(dir.as_str()))
+        {
+            continue;
+        }
+        let dir = app.media.media_dir(&media.path);
+        remove(Path::new(&media.path));
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            if !kept_on_archive(&name) {
+                remove(&dir.join(name));
+            }
+        }
+    }
+    set_no_footage(&home, id, true);
+    diag::info(
+        "cloud",
+        &format!("{id}: archived here, {} MB freed", freed / 1_000_000),
+    );
+    freed
+}
+
+/// Where a source can be fetched again from: a Drive file's id, a YouTube video or a post; `None` for a disk's file.
+pub fn file_of_source(base: &str) -> Option<String> {
+    if let Some(id) = base.strip_prefix("drive:") {
+        return drive_id_ok(id).then(|| id.to_owned());
+    }
+    let ok = base.strip_prefix("youtube:").is_some_and(youtube_id_ok)
+        || base.strip_prefix("post:").is_some_and(post_id_ok);
+    ok.then(|| base.to_owned())
+}
+
+/// What fetching footage again from Drive, YouTube or a post says on this build.
+pub const NOT_FETCHED_AGAIN: &str =
+    "Fetching footage again from Drive, YouTube or a post isn't in this build of Edit yet.";
+
+/// Brings an archived project's footage back here: what the cloud still has needs nothing (it streams); a disk's file
+/// the cloud lost can't come back (named, returned); footage from Drive, YouTube or a post waits for the build that
+/// fetches it again (refused, so the archive's mark stays).
+pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, String> {
+    let live = {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        tokio::task::spawn_blocking(move || app.store.get(&id))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    .ok_or_else(|| "no such project".to_owned())?;
+    let away: Vec<&Media> = live
+        .project
+        .media
+        .iter()
+        .filter(|media| media.cloud.is_some() && !is_file(Path::new(&media.path)))
+        .collect();
+    let sources: Vec<String> = away
+        .iter()
+        .filter_map(|media| media.cloud.as_ref().map(|cloud| cloud.source.clone()))
+        .collect();
+    let records = if sources.is_empty() {
+        Vec::new()
+    } else {
+        list_records(app, &sources).await?
+    };
+    let mut lost = Vec::new();
+    let mut waiting = Vec::new();
+    for media in away {
+        let Some(cloud) = &media.cloud else {
+            continue;
+        };
+        if ready_proxy(records.iter().find(|record| record.source == cloud.source)).is_some() {
+            continue;
+        }
+        let base = cloud.source.split('#').next().unwrap_or_default();
+        if file_of_source(base).is_some() {
+            waiting.push(media.name.clone());
+        } else {
+            lost.push(media.name.clone());
+        }
+    }
+    if !waiting.is_empty() {
+        return Err(format!("{} ({})", NOT_FETCHED_AGAIN, waiting.join(", ")));
+    }
+    set_no_footage(app.store.home(), id, false);
+    Ok(lost)
+}
+
+/// A project's footage by the source it came from (an excerpt's whole recording): what a footage sweep cleared.
+pub fn footage_by_source(project: &Project) -> BTreeMap<String, Vec<Media>> {
+    let mut out: BTreeMap<String, Vec<Media>> = BTreeMap::new();
+    for media in &project.media {
+        let Some(cloud) = &media.cloud else {
+            continue;
+        };
+        if cloud.proxy.is_none() || cloud.proxy.as_deref() == Some(cloud.original.as_str()) {
+            continue;
+        }
+        if media.library.is_some()
+            || media.effect.is_some()
+            || !matches!(media.kind, MediaKind::Video | MediaKind::Audio)
+        {
+            continue;
+        }
+        let base = cloud
+            .source
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        out.entry(base).or_default().push(media.clone());
+    }
+    out
+}
+
+/// The footage that can't be fetched again as it was (asked before bringing it back): `{source, name, why}` each.
+pub async fn unfetchable(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
+    let project = app
+        .store
+        .get(id)
+        .map(|live| live.project)
+        .ok_or_else(|| "no such project".to_owned())?;
+    let groups = footage_by_source(&project);
+    let mut sources: Vec<String> = groups
+        .values()
+        .flatten()
+        .filter_map(|media| media.cloud.as_ref().map(|cloud| cloud.source.clone()))
+        .collect();
+    sources.extend(groups.keys().cloned());
+    let records: HashMap<String, Record> = if sources.is_empty() {
+        HashMap::new()
+    } else {
+        list_records(app, &sources)
+            .await?
+            .into_iter()
+            .map(|record| (record.source.clone(), record))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (base, media) in &groups {
+        let ready = media.iter().all(|one| {
+            one.cloud
+                .as_ref()
+                .is_some_and(|cloud| ready_original(records.get(&cloud.source)).is_some())
+        });
+        if ready || file_of_source(base).is_some() {
+            continue;
+        }
+        let name = records
+            .get(base)
+            .map(|record| record.name.clone())
+            .or_else(|| media.first().map(|one| one.name.clone()))
+            .unwrap_or_default();
+        let why = if base.starts_with("sha256:") {
+            "It came from someone's disk, so it can't be downloaded again."
+        } else {
+            "Edit doesn't know where it came from."
+        };
+        out.push(json!({ "source": base, "name": name, "why": why }));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+    use super::*;
+
+    #[test]
+    fn keys() {
+        assert_eq!(
+            proxy_key("drive:abc_D-1").as_deref(),
+            Some("edit/proxies/drive/abc_D-1.mp4")
+        );
+        assert_eq!(
+            proxy_key("drive:abc#1000-2000").as_deref(),
+            Some("edit/proxies/drive/abc/1000-2000.mp4")
+        );
+        assert_eq!(proxy_key("youtube:short"), None);
+        assert_eq!(
+            proxy_key("youtube:dQw4w9WgXcQ").as_deref(),
+            Some("edit/proxies/youtube/dQw4w9WgXcQ.mp4")
+        );
+        let hex = "a".repeat(64);
+        assert_eq!(
+            proxy_key(&format!("sha256:{hex}")),
+            Some(format!("edit/proxies/sha256/{hex}.mp4"))
+        );
+        assert_eq!(
+            analysis_prefix(&format!("sha256:{hex}")),
+            Some(format!("edit/analysis/sha256/{hex}/"))
+        );
+        assert_eq!(proxy_key("file:/x"), None);
+        assert_eq!(segment("a/b\\c:d.mp4"), "a_b_c_d.mp4");
+        assert_eq!(segment("  .hidden.mov "), "hidden.mov");
+        let long = format!("{}.mp4", "x".repeat(200));
+        assert_eq!(segment(&long), format!("{}.mp4", "x".repeat(110)));
+        assert_eq!(extension_of("A.MOV"), "mov");
+        assert_eq!(extension_of("noext"), "mp4");
+        assert_eq!(
+            playback_path("edit/proxies/sha256/x y.mp4", 7700),
+            "http://127.0.0.1:7700/api/cloud/preview?key=edit%2Fproxies%2Fsha256%2Fx%20y.mp4"
+        );
+        assert!(previewable("edit/proxies/drive/a.mp4"));
+        assert!(previewable("edit/exports/p1-1/effect-zoom.mp4"));
+        assert!(!previewable("edit/exports/p1-1/final.mp4"));
+        assert!(!previewable("edit/exports/playback/effect-a.mp4"));
+        assert!(!previewable("edit/reviews/p1/1.mp4"));
+        assert!(is_analysis("watch/abc.json"));
+        assert!(!is_analysis("watch/.x.json"));
+        assert!(is_analysis("faces-v1.json"));
+        assert_eq!(read_range("bytes=5-"), Some((5, None)));
+        assert_eq!(read_range("bytes=5-9"), Some((5, Some(9))));
+        assert_eq!(read_range("bytes=-9"), None);
+        assert_eq!(file_of_source("drive:abc").as_deref(), Some("abc"));
+        assert_eq!(file_of_source(&format!("sha256:{hex}")), None);
+    }
+
+    #[test]
+    fn records_read_as_serde_reads_them() {
+        let record: Record = serde_json::from_value(json!({
+            "source": "sha256:x", "originalKey": "edit/originals/sha256/x/a.mp4", "originalReady": true,
+            "proxyKey": null, "size": 12
+        }))
+        .unwrap();
+        assert_eq!(record.bytes(), 12);
+        assert_eq!(ready_proxy(Some(&record)), None);
+        assert_eq!(
+            ready_original(Some(&record)).as_deref(),
+            Some("edit/originals/sha256/x/a.mp4")
+        );
+        let refused = serde_json::from_value::<Record>(json!({ "size": null })).unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains("invalid type: null, expected f64"));
+    }
+
+    #[test]
+    fn local_originals_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let file = dir.path().join("a.mp4");
+        std::fs::write(&file, b"footage").unwrap();
+        remember_local_original(&cache, "edit/originals/sha256/x/a.mp4", &file);
+        assert_eq!(
+            local_original(&cache, "edit/originals/sha256/x/a.mp4", true).as_deref(),
+            Some(file.as_path())
+        );
+        std::fs::write(&file, b"changed footage").unwrap();
+        assert_eq!(
+            local_original(&cache, "edit/originals/sha256/x/a.mp4", false),
+            None
+        );
+        let text = std::fs::read_to_string(cache.join("cloud/local-originals.json")).unwrap();
+        assert!(text.starts_with("{\n \"edit/originals"));
+    }
+}

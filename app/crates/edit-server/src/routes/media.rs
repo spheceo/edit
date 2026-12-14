@@ -394,10 +394,20 @@ async fn media_file(
     }
     // Cloud playback always reads R2, even while an obsolete local preview exists.
     if stream_key(media.cloud.as_ref(), &kind).is_some() {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "cloud previews need Edit's cloud connection",
-        ));
+        return crate::cloud_media::stream_from_cloud(
+            &app,
+            &method,
+            &headers,
+            media.cloud.as_ref(),
+            &kind,
+        )
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cloud previews need Edit's cloud connection",
+            )
+        });
     }
     let (file, lasting) = {
         let (app, media, kind) = (Arc::clone(&app), media.clone(), kind.clone());

@@ -28,6 +28,8 @@ tower-http = { version = "0.6", features = ["compression-gzip", "compression-br"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 parking_lot = "0.12"
 sha2 = "0.10"
+# Slice 5a: cloud blocks keep the Bun server's folder names (sha1 of the key).
+sha1 = "0.10"
 getrandom = "0.3"
 libc = "0.2"
 regex = "1"

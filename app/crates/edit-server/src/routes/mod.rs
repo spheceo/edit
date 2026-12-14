@@ -5,6 +5,7 @@
 pub mod accounts;
 pub mod channels;
 pub mod clean;
+pub mod cloud;
 pub mod effects;
 pub mod exports;
 pub mod host;
@@ -47,6 +48,7 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(media::routes())
         .merge(clean::routes())
         .merge(effects::routes())
+        .merge(cloud::routes())
 }
 
 /// Runs file and CPU work off the async workers; a panic in it answers 500.

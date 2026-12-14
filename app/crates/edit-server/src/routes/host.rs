@@ -139,7 +139,9 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Api
         .and_then(|query| query_param(query, "machines"))
         .as_deref()
         == Some("1");
-    let rows = blocking(move || {
+    let worker = Arc::clone(&app);
+    let mut rows = blocking(move || {
+        let app = worker;
         app.store
             .visible()
             .into_iter()
@@ -164,6 +166,77 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Api
             .collect::<Vec<Value>>()
     })
     .await?;
+    // The cloud's projects (Slice 5a): each one's lock and whether it's here, those only there too.
+    if app.cloud_projects.on() {
+        let listed = crate::cloud_projects::list(&app).await;
+        for item in listed
+            .get("projects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let at = rows
+                .iter()
+                .position(|row| row.get("id").and_then(Value::as_str) == Some(id));
+            let local = at.and_then(|at| rows.get(at)).cloned();
+            let field = |name: &str| {
+                local
+                    .as_ref()
+                    .and_then(|row| row.get(name))
+                    .filter(|value| !value.is_null())
+                    .cloned()
+            };
+            let channel = field("channel").or_else(|| {
+                item.get("summary")
+                    .and_then(|summary| summary.get("channel"))
+                    .filter(|value| value.is_string())
+                    .cloned()
+            });
+            let updated = item.get("updated_ms").and_then(Value::as_u64).unwrap_or(0);
+            let modified = local
+                .as_ref()
+                .and_then(|row| row.get("modified_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .max(updated);
+            let edited_on = if item.get("updated_here") == Some(&Value::Bool(true)) {
+                json!("here")
+            } else {
+                item.get("updated_by")
+                    .filter(|by| by.as_str().is_some_and(|by| !by.is_empty()))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            let mut row = json!({
+                "id": id,
+                "short": short_id(id),
+                "name": field("name").or_else(|| item.get("name").filter(|name| name.is_string()).cloned()).unwrap_or_else(|| json!(id)),
+                "channel": channel,
+                "cloud": true,
+                "here": local.is_some(),
+                "locked_by": item.get("holder").cloned().unwrap_or(Value::Null),
+                "modified_ms": if modified == 0 { Value::Null } else { json!(modified) },
+                "edited_on": edited_on,
+            });
+            if let (Some(source), Some(row)) = (field("script_source"), row.as_object_mut()) {
+                row.insert("script_source".to_owned(), source);
+            }
+            if let (true, Some(row)) = (machines, row.as_object_mut()) {
+                row.insert("machines".to_owned(), json!([]));
+            }
+            match at.and_then(|at| rows.get_mut(at)) {
+                Some(slot) => *slot = row,
+                None => rows.push(row),
+            }
+        }
+        rows.sort_by_key(|row| {
+            std::cmp::Reverse(row.get("modified_ms").and_then(Value::as_u64).unwrap_or(0))
+        });
+    }
     Ok(Json(json!({ "projects": rows })).into_response())
 }
 

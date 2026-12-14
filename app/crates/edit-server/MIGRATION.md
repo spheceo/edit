@@ -172,7 +172,7 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
 - **Prepare/convert.** Skips the local Writer script read (asks the cloud's `writer:getScript`), the cloud lock (`mayWrite`, S5) and opening the agent's new conversation (S6b).
 - **Map tiles.** `map_tiles::forward_tiles` is ready; mounting `/api/maps/tiles/*` is S6c's.
 
-### S5 — Cloud sync and collaboration (needs S3, S4)
+### S5 — Cloud sync and collaboration (S5a done: cloud projects/media, loopback reader, 2 MiB block cache, archive/footage, sidecar sync; S5b next: team feed, reviews, Drive, reports/update, tunnel)
 
 - **Projects:** `cloud_projects.ts`.
   - 2-minute lock lease renewed every 15 s; push/pull loop; takeover, backfill and release.

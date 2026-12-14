@@ -1,0 +1,207 @@
+//! Edit's server in Rust: one multi-threaded binary with the project model
+//! (edit-core) and the engine (edit-engine) in-process, replacing the Bun
+//! server (apps/server) slice by slice, behind the same HTTP and JSON
+//! contracts, on the same home folder and files. MIGRATION.md says what has
+//! come over and what's next.
+//!
+//! `serve` starts a server on a Tokio runtime the caller owns (the window,
+//! tests); `run` is the `edit-server serve` command: its own runtime, until
+//! it's told to stop.
+
+pub mod changes;
+pub mod config;
+pub mod diag;
+pub mod events;
+pub mod exports;
+pub mod files;
+pub mod http;
+pub mod jobs;
+pub mod patch;
+pub mod render;
+pub mod routes;
+pub mod store;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::RwLock;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+pub use config::Config;
+
+/// How long a stop waits for requests in flight before it lets go of them.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// Everything a request can reach.
+pub struct App {
+    pub store: store::Store,
+    pub jobs: jobs::Jobs,
+    pub feed: events::Feed,
+    pub exports: exports::Exports,
+    pub frames: render::Frames,
+    /// This computer's name, as teammates see it.
+    pub machine: String,
+    pub allowed_hosts: RwLock<Vec<String>>,
+    /// The home's token internal routes want (`None`: not asked, as in tests that say so).
+    pub api_token: Option<String>,
+    /// The web UI's built files.
+    pub web: PathBuf,
+    pub started: Instant,
+    port: AtomicU16,
+}
+
+impl App {
+    /// The app on `config`'s home: its store opened, the engine pointed at its cache and tools.
+    pub fn open(config: &Config) -> std::io::Result<Arc<Self>> {
+        let store = store::Store::open(&config.home)?;
+        let home = store.home().to_path_buf();
+        diag::open(&home);
+        // Process-wide in the engine: the first server in a process sets them.
+        edit_engine::util::use_tools(config::tool("ffmpeg"), config::tool("ffprobe"));
+        edit_engine::util::use_cache_dir(store.cache_dir());
+        edit_engine::log::use_sink(Box::new(diag::EngineSink));
+        let machine = config::machine_name().unwrap_or_else(|| "this computer".to_owned());
+        let allowed = config::allowed_hosts(config.host.as_deref(), Some(&machine));
+        Ok(Arc::new(Self {
+            jobs: jobs::Jobs::new(&home),
+            feed: events::Feed::default(),
+            exports: exports::Exports::default(),
+            frames: render::Frames::new(store.cache_dir()),
+            api_token: config.token.then(|| config::api_token(&home)),
+            web: config.web_dir(),
+            started: Instant::now(),
+            port: AtomicU16::new(config.port),
+            allowed_hosts: RwLock::new(allowed),
+            machine,
+            store,
+        }))
+    }
+
+    /// The port it answers on.
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
+    }
+}
+
+/// A running server.
+pub struct Server {
+    pub addr: SocketAddr,
+    pub app: Arc<App>,
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl Server {
+    /// Stops taking requests, lets those in flight finish (a few seconds at most), and stops the work it started.
+    pub async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let task = &mut self.task;
+        if tokio::time::timeout(STOP_WAIT, &mut *task).await.is_err() {
+            // Streams that never end (a page's socket, `edit events --follow`): let go of them.
+            task.abort();
+        }
+        self.app.exports.stop_all();
+        self.app.frames.stop();
+        if self.app.api_token.is_some() {
+            config::mark_quit(self.app.store.home());
+        }
+    }
+
+    /// Runs until the listener fails or the server is stopped.
+    pub async fn wait(mut self) -> std::io::Result<()> {
+        match (&mut self.task).await {
+            Ok(result) => result,
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    }
+}
+
+/// Starts a server for `config` on the caller's Tokio runtime.
+pub async fn serve(config: Config) -> std::io::Result<Server> {
+    let app = App::open(&config)?;
+    let host = config
+        .host
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let listener = tokio::net::TcpListener::bind((host.as_str(), config.port)).await?;
+    let addr = listener.local_addr()?;
+    app.port.store(addr.port(), Ordering::Relaxed);
+    if let Some(token) = app.api_token.as_deref() {
+        config::mark_running(app.store.home(), addr.port(), token);
+    }
+    diag::info(
+        "edit",
+        &format!(
+            "{} answering on http://{addr} for {}",
+            config::BUILD,
+            app.store.home().display()
+        ),
+    );
+    let router = http::router(Arc::clone(&app));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    Ok(Server {
+        addr,
+        app,
+        stop: Some(stop),
+        task,
+    })
+}
+
+/// `edit-server serve`: its own runtime, until Ctrl-C or SIGTERM.
+pub fn run(config: Config) -> std::io::Result<()> {
+    let _held = config::hold_lock(&{
+        std::fs::create_dir_all(&config.home)?;
+        config.home.clone()
+    })
+    .ok_or_else(|| {
+        std::io::Error::other(format!(
+            "another Edit server is running on {}",
+            config.home.display()
+        ))
+    })?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let server = serve(config).await?;
+        quit_signal().await;
+        diag::info("edit", "stopping");
+        server.stop().await;
+        Ok(())
+    })
+}
+
+async fn quit_signal() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(term) => term,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

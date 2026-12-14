@@ -201,13 +201,18 @@ fn run(
                 });
             }
             let stays_inside = local.clone();
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(local.clone()))
-                .title("Edit")
+            let window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(local.clone()))
+                    .title("Edit");
+            // macOS only (Tauri has neither elsewhere; Linux keeps its own title bar).
+            #[cfg(target_os = "macos")]
+            let window = window
                 // The page shows its own title; the bar keeps just the traffic lights.
                 .hidden_title(true)
                 // A see-through bar over the window's colour: black, as Home is
                 // (Sphe, Nov 3: the bar "needs to be black like the background").
-                .title_bar_style(tauri::TitleBarStyle::Transparent)
+                .title_bar_style(tauri::TitleBarStyle::Transparent);
+            window
                 .background_color(tauri::webview::Color(0, 0, 0, 255))
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(960.0, 600.0)

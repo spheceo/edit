@@ -1,0 +1,941 @@
+//! Projects on disk plus the live revision every client and agent edits
+//! against (apps/server/src/store.ts), with `edit_core` in-process: a save is
+//! read, validated and written as the `Project` it is, never handed across a
+//! JSON bridge.
+//!
+//! Files, shared with the Bun server so either can run on the same home:
+//! - `projects/<id>.json`: the project, compact JSON as serde writes it.
+//! - `projects/revs/<id>.json`: `{rev, hash}`, the revision that file is, so
+//!   a page or agent plan from before a restart still matches what it read.
+//!   A file that changed without its revision gets the next one. (The hash is
+//!   this server's own; a file last written by the other server is one
+//!   revision on when it's first read here, which only means a reload.)
+//! - `projects/history/<id>/<ms>.json`: the file before a save, at most every
+//!   10 minutes, the last 30 kept.
+//! - `projects/deleted/<id>-<ms>.json`: a deleted project (and its chats),
+//!   kept so a deletion can be undone by hand.
+//! - `projects/changes/<id>.jsonl`: every change and the patch that undoes it
+//!   (`changes.rs`).
+//!
+//! Every write of a project holds that project's write lock from reading the
+//! revision it's based on to swapping in the new one, so a save can't land
+//! between another's read and write; different projects save in parallel.
+//! Callers run these on a blocking thread (`App::blocking`): they read and
+//! write files.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use edit_core::{ClipContent, Creator, DriveFile, MediaKind, Project, Settings, Style};
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::changes::Changes;
+use crate::events::{Event, Events, ProjectChange};
+use crate::files::{is_file, next_file_id, now_ms, write_atomic};
+
+/// How often a project's previous version is kept, and how many are kept.
+const HISTORY_EVERY_MS: u64 = 10 * 60 * 1000;
+const HISTORY_KEEP: usize = 30;
+/// The revision a project new to this machine starts at.
+const FIRST_REV: u64 = 1;
+/// How a subtitle's clip name starts ("Subtitle · <who>").
+const SUBTITLE_NAME: &str = "Subtitle · ";
+
+/// A saved revision. Cheap to clone: the project and its text are shared.
+#[derive(Clone)]
+pub struct Live {
+    pub rev: u64,
+    pub project: Arc<Project>,
+    /// The project as saved (compact JSON), answered as it is.
+    pub json: Arc<str>,
+}
+
+/// Why a write didn't happen (store.ts `UpdateError`); callers word it.
+#[derive(Debug)]
+pub enum UpdateError {
+    NotFound(String),
+    /// The current revision isn't the one the change was made from.
+    Conflict(String, Box<LiveRef>),
+    Invalid(String),
+    Refused(String),
+}
+
+/// The current revision, for a conflict's answer.
+#[derive(Debug)]
+pub struct LiveRef {
+    pub rev: u64,
+    pub json: Arc<str>,
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(why)
+            | Self::Conflict(why, _)
+            | Self::Invalid(why)
+            | Self::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
+/// A project's summary for Home (store.ts `summaryOf`), field for field.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub style: Style,
+    pub modified_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration_frames: i64,
+    pub clips: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub subtitles: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub footage_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<Creator>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dev: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shown: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_used: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<usize>,
+}
+
+/// A project file's summary, kept by the file's size and modified time.
+struct Cached {
+    stamp: (u64, u128),
+    summary: ProjectSummary,
+}
+
+/// What reading a project's file found.
+enum Read {
+    Missing,
+    Problem(String),
+    Found { project: Box<Project>, text: String },
+}
+
+pub struct Store {
+    home: PathBuf,
+    projects: Mutex<HashMap<String, Live>>,
+    /// Each project's write lock (held from the revision read to the swap).
+    writing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    summaries: Mutex<HashMap<String, Cached>>,
+    /// The project the UI opened last; agent tools default to it.
+    active: Mutex<Option<String>>,
+    pub events: Events,
+    pub changes: Changes,
+}
+
+impl Store {
+    /// The store of `home` (made if it isn't there), its path made canonical.
+    pub fn open(home: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(home.join("projects"))?;
+        let home = std::fs::canonicalize(home)?;
+        // A cache that can't be made isn't a server that can't start.
+        if let Err(error) = std::fs::create_dir_all(home.join("cache")) {
+            crate::diag::warn("store", &format!("the cache folder: {error}"));
+        }
+        Ok(Self {
+            changes: Changes::new(&home),
+            home,
+            projects: Mutex::new(HashMap::new()),
+            writing: Mutex::new(HashMap::new()),
+            summaries: Mutex::new(HashMap::new()),
+            active: Mutex::new(None),
+            events: Events::default(),
+        })
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.home.join("cache")
+    }
+
+    /// Where media made for a project is kept (uploads, renders).
+    pub fn uploads_dir(&self, project: &str) -> PathBuf {
+        self.home.join("media").join(project)
+    }
+
+    fn path(&self, id: &str) -> PathBuf {
+        self.home.join("projects").join(format!("{id}.json"))
+    }
+
+    fn rev_path(&self, id: &str) -> PathBuf {
+        self.home
+            .join("projects")
+            .join("revs")
+            .join(format!("{id}.json"))
+    }
+
+    /// The project's agent chat, kept beside it.
+    pub fn chat_path(&self, id: &str) -> PathBuf {
+        self.home.join("projects").join(format!("{id}.chat.json"))
+    }
+
+    fn lock_for(&self, id: &str) -> Arc<Mutex<()>> {
+        Arc::clone(
+            self.writing
+                .lock()
+                .entry(id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// The project as saved now, loaded from its file the first time.
+    pub fn get(&self, id: &str) -> Option<Live> {
+        if !valid_id(id) {
+            return None;
+        }
+        if let Some(live) = self.projects.lock().get(id) {
+            return Some(live.clone());
+        }
+        let lock = self.lock_for(id);
+        let _held = lock.lock();
+        self.load_locked(id).ok().flatten()
+    }
+
+    /// The project (`Ok(Some)`), none (`Ok(None)`), or what's wrong with its
+    /// file (which is left as it is). The caller holds `id`'s write lock.
+    fn load_locked(&self, id: &str) -> Result<Option<Live>, String> {
+        if let Some(live) = self.projects.lock().get(id) {
+            return Ok(Some(live.clone()));
+        }
+        match self.read(id) {
+            Read::Missing => Ok(None),
+            Read::Problem(problem) => Err(problem),
+            Read::Found { project, text } => {
+                let json: Arc<str> = compact(&project)
+                    .map_err(|error| format!("it can't be written: {error}"))?
+                    .into();
+                let live = Live {
+                    rev: self.rev_on_disk(id, &text),
+                    project: Arc::from(project),
+                    json,
+                };
+                self.projects.lock().insert(id.to_owned(), live.clone());
+                self.summaries.lock().remove(id);
+                Ok(Some(live))
+            }
+        }
+    }
+
+    /// Project `id`'s file, parsed and validated (not kept), or why not.
+    fn read(&self, id: &str) -> Read {
+        let text = match std::fs::read_to_string(self.path(id)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
+            Err(error) => return Read::Problem(format!("can't read it: {error}")),
+        };
+        let project = match parse(&text) {
+            Ok(project) => project,
+            Err(error) => return Read::Problem(format!("it can't be read: {error}")),
+        };
+        if let Err(error) = project.validate() {
+            // A file holding another project says so, even when it doesn't validate either.
+            if project.id != id {
+                return Read::Problem(format!("its file holds project {}", project.id));
+            }
+            return Read::Problem(format!("it doesn't validate: {error}"));
+        }
+        if project.id != id {
+            return Read::Problem(format!("its file holds project {}", project.id));
+        }
+        Read::Found {
+            project: Box::new(project),
+            text,
+        }
+    }
+
+    /// The revision project `id`'s file `text` is: the one kept beside it, else the next.
+    fn rev_on_disk(&self, id: &str, text: &str) -> u64 {
+        let hash = file_hash(text);
+        let kept = std::fs::read_to_string(self.rev_path(id))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let rev = kept
+            .as_ref()
+            .and_then(|kept| kept.get("rev"))
+            .and_then(Value::as_u64)
+            .filter(|rev| *rev > 0);
+        let same = kept
+            .as_ref()
+            .and_then(|kept| kept.get("hash"))
+            .and_then(Value::as_str)
+            == Some(hash.as_str());
+        match rev {
+            Some(rev) if same => rev,
+            _ => {
+                let next = rev.map_or(FIRST_REV, |rev| rev + 1);
+                self.keep_rev(id, next, &hash);
+                next
+            }
+        }
+    }
+
+    fn kept_rev(&self, id: &str) -> u64 {
+        std::fs::read_to_string(self.rev_path(id))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|kept| kept.get("rev").and_then(Value::as_u64))
+            .unwrap_or(0)
+    }
+
+    fn keep_rev(&self, id: &str, rev: u64, hash: &str) {
+        let path = self.rev_path(id);
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                write_atomic(
+                    &path,
+                    serde_json::json!({ "rev": rev, "hash": hash })
+                        .to_string()
+                        .as_bytes(),
+                )
+            });
+        if let Err(error) = written {
+            // The next start then gives the file a revision nobody holds: a reload, never a wrong match.
+            crate::diag::warn("store", &format!("keeping {id}'s revision: {error}"));
+        }
+    }
+
+    /// Every project's summary, newest first, read without keeping the
+    /// projects: an open one from memory, any other from its file, parsed
+    /// once per version of the file.
+    pub fn list(&self) -> Vec<ProjectSummary> {
+        let dir = self.home.join("projects");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if !valid_id(&id) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .unwrap_or_default();
+            let modified_ms = u64::try_from(modified.as_millis()).unwrap_or(u64::MAX);
+            seen.push(id.clone());
+            if let Some(live) = self.projects.lock().get(&id) {
+                out.push(summary_of(&live.project, modified_ms));
+                continue;
+            }
+            let stamp = (meta.len(), modified.as_nanos());
+            if let Some(cached) = self
+                .summaries
+                .lock()
+                .get(&id)
+                .filter(|cached| cached.stamp == stamp)
+            {
+                out.push(cached.summary.clone());
+                continue;
+            }
+            let Some(summary) = self.read_summary(&id, &path, modified_ms) else {
+                continue;
+            };
+            self.summaries.lock().insert(
+                id,
+                Cached {
+                    stamp,
+                    summary: summary.clone(),
+                },
+            );
+            out.push(summary);
+        }
+        self.summaries.lock().retain(|id, _| seen.contains(id));
+        out.sort_by_key(|summary| std::cmp::Reverse(summary.modified_ms));
+        out
+    }
+
+    /// A project file's summary (shown, not hidden, when it won't open: it mustn't look deleted).
+    fn read_summary(&self, id: &str, path: &Path, modified_ms: u64) -> Option<ProjectSummary> {
+        match self.read(id) {
+            Read::Missing => None,
+            Read::Found { project, .. } => Some(summary_of(&project, modified_ms)),
+            Read::Problem(problem) => {
+                let name = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|value| value.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| id.to_owned());
+                Some(ProjectSummary {
+                    id: id.to_owned(),
+                    name,
+                    style: Style::Bodycam,
+                    modified_ms,
+                    width: 0,
+                    height: 0,
+                    fps: 0,
+                    duration_frames: 0,
+                    clips: 0,
+                    problem: Some(problem),
+                    subtitles: false,
+                    footage_only: false,
+                    drive: None,
+                    created_by: None,
+                    dev: false,
+                    shown: false,
+                    note: None,
+                    channel: None,
+                    script_source: None,
+                    media_used: None,
+                    missing: None,
+                    remote: None,
+                })
+            }
+        }
+    }
+
+    /// The projects the signed-in person may work on: all of them until
+    /// accounts and kinds come over (MIGRATION.md, Slice 4).
+    pub fn visible(&self) -> Vec<ProjectSummary> {
+        self.list()
+    }
+
+    /// A new project of `style`; `test`: one a person didn't start (`origin: "dev"`).
+    pub fn create_as(
+        &self,
+        name: &str,
+        style: Style,
+        settings: Settings,
+        test: bool,
+    ) -> Result<Live, String> {
+        let id = format!("p{}-{}", now_ms(), next_file_id());
+        let trimmed = name.trim();
+        let mut project = Project::new(
+            id.clone(),
+            if trimmed.is_empty() {
+                "Untitled"
+            } else {
+                trimmed
+            }
+            .to_owned(),
+            settings,
+        );
+        project.style = style;
+        if test {
+            project.origin = Some("dev".to_owned());
+        }
+        project.validate()?;
+        let json = compact(&project)?;
+        let lock = self.lock_for(&id);
+        let _held = lock.lock();
+        self.write_file(&id, &json, FIRST_REV)
+            .map_err(|error| error.to_string())?;
+        let live = Live {
+            rev: FIRST_REV,
+            project: Arc::new(project),
+            json: json.into(),
+        };
+        self.projects.lock().insert(id, live.clone());
+        Ok(live)
+    }
+
+    /// Moves a project (and its chats) to `projects/deleted/`, and what Edit
+    /// rendered for it and can render again goes. False when there was none.
+    pub fn delete(&self, id: &str) -> bool {
+        if !valid_id(id) {
+            return false;
+        }
+        let lock = self.lock_for(id);
+        let _held = lock.lock();
+        self.projects.lock().remove(id);
+        {
+            let mut active = self.active.lock();
+            if active.as_deref() == Some(id) {
+                *active = None;
+            }
+        }
+        let bin = self.home.join("projects").join("deleted");
+        let _ = std::fs::create_dir_all(&bin);
+        let stamp = now_ms();
+        for made in ["smooth", "maps", "effect-renders"] {
+            let _ = std::fs::remove_dir_all(self.uploads_dir(id).join(made));
+        }
+        // Its chat and its sub-agents' (`<id>~review.chat.json`).
+        let mut chats = vec![id.to_owned()];
+        if let Ok(names) = std::fs::read_dir(self.home.join("projects")) {
+            for name in names.flatten() {
+                let name = name.file_name().to_string_lossy().into_owned();
+                if let Some(chat) = name.strip_suffix(".chat.json") {
+                    if chat.starts_with(&format!("{id}~")) {
+                        chats.push(chat.to_owned());
+                    }
+                }
+            }
+        }
+        for chat in chats {
+            let _ = std::fs::rename(
+                self.chat_path(&chat),
+                bin.join(format!("{chat}-{stamp}.chat.json")),
+            );
+        }
+        std::fs::rename(self.path(id), bin.join(format!("{id}-{stamp}.json"))).is_ok()
+    }
+
+    /// Replaces the project if `base_rev` is current (`None`: whatever is
+    /// current). `origin` lets clients skip their own echo.
+    pub fn replace(
+        &self,
+        id: &str,
+        base_rev: Option<u64>,
+        mut project: Project,
+        origin: &str,
+    ) -> Result<Live, UpdateError> {
+        let lock = self.lock_for(id);
+        let _held = lock.lock();
+        let current = match self.load_locked(id) {
+            Ok(Some(live)) => live,
+            Ok(None) | Err(_) => return Err(UpdateError::NotFound(format!("no project {id}"))),
+        };
+        if let Some(base) = base_rev {
+            if base != current.rev {
+                return Err(conflict(&current));
+            }
+        }
+        id.clone_into(&mut project.id);
+        // Whether it's a test project, and shown, is the server's: a whole project's save can't change it.
+        keep_test_mark(&current.project, &mut project);
+        project.validate().map_err(UpdateError::Invalid)?;
+        self.commit_locked(id, &current, project, origin)
+    }
+
+    /// Read-modify-write for the server's own edits and the agent's tools:
+    /// `edit` changes a copy, all under the project's write lock, so nothing
+    /// lands between the read and the write.
+    pub fn update<T>(
+        &self,
+        id: &str,
+        origin: &str,
+        edit: impl FnOnce(&mut Project) -> Result<T, String>,
+    ) -> Result<(Live, T), String> {
+        let lock = self.lock_for(id);
+        let _held = lock.lock();
+        let current = match self.load_locked(id) {
+            Ok(Some(live)) => live,
+            _ => return Err(format!("no project {id}")),
+        };
+        let mut project = (*current.project).clone();
+        let value = edit(&mut project)?;
+        id.clone_into(&mut project.id);
+        project.validate()?;
+        match self.commit_locked(id, &current, project, origin) {
+            Ok(live) => Ok((live, value)),
+            Err(UpdateError::NotFound(_)) => Err("project was deleted while editing".to_owned()),
+            Err(UpdateError::Conflict(..)) => {
+                Err("project changed while editing; retry".to_owned())
+            }
+            Err(other) => Err(other.to_string()),
+        }
+    }
+
+    /// Saves `project` as the revision after `current` (every write ends
+    /// here). The caller holds `id`'s write lock and validated `project`.
+    fn commit_locked(
+        &self,
+        id: &str,
+        current: &Live,
+        project: Project,
+        origin: &str,
+    ) -> Result<Live, UpdateError> {
+        // Another writer may have landed since `current` was read (one that didn't take the lock: none do).
+        match self.projects.lock().get(id) {
+            None => return Err(UpdateError::NotFound(format!("no project {id}"))),
+            Some(now) if now.rev != current.rev => return Err(conflict(now)),
+            Some(_) => {}
+        }
+        let json = compact(&project).map_err(UpdateError::Invalid)?;
+        let rev = current.rev + 1;
+        self.write_file(id, &json, rev)
+            .map_err(|error| UpdateError::Invalid(error.to_string()))?;
+        let live = Live {
+            rev,
+            project: Arc::new(project),
+            json: json.into(),
+        };
+        self.projects.lock().insert(id.to_owned(), live.clone());
+        self.changes.record(id, current, &live, origin);
+        self.events.emit(Event::project(ProjectChange {
+            id: id.to_owned(),
+            origin: origin.to_owned(),
+            before: current.clone(),
+            after: live.clone(),
+        }));
+        Ok(live)
+    }
+
+    /// Writes a project file (compact JSON), its history first and its revision after.
+    fn write_file(&self, id: &str, text: &str, rev: u64) -> std::io::Result<()> {
+        let path = self.path(id);
+        // A bad save (a bug, an agent gone wrong) can always be walked back.
+        if let Err(error) = self.keep_history(id, &path) {
+            crate::diag::warn("store", &format!("keeping history for {id}: {error}"));
+        }
+        write_atomic(&path, text.as_bytes())?;
+        // After the file: a crash between the two leaves a hash that doesn't match, so the next start counts on past it.
+        self.keep_rev(id, rev, &file_hash(text));
+        Ok(())
+    }
+
+    /// Copies the saved file to `projects/history/<id>/` before it's replaced,
+    /// at most every HISTORY_EVERY_MS, keeping the last HISTORY_KEEP.
+    fn keep_history(&self, id: &str, path: &Path) -> std::io::Result<()> {
+        if !is_file(path) {
+            return Ok(());
+        }
+        let dir = self.home.join("projects").join("history").join(id);
+        std::fs::create_dir_all(&dir)?;
+        let mut kept: Vec<(u64, PathBuf)> = std::fs::read_dir(&dir)?
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let stem = path.file_stem()?.to_str()?.parse::<u64>().ok()?;
+                Some((stem, path))
+            })
+            .collect();
+        kept.sort();
+        let now = now_ms();
+        if kept
+            .last()
+            .is_some_and(|(last, _)| now.saturating_sub(*last) < HISTORY_EVERY_MS)
+        {
+            return Ok(());
+        }
+        std::fs::copy(path, dir.join(format!("{now}.json")))?;
+        let total = kept.len() + 1;
+        for (_, old) in kept.iter().take(total.saturating_sub(HISTORY_KEEP)) {
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(())
+    }
+
+    /// Takes `project` as another copy has it (the cloud's, a restore): saved
+    /// over this machine's copy, or as a new project.
+    pub fn put(&self, project: Project, origin: &str) -> Result<Live, String> {
+        let id = project.id.clone();
+        if !valid_id(&id) {
+            return Err(format!("not a project id: {id:?}"));
+        }
+        project.validate()?;
+        let lock = self.lock_for(&id);
+        let _held = lock.lock();
+        match self.load_locked(&id) {
+            Err(problem) => Err(format!("this machine's copy of {id} won't load: {problem}")),
+            Ok(Some(current)) => self
+                .commit_locked(&id, &current, project, origin)
+                .map_err(|error| error.to_string()),
+            Ok(None) => {
+                let json = compact(&project)?;
+                // Past any revision a project of this id had here before.
+                let rev = self.kept_rev(&id) + 1;
+                self.write_file(&id, &json, rev)
+                    .map_err(|error| error.to_string())?;
+                let live = Live {
+                    rev,
+                    project: Arc::new(project),
+                    json: json.into(),
+                };
+                self.projects.lock().insert(id, live.clone());
+                Ok(live)
+            }
+        }
+    }
+
+    pub fn set_active(&self, id: &str) {
+        *self.active.lock() = Some(id.to_owned());
+    }
+
+    /// An explicit id, else the project the UI has open, else the most recent.
+    pub fn resolve(&self, id: Option<&str>) -> Result<String, String> {
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            return match self.get(id) {
+                Some(_) => Ok(id.to_owned()),
+                None => Err(format!("no project {id}")),
+            };
+        }
+        if let Some(active) = self.active.lock().clone() {
+            return Ok(active);
+        }
+        self.visible()
+            .into_iter()
+            .next()
+            .map(|summary| summary.id)
+            .ok_or_else(|| "no projects yet; create one in the UI first".to_owned())
+    }
+}
+
+fn conflict(current: &Live) -> UpdateError {
+    UpdateError::Conflict(
+        format!("revision conflict: current {}", current.rev),
+        Box::new(LiveRef {
+            rev: current.rev,
+            json: Arc::clone(&current.json),
+        }),
+    )
+}
+
+/// A project id as files are named by it.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// The project as the store writes it: compact, serde's order.
+pub fn compact(project: &Project) -> Result<String, String> {
+    serde_json::to_string(project).map_err(|error| error.to_string())
+}
+
+/// A project's text as serde reads it. The Bun server writes JS's negative
+/// zero as `-0`, which serde reads as a float an integer field refuses: then
+/// every such `-0` is read as `0` (as the addon's `project.rs` does).
+pub fn parse(text: &str) -> Result<Project, String> {
+    match serde_json::from_str(text) {
+        Ok(project) => Ok(project),
+        Err(error) => match zero_negative_zeros(text) {
+            Some(zeroed) => serde_json::from_str(&zeroed).map_err(|_| error.to_string()),
+            None => Err(error.to_string()),
+        },
+    }
+}
+
+/// `json` with each `-0` number (outside strings) written as `0`, if it has any.
+fn zero_negative_zeros(json: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut out = String::with_capacity(json.len());
+    let (mut last, mut at, mut changed) = (0, 0, false);
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'"' => {
+                at += 1;
+                while let Some(&inner) = bytes.get(at) {
+                    if inner == b'"' {
+                        break;
+                    }
+                    at += if inner == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b'-' if bytes.get(at + 1) == Some(&b'0')
+                && !matches!(bytes.get(at + 2), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) =>
+            {
+                out.push_str(json.get(last..at)?);
+                out.push('0');
+                at += 2;
+                last = at;
+                changed = true;
+            }
+            _ => at += 1,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(json.get(last..)?);
+    Some(out)
+}
+
+/// A project file's hash, for the revision kept beside it (not a secret).
+fn file_hash(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut value: u64 = 0;
+    for byte in digest.iter().take(8) {
+        value = (value << 8) | u64::from(*byte);
+    }
+    format!("s{}", to_base36(value))
+}
+
+fn to_base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    loop {
+        out.push(
+            DIGITS
+                .get(usize::try_from(value % 36).unwrap_or(0))
+                .copied()
+                .unwrap_or(b'0'),
+        );
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// `next` marked a test project (and shown) as `current` is, and its footage's place as chosen.
+fn keep_test_mark(current: &Project, next: &mut Project) {
+    next.origin.clone_from(&current.origin);
+    next.shown = current.shown;
+    if current.local_media {
+        next.local_media = true;
+    }
+}
+
+/// The media a clip plays, by id.
+fn clip_media(clip: &edit_core::Clip) -> Option<&str> {
+    match &clip.content {
+        ClipContent::Waveform { media, .. } => media.as_deref(),
+        _ => clip.media_id(),
+    }
+}
+
+fn is_subtitle_clip(clip: &edit_core::Clip) -> bool {
+    clip.name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(SUBTITLE_NAME))
+}
+
+/// Footage on the timeline: a picture or sound clip of a video file.
+fn is_footage_clip(project: &Project, clip: &edit_core::Clip) -> bool {
+    if !matches!(
+        clip.content,
+        ClipContent::Video { .. } | ClipContent::Audio { .. }
+    ) {
+        return false;
+    }
+    let Some(media) = clip_media(clip) else {
+        return false;
+    };
+    project
+        .media
+        .iter()
+        .any(|one| one.id == media && one.kind == MediaKind::Video)
+}
+
+/// A subtitled video: subtitles over its footage and nothing else.
+fn is_subtitled(project: &Project) -> bool {
+    project.clips.iter().any(is_subtitle_clip)
+        && project
+            .clips
+            .iter()
+            .all(|clip| is_subtitle_clip(clip) || is_footage_clip(project, clip))
+}
+
+fn summary_of(project: &Project, modified_ms: u64) -> ProjectSummary {
+    let subtitles = is_subtitled(project);
+    let footage_only = !subtitles
+        && project
+            .clips
+            .iter()
+            .all(|clip| is_footage_clip(project, clip));
+    let used: Vec<&str> = project.clips.iter().filter_map(clip_media).collect();
+    let used_media: Vec<&edit_core::Media> = project
+        .media
+        .iter()
+        .filter(|media| used.contains(&media.id.as_str()))
+        .collect();
+    let (mut missing, mut remote) = (0, 0);
+    for media in &used_media {
+        if is_file(Path::new(&media.path)) {
+            continue;
+        }
+        if media.cloud.is_some() {
+            remote += 1;
+        } else {
+            missing += 1;
+        }
+    }
+    let dev = project.origin.as_deref() == Some("dev");
+    ProjectSummary {
+        id: project.id.clone(),
+        name: project.name.clone(),
+        style: project.style,
+        modified_ms,
+        width: project.settings.width,
+        height: project.settings.height,
+        fps: project.settings.fps,
+        duration_frames: project.duration(),
+        clips: project.clips.len(),
+        problem: None,
+        subtitles,
+        footage_only,
+        drive: project.drive.clone(),
+        created_by: project.created_by.clone(),
+        dev,
+        shown: dev && project.shown,
+        note: project.note.clone().filter(|note| !note.is_empty()),
+        channel: project
+            .channel
+            .clone()
+            .filter(|channel| !channel.is_empty()),
+        script_source: project
+            .script
+            .as_ref()
+            .and_then(|script| script.source.clone())
+            .filter(|source| !source.is_empty()),
+        media_used: (!used_media.is_empty()).then_some(used_media.len()),
+        missing: (missing > 0).then_some(missing),
+        remote: (remote > 0).then_some(remote),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_zeros_read_as_zero_outside_strings() {
+        assert_eq!(
+            zero_negative_zeros(r#"{"a":-0,"b":"-0","c":-0.5}"#).unwrap(),
+            r#"{"a":0,"b":"-0","c":-0.5}"#
+        );
+        assert_eq!(zero_negative_zeros(r#"{"a":1}"#), None);
+    }
+
+    #[test]
+    fn ids_are_what_file_names_can_be() {
+        assert!(valid_id("p1794436996566-38"));
+        assert!(!valid_id("../x"));
+        assert!(!valid_id(""));
+        assert!(!valid_id(&"a".repeat(65)));
+    }
+}

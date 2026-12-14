@@ -1,0 +1,227 @@
+//! The server's own side for the `edit` command (host.ts, routes.ts `health`):
+//! who answers and what it's busy with, its projects with short ids, and the
+//! job table.
+//!
+//!   GET  /api/health             {machine, name: "edit", version, busy}
+//!   GET  /api/host/status        what `edit status` shows (Slice 1's honest defaults for what isn't here yet)
+//!   GET  /api/host/projects      {projects: [{id, short, name, channel, cloud, here, locked_by, modified_ms, script_source}]}
+//!   GET  /api/host/jobs          {jobs: [job + short]}
+//!   POST /api/host/jobs/cancel   {key} → {cancelled, ended}
+
+use std::sync::Arc;
+
+use axum::extract::{RawQuery, Request, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+
+use crate::config::BUILD;
+use crate::http::body::Body;
+use crate::http::error::{bad, ApiResult};
+use crate::http::host::query_param;
+use crate::routes::{blocking, short_id};
+use crate::App;
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/host/status", get(status))
+        .route("/api/host/projects", get(projects))
+        .route("/api/host/jobs", get(jobs))
+        .route("/api/host/jobs/cancel", post(cancel_job))
+}
+
+/// What's running now, by job key: the dev server's runner waits for none before a restart.
+fn busy(app: &App) -> Vec<String> {
+    app.exports
+        .running()
+        .into_iter()
+        .map(|id| format!("export:{id}"))
+        .collect()
+}
+
+async fn health(State(app): State<Arc<App>>) -> Response {
+    Json(json!({ "machine": app.machine, "name": "edit", "version": BUILD, "busy": busy(&app) }))
+        .into_response()
+}
+
+/// The system's one-minute load.
+fn load() -> f64 {
+    #[cfg(unix)]
+    {
+        let mut loads = [0.0_f64; 3];
+        // SAFETY: getloadavg writes at most `nelem` doubles into the array we own.
+        let got = unsafe { libc::getloadavg(loads.as_mut_ptr(), 1) };
+        if got >= 1 {
+            return loads.first().copied().unwrap_or(0.0);
+        }
+    }
+    0.0
+}
+
+/// This process's resident memory, in bytes.
+fn rss() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let pages = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|text| {
+                text.split_whitespace()
+                    .nth(1)
+                    .and_then(|pages| pages.parse::<u64>().ok())
+            });
+        // SAFETY: sysconf only reads a constant of the system.
+        let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+        if let Some(pages) = pages {
+            return pages * size;
+        }
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage fills the struct we own; zeroed is a valid rusage.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+            let peak = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+            // macOS says bytes, Linux kilobytes.
+            return if cfg!(target_os = "macos") {
+                peak
+            } else {
+                peak * 1024
+            };
+        }
+    }
+    0
+}
+
+async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let jobs = {
+        let app = Arc::clone(&app);
+        blocking(move || app.jobs.list().iter().filter(|job| job.live()).count()).await?
+    };
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    Ok(Json(json!({
+        "pid": std::process::id(),
+        "build": BUILD,
+        "port": app.port(),
+        "home": app.store.home(),
+        "machine": app.machine,
+        "up_ms": u64::try_from(app.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        // Host mode, the tunnel, the login service, the window and the sign-in come over in later slices (MIGRATION.md).
+        "host": false,
+        "tunnel": null,
+        "service": false,
+        "started": null,
+        "stale_unit": null,
+        "window": false,
+        "bundle": null,
+        "signed_in": false,
+        "sign_in_restoring": false,
+        "person": null,
+        "admin": false,
+        "sign_in_problem": null,
+        "sign_in_renewal": null,
+        "running": busy(&app),
+        "jobs": jobs,
+        "heavy": { "entries": [], "memoryWaits": [], "load": load(), "cores": cores },
+        "memory": null,
+        "rss": rss(),
+        "gpu": null,
+        "cache": null,
+        "replaced": [],
+    }))
+    .into_response())
+}
+
+async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> ApiResult<Response> {
+    let machines = query
+        .as_deref()
+        .and_then(|query| query_param(query, "machines"))
+        .as_deref()
+        == Some("1");
+    let rows = blocking(move || {
+        app.store
+            .visible()
+            .into_iter()
+            .map(|one| {
+                let mut row = json!({
+                    "id": one.id,
+                    "short": short_id(&one.id),
+                    "name": one.name,
+                    "channel": one.channel,
+                    "cloud": false,
+                    "here": true,
+                    "locked_by": null,
+                    "modified_ms": one.modified_ms,
+                    "script_source": one.script_source,
+                });
+                // Where each project's footage is, machine by machine, comes with cloud media (Slice 5).
+                if let (true, Some(row)) = (machines, row.as_object_mut()) {
+                    row.insert("machines".to_owned(), json!([]));
+                }
+                row
+            })
+            .collect::<Vec<Value>>()
+    })
+    .await?;
+    Ok(Json(json!({ "projects": rows })).into_response())
+}
+
+async fn jobs(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let rows = blocking(move || {
+        app.jobs
+            .list()
+            .into_iter()
+            .map(|job| {
+                let progress = (job.kind == "export")
+                    .then(|| app.exports.now(&job.project))
+                    .flatten()
+                    .filter(|now| now.state == "running")
+                    .map(|now| now.progress);
+                let short = short_id(&job.project);
+                let mut row = serde_json::to_value(&job).unwrap_or_else(|_| json!({}));
+                if let Some(row) = row.as_object_mut() {
+                    if let Some(progress) = progress {
+                        row.insert("progress".to_owned(), json!(progress));
+                    }
+                    row.insert("short".to_owned(), Value::String(short));
+                }
+                row
+            })
+            .collect::<Vec<Value>>()
+    })
+    .await?;
+    Ok(Json(json!({ "jobs": rows })).into_response())
+}
+
+async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+    let body = Body::read(request).await?;
+    let key = match body.value("key")? {
+        Some(Value::String(key)) if !key.is_empty() => key,
+        _ => return Err(bad("key: one of those edit jobs lists")),
+    };
+    blocking(move || {
+        let Some(job) = app.jobs.get(&key) else {
+            if app.jobs.crossed_off_recently(&key) {
+                return Ok(Json(json!({ "cancelled": key, "ended": true })).into_response());
+            }
+            return Err(bad(format!("no job {key} (edit jobs lists them)")));
+        };
+        // An ended row cancelled again says so plainly; nothing is stopped twice.
+        if !job.live() {
+            return Ok(Json(json!({ "cancelled": job.key, "ended": true })).into_response());
+        }
+        if job.kind == "export" {
+            app.exports.cancel(&job.project);
+        }
+        // A wait on it (`edit wait <key>`) says it was cancelled, not that it ended well.
+        app.jobs.cancelled(&job.key);
+        app.jobs.end(&job.key);
+        crate::diag::info(
+            "jobs",
+            &format!("{} cancelled from the edit command", job.key),
+        );
+        Ok(Json(json!({ "cancelled": job.key, "ended": false })).into_response())
+    })
+    .await?
+}

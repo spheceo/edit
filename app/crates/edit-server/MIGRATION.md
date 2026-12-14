@@ -1,0 +1,289 @@
+# Bun server → `edit-server` (temporary tracker; delete with `apps/server`)
+
+The goal is one multi-threaded Rust binary, later merged into `edit-window`, that replaces `apps/server`:
+
+- 435 `.ts` files, about 181k lines.
+- 364 router routes, plus 4 tunnel `/remote/*` routes.
+- 133 MCP tools.
+
+It keeps the same home folder, the same files, and the same HTTP/JSON contracts. That drops Bun (about 100 MB), the duplicate `edit-core`/`edit-render` binaries, and the N-API JSON hop. `edit-core` and `edit-engine` run in-process.
+
+## How we get there
+
+**No mixed deployment.** The Bun store's live revision is in memory and is read synchronously by about 100 modules. Two servers can't share a home, and a route-level proxy would split ownership of the project state.
+
+- The Rust server is built alongside the Bun one and tested on its own homes: temp dirs in tests, and `~/.edit-trials` for trials.
+- It is cut over in one step (Slice 10) once every slice below is done.
+- `server.lock` keeps two servers off one home.
+
+**Each slice brings over the whole of an area:**
+- its routes and wire contracts;
+- its background loops and stores;
+- its MCP tools and `edit` subcommands;
+- its tests in `crates/edit-server/tests/`.
+
+Each test is ported from `apps/server/test/` where the Bun suite covers the same area. Parity is checked against the TypeScript source: field order, error texts, status codes.
+
+**Rules for every slice:**
+- Never block the async workers: file and engine work goes through `routes::blocking`, long work on threads.
+- Every wait names what ends it.
+- Tests run on temp homes and never touch `~/.edit` or `~/.edit-dev`.
+
+## Slice 1: foundation (done)
+
+| Area | What came over |
+|---|---|
+| Config and paths | `Config` (home, port, host, web, token). `~/.edit` / `EDIT_HOME` / `--dev` → `~/.edit-dev`. `.api-token`, `logs/running.json`, `server.lock`, machine name, allowed hosts, `tool()` |
+| Guard (`http/host.ts`) | `checkHost`, `checkApiAccess` (header, cookie, `?token=` on media), sibling-loopback CORS and preflight, `secure()` headers, session cookie on HTML |
+| HTTP shell | axum router, catch-panic → 500 JSON, compression (gzip/br, ≥1 KB, 200 only, never NDJSON or ranges), 405 + `Allow`, static `apps/web/dist` with SPA fallback and cache headers, 503 when the UI isn't built |
+| Bodies | axum's exact 415/413/400/422 texts, routes.ts `field` checks |
+| Store (`store.ts`) | load, list (summary cache), create, delete to `projects/deleted/`, atomic writes, `revs/` + `history/`, per-project write locks, `replace`/`update`/`put`, `-0` reading, test marks |
+| Change log (`changes.ts`) | `projects/changes/<id>.jsonl`, undo by revs, `back_to`, or the undo/redo stack |
+| Events | `/api/ws` (`?patches=1`, ping 20 s, resync) and the NDJSON feed `/api/events` (hello, kept 15 min / 2,000, beat 15 s) |
+| Jobs (`jobs.ts`) | `jobs.json` table: begin, step, settle, end, cancel, pruning, unknown fields kept |
+| Engine | lazy `FrameRenderer` for `/frame/{n}`; exports via `export_plan` + `export_file_of` on a thread, with records in `exports.json` |
+
+**Routes:**
+- `GET /api/health`
+- `GET /api/host/{status,projects,jobs}`, `POST /api/host/jobs/cancel`
+- `GET /api/events`, `GET /api/ws`
+- `GET|POST /api/projects`
+- `GET|PUT|DELETE /api/projects/{id}`
+- `GET /api/projects/{id}/frame/{frame}`
+- `GET|POST /api/projects/{id}/export`, `POST …/export/cancel`
+- `GET …/exports`
+
+**New routes with no TypeScript counterpart** (for agents and the CLI; the page's ⌘Z stays client-side):
+- `POST /api/projects/{id}/patch`
+- `POST /api/projects/{id}/undo`
+- `POST /api/projects/{id}/redo`
+
+**Known differences until later slices:**
+- **Revision hash.** The kept `{rev, hash}` uses sha256 here and wyhash in Bun. A file Bun wrote last is one revision on when Rust first reads it. Pages just reload.
+- **422 position.** 422 texts lack the trailing ` at line L column C`.
+- **Key order.** Objects built with `json!` come out with alphabetical keys. Projects and summaries keep their struct order. serde_json's `preserve_order` would reorder maps across the whole workspace, `edit-core`'s too. JSON clients don't care, but a byte-for-byte golden test would.
+- **WebSocket compression.** There is no permessage-deflate (tungstenite has none). The page uses `?patches=1`, so saves are small anyway.
+- **`/api/host/status`.** Sign-in, host mode, tunnel, memory record, cache and heavy entries are honest defaults (S2, S4, S5).
+- **`/api/health`.** `busy` lists running exports only (S2).
+- **Projects.** `POST /api/projects` with `channel` → 501, and there is no kinds gating (S4). GET doesn't ensure media previews (S3). DELETE doesn't touch the cloud (S5). Save-time house rules aren't applied (S2/S4).
+- **Exports.** Missing until S3:
+  - the encoder queue and capacity;
+  - waiting for graphics and maps;
+  - the missing-footage check;
+  - `export-maps/` and `fresh_fps`;
+  - restoring the last export from the cloud for chunk reuse;
+  - watermark, language, Drive and share options;
+  - `retry`;
+  - resuming after a restart (a row cut short stays `running` until S2's resumer).
+- **Frames.** No live-drawn effects (S6c) and no cloud stills restore (S5).
+- **Feed.** No `events.progress` lines. The store → feed bridge covers exports only (S2).
+- **UI files.** Served from disk; embedding them in the binary comes in S10.
+
+## Slices 2..10
+
+Each slice says what comes over. `apps/server/src/` file names are given so a delegate can read the source directly.
+
+### S2 — Platform (everything else stands on it)
+
+**Jobs**
+- `jobs.ts` runner: 30 s beat, `cutShortUnowned`, `still()` at 15 min, wake on due, `held-work.json`, `restart.json`, `endedListeners`.
+- The one resumer at start (`serve.ts resumeJobs`).
+- The export resumer, which finishes S1's cut-short rows.
+
+**Waits and events**
+- `/api/wait` and `/api/watches*` (`waits.ts`, `watches.json`, look every 10 s, local-only guard).
+- The store → feed bridge for every event type, and `events.progress`.
+
+**Logs and diagnostics**
+- Logs: `diag` rotation, `logs/timings.jsonl` (`trace.ts`, 16 MB × 5), `/api/logs`, `/api/logs/reveal`, `/api/host/logs`.
+- Diagnostics: `/api/diagnostics*`, `/api/trace/*`, `/api/reports*` (local side).
+
+**Shell routes**
+- `/fonts/{file}` (`bundledFont`), `/api/setup`, `/api/access`.
+- `/api/window/next` (25 s long poll), `/api/notifications/reopen`, `/api/presence`, `/api/memory*`.
+- `/api/host/{mode,stop,open,cache,cache/clean}`.
+
+**Machine watching and cleanup**
+- `headroom.ts` (load, memory, power, GPU), `awake.ts` (caffeinate / systemd-inhibit), `memory_record.ts`.
+- `cache_cleanup.ts` + `ledger.ts` (count at 30 s, clean at 10 min, then hourly).
+
+**HTTP and process helpers**
+- `http/files.ts` ranges: one range, 206/416/304, HEAD.
+- `folder_access.ts`: 503 + `Retry-After` while macOS asks.
+- Subprocess helpers (`tools.ts`, `isolate.ts`): process groups, kill on drop, `systemd-run` on Linux, low priority.
+
+**Store parity**
+- The pure house rules: `enforceOneLine`, pointers, `aboveBlurs`, `cleanStrips`, `soundRoom`, `cleanedSound`.
+- `projects/kept/`, history on conflict.
+- `promote/test/show/hide`, `reset`, `notes`, `first-prompt` queue, `seen`, `later` (local side), `background` registry.
+
+**Hashing**
+- A wyhash function bit-compatible with `Bun.hash`. It's baked into R2 keys: `cloud_media.ts:1521`, `posts.ts:72`, `links.ts`, `store.ts:1007`.
+
+S2 can be split across two delegates: S2a (jobs, waits, logs and trace) and S2b (HTTP platform, shell routes, host routes, house rules).
+
+### S3 — Media, playback, export (the engine's own work)
+
+**Media and import**
+- `media.ts`: probe, previews, light previews, thumbs, peaks, analysis warmers (censor, loudness, faces, seats, screen text).
+- `GET /api/projects/{id}/media/{media}/{kind}`, `/native-sources`, `/media-status`.
+- Local import and `upload`: streaming, no body limit, 100 GiB `size` check, `uploads.ts` conversions.
+- `missing_media.ts`, `footage_ready`, `timeline_media`, library (`/api/library`, music/sfx), stills.
+
+**Playback**
+- `playback_render.ts` + `playback_stream.ts`: HLS `live.m3u8` / `hls/{rev}/{key}`, segments, sound, `playback.mp4`, `file`, `sections`.
+- 503 `Retry-After: 1` for a chunk not ready yet; 410 for a stale revision.
+- `playback_ready`/`warm`, `storyboard`, `POST /frames`.
+
+**Exports**
+- The full registry (`exports.ts`, `export_steps.ts`, `export_capacity.ts`, `export_speeds.ts`): queue, stall watchdog, chunk reuse and `excerpts`, `export-maps/`, `retry`, `exports/{file,delete,copy}`.
+- `/api/exports/{activity,folder,file,list,viewed}`, `/api/storage/exports*`, `export-ranges` (`ranges.ts`).
+
+**Clean**
+- `clean.ts` via the `edit-clean` crate (6 routes).
+- Smooth slow motion (`rife-ncnn-vulkan`).
+
+**MCP tools that are engine-only, to be registered in S6a:**
+- render_frame, contact_sheet, still_frame, look_at_media, export, wait
+- clean_detect, clean_footage
+- measure_audio, set_loudness, level_footage, voice_polish, listen, media_masks, smooth_slow_motion
+- list_library, add_from_library
+
+### S4 — Accounts, relay, channels
+
+- **Accounts (`accounts.ts`):** PKCE against accounts.spheceo.com, device code, `GET /callback`, renewal 30 s before expiry. The refresh token is kept in the Keychain; the keychain code moves out of `edit-native` into a shared crate.
+- **Relay client (`relay.ts`):** reqwest, bearer, renew once on 401, curl-free.
+- **`cloud.ts`:** R2 presign, multipart upload journals in `uploads/`, ranged downloads, Convex `query`/`mutation`.
+- **Channels:** `/api/channels*`, `/api/groups*`, `/api/watermarks`, channel watermark previews (`channels.ts`, `channel_marks.ts`).
+- **Gating:** kinds gating (`store.visible/unavailable`, `kinds.mayStart`); `POST /api/projects` with a channel, and `/prepare` (`channel_move`).
+- **YouTube sign-in:** `/api/youtube/*` (Chrome profile reading needs SQLite: `rusqlite`).
+- **Also:** `seen` and `later` through the relay, avatars.
+
+### S5 — Cloud sync and collaboration (needs S3, S4)
+
+- **Projects:** `cloud_projects.ts`.
+  - 2-minute lock lease renewed every 15 s; push/pull loop; takeover, backfill and release.
+  - Routes: `/api/cloud/*`, `/api/projects/status`.
+  - `cloud.json`, `cloud/projects.json`.
+- **Media:** `cloud_media.ts`.
+  - originals, proxies, excerpts and analysis;
+  - the loopback reader, now an axum route (`/api/cloud/reader/*`);
+  - `/api/cloud/preview`;
+  - `cloud_blocks.ts` 2 MiB block cache;
+  - the hashes and no-footage registries.
+- **Archive and footage:** `archive.ts` and restore; footage `where/pull/evict/idle/held`; `footage_map`; `old_copies`.
+- **Sync:** `chat_sync`, `effect_cloud`, `research_cloud`.
+- **Team presence:** `machines_line.ts` websocket + `team_feed.ts` (ping `team: true`).
+- **Reviews and Drive:**
+  - Reviews and shares: `reviews.ts`, `/share`, `/review*`, `exports/{cloud,fetch,drive}`.
+  - Drive: `drive.ts`, `drive_import.ts`, `import-drive`.
+- **Reports and updates:**
+  - Reports and remote support: `log_ship`, `problem_reports`, `remote_actions`.
+  - `update.ts` self-update.
+- **Tunnel (`tunnel.ts`):**
+  - pinned `cloudflared` child;
+  - a door listener with RS256 JWT / JWKS (audience `edit`) and a 12 h door cookie;
+  - `/remote/{hello,session,diagnostics,logs,admin}`.
+
+### S6a — MCP server and the editing model (needs S3)
+
+- **MCP server (`mcp/`):**
+  - JSON-RPC over `POST /mcp`: batches, 202 for notifications, `Mcp-Session-Id` (the newest 500), versions 2024-11-05 … 2025-11-25.
+  - `?project=` / `?by=edit`.
+  - `tools.json` (133 tools), with `_meta.anthropic/alwaysLoad` false except the 15 core tools.
+  - The `edit_project` prompt.
+  - `mcp/scoped.ts` per-token servers.
+- **Editing logic:**
+  - `edit_tools.ts` (30 tools).
+  - `edit_plan.ts` (transactional plan apply; the pure parts belong in `edit-core`), `edit_review.ts`.
+  - `captions.ts`, `subtitles.ts`, `captions_tools`, `subtitles_tools`, `faces`, `framing`, `cutin`.
+  - `changes.ts` tools `edit_history` / `undo_changes`, reusing S1's log.
+  - `ranges`, `reframe`, `addon_tools`, `agent_reports`, `reset`, `channel_uses`.
+- **Relay-backed audio and speech:** `transcribe.ts` (Scribe), `voices.ts`, `voice.ts`, `music_removal.ts`, `languages.ts`, `watch.ts`.
+
+### S6b — The in-app agent (needs S6a)
+
+**Running Claude Code**
+- `agent.ts` drives the user's `claude` binary. The Node-only Agent SDK is replaced by its wire protocol: `claude -p --input-format stream-json --output-format stream-json --verbose`, plus `--mcp-config` (pointing at `/mcp?project=<id>&by=edit`), `--permission-mode dontAsk`, `--resume <thread>`, and allowed and disallowed tools.
+- `claude.ts` helpers.
+
+**Turns and chat**
+- Turn jobs and their resume; `turn_status`, `busy`.
+- Chat file, queue, steer, pause and resume, slots (one per 8 GB, at most 4), plan limit and usage, first-prompt.
+- `agent_sessions` pruning.
+- `/api/agent*`, `/api/models`, `/api/projects/{id}/agent*`, `chat-pictures`, `/api/host/agents`.
+
+**CLI fix**
+- `edit do`: `cli.ts:482` posts to `/agent/send`, which no server has. Point it at `POST /api/projects/{id}/agent`.
+
+### S6c — Coded effects and headless Chrome (needs S2, S3)
+
+- **Chrome:** `chrome_devtools.ts` (headless shell fetched to `<home>/bin`, DevTools over pipes on fds 3/4), `browser_slots`, `frame_capture` (`edit capture-frames`).
+- **Effects (`effects.ts`):**
+  - `effects/{cancel,render}`;
+  - `/api/effects/{key}/{*rest}`, where the key is random per start and exempt from host and token checks;
+  - render keys, `fs` watch of each project's effects folder;
+  - `effect_runtime.html`, `effect_watch.html`, `effect_map.html` + `map_glow.html` (embedded);
+  - `/v1/3dtiles/*` forwarding.
+- **Other Chrome and WebKit callers:**
+  - `webkit_page.ts`: the macOS Swift helper and the GTK helper;
+  - `evidence_capture.ts`;
+  - live-drawn frames for `/frame/{n}` (S1's gap).
+- **Effect MCP tools:** `effect_tools.ts` (19 tools) and the library (`agent_library.ts`, skills).
+
+### S7 — Script mode, the Writer (needs S5, S6b)
+
+**Scope:** `script/` (65 files, 24.6k lines); `script.ts`, `script_sync.ts`, `script_pull.ts`, `script_tools.ts` (21 tools), `writer_handoff.ts`, `writer_auto_edit.ts`; 79 routes under `/api/writer/*`, `/api/scripts/preview` and `/api/projects/{id}/{script,research,…}`.
+
+**Writer MCP servers:** `/mcp/writer/{token}`, `/mcp/writer-turn/{token}`.
+
+**Writer services**
+- Cloud and locks: `script/cloud.ts` (sync 3 s / pull 120 s / full 30 min), `locks.ts`, `storage.ts` rounds.
+- Footage: `streamed.ts` (footage straight to R2).
+- Transcription: Apple speech through the `edit-speech` helper, then Scribe.
+- Sources and integrations: yt-dlp, Trello, Google Docs.
+
+### S8 — Ideas and Thumbnails (needs S4, S6b; runs alongside S7)
+
+- **Ideas:** `ideas/` (20 routes, `/mcp/ideas/{token}`). The `/api/ideas/frames/{token}/video.mp4` forwarder is read by FFmpeg without a token, so it must be exempt from the token check; Bun may have this bug today.
+- **Thumbnails:** `thumbnails/` (21 routes, `/mcp/thumbnails/{token}`). Covers OpenArt MCP through the relay, Chrome rendering of `/api/thumbnails/renderer`, and `subjectCutout`.
+
+### S9 — The `edit` command in Rust (needs S1's contracts; runs alongside S3/S4)
+
+- **Client and dispatch:**
+  - `cli.ts` + 30 `cli_*.ts` as a clap binary.
+  - `cli_client.ts` contracts: `logs/running.json`, the token header, auto-starting a headless server.
+- **Offline commands:** standalone `clean`, `logs/timeline/timings` readers, `update`, `cloud`, `launcher`, `version`.
+- **Fixes:** drop or implement the help-only `machines/machine/on/tasks`.
+- **Order:** each subcommand lands when its slice's routes do. The client code doesn't depend on the server crate.
+
+### S10 — The window takes the server in; Bun goes (needs all)
+
+- **Window:** `edit-window` embeds the server: `edit_server::serve` on its runtime, with no child process, and keeps `edit-window --url` for remote use.
+- **Static files:** the UI and effect pages are embedded in the binary.
+- **Build, release, CI:**
+  - Justfile `app`, `dev`, `dev-server`, `trial-server`, `check`.
+  - Nightly bundling for macOS and Linux `v*` releases.
+  - CI: the server shards become cargo tests plus the parity suite.
+  - `scripts/acceptance.ts --native` re-pointed.
+- **Cutover:** one nightly ships both with a fallback switch. The by-hand Mac checks (AGENTS.md) pass. Then delete `apps/server`, the `edit-native` addon and the extra binaries.
+- **Docs:** AGENTS.md's command lines are updated, with permission.
+
+## Order and parallel waves (Opus 5.5 delegates)
+
+| Wave | Slices | Delegates |
+|---|---|---|
+| 1 | S2 (or S2a ∥ S2b) | 1–2 |
+| 2 | S3 ∥ S4 ∥ S9 (client side) | 3 |
+| 3 | S5 ∥ S6a ∥ S6c | 3 |
+| 4 | S6b | 1 |
+| 5 | S7 ∥ S8 | 2 |
+| 6 | S10 | 1 |
+
+**Shared files where parallel delegates touch each other's work:**
+- `App` in `lib.rs` (one field each);
+- `routes/mod.rs` (one `merge` line each);
+- `Cargo.toml` dependencies;
+- this file.
+
+Each delegate keeps to its own `routes/<area>.rs` and `<area>/` modules and rebases before committing; nothing else is shared.

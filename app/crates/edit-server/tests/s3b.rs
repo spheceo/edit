@@ -955,7 +955,7 @@ async fn the_exports_folder_and_storage_list_only_exports() {
     let deleted = client
         .post(
             "/api/storage/exports/delete",
-            json!({ "paths": [stray, real.join("notes.txt"), "/etc/hostname"] }),
+            json!({ "paths": [stray, real.join("notes.txt"), "/etc/hosts"] }),
         )
         .await
         .json();

@@ -302,7 +302,7 @@ function spread(f: Awaited<ReturnType<typeof facts>>, count: number) {
 
 const result: Record<string, any> = {
   label: LABEL, startedAt: new Date().toISOString(), api: API,
-  git: { head: await sh("git rev-parse --short HEAD"), subject: await sh("git log -1 --format=%s | cut -c1-120"), dirty: (await sh("git status --porcelain -- apps/web apps/server")).split("\n").filter(Boolean) },
+  git: { head: await sh("git rev-parse --short HEAD"), subject: await sh("git log -1 --format=%s | cut -c1-120"), dirty: (await sh("git status --porcelain -- apps/web crates/edit-server")).split("\n").filter(Boolean) },
   machine: { host: os.hostname(), start: await machine() }, chrome: await sh("/usr/bin/google-chrome --version"),
 };
 try {

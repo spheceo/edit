@@ -27,7 +27,7 @@ Quote the team's words in the rule when they carry the reason. Then apply it thr
 Lasting feedback is taught into the channel's lanes in the library: what a teacher's agent keeps with `remember`, and what that channel's agents read back. The inline engine prompts, the code, and the audits teach the rest.
 
 ## Changing the in-app agent's inline prompts
-Each lane's bare engine/tool mechanics live inline as TypeScript strings where that agent uses them (`app/apps/server/src/mcp/instructions.ts`, `agent.ts`, `thumbnails/run.ts`, `ideas/run.ts`, `writer/plan.ts`, `writer/revise.ts`, `writer/commentary.ts`). Under `just dev` the server restarts automatically on `.ts` saves.
+Each lane's bare engine/tool mechanics live inline in the Rust server where that agent uses them (`app/crates/edit-server/src/mcp/instructions.txt`, `agent/video.txt`, `agent/mod.rs`, `thumbnails/run.rs`, `ideas/run.rs`, `writer_agent.rs`). Under `just dev` the server rebuilds and restarts automatically on saves.
 - Keep the team's wording.
 - Channel-specific rules and editorial taste belong in the channel's library lane; only shared tool/engine mechanics go in code.
 - Ask for one context read, one plan, and one look per stage. Say what to check, never "check with render_frame".

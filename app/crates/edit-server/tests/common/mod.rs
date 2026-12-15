@@ -22,6 +22,7 @@ pub const HOST: &str = "127.0.0.1:7700";
 
 pub struct Home {
     pub dir: tempfile::TempDir,
+    pub root: PathBuf,
     pub web: tempfile::TempDir,
 }
 
@@ -29,6 +30,7 @@ impl Home {
     /// A home, and a built web UI beside it (an index.html and one hashed asset).
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
         let web = tempfile::tempdir().unwrap();
         std::fs::write(
             web.path().join("index.html"),
@@ -41,15 +43,15 @@ impl Home {
             "console.log('edit');".repeat(100),
         )
         .unwrap();
-        Self { dir, web }
+        Self { dir, root, web }
     }
 
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        &self.root
     }
 
     pub fn config(&self) -> Config {
-        let mut config = Config::new(self.dir.path());
+        let mut config = Config::new(&self.root);
         config.port = 0;
         config.web = Some(self.web.path().to_path_buf());
         config

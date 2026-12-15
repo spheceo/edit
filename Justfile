@@ -31,15 +31,6 @@ quickjs *args:
 firecrawl *args:
     @just --justfile app/Justfile firecrawl {{args}}
 
-native *args:
-    @just --justfile app/Justfile native {{args}}
-
-native-compiled *args:
-    @just --justfile app/Justfile native-compiled {{args}}
-
-native-test *args:
-    @just --justfile app/Justfile native-test {{args}}
-
 nightly *args:
     @just --justfile app/Justfile nightly {{args}}
 

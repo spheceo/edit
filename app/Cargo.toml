@@ -6,7 +6,6 @@ members = [
     "crates/edit-render",
     "crates/edit-wasm",
     "crates/edit-engine",
-    "crates/edit-native",
     "crates/edit-window",
     "crates/edit-server",
     "crates/edit-cli",
@@ -67,6 +66,10 @@ opt-level = 3
 
 [profile.dev.package.edit-render]
 opt-level = 3
+
+# Split edit-server's dev codegen finely so incremental rebuilds and test links stay fast.
+[profile.dev.package.edit-server]
+codegen-units = 255
 
 [profile.release]
 # Thin, so a release compiles its programs in minutes (scripts/build-release.sh;

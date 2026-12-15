@@ -88,7 +88,7 @@ const front = signedInFront(api, async request => {
 let tick = 0;
 const timer = setInterval(() => log(sample(roots, tick++ % 4 === 0)), 250);
 try {
-  launch("server", [process.execPath, resolve("apps/server/src/main.ts"), "serve", "--home", home, "--port", String(port)]);
+  launch("server", [resolve("target/release/edit-server"), "serve", "--home", home, "--port", String(port)]);
   while (true) {
     if (performance.now() - start > 30000 || children[0].exitCode != null) throw Error("Server unavailable");
     if (await fetch(api + "/api/health", { signal: AbortSignal.timeout(1000) }).then(r => r.ok, () => false)) break;

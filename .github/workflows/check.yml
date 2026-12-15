@@ -5,8 +5,7 @@ name: Check
 # lint, generated-types drift) on the platform Edit ships for. Until Nov 1 2026
 # nothing ran this in CI — `just publish` ran it locally and `just nightly` ran
 # nothing — so a broken main could reach every install on the Nightly channel.
-# Since S10 (MIGRATION.md) Edit's server is Rust (crates/edit-server); the Bun
-# server's own checks (`just check-app`) run by hand while apps/server is here.
+# Edit's server is Rust (crates/edit-server).
 
 on:
   push:
@@ -74,7 +73,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/.rust-passed
-          key: ${{ matrix.part }}-passed-${{ matrix.target }}-${{ steps.stable.outputs.sha }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/server/src/*.html', 'app/apps/server/src/mcp/tools.json', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml', 'app/Justfile') }}
+          key: ${{ matrix.part }}-passed-${{ matrix.target }}-${{ steps.stable.outputs.sha }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml', 'app/Justfile') }}
       # The web app (and acceptance's UI) needs the WASM preview engine (gitignored, built
       # from Rust): engine-cache.yml's copy when there is one, else built.
       - id: wasm
@@ -193,7 +192,7 @@ jobs:
       - id: key
         run: |
           recipe="$(sed -n -e '/^rust_crates :=/p' -e '/^check-rust:/,/^$/p' Justfile | shasum -a 256 | cut -c1-16)"
-          echo "key=rust-passed-aarch64-apple-darwin-$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16)-$recipe-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/server/src/*.html', 'app/apps/server/src/mcp/tools.json', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml') }}" >> "$GITHUB_OUTPUT"
+          echo "key=rust-passed-aarch64-apple-darwin-$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16)-$recipe-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml') }}" >> "$GITHUB_OUTPUT"
       - id: passed
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:

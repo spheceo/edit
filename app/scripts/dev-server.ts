@@ -1,15 +1,8 @@
-// The dev server, kept running (`just dev`, `just dev-server`): Edit's Rust server (crates/edit-server, MIGRATION.md
-// S10), `--bun` for the TypeScript one (apps/server) while it's still here. Each change to what the server is made of
-// starts a fresh server: for Rust, a save in its crates (or an effect page it embeds) builds it again (`cargo build
-// -p edit-server -p edit-cli`, one build at a time) and a build that succeeded is started; for Bun, its source, the
-// shared types, and the native addon `just native` swaps in. The binary built is copied out of cargo's target
-// (target/dev-server) before it runs: the target is shared between checkouts (CARGO_TARGET_DIR), and another
-// one's build there must never replace the server this one runs. Not `bun --watch`, which
-// reloads inside one process and keeps a handle on every file it has seen:
-// after a day of reloads it ran out (EMFILE, Nov 2, 3 and 4 2026) and hung
-// with 7700 closed, three times on Nov 4 alone, until someone killed it. A
-// fresh process each time can't pile them up, and the watch here is a handful
-// of directory watchers.
+// The dev server, kept running (`just dev`, `just dev-server`): Edit's Rust server (crates/edit-server).
+// Each change to what the server is made of starts a fresh server: a save in its crates (or an effect page it embeds)
+// builds it again (`cargo build -p edit-server -p edit-cli`, one build at a time) and a build that succeeded is started.
+// The binary built is copied out of cargo's target (target/dev-server) before it runs: the target is shared between
+// checkouts (CARGO_TARGET_DIR), and another one's build there must never replace the server this one runs.
 //
 // A change while the server is in the middle of something (Claude on a
 // thumbnail, an export: /api/health's busy) waits for it, at most 20 minutes,
@@ -17,15 +10,14 @@
 // exits, and when it stops answering /api/health for a minute (a hang).
 // Ctrl-C (or the recipe ending) stops it.
 //
-//   bun scripts/dev-server.ts [--bun] [serve's options]    (from app/, with the recipe's environment)
+//   bun scripts/dev-server.ts [serve's options]    (from app/, with the recipe's environment)
 
 import { chmodSync, copyFileSync, existsSync, mkdirSync, renameSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 
 const ROOT = join(import.meta.dir, "..");
-const BUN = process.argv.includes("--bun");
-// Anything else after the script goes to `serve` (`--port 7720 --home /tmp/x` for a second one); the port is watched for health.
-const ARGS = process.argv.slice(2).filter((arg) => arg !== "--bun");
+// Anything after the script goes to `serve` (`--port 7720 --home /tmp/x` for a second one); the port is watched for health.
+const ARGS = process.argv.slice(2);
 const portAt = ARGS.indexOf("--port");
 const PORT = (portAt >= 0 ? Number(ARGS[portAt + 1]) : 0) || 7700;
 const HEALTH = `http://127.0.0.1:${PORT}/api/health`;
@@ -34,21 +26,14 @@ const TARGET = process.env.CARGO_TARGET_DIR || join(ROOT, "target");
 const RUN_DIR = join(ROOT, "target", "dev-server");
 const SERVER = join(RUN_DIR, "edit-server");
 
-/** What the server is made of: a change in any of these starts a fresh one (built first, for Rust). */
-const WATCHED: { dir: string; recursive: boolean; matches: (file: string) => boolean }[] = BUN
-  ? [
-      { dir: join(ROOT, "apps/server/src"), recursive: true, matches: (file) => /\.(ts|tsx|json|html|css|js)$/.test(file) },
-      { dir: join(ROOT, "packages/edit-types/src"), recursive: true, matches: (file) => /\.ts$/.test(file) },
-      // `just native` renames the new addon into place.
-      { dir: join(ROOT, "crates/edit-native"), recursive: false, matches: (file) => file.endsWith(".node") },
-    ]
-  : [
-      ...["edit-server", "edit-core", "edit-engine", "edit-render", "edit-clean"].map((crate) => ({
-        dir: join(ROOT, "crates", crate, "src"),
-        recursive: true,
-        matches: (file: string) => /\.(rs|wgsl|html|js|json|txt)$/.test(file),
-      })),
-    ];
+/** What the server is made of: a change in any of these rebuilds and starts a fresh one. */
+const WATCHED: { dir: string; recursive: boolean; matches: (file: string) => boolean }[] = [
+  ...["edit-server", "edit-core", "edit-engine", "edit-render", "edit-clean"].map((crate) => ({
+    dir: join(ROOT, "crates", crate, "src"),
+    recursive: true,
+    matches: (file: string) => /\.(rs|wgsl|html|js|json|txt)$/.test(file),
+  })),
+];
 
 const say = (line: string) => console.error(`dev: ${line}`);
 
@@ -100,13 +85,12 @@ function rebuild(why: string): void {
 }
 
 function start(): void {
-  if (!BUN && !existsSync(SERVER)) {
+  if (!existsSync(SERVER)) {
     say("no server built yet: save a change once it builds");
     return;
   }
   startedAt = Date.now();
-  const command = BUN ? ["bun", "apps/server/src/main.ts", "serve", ...ARGS] : [SERVER, "serve", ...ARGS];
-  const spawned = Bun.spawn(command, { cwd: ROOT, stdin: "ignore", stdout: "inherit", stderr: "inherit", env: process.env });
+  const spawned = Bun.spawn([SERVER, "serve", ...ARGS], { cwd: ROOT, stdin: "ignore", stdout: "inherit", stderr: "inherit", env: process.env });
   child = spawned;
   void spawned.exited.then((code) => {
     if (child !== spawned) return;
@@ -209,8 +193,7 @@ for (const one of WATCHED) {
           timer: setTimeout(() => {
             const file = pending?.file ?? name;
             pending = null;
-            if (BUN) changed(`${file} changed`);
-            else rebuild(`${file} changed`);
+            rebuild(`${file} changed`);
           }, 300),
         };
       }),
@@ -259,9 +242,7 @@ process.on("SIGINT", quit);
 process.on("SIGTERM", quit);
 process.on("SIGHUP", quit);
 
-if (BUN) start();
-else
-  void build().then((built) => {
-    if (!built) say("the server didn't build; starting the last one built, if there is one");
-    start();
-  });
+void build().then((built) => {
+  if (!built) say("the server didn't build; starting the last one built, if there is one");
+  start();
+});

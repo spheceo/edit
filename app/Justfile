@@ -23,51 +23,9 @@ types:
         cargo test -q -p edit-core -p edit-engine --features edit-core/ts,edit-engine/ts export_bindings >/dev/null
     bun packages/edit-types/scripts/index.ts
 
-# The native addon (crates/edit-native/edit-native.node and its index.d.ts),
-# for the Bun server; `just native debug` for a quick unoptimised one.
-native profile="release":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd crates/edit-native
-    [ -d node_modules ] || bun install --frozen-lockfile
-    # Built beside it, then swapped in by rename: a server running the addon keeps the file it mapped. Written in
-    # place (Nov 2), `just dev`'s rebuild changed the code under the trial server's export, which failed mid-chunk.
-    out="$(mktemp -d)"
-    trap 'rm -rf "$out"' EXIT
-    if [ "{{profile}}" = release ]; then
-        bun node_modules/.bin/napi build --release -o "$out" --dts index.d.ts
-        { [ "$(uname)" != Darwin ] || codesign -s - -f "$out/edit-native.node"; }  # ad hoc: a Mac runs nothing unsigned
-    else
-        bun node_modules/.bin/napi build -o "$out" --dts index.d.ts
-    fi
-    if [ -f "$out/index.d.ts" ]; then cp "$out/index.d.ts" index.d.ts; fi
-    cp "$out/edit-native.node" edit-native.node.next
-    mv -f edit-native.node.next edit-native.node
-
-# The native addon's smoke tests under Bun (builds it first; GPU tests skip
-# without one, or with EDIT_NO_GPU=1), and its types
-native-test: (native "debug") native-tests
-
-# The addon's own tests on the addon as it is (CI builds it or restores it from its cache first).
-native-tests:
-    cd crates/edit-native && { [ -d node_modules ] || bun install --frozen-lockfile; } && bun test && bun run typecheck
-
-# The addon embedded in a `bun build --compile` binary, run from elsewhere
-# with the .node out of the way (what shipping it inside `edit` relies on)
-native-compiled: (native "debug")
-    #!/usr/bin/env bash
-    set -euo pipefail
-    dir="$(mktemp -d)"
-    trap 'mv -f crates/edit-native/edit-native.node.away crates/edit-native/edit-native.node 2>/dev/null || true; rm -rf "$dir"' EXIT
-    bun build --compile crates/edit-native/test/compiled/main.ts --outfile "$dir/edit-compiled"
-    { [ "$(uname)" != Darwin ] || codesign -s - -f "$dir/edit-compiled"; }  # ad hoc: a Mac runs nothing unsigned
-    mv crates/edit-native/edit-native.node crates/edit-native/edit-native.node.away
-    mkdir "$dir/home"
-    (cd "$dir" && ./edit-compiled "$dir/home")
-
 # Install the Bun workspace's dependencies (apps/*, packages/*; first run only)
 web-install:
-    @if [ ! -d apps/web/node_modules ] || [ ! -d apps/server/node_modules ]; then bun install; fi
+    @if [ ! -d apps/web/node_modules ]; then bun install; fi
 
 # Build the UI into apps/web/dist (embedded into the binaries that ship)
 web: wasm web-install
@@ -179,17 +137,9 @@ release: web
 serve-build: web serve-build-bin
 
 # The trial server for the in-app agent's trials (scripts/trial-server.sh):
-# :7710, data in ~/.edit-trials, no bun --watch. start|stop|restart|status|code|log
+# :7710, data in ~/.edit-trials. start|stop|restart|status|code|log
 trial-server *args:
     scripts/trial-server.sh {{args}}
-
-# The bad-day tests (scripts/bad-day, final.md section 3): a real Edit from source against stand-ins,
-# through a bad line, frozen and killed on cue, in a sandbox capped at 6 GB with no network of its own.
-# `just bad-day` runs every case, `just bad-day slow-cut` one, `just bad-day --at 7b59f4e2 slow-cut`
-# runs Edit as it was at that commit (exported with git archive into ~/.cache/edit-bad-day). A run that
-# passes removes its folder, only the last five failed ones are kept; `--keep` keeps this run's.
-bad-day *args:
-    bun scripts/bad-day/run.ts "$@"
 
 serve-build-bin:
     #!/usr/bin/env bash
@@ -243,11 +193,11 @@ publish: check
         exit 1
     fi
     # Put the version back if anything fails before the release commit.
-    trap 'git checkout -- Cargo.toml Cargo.lock apps/web/package.json apps/server/package.json' ERR
+    trap 'git checkout -- Cargo.toml Cargo.lock apps/web/package.json' ERR
     sed -i '' "s/^version = \"$current\"/version = \"$version\"/" Cargo.toml
-    sed -i '' "s/\"version\": \"$current\"/\"version\": \"$version\"/" apps/web/package.json apps/server/package.json
+    sed -i '' "s/\"version\": \"$current\"/\"version\": \"$version\"/" apps/web/package.json
     cargo update --workspace -q
-    git commit -q -m "Release $tag" Cargo.toml Cargo.lock apps/web/package.json apps/server/package.json
+    git commit -q -m "Release $tag" Cargo.toml Cargo.lock apps/web/package.json
     trap - ERR
     git tag "$tag"
     git push origin main "$tag"
@@ -321,8 +271,7 @@ nightly *args:
     echo "Pushed $tag. GitHub Actions waits for Check on it (Mac and Linux), then builds and publishes it (~10 min after):"
     echo "  https://github.com/spheceo/edit/actions/workflows/release.yml"
 
-# Edit's Rust server on :7700 (built again and restarted on a Rust change; `just dev-server --bun` for the Bun
-# one) plus Vite with hot reload on :5173. Over Tailscale, open http://<machine>:5173 (redirects to HTTPS).
+# Edit's Rust server on :7700 (built again and restarted on a Rust change) plus Vite with hot reload on :5173. Over Tailscale, open http://<machine>:5173 (redirects to HTTPS).
 dev: wasm web-install firecrawl
     #!/usr/bin/env bash
     set -euo pipefail
@@ -340,8 +289,7 @@ dev: wasm web-install firecrawl
     trap 'kill $SERVER $ENGINE 2>/dev/null || true' EXIT INT TERM
     bun run --cwd apps/web dev
 
-# The dev server alone (:7700), as `just dev` runs it, for when Vite is already up or the server's loop went away;
-# `just dev-server --bun` runs the TypeScript server (apps/server) instead, while it's still here
+# The dev server alone (:7700), as `just dev` runs it, for when Vite is already up or the server's loop went away
 dev-server *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -357,7 +305,6 @@ copy-to-dev *args:
 # typechecker misses (promises nobody awaits, a hook out of place, comparisons
 # that can't be true). Errors fail; warnings are counted for clean-up.
 lint:
-    node_modules/.bin/oxlint --type-aware --tsconfig apps/server/tsconfig.json apps/server
     node_modules/.bin/oxlint --type-aware --tsconfig apps/web/tsconfig.json apps/web
     node_modules/.bin/oxlint apps/relay/src packages
 
@@ -366,7 +313,6 @@ lint:
 rust_crates := "--workspace"
 
 # What CI's Check runs: the Rust (the server's tests too), the generated types, and the web app's tests and lint.
-# The Bun server's own (check-app, check-ts, check-tests) still run by hand while apps/server is here.
 check: check-rust check-server types-committed check-web lint
 
 # The web app's typecheck and tests.
@@ -402,37 +348,7 @@ check-server shard="1/1":
     done
     cargo test --config 'profile.dev.package.edit-server.codegen-units=255' -p edit-server "${args[@]}"
 
-# Everything but the server's tests: the same TypeScript anywhere, so CI runs it on Linux alone. Like
-# check-tests, it takes the debug addon as built already (`just native debug`, or CI's cache of it).
-check-ts: types-committed check-ts-code
-
 # The generated TS types are committed: they must match the Rust.
 types-committed: types
     git diff --exit-code -- packages/edit-types
     test -z "$(git status --porcelain -- packages/edit-types)"
-
-# check-ts but the generated types: CI's Check, where these Rust sources and these types matched before.
-check-ts-code:
-    just native-tests
-    # So is the addon's index.d.ts (napi writes it as it builds).
-    git diff --exit-code -- crates/edit-native/index.d.ts
-    bun run --cwd apps/web typecheck
-    bun run --cwd apps/web test
-    bun run --cwd apps/server typecheck
-    just lint
-
-# `shard` of the server's tests (1/2, 2/2: CI's two jobs side by side, balanced by test/timings.json), one after
-# another, on the debug addon as built already: in parallel on CI's runners FFmpeg- and encoder-heavy tests timed out (Nov 11:
-# two hung on the Mac's hardware encoder, three thumbnail tests at 60 s on Linux), where one after another they
-# always passed.
-# `timings`: this platform's (CI's Mac runs its own slow tests: on Linux's timings its halves took 273 s and
-# about 130 s, Nov 11). Each run writes what it measured back to that file (this shard's tests only), which CI
-# keeps as an artifact to refresh it from.
-# On the FFmpeg Edit ships when this checkout has it (scripts/ffmpeg.sh into ffmpeg/, as CI's ci-tools/bin): Bun reads
-# PATH once as it starts, so only the command can put it first (Nov 22: Ubuntu's own 8.0.1 skipped proxy_pieces' seam test).
-check-tests shard="1/1" timings="test/timings.json":
-    { [ ! -x ffmpeg/ffmpeg ] || export PATH="$PWD/ffmpeg:$PATH"; } && cd apps/server && bun test --timeout=30000 --timings={{timings}} --update-timings --shard={{shard}}
-
-# Here, on a desk with the cores for it: the server's tests in parallel (package.json's test), on Edit's FFmpeg as above.
-check-app: (native "debug") check-ts
-    { [ ! -x ffmpeg/ffmpeg ] || export PATH="$PWD/ffmpeg:$PATH"; } && bun run --cwd apps/server test

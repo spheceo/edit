@@ -32,6 +32,8 @@ pub struct Config {
     pub web: Option<PathBuf>,
     /// Whether internal `/api/*` routes want the home's token (`checkApiAccess`). On for a real server.
     pub token: bool,
+    /// Headless in a terminal (`edit serve`): signing in is a code printed on stderr (accounts.rs).
+    pub sign_in_on_terminal: bool,
 }
 
 impl Config {
@@ -42,6 +44,7 @@ impl Config {
             host: None,
             web: None,
             token: true,
+            sign_in_on_terminal: false,
         }
     }
 
@@ -181,15 +184,92 @@ pub fn allowed_hosts(host: Option<&str>, machine: Option<&str>) -> Vec<String> {
     allowed
 }
 
-/// FFmpeg as Edit runs it: `edit-ffmpeg` beside this binary (a release), else the one on PATH.
+/// A program shipped with this build: beside this binary (a release's folder), else in its Edit.app's Resources
+/// (the window's binary, `Contents/MacOS/edit-window`, runs the server since S10; the tools stay in Resources).
+pub fn shipped(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let dir = exe.parent()?;
+    [dir.join(name), dir.join("../Resources").join(name)]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// FFmpeg as Edit runs it: the `edit-ffmpeg` shipped with this build (a release), else the one on PATH.
 pub fn tool(name: &str) -> std::ffi::OsString {
-    let shipped = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(format!("edit-{name}"))));
-    match shipped {
-        Some(path) if path.is_file() => path.into_os_string(),
-        _ => name.into(),
+    match shipped(&format!("edit-{name}")) {
+        Some(path) => path.into_os_string(),
+        None => name.into(),
     }
+}
+
+/// Whether something already listens on 127.0.0.1:`port` (another Edit, most likely).
+pub fn port_taken(port: u16) -> bool {
+    port != 0 && std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+}
+
+/// The keys a Finder or launchd start lacks that Edit needs (window.ts `KEYS`): Homebrew's PATH (FFmpeg, Claude)
+/// and the library's sign-in.
+const SHELL_KEYS: [&str; 5] = [
+    "PATH",
+    "CLAUDE_CONFIG_DIR",
+    "GOOGLE_DRIVE_CLIENT_ID",
+    "GOOGLE_DRIVE_CLIENT_SECRET",
+    "GOOGLE_DOCS_REFRESH_TOKEN",
+];
+
+/// Opened from Finder (the window) or started by launchd or systemd (`EDIT_ADOPT_SHELL_ENV=1`), Edit gets a bare
+/// environment: no Homebrew on PATH and none of the shell's keys. They're borrowed from the user's login shell, as a
+/// terminal would have them (window.ts `adoptShellEnv`): PATH always, the others only when unset. A shell profile
+/// that waits on something is given 3 s. Call it before any thread starts: it sets the process's environment.
+pub fn adopt_shell_env() {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() {
+        return;
+    }
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/zsh".to_owned());
+    let Ok(mut child) = std::process::Command::new(&shell)
+        .args(["-ilc", "env -0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        return;
+    };
+    let (sender, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        let _ = sender.send(out);
+    });
+    // Ends when the shell has printed everything (its stdout closes), or after 3 s, when it's killed.
+    let out = said.recv_timeout(std::time::Duration::from_secs(3));
+    let _ = child.kill();
+    let _ = child.wait();
+    let Ok(out) = out else { return };
+    for (key, value) in shell_env(&out) {
+        std::env::set_var(key, value);
+    }
+}
+
+/// What of `env -0`'s output to take: the shell keys Edit needs, PATH always, the others only when unset here.
+fn shell_env(out: &[u8]) -> Vec<(String, String)> {
+    out.split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            let (key, value) = entry.split_once('=')?;
+            let missing = std::env::var(key).map_or(true, |now| now.is_empty());
+            (SHELL_KEYS.contains(&key) && (key == "PATH" || missing) && !value.is_empty())
+                .then(|| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 /// Holds `<home>/server.lock` for the life of the process; false when another process holds it.
@@ -202,4 +282,19 @@ pub fn hold_lock(home: &Path) -> Option<std::fs::File> {
         .ok()?;
     file.try_lock().ok()?;
     Some(file)
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_keys_edit_needs_come_from_the_shell() {
+        let out = b"PATH=/opt/homebrew/bin:/usr/bin\0SECRET=x\0CLAUDE_CONFIG_DIR=\0junk\0";
+        let taken = shell_env(out);
+        assert_eq!(
+            taken,
+            vec![("PATH".to_owned(), "/opt/homebrew/bin:/usr/bin".to_owned())]
+        );
+    }
 }

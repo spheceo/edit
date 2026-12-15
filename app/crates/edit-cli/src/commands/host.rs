@@ -181,10 +181,18 @@ pub fn heavy_line(heavy: &J) -> Option<String> {
     } else {
         format!(" · {work}{more}")
     };
+    // The Rust server has no machine-wide heavy-work budget yet (MIGRATION.md S10b): the load alone, not blanks.
+    let budget = if heavy.get("budget").is_null() {
+        String::new()
+    } else {
+        format!(
+            "{} of this machine's budget {} · ",
+            heavy.get("used").cell(),
+            heavy.get("budget").cell()
+        )
+    };
     Some(format!(
-        "Heavy work: {} of this machine's budget {} · load {}/{}{work}{waiting}",
-        heavy.get("used").cell(),
-        heavy.get("budget").cell(),
+        "Heavy work: {budget}load {}/{}{work}{waiting}",
         to_fixed(load, 1),
         J::number_text(cores)
     ))
@@ -1193,7 +1201,7 @@ pub async fn open_page(client: &Client, page: &str) -> Res<()> {
 }
 
 /// Chrome's command for Edit's window onto the server at `port` (linux_desktop.ts `windowCommand`), or None.
-fn window_command(home: &str, port: u16) -> Option<Vec<String>> {
+pub fn window_command(home: &str, port: u16) -> Option<Vec<String>> {
     const CHROMES: &[&str] = &[
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -1375,6 +1383,23 @@ async fn jobs(client: &Client, given: &Flags, what: Option<&str>, key: Option<&s
 mod tests {
     use super::*;
     use crate::table::ANY;
+
+    #[test]
+    fn heavy_work_says_the_budget_only_when_the_server_keeps_one() {
+        let empty: Vec<J> = Vec::new();
+        let bun = obj! { "entries" => empty.clone(), "memoryWaits" => empty.clone(), "load" => 30.0, "cores" => 32.0, "used" => 1.0, "budget" => 2.0 };
+        assert_eq!(
+            heavy_line(&bun).as_deref(),
+            Some("Heavy work: 1 of this machine's budget 2 · load 30.0/32")
+        );
+        let rust = obj! { "entries" => empty.clone(), "memoryWaits" => empty.clone(), "load" => 30.0, "cores" => 32.0 };
+        assert_eq!(
+            heavy_line(&rust).as_deref(),
+            Some("Heavy work: load 30.0/32")
+        );
+        let idle = obj! { "entries" => empty.clone(), "memoryWaits" => empty, "load" => 1.0, "cores" => 32.0 };
+        assert_eq!(heavy_line(&idle), None);
+    }
 
     #[test]
     fn jobs_say_their_times_in_their_own_cells() {

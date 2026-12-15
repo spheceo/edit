@@ -79,13 +79,18 @@ for path in "$TMP"/unpacked/*; do
   esac
   mv "$path" "$PREFIX/$tool"
 done
+# Linux's slow-motion smoothing (RIFE), a folder the server finds beside itself.
+if [ -d "$TMP/unpacked/rife" ]; then
+  rm -rf "$PREFIX/rife"
+  mv "$TMP/unpacked/rife" "$PREFIX/rife"
+fi
 chmod +x "$TMP/unpacked/edit"
 mv "$TMP/unpacked/edit" "$PREFIX/edit"
 
 echo
 echo "$("$PREFIX/edit" --version) is in $PREFIX/edit."
 # `edit` on PATH (a link in Homebrew's bin, or ~/.local/bin and one line in the shell's rc), and on Linux Edit in
-# the desktop's apps: Edit keeps both as it starts too (apps/server/src/host.ts `keepOnPath`).
+# the desktop's apps: Edit keeps both as it starts too (crates/edit-server/src/launcher.rs).
 "$PREFIX/edit" launcher || true
 RESOLVED="$(command -v edit 2>/dev/null || true)"
 # A Homebrew or ~/.local/bin link to this Edit counts as Edit; only another program is a shadow.

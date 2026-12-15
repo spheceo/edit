@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # The trial server: a second Edit on this Mac for the in-app agent's trials and
-# the teaching loop (the user, Oct 31), on its own port and data folder, run
-# from this checkout WITHOUT bun --watch, so other sessions' saves never restart
-# it mid-trial; restart it on purpose between trials to pick up new code.
+# the teaching loop (the user, Oct 31), on its own port and data folder: Edit's
+# Rust server built from this checkout (`cargo build -p edit-server -p edit-cli`
+# as it starts) and copied into the trial home's bin, so neither other sessions'
+# saves nor another checkout's build in the shared target change it mid-trial;
+# restart it on purpose between trials to pick up new code.
 # EDIT_TRIALS=1 keeps it out of the team's work (review fixes, Writer jobs, idea
 # runs, first prompts, remote support): this Mac's id is the fixing computer's.
 # Its own sign-in (one Keychain item per data folder): the first start prints a
@@ -17,6 +19,7 @@ set -uo pipefail
 PORT="${EDIT_TRIAL_PORT:-7710}"
 HOME_DIR="${EDIT_TRIAL_HOME:-$HOME/.edit-trials}"
 APP="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$HOME_DIR/bin"
 PIDFILE="$HOME_DIR/trial-server.pid"
 LOG="$HOME_DIR/logs/trial-server.out"
 
@@ -25,7 +28,12 @@ healthy() { curl -s -m 3 "http://127.0.0.1:$PORT/api/health" >/dev/null; }
 
 start() {
   if running; then echo "trial server already running (pid $(cat "$PIDFILE")) on :$PORT"; return 0; fi
-  mkdir -p "$HOME_DIR/logs"
+  mkdir -p "$HOME_DIR/logs" "$BIN"
+  (cd "$APP" && cargo build -p edit-server -p edit-cli) || { echo "the server didn't build"; return 1; }
+  local target="${CARGO_TARGET_DIR:-$APP/target}"
+  for name in edit-server edit; do
+    cp "$target/debug/$name" "$BIN/$name.next" && mv -f "$BIN/$name.next" "$BIN/$name" || return 1
+  done
   (
     cd "$APP" || exit 1
     # The dev server's keys (`just dev`): Drive and Docs, the YouTube proxy.
@@ -39,7 +47,7 @@ start() {
     # Dev talks to dev: its own relay (edit-relay-dev: Infisical dev's keys, dev's Convex and R2). Installed builds use the live one.
     export EDIT_RELAY_URL="${EDIT_RELAY_URL:-https://edit-relay-dev.sphe-g-personal.workers.dev}"
     export EDIT_TRIALS=1 EDIT_HOME="$HOME_DIR" EDIT_CLOUD_HOLDER="$(scutil --get LocalHostName 2>/dev/null || hostname)-trials"
-    nohup bun apps/server/src/main.ts serve --port "$PORT" --home "$HOME_DIR" >> "$LOG" 2>&1 &
+    nohup "$BIN/edit-server" serve --port "$PORT" --home "$HOME_DIR" >> "$LOG" 2>&1 &
     echo $! > "$PIDFILE"
   )
   for _ in $(seq 1 90); do healthy && break; sleep 2; done
@@ -58,7 +66,7 @@ stop() {
 }
 
 # Through the `edit` command: the server refuses its internal routes to anything else (a bare curl gets a 403).
-signed_in() { (cd "$APP" && bun apps/server/src/main.ts whoami --port "$PORT" --home "$HOME_DIR" >/dev/null 2>&1); }
+signed_in() { "$BIN/edit" whoami --port "$PORT" --home "$HOME_DIR" >/dev/null 2>&1; }
 
 # The latest sign-in code and link Edit printed (a new one comes when it runs out).
 code() {

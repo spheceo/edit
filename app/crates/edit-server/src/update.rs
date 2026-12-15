@@ -12,8 +12,14 @@
 //! feed's tags change (or every 30 min, every 3 while a tag is still building). Only release builds (`EDIT_BUILD`
 //! set) update themselves; a source build would otherwise swap out cargo's.
 //!
-//! Edit.app's zip (macOS bundles, signature checked) and the release archive's layout for the Rust server are Slice
-//! 10's (MIGRATION.md): this installs the `edit-<target>.tar.gz` archive's binary named as the running one.
+//! What's installed depends on where this program runs (MIGRATION.md S10):
+//!
+//! - In an Edit.app (`Contents/MacOS/edit-window`, the window with the server inside it, or the same binary serving
+//!   headless): `Edit-<target>.zip`, the whole bundle replaced, its signature checked first and, when this one is
+//!   signed by Edit's team, that the new one is too (update.ts `installApp`; a signed app can't have files swapped
+//!   inside it). The window opens the new app again; a headless server starts again as its new binary.
+//! - Anywhere else (a release's folder: `edit`, `edit-server` or `edit-window`, and the tools): `edit-<target>.tar.gz`,
+//!   every program in it swapped in beside this one, the one running kept as `<name>.prev`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -150,8 +156,34 @@ pub fn asset_target() -> &'static str {
     }
 }
 
+/// What this install updates from: Edit.app's zip when it runs inside one, else the release archive.
 fn asset_name() -> String {
-    format!("edit-{}.tar.gz", asset_target())
+    if running_bundle().is_some() {
+        format!("Edit-{}.zip", asset_target())
+    } else {
+        format!("edit-{}.tar.gz", asset_target())
+    }
+}
+
+/// The Edit.app `exe` is part of (`…/Edit.app/Contents/MacOS/edit-window`, `…/Contents/Resources/edit`), if it is.
+pub fn app_bundle(exe: &Path) -> Option<PathBuf> {
+    let folder = exe.parent()?;
+    let contents = folder.parent()?;
+    let bundle = contents.parent()?;
+    let inside = matches!(folder.file_name()?.to_str()?, "MacOS" | "Resources");
+    (inside
+        && contents.file_name()? == "Contents"
+        && bundle.extension().is_some_and(|ext| ext == "app"))
+    .then(|| bundle.to_path_buf())
+}
+
+/// The Edit.app this program runs from, if it does (macOS only: elsewhere a folder named so is just a folder).
+pub fn running_bundle() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    app_bundle(&std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
 /// The channel set in `<home>/update.json`: nightly unless set to stable.
@@ -163,7 +195,7 @@ pub fn read_channel(home: &Path) -> String {
     if stable { "stable" } else { "nightly" }.to_owned()
 }
 
-fn write_channel(home: &Path, channel: &str) -> Result<(), String> {
+pub fn write_channel(home: &Path, channel: &str) -> Result<(), String> {
     let path = home.join("update.json");
     std::fs::create_dir_all(home)
         .and_then(|()| std::fs::write(&path, format!("{}\n", json!({ "channel": channel }))))
@@ -363,7 +395,49 @@ async fn offered(value: &Value, only_ahead: bool) -> Result<Option<Release>, Str
     }))
 }
 
+/// The newest build on `channel` with an archive for this machine, ahead of this one or not (`edit update --check`).
+pub async fn newest(channel: &str) -> Result<Option<Release>, String> {
+    ask_any(channel, &Sources::default().api, false).await
+}
+
+/// The build tagged `tag` (`edit update --to nightly-110`), older ones too.
+pub async fn tagged(tag: &str) -> Result<Release, String> {
+    let api = Sources::default().api;
+    let encoded: String = tag
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect();
+    let (code, body) = fetch_text(&format!("{api}/tags/{encoded}")).await?;
+    if code == 404 {
+        return Err(format!("there's no release {tag}"));
+    }
+    if code != 200 {
+        return Err(format!("GitHub answered {code}: {}", body.trim()));
+    }
+    let value = parse(&body)?;
+    if !value.is_object() {
+        return Err("unexpected answer: not a release".to_owned());
+    }
+    offered(&value, false)
+        .await?
+        .ok_or_else(|| format!("{tag} has no build for this machine ({})", asset_name()))
+}
+
+/// Whether `tag` is ahead of this build.
+pub fn ahead_of_this(tag: &str) -> bool {
+    ahead(tag, version(), nightly())
+}
+
 async fn ask(channel: &str, api: &str) -> Result<Option<Release>, String> {
+    ask_any(channel, api, true).await
+}
+
+async fn ask_any(channel: &str, api: &str, only_ahead: bool) -> Result<Option<Release>, String> {
     if channel == "stable" {
         let (code, body) = fetch_text(&format!("{api}/latest")).await?;
         if code == 404 {
@@ -376,7 +450,7 @@ async fn ask(channel: &str, api: &str) -> Result<Option<Release>, String> {
         if !value.is_object() {
             return Err("unexpected answer: not a release".to_owned());
         }
-        return offered(&value, true).await;
+        return offered(&value, only_ahead).await;
     }
     let (code, body) = fetch_text(&format!("{api}?per_page=30")).await?;
     if code != 200 {
@@ -387,7 +461,7 @@ async fn ask(channel: &str, api: &str) -> Result<Option<Release>, String> {
         .as_array()
         .ok_or("unexpected answer: not a list of releases")?;
     match latest_build(list, &asset_name()) {
-        Some(newest) => offered(&newest, true).await,
+        Some(newest) => offered(&newest, only_ahead).await,
         None => Ok(None),
     }
 }
@@ -535,7 +609,11 @@ pub async fn install(
         let Some(app) = weak.upgrade() else { return };
         let staged = app.store.home().join("updates");
         let exe = app.updater.sources.read().exe.clone();
-        let done = install_release(&app, &release, &staged, exe).await;
+        let progress = {
+            let app = Arc::clone(&app);
+            move |share: f64| app.updater.state.lock().progress = share
+        };
+        let done = install_release(&progress, &release, &staged, exe).await;
         match done {
             Ok(exe) => {
                 app.updater.state.lock().phase = "restarting";
@@ -562,17 +640,38 @@ pub async fn install(
     Ok(snapshot(app))
 }
 
-/// Downloads, verifies and swaps in `release`; the binary to start again into.
+/// Installs `release` where this program lives (`edit update`, run by the server program): the binary to start
+/// again into. `staged` is a folder of its own to download into, removed after.
+pub async fn install_here(release: &Release, staged: &Path) -> Result<PathBuf, String> {
+    install_release(&|_| {}, release, staged, None).await
+}
+
+/// Downloads, verifies and swaps in `release`; the binary to start again into. `progress` hears 0–1.
 async fn install_release(
-    app: &Arc<App>,
+    progress: &(dyn Fn(f64) + Send + Sync),
     release: &Release,
     staged: &Path,
     exe: Option<PathBuf>,
 ) -> Result<PathBuf, String> {
     let _ = std::fs::remove_dir_all(staged);
     std::fs::create_dir_all(staged).map_err(|error| format!("{}: {error}", staged.display()))?;
-    let archive = staged.join("edit.tar.gz");
-    download(app, &release.url, &archive, release.size).await?;
+    let exe = match exe {
+        Some(exe) => exe,
+        None => std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|error| format!("could not find the running binary: {error}"))?,
+    };
+    let bundle = if cfg!(target_os = "macos") {
+        app_bundle(&exe)
+    } else {
+        None
+    };
+    let archive = staged.join(if bundle.is_some() {
+        "Edit.zip"
+    } else {
+        "edit.tar.gz"
+    });
+    download(progress, &release.url, &archive, release.size).await?;
     let digest = {
         let archive = archive.clone();
         tokio::task::spawn_blocking(move || sha256_of(&archive))
@@ -586,12 +685,18 @@ async fn install_release(
         ));
     }
     let staged = staged.to_path_buf();
-    let exe = match exe {
-        Some(exe) => exe,
-        None => std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_err(|error| format!("could not find the running binary: {error}"))?,
-    };
+    if let Some(bundle) = bundle {
+        tokio::task::spawn_blocking(move || {
+            let installed = install_app(&archive, &bundle);
+            let _ = std::fs::remove_dir_all(&staged);
+            installed
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        progress(1.0);
+        // The same path inside the new app: the window opens it again, a headless server becomes it.
+        return Ok(exe);
+    }
     let swapped = tokio::task::spawn_blocking(move || {
         let unpacked = staged.join("unpacked");
         std::fs::create_dir_all(&unpacked).map_err(|error| error.to_string())?;
@@ -618,11 +723,107 @@ async fn install_release(
     })
     .await
     .map_err(|error| error.to_string())??;
-    app.updater.state.lock().progress = 1.0;
+    progress(1.0);
     Ok(swapped)
 }
 
-async fn download(app: &App, url: &str, path: &Path, size: u64) -> Result<(), String> {
+/// Replaces Edit.app at `bundle` with the one in `zip`, whole (update.ts `installApp`): unpacked beside it (the same
+/// disk, so the swap is two renames), its signature checked (and when this one is signed by Edit's team, that the new
+/// one is too: the checksum comes from the same release, so the signature is what's trusted), then the old one moved
+/// aside and removed. Blocking.
+pub fn install_app(zip: &Path, bundle: &Path) -> Result<(), String> {
+    let dir = bundle.parent().ok_or("Edit.app has no folder")?;
+    let unpacked = dir.join(format!(".Edit-update-{}", std::process::id()));
+    let unwritable = |error: std::io::Error| {
+        format!(
+            "can't write to {} ({error}); install the new Edit from its disk image",
+            dir.display()
+        )
+    };
+    let _ = std::fs::remove_dir_all(&unpacked);
+    std::fs::create_dir(&unpacked).map_err(unwritable)?;
+    let swapped = swap_app(zip, bundle, dir, &unpacked);
+    let _ = std::fs::remove_dir_all(&unpacked);
+    swapped
+}
+
+fn swap_app(zip: &Path, bundle: &Path, dir: &Path, unpacked: &Path) -> Result<(), String> {
+    let unwritable = |error: std::io::Error| {
+        format!(
+            "can't write to {} ({error}); install the new Edit from its disk image",
+            dir.display()
+        )
+    };
+    let tool = |argv: &[&str], time: u64| -> Result<(), String> {
+        let argv: Vec<String> = argv.iter().map(|one| (*one).to_owned()).collect();
+        let out = crate::process::run(&argv, Duration::from_secs(time))
+            .map_err(|error| format!("{}: {error}", argv.first().map_or("", String::as_str)))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+        }
+    };
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    // ditto keeps the bundle's signature, links and attributes as zipped.
+    tool(
+        &["/usr/bin/ditto", "-x", "-k", &text(zip), &text(unpacked)],
+        600,
+    )
+    .map_err(|said| format!("could not unpack the update: {said}"))?;
+    let apps: Vec<PathBuf> = std::fs::read_dir(unpacked)
+        .map_err(|error| error.to_string())?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
+        .collect();
+    let [fresh] = apps.as_slice() else {
+        return Err("the update has no Edit.app".to_owned());
+    };
+    let contents = fresh.join("Contents");
+    if !contents.join("MacOS/edit-window").is_file() && !contents.join("Resources/edit").is_file() {
+        return Err("the update's Edit.app has no server".to_owned());
+    }
+    tool(
+        &[
+            "/usr/bin/codesign",
+            "--verify",
+            "--deep",
+            "--strict",
+            &text(fresh),
+        ],
+        120,
+    )
+    .map_err(|said| format!("the update's signature is broken: {said}"))?;
+    let team = crate::keychain::team_of(bundle);
+    match team.as_deref() {
+        None => return Err("this Edit isn't signed with a Developer ID, so it can't update itself: install the new one from its disk image".to_owned()),
+        Some(team) if team != crate::keychain::EDIT_TEAM => {
+            return Err(format!("this Edit is signed by {team}, not Edit's team: install the new one from its disk image"));
+        }
+        Some(team) => {
+            if crate::keychain::team_of(fresh).as_deref() != Some(team) {
+                return Err(format!("the update isn't signed by {team}, who signed this Edit"));
+            }
+        }
+    }
+    let old = dir.join(format!(".Edit-old-{}.app", std::process::id()));
+    std::fs::rename(bundle, &old).map_err(unwritable)?;
+    if let Err(error) = std::fs::rename(fresh, bundle) {
+        let _ = std::fs::rename(&old, bundle);
+        return Err(unwritable(error));
+    }
+    // The running program's files stay readable until it's started again; they go with the folder.
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+async fn download(
+    progress: &(dyn Fn(f64) + Send + Sync),
+    url: &str,
+    path: &Path,
+    size: u64,
+) -> Result<(), String> {
     use futures_util::StreamExt;
     use std::io::Write;
     let answer = client()
@@ -645,7 +846,7 @@ async fn download(app: &App, url: &str, path: &Path, size: u64) -> Result<(), St
             chunk.map_err(|error| format!("download failed: {}", crate::service::words(&error)))?;
         file.write_all(&chunk).map_err(|error| error.to_string())?;
         have += u64::try_from(chunk.len()).unwrap_or(0);
-        app.updater.state.lock().progress = (have as f64 / size.max(1) as f64).min(0.99);
+        progress((have as f64 / size.max(1) as f64).min(0.99));
     }
     file.flush().map_err(|error| error.to_string())
 }
@@ -700,6 +901,18 @@ pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
     let dir = running.parent().ok_or("the running binary has no folder")?;
     for one in programs(unpacked, &server)? {
         swap_in(&unpacked.join(&one), dir, &dir.join(&one), &one)?;
+    }
+    // Linux's slow-motion smoothing (slowed.rs), a folder beside the server: replaced whole.
+    let rife = unpacked.join("rife");
+    if rife.is_dir() {
+        let into = dir.join("rife");
+        let _ = std::fs::remove_dir_all(&into);
+        if let Err(error) = std::fs::rename(&rife, &into) {
+            diag::warn(
+                "update",
+                &format!("couldn't put RIFE in {}: {error}", into.display()),
+            );
+        }
     }
     let previous = PathBuf::from(format!("{}.prev", running.display()));
     let _ = std::fs::remove_file(&previous);
@@ -771,6 +984,12 @@ pub fn restarting() -> bool {
     RESTARTING.load(Ordering::Acquire)
 }
 
+/// The binary a restart asked for, once the server has stopped (the window starts it again itself: in Edit.app,
+/// the app opened again; `exec_if_asked` is `edit-server serve`'s).
+pub fn take_restart() -> Option<PathBuf> {
+    RESTART_INTO.lock().take()
+}
+
 /// After a clean stop (lib.rs `run`): becomes the binary a restart asked for, with the same arguments. Every socket
 /// and file Rust opens is close-on-exec, so the new server binds the same ports. Returns only when it couldn't.
 pub fn exec_if_asked() {
@@ -801,6 +1020,27 @@ pub fn exec_if_asked() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_bundle_is_found_from_its_programs() {
+        let app = Path::new("/Applications/Edit.app");
+        assert_eq!(
+            app_bundle(&app.join("Contents/MacOS/edit-window")).as_deref(),
+            Some(app)
+        );
+        assert_eq!(
+            app_bundle(&app.join("Contents/Resources/edit")).as_deref(),
+            Some(app)
+        );
+        assert_eq!(
+            app_bundle(Path::new("/home/x/.local/bin/edit-server")),
+            None
+        );
+        assert_eq!(
+            app_bundle(Path::new("/x/Edit.app/Contents/Frameworks/y")),
+            None
+        );
+    }
 
     #[test]
     fn versions_compare() {

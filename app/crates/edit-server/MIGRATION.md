@@ -77,7 +77,7 @@ Each test is ported from `apps/server/test/` where the Bun suite covers the same
   - resuming after a restart (a row cut short stays `running` until S2's resumer).
 - **Frames.** No live-drawn effects (S6c) and no cloud stills restore (S5).
 - **Feed.** No `events.progress` lines. The store → feed bridge covers exports only (S2).
-- **UI files.** Served from disk; embedding them in the binary comes in S10.
+- **UI files.** Served from disk in dev; built into the binaries that ship with `--features embed-web` (S10a).
 
 ## Slices 2..10
 
@@ -261,7 +261,7 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
 - **Ideas:** `ideas/` (20 routes, `/mcp/ideas/{token}`). The `/api/ideas/frames/{token}/video.mp4` forwarder is read by FFmpeg without a token, so it must be exempt from the token check; Bun may have this bug today.
 - **Thumbnails:** `thumbnails/` (21 routes, `/mcp/thumbnails/{token}`). Covers OpenArt MCP through the relay, Chrome rendering of `/api/thumbnails/renderer`, and `subjectCutout`.
 
-### S9 — The `edit` command in Rust (done: `crates/edit-cli`, 63 tests; launcher/update/app/support wire in S10)
+### S9 — The `edit` command in Rust (done: `crates/edit-cli`, 63 tests; launcher/update/app/support/cloud wired in S10a)
 
 - **Client and dispatch:**
   - `cli.ts` + 30 `cli_*.ts` as a clap binary.
@@ -272,15 +272,18 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
 
 ### S10 — The window takes the server in; Bun goes (needs all)
 
-- **Window:** `edit-window` embeds the server: `edit_server::serve` on its runtime, with no child process, and keeps `edit-window --url` for remote use.
-- **Static files:** the UI and effect pages are embedded in the binary.
-- **Build, release, CI:**
-  - Justfile `app`, `dev`, `dev-server`, `trial-server`, `check`.
-  - Nightly bundling for macOS and Linux `v*` releases.
-  - CI: the server shards become cargo tests plus the parity suite.
-  - `scripts/acceptance.ts --native` re-pointed.
-- **Cutover:** one nightly ships both with a fallback switch. The by-hand Mac checks (AGENTS.md) pass. Then delete `apps/server`, the `edit-native` addon and the extra binaries.
-- **Docs:** AGENTS.md's command lines are updated, with permission.
+**S10a (done):**
+- **Window:** `edit-window` serves inside itself (`src/serving.rs`: `edit_server::serve` on a runtime of its own thread, no child process), stopped in place on Quit; `edit stop` closes it; an update it installed opens the new app. `--url` stays for remote use. Its binary is also the Mac's server program: `edit-window serve|cloud|update|support|launcher|--version` (`src/commands.rs`).
+- **Static files:** the UI is built in with `--features embed-web` (`build.rs`, `http/assets.rs`); without it (dev, tests) it's served from `apps/web/dist`.
+- **`edit`:** `serve`, `start`, `app`, `launcher`, `cloud`, `update`, `support` (`crates/edit-cli/src/commands/program.rs`); the command still links no engine, GPU or TLS.
+- **Build, release, CI:** Justfile `serve`, `app`, `dev`, `dev-server` (`--bun` for the TypeScript one), `trial-server`, `bundle`, `release`, `serve-build`, `check` (`check-server` runs the server's tests in parts); `scripts/build-release.sh`, `package-app.sh`, `release.yml` (Mac: `edit` + `edit-window` + tools, Edit.app around them; Linux: `edit` + `edit-server` + tools + `rife/`), `check.yml`, `engine-cache.yml` (the release's dependencies), `scripts/acceptance.ts` on the Rust server.
+- **Teardown:** the frame renderer's `stop` waits for its thread to let the GPU go (Linux's NVIDIA driver crashed at exit otherwise).
+
+**S10b (left):**
+- The effect pages (`apps/server/src/effect_*.html`, `map_glow.html`) and `mcp/tools.json` move into this crate (they're `include_str!`ed from `apps/server` now).
+- **Cutover:** the first Rust nightly; the by-hand Mac checks (AGENTS.md) pass. Then delete `apps/server`, the `edit-native` addon and their recipes (`native*`, `check-app`, `check-ts`, `check-tests`).
+- **Docs:** AGENTS.md's command lines (`just native`, the acceptance run's server) are updated, with permission.
+- Still the Bun server's alone: `/api/host/status`'s host, service, window and bundle, and the machine-wide heavy-work budget (`scheduler.ts`: `heavy.used`/`budget`, which `edit status` leaves out until then); Linux's `/api/notifications/reopen`. `ffprobe` has no shipped `edit-ffprobe`: the one on PATH (reviews, script import, Writer's media).
 
 ## Order and parallel waves (Opus 5.5 delegates)
 

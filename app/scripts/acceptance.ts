@@ -31,8 +31,10 @@
 // What can't run here (no WebGPU in this Chrome, no sound device) is skipped
 // and said in the summary, never failed; on GitHub's hosted Mac a timing past
 // its mark is reported, not failed (HOSTED). The summary goes to stdout and to
-// GITHUB_STEP_SUMMARY when set. EDIT_BIN runs a built `edit` instead of this
-// checkout's server; OUT keeps the logs and screenshots (/tmp/edit-acceptance).
+// GITHUB_STEP_SUMMARY when set. The server is this checkout's Rust one as cargo built it
+// (`cargo build -p edit-server`: target/debug/edit-server, or CARGO_TARGET_DIR's);
+// EDIT_BIN runs another program that takes `serve` (a release's `edit`, Edit.app's
+// Contents/Resources/edit); OUT keeps the logs and screenshots (/tmp/edit-acceptance).
 
 import { signedInFront } from "./acceptance/front.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, appendFileSync, rmSync, writeFileSync } from "node:fs";
@@ -94,7 +96,9 @@ function summary(): void {
 // ---- The server, as package-app.sh's smoke start ----
 
 const home = mkdtempSync(join(tmpdir(), "edit-acceptance-home-"));
-const serverCommand = process.env.EDIT_BIN ? [process.env.EDIT_BIN] : ["bun", join(APP, "apps/server/src/main.ts")];
+const built = join(process.env.CARGO_TARGET_DIR || join(APP, "target"), "debug", "edit-server");
+if (!process.env.EDIT_BIN && !existsSync(built)) throw new Error(`no server at ${built}: cargo build -p edit-server first (or EDIT_BIN=<an edit>)`);
+const serverCommand = process.env.EDIT_BIN ? [process.env.EDIT_BIN] : [built];
 const serverEnv: Record<string, string | undefined> = {
   ...process.env,
   EDIT_KEYCHAIN_FILE: join(home, "keychain.json"),

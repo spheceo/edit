@@ -2,6 +2,10 @@
 //! the SPA's shell. Hashed assets are kept for good, the shell never (WebKit
 //! once reused a stale index.html whose scripts were gone), anything else is
 //! checked each time. Edit's own page gets the session cookie with the shell.
+//!
+//! What ships carries the UI inside the binary (the `embed-web` feature, build.rs; MIGRATION.md S10), served from
+//! memory unless a server is given a folder (`--web`, tests). A build without it (`cargo run`, the dev server)
+//! serves the checkout's apps/web/dist from disk, so `just web` shows at the next reload.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -48,6 +52,53 @@ pub fn mime_of(path: &str) -> &'static str {
     }
 }
 
+/// The UI built into this binary (build.rs): each file's served path and bytes, sorted by path. Empty without
+/// `embed-web`.
+static EMBEDDED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/web.rs"));
+
+/// Whether this binary carries the UI.
+pub fn embedded() -> bool {
+    !EMBEDDED.is_empty()
+}
+
+/// The built-in file `path` names (relative, from a URL), or `None`.
+fn embedded_file(path: &str) -> Option<&'static [u8]> {
+    let mut parts = Vec::new();
+    for part in Path::new(path).components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    let wanted = parts.join("/");
+    let at = EMBEDDED
+        .binary_search_by(|(served, _)| (*served).cmp(wanted.as_str()))
+        .ok()?;
+    EMBEDDED.get(at).map(|(_, bytes)| *bytes)
+}
+
+/// The file `path` names, else the shell: which was served and its bytes. From `root` on disk, else built in.
+fn read(root: Option<&Path>, path: String) -> Option<(String, Body)> {
+    let Some(root) = root else {
+        let named = (!path.is_empty())
+            .then(|| embedded_file(&path).map(|bytes| (path, bytes)))
+            .flatten();
+        let (served, bytes) = match named {
+            Some(found) => found,
+            None => ("index.html".to_owned(), embedded_file("index.html")?),
+        };
+        return Some((served, Body::from(bytes)));
+    };
+    let named = (!path.is_empty()).then(|| file_in(root, &path)).flatten();
+    let (served, file) = match named {
+        Some(file) => (path, file),
+        None => ("index.html".to_owned(), file_in(root, "index.html")?),
+    };
+    let bytes = std::fs::read(&file).ok()?;
+    Some((served, Body::from(bytes)))
+}
+
 /// `path` (relative, from a URL) inside `root`, or `None` when it would leave it or isn't a file.
 fn file_in(root: &Path, path: &str) -> Option<PathBuf> {
     let mut full = root.to_path_buf();
@@ -72,20 +123,14 @@ pub async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response
             .into_response();
     }
     let path = percent_decode(request.uri().path().trim_start_matches('/'));
-    let root = app.web.clone();
-    let found = tokio::task::spawn_blocking(move || {
-        let named = (!path.is_empty()).then(|| file_in(&root, &path)).flatten();
-        let (served, file) = match named {
-            Some(file) => (path, file),
-            None => ("index.html".to_owned(), file_in(&root, "index.html")?),
-        };
-        let bytes = std::fs::read(&file).ok()?;
-        Some((served, bytes))
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some((served, bytes)) = found else {
+    let found = match app.web.clone() {
+        None => read(None, path),
+        Some(root) => tokio::task::spawn_blocking(move || read(Some(&root), path))
+            .await
+            .ok()
+            .flatten(),
+    };
+    let Some((served, body)) = found else {
         return text(
             StatusCode::SERVICE_UNAVAILABLE,
             "Edit's web UI is not built. Run `just web` (or `bun run --cwd apps/web build`) and restart.",
@@ -102,7 +147,7 @@ pub async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response
     let mut response = Response::new(if method == Method::HEAD {
         Body::empty()
     } else {
-        Body::from(bytes)
+        body
     });
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
@@ -152,5 +197,24 @@ mod tests {
         assert!(file_in(root.path(), "/etc/passwd").is_none());
         assert_eq!(mime_of("assets/app-1.js"), "text/javascript");
         assert_eq!(percent_decode("a%20b"), "a b");
+        assert!(embedded_file("../index.html").is_none());
+        assert!(embedded_file("/etc/passwd").is_none());
+    }
+
+    /// A build with the UI inside serves it from memory: the shell, a hashed asset, and the shell for any page.
+    #[cfg(feature = "embed-web")]
+    #[test]
+    fn the_built_in_ui_is_served() {
+        assert!(embedded());
+        assert!(embedded_file("index.html").is_some());
+        assert!(embedded_file("./index.html").is_some());
+        let (served, _) = read(None, "p/some-project".to_owned()).unwrap();
+        assert_eq!(served, "index.html");
+        let asset = EMBEDDED
+            .iter()
+            .find(|(served, _)| served.starts_with("assets/"))
+            .map(|(served, _)| (*served).to_owned())
+            .unwrap();
+        assert_eq!(read(None, asset.clone()).unwrap().0, asset);
     }
 }

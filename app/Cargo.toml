@@ -65,8 +65,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-# Thin here, so `just native` and `just wasm` stay quick; what ships is built
-# with fat LTO in one unit (scripts/build-native.sh).
+# Thin, so a release compiles its programs in minutes (scripts/build-release.sh;
+# engine-cache.yml keeps the dependencies built). The WASM engine is built with
+# fat LTO in one unit (scripts/build-wasm.sh).
 lto = "thin"
 # Function names kept, debug info dropped: a crash report from a Mac then says
 # which function failed (Nov 18: the M4's abort and kenobi's at shutdown gave

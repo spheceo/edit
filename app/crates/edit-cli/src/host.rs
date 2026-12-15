@@ -166,35 +166,68 @@ fn user_name() -> String {
         .unwrap_or_default()
 }
 
-/// The server program a start runs, with its arguments up to `serve`: the Rust server built beside this `edit`
-/// (`edit-server serve`), else another `edit` on PATH (`edit serve`, the Bun one). None when there's neither.
-pub fn server_program() -> Option<Vec<String>> {
+/// The server program (MIGRATION.md S10): `edit-server`, or the window's binary, which serves too (`edit-window
+/// serve`). Found beside this `edit` (a release's folder, a cargo target), in Edit.app (`Contents/MacOS/edit-window`
+/// from `Contents/Resources/edit`), else on PATH: an `edit-server`, or another `edit` (an older, Bun, Edit's).
+/// It takes `serve`, `update`, `cloud`, `support` and `launcher`. None when there's none.
+pub fn server_binary() -> Option<PathBuf> {
     let me = std::env::current_exe()
         .ok()
         .and_then(|path| path.canonicalize().ok());
     if let Some(dir) = me.as_deref().and_then(Path::parent) {
-        let beside = dir.join("edit-server");
-        if beside.is_file() {
-            return Some(vec![
-                beside.to_string_lossy().into_owned(),
-                "serve".to_owned(),
-            ]);
+        for name in ["edit-server", "edit-window"] {
+            let beside = dir.join(name);
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
+        if let Some(window) = bundle_window(dir) {
+            return Some(window);
         }
     }
     let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("edit");
-        let Ok(real) = candidate.canonicalize() else {
-            continue;
-        };
-        if real.is_file() && Some(&real) != me.as_ref() {
-            return Some(vec![
-                candidate.to_string_lossy().into_owned(),
-                "serve".to_owned(),
-            ]);
-        }
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    if let Some(server) = dirs
+        .iter()
+        .map(|dir| dir.join("edit-server"))
+        .find(|one| one.is_file())
+    {
+        return Some(server);
     }
-    None
+    dirs.iter().map(|dir| dir.join("edit")).find(|candidate| {
+        candidate
+            .canonicalize()
+            .is_ok_and(|real| real.is_file() && Some(&real) != me.as_ref())
+    })
+}
+
+/// Edit.app's window binary, from its `Contents/Resources` folder.
+fn bundle_window(resources: &Path) -> Option<PathBuf> {
+    if resources.file_name()? != "Resources" {
+        return None;
+    }
+    let window = resources.parent()?.join("MacOS").join("edit-window");
+    window.is_file().then_some(window)
+}
+
+/// The window's binary (`edit app` on a Mac): beside this `edit`, else Edit.app's.
+pub fn window_binary() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let dir = me.parent()?;
+    let beside = dir.join("edit-window");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    bundle_window(dir)
+}
+
+/// The server program a start runs, with its arguments up to `serve`.
+pub fn server_program() -> Option<Vec<String>> {
+    let program = server_binary()?;
+    Some(vec![
+        program.to_string_lossy().into_owned(),
+        "serve".to_owned(),
+    ])
 }
 
 /// The arguments that serve `home` on `port`, after the program's `serve`.
@@ -295,7 +328,7 @@ fn service_command(home: &str, port: u16) -> Result<Vec<String>, String> {
 
 /// Why nothing can be started.
 pub fn no_server() -> String {
-    "there's no Edit server here to start: build edit-server beside this edit (cargo build -p edit-server), or install Edit".to_owned()
+    "there's no Edit server here: build edit-server beside this edit (cargo build -p edit-server -p edit-cli), or install Edit".to_owned()
 }
 
 /// Turns host mode on: the service written and loaded. Answers a note to show, or None.

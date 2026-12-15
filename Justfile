@@ -16,6 +16,9 @@ check *args:
 dev *args:
     @just --justfile app/Justfile dev {{args}}
 
+dev-server *args:
+    @just --justfile app/Justfile dev-server {{args}}
+
 copy-to-dev *args:
     @just --justfile app/Justfile copy-to-dev {{args}}
 

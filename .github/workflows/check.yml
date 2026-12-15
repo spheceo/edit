@@ -1,10 +1,12 @@
 name: Check
 
-# Every change is checked before it can ship: `just check` (fmt, clippy,
-# Rust and TypeScript tests, typecheck, lint, generated-types drift) on the
-# platform Edit ships for. Until Nov 1 2026 nothing ran this in CI — `just
-# publish` ran it locally and `just nightly` ran nothing — so a broken main
-# could reach every install on the Nightly channel.
+# Every change is checked before it can ship: `just check` (fmt, clippy, the
+# Rust tests with Edit's server's in parts, the web app's typecheck, tests and
+# lint, generated-types drift) on the platform Edit ships for. Until Nov 1 2026
+# nothing ran this in CI — `just publish` ran it locally and `just nightly` ran
+# nothing — so a broken main could reach every install on the Nightly channel.
+# Since S10 (MIGRATION.md) Edit's server is Rust (crates/edit-server); the Bun
+# server's own checks (`just check-app`) run by hand while apps/server is here.
 
 on:
   push:
@@ -38,47 +40,43 @@ defaults:
 jobs:
   check:
     # The Mac's parts and the TypeScript that's the same anywhere, side by
-    # side (Sphe, Nov 11: Check took ~15 minutes): the Rust (`just
-    # check-rust`), the server's tests in two halves (`just check-tests 1/2`,
-    # `2/2`), the acceptance run, and `just check-ts` on a Linux runner.
-    # Linux's own parts (its Rust and its halves of the server's tests) run
-    # only for a stable release (`parts: linux`, release.yml; Sphe, Nov 11).
-    # Nightlies build Linux too since Nov 30 but aren't held on these: the
-    # build's smoke test starts the Linux server, and Check's time stays the Mac's.
+    # side (Sphe, Nov 11: Check took ~15 minutes): Edit's server's tests in
+    # two halves (`just check-server 1/2`, `2/2`), the acceptance run, and the
+    # web app (`ts`: the generated types, its typecheck, tests and lint) on a
+    # Linux runner. The Mac's other Rust (`just check-rust`) is the `rust` job
+    # below. Linux's own parts (its Rust and its halves of the server's tests)
+    # run only for a stable release (`parts: linux`, release.yml; Sphe, Nov
+    # 11). Nightlies build Linux too since Nov 30 but aren't held on these:
+    # the build's smoke test starts the Linux server, and Check's time stays the Mac's.
     strategy:
       fail-fast: false
       matrix:
-        # The Mac's Rust is the `rust` job below, run only when its sources changed; that leaves a Mac runner (five
-        # at a time, the release's build one of them) for a third of the server's tests (Nov 16: the halves took
-        # 345 s and 280 s, the effects tests' Chrome alone ~240 s of them).
         include: ${{ fromJSON(inputs.parts == 'linux' && '[
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"rust"},
-          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"tests-1","shard":"1/2"},
-          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"tests-2","shard":"2/2"}]' || '[
-          {"os":"macos-latest","target":"aarch64-apple-darwin","part":"tests-1","shard":"1/3"},
-          {"os":"macos-latest","target":"aarch64-apple-darwin","part":"tests-2","shard":"2/3"},
-          {"os":"macos-latest","target":"aarch64-apple-darwin","part":"tests-3","shard":"3/3"},
+          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server-1","shard":"1/2"},
+          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server-2","shard":"2/2"}]' || '[
+          {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server-1","shard":"1/2"},
+          {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server-2","shard":"2/2"},
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"acceptance"},
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts"}]') }}
     name: check (${{ matrix.os }}, ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # The Rust part passed already for these very sources on this Rust (stable's release, by its manifest's
-      # hash): fmt, clippy and the tests can't say anything new, so they're skipped (Nov 16: 3-4 minutes of every
-      # Check, most of whose commits change no Rust). people-cases.json is the one file outside crates/ the tests read.
+      # A Rust part passed already for these very sources on this Rust (stable's release, by its manifest's hash):
+      # fmt, clippy and the tests can't say anything new, so they're skipped (Nov 16: 3-4 minutes of every Check,
+      # most of whose commits change no Rust). Beside crates/, the files the Rust builds in or its tests read.
       - id: stable
-        if: matrix.part == 'rust'
+        if: matrix.part == 'rust' || startsWith(matrix.part, 'server-')
         run: echo "sha=$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - id: passed
-        if: matrix.part == 'rust'
+        if: matrix.part == 'rust' || startsWith(matrix.part, 'server-')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/.rust-passed
-          key: rust-passed-${{ matrix.target }}-${{ steps.stable.outputs.sha }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml', 'app/Justfile') }}
-      # The web typecheck needs the WASM preview engine (gitignored, built
+          key: ${{ matrix.part }}-passed-${{ matrix.target }}-${{ steps.stable.outputs.sha }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/server/src/*.html', 'app/apps/server/src/mcp/tools.json', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml', 'app/Justfile') }}
+      # The web app (and acceptance's UI) needs the WASM preview engine (gitignored, built
       # from Rust): engine-cache.yml's copy when there is one, else built.
-      # Before the addon's restore: that lands in crates/, which this key hashes.
       - id: wasm
         if: matrix.part == 'acceptance' || matrix.part == 'ts'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -96,23 +94,11 @@ jobs:
         with:
           path: app/.types-matched
           key: types-matched-${{ steps.recipe.outputs.hash }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/packages/edit-types/**', '!app/packages/edit-types/node_modules/**') }}
-      # The debug addon every part but the Rust runs on, kept by a hash of the
-      # Rust it's built from (a minute and more on each part, every run: the
-      # workspace's own crates are never in rust-cache's cache), built when
-      # that changed. Its index.d.ts is in the key, so a hit is a build whose
-      # check of it passed.
-      - id: addon
-        if: matrix.part != 'rust'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/crates/edit-native/edit-native.node
-          key: addon-debug-${{ matrix.target }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**') }}
-      # Rust only where something is compiled: the Rust part, the TypeScript's
-      # generated types (`just types`) when they're to be made again, or an
-      # addon or WASM engine the caches above didn't have. A server-tests or acceptance part on a warm cache
-      # compiles nothing (Nov 16: 20-25 s of each went on setting Rust up).
+      # Rust only where something is compiled: a Rust part that didn't pass already, acceptance's server, the
+      # TypeScript's generated types (`just types`) when they're to be made again, or a WASM engine the cache above
+      # didn't have.
       - id: rust
-        run: echo "needed=${{ (matrix.part == 'rust' && steps.passed.outputs.cache-hit != 'true') || (matrix.part == 'ts' && steps.types.outputs.cache-hit != 'true') || steps.addon.outputs.cache-hit != 'true' || ((matrix.part == 'acceptance' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true') }}" >> "$GITHUB_OUTPUT"
+        run: echo "needed=${{ ((matrix.part == 'rust' || startsWith(matrix.part, 'server-')) && steps.passed.outputs.cache-hit != 'true') || matrix.part == 'acceptance' || (matrix.part == 'ts' && steps.types.outputs.cache-hit != 'true') || ((matrix.part == 'acceptance' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true') }}" >> "$GITHUB_OUTPUT"
       - if: steps.rust.outputs.needed == 'true'
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -122,8 +108,9 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: app
-          # Two caches: the Rust tests and clippy's, and the debug addon's (every other part builds that).
-          key: ${{ matrix.part == 'rust' && 'rust' || 'app' }}
+          # Three caches: the Rust part's (clippy and the tests), the server's tests' and acceptance's (its debug
+          # build), and the web app's (the types and the WASM engine).
+          key: ${{ matrix.part == 'rust' && 'rust' || (matrix.part == 'ts' && 'app' || 'server') }}
       - if: (matrix.part == 'acceptance' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true'
         run: scripts/build-wasm.sh
       # Pinned, as in release.yml: what Edit is built and checked with.
@@ -148,45 +135,35 @@ jobs:
         run: |
           scripts/ci-tools.sh ${{ matrix.target }} ci-tools
           echo "$PWD/ci-tools/bin" >> "$GITHUB_PATH"
+      # The window (crates/edit-window, in clippy's workspace) builds on Linux against WebKitGTK.
+      - name: WebKitGTK
+        if: runner.os == 'Linux' && matrix.part == 'rust' && steps.passed.outputs.cache-hit != 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libxdo-dev
       - name: Dependencies
-        if: matrix.part != 'rust'
+        if: matrix.part == 'ts' || matrix.part == 'acceptance'
         run: bun install --frozen-lockfile
-      - name: The addon
-        if: matrix.part != 'rust' && steps.addon.outputs.cache-hit != 'true'
-        run: just native debug
-      # The addon's own tests once on each platform: in Linux's TypeScript part
-      # (check-ts) and the Mac's acceptance part.
       - name: Check
         if: matrix.part != 'acceptance' && steps.passed.outputs.cache-hit != 'true'
         run: |
           case "${{ matrix.part }}" in
             rust) just check-rust && touch .rust-passed ;;
+            server-*) just check-server "${{ matrix.shard }}" && touch .rust-passed ;;
             ts)
-              if [ "${{ steps.types.outputs.cache-hit }}" = true ]; then just check-ts-code; else just types-committed && touch .types-matched && just check-ts-code; fi ;;
-            tests-*) just check-tests "${{ matrix.shard }}" "$TIMINGS" ;;
+              if [ "${{ steps.types.outputs.cache-hit }}" != true ]; then just types-committed && touch .types-matched; fi
+              just check-web && just lint ;;
           esac
-        env:
-          # Each platform's parts are balanced by its own measured times.
-          TIMINGS: ${{ runner.os == 'macOS' && 'test/timings-mac.json' || 'test/timings.json' }}
-      - if: always() && startsWith(matrix.part, 'tests-')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: timings-${{ matrix.target }}-${{ matrix.part }}
-          path: app/apps/server/test/timings*.json
-          if-no-files-found: ignore
       # Acceptance on the Mac (Nov 8 audit, item I; scripts/acceptance.ts): the
-      # server from this commit (on the debug addon above) serving
-      # the UI built here, a fixture project made with FFmpeg, the editor
-      # opened in headless Chrome (first frame, play, scrub, full screen, no
-      # decode error) and Home's layout at two widths. A part of its own since
-      # Nov 11, beside the server's tests rather than after them. What a
-      # virtual Mac can't do is skipped and said in the run's summary.
-      # The addon's own tests on the Mac here, the part with the most room (Linux runs them in check-ts).
-      - name: The UI, for acceptance, and the addon's tests
+      # server from this commit (its debug build) serving the UI built here, a
+      # fixture project made with FFmpeg, the editor opened in headless Chrome
+      # (first frame, play, scrub, full screen, no decode error) and Home's
+      # layout at two widths. A part of its own since Nov 11, beside the
+      # server's tests rather than after them. What a virtual Mac can't do is
+      # skipped and said in the run's summary.
+      - name: The UI and the server, for acceptance
         if: matrix.part == 'acceptance'
         run: |
           bun run --cwd apps/web build
-          just native-tests
+          cargo build -p edit-server
       - name: Acceptance
         if: matrix.part == 'acceptance'
         timeout-minutes: 8
@@ -200,10 +177,10 @@ jobs:
           path: ${{ runner.temp }}/acceptance
           if-no-files-found: ignore
 
-  # Whether the Mac's Rust part (fmt, clippy, the tests) has anything to say: not when these very Rust sources passed
-  # it already on today's stable Rust (its release manifest's hash), which a marker in the cache says, saved only by a
-  # pass. Most commits change no Rust (Nov 16: 3-4 minutes of every Check). Looked up on Linux, so no Mac runner is
-  # held for it; people-cases.json is the one file outside crates/ the Rust tests read.
+  # Whether the Mac's Rust part (fmt, clippy, the tests but the server's) has anything to say: not when these very
+  # Rust sources passed it already on today's stable Rust (its release manifest's hash), which a marker in the cache
+  # says, saved only by a pass. Most commits change no Rust (Nov 16: 3-4 minutes of every Check). Looked up on Linux,
+  # so no Mac runner is held for it.
   rust-passed:
     if: inputs.parts != 'linux'
     runs-on: ubuntu-24.04
@@ -216,7 +193,7 @@ jobs:
       - id: key
         run: |
           recipe="$(sed -n -e '/^rust_crates :=/p' -e '/^check-rust:/,/^$/p' Justfile | shasum -a 256 | cut -c1-16)"
-          echo "key=rust-passed-aarch64-apple-darwin-$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16)-$recipe-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml') }}" >> "$GITHUB_OUTPUT"
+          echo "key=rust-passed-aarch64-apple-darwin-$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16)-$recipe-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/server/src/*.html', 'app/apps/server/src/mcp/tools.json', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml') }}" >> "$GITHUB_OUTPUT"
       - id: passed
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:

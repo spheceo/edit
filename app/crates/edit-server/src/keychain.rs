@@ -64,7 +64,7 @@ pub fn uses_keychain() -> bool {
 }
 
 /// The team that signed `program` (`codesign -dv`), or `None` for an unsigned or ad-hoc one.
-fn team_of(program: &Path) -> Option<String> {
+pub fn team_of(program: &Path) -> Option<String> {
     let shown = std::process::Command::new("/usr/bin/codesign")
         .arg("-dv")
         .arg(program)

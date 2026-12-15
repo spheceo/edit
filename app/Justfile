@@ -9,7 +9,7 @@ _default:
 # Build the WASM preview engine into apps/web/src/engine/pkg
 wasm:
     cargo build -p edit-wasm --target wasm32-unknown-unknown --release
-    wasm-bindgen --target web --out-dir apps/web/src/engine/pkg target/wasm32-unknown-unknown/release/edit_wasm.wasm
+    wasm-bindgen --target web --out-dir apps/web/src/engine/pkg "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/edit_wasm.wasm"
 
 # TypeScript types from the Rust model and the engine's options (ts-rs) into
 # packages/edit-types/src/generated: run after changing edit-core's model or
@@ -69,30 +69,32 @@ native-compiled: (native "debug")
 web-install:
     @if [ ! -d apps/web/node_modules ] || [ ! -d apps/server/node_modules ]; then bun install; fi
 
-# Build the UI into apps/web/dist (embedded into the binary)
+# Build the UI into apps/web/dist (embedded into the binaries that ship)
 web: wasm web-install
     bun run --cwd apps/web build
 
-# Build everything and serve on :7700 (the Bun server, apps/server)
-serve: web (native "debug")
-    bun apps/server/src/main.ts serve
+# Build everything and serve on :7700 (Edit's Rust server, crates/edit-server; the UI from apps/web/dist)
+serve *args: web
+    cargo run -p edit-server -- serve {{args}}
 
-# Build everything and open the desktop app (its own server on :7700, or a
-# window onto the one already running there, e.g. `just dev`'s)
-app: web (native "debug") window
-    bun apps/server/src/main.ts app
+# Build everything and open the desktop app: on a Mac the window (crates/edit-window) with the server inside it,
+# on Linux Chrome's app window onto the server; a window onto the Edit already on :7700 (`just dev`'s) when there is one
+app: web
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$(uname)" = Darwin ]; then cargo build -p edit-window -p edit-cli; else cargo build -p edit-server -p edit-cli; fi
+    exec "${CARGO_TARGET_DIR:-$PWD/target}/debug/edit" app
 
-# The desktop window helper (crates/edit-window, Tauri): `edit app` runs it
+# The desktop window (crates/edit-window, Tauri, the server inside it): `edit app` runs it on a Mac
 window profile="debug":
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ "{{profile}}" = release ]; then cargo build -p edit-window --release; else cargo build -p edit-window; fi
+    if [ "{{profile}}" = release ]; then cargo build -p edit-window --release --features embed-web,tauri/custom-protocol; else cargo build -p edit-window; fi
 
-# Edit.app (target/release/bundle/macos): the window helper (crates/edit-window)
-# is the app, with the Bun `edit`, FFmpeg, qjs, edit-speech and edit-webkit in its Resources; opened, it
-# runs `Resources/edit serve`. Like `release`, it doesn't update itself.
-# Firecrawl Local (edit-firecrawl) goes in too, with its licence beside it.
-bundle: web ffmpeg quickjs firecrawl speech webkit (native "release")
+# Edit.app (target/release/bundle/macos): the window (crates/edit-window, the server and the UI inside it) is the
+# app, with `edit` (crates/edit-cli), FFmpeg, qjs, edit-speech and edit-webkit in its Resources. Like `release`, it
+# doesn't update itself. Firecrawl Local (edit-firecrawl) goes in too, with its licence beside it.
+bundle: web ffmpeg quickjs firecrawl speech webkit
     #!/usr/bin/env bash
     set -euo pipefail
     host="$(rustc -vV | sed -n 's/^host: //p')"
@@ -100,18 +102,16 @@ bundle: web ffmpeg quickjs firecrawl speech webkit (native "release")
     qjs="$PWD/target/quickjs/$host/qjs-$host"
     firecrawl="$PWD/target/firecrawl/$host/edit-firecrawl"
     notice="$PWD/licenses/firecrawl-local.txt"
-    mkdir -p target/bundle-edit
-    bun apps/server/scripts/embed.ts --native crates/edit-native/edit-native.node
-    bun build apps/server/src/embedded.gen.ts --compile --outfile target/bundle-edit/edit
-    codesign -s - -f target/bundle-edit/edit
-    edit="$PWD/target/bundle-edit/edit"
+    cargo build --release -p edit-cli
+    edit="${CARGO_TARGET_DIR:-$PWD/target}/release/edit"
+    codesign -s - -f "$edit"
     # Taken before the cd below: $PWD there is crates/edit-window (Nov 9: "resource path … doesn't exist").
     speech="$PWD/target/speech/edit-speech"
     webkit="$PWD/target/webkit/edit-webkit"
     app="${CARGO_TARGET_DIR:-$PWD/target}/release/bundle/macos/Edit.app"
-    # FFmpeg, qjs (yt-dlp's JavaScript runtime), edit-speech and edit-webkit go into
-    # Edit.app/Contents/Resources beside edit (apps/server/src/tools.ts).
-    (cd crates/edit-window && bunx @tauri-apps/cli@2 build --bundles app \
+    # FFmpeg, qjs (yt-dlp's JavaScript runtime), edit-speech, edit-webkit and `edit` go into
+    # Edit.app/Contents/Resources (edit-server's config.rs `shipped`).
+    (cd crates/edit-window && bunx @tauri-apps/cli@2 build --bundles app --features embed-web \
         --config "{\"bundle\":{\"resources\":{\"$dir/ffmpeg\":\"edit-ffmpeg\",\"$qjs\":\"qjs-$host\",\"$firecrawl\":\"edit-firecrawl\",\"$notice\":\"edit-firecrawl-LICENSE.txt\",\"$speech\":\"edit-speech\",\"$webkit\":\"edit-webkit\",\"$edit\":\"edit\"}}}")
     # Signed as a whole, as package-app.sh does: unsigned, the window keeps the
     # linker's signature (edit_window-<hash>), and macOS refuses notifications
@@ -152,24 +152,30 @@ firecrawl:
     host="$(rustc -vV | sed -n 's/^host: //p')"
     scripts/fetch-firecrawl.sh "$host" "target/firecrawl/$host"
 
-# Release binary (package/edit) with the UI, addon and window helper embedded,
-# as the release workflow builds it (doesn't update itself; see `publish`)
-release: web (native "release") (window "release")
+# The release's programs in package/, as the release workflow builds them (they don't update themselves; see
+# `publish`): `edit` (crates/edit-cli) and the server with the UI inside it, edit-window on a Mac (it serves too),
+# edit-server elsewhere
+release: web
     #!/usr/bin/env bash
     set -euo pipefail
     target="${CARGO_TARGET_DIR:-target}"
     mkdir -p package
-    bun apps/server/scripts/embed.ts --native crates/edit-native/edit-native.node --window "$target/release/edit-window"
-    bun build apps/server/src/embedded.gen.ts --compile --outfile package/edit
-    { [ "$(uname)" != Darwin ] || codesign -s - -f package/edit; }  # ad hoc: a Mac runs nothing unsigned
-    echo "built package/edit"
+    cargo build --release -p edit-cli
+    cp "$target/release/edit" package/edit
+    if [ "$(uname)" = Darwin ]; then
+        cargo build --release -p edit-window --features embed-web,tauri/custom-protocol
+        cp "$target/release/edit-window" package/edit-window
+        codesign -s - -f package/edit package/edit-window  # ad hoc: a Mac runs nothing unsigned
+    else
+        cargo build --release -p edit-server --features embed-web
+        cp "$target/release/edit-server" package/edit-server
+    fi
+    echo "built $(ls package | sed 's|^|package/|' | tr '\n' ' ')"
 
-# The dev server's binary: the Bun server compiled with the UI and the addon
-# embedded (the addon in `[profile.serve]`: release speed, no LTO,
-# incremental), without the desktop window, built on the internal disk
-# (EDIT_BUILD_DIR, default ~/edit-build) and swapped into EDIT_SERVE_BIN
-# (default /tmp/run/edit) by rename, so a running server isn't disturbed.
-# Restart the server yourself. `just serve-build-bin` skips the UI rebuild.
+# The dev server's binaries: Edit's Rust server with the UI inside (`[profile.serve]`: release speed, no LTO,
+# incremental) and `edit` beside it, built on the internal disk (EDIT_BUILD_DIR, default ~/edit-build) and swapped
+# into EDIT_SERVE_BIN's folder (default /tmp/run: `edit`, `edit-server`) by rename, so a running server isn't
+# disturbed. Restart the server yourself. `just serve-build-bin` skips the UI rebuild.
 serve-build: web serve-build-bin
 
 # The trial server for the in-app agent's trials (scripts/trial-server.sh):
@@ -197,14 +203,16 @@ serve-build-bin:
     if [ ! -f apps/web/dist/index.html ] || [ -n "$(find crates/edit-core/src crates/edit-render/src crates/edit-wasm/src apps/web/src -type f -newer apps/web/dist/index.html | head -1)" ]; then
         (unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR; just web)
     fi
-    (cd crates/edit-native && { [ -d node_modules ] || bun install --frozen-lockfile; } \
-        && bunx napi build --profile serve --dts index.d.ts && { [ "$(uname)" != Darwin ] || codesign -s - -f edit-native.node; })
-    bun apps/server/scripts/embed.ts --native crates/edit-native/edit-native.node
+    cargo build --profile serve -p edit-server -p edit-cli --features edit-server/embed-web
     dest="${EDIT_SERVE_BIN:-/tmp/run/edit}"
     mkdir -p "$(dirname "$dest")"
-    bun build apps/server/src/embedded.gen.ts --compile --outfile "$dest.new"
-    { [ "$(uname)" != Darwin ] || codesign -s - -f "$dest.new"; }  # ad hoc: a Mac runs nothing unsigned
-    mv -f "$dest.new" "$dest"
+    for name in edit-server edit; do
+        into="$(dirname "$dest")/$name"
+        [ "$name" != edit ] || into="$dest"
+        cp "$CARGO_TARGET_DIR/serve/$name" "$into.new"
+        { [ "$(uname)" != Darwin ] || codesign -s - -f "$into.new"; }  # ad hoc: a Mac runs nothing unsigned
+        mv -f "$into.new" "$into"
+    done
     echo "built $dest in $((SECONDS - start)) s; restart the server to run it"
 
 # Releases go up a patch at a time (v0.0.0, v0.0.1, …); in between, nightlies
@@ -313,35 +321,32 @@ nightly *args:
     echo "Pushed $tag. GitHub Actions waits for Check on it (Mac and Linux), then builds and publishes it (~10 min after):"
     echo "  https://github.com/spheceo/edit/actions/workflows/release.yml"
 
-# The Bun server on :7700 (restarted on TS changes, and when the addon is
-# rebuilt on engine changes) plus Vite with hot reload on :5173. Over
-# Tailscale, open http://<machine>:5173 (redirects to HTTPS).
-dev: wasm web-install firecrawl (native "debug")
+# Edit's Rust server on :7700 (built again and restarted on a Rust change; `just dev-server --bun` for the Bun
+# one) plus Vite with hot reload on :5173. Over Tailscale, open http://<machine>:5173 (redirects to HTTPS).
+dev: wasm web-install firecrawl
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p apps/web/dist
     source scripts/dev-env.sh
-    # The server (scripts/dev-server.ts): a fresh one on each change to what it's made of (its source, the shared types,
-    # the addon `just native` swaps in), started again when it exits or stops answering for a minute. It was
+    # The server (scripts/dev-server.ts): a fresh one on each change to what it's made of (its crates, built again
+    # first), started again when it exits or stops answering for a minute. It was
     # `bun --watch`, which reloads in one process and ran out of file handles after a day of reloads (EMFILE), hanging
     # with 7700 closed (Nov 2, 3, and three times on Nov 4).
     bun scripts/dev-server.ts &
     SERVER=$!
-    # The engine and its bindings aren't rebuilt on every save any more: run `just native` after a Rust change and the
-    # server restarts onto the new addon. A watch rebuilt it (debug) on every save of a Rust file, over the release
-    # build other servers on this Mac were running (Nov 2: the trial server's Kroger export failed mid-chunk twice).
     # The browser engine shares edit-core/edit-render: rebuild it too (Vite reloads it).
     cargo watch -q --postpone -w crates/edit-core -w crates/edit-render -w crates/edit-wasm -s 'just wasm' &
     ENGINE=$!
     trap 'kill $SERVER $ENGINE 2>/dev/null || true' EXIT INT TERM
     bun run --cwd apps/web dev
 
-# The dev server alone (:7700), as `just dev` runs it, for when Vite is already up or the server's loop went away
-dev-server:
+# The dev server alone (:7700), as `just dev` runs it, for when Vite is already up or the server's loop went away;
+# `just dev-server --bun` runs the TypeScript server (apps/server) instead, while it's still here
+dev-server *args:
     #!/usr/bin/env bash
     set -euo pipefail
     source scripts/dev-env.sh
-    exec bun scripts/dev-server.ts
+    exec bun scripts/dev-server.ts "$@"
 
 # Copy a prod cloud project into dev (scripts/copy_to_dev.py): `just copy-to-dev --list`, then `just copy-to-dev <id or name>`
 copy-to-dev *args:
@@ -356,11 +361,18 @@ lint:
     node_modules/.bin/oxlint --type-aware --tsconfig apps/web/tsconfig.json apps/web
     node_modules/.bin/oxlint apps/relay/src packages
 
-# The Rust that's built here: everything, but the window helper only on a Mac
-# (Linux's window is Chrome's, apps/server/src/linux_desktop.ts).
-rust_crates := if os() == "macos" { "--workspace" } else { "--workspace --exclude edit-window" }
+# The Rust that's built here: everything (the window builds on Linux too, with WebKitGTK's dev packages, though
+# Linux's window is Chrome's: crates/edit-cli's `edit app`).
+rust_crates := "--workspace"
 
-check: check-rust check-app
+# What CI's Check runs: the Rust (the server's tests too), the generated types, and the web app's tests and lint.
+# The Bun server's own (check-app, check-ts, check-tests) still run by hand while apps/server is here.
+check: check-rust check-server types-committed check-web lint
+
+# The web app's typecheck and tests.
+check-web: web-install
+    bun run --cwd apps/web typecheck
+    bun run --cwd apps/web test
 
 # Check's parts, which CI runs as jobs side by side on each platform (Nov 11: Check in ~5 minutes).
 check-rust:
@@ -370,8 +382,25 @@ check-rust:
     # abort prints first (a panic that can't unwind, a failed unsafe check) gone with the harness's captured
     # output. Not reproduced in 20 runs under lldb since; uncaptured, the next one says what it was. One run for
     # the workspace: `-p edit-engine` on its own unifies features differently and compiled it again (3 min 54 s).
-    cargo test {{rust_crates}} -- --nocapture
+    # The server's tests are check-server's (CI runs them in parts beside this).
+    cargo test {{rust_crates}} --exclude edit-server -- --nocapture
     cargo clippy -p edit-wasm --target wasm32-unknown-unknown -- -D warnings
+
+# Edit's server's tests (crates/edit-server), `shard` of them: its test files dealt out in turn (1/2 and 2/2 are
+# CI's halves, side by side), its own unit tests with the first. Its codegen split finer than the dev profile's, so a
+# test build recompiles less of it after a change.
+check-server shard="1/1":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    IFS=/ read -r part of <<<"{{shard}}"
+    args=()
+    if [ "$part" = 1 ]; then args+=(--lib --bins); fi
+    at=0
+    for file in $(ls crates/edit-server/tests/*.rs | sort); do
+        if [ $((at % of + 1)) = "$part" ]; then args+=(--test "$(basename "$file" .rs)"); fi
+        at=$((at + 1))
+    done
+    cargo test --config 'profile.dev.package.edit-server.codegen-units=255' -p edit-server "${args[@]}"
 
 # Everything but the server's tests: the same TypeScript anywhere, so CI runs it on Linux alone. Like
 # check-tests, it takes the debug addon as built already (`just native debug`, or CI's cache of it).

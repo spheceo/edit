@@ -24,8 +24,12 @@ if [[ "$target" == *-apple-* ]]; then
   cargo build --release --locked --target "$target" -p edit-window --features embed-web,tauri/custom-protocol
   programs=(edit edit-window)
   # C and Objective-C built for a newer macOS than Edit's oldest (13.0, .cargo/config.toml) bind newer classes
-  # strongly: the program then won't start there (nightly-13 on 15.3).
-  newer="$(find "$built/build" -path '*/out/*.a' -newer "$stamp" \
+  # strongly: the program then won't start there (nightly-13 on 15.3). Looked for in cargo's build-dir, where build
+  # scripts write: target/ unless a machine's ~/.cargo/config.toml moves it (Dec 15 on a Mac with build.build-dir:
+  # "find: target/aarch64-apple-darwin/release/build: No such file or directory", and the release stopped there).
+  builds="$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"build_directory":"\([^"]*\)".*/\1/p')"
+  builds="${builds:-${CARGO_TARGET_DIR:-target}}/$target/release/build"
+  newer="$(find "$builds" -path '*/out/*.a' -newer "$stamp" \
     -exec sh -c 'otool -l "$1" | awk -v f="$1" "/ minos / && \$2+0 > 13 {print f\": macOS \" \$2}"' _ {} \; | sort -u)"
   if [ -n "$newer" ]; then echo "built for a newer macOS than 13.0:"; echo "$newer"; exit 1; fi
 else

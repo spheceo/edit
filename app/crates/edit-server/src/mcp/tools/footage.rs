@@ -11,7 +11,7 @@
 //!   `crate::slowed`: VideoToolbox, RIFE, FFmpeg) and swaps it in at 1×, in the background unless asked to wait.
 //!
 //! Not here yet: the Bun server's check for a cut in the footage inside the slowed stretch (seats.ts's scene cuts,
-//! S7's), so a clip played across one is smoothed rather than refused; `wait` doesn't follow smoothing yet (work.rs).
+//! S7's), so a clip played across one is smoothed rather than refused; `wait {for: ["smooth"]}` waits on it (work.rs).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};

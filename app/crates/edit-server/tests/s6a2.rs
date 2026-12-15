@@ -675,12 +675,12 @@ async fn the_captions_and_subtitles_say_they_are_not_here_yet() {
     let home = Home::new();
     let client = Client::open(&home);
     let id = client.new_project("Pending").await;
-    for name in [
-        "caption_speakers",
-        "place_captions",
-        "reframe",
-        "watch_footage",
-    ] {
+    // Speaker captions and framing are S6a-4's now: each answers for itself.
+    let said = refused(&client, &id, "caption_speakers", json!({})).await;
+    assert!(said.contains("No speech"), "{said}");
+    let said = refused(&client, &id, "reframe", json!({})).await;
+    assert!(said.contains("9:16"), "{said}");
+    for name in ["watch_footage"] {
         let said = refused(&client, &id, name, json!({})).await;
         assert!(
             said.starts_with(&format!("{name} isn't on this Edit server yet")),

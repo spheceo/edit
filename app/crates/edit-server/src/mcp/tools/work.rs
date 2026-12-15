@@ -1,10 +1,10 @@
 //! Work that runs on after the tool answers (edit_tools.ts): `export` starts one into Edit's exports folder (never over
 //! a file Edit didn't make), and `wait` waits once for what's running on a project (its export, its effects' renders,
-//! its removal of burned-in text) for as long as it says it has left, at most 240 s (below the model's prompt-cache
-//! TTL), instead of the agent reading the project again and again.
+//! its removal of burned-in text, its slowed clips smoothing) for as long as it says it has left, at most 240 s (below
+//! the model's prompt-cache TTL), instead of the agent reading the project again and again.
 //!
-//! Not here yet: waiting on smoothing, map shots, the watcher and links coming in (S7's B-roll and links), and an
-//! export's wait for smoothing or map shots first.
+//! Not here yet: waiting on map shots, the watcher and links coming in (S7's B-roll and links), and an export's wait
+//! for smoothing or map shots first.
 
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::App;
 
 /// The kinds of work `wait` knows (`for`): what this server runs.
-const WORK: [&str; 3] = ["export", "clean", "render"];
+const WORK: [&str; 4] = ["smooth", "export", "clean", "render"];
 /// The longest one wait (below the prompt cache's five minutes).
 const MOST_S: u64 = 240;
 
@@ -194,6 +194,15 @@ pub async fn wait(call: ToolCall) -> Answer {
     let (app, project) = (&call.app, call.project.as_str());
     let running = || -> Option<String> {
         let mut said = Vec::new();
+        if kinds.contains(&"smooth") {
+            let smoothing = super::footage::smoothing_count(app, project);
+            if smoothing > 0 {
+                said.push(format!(
+                    "smoothing {smoothing} slowed clip{}",
+                    if smoothing == 1 { "" } else { "s" }
+                ));
+            }
+        }
         if kinds.contains(&"export") {
             said.extend(exporting(app, project));
         }

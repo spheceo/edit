@@ -200,10 +200,132 @@ impl Channels {
     }
 
     fn keep(&self, known: Vec<Value>, groups: Vec<Value>) {
+        // Each channel's group and style, where the add-ons and the library's places read them (channels.ts
+        // `groupOf`, `placesOf`): the group it names, else the one listing it.
+        {
+            let mut index = crate::addons::index().write();
+            for channel in &known {
+                let key = key_of(channel);
+                if key.is_empty() {
+                    continue;
+                }
+                let group = text(channel, "group")
+                    .filter(|group| !group.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        groups
+                            .iter()
+                            .find(|group| {
+                                group.get("channels").and_then(Value::as_array).is_some_and(
+                                    |list| list.iter().any(|one| one.as_str() == Some(key)),
+                                )
+                            })
+                            .map(|group| key_of(group).to_owned())
+                    });
+                match group {
+                    Some(group) => index.groups.insert(key.to_owned(), group),
+                    None => index.groups.remove(key),
+                };
+                index.styles.insert(key.to_owned(), style_of(channel));
+            }
+        }
         let mut kept = self.kept.lock();
         kept.known = known;
         kept.groups = groups;
         kept.read_at = now_ms();
+    }
+
+    /// A channel's group, as last read (channels.ts `groupOf`): None when it's in none.
+    pub fn group_of(&self, channel: &str) -> Option<Value> {
+        let kept = self.kept.lock();
+        let named = kept
+            .known
+            .iter()
+            .find(|one| key_of(one) == channel)
+            .and_then(|one| text(one, "group"))
+            .filter(|group| !group.is_empty())
+            .map(str::to_owned);
+        let key = named.or_else(|| {
+            kept.groups
+                .iter()
+                .find(|group| {
+                    group
+                        .get("channels")
+                        .and_then(Value::as_array)
+                        .is_some_and(|list| list.iter().any(|one| one.as_str() == Some(channel)))
+                })
+                .map(|group| key_of(group).to_owned())
+        })?;
+        Some(
+            kept.groups
+                .iter()
+                .find(|group| key_of(group) == key)
+                .cloned()
+                .unwrap_or_else(|| json!({ "key": key, "lanes": { "ideas": "", "thumbnails": "", "script": "", "edit": "" }, "channels": [channel] })),
+        )
+    }
+
+    /// A group as it's called: its channels' names together (those put away left out unless that's all).
+    pub fn group_name(&self, group: &Value) -> String {
+        let kept = self.kept.lock();
+        let listed: Vec<&str> = group
+            .get("channels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let put_away = |key: &str| {
+            kept.known
+                .iter()
+                .any(|one| key_of(one) == key && archived_of(one))
+        };
+        let shown: Vec<&str> = listed
+            .iter()
+            .copied()
+            .filter(|key| !put_away(key))
+            .collect();
+        let named = if shown.is_empty() { listed } else { shown };
+        let titles: Vec<String> = named
+            .iter()
+            .filter_map(|key| {
+                kept.known
+                    .iter()
+                    .find(|one| key_of(one) == *key)
+                    .map(|one| title_of(one).to_owned())
+            })
+            .collect();
+        match titles.as_slice() {
+            [] => String::new(),
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{} & {last}", rest.join(", ")),
+        }
+    }
+
+    /// Where a lesson of a channel's lane is kept, and how it's said ("" in no group): its group's unless `given`
+    /// says this channel alone ("channel"); a channel in no group its own (channels.ts `keptIn`).
+    pub fn kept_in(
+        &self,
+        channel: &str,
+        lane: &str,
+        given: Option<&Value>,
+    ) -> Result<(String, String), String> {
+        let given = given.filter(|value| !value.is_null());
+        if let Some(given) = given {
+            if given.as_str() != Some("group") && given.as_str() != Some("channel") {
+                return Err("for is \"group\" or \"channel\"".to_owned());
+            }
+        }
+        let Some(group) = self.group_of(channel) else {
+            return Ok((lane_key(channel, lane), String::new()));
+        };
+        if given.and_then(Value::as_str) == Some("channel") {
+            return Ok((lane_key(channel, lane), "for this channel only".to_owned()));
+        }
+        Ok((
+            lane_key(key_of(&group), lane),
+            format!("for the group ({})", self.group_name(&group)),
+        ))
     }
 
     /// Read again at the next ask (one was just added or changed here).

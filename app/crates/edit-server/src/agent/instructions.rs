@@ -3,9 +3,9 @@
 //! channel's project its channel's edit style and add-ons, and the project's name and size last. Ordered static →
 //! channel → project, so agents on videos of the same channel share the longest prompt-cache prefix.
 //!
-//! Left for later slices (agent_library, S6a-2's): the channel's lessons, memories and skills, and the rules for
-//! keeping what the agent is taught (teaching.ts `keepRule`, `DRAFT_RULE`); a channel's agent isn't told about
-//! keeping until they're read here.
+//! A channel's agent is told what it remembers (the global skill and the channel's short lessons, in full), its
+//! skills (the longer parts, by name and when to read each), and, for a teacher, when to keep what it's taught
+//! (teaching.rs `keep_rule`, `DRAFT_RULE`); while the teaching can't be read, or nothing is taught yet, it's told so.
 
 use serde_json::Value;
 
@@ -286,6 +286,68 @@ fn addons_text(app: &App, project: &Project, key: &str) -> String {
     )
 }
 
+/// A lesson Edit can check by itself is set on its add-on too (agent.ts `CHECKED_RULE`).
+const CHECKED_RULE: &str = "A lesson Edit can check by itself is also set with set_addon in the same turn, so every edit is held to it from the first pass: the channel's transitions (transitions kinds), how close it frames teasers and the room (interrogation-structure punch_in, room_share), the fewest Windows screens a video has (windows-screens least). Say so in the same line.";
+
+/// Said while the channel's teaching couldn't be read (agent.ts `UNREAD`).
+const UNREAD: &str = "THIS CHANNEL'S TEACHING COULDN'T BE READ from Edit's cloud just now (it's slow or out of reach), so its lessons, effects and sounds aren't here this turn. Do what's asked plainly, and tell the person once, in a line, that the channel's style didn't load and to ask again in a moment for it; keep nothing to the library this turn.";
+
+/// Said while the channel's edit style is still empty (agent.ts `UNTAUGHT`).
+const UNTAUGHT: &str = "THIS CHANNEL ISN'T TAUGHT YET: no lessons, effects or sounds of its own, so there's no house style here to follow and you don't start on the edit by yourself. Do what the person asks (build, look at and place effects, bring footage in, cut), and say plainly, once, that nothing is taught yet and what you chose on your own. Never keep a lesson or an effect only to get started: draft what you build and what they like with draft_teaching (it's how this channel gets its first teaching), keep what they say to keep, or bring another channel's style in with other_channels when they point you at one.";
+
+/// What the agent remembers and its skills, from the library as last read: (memory, skills).
+fn library_text(app: &App, places: &[String]) -> (String, String) {
+    let known = crate::skills::memories(app, places);
+    let own = |one: &crate::skills::Skill| {
+        let first = places.first().filter(|_| places.len() > 1);
+        let mine = one
+            .key
+            .as_deref()
+            .and_then(crate::agent_library::own_place_of);
+        if first.is_some() && mine == first.map(String::as_str) {
+            " (this channel only)"
+        } else {
+            ""
+        }
+    };
+    let remembered: Vec<String> = known
+        .iter()
+        .filter(|one| one.note.is_none())
+        .map(|one| {
+            if one.name == crate::agent_library::GLOBAL {
+                one.text.clone()
+            } else {
+                format!("[{}{}] {}", one.name, own(one), one.text)
+            }
+        })
+        .collect();
+    let parts: Vec<String> = known
+        .iter()
+        .filter_map(|one| {
+            one.note
+                .as_ref()
+                .map(|note| format!("- {}{}: {note}", one.name, own(one)))
+        })
+        .collect();
+    let memory = if remembered.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nWHAT YOU REMEMBER (the library; keep it short, as it says):\n{}",
+            remembered.join("\n")
+        )
+    };
+    let skills = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nYOUR SKILLS (the library): how the team does each part of this channel's edit. read_skill one before you work on that part (or answer about it), once per conversation; what you're taught goes into them.\n{}",
+            parts.join("\n")
+        )
+    };
+    (memory, skills)
+}
+
 /// The instructions every turn of `project`'s agent carries.
 pub fn agent_instructions(app: &App, project: &Project) -> String {
     let key = project.channel.as_deref().filter(|one| !one.is_empty());
@@ -293,16 +355,34 @@ pub fn agent_instructions(app: &App, project: &Project) -> String {
     let addons = key
         .map(|key| addons_text(app, project, key))
         .unwrap_or_default();
-    let keeping = if channel.is_none() {
-        "This project isn't a channel's, so nothing is kept from the person's feedback: don't offer to keep it."
-    } else if crate::channels::teacher(app) {
-        ""
+    let keeping = match key {
+        None => "This project isn't a channel's, so nothing is kept from the person's feedback: don't offer to keep it.".to_owned(),
+        Some(key) if crate::channels::teacher(app) => {
+            let grouped = group_of(app, key, app.channels.channel_of(Some(key)).as_ref()).is_some();
+            format!(
+                "{} {CHECKED_RULE} {}",
+                crate::teaching::keep_rule("video", "keep it with remember", true, grouped),
+                crate::teaching::DRAFT_RULE
+            )
+        }
+        Some(_) => "This person isn't a teacher, so nothing is kept from their feedback: don't offer to keep it.".to_owned(),
+    };
+    let places = crate::skills::places_of_project(project);
+    let (memory, skills) = library_text(app, &places);
+    let state = match key {
+        None => "",
+        Some(_) if !crate::skills::known(app) => UNREAD,
+        Some(_) if !crate::skills::taught_anything(app, &places) => UNTAUGHT,
+        Some(_) => "",
+    };
+    let state = if state.is_empty() {
+        String::new()
     } else {
-        "This person isn't a teacher, so nothing is kept from their feedback: don't offer to keep it."
+        format!("\n\n{state}")
     };
     let settings = &project.settings;
     format!(
-        "{PREAMBLE}{PICTURES}\n\n{VIDEO_INSTRUCTIONS}\n\n{}{addons}{keeping}\n\nTHIS PROJECT: \"{}\" ({}x{} at {} fps).",
+        "{PREAMBLE}{PICTURES}\n\n{VIDEO_INSTRUCTIONS}\n\n{}{addons}{keeping}{memory}{skills}{state}\n\nTHIS PROJECT: \"{}\" ({}x{} at {} fps).",
         channel.unwrap_or_default(),
         project.name,
         settings.width,

@@ -1562,6 +1562,8 @@ async fn claude_turn(
         fields.insert("headers".into(), json!({ "X-Edit-Token": token }));
     }
     options.mcp_servers.insert("edit".to_owned(), server);
+    // The channel's lessons and add-ons as they are now (each read at most once a while, and never waited on long).
+    tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
     options.system_prompt = Some(instructions::agent_instructions(app, &live.project));
     options.include_partial_messages = true;
     options.max_turns = Some(MAX_TURNS);

@@ -22,6 +22,8 @@ pub mod captions;
 pub mod captions_core;
 pub mod changes;
 pub mod channel_marks;
+pub mod channel_tools;
+pub mod channel_uses;
 pub mod channels;
 pub mod chat_sync;
 pub mod claude;
@@ -37,6 +39,7 @@ pub mod drive;
 pub mod drive_import;
 pub mod edit_notes;
 pub mod effect_cloud;
+pub mod effect_inputs;
 pub mod effect_tools;
 pub mod effects;
 pub mod events;
@@ -65,6 +68,7 @@ pub mod kinds;
 pub mod languages;
 pub mod ledger;
 pub mod library;
+pub mod library_tools;
 pub mod local;
 pub mod log_read;
 pub mod log_ship;
@@ -88,6 +92,7 @@ pub mod problem_reports;
 pub mod process;
 pub mod project_script;
 pub mod ranges;
+pub mod reframe;
 pub mod relay;
 pub mod remote_actions;
 pub mod render;
@@ -97,13 +102,16 @@ pub mod reviews;
 pub mod routes;
 pub mod run_lease;
 pub mod service;
+pub mod skills;
 pub mod slowed;
+pub mod speaker_captions;
 pub mod speakers;
 pub mod stills;
 pub mod store;
 pub mod storyboard;
 pub mod subtitles;
 pub mod subtitles_tools;
+pub mod teaching;
 pub mod team_docs;
 pub mod team_feed;
 pub mod team_lanes;
@@ -120,6 +128,7 @@ pub mod voice;
 pub mod voices;
 pub mod waits;
 pub mod window;
+pub mod word_cuts;
 pub mod writer;
 pub mod wyhash;
 pub mod youtube_auth;
@@ -205,6 +214,8 @@ pub struct App {
     pub project_scripts: project_script::ProjectScripts,
     /// Slice 7a: a project's image research (one collection at a time per project).
     pub research: research::Research,
+    /// Slice 6a-4: the channel's lessons, memories and skills (with the add-ons' places), read from the cloud.
+    pub skills: skills::Skills,
 }
 
 impl App {
@@ -252,6 +263,7 @@ impl App {
             voicing: voices::Voicing::default(),
             ideas: ideas::Ideas::default(),
             thumbnails: thumbnails::Thumbnails::default(),
+            skills: skills::Skills::default(),
             jobs: jobs::Jobs::new(&home),
             feed: events::Feed::default(),
             exports: exports::Exports::default(),

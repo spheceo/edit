@@ -402,8 +402,8 @@ impl Still {
             Some(then) => strip_mismatch(&region.ring, then, &now, region.strips),
             None => vec![false; region.strips],
         };
-        for s in 0..region.strips {
-            region.motion[s] = (region.motion[s] << 1) | u32::from(changed[s]);
+        for (s, &moved) in changed.iter().enumerate() {
+            region.motion[s] = (region.motion[s] << 1) | u32::from(moved);
             let recent = (region.motion[s] & 0xFFFF).count_ones();
             if !region.moving[s] && recent >= MOVING_ENTER {
                 region.moving[s] = true;

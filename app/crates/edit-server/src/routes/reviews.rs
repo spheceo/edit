@@ -342,8 +342,30 @@ async fn update_status(State(app): State<Arc<App>>) -> Response {
     Json(crate::update::status(&app).await).into_response()
 }
 
-async fn update_install(State(app): State<Arc<App>>) -> ApiResult<Response> {
-    let installed = crate::update::install(&app, None).await.map_err(bad)?;
+/// Installs the newest release. Edit starts again on it once no agent turn or Writer build runs (#195), or at once
+/// with `?now=1` (or `{now: true}`).
+async fn update_install(
+    State(app): State<Arc<App>>,
+    RawQuery(query): RawQuery,
+    request: Request,
+) -> ApiResult<Response> {
+    let asked = query
+        .as_deref()
+        .and_then(|query| crate::http::host::query_param(query, "now"))
+        .is_some_and(|now| now == "1" || now == "true");
+    let bytes = axum::body::to_bytes(request.into_body(), crate::http::body::BODY_LIMIT)
+        .await
+        .unwrap_or_default();
+    let said = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|body| body.get("now").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let restart = if asked || said {
+        crate::update::at_once()
+    } else {
+        None
+    };
+    let installed = crate::update::install(&app, restart).await.map_err(bad)?;
     Ok(Json(installed).into_response())
 }
 

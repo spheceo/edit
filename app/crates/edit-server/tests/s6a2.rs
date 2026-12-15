@@ -680,11 +680,7 @@ async fn the_captions_and_subtitles_say_they_are_not_here_yet() {
     assert!(said.contains("No speech"), "{said}");
     let said = refused(&client, &id, "reframe", json!({})).await;
     assert!(said.contains("9:16"), "{said}");
-    for name in ["watch_footage"] {
-        let said = refused(&client, &id, name, json!({})).await;
-        assert!(
-            said.starts_with(&format!("{name} isn't on this Edit server yet")),
-            "{said}"
-        );
-    }
+    // Watching footage is S6a-5's now: with no footage it says so.
+    let said = refused(&client, &id, "watch_footage", json!({})).await;
+    assert_eq!(said, "there is no footage with sound to watch");
 }

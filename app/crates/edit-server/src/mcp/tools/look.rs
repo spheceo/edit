@@ -104,9 +104,126 @@ fn sheet_args(call: &ToolCall, count: usize) -> (u32, Option<u32>) {
     (sheet::budget_for(count, fine), columns)
 }
 
+/// A dense look's closest frames: two a second (#195: the agent's whole-video check, a sheet every ~2.5 s of small
+/// tiles, passed a cut a two-frames-a-second review then found still had creators' pop-ups, watermarks and speakers
+/// cropped out of frame).
+pub const DENSE_EVERY_S: f64 = 0.5;
+/// A dense look's frames in one call (24 s at two a second), in sheets of `DENSE_SHEET` at fine detail.
+pub const DENSE_MOST: usize = 48;
+pub const DENSE_SHEET: usize = 12;
+
+/// The moments a dense look takes from `start` to `end` (seconds), `every` apart (at least `DENSE_EVERY_S`): at most
+/// `DENSE_MOST`, and where the next look carries on when that cut it short.
+pub fn dense_times(start: f64, end: f64, every: f64) -> (Vec<f64>, Option<f64>) {
+    let every = if every.is_finite() {
+        every.max(DENSE_EVERY_S)
+    } else {
+        DENSE_EVERY_S
+    };
+    let start = start.max(0.0);
+    let end = end.max(start);
+    let mut times = Vec::new();
+    let mut at = 0_u32;
+    loop {
+        let time = start + f64::from(at) * every;
+        if time > end + 1e-9 {
+            return (times, None);
+        }
+        if times.len() == DENSE_MOST {
+            return (times, Some(time));
+        }
+        times.push(time);
+        at += 1;
+    }
+}
+
+/// `contact_sheet` with `every_s` or `fps`: the stretch at that density, in sheets of fine detail.
+async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
+    let fps = found.project.fps();
+    #[allow(clippy::cast_precision_loss)]
+    let length = found.project.duration() as f64 / fps;
+    let start = call.number("start").unwrap_or(0.0).max(0.0);
+    let end = call.number("end").unwrap_or(length).min(length.max(start));
+    let (times, next) = dense_times(start, end, every);
+    let frames: Vec<i64> = times.iter().map(|time| floor(time * fps)).collect();
+    let settings = &found.project.settings;
+    let mut content = Vec::new();
+    let mut said_effects = None;
+    for (chunk, (frames, times)) in frames
+        .chunks(DENSE_SHEET)
+        .zip(times.chunks(DENSE_SHEET))
+        .enumerate()
+    {
+        let plan = sheet::plan(
+            frames.len(),
+            (settings.width, settings.height),
+            sheet::budget_for(frames.len(), true),
+            None,
+            true,
+        );
+        let side = plan.cell_width.max(plan.cell_height);
+        let (images, said) = draw(&call.app, found, frames.to_vec(), side).await?;
+        if images.is_empty() {
+            return Err("nothing was rendered".into());
+        }
+        said_effects = said_effects.or(said);
+        let first = chunk * DENSE_SHEET + 1;
+        let times = times.to_vec();
+        let caption = format!(
+            "frames {first}–{} ({}s to {}s), left-to-right then down",
+            first + times.len() - 1,
+            fixed(times.first().copied().unwrap_or(0.0), 2),
+            fixed(times.last().copied().unwrap_or(0.0), 2)
+        );
+        content.extend(
+            blocking(move || {
+                let labels: Vec<String> = (first..first + images.len())
+                    .map(|n| n.to_string())
+                    .collect();
+                let composed = sheet::compose(&images, &labels, Some(&times), &plan);
+                picture(&composed, caption)
+            })
+            .await?,
+        );
+    }
+    let every = every.max(DENSE_EVERY_S);
+    let mut words = format!(
+        "{} frames, one every {}s, {}s to {}s. Look in each for text or logos the source burned in (a creator's pop-up, watermark, handle, subscribe card), a speaker cut off by the frame, and black or frozen frames.",
+        times.len(),
+        fixed(every, 2),
+        fixed(start, 2),
+        fixed(times.last().copied().unwrap_or(start), 2)
+    );
+    if let Some(next) = next {
+        words.push_str(&format!(
+            " The stretch goes on: the next look starts at {}s (start: {}).",
+            fixed(next, 2),
+            fixed(next, 2)
+        ));
+    }
+    if let Some(said) = said_effects {
+        words.push('\n');
+        words.push_str(&said);
+    }
+    content.extend(text(words));
+    Ok(content)
+}
+
 pub async fn contact_sheet(call: ToolCall) -> Answer {
     let found = live(&call.app, &call.project)?;
     let fps = found.project.fps();
+    // Dense: every `every_s` seconds (or `fps` frames a second), at most two a second.
+    let every = call
+        .number("every_s")
+        .filter(|every| every.is_finite() && *every > 0.0)
+        .or_else(|| {
+            call.number("fps")
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                .map(|rate| 1.0 / rate)
+        });
+    if let Some(every) = every {
+        return dense_sheets(&call, &found, every).await;
+    }
     let given: Option<Vec<f64>> = call
         .args
         .get("times")

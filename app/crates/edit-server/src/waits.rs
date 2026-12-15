@@ -1,7 +1,7 @@
 //! `edit wait` and `edit wait … --detach` on the server (apps/server/src/waits.ts, #38): nobody polls Edit to learn
 //! that something is done. The routes are in routes/waits.rs:
 //!
-//!   GET  /api/wait?what=&project=&script=&task=&job=&effect=&since=   one thing waited on, as NDJSON: `{hello}`, its
+//!   GET  /api/wait?what=&project=&script=&task=&job=&effect=&since=&send=   one thing waited on, as NDJSON: `{hello}`, its
 //!        state as it changes (`{status}`), the warnings and errors around it (`{event}`), then one `{end}` (done,
 //!        failed or none); `{beat}` after 15 s of quiet
 //!   GET  /api/watches · POST /api/watches · DELETE /api/watches/{id}   the same wait held here: the shell returns, and
@@ -11,9 +11,10 @@
 //! comes back after a restart, gets its outcome. It ends as failed as soon as the thing fails, waits on something it
 //! can't get (the job table's `waiting`, other than its turn at the encoder), or nothing has moved for 15 minutes.
 //!
-//! What isn't in this server yet (agent turns, effects' renders, reviews and their cloud versions, Writer scripts,
-//! the import's questions) is asked through `Others`, whose defaults say there's none of it here; each slice that
-//! brings one plugs it in with `Waits::use_others`. `full` never hangs on a share or upload that isn't happening
+//! An agent's turn is read from the agent here (`turn_now`); with `send` (`edit do --wait`'s message id, #195) the
+//! turn waited on is that message's own, queued behind another or not. What isn't in this server yet (effects'
+//! renders, reviews and their cloud versions, Writer scripts, the import's questions) is asked through `Others`,
+//! whose defaults say there's none of it here; each slice that brings one plugs it in with `Waits::use_others`. `full` never hangs on a share or upload that isn't happening
 //! (#166): with no cloud versions to read, it says so and ends.
 
 use std::collections::{HashMap, HashSet};
@@ -94,6 +95,9 @@ pub struct Spec {
     /// When the wait began (ms).
     #[serde(default, deserialize_with = "lenient_ms")]
     pub since: u64,
+    /// `agent`: the id the message was sent with (`edit do --wait`, #195): its own turn is the one waited on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<String>,
 }
 
 /// Where a wait stands.
@@ -149,24 +153,6 @@ impl Outcome {
 }
 
 // ---------------------------------------------------------------- what other areas tell
-
-/// One entry of an agent's turn.
-#[derive(Clone, Debug, Default)]
-pub struct TurnEntry {
-    /// user, assistant, text, error, …
-    pub kind: String,
-    pub text: Option<String>,
-    pub at: Option<u64>,
-}
-
-/// A project's agent here.
-#[derive(Clone, Debug, Default)]
-pub struct Turn {
-    pub running: bool,
-    /// What it's doing, in words ("reading the script").
-    pub working: String,
-    pub entries: Vec<TurnEntry>,
-}
 
 /// An effect's render on a project's timeline.
 #[derive(Clone, Debug, Default)]
@@ -232,14 +218,6 @@ pub struct Shared {
 
 /// What waits ask of areas this server doesn't have yet. Every default says there's none of it here.
 pub trait Others: Send + Sync {
-    /// The project's agent turn.
-    fn turn(&self, _project: &str) -> Option<Turn> {
-        None
-    }
-    /// A new project's first message still to go: `Some(None)` waits for its import, `Some(Some(why))` for an agent slot.
-    fn first_message_waits(&self, _project: &str) -> Option<Option<String>> {
-        None
-    }
     fn render_states(&self, _project: &str) -> Vec<RenderState> {
         Vec::new()
     }
@@ -421,52 +399,6 @@ impl Waits {
         Arc::clone(&self.others.read())
     }
 
-    /// A project's agent here: working, or how its last turn ended. With `since` (a wait's start), a last turn begun
-    /// more than `RECENT_MS` before it, or none at all, isn't the one waited on.
-    pub fn turn_now(&self, project: &str, since: Option<u64>) -> Outcome {
-        let turn = self.others().turn(project).unwrap_or_default();
-        if turn.running {
-            return Outcome::pending(format!("the agent is {}", turn.working));
-        }
-        let entries = &turn.entries;
-        let asked = entries.iter().rposition(|entry| entry.kind == "user");
-        if let Some(since) = since {
-            let old = asked
-                .and_then(|at| entries.get(at))
-                .is_none_or(|entry| entry.at.unwrap_or(0) < since.saturating_sub(RECENT_MS));
-            if old {
-                return Outcome::none(
-                    "no agent turn of it is running or just ended (edit do starts one)",
-                );
-            }
-        }
-        let after: &[TurnEntry] = entries.get(asked.map_or(0, |at| at + 1)..).unwrap_or(&[]);
-        let error = after.iter().rposition(|entry| entry.kind == "error");
-        let said = after
-            .iter()
-            .rposition(|entry| entry.kind == "assistant" || entry.kind == "text");
-        if let Some(error) = error {
-            if said.is_none_or(|said| error > said) {
-                let text = after
-                    .get(error)
-                    .and_then(|entry| entry.text.as_deref())
-                    .unwrap_or("");
-                return Outcome::failed(format!(
-                    "the agent's turn ended with an error: {}",
-                    chars(text, 300)
-                ));
-            }
-        }
-        let text = said
-            .and_then(|at| after.get(at))
-            .and_then(|entry| entry.text.clone());
-        let line = match text.as_deref().filter(|text| !text.is_empty()) {
-            Some(text) => format!("the agent's turn ended: {}", chars(&one_line(text), 400)),
-            None => "the agent isn't working on it".to_owned(),
-        };
-        Outcome::done(line).with(json!({ "said": text }))
-    }
-
     /// A review's versions as the cloud has them, read at most once in 15 s per project.
     fn cloud_versions(&self, project: &str) -> Result<CloudReview, String> {
         let now = now_ms();
@@ -481,6 +413,89 @@ impl Waits {
             .insert(project.to_owned(), (now, seen.clone()));
         Ok(seen)
     }
+}
+
+/// A project's agent here (agent/mod.rs, in this server since S6b): working, or how its last turn ended. With `since`
+/// (a wait's start), a last turn begun more than `RECENT_MS` before it, or none at all, isn't the one waited on.
+/// With `send` (`edit do --wait`'s message id, #195), the turn waited on is that message's own: queued behind a turn
+/// already running, about to start, running, or ended; never the turn before it.
+pub fn turn_now(app: &App, project: &str, since: Option<u64>, send: Option<&str>) -> Outcome {
+    let view = crate::agent::turn_view(app, project, send);
+    if send.is_some() {
+        if let Some(ahead) = view.queued {
+            return Outcome::pending(if ahead == 0 {
+                "its message is queued: it goes once the agent's turn now ends".to_owned()
+            } else {
+                format!(
+                    "its message is queued: {ahead} message{} before it",
+                    if ahead == 1 { "" } else { "s" }
+                )
+            });
+        }
+        if view.starting && view.entries.is_empty() {
+            return Outcome::pending("its message's turn is starting");
+        }
+        if !view.found {
+            return Outcome::none(
+                "its message isn't queued or in the chat any more (taken out of the queue, or the agent was stopped)",
+            );
+        }
+    }
+    if view.running {
+        let status = crate::agent::slots::turn_status(app, project);
+        let line = crate::agent::slots::working_line(
+            status.get("since").and_then(Value::as_u64),
+            status.get("last").and_then(Value::as_str),
+            status.get("waiting").and_then(Value::as_bool) == Some(true),
+            now_ms(),
+        );
+        return Outcome::pending(format!("the agent is {line}"));
+    }
+    let entries = &view.entries;
+    let asked = entries.iter().rposition(|entry| entry.kind == "user");
+    if let (None, Some(since)) = (send, since) {
+        let old = asked
+            .and_then(|at| entries.get(at))
+            .is_none_or(|entry| entry.at < since.saturating_sub(RECENT_MS));
+        if old {
+            return Outcome::none(
+                "no agent turn of it is running or just ended (edit do starts one)",
+            );
+        }
+    }
+    let after = entries
+        .get(asked.map_or(0, |at| at + 1)..)
+        .unwrap_or_default();
+    let error = after.iter().rposition(|entry| entry.kind == "error");
+    let said = after
+        .iter()
+        .rposition(|entry| entry.kind == "assistant" || entry.kind == "text");
+    if let Some(error) = error {
+        if said.is_none_or(|said| error > said) {
+            let text = after.get(error).map_or("", |entry| entry.text.as_str());
+            return Outcome::failed(format!(
+                "the agent's turn ended with an error: {}",
+                chars(text, 300)
+            ));
+        }
+    }
+    let text = said
+        .and_then(|at| after.get(at))
+        .map(|entry| entry.text.clone())
+        .filter(|text| !text.is_empty());
+    let line = match text.as_deref() {
+        Some(text) => format!("the agent's turn ended: {}", chars(&one_line(text), 400)),
+        None => "the agent isn't working on it".to_owned(),
+    };
+    Outcome::done(line).with(json!({ "said": text }))
+}
+
+/// A new project's first message still to go: `Some(None)` waits for its import, `Some(Some(why))` for an agent slot.
+fn first_message_waits(app: &App, project: &str) -> Option<Option<String>> {
+    crate::agent::first_prompt::waiting_all(app)
+        .into_iter()
+        .find(|(one, _, _)| one == project)
+        .map(|(_, _, why)| why)
 }
 
 // ---------------------------------------------------------------- checks
@@ -1257,12 +1272,12 @@ pub fn check(app: &App, spec: &Spec) -> Result<Outcome, String> {
             spec.task.as_deref().unwrap_or("")
         )),
         "agent" => {
-            let turn = app.waits.turn_now(project, Some(spec.since));
-            if turn.state == OutcomeState::Pending {
+            let turn = turn_now(app, project, Some(spec.since), spec.send.as_deref());
+            if turn.state == OutcomeState::Pending || spec.send.is_some() {
                 return Ok(turn);
             }
             // A new project's first message still to go: its turn is the one to come.
-            match others.first_message_waits(project) {
+            match first_message_waits(app, project) {
                 Some(None) => Outcome::pending("its first message waits for its import"),
                 Some(Some(why)) => {
                     Outcome::pending(format!("its first message waits for an agent slot: {why}"))
@@ -1397,6 +1412,7 @@ pub fn spec_of(given: &Map<String, Value>) -> Result<Spec, String> {
         idle_ms: idle,
         open,
         since: since.map_or_else(now_ms, |since| since as u64),
+        send: text("send"),
     })
 }
 

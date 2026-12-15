@@ -14,6 +14,8 @@
 //!       What `edit update` runs: the newest build (or TAG) installed where this program lives, one JSON line said.
 //!   support status|projects|diagnostics|chat|ask|stop … --url https://<device>.<tailnet>.ts.net
 //!       An owner's already-shared Edit inspected or helped over Tailscale (support_cli.ts).
+//!   remote devices|latest|logs|crashes|reports|diagnostics|live-logs|call|unstick|restart|update|… (remote_cli.rs)
+//!       The team's computers, live through their tunnels or offline from the cloud, as the home's signed-in admin.
 //!   launcher
 //!       `edit` put first on PATH, and on Linux Edit in the desktop's apps (launcher.rs; a release's server does it
 //!       quietly as it starts).
@@ -29,12 +31,13 @@ use serde_json::{json, Value};
 use crate::config::{self, default_home, dev_home, Config, BUILD, DEFAULT_PORT};
 
 /// The first words that are the server program's (the window's `main` sends these here).
-pub const COMMANDS: [&str; 7] = [
+pub const COMMANDS: [&str; 8] = [
     "serve",
     "cloud",
     "update",
     "support",
     "launcher",
+    "remote",
     "--version",
     "-V",
 ];
@@ -45,6 +48,7 @@ const USAGE: &str =
        edit-server update [--home DIR] [--channel nightly|stable] [--to TAG] [--check] [--quiet]
        edit-server support status|projects|diagnostics|chat|ask|stop … --url <url>
        edit-server launcher
+       edit-server remote devices|latest|logs|crashes|reports|diagnostics|live-logs|call|… (remote help)
        edit-server --version";
 
 /// Runs `edit-server <args>`.
@@ -55,6 +59,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
         Some("cloud") => on_runtime(cloud(args.collect())),
         Some("update") => on_runtime(update(args.collect())),
         Some("support") => on_runtime(support(args.collect())),
+        Some("remote") => on_runtime(crate::remote_cli::main(args.collect())),
         Some("launcher") => match crate::launcher::keep() {
             Ok(Some(did)) => {
                 println!("edit: {did} (a new terminal has it)");

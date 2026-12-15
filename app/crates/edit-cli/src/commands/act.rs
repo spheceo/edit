@@ -145,9 +145,13 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
             )
             .await?;
     }
-    let mut turn = obj! { "prompt" => prompt };
+    // Its own id (#195): `--wait` follows this message's turn, never the one already running when it was sent (a
+    // queued message's wait used to end on that earlier turn, or say no turn had started).
+    let send_id = crate::commands::agents::random_uuid();
+    // The route's fields are strings (routes/agent.rs `send`: `text`, `budget_usd` as dollars written out).
+    let mut turn = obj! { "text" => prompt, "send_id" => send_id.as_str() };
     if let Some(amount) = budget {
-        turn.set("budget_usd", J::from(amount));
+        turn.set("budget_usd", J::from(J::number_text(amount)));
     }
     if let Some(model) = given.get("model") {
         turn.set("model", J::from(model));
@@ -161,12 +165,47 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
     say(
         given.json,
         &res,
-        &format!("Started agent turn on {} ({}).", found.name, found.short),
+        &started_words(&found.name, &found.short, &res),
     );
     if given.has("wait") {
-        return follow(client, "agent", &found.id, false).await;
+        let code = wait_and_say(
+            client,
+            &turn_query(&found.id, &send_id, crate::words::now_ms()),
+            Say {
+                name: Some(&found.name),
+                timeout: None,
+                notify: Notify::No,
+                then: None,
+                json: false,
+            },
+        )
+        .await;
+        return if code == 0 {
+            Ok(())
+        } else {
+            Err(Fail::silent(code))
+        };
     }
     Ok(())
+}
+
+/// What `edit do` says once its message is taken: its turn started, or queued behind the one running.
+pub fn started_words(name: &str, short: &str, answer: &J) -> String {
+    if answer.get("queued").is_null() {
+        format!("Started agent turn on {name} ({short}).")
+    } else {
+        format!("Queued for {name}'s agent ({short}): it starts once the turn running now ends.")
+    }
+}
+
+/// The wait `edit do --wait` makes: the agent's turn of the message sent with `send_id`, whenever it starts.
+pub fn turn_query(project: &str, send_id: &str, since: f64) -> wait::Query {
+    vec![
+        ("what".to_owned(), "agent".to_owned()),
+        ("project".to_owned(), project.to_owned()),
+        ("send".to_owned(), send_id.to_owned()),
+        ("since".to_owned(), J::number_text(since.floor())),
+    ]
 }
 
 const RENDER_USAGE: &str = "usage: edit render <project|link> [--effect <name>] [--force] [--wait] [--timeout 2h] [--notify] [--json]";
@@ -311,6 +350,37 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_do_waits_on_its_own_message() {
+        let query = turn_query(
+            "p1",
+            "6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50",
+            1_765_800_000_123.7,
+        );
+        assert_eq!(
+            query,
+            vec![
+                ("what".to_owned(), "agent".to_owned()),
+                ("project".to_owned(), "p1".to_owned()),
+                (
+                    "send".to_owned(),
+                    "6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50".to_owned()
+                ),
+                ("since".to_owned(), "1765800000123".to_owned()),
+            ]
+        );
+        let started = J::parse(r#"{"ok":true}"#).unwrap();
+        assert_eq!(
+            started_words("Six Cases", "kx7jh", &started),
+            "Started agent turn on Six Cases (kx7jh)."
+        );
+        let queued = J::parse(r#"{"ok":true,"queued":{"id":"queued-1","text":"x"}}"#).unwrap();
+        assert_eq!(
+            started_words("Six Cases", "kx7jh", &queued),
+            "Queued for Six Cases's agent (kx7jh): it starts once the turn running now ends."
+        );
+    }
 
     #[test]
     fn a_budget_under_five_dollars_is_refused() {

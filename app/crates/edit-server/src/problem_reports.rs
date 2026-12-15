@@ -185,11 +185,15 @@ pub async fn latest(app: &App) -> Result<Vec<Pulled>, String> {
     if !admin(app) {
         return Err(ADMINS_ONLY.to_owned());
     }
-    let inbox = app.store.home().join("reports-inbox").join("latest");
+    latest_into(&app.cloud, &app.store.home().join("reports-inbox")).await
+}
+
+/// Every computer's latest report, fetched fresh into `<inbox>/latest/` (`edit-server remote latest`).
+pub async fn latest_into(cloud: &crate::cloud::Cloud, inbox: &Path) -> Result<Vec<Pulled>, String> {
+    let inbox = inbox.join("latest");
     std::fs::create_dir_all(&inbox).map_err(|error| error.to_string())?;
     let mut out = Vec::new();
-    for object in app
-        .cloud
+    for object in cloud
         .list(LATEST)
         .await
         .map_err(|error| error.message().to_owned())?
@@ -201,7 +205,7 @@ pub async fn latest(app: &App) -> Result<Vec<Pulled>, String> {
             .replace('/', "_");
         let path = inbox.join(name);
         let _ = std::fs::remove_file(&path);
-        app.cloud
+        cloud
             .download(&object.key, &path, None)
             .await
             .map_err(|error| error.message().to_owned())?;
@@ -215,14 +219,21 @@ pub async fn pull(app: &App, days: u64) -> Result<Vec<Pulled>, String> {
     if !admin(app) {
         return Err(ADMINS_ONLY.to_owned());
     }
-    let inbox = app.store.home().join("reports-inbox");
-    std::fs::create_dir_all(&inbox).map_err(|error| error.to_string())?;
+    pull_into(&app.cloud, &app.store.home().join("reports-inbox"), days).await
+}
+
+/// The team's reports of the last `days` days, fetched into `inbox` (each once: `edit-server remote reports`).
+pub async fn pull_into(
+    cloud: &crate::cloud::Cloud,
+    inbox: &Path,
+    days: u64,
+) -> Result<Vec<Pulled>, String> {
+    std::fs::create_dir_all(inbox).map_err(|error| error.to_string())?;
     let mut out = Vec::new();
     let now = now_ms();
     for back in 0..days.clamp(1, 60) {
         let prefix = format!("{PREFIX}{}/", day(now.saturating_sub(back * 86_400_000)));
-        for object in app
-            .cloud
+        for object in cloud
             .list(&prefix)
             .await
             .map_err(|error| error.message().to_owned())?
@@ -234,7 +245,7 @@ pub async fn pull(app: &App, days: u64) -> Result<Vec<Pulled>, String> {
                 .replace('/', "_");
             let path = inbox.join(name);
             if !path.exists() {
-                app.cloud
+                cloud
                     .download(&object.key, &path, None)
                     .await
                     .map_err(|error| error.message().to_owned())?;

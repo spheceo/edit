@@ -222,9 +222,14 @@ fn do_sends_the_turn_with_its_budget_and_model() {
     let sent = server
         .find("POST", "/api/projects/proj-0001-alpha/agent")
         .unwrap();
+    // As the route takes it (routes/agent.rs `send`): the words as `text`, its fields strings, and the message's own
+    // id, so `--wait` follows its turn (#195).
+    let body = sent.json();
+    let send_id = body["send_id"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(send_id.len(), 36, "{body}");
     assert_eq!(
-        sent.json(),
-        j!({ "prompt": "cut the intro", "budget_usd": 7.5, "model": "opus", "effort": "high" })
+        body,
+        j!({ "text": "cut the intro", "send_id": send_id.as_str(), "budget_usd": "7.5", "model": "opus", "effort": "high" })
     );
     assert_eq!(sent.header("content-type"), Some("application/json"));
     assert_eq!(sent.header("x-edit-token"), Some(TOKEN));

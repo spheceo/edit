@@ -1,5 +1,5 @@
 //! What the server program does for `edit` (MIGRATION.md S10). This command stays slim (no engine, GPU or TLS
-//! linked), so `cloud`, `support` and `launcher` are handed to the server program whole (`edit-server`, or the
+//! linked), so `cloud`, `support`, `remote` and `launcher` are handed to the server program whole (`edit-server`, or the
 //! window's binary: host.rs `server_binary`), its output and exit code theirs; `serve` becomes it (misc.rs); and
 //! `update` has it install the build (one JSON line back), then restarts the running Edit from here as asked.
 //!
@@ -66,6 +66,12 @@ pub async fn cloud(client: &Client, args: &[String]) -> Res<()> {
 /// `edit support …`: the server program's (it calls an owner's shared Edit over HTTPS).
 pub fn support(args: &[String]) -> Res<()> {
     hand_over("support", args)
+}
+
+/// `edit remote …`: the server program's (remote_cli.rs: the team's computers through their tunnels, and what they
+/// sent to the cloud).
+pub fn remote(args: &[String]) -> Res<()> {
+    hand_over("remote", args)
 }
 
 /// `edit launcher`: `edit` first on PATH, and on Linux Edit in the desktop's apps.

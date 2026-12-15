@@ -1454,8 +1454,21 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
                 hold_asked(app, body)?;
                 tell("Installing the latest Edit update.");
                 diag::info("tunnel", &format!("admin {by}: installing update"));
-                crate::update::install(app, None).await?;
-                Ok(ok("update installed"))
+                // An agent turn or a Writer build under way is waited for before Edit starts again (#195), unless
+                // the admin said now.
+                let now = body.get("now") == Some(&Value::Bool(true));
+                let waiting = crate::update::turns_running(app);
+                crate::update::install(app, if now { crate::update::at_once() } else { None })
+                    .await?;
+                Ok(ok(&if now || waiting.is_empty() {
+                    "update installed".to_owned()
+                } else {
+                    format!(
+                        "update installed; Edit starts again on it once {} {} done",
+                        waiting.join(" and "),
+                        if waiting.len() == 1 { "is" } else { "are" }
+                    )
+                }))
             }
             "update-when-idle" => Ok(ok(&crate::remote_actions::update_when_idle(app)?)),
             "hold" => {

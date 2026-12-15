@@ -621,7 +621,7 @@ impl Bridge {
                     );
                     return;
                 }
-                let outcome = app.waits.turn_now(&id, None);
+                let outcome = crate::waits::turn_now(app, &id, None, None);
                 let text = if outcome.state == crate::waits::OutcomeState::Pending {
                     "the agent's turn ended".to_owned()
                 } else {

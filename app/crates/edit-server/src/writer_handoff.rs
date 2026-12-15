@@ -56,6 +56,29 @@ fn imports(home: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// Forgets that any Writer script became project `project` here (`edit script detach`, #195): Script mode no longer
+/// names it as the script's edit. The script ids it was the edit of.
+pub fn forget_project(home: &Path, project: &str) -> Result<Vec<String>, String> {
+    let mut made = imports(home);
+    let gone: Vec<String> = made
+        .iter()
+        .filter(|(_, one)| one.as_str() == Some(project))
+        .map(|(script, _)| script.clone())
+        .collect();
+    if gone.is_empty() {
+        return Ok(gone);
+    }
+    for script in &gone {
+        made.remove(script);
+    }
+    write_atomic(
+        &imports_file(home),
+        Value::Object(made).to_string().as_bytes(),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(gone)
+}
+
 /// The Edit project made from script `id` here, while it's still a project.
 pub fn project_for(app: &App, id: &str) -> Option<String> {
     imports(app.store.home())

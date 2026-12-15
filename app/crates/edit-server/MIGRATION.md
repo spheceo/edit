@@ -279,6 +279,8 @@ S1's "Projects: `POST /api/projects` with `channel` → 501, no kinds gating" no
 - **Build, release, CI:** Justfile `serve`, `app`, `dev`, `dev-server` (`--bun` for the TypeScript one), `trial-server`, `bundle`, `release`, `serve-build`, `check` (`check-server` runs the server's tests in parts); `scripts/build-release.sh`, `package-app.sh`, `release.yml` (Mac: `edit` + `edit-window` + tools, Edit.app around them; Linux: `edit` + `edit-server` + tools + `rife/`), `check.yml`, `engine-cache.yml` (the release's dependencies), `scripts/acceptance.ts` on the Rust server.
 - **Teardown:** the frame renderer's `stop` waits for its thread to let the GPU go (Linux's NVIDIA driver crashed at exit otherwise).
 
+**Host, files and remote (done):** `folders.rs` (`/api/fs*`), `local_files.rs` (`/api/files/{save,reveal}`), `project_state.rs` (`/api/host/{projects/{id}/{state,answer,feedback},inflight,note-project,review-project,writer-scripts*}`), `take_voice.rs` (`…/narration`), `teaching_read.rs` (`…/chat`, `/api/host/lessons*`, `…/lessons/check`); `remote_cli.rs` is `edit remote` and `app/scripts/remote.ts` (no Bun server).
+
 **S10b (left):**
 - The effect pages (`apps/server/src/effect_*.html`, `map_glow.html`) and `mcp/tools.json` move into this crate (they're `include_str!`ed from `apps/server` now).
 - **Cutover:** the first Rust nightly; the by-hand Mac checks (AGENTS.md) pass. Then delete `apps/server`, the `edit-native` addon and their recipes (`native*`, `check-app`, `check-ts`, `check-tests`).

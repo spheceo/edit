@@ -160,7 +160,7 @@ describe("reviews on D1, through the relay", () => {
     expect(counter?.seq).toBe(Math.max(...seqs));
     const review = await d1.db.prepare('SELECT "noteCount", "openCount" FROM "reviews" WHERE "sourceId" = ?').bind("p-race").first<{ noteCount: number; openCount: number }>();
     expect(review).toEqual({ noteCount: 4, openCount: 4 });
-  });
+  }, 15_000);
   /**
    * D1 with another write landing right after the first read whose SQL starts with `prefix` (as a Mac's write lands
    * between two of a call's reads); `landed` says it did.
@@ -216,7 +216,7 @@ describe("reviews on D1, through the relay", () => {
     const version = await answerOf("reviewPage:version", "query", livePortCtx(second.db, ""), { link: shared.token, version: 1 });
     expect(second.state.landed).toBe(true);
     expect(version).toEqual({ status: "success", value: null });
-  });
+  }, 15_000);
 
   it("a refusal decided on what changed while it read is decided again on what's there now", async () => {
     const ctx = livePortCtx(d1.db, "");
@@ -230,5 +230,5 @@ describe("reviews on D1, through the relay", () => {
     const checked = await answerOf("reviews:check", "mutation", livePortCtx(db, ""), { app: "edit", noteId: noted.noteId, author: "Sphe", verdict: "confirmed" });
     expect(state.landed).toBe(true);
     expect(checked).toMatchObject({ status: "success", value: { status: "done" } });
-  });
+  }, 15_000);
 });

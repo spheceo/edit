@@ -44,6 +44,8 @@ pub fn starts_server(command: Option<&str>, rest: &[String]) -> Option<bool> {
         )),
         "clips" | "media" | "channels" | "agents" | "queue" | "models" | "chat" | "lessons"
         | "thumbs" | "ideas" => Some(false),
+        // The server program's own (program.rs): `app` and `update --restart` start Edit themselves when they mean to.
+        "serve" | "app" | "launcher" | "cloud" | "update" | "support" => Some(false),
         "effect" => Some(matches!(
             rest.get(2).map(String::as_str),
             Some("set" | "edit")
@@ -167,14 +169,29 @@ pub async fn main(args: &[String]) -> Res<()> {
             std::io::Write::write_all(&mut std::io::stdout(), HELP.as_bytes()).ok();
             Ok(())
         }
-        "--json" | "status" | "start" | "stop" | "host" | "login" | "logout" | "whoami" | "projects" | "project" | "open" | "jobs" => {
-            let name = if command.starts_with('-') { "status" } else { command };
-            let rest = if command.starts_with('-') { [vec![command.to_owned()], rest].concat() } else { rest };
+        "--json" | "status" | "start" | "stop" | "host" | "login" | "logout" | "whoami"
+        | "projects" | "project" | "open" | "jobs" => {
+            let name = if command.starts_with('-') {
+                "status"
+            } else {
+                command
+            };
+            let rest = if command.starts_with('-') {
+                [vec![command.to_owned()], rest].concat()
+            } else {
+                rest
+            };
             commands::host::run(&client, name, &rest).await
         }
         "serve" => commands::misc::serve(&client, &rest),
-        "app" | "launcher" | "cloud" | "update" | "support" => Err(Fail::new(format!("edit {command} isn't in this edit yet (it comes with the server's move to Rust, S10): use the installed Edit's edit {command}"))),
-        "remote" => Err(Fail::new("use `bun apps/server/scripts/remote.ts` (direct Cloudflare Tunnel remote access)")),
+        "app" => commands::program::app(&client, &rest).await,
+        "launcher" => commands::program::launcher(&rest),
+        "cloud" => commands::program::cloud(&client, &rest).await,
+        "update" => commands::program::update(&client, &rest).await,
+        "support" => commands::program::support(&rest),
+        "remote" => Err(Fail::new(
+            "use `bun apps/server/scripts/remote.ts` (direct Cloudflare Tunnel remote access)",
+        )),
         "mcp" => commands::misc::mcp(&client, &rest).await,
         "export" => commands::act::export(&client, &rest).await,
         "do" => commands::act::do_turn(&client, &rest).await,
@@ -190,11 +207,17 @@ pub async fn main(args: &[String]) -> Res<()> {
         "hold" | "release" | "take" => commands::footage::hold(&client, command, &rest).await,
         "agents" => commands::agents::agents(&client, &rest).await,
         "models" => commands::agents::models(&client, &rest).await,
-        "steer" | "queue" | "pause" | "resume" => commands::agents::control(&client, command, &rest).await,
-        "chat" | "lessons" | "channel" | "channels" | "remember" => commands::teaching::run(&client, command, &rest).await,
+        "steer" | "queue" | "pause" | "resume" => {
+            commands::agents::control(&client, command, &rest).await
+        }
+        "chat" | "lessons" | "channel" | "channels" | "remember" => {
+            commands::teaching::run(&client, command, &rest).await
+        }
         "clean" => commands::clean::run(&client, &rest).await,
         "cache" => commands::cache::run(&client, &rest).await,
-        "brief" | "finish" | "tool" | "frame" | "sheet" => commands::tool::run(&client, command, &rest).await,
+        "brief" | "finish" | "tool" | "frame" | "sheet" => {
+            commands::tool::run(&client, command, &rest).await
+        }
         "logs" | "timeline" | "timings" => commands::trace::run(&client, command, &rest).await,
         "answer" => commands::misc::answer(&client, &rest).await,
         "import" => commands::misc::import(&client, &rest).await,
@@ -202,9 +225,13 @@ pub async fn main(args: &[String]) -> Res<()> {
         "effect" => commands::clips::effect(&client, &rest).await,
         "feedback" => commands::feedback::run(&client, &rest).await,
         "stills" | "frames" | "clip" => commands::make::run(&client, command, &rest).await,
-        "thumbs" | "thumb" | "ideas" | "idea" => commands::thumbs::run(&client, command, &rest).await,
+        "thumbs" | "thumb" | "ideas" | "idea" => {
+            commands::thumbs::run(&client, command, &rest).await
+        }
         "transcribe" | "words" => commands::captions::run(&client, command, &rest).await,
-        other => Err(Fail::new(format!("unknown command {other} (edit help lists the commands)"))),
+        other => Err(Fail::new(format!(
+            "unknown command {other} (edit help lists the commands)"
+        ))),
     }
 }
 

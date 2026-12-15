@@ -146,20 +146,27 @@ pub struct Rife {
 static FOUND: RwLock<Option<Rife>> = RwLock::new(None);
 static LOOKED: std::sync::Once = std::sync::Once::new();
 
-/// RIFE's files: those a release wrote to `<home>/bin/rife`, else the checkout's `app/rife` (scripts/rife.sh); none
-/// off Linux or without them.
+/// RIFE's files: those a Bun release wrote to `<home>/bin/rife`, the `rife` folder a Linux release ships beside this
+/// program, else the checkout's `app/rife` (scripts/rife.sh); none off Linux or without them.
 pub fn files(home: &Path) -> Option<Rife> {
     if !cfg!(target_os = "linux") {
         return None;
     }
     let installed = home.join("bin").join("rife");
+    let shipped = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("rife")));
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rife");
-    [installed, repo].into_iter().find_map(|dir| {
-        let program = dir.join("rife-ncnn-vulkan");
-        let model = dir.join("rife-v4.6");
-        (is_file(&program) && is_file(&model.join("flownet.bin")))
-            .then_some(Rife { program, model })
-    })
+    [Some(installed), shipped, Some(repo)]
+        .into_iter()
+        .flatten()
+        .find_map(|dir| {
+            let program = dir.join("rife-ncnn-vulkan");
+            let model = dir.join("rife-v4.6");
+            (is_file(&program) && is_file(&model.join("flownet.bin")))
+                .then_some(Rife { program, model })
+        })
 }
 
 /// RIFE when it can smooth here, as `warm` found it; `None` until that look is done (a smoothing that starts in the

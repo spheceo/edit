@@ -27,7 +27,7 @@ impl Frames {
         )
     }
 
-    /// The renderer's thread ends (the server is quitting).
+    /// The renderer's thread ends (the server is quitting), its GPU let go before this returns (blocking).
     pub fn stop(&self) {
         if let Some(renderer) = self.renderer.get() {
             renderer.stop();

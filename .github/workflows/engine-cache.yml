@@ -1,11 +1,13 @@
 name: Engine cache
 
-# Builds the Rust engine once per change to its sources, on main, and keeps it
-# by a hash of them, so a release that changes no Rust skips ~5 minutes of
-# compiling. It runs on main because GitHub lets a tag's run read main's
-# caches but not another tag's (each nightly used to compile from scratch and
-# save a 429 MB cache no later nightly could read). A release whose engine
-# isn't here yet (its Rust changed in the same push) compiles it itself.
+# Builds what a release compiles once per change to the Rust, on main, so a
+# release compiles only Edit's own crates: the release programs' dependencies
+# (rust-cache, by target; release.yml restores them), and the UI's WASM engine
+# by a hash of its sources. It runs on main because GitHub lets a tag's run read
+# main's caches but not another tag's (each nightly used to compile from scratch
+# and save a 429 MB cache no later nightly could read). The programs themselves
+# are built by every release (scripts/build-release.sh): the UI and the build's
+# name are inside them.
 # Firecrawl Local (edit-firecrawl, the web page and PDF reader) is kept the
 # same way: it's compiled from its crate, about 7 minutes.
 
@@ -17,7 +19,7 @@ on:
       - "app/Cargo.lock"
       - "app/.cargo/**"
       - "app/crates/**"
-      - "app/scripts/build-native.sh"
+      - "app/scripts/build-release.sh"
       - "app/scripts/build-wasm.sh"
       - "app/scripts/fetch-firecrawl.sh"
       - ".github/workflows/engine-cache.yml"
@@ -31,40 +33,30 @@ defaults:
     working-directory: app
 
 jobs:
-  native:
-    # Linux too since Nov 11: without it every Linux release compiled its addon (3.5 of its 4.5 minutes). On
-    # 22.04, as the release builds it (glibc 2.35).
+  release-deps:
+    # On 22.04 for Linux, as the release builds it (glibc 2.35).
     strategy:
       matrix:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
+            programs: -p edit-cli -p edit-window --features tauri/custom-protocol
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
+            programs: -p edit-cli -p edit-server
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # The key is taken here, before anything is built into crates/.
-      - id: engine
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/engine
-          key: engine-${{ matrix.target }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/scripts/build-native.sh') }}
-      - if: steps.engine.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: ${{ matrix.target }}
-      - if: steps.engine.outputs.cache-hit != 'true'
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
           workspaces: app
-      - if: steps.engine.outputs.cache-hit != 'true'
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.0
-      - if: steps.engine.outputs.cache-hit != 'true'
-        run: scripts/build-native.sh ${{ matrix.target }}
+      # As the release builds them, but without the UI inside (embed-web wants apps/web/dist) or a build's name:
+      # only the dependencies are kept, and those are the same.
+      - run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.programs }}
 
   wasm:
     runs-on: ubuntu-latest

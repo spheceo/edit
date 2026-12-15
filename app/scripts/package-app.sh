@@ -5,9 +5,11 @@
 #
 #   scripts/package-app.sh <target> <package dir> <out dir>
 #
-# <package dir> holds edit, edit-ffmpeg, qjs-<target>, edit-firecrawl with
-# edit-firecrawl-LICENSE.txt, edit-speech and edit-webkit (the
-# release workflow's package/). Writes <out>/Edit-<target>.zip (+ .sha256) and
+# <package dir> holds edit (crates/edit-cli), edit-window (the window, with Edit's
+# server and the UI inside it: scripts/build-release.sh), edit-ffmpeg, qjs-<target>,
+# edit-firecrawl with edit-firecrawl-LICENSE.txt, edit-speech and edit-webkit (the
+# release workflow's package/). Edit.app is edit-window (Contents/MacOS) with the
+# rest in its Resources. Writes <out>/Edit-<target>.zip (+ .sha256) and
 # <out>/Edit-Apple-Silicon.dmg.
 #
 # Signing: with MACOS_CERTIFICATE (a Developer ID Application .p12, base64) and
@@ -33,11 +35,11 @@ keychains=("${(@f)$(security list-keychains -d user | sed -E 's/^[[:space:]]*"(.
 trap 'rm -rf "$work"; if [[ -n "${keychain:-}" ]]; then security list-keychains -d user -s "${keychains[@]}"; security delete-keychain "$keychain" 2>/dev/null; fi; true' EXIT
 
 echo "==> Edit.app ($target)"
-# The release has the window helper already (scripts/build-native.sh, with custom-protocol as `tauri build` makes
-# it, kept by engine-cache.yml): it's bundled as it is, not compiled again (4 of the Mac build's 7.5 minutes, Nov 11).
-# Anywhere else (a Mac by hand), `tauri build` compiles it first.
+# The release has the window already (scripts/build-release.sh, with custom-protocol as `tauri build` makes it, the
+# server and the UI inside): it's bundled as it is, not compiled again. Anywhere else (a Mac by hand), `tauri build`
+# compiles it first, the UI inside too (`just web` before).
 helper="${CARGO_TARGET_DIR:-$root/target}/$target/release/edit-window"
-tauri=(build)
+tauri=(build --features embed-web)
 if [[ "${CI:-}" == true && -x "$helper" ]]; then tauri=(bundle); fi
 (cd "$root/crates/edit-window" && bunx @tauri-apps/cli@2.12.4 "${tauri[@]}" --target "$target" --bundles app --config \
   "{\"bundle\":{\"resources\":{\"$pkg/edit-ffmpeg\":\"edit-ffmpeg\",\"$pkg/qjs-$target\":\"qjs-$target\",\"$pkg/edit-firecrawl\":\"edit-firecrawl\",\"$pkg/edit-firecrawl-LICENSE.txt\":\"edit-firecrawl-LICENSE.txt\",\"$pkg/edit-speech\":\"edit-speech\",\"$pkg/edit-webkit\":\"edit-webkit\",\"$pkg/edit\":\"edit\"}}}")
@@ -68,9 +70,9 @@ if [[ -n "${MACOS_CERTIFICATE:-}" ]]; then
   [[ -n "$identity" ]] || { echo "no Developer ID Application identity in MACOS_CERTIFICATE" >&2; exit 1; }
   runtime=(--options runtime --timestamp)
 fi
-# Inside out: the programs in Resources, then the app (its own executable and seal).
-codesign --force "${runtime[@]}" -s "$identity" --entitlements "$here/dmg/edit.entitlements" "$app/Contents/Resources/edit"
-codesign --force "${runtime[@]}" -s "$identity" "$app/Contents/Resources/edit-ffmpeg" "$app/Contents/Resources/qjs-$target" "$app/Contents/Resources/edit-firecrawl" "$app/Contents/Resources/edit-speech" "$app/Contents/Resources/edit-webkit"
+# Inside out: the programs in Resources, then the app (its own executable and seal). None needs an entitlement:
+# no JIT, nothing loaded that isn't signed with it (the Bun server's were, before S10).
+codesign --force "${runtime[@]}" -s "$identity" "$app/Contents/Resources/edit" "$app/Contents/Resources/edit-ffmpeg" "$app/Contents/Resources/qjs-$target" "$app/Contents/Resources/edit-firecrawl" "$app/Contents/Resources/edit-speech" "$app/Contents/Resources/edit-webkit"
 codesign --force "${runtime[@]}" -s "$identity" "$app"
 codesign --verify --deep --strict "$app"
 # qjs must start as signed too: it is yt-dlp's JavaScript runtime, and a copy
@@ -81,13 +83,15 @@ echo "==> qjs starts as signed"
 [[ "$("$app/Contents/Resources/edit-firecrawl" --version </dev/null 2>&1)" == firecrawl-local* ]] || { echo "the signed edit-firecrawl didn't start" >&2; exit 1; }
 echo "==> edit-firecrawl starts as signed"
 
-# The signed server must start and answer before anything ships: a Bun-compiled
-# binary can hang at start under the hardened runtime (Writer's, Bun 1.4.4, Oct 23),
-# which only this signing shows.
+# The signed server must start and answer before anything ships: a program can hang
+# at start under the hardened runtime (Writer's, Oct 23), which only this signing
+# shows. `edit serve` as the team runs it: the command hands it to the window's
+# binary (Contents/MacOS/edit-window serve), the UI inside it.
 echo "==> The signed server starts"
 server="$app/Contents/Resources/edit"
 limit=30
 perl -e 'alarm shift; exec @ARGV' "$limit" "$server" --version || { echo "the signed edit didn't answer --version within ${limit}s" >&2; exit 1; }
+perl -e 'alarm shift; exec @ARGV' "$limit" "$app/Contents/MacOS/edit-window" --version || { echo "the signed edit-window didn't answer --version within ${limit}s" >&2; exit 1; }
 home="$work/smoke-home"
 mkdir -p "$home"
 EDIT_KEYCHAIN_FILE="$home/keychain.json" EDIT_ADOPT_SHELL_ENV=1 EDIT_NO_BROWSER=1 EDIT_CLAUDE_MAINTENANCE=0 "$server" serve --home "$home" --port 7797 >"$work/smoke.log" 2>&1 &
@@ -97,6 +101,8 @@ for _ in $(seq 1 $((limit * 2))); do
   if curl -fsS -m 2 http://127.0.0.1:7797/api/health 2>/dev/null | grep -q '"name":"edit"'; then answered=1; break; fi
   sleep 0.5
 done
+# The UI is inside: its page answers without apps/web/dist anywhere.
+(( ! answered )) || curl -fsS -m 5 http://127.0.0.1:7797/ | grep -qi '<!doctype html' || { echo "the signed server has no UI inside" >&2; answered=0; }
 kill "$smoke" 2>/dev/null || true
 wait "$smoke" 2>/dev/null || true
 (( answered )) || { echo "the signed edit serve didn't answer within ${limit}s:" >&2; cat "$work/smoke.log" >&2; exit 1; }

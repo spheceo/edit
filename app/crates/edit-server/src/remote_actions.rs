@@ -824,6 +824,23 @@ pub fn watch_idle(app: &Arc<App>) {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let Some(app) = weak.upgrade() else { return };
+            // `edit update --restart-when-idle`: the build is installed already; only this server, on the one
+            // before it, starts again (the window opens the new app; a headless server becomes the new binary).
+            let restart = app.store.home().join("restart-when-idle.json");
+            if restart.exists() && idle_now(&app).0 {
+                let _ = std::fs::remove_file(&restart);
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        diag::info(
+                            "remote",
+                            "restart when idle: idle, starting again on the installed build",
+                        );
+                        crate::update::restart_into(&app, exe);
+                        return;
+                    }
+                    Err(error) => diag::warn("remote", &format!("restart when idle: {error}")),
+                }
+            }
             if !idle_intent(&app).exists() {
                 continue;
             }

@@ -5,10 +5,14 @@
 //! (`dispatch::starts_server`); the ones that only read never do. `--help` on any command prints its usage and
 //! exits 0 before anything is called.
 //!
-//! What isn't here yet, and why: `serve` and `app` are the server's and the window's own binaries (S10 folds them
-//! in); a standalone file's `clean` needs edit-native's decoders (the project path is here, through the server);
-//! `update`, `cloud`, `support`, `launcher` and `remote` go to the network or the installer and come with S10;
-//! `stills --grid` needs frame_compare's contact sheet. Each says so and exits 2 rather than half-working.
+//! The server program's commands (S10, commands/program.rs): `serve` becomes the server program (`edit-server`, or
+//! the window's binary, which serves too: host.rs `server_binary`); `cloud`, `support` and `launcher` are handed to
+//! it whole; `update` has it install, then restarts the running Edit from here; `app` opens the window (a Mac's
+//! binary with the server inside, Linux's Chrome app window). This command links no engine, GPU or TLS.
+//!
+//! What isn't here yet, and why: a standalone file's `clean` needs edit-native's decoders (the project path is
+//! here, through the server); `remote` is a script of its own; `stills --grid` needs frame_compare's contact sheet.
+//! Each says so and exits 2 rather than half-working.
 //! `logs --job|--mac`, `timeline` and `timings` read through the running server (trace_read is edit-server's,
 //! which links the engine). The render farm is retired: `tasks`/`task`, and `--on`/`--anywhere` on frames, clip and
 //! thumb, are gone (`clean`'s are the server's to take or refuse).

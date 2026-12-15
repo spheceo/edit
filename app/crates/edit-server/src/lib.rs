@@ -33,6 +33,7 @@ pub mod cloud;
 pub mod cloud_blocks;
 pub mod cloud_media;
 pub mod cloud_projects;
+pub mod commands;
 pub mod config;
 pub mod diag;
 pub mod drive;
@@ -66,6 +67,7 @@ pub mod jobs;
 pub mod keychain;
 pub mod kinds;
 pub mod languages;
+pub mod launcher;
 pub mod ledger;
 pub mod library;
 pub mod library_tools;
@@ -172,8 +174,8 @@ pub struct App {
     pub allowed_hosts: RwLock<Vec<String>>,
     /// The home's token internal routes want (`None`: not asked, as in tests that say so).
     pub api_token: Option<String>,
-    /// The web UI's built files.
-    pub web: PathBuf,
+    /// The web UI's built files on disk; `None`: the UI built into this binary (http/assets.rs).
+    pub web: Option<PathBuf>,
     pub started: Instant,
     port: AtomicU16,
     /// Slice 4: the sign-in, Edit's relay, the cloud (R2, Convex) and the channels.
@@ -279,7 +281,10 @@ impl App {
             waits: waits::Waits::default(),
             platform: platform::Platform::new(&home),
             api_token: config.token.then(|| config::api_token(&home)),
-            web: config.web_dir(),
+            web: config
+                .web
+                .clone()
+                .or_else(|| (!http::assets::embedded()).then(|| config.web_dir())),
             started: Instant::now(),
             port: AtomicU16::new(config.port),
             allowed_hosts: RwLock::new(allowed),
@@ -326,7 +331,9 @@ impl Server {
         playback::stop(&self.app);
         self.app.exports.stop_all();
         effects::stop(&self.app);
-        self.app.frames.stop();
+        // Waits for the frame renderer's thread to let go of the GPU (render.rs): blocking, so off the workers.
+        let app = Arc::clone(&self.app);
+        let _ = tokio::task::spawn_blocking(move || app.frames.stop()).await;
         self.app.media.stop();
         self.app.hearing.stop();
         self.app.jobs.stop();
@@ -374,6 +381,9 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     );
     events::attach(&app);
     waits::attach(&app);
+    if config.sign_in_on_terminal {
+        app.accounts.sign_in_on_terminal(true);
+    }
     accounts::attach(&app);
     exports::attach(&app);
     playback::attach(&app);
@@ -418,6 +428,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     tunnel::start(&app);
     remote_actions::keep_latest(&app);
     remote_actions::watch_idle(&app);
+    launcher::start();
     let router = http::router(Arc::clone(&app));
     platform::Platform::start(&app);
     effects::start(&app);

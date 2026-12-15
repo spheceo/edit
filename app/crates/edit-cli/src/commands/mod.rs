@@ -15,6 +15,7 @@ pub mod host;
 pub mod make;
 pub mod misc;
 pub mod new;
+pub mod program;
 pub mod review;
 pub mod script;
 pub mod teaching;

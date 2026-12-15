@@ -1193,6 +1193,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "edit-cli",
  "edit-core",
  "edit-engine",
  "edit-render",
@@ -1239,6 +1240,7 @@ version = "0.0.0"
 dependencies = [
  "block2",
  "edit-engine",
+ "edit-server",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -1251,6 +1253,8 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -4,14 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Edit's desktop window: a Tauri webview onto the server `edit` runs"
+description = "Edit's desktop window: a Tauri webview onto Edit's server, which runs inside it"
 
 [[bin]]
 name = "edit-window"
 path = "src/main.rs"
 
+# The built web UI inside the binary (what ships: package-app.sh, release.yml); off, it's served from apps/web/dist.
+[features]
+embed-web = ["edit-server/embed-web"]
+
 [dependencies]
 tauri = { version = "2", features = [] }
+# Edit's server, run inside the window (src/serving.rs), and its commands (`edit-window serve`, `update` …).
+edit-server = { path = "../edit-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 # The window's long poll's answer (focus, and notices to post).
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -34,6 +41,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # Signals the server and what it started (its process group) when the window quits.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

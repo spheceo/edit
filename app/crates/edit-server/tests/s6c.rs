@@ -793,12 +793,9 @@ window.seek = (t) => { document.body.style.background = t < 1 ? "#cc0000" : "#00
         "{:?}",
         middle(&second.bytes)
     );
-    // Its Chromes closed. Not `server.stop()`: the frame renderer stopped as the process ends crashes in NVIDIA's
-    // driver (as it does with no effect at all: serve, one frame, stop).
+    // Stopped in place, as the window's Quit stops it: its Chromes closed, and the frame renderer's GPU let go before
+    // the process ends (NVIDIA's driver crashed at exit when it wasn't, S10).
     let app = Arc::clone(&client.app);
-    tokio::task::spawn_blocking(move || effects::stop(&app))
-        .await
-        .unwrap();
-    assert_eq!(client.app.effects.looks.count(), 0);
-    drop(server);
+    server.stop().await;
+    assert_eq!(app.effects.looks.count(), 0);
 }

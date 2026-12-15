@@ -1,33 +1,36 @@
-//! Edit's desktop window: a native webview (Tauri) onto the server `edit`
-//! runs, so the UI, REST, websocket and MCP all work exactly as in a browser.
+//! Edit's desktop window: a native webview (Tauri) onto Edit's server, so the
+//! UI, REST, websocket and MCP all work exactly as in a browser. Since S10
+//! (MIGRATION.md) the server runs inside this program (src/serving.rs), and
+//! this binary is also the server program on a Mac: `edit-window serve …`
+//! (and `cloud`, `update`, `support`, `--version`) are edit-server's commands
+//! (crates/edit-server/src/commands.rs), which the slim `edit` hands here.
 //!
-//! - `edit-window --url http://127.0.0.1:7700/`: what `edit app` starts (as
-//!   `<home>/bin/Edit`, the name the Dock shows). It quits when its stdin
-//!   closes, so a server that dies (or execs into an update) leaves no window.
-//! - No `--url`: Edit.app (`just bundle`), opened from Finder. The server is
-//!   `Resources/edit serve`, started here unless something already answers on
-//!   the port, and stopped (Ctrl-C, so its cloud projects are let go) when the
-//!   window closes. A server that goes while the window is open (an update's
-//!   restart that didn't come back: Nov 1, the window sat at "Restarting…"
-//!   with nothing behind it) is started again: the new build, after an update.
+//! - No `--url`: Edit.app opened from Finder, or `edit app`. The server is
+//!   started inside this process on the port (7700 unless `--port`) and home
+//!   (`--home`, `--dev`, else `EDIT_HOME` or `~/.edit`), unless something already
+//!   answers on the port: then the window opens onto that one. It's stopped
+//!   in place on Quit (its cloud projects pushed and their locks let go).
+//!   `edit stop` stops it and the window closes with it; an update it
+//!   installed opens the app again on the new build, onto the same page.
+//! - `--url <url>`: a window onto a server elsewhere (a dev server, a remote
+//!   one). It quits when its stdin closes, so whatever started it can end it.
 //!
 //! Quitting leaves nothing of Edit.app running (Nov 4, Sphe on macOS 27: Edit
 //! stayed in the Dock as "running in background" after Quit and had to be
-//! stopped again). The server runs in its own process group, so everything it
-//! started (Claude, Chrome's map pages, FFmpeg) goes with it; it gets a few
-//! seconds to let its cloud projects go, then the group is killed. A server
-//! this app left behind before (found on the port, Resources/edit of this same
-//! app) is taken over and stopped on quit too, instead of reused forever.
+//! stopped again). An older Edit.app's server (`Resources/edit serve`, a
+//! process of its own) found on the port is taken over and stopped on quit
+//! too, instead of reused forever.
 //!
-//! A window older than its server opens itself again. An update replaces
-//! Edit.app and execs the server into the new build, and the window stayed
-//! the old binary until Edit was reopened (nightly-76 on Sphe's M4, Nov 16),
-//! though the player's fixes are in it. The window learns its build from its
-//! own server's first answer, sends it with the long poll once it's quiet, and
-//! told `relaunch` (apps/server/src/window_focus.ts) opens its bundle again at
-//! the same path (the new one), onto the same page, letting go of the server
-//! for the new window to take over (`leftover_server`). Opened again for a
-//! build, it never is again for that build.
+//! A window older than its server opens itself again (a server of its own
+//! that isn't inside it: one taken over, or the login service's). An update
+//! replaces Edit.app and execs that server into the new build, and the
+//! window stayed the old binary until Edit was reopened (nightly-76 on Sphe's
+//! M4, Nov 16). The window learns its build from its own server's first
+//! answer, sends it with the long poll once it's quiet, and told `relaunch`
+//! (apps/server/src/window_focus.ts) opens its bundle again at the same path
+//! (the new one), onto the same page, letting go of the server for the new
+//! window to take over (`leftover_server`). Opened again for a build, it
+//! never is again for that build.
 //!
 //! Host mode (`edit host on`, apps/server/src/host.ts): Edit's server is a
 //! login LaunchAgent, and the window only attaches to it. Opened with nothing
@@ -46,63 +49,110 @@ mod events;
 mod notices;
 #[cfg(target_os = "macos")]
 mod preview;
+mod serving;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 
-const DEFAULT_PORT: u16 = 7700;
+use edit_server::config::DEFAULT_PORT;
 
 fn fail(message: &str) -> ! {
     eprintln!("edit: {message}");
     std::process::exit(2);
 }
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The server program's own commands (`edit serve`, `edit update` … hand them here on a Mac).
+    if args
+        .first()
+        .is_some_and(|first| edit_server::commands::COMMANDS.contains(&first.as_str()))
+    {
+        return edit_server::commands::main(args);
+    }
     let flag = |name: &str| {
         args.iter()
             .position(|arg| arg == name)
             .and_then(|index| args.get(index + 1))
             .cloned()
     };
-    match flag("--url") {
-        Some(url) => run(&url, None, true, None, false),
-        None => {
-            let port = flag("--port")
-                .map(|port| {
-                    port.parse()
-                        .unwrap_or_else(|_| fail("--port must be a number"))
-                })
-                .unwrap_or(DEFAULT_PORT);
-            // Host mode: the login service serves (started now if it isn't); the window is only its window.
-            let host = host_mode();
-            let server = if host && start_service(port) {
-                None
-            } else {
-                start_server(port).or_else(|| leftover_server(port))
-            };
-            let home = format!("http://127.0.0.1:{port}/");
-            // Opened again (`relaunch`): the page it was on.
-            let page = flag("--page")
-                .filter(|page| same_origin(page, &home))
-                .unwrap_or(home);
-            run(
-                &page,
-                server.map(|server| (server, port)),
-                false,
-                flag("--relaunched"),
-                host,
-            );
+    if let Some(url) = flag("--url") {
+        run(&url, None, true, None, false);
+    }
+    // Opened from Finder: the login shell's PATH and keys for the server inside, before any thread starts.
+    edit_server::config::adopt_shell_env();
+    let port = flag("--port")
+        .map(|port| {
+            port.parse()
+                .unwrap_or_else(|_| fail("--port must be a number"))
+        })
+        .unwrap_or(DEFAULT_PORT);
+    let home = match flag("--home") {
+        Some(home) => edit_server::files::expand_home(&home),
+        None if args.iter().any(|arg| arg == "--dev") => edit_server::config::dev_home(),
+        None => edit_server::config::default_home(),
+    };
+    // The home for everything in this process that looks for it (the server's token, below), before any thread.
+    std::env::set_var("EDIT_HOME", &home);
+    // Host mode (the installed home's login service) serves, started now if it isn't; the window is only its window.
+    let host = home == edit_server::files::user_home().join(".edit") && host_mode();
+    let (server, port) = if host && start_service(port) {
+        (None, port)
+    } else {
+        serve_here(&home, port)
+    };
+    let base = format!("http://127.0.0.1:{port}/");
+    // Opened again (`relaunch`, an update): the page it was on.
+    let page = flag("--page")
+        .filter(|page| same_origin(page, &base))
+        .unwrap_or(base);
+    run(
+        &page,
+        server.map(|server| (server, port)),
+        false,
+        flag("--relaunched"),
+        host,
+    );
+}
+
+/// The server behind the window for `home` on `port`: started inside this process when the port is free, else the
+/// one answering there (an older app's own taken over, so Quit stops it). Another Edit holding this home (on another
+/// port) is opened onto. The port the window opens.
+fn serve_here(home: &Path, port: u16) -> (Option<Server>, u16) {
+    if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        let mut config = edit_server::Config::new(home);
+        config.port = port;
+        match serving::start(config) {
+            Ok((inside, ending)) => {
+                let port = inside.port;
+                return (Some(Server::Inside(inside, Mutex::new(Some(ending)))), port);
+            }
+            Err(serving::Refused::HomeHeld) => {
+                if let Some(other) = serving::running_port(home) {
+                    return (None, other);
+                }
+                fail(&format!(
+                    "another Edit holds {} and isn't serving it (edit status says more)",
+                    home.display()
+                ));
+            }
+            // Taken since it was looked at (another Edit starting): opened onto, below.
+            Err(serving::Refused::Failed(_)) if TcpListener::bind(("127.0.0.1", port)).is_err() => {
+            }
+            Err(serving::Refused::Failed(said)) => {
+                fail(&format!("Edit's server didn't start: {said}"))
+            }
         }
     }
+    (leftover_server(port), port)
 }
 
 /// Whether `page` is a page of the server at `home`.
@@ -131,12 +181,17 @@ fn run(
     // The window closed, or the server said it's stopping: what follows is no Quit to pass on.
     let leaving = Arc::new(AtomicBool::new(false));
     let port = server.as_ref().map(|(_, port)| *port);
+    // The server inside: how it ends, watched once the window is up (stopped from outside, or an update's restart).
+    let ending = match &server {
+        Some((Server::Inside(_, ending), _)) => {
+            ending.lock().ok().and_then(|mut ending| ending.take())
+        }
+        _ => None,
+    };
+    let inside = ending.is_some();
     let server = Arc::new(Mutex::new(server.map(|(server, _)| server)));
-    if let Some(port) = port {
-        let (server, closing) = (Arc::clone(&server), Arc::clone(&closing));
-        std::thread::spawn(move || keep_serving(&server, &closing, port));
-    }
-    // Only a server of this app's own is of the window's build: one it runs, or the login service's (this app's too).
+    // Only a server of this app's own is of the window's build: one it took over, or the login service's (this
+    // app's too). The one inside is this very build, so it never asks the window to open again.
     let ours = port
         .or_else(|| url.port_or_known_default().filter(|_| host))
         .map(|port| Ours {
@@ -146,12 +201,13 @@ fn run(
             port,
         });
     let build = Build {
-        owns: ours.is_some(),
+        owns: ours.is_some() && !inside,
         mine: None,
         relaunched_for: relaunched,
     };
     let local = url.clone();
     let told = Arc::clone(&leaving);
+    let gone = Arc::clone(&leaving);
     let builder = tauri::Builder::default();
     // The native preview: the page's viewer drawn by the engine in a layer under it.
     #[cfg(target_os = "macos")]
@@ -186,6 +242,11 @@ fn run(
                     while matches!(stdin.read(&mut sink), Ok(read) if read > 0) {}
                     handle.exit(0);
                 });
+            }
+            // The server inside stopped without a Quit: `edit stop` closes the window; an update opens the new build.
+            if let Some(ending) = ending {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || follow_server(&handle, &ending, &gone));
             }
             #[cfg(target_os = "macos")]
             notices::init(app.handle());
@@ -264,55 +325,69 @@ fn run(
     std::process::exit(0);
 }
 
-/// Watches Edit.app's server and starts it again when it has gone while the
-/// window is open. An update execs the server into the new build in place; if
-/// that never answers (the exec failed, or it died starting), the page waited
-/// on "Restarting…" with nothing behind it. Starting `Resources/edit` again
-/// runs whatever build is there now, and the page reloads once it answers. A
-/// build that keeps dying within a minute of starting is tried three times.
-fn keep_serving(server: &Mutex<Option<Server>>, closing: &AtomicBool, port: u16) {
-    let mut started = Instant::now();
-    let mut quick_deaths = 0;
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-        if closing.load(Ordering::SeqCst) {
-            return;
+/// Waits for the server inside to end without a Quit: stopped from outside (`edit stop`), the window closes with
+/// it; an update installed, the new build is opened onto the page this window shows, and this one closes.
+fn follow_server(
+    handle: &AppHandle,
+    ending: &mpsc::Receiver<serving::Ended>,
+    leaving: &AtomicBool,
+) {
+    match ending.recv() {
+        Ok(serving::Ended::Stopped) => {
+            leaving.store(true, Ordering::SeqCst);
+            handle.exit(0);
         }
-        let Ok(mut guard) = server.lock() else { return };
-        let gone = match guard.as_mut() {
-            Some(Server::Started(child)) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
-            // One taken over from before isn't ours to start again.
-            Some(Server::Leftover(_)) | None => return,
-        };
-        if !gone || closing.load(Ordering::SeqCst) {
-            continue;
+        Ok(serving::Ended::Restart(exe)) => {
+            if !open_again(handle, &exe) {
+                eprintln!("edit: updated; open Edit again to run the new build");
+            }
+            leaving.store(true, Ordering::SeqCst);
+            handle.exit(0);
         }
-        if started.elapsed() < Duration::from_secs(60) {
-            quick_deaths += 1;
-        } else {
-            quick_deaths = 0;
-        }
-        if quick_deaths >= 3 {
-            eprintln!("edit: the server keeps stopping; quit Edit and open it again");
-            *guard = None;
-            return;
-        }
-        eprintln!("edit: the server stopped; starting it again");
-        *guard = None;
-        drop(guard);
-        // None when something else answers on the port now: the window carries on with that one.
-        let Some(child) = start_server(port) else {
-            return;
-        };
-        started = Instant::now();
-        let Ok(mut guard) = server.lock() else { return };
-        if closing.load(Ordering::SeqCst) {
-            drop(guard);
-            stop(child);
-            return;
-        }
-        *guard = Some(child);
+        Ok(serving::Ended::Quit) | Err(_) => {}
     }
+}
+
+/// Opens this app again as `exe` (an update's new build) with this window's arguments, onto the page it shows:
+/// Edit.app through `open -n` (LaunchServices, so the Dock follows it), a bare binary as a process of its own.
+fn open_again(handle: &AppHandle, exe: &Path) -> bool {
+    let window = handle.get_webview_window("main");
+    let page = window.as_ref().and_then(|window| window.url().ok());
+    let mut args: Vec<String> = std::env::args()
+        .skip(1)
+        .scan(false, |skip, arg| {
+            let keep = !*skip && arg != "--page" && arg != "--relaunched";
+            *skip = arg == "--page" || arg == "--relaunched";
+            Some(keep.then_some(arg))
+        })
+        .flatten()
+        .collect();
+    if let Some(page) = &page {
+        args.extend(["--page".to_owned(), page.to_string()]);
+    }
+    let bundle = exe.ancestors().nth(3).filter(|bundle| {
+        cfg!(target_os = "macos") && bundle.extension().is_some_and(|ext| ext == "app")
+    });
+    let mut command = match bundle {
+        Some(bundle) => {
+            let mut open = Command::new("/usr/bin/open");
+            open.arg("-n").arg(bundle).arg("--args").args(&args);
+            open
+        }
+        None => {
+            let mut again = Command::new(exe);
+            again.args(&args);
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut again, 0);
+            again
+        }
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 /// A notification to post (the server's notices.ts): a click opens `path`.
@@ -504,12 +579,15 @@ fn follow_focus(
         match ask_focus(host, port, asking.as_deref(), badge) {
             Ok(answer) => {
                 if answer.quit {
-                    // The server is stopping itself: never started again or stopped from here.
+                    // The server is stopping itself: never stopped from here (the one inside is waited for on exit).
                     leaving.store(true, Ordering::SeqCst);
                     if let Some(ours) = ours {
                         ours.closing.store(true, Ordering::SeqCst);
-                        let left = ours.server.lock().ok().and_then(|mut server| server.take());
-                        drop(left);
+                        if let Ok(mut server) = ours.server.lock() {
+                            if matches!(server.as_ref(), Some(Server::Leftover(_))) {
+                                server.take();
+                            }
+                        }
                     }
                     handle.exit(0);
                     return;
@@ -690,59 +768,37 @@ fn ask_stop(port: u16) {
     let _ = stream.read(&mut answer);
 }
 
-/// The server behind the window: one it started, or one this same app left
-/// running before (taken over, so quitting stops it).
+/// The server behind the window: the one inside this process (and how it will end, until watched), or one this same
+/// app left running before (taken over, so quitting stops it).
 enum Server {
-    Started(Child),
+    Inside(
+        serving::Inside,
+        Mutex<Option<mpsc::Receiver<serving::Ended>>>,
+    ),
     Leftover(u32),
 }
 
-/// Edit.app's own server program, `Contents/Resources/edit`.
-fn server_program() -> PathBuf {
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .unwrap_or_else(|error| fail(&format!("could not find this program: {error}")));
-    exe.parent()
-        .and_then(|macos| macos.parent())
-        .map(|contents| contents.join("Resources").join("edit"))
-        .unwrap_or_else(|| fail("Edit.app has no Resources/edit"))
-}
-
-/// Edit.app's server: `Resources/edit serve` beside this program, unless an
-/// Edit already serves on the port (then the window opens onto that one).
-fn start_server(port: u16) -> Option<Server> {
-    if TcpListener::bind(("127.0.0.1", port)).is_err() {
-        return None;
-    }
-    let edit = server_program();
-    let mut command = Command::new(&edit);
-    command
-        .args(["serve", "--port", &port.to_string()])
-        // Opened from Finder: the server borrows the login shell's PATH and keys.
-        .env("EDIT_ADOPT_SHELL_ENV", "1")
-        .stdin(Stdio::null());
-    // Its own process group: what it starts is stopped with it.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let child = command
-        .spawn()
-        .unwrap_or_else(|error| fail(&format!("could not start {}: {error}", edit.display())));
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30) {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
+/// This app's server programs, as a process on the port would be running them: this very binary (`edit-window
+/// serve`, what `Resources/edit serve` becomes) and, from an Edit.app before S10, `Contents/Resources/edit`.
+fn own_programs() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return Vec::new();
+    };
+    let mut programs = vec![exe.clone()];
+    if let Some(contents) = exe.parent().and_then(Path::parent) {
+        if let Ok(edit) = std::fs::canonicalize(contents.join("Resources").join("edit")) {
+            programs.push(edit);
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    Some(Server::Started(child))
+    programs
 }
 
-/// A server on `port` that is this app's own `Resources/edit`, left running
-/// by an earlier window (it crashed, or was killed): taken over, so quitting
-/// stops it. Anything else on the port (`edit serve` in a terminal, a dev
-/// server) is only opened onto, never stopped.
+/// A server on `port` that is this app's own, left running by an earlier
+/// window (it crashed, was killed, or opened the app again after an update):
+/// taken over, so quitting stops it. Anything else on the port (`edit serve`
+/// in a terminal, a dev server) is only opened onto, never stopped.
 fn leftover_server(port: u16) -> Option<Server> {
-    let ours = std::fs::canonicalize(server_program()).ok()?;
+    let ours = own_programs();
     let listening = Command::new("/usr/sbin/lsof")
         .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
         .stderr(Stdio::null())
@@ -751,7 +807,7 @@ fn leftover_server(port: u16) -> Option<Server> {
     String::from_utf8_lossy(&listening.stdout)
         .lines()
         .filter_map(|line| line.trim().parse::<u32>().ok())
-        .find(|pid| program_of(*pid).is_some_and(|program| program == ours))
+        .find(|pid| program_of(*pid).is_some_and(|program| ours.contains(&program)))
         .map(Server::Leftover)
 }
 
@@ -769,31 +825,18 @@ fn program_of(pid: u32) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
-/// How long the server has after Quit to push its cloud projects and let
-/// their locks go (it bounds its own shutdown below this; what it couldn't
+/// How long a server taken over has after Quit to push its cloud projects and
+/// let their locks go (it bounds its own shutdown below this; what it couldn't
 /// push stays marked and goes up at the next start).
 const QUIT_GRACE: Duration = Duration::from_secs(6);
 
-/// Stops the server as Ctrl-C would (it pushes its cloud projects and lets
-/// their locks go), then kills whatever is left of its process group (Claude,
-/// map pages, FFmpeg), so nothing of Edit runs on after Quit.
+/// Stops the server: the one inside in place (its cloud projects pushed and
+/// their locks let go, what it started stopped with it); one taken over as
+/// Ctrl-C would, then whatever is left of its process group (Claude, map
+/// pages, FFmpeg) killed, so nothing of Edit runs on after Quit.
 fn stop(server: Server) {
     match server {
-        Server::Started(mut child) => {
-            let pid = child.id();
-            signal(pid, false, Signal::Interrupt);
-            let started = Instant::now();
-            while started.elapsed() < QUIT_GRACE {
-                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            // The group outlives its leader: anything it started still in it goes too.
-            signal(pid, true, Signal::Kill);
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        Server::Inside(inside, _) => inside.stop(),
         Server::Leftover(pid) => {
             signal(pid, false, Signal::Interrupt);
             let started = Instant::now();
@@ -864,6 +907,8 @@ fn leads_group(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{alive, ask_focus, same_origin, stop, Answer, Build, Notice, Server};
+    #[cfg(unix)]
+    use super::{signal, Signal};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
@@ -886,7 +931,11 @@ mod tests {
             .unwrap();
         let left: u32 = line.trim().parse().unwrap();
         assert!(alive(left));
-        stop(Server::Started(child));
+        // Taken over from an earlier window: it leads its own group, which goes with it.
+        let leader = child.id();
+        std::thread::spawn(move || child.wait());
+        stop(Server::Leftover(leader));
+        signal(leader, true, Signal::Kill);
         // Killed, then reaped by launchd once orphaned: give it a moment.
         let started = std::time::Instant::now();
         while alive(left) && started.elapsed() < std::time::Duration::from_secs(5) {

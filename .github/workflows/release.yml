@@ -176,8 +176,9 @@ jobs:
   build:
     # The Mac's and Linux's, for a nightly as for a release (Nov 30; from Nov 11
     # until then nightlies were the Mac's alone). Linux on 22.04: glibc 2.35, so
-    # the addon loads on 22.04 and newer; its window is Chrome's
-    # (apps/server/src/linux_desktop.ts): no helper.
+    # the server runs on 22.04 and newer; its window is Chrome's (`edit app`).
+    # Since S10 (MIGRATION.md) what ships is Rust: `edit` (crates/edit-cli) and the server with the UI inside it,
+    # Edit.app's window (crates/edit-window, the server inside it) on a Mac, edit-server on Linux. No Bun, no addon.
     strategy:
       fail-fast: false
       matrix:
@@ -193,87 +194,75 @@ jobs:
         with:
           path: app/apps/web/src/engine/pkg
           key: wasm-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/scripts/build-wasm.sh') }}
-      # The addon and window helper engine-cache.yml built on main for these
-      # Rust sources (~5 of the build's minutes); compiled here only when
-      # they aren't there yet.
-      - id: engine
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/engine
-          key: engine-${{ matrix.target }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/scripts/build-native.sh') }}
-      - if: steps.engine.outputs.cache-hit != 'true' || steps.wasm.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: ${{ matrix.target }}, wasm32-unknown-unknown
-      # Restored, never saved: a tag's cache is only readable by that tag (engine-cache.yml saves on main).
-      - if: steps.engine.outputs.cache-hit != 'true' || steps.wasm.outputs.cache-hit != 'true'
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The dependencies engine-cache.yml built on main (a tag's own cache is only readable by that tag): only Edit's
+      # own crates compile here, the UI and the build's name being inside the server.
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
           workspaces: app
           save-if: false
       - if: steps.wasm.outputs.cache-hit != 'true'
         run: scripts/build-wasm.sh
-      # Pinned: a binary compiled by Bun 1.4.4 hung at start under the hardened
-      # runtime for Writer (Oct 23); 1.4.0 is what Edit is built and checked with.
+      # The UI's build (Vite) and the nightly's notes; nothing of Bun ships.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.0
-      # Linux's slow-motion smoothing (apps/server/src/rife.ts), embedded in
-      # `edit`: kept between runs, its release zip is 431 MB.
+      # Linux's slow-motion smoothing (crates/edit-server/src/slowed.rs), shipped beside the server as rife/:
+      # kept between runs, its release zip is 431 MB.
       - if: runner.os == 'Linux'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/rife
           key: rife-${{ matrix.target }}-${{ hashFiles('app/scripts/rife.sh') }}
-      # The addon and the window helper, then everything embedded in one `edit`
-      # (apps/server/scripts/embed.ts); `bun build --compile` leaves the
-      # signature invalid, so every binary is signed again (ad hoc).
-      # EDIT_RELEASE turns on self-update (apps/server/src/update.ts). No
-      # token is built in: each person signs in (apps/server/src/accounts.ts).
+      # The UI, then `edit` and the server with it inside (scripts/build-release.sh), signed ad hoc on a Mac
+      # (package-app.sh signs Edit.app's with the Developer ID). EDIT_BUILD, the tag, makes them release builds that
+      # update themselves (crates/edit-server/src/update.rs); a test build is named as the build it stands in for. No
+      # token is built in: each person signs in (crates/edit-server/src/accounts.rs).
       - name: Build
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          # A nightly carries its number (apps/server/src/version.ts): nightly-12 → 12; 0 for a release.
-          nightly=0
-          if [ "$NIGHTLY" = true ]; then nightly="${TAG#nightly-}"; fi
-          mac=false
-          case "${{ matrix.target }}" in
-            aarch64-apple-darwin) bun_target=bun-darwin-arm64 mac=true ;;
-            x86_64-unknown-linux-gnu) bun_target=bun-linux-x64 ;;
-          esac
+          if [ "$RELEASE" = true ]; then
+            export EDIT_BUILD="$TAG"
+          elif [ "${{ inputs.as }}" = nightly ]; then
+            export EDIT_BUILD=nightly-0
+          else
+            export EDIT_BUILD="v$version"
+          fi
           bun install --frozen-lockfile
           bun run --cwd apps/web build
-          if [ "${{ steps.engine.outputs.cache-hit }}" = true ]; then
-            mkdir -p "target/${{ matrix.target }}/release"
-            cp engine/edit-native.node crates/edit-native/
-            if [ "$mac" = true ]; then cp engine/edit-window "target/${{ matrix.target }}/release/"; fi
-          else
-            scripts/build-native.sh ${{ matrix.target }}
+          scripts/build-release.sh ${{ matrix.target }} package
+          if [ "${{ runner.os }}" = Linux ]; then
+            scripts/rife.sh ${{ matrix.target }} rife
+            mkdir -p package/rife
+            cp -R rife/. package/rife/
           fi
-          window=()
-          if [ "$mac" = true ]; then window=(--window "target/${{ matrix.target }}/release/edit-window"); else scripts/rife.sh ${{ matrix.target }} rife; window=(--rife rife); fi
-          bun apps/server/scripts/embed.ts --native crates/edit-native/edit-native.node "${window[@]}"
-          mkdir package
-          bun build apps/server/src/embedded.gen.ts --compile --target="$bun_target" \
-            --define EDIT_VERSION="\"$version\"" --define EDIT_RELEASE=true --define EDIT_NIGHTLY="$nightly" --outfile package/edit
-          if [ "$mac" = true ]; then codesign -s - -f package/edit; fi
-      # Each runner runs its own build (no GPU renders: hosted runners have none).
+      # Each runner runs its own build (no GPU renders: hosted runners have none): `edit serve` as the team runs
+      # it (the command hands it to the server beside it), the UI from inside the server, MCP, and the command
+      # talking to it.
       - name: Smoke test
         run: |
           set -euo pipefail
           package/edit --version
+          server=package/edit-server
+          if [ "${{ runner.os }}" = macOS ]; then server=package/edit-window; fi
+          "$server" --version
           home="$(mktemp -d)"
-          package/edit serve --home "$home" --port 7799 &
-          server=$!
-          trap 'kill $server 2>/dev/null || true' EXIT
-          for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:7799/api/health && break; sleep 0.2; done
+          EDIT_KEYCHAIN_FILE="$home/keychain.json" EDIT_NO_BROWSER=1 package/edit serve --home "$home" --port 7799 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for _ in $(seq 1 100); do curl -fsS http://127.0.0.1:7799/api/health && break; sleep 0.2; done
           curl -fsS http://127.0.0.1:7799/api/health | grep -q '"name":"edit"'
+          curl -fsS http://127.0.0.1:7799/ | grep -qi '<!doctype html'
           curl -fsS -X POST http://127.0.0.1:7799/mcp -H 'content-type: application/json' \
             -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | grep -q '"serverInfo"'
+          package/edit status --home "$home" --port 7799
+          package/edit stop --home "$home" --port 7799
       # FFmpeg, qjs (yt-dlp's JavaScript runtime), edit-firecrawl and, on a Mac, edit-speech ship beside `edit`
-      # (apps/server/src/tools.ts), pinned in scripts/ffmpeg.sh and
+      # (crates/edit-server/src/config.rs `shipped`), pinned in scripts/ffmpeg.sh and
       # scripts/fetch-quickjs.sh; kept between runs so a build doesn't need
       # their hosts up (both scripts skip a matching copy).
       # Restored here and saved once they're made, not at the job's end: a build that fails later (Nov 16: Apple's
@@ -350,8 +339,8 @@ jobs:
             app/ffmpeg
             app/quickjs
           key: ${{ steps.tools-cache.outputs.cache-primary-key }}
-      # The archive `edit` updates from outside Edit.app (install.sh, update.ts): on a Mac, made while Edit.app is
-      # packaged and signed beside it (14 s of gzip), from package/ as it is.
+      # The archive `edit` updates from outside Edit.app (install.sh, crates/edit-server/src/update.rs): on a Mac,
+      # made while Edit.app is packaged and signed beside it (14 s of gzip), from package/ as it is.
       - name: The archive, and Edit.app with its disk image
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
@@ -362,7 +351,8 @@ jobs:
         run: |
           set -euo pipefail
           files=(edit edit-ffmpeg "qjs-${{ matrix.target }}" edit-firecrawl edit-firecrawl-LICENSE.txt)
-          if [ "${{ runner.os }}" = macOS ]; then files+=(edit-speech edit-webkit); fi
+          if [ "${{ runner.os }}" = macOS ]; then files+=(edit-window edit-speech edit-webkit); fi
+          if [ "${{ runner.os }}" = Linux ]; then files+=(edit-server rife); fi
           if [ "${{ runner.os }}" = Linux ] && [ -x package/edit-webkit ]; then files+=(edit-webkit); fi
           (tar -czf "dist/$NAME" -C package "${files[@]}" && cd dist && { sha256sum "$NAME" > "$NAME.sha256" 2>/dev/null || shasum -a 256 "$NAME" > "$NAME.sha256"; }) &
           archive=$!

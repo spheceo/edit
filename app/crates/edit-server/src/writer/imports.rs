@@ -1,58 +1,164 @@
-//! A script from a YouTube video (script/imports.ts `fromYoutube`, the core of it): made at once and answered, shown
-//! importing, then its footage brought in as it goes: the video to Edit's originals (streamed.rs), its 480p preview
-//! made here from the copy, its words heard (speech.rs: Apple's on device, else Scribe), and the script ready with one
-//! clip across the whole video. Each step says what it's doing in the progress list (`GET /api/writer/progress`,
-//! `{id, title, stage, percent, detail, startedAt, movedAt}`); a failure is the script's error, and a delete stops
-//! it. Drive folders, compilations and files from disk, and the first build an import is made with, are Slice 7b's to
-//! add on top (`Writer::on_import_ready` hears each import that's ready).
+//! A script's import (script/imports.ts): made at once and answered, shown importing, then its footage brought in as
+//! it goes. A YouTube video goes to Edit's originals (streamed.rs) and its 480p preview is made here from the copy; a
+//! Drive file or folder of recordings, or a compilation's videos (YouTube and Drive, in the order given), come down
+//! three at a time, each made into its piece of the preview (one frame size, so the pieces join without encoding
+//! again), and the case's words are heard recording by recording (speech.rs: Apple's on device, else Scribe) on the
+//! joined clock. The script is ready with one clip across the whole of it. What only the person can decide (no sound
+//! to hear, no words heard) pauses it with a question (`resume` answers it); a recording that won't come in is left
+//! out (`missing`) when the rest can go on without it.
+//!
+//! Each import is a row in the job table from its start to "ready" (`script:<id>`, kind `script`): `edit jobs` lists
+//! it, a restart carries it on from what it kept (`resumers`), and trouble that passes waits there and is tried again
+//! by itself. Each step says what it's doing in the progress list (`GET /api/writer/progress`, `{id, title, stage,
+//! percent, detail, startedAt, movedAt}`), a waiting one from its row.
+//!
+//! Three imports run at once (#200): a fourth is made and answered all the same, `{…, stage: "queued", queued: true}`,
+//! its script saying so on disk and its row queued, and it starts by itself, first come first served, the moment one
+//! of the three ends however it ends (ready, failed, stopped or deleted). Stopping (`stop`: the script page's and
+//! Home's Stop, `POST …/stop`, `edit jobs cancel script:<id>`) takes it off the line or ends its work at once (its
+//! task dropped, so its yt-dlp, FFmpeg and transfers end with it), stops Claude on it too, and marks the script
+//! stopped on disk (`error: "Stopped."`, `stoppedAt`, no first build): it never finishes into a build and nothing
+//! carries it on after a restart until the person retries it. Deleting stops it the same way first.
+//!
+//! Sources are read once however their links are written (#201, `sources::canonical`): a compilation's lines (a
+//! Trello card's links with the same video or folder pasted beside it) keep the first of each, and the response says
+//! which were dropped (`duplicatesDropped`).
+//!
+//! Not here (yet): the producer's article read as the case's research, a Drive case folder's PDFs, who says each line
+//! read by Claude (caption turns), a recording cut short noted at its playable length, and the first build an import
+//! was made with (`firstBuild` is kept for it; `Writer::on_import_ready` hears each import that's ready).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use futures_util::StreamExt;
 use parking_lot::Mutex;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::{can, media, speech, store, streamed};
-use crate::files::now_ms;
+use crate::failure::{Failure, Kind};
+use crate::files::{now_ms, write_atomic};
 use crate::http::error::{bad, ApiError, ApiResult};
+use crate::jobs::{Resume, Resumers, State};
 use crate::{diag, App};
+
+/// Imports that run side by side, each on its own script; the rest wait their turn.
+pub const MOST_AT_ONCE: usize = 3;
+/// The job table's kind for a script's import.
+pub const KIND: &str = "script";
+/// What a stopped import says on its script.
+pub const STOPPED: &str = "Stopped.";
+/// Recordings (or a compilation's videos) brought in at once.
+const DOWNLOADS: usize = 3;
+const DRIVE_DEFAULT: &str = "Google Drive footage";
+const YOUTUBE_DEFAULT: &str = "YouTube video";
 
 type Ready = Arc<dyn Fn(&App, &str) + Send + Sync>;
 
-/// The imports running here.
+struct Running {
+    stop: Arc<AtomicBool>,
+    work: Option<tokio::task::AbortHandle>,
+}
+
+#[derive(Default)]
+struct Slots {
+    running: HashMap<String, Running>,
+    queue: VecDeque<String>,
+}
+
+/// The imports here: those running, those waiting for a slot, and how each is going.
 #[derive(Default)]
 pub struct Imports {
+    slots: Mutex<Slots>,
     progress: Mutex<BTreeMap<String, Value>>,
-    stops: Mutex<HashMap<String, Arc<AtomicBool>>>,
     ready: Mutex<Vec<Ready>>,
 }
 
+fn ordinal(place: usize) -> String {
+    let suffix = match (place % 10, place % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{place}{suffix}")
+}
+
+fn queued_line(place: usize) -> String {
+    format!(
+        "Waiting for one of the {MOST_AT_ONCE} imports running to finish: {} in line. It starts by itself.",
+        ordinal(place)
+    )
+}
+
 impl Imports {
-    /// Every import running now, as the page follows it.
+    /// Every import here as the page follows it: those running, then those waiting their turn, in line.
     pub fn list(&self) -> Vec<Value> {
-        self.progress.lock().values().cloned().collect()
+        let queue: Vec<String> = self.slots.lock().queue.iter().cloned().collect();
+        let progress = self.progress.lock();
+        let mut out: Vec<Value> = progress
+            .iter()
+            .filter(|(id, _)| !queue.contains(id))
+            .map(|(_, one)| one.clone())
+            .collect();
+        for (at, id) in queue.iter().enumerate() {
+            let Some(mut one) = progress.get(id).cloned() else {
+                continue;
+            };
+            let fields = store::object(&mut one);
+            fields.insert("place".to_owned(), json!(at + 1));
+            fields.insert("detail".to_owned(), json!(queued_line(at + 1)));
+            out.push(one);
+        }
+        out
     }
 
-    /// Stops script `id`'s import, if one runs: false when none did.
+    /// Its import runs here now.
+    pub fn running(&self, id: &str) -> bool {
+        self.slots.lock().running.contains_key(id)
+    }
+
+    /// Its import waits for a slot.
+    pub fn queued(&self, id: &str) -> bool {
+        self.slots.lock().queue.iter().any(|one| one == id)
+    }
+
+    /// Running or waiting its turn: the script isn't ready to change.
+    pub fn importing(&self, id: &str) -> bool {
+        let slots = self.slots.lock();
+        slots.running.contains_key(id) || slots.queue.iter().any(|one| one == id)
+    }
+
+    /// How many run now.
+    pub fn running_count(&self) -> usize {
+        self.slots.lock().running.len()
+    }
+
+    /// Takes script `id`'s import off the line and ends its work, if it has any: false when there was none.
     pub fn stop(&self, id: &str) -> bool {
-        let stop = self.stops.lock().remove(id);
+        let (queued, running) = {
+            let mut slots = self.slots.lock();
+            let before = slots.queue.len();
+            slots.queue.retain(|one| one != id);
+            let queued = slots.queue.len() != before;
+            let running = slots.running.get(id).map(|one| {
+                one.stop.store(true, Ordering::Release);
+                one.work.clone()
+            });
+            (queued, running)
+        };
         self.progress.lock().remove(id);
-        stop.is_some_and(|stop| {
-            stop.store(true, Ordering::Release);
-            diag::info(
-                "writer",
-                &format!(
-                    "{}: its import stopped, as its script is deleted",
-                    id.chars().take(8).collect::<String>()
-                ),
-            );
-            true
-        })
+        if let Some(Some(work)) = &running {
+            // Its task dropped: its downloads end, and its FFmpeg and yt-dlp go with their process groups.
+            work.abort();
+        }
+        queued || running.is_some()
     }
 
-    /// Hears each import that's ready (Slice 7b: its first build).
+    /// Hears each import that's ready.
     pub fn on_ready(&self, listener: impl Fn(&App, &str) + Send + Sync + 'static) {
         self.ready.lock().push(Arc::new(listener));
     }
@@ -65,21 +171,86 @@ impl Imports {
             fields.insert("movedAt".to_owned(), json!(now_ms()));
         }
     }
+
+    fn follow(&self, id: &str, title: &str, queued: bool) {
+        let now = now_ms();
+        let mut one = json!({"id": id, "title": title, "stage": if queued { "Queued" } else { "Starting" }, "percent": if queued { 0 } else { 5 }, "detail": "", "startedAt": now, "movedAt": now});
+        if queued {
+            store::object(&mut one).insert("queued".to_owned(), json!(true));
+        }
+        self.progress.lock().insert(id.to_owned(), one);
+    }
 }
 
 impl super::Writer {
-    /// Every import running here, as the page follows it.
+    /// Every import here, as the page follows it.
     pub fn progress(&self) -> Vec<Value> {
         self.imports.list()
     }
 
-    /// Stops script `id`'s import, if one runs.
+    /// Takes script `id`'s import off the line or ends it, if it has one (a delete: nothing is marked).
     pub fn imports_stop(&self, id: &str) -> bool {
-        let stopped = self.imports.stop(id);
-        self.end_import(id);
-        stopped
+        self.imports.stop(id)
     }
 }
+
+/// The key of script `id`'s row in the job table.
+pub fn key_of(id: &str) -> String {
+    crate::jobs::key_of(KIND, id, "")
+}
+
+/// Every import running or waiting here as the page follows it, and every one waiting in the job table to go on by
+/// itself, read from its row (a restart during a wait keeps it).
+pub fn progress(app: &App) -> Vec<Value> {
+    let mut out = app.writer.progress();
+    let now = now_ms();
+    for job in app.jobs.list_kind(KIND) {
+        if job.state != State::Waiting
+            || out.iter().any(|one| store::text(one, "id") == job.project)
+        {
+            continue;
+        }
+        let text = |field: &str| {
+            job.args
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let when = job.retry_at.map_or_else(String::new, |at| {
+            if at <= now {
+                " now".to_owned()
+            } else {
+                format!(" at {}", clock_of(at))
+            }
+        });
+        let mut one = json!({
+            "id": job.project,
+            "title": text("title"),
+            "stage": text("stage"),
+            "percent": job.args.get("percent").and_then(Value::as_u64).unwrap_or(0),
+            "detail": format!("{}: Edit tries again by itself{when}.", job.why.clone().unwrap_or_else(|| "Waiting for the connection".to_owned()).trim_end_matches('.')),
+        });
+        let fields = store::object(&mut one);
+        if let Some(moved) = job.args.get("moved_ms") {
+            fields.insert("movedAt".to_owned(), moved.clone());
+        }
+        if let Some(at) = job.retry_at {
+            fields.insert("retryAt".to_owned(), json!(at));
+        }
+        out.push(one);
+    }
+    out
+}
+
+/// A time of day as the line says it (local "HH:MM").
+fn clock_of(ms: u64) -> String {
+    let time = crate::events::clock(ms);
+    time.rsplit_once(':')
+        .map_or(time.clone(), |(minutes, _)| minutes.to_owned())
+}
+
+// ---------------------------------------------------------------- links
 
 /// `youtube.checkUrl`: one https YouTube video link.
 pub fn check_url(raw: &str) -> Result<(), String> {
@@ -109,6 +280,18 @@ pub fn check_url(raw: &str) -> Result<(), String> {
     }
 }
 
+/// `drive.parse`: a Drive folder or file link's id (`(true, id)` for a folder).
+pub fn drive_of(url: &str) -> Result<(bool, String), String> {
+    let url = url.trim();
+    if let Some(found) = super::trello::drive_link(url) {
+        return Ok(found);
+    }
+    if let Some(file) = crate::drive_import::file_id(url) {
+        return Ok((false, file));
+    }
+    Err("That is not a Google Drive file or folder link.".to_owned())
+}
+
 fn given_title(body: &Value) -> Option<String> {
     let given: String = body
         .get("title")
@@ -132,6 +315,76 @@ pub fn secure(text: &str) -> String {
     }
 }
 
+/// A compilation's line as it's kept: a video, or a case the channel already covered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lines {
+    pub urls: Vec<String>,
+    /// `{url, title, after, earlier?}`, as Script keeps `reuses`.
+    pub reuses: Vec<Value>,
+    pub dropped: Vec<super::sources::Dropped>,
+}
+
+/// The lines' videos and reused cases, however many, each source once (#201): what New project checks, one video or
+/// twenty. A malformed source among them is refused, never dropped.
+pub fn lines_in(given: &[String]) -> Result<Lines, String> {
+    let text = secure(&given.join("\n"));
+    for url in super::trello::urls(&text)
+        .iter()
+        .map(|url| super::trello::unwrap_redirect(url))
+    {
+        if !super::trello::is_doc(&url)
+            && super::trello::drive_link(&url).is_none()
+            && super::sources::video_id(&url).is_none()
+            && super::trello::card_id(&url).is_none()
+        {
+            return Err(format!("Unsupported compilation source: {url}"));
+        }
+    }
+    let (links, dropped) =
+        super::sources::dedupe(super::trello::links_in(&text), |link| link.url.as_str());
+    let mut urls: Vec<String> = Vec::new();
+    let mut reuses: Vec<Value> = Vec::new();
+    for link in links {
+        if link.reuse {
+            let mut reuse = json!({"url": link.url, "title": "", "after": urls.len()});
+            if let Some(earlier) = &link.earlier {
+                store::object(&mut reuse).insert("earlier".to_owned(), json!(earlier));
+            }
+            reuses.push(reuse);
+        } else {
+            urls.push(link.url);
+        }
+    }
+    Ok(Lines {
+        urls,
+        reuses,
+        dropped,
+    })
+}
+
+/// The same lines for a compilation, or (`one_case`) one Courtroom case across several videos.
+pub fn lines_for(given: &[String], one_case: bool) -> Result<Lines, String> {
+    let lines = lines_in(given)?;
+    if one_case && !lines.reuses.is_empty() {
+        return Err("A reused case belongs in a compilation, not one Courtroom case.".to_owned());
+    }
+    let (new, reused) = (lines.urls.len(), lines.reuses.len());
+    if new == 0 || new > 20 || new + reused < 2 {
+        return Err(if one_case {
+            "One case across videos takes 2 to 20 links; for one video, use YouTube."
+        } else {
+            "A compilation takes at least two cases, including at least one new footage source (up to 20 new and 20 reused)."
+        }
+        .to_owned());
+    }
+    if reused > 20 {
+        return Err("A compilation takes at most 20 reused cases.".to_owned());
+    }
+    Ok(lines)
+}
+
+// ---------------------------------------------------------------- who it's for
+
 /// `addons.scriptsOf`: what a new script on a channel can be: a footage script, a commentary (`essay-script`), or
 /// either when its setting is "both".
 fn scripts_of(channel: &str) -> Vec<&'static str> {
@@ -152,10 +405,21 @@ fn court_scripts(channel: &str) -> bool {
         .any(|one| one.name == "court-script" && one.on)
 }
 
-/// Who a new script is by and for (routes.ts `madeOf`): a test one unless a person started it, and the channel it's
-/// for when one's picked.
-async fn made_of(app: &App, body: &Value) -> ApiResult<(bool, Option<String>, Option<String>)> {
+/// Who a new script is by and for (routes.ts `madeOf`): a test one unless a person started it, the channel it's for
+/// when one's picked, and the Trello card it came from.
+struct Made {
+    test: bool,
+    channel: Option<String>,
+    trello: Option<String>,
+}
+
+async fn made_of(app: &App, body: &Value) -> ApiResult<Made> {
     let test = body.get("person") != Some(&json!(true));
+    let trello = body
+        .get("trello")
+        .and_then(Value::as_str)
+        .filter(|card| !card.is_empty())
+        .map(str::to_owned);
     let channel = match body.get("channel") {
         None | Some(Value::Null) => None,
         Some(Value::String(key)) if key.is_empty() => None,
@@ -166,7 +430,11 @@ async fn made_of(app: &App, body: &Value) -> ApiResult<(bool, Option<String>, Op
         if !test {
             return Err(bad("Choose a channel for this script."));
         }
-        return Ok((test, None, trello_of(body)));
+        return Ok(Made {
+            test,
+            channel: None,
+            trello,
+        });
     };
     let key = crate::channels::key_of(&found).to_owned();
     let title = found
@@ -185,14 +453,11 @@ async fn made_of(app: &App, body: &Value) -> ApiResult<(bool, Option<String>, Op
             "{title} writes commentaries, not scripts from a case's footage: paste the sources instead."
         )));
     }
-    Ok((test, Some(key), trello_of(body)))
-}
-
-fn trello_of(body: &Value) -> Option<String> {
-    body.get("trello")
-        .and_then(Value::as_str)
-        .filter(|card| !card.is_empty())
-        .map(str::to_owned)
+    Ok(Made {
+        test,
+        channel: Some(key),
+        trello,
+    })
 }
 
 fn new_script(app: &App, title: &str, source_kind: &str, source_url: &str) -> Value {
@@ -229,42 +494,51 @@ fn new_script(app: &App, title: &str, source_kind: &str, source_url: &str) -> Va
     script
 }
 
-/// A script from the YouTube video `body.url`: made and answered at once, imported in the background.
-pub async fn from_youtube(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
-    let (test, channel, trello) = made_of(app, body).await?;
-    let url = secure(body.get("url").and_then(Value::as_str).unwrap_or("").trim());
-    check_url(&url).map_err(bad)?;
-    let mut script = new_script(
-        app,
-        &given_title(body).unwrap_or_else(|| "YouTube video".to_owned()),
-        "youtube",
-        &url,
-    );
+/// A first message: a note of up to 4,000 characters.
+fn first_build(body: &Value) -> Option<Value> {
+    body.get("build")
+        .and_then(Value::as_str)
+        .map(|note| json!({"note": note.trim().chars().take(4_000).collect::<String>()}))
+}
+
+/// Makes `script` (its first build, channel, card and kind set as routes.ts `start` sets them), saves it, and starts
+/// its import, or queues it behind the three running. The script as made, `queued` when it waits its turn.
+async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> ApiResult<Value> {
     let given = app.store.signed.granted();
     {
         let fields = store::object(&mut script);
-        if let Some(note) = body.get("build").and_then(Value::as_str) {
-            fields.insert(
-                "firstBuild".to_owned(),
-                json!({"note": note.trim().chars().take(4_000).collect::<String>()}),
-            );
+        if let Some(note) = first_build(body) {
+            fields.insert("firstBuild".to_owned(), note);
         }
-        // A channel's script has no kind, unless its add-on makes its scripts courtroom cases.
-        if let Some(channel) = &channel {
-            fields.insert("channel".to_owned(), json!(channel));
-            if court_scripts(channel) {
-                fields.insert("kind".to_owned(), json!("courtroom"));
-            } else {
-                fields.remove("kind");
-            }
-        }
-        if let Some(trello) = &trello {
+        if let Some(trello) = &made.trello {
             fields.insert("trello".to_owned(), json!(trello));
         }
     }
-    if channel.is_none() {
+    let compilation = script.get("compilation").and_then(Value::as_bool);
+    if let Some(channel) = &made.channel {
+        // A channel's script has no kind, unless its add-on makes its scripts courtroom cases.
+        let fields = store::object(&mut script);
+        fields.insert("channel".to_owned(), json!(channel));
+        if court_scripts(channel) {
+            fields.insert("kind".to_owned(), json!("courtroom"));
+        } else {
+            fields.remove("kind");
+        }
+    } else if store::text(&script, "sourceKind") == "compilation" && compilation != Some(true) {
+        let asked = body.get("kind").and_then(Value::as_str);
+        if asked.is_some_and(|kind| kind != "courtroom") {
+            return Err(bad(
+                "Videos of one Courtroom case must use the Courtroom format.",
+            ));
+        }
+        store::object(&mut script).insert("kind".to_owned(), json!("courtroom"));
+        can::require_kind(&script, "courtroom", given.as_deref()).map_err(bad)?;
+    } else {
         let kind = match body.get("kind").and_then(Value::as_str) {
             Some(kind) => kind.to_owned(),
+            None if compilation == Some(true) => can::first_compilation_kind(given.as_deref())
+                .map_err(bad)?
+                .to_owned(),
             None => can::first_single_kind(given.as_deref())
                 .map_err(bad)?
                 .to_owned(),
@@ -277,111 +551,1391 @@ pub async fn from_youtube(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
     let dir = store::script_dir(&data, &id)?;
     std::fs::create_dir_all(&dir).map_err(|error| bad(error.to_string()))?;
     app.writer.write(&dir, &script)?;
-    if test {
+    if made.test {
         store::write_test(&dir, true, false)?;
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    app.writer.begin_import(&id);
-    app.writer
-        .imports
-        .stops
-        .lock()
-        .insert(id.clone(), Arc::clone(&stop));
-    app.writer.imports.progress.lock().insert(
-        id.clone(),
-        json!({"id": id, "title": store::text(&script, "title"), "stage": "Reading the video", "percent": 5, "detail": "", "startedAt": now_ms(), "movedAt": now_ms()}),
-    );
     diag::info(
         "writer",
         &format!(
-            "{}: importing {url}",
-            super::cloud::named(&id, store::text(&script, "title"))
+            "{}: importing from {}",
+            super::cloud::named(&id, store::text(&script, "title")),
+            from_words(&script)
         ),
     );
-    let (app_run, script_run) = (Arc::clone(app), script.clone());
-    tokio::spawn(async move {
-        let id = store::text(&script_run, "id").to_owned();
-        let ran = run(&app_run, &dir, script_run, &stop).await;
-        app_run.writer.imports.stops.lock().remove(&id);
-        app_run.writer.imports.progress.lock().remove(&id);
-        app_run.writer.end_import(&id);
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        match ran {
-            Ok(()) => {
-                let listeners: Vec<Ready> = app_run.writer.imports.ready.lock().clone();
-                for listener in listeners {
-                    listener(&app_run, &id);
-                }
-            }
-            Err(error) => {
-                diag::error(
-                    "writer",
-                    &format!(
-                        "{}: its import failed: {error}",
-                        super::cloud::named(&id, "")
-                    ),
-                );
-                let _ = app_run.writer.update(
-                    &dir,
-                    |script| {
-                        let fields = store::object(script);
-                        fields.insert("status".to_owned(), json!("error"));
-                        fields.insert("error".to_owned(), json!(error));
-                        fields.remove("stage");
-                    },
-                    true,
-                );
-            }
-        }
-    });
+    if !admit(app, &id)? {
+        let fields = store::object(&mut script);
+        fields.insert("stage".to_owned(), json!("queued"));
+        fields.insert("progress".to_owned(), json!(0));
+        fields.insert("queued".to_owned(), json!(true));
+        let place = app
+            .writer
+            .imports
+            .slots
+            .lock()
+            .queue
+            .iter()
+            .position(|one| *one == id)
+            .map_or(0, |at| at + 1);
+        fields.insert("place".to_owned(), json!(place));
+    }
     Ok(script)
 }
 
-fn stopped(stop: &AtomicBool) -> Result<(), String> {
+fn from_words(script: &Value) -> String {
+    let url = store::text(script, "sourceUrl");
+    match store::text(script, "sourceKind") {
+        "compilation" => format!("{} videos", url.split('\n').count()),
+        "file" => format!("the file {url}"),
+        kind => format!("{kind} {}", url.split('\n').next().unwrap_or("")),
+    }
+}
+
+/// A script from the YouTube video `body.url`: made and answered at once, imported in the background.
+pub async fn from_youtube(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
+    let made = made_of(app, body).await?;
+    let url = secure(body.get("url").and_then(Value::as_str).unwrap_or("").trim());
+    check_url(&url).map_err(bad)?;
+    let title = given_title(body).unwrap_or_else(|| YOUTUBE_DEFAULT.to_owned());
+    let script = new_script(app, &title, "youtube", &url);
+    start(app, script, body, made).await
+}
+
+/// A Drive file, or a folder of recordings joined in name order; a title given is kept in place of the folder's
+/// name.
+pub async fn from_drive(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
+    let made = made_of(app, body).await?;
+    let url = body
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    drive_of(&url).map_err(bad)?;
+    let title = given_title(body).unwrap_or_else(|| DRIVE_DEFAULT.to_owned());
+    let script = new_script(app, &title, "drive", &url);
+    start(app, script, body, made).await
+}
+
+/// Several videos joined in order: a compilation, one case each, or (`case`) one Courtroom case whose hearing runs
+/// across them. Each source is kept once however its link is written; the dropped are said (#201).
+pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> {
+    let made = made_of(app, body).await?;
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if title.is_empty() || title.chars().count() > 180 {
+        return Err(bad("Give it a title (up to 180 characters)."));
+    }
+    let given: Vec<String> = body
+        .get("urls")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let one_case = body.get("case") == Some(&json!(true));
+    let lines = lines_for(&given, one_case).map_err(bad)?;
+    let mut script = new_script(app, &title, "compilation", &lines.urls.join("\n"));
+    {
+        let fields = store::object(&mut script);
+        fields.insert("compilation".to_owned(), json!(!one_case));
+        if one_case {
+            fields.insert("kind".to_owned(), json!("courtroom"));
+        }
+        fields.insert("reuses".to_owned(), json!(lines.reuses));
+        fields.insert("labels".to_owned(), json!([]));
+        if !lines.dropped.is_empty() {
+            let said: Vec<String> = lines
+                .dropped
+                .iter()
+                .map(|one| format!("{} (the same as {})", one.url, one.kept))
+                .collect();
+            fields.insert(
+                "notes".to_owned(),
+                json!([format!("Left out as already listed: {}.", said.join("; "))]),
+            );
+        }
+    }
+    let mut made_script = start(app, script, body, made).await?;
+    if !lines.dropped.is_empty() {
+        diag::info(
+            "writer",
+            &format!(
+                "{}: {} duplicate link{} dropped: {}",
+                super::cloud::named(store::text(&made_script, "id"), &title),
+                lines.dropped.len(),
+                if lines.dropped.len() == 1 { "" } else { "s" },
+                lines
+                    .dropped
+                    .iter()
+                    .map(|one| one.url.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        store::object(&mut made_script).insert(
+            "duplicatesDropped".to_owned(),
+            json!(lines
+                .dropped
+                .iter()
+                .map(super::sources::Dropped::json)
+                .collect::<Vec<_>>()),
+        );
+    }
+    Ok(made_script)
+}
+
+// ---------------------------------------------------------------- the line
+
+/// Starts script `id`'s import now when a slot is free, else puts it in line: true when it started.
+pub fn admit(app: &Arc<App>, id: &str) -> ApiResult<bool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let now = {
+        let mut slots = app.writer.imports.slots.lock();
+        if slots.running.contains_key(id) {
+            return Err(bad("This import is already running."));
+        }
+        if slots.queue.iter().any(|one| one == id) {
+            return Ok(false);
+        }
+        if slots.running.len() < MOST_AT_ONCE {
+            slots.running.insert(
+                id.to_owned(),
+                Running {
+                    stop: Arc::clone(&stop),
+                    work: None,
+                },
+            );
+            true
+        } else {
+            slots.queue.push_back(id.to_owned());
+            false
+        }
+    };
+    if now {
+        launch(app, id, stop);
+    } else {
+        hold(app, id);
+    }
+    Ok(now)
+}
+
+/// Its script, row and line say it waits its turn.
+fn hold(app: &Arc<App>, id: &str) {
+    let data = super::data_of(app);
+    let title = store::script_dir(&data, id)
+        .ok()
+        .and_then(|dir| {
+            let _ = app.writer.update(
+                &dir,
+                |script| {
+                    let fields = store::object(script);
+                    fields.insert("stage".to_owned(), json!("queued"));
+                },
+                true,
+            );
+            store::read(&dir).ok()
+        })
+        .map(|script| store::text(&script, "title").to_owned())
+        .unwrap_or_default();
+    app.writer.imports.follow(id, &title, true);
+    let key = key_of(id);
+    let mut args = Map::new();
+    args.insert("waiting_on".to_owned(), json!("import"));
+    args.insert("title".to_owned(), json!(title));
+    if app.jobs.get(&key).is_none_or(|job| !job.live()) {
+        app.jobs.begin(KIND, id, args.clone(), "", Some("queued"));
+    }
+    app.jobs.queued(&key, "queued", args);
+    diag::info(
+        "writer",
+        &format!(
+            "{}: waits its turn: {MOST_AT_ONCE} imports are running",
+            super::cloud::named(id, &title)
+        ),
+    );
+}
+
+/// The next import in line started, while slots are free; one whose script is gone, stopped or no longer importing is
+/// passed over.
+fn next(app: &Arc<App>) {
+    loop {
+        let stop = Arc::new(AtomicBool::new(false));
+        let id = {
+            let mut slots = app.writer.imports.slots.lock();
+            if slots.running.len() >= MOST_AT_ONCE {
+                return;
+            }
+            let Some(id) = slots.queue.pop_front() else {
+                return;
+            };
+            slots.running.insert(
+                id.clone(),
+                Running {
+                    stop: Arc::clone(&stop),
+                    work: None,
+                },
+            );
+            id
+        };
+        let data = super::data_of(app);
+        let goes = store::script_dir(&data, &id)
+            .ok()
+            .and_then(|dir| store::read(&dir).ok())
+            .is_some_and(|script| {
+                store::text(&script, "status") == "processing"
+                    && !store::truthy(script.get("stoppedAt"))
+            });
+        if goes {
+            diag::info(
+                "writer",
+                &format!(
+                    "{}: its turn: the import starts",
+                    super::cloud::named(&id, "")
+                ),
+            );
+            launch(app, &id, stop);
+            return;
+        }
+        app.writer.imports.slots.lock().running.remove(&id);
+        app.writer.imports.progress.lock().remove(&id);
+    }
+}
+
+/// Runs script `id`'s import in a slot it holds: its row begun, its work a task of its own (what `stop` drops), and
+/// a watcher that lets the slot go however the work ends, then starts the next in line.
+fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
+    let data = super::data_of(app);
+    let dir = store::script_dir(&data, id).ok();
+    let title = dir
+        .as_ref()
+        .and_then(|dir| store::read(dir).ok())
+        .map(|script| store::text(&script, "title").to_owned())
+        .unwrap_or_default();
+    app.writer.imports.follow(id, &title, false);
+    let mut args = Map::new();
+    args.insert("waiting_on".to_owned(), json!("import"));
+    args.insert("title".to_owned(), json!(title));
+    app.jobs.begin(KIND, id, args, "", Some("importing"));
+    let work = {
+        let (app, id, stop) = (Arc::clone(app), id.to_owned(), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let Some(dir) = dir else {
+                return Err(Failure::of(Kind::Person, "Unknown script."));
+            };
+            pipeline(&app, &dir, &id, &stop).await
+        })
+    };
+    if let Some(running) = app.writer.imports.slots.lock().running.get_mut(id) {
+        running.work = Some(work.abort_handle());
+    }
+    let (app, id) = (Arc::clone(app), id.to_owned());
+    tokio::spawn(async move {
+        let ended = work.await;
+        app.writer.imports.progress.lock().remove(&id);
+        let freed = app
+            .writer
+            .imports
+            .slots
+            .lock()
+            .running
+            .remove(&id)
+            .is_some();
+        if freed {
+            next(&app);
+        }
+        // Stopped: `stop` has said so on the script and crossed its row off.
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        match ended {
+            Ok(Ok(Outcome::Ready)) => {
+                app.jobs.end(&key_of(&id));
+                let listeners: Vec<Ready> = app.writer.imports.ready.lock().clone();
+                for listener in listeners {
+                    listener(&app, &id);
+                }
+            }
+            Ok(Ok(Outcome::Paused)) => app.jobs.end(&key_of(&id)),
+            Ok(Err(failure)) => failed(&app, &id, &failure),
+            Err(error) => failed(
+                &app,
+                &id,
+                &Failure::of(
+                    Kind::Broken,
+                    format!("its import ended unexpectedly ({error}); this is a bug in Edit"),
+                ),
+            ),
+        }
+    });
+}
+
+/// An import that failed: trouble that passes waits in its row and is tried again by itself, the script still
+/// importing; the person's (or the same failure over and over) stops it, said on the script.
+fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
+    let key = key_of(id);
+    let kind = crate::failure::kind_of(failure);
+    let data = super::data_of(app);
+    let Ok(dir) = store::script_dir(&data, id) else {
+        app.jobs.end(&key);
+        return;
+    };
+    if crate::failure::waits_by_itself(kind) {
+        app.jobs.wait(&key, failure, None);
+        if app
+            .jobs
+            .get(&key)
+            .is_some_and(|job| job.state != State::Failed)
+        {
+            diag::warn(
+                "writer",
+                &format!(
+                    "{}: its import waits by itself ({}): {}",
+                    super::cloud::named(id, ""),
+                    kind.name(),
+                    failure.message
+                ),
+            );
+            let _ = app.writer.update(
+                &dir,
+                |script| {
+                    let fields = store::object(script);
+                    fields.insert("status".to_owned(), json!("processing"));
+                    fields.insert("error".to_owned(), Value::Null);
+                },
+                true,
+            );
+            return;
+        }
+    }
+    app.jobs.end(&key);
+    diag::error(
+        "writer",
+        &format!(
+            "{}: its import stopped ({}): {}",
+            super::cloud::named(id, ""),
+            kind.name(),
+            failure.message
+        ),
+    );
+    let message = failure.message.clone();
+    let _ = app.writer.update(
+        &dir,
+        |script| {
+            let fields = store::object(script);
+            fields.insert("status".to_owned(), json!("error"));
+            fields.insert("error".to_owned(), json!(message));
+            fields.remove("stage");
+            if kind == Kind::Broken {
+                fields.insert("stuckOn".to_owned(), json!(crate::config::BUILD));
+            }
+        },
+        true,
+    );
+}
+
+// ---------------------------------------------------------------- stopping
+
+/// Stops whatever runs on script `id` (its import, running or in line, and Claude) without deleting it: the import's
+/// work ends at once, the script is marked stopped on disk (so it never finishes into a build, and nothing carries it
+/// on after a restart), and its row is crossed off as cancelled. `{stopped, import, claude}`.
+pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
+    let dir = store::script_dir(data, id)?;
+    let in_flight = app.writer.imports.stop(id);
+    let claude = app.writer.jobs.running(id);
+    if claude {
+        let _ = app.writer.jobs.stop(id);
+    }
+    let key = key_of(id);
+    let row = app.jobs.get(&key).filter(crate::jobs::Job::live);
+    let script = store::read(&dir).ok();
+    let status = script
+        .as_ref()
+        .map(|script| store::text(script, "status").to_owned())
+        .unwrap_or_default();
+    let import = in_flight || row.is_some() || status == "processing";
+    if import {
+        mark_stopped(app, &dir);
+    }
+    if row.is_some() {
+        app.jobs.cancelled(&key);
+        app.jobs.end(&key);
+    }
+    if import || claude {
+        diag::info(
+            "writer",
+            &format!(
+                "{}: stopped ({why}){}{}",
+                super::cloud::named(
+                    id,
+                    script
+                        .as_ref()
+                        .map_or("", |script| store::text(script, "title"))
+                ),
+                if import { ": its import" } else { "" },
+                if claude { ": Claude's work on it" } else { "" },
+            ),
+        );
+    }
+    Ok(json!({"stopped": true, "import": import, "claude": claude}))
+}
+
+/// The script says it was stopped: not importing any more, no first build, retried only by the person.
+fn mark_stopped(app: &App, dir: &Path) {
+    let change = |script: &mut Value| {
+        let importing = matches!(store::text(script, "status"), "processing" | "needs_choice");
+        let fields = store::object(script);
+        if importing {
+            fields.insert("status".to_owned(), json!("error"));
+            fields.insert("error".to_owned(), json!(STOPPED));
+        }
+        // Where it stopped stays said (Home: "Stopped · Downloading"); nothing waits on a choice or a build.
+        fields.remove("decision");
+        fields.remove("firstBuild");
+        fields.insert("stoppedAt".to_owned(), json!(now_ms()));
+    };
+    if app.writer.update(dir, change, true).is_ok() {
+        return;
+    }
+    // Saved here even under another computer's lock: the import was this one's, and it must not be carried on.
+    if let Ok(mut script) = store::read(dir) {
+        change(&mut script);
+        store::object(&mut script).insert("updatedAt".to_owned(), json!(now_ms()));
+        let _ = write_atomic(
+            &dir.join("script.json"),
+            store::pretty(&store::body(&script)).as_bytes(),
+        );
+    }
+}
+
+// ---------------------------------------------------------------- carrying on
+
+/// An import a restart cut off (its row still live) or one waiting by itself that's due: started again from what it
+/// kept, or put in line. One stopped, deleted or no longer importing is crossed off.
+pub fn resumers(app: &Arc<App>) -> Resumers {
+    let mut out: Resumers = HashMap::new();
+    let weak = Arc::downgrade(app);
+    out.insert(
+        KIND.to_owned(),
+        Arc::new(move |job: crate::jobs::Job| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let Some(app) = weak.upgrade() else {
+                    return Err(Resume::Gone("Edit is stopping".to_owned()));
+                };
+                carry_on(&app, &job.project).map_err(Resume::Gone)
+            })
+        }),
+    );
+    out
+}
+
+/// Starts script `id`'s import again (or puts it in line) when it's still importing and wasn't stopped.
+pub fn carry_on(app: &Arc<App>, id: &str) -> Result<(), String> {
+    let data = super::data_of(app);
+    let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
+    let script = store::read(&dir).map_err(|_| "the script is gone".to_owned())?;
+    if store::truthy(script.get("stoppedAt")) && store::text(&script, "status") != "processing" {
+        return Err("it was stopped".to_owned());
+    }
+    if store::text(&script, "status") != "processing" {
+        return Err("it isn't importing".to_owned());
+    }
+    if app.writer.imports.importing(id) {
+        return Ok(());
+    }
+    admit(app, id).map(|_| ()).map_err(|error| error.message)
+}
+
+/// Imports a restart cut off before they had rows of their own: given one, so the runner carries them on.
+pub fn adopt_cut(app: &Arc<App>, data: &Path) {
+    for id in store::ids(data) {
+        let Ok(dir) = store::script_dir(data, &id) else {
+            continue;
+        };
+        let Ok(script) = store::read(&dir) else {
+            continue;
+        };
+        if store::text(&script, "status") != "processing" || store::truthy(script.get("stoppedAt"))
+        {
+            continue;
+        }
+        if app.jobs.get(&key_of(&id)).is_some_and(|job| job.live()) {
+            continue;
+        }
+        diag::info(
+            "writer",
+            &format!("{id}: an import a restart cut off, carried on"),
+        );
+        let _ = carry_on(app, &id);
+    }
+}
+
+/// Answers a paused import, or retries one that failed or was stopped, then carries on.
+pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value> {
+    let data = super::data_of(app);
+    let dir = store::script_dir(&data, id)?;
+    let kind = choice
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if app.writer.jobs.running(id) {
+        return Err(bad(
+            "Wait for this project's current job to finish before retrying its import.",
+        ));
+    }
+    if app.writer.imports.importing(id) {
+        return Err(bad("This import is already running."));
+    }
+    let mut script = store::read(&dir)?;
+    let status = store::text(&script, "status").to_owned();
+    let missing: Vec<Value> = script
+        .get("missing")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if kind == "retry_missing" || kind == "skip_missing" {
+        if missing.is_empty() {
+            return Err(bad("No footage is missing from this script."));
+        }
+        if kind == "skip_missing" {
+            let which = choice.get("id").and_then(Value::as_str).unwrap_or("");
+            let left = skip_missing(&dir, &script, which)?;
+            return app.writer.update(
+                &dir,
+                |script| {
+                    store::object(script).insert("missing".to_owned(), json!(left));
+                },
+                true,
+            );
+        }
+    }
+    let words_missing = status == "ready"
+        && store::words(&script).is_empty()
+        && !store::truthy(script.get("noSpeech"));
+    let cut = status == "processing";
+    let retrying_missing = kind == "retry_missing" && status == "ready";
+    if !(status == "error" || status == "needs_choice" || words_missing || cut || retrying_missing)
+    {
+        return Err(bad("This import isn't waiting on anything."));
+    }
+    let decision = script.get("decision").cloned().unwrap_or(Value::Null);
+    match kind.as_str() {
+        "dismiss" => {
+            return app.writer.update(
+                &dir,
+                |script| {
+                    store::object(script).insert("dismissedAt".to_owned(), json!(now_ms()));
+                },
+                true,
+            );
+        }
+        "cancel" => {
+            return app.writer.update(
+                &dir,
+                |script| {
+                    let fields = store::object(script);
+                    fields.remove("decision");
+                    fields.insert("status".to_owned(), json!("error"));
+                    fields.insert(
+                        "error".to_owned(),
+                        json!("Import cancelled. Retry starts it again from what it kept."),
+                    );
+                },
+                true,
+            );
+        }
+        "no_transcript" if store::text(&decision, "kind") == "no_speech" => {
+            store::object(&mut script).insert("noSpeech".to_owned(), json!(true));
+        }
+        "replace" => {
+            let url = choice
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let which = choice.get("id").and_then(Value::as_str);
+            replace_source(&dir, &mut script, which, &url).map_err(bad)?;
+        }
+        "retry" | "retry_missing" => {}
+        _ => return Err(bad("That answer doesn't fit what this import asked.")),
+    }
+    {
+        let fields = store::object(&mut script);
+        fields.remove("decision");
+        fields.remove("dismissedAt");
+        fields.remove("stuckOn");
+        fields.remove("stoppedAt");
+        fields.insert("status".to_owned(), json!("processing"));
+        fields.insert("stage".to_owned(), json!("reading"));
+        fields.insert("error".to_owned(), Value::Null);
+        fields.insert("updatedAt".to_owned(), json!(now_ms()));
+    }
+    app.writer.write(&dir, &script)?;
+    if !admit(app, id)? {
+        let fields = store::object(&mut script);
+        fields.insert("stage".to_owned(), json!("queued"));
+        fields.insert("queued".to_owned(), json!(true));
+    }
+    Ok(script)
+}
+
+/// A recording that didn't come in, gone without: left out of the case for good.
+fn skip_missing(dir: &Path, script: &Value, which: &str) -> ApiResult<Vec<Value>> {
+    let missing: Vec<Value> = script
+        .get("missing")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !missing.iter().any(|one| store::text(one, "id") == which) {
+        return Err(bad("That recording isn't missing from this script."));
+    }
+    let (file, field) = match store::text(script, "sourceKind") {
+        "compilation" => (dir.join("compilation").join("videos.json"), "skipped"),
+        _ => (dir.join("drive").join("manifest.json"), "skipped"),
+    };
+    if let Some(mut kept) = read_json(&file) {
+        let fields = store::object(&mut kept);
+        let mut skipped: Vec<Value> = fields
+            .get(field)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        skipped.push(json!(which));
+        fields.insert(field.to_owned(), json!(skipped));
+        let _ = write_atomic(&file, store::pretty(&kept).as_bytes());
+    }
+    Ok(missing
+        .into_iter()
+        .filter(|one| store::text(one, "id") != which)
+        .collect())
+}
+
+/// A video that failed, given another link: a compilation's video `id` (its index), or the script's own video.
+fn replace_source(
+    dir: &Path,
+    script: &mut Value,
+    id: Option<&str>,
+    url: &str,
+) -> Result<(), String> {
+    let kind = if drive_of(url).is_ok() {
+        "drive"
+    } else if super::sources::video_id(url).is_some() {
+        check_url(url)?;
+        "youtube"
+    } else {
+        return Err("Give a YouTube or Google Drive link to the video.".to_owned());
+    };
+    let note = |script: &mut Value, text: String| {
+        let fields = store::object(script);
+        let mut notes: Vec<Value> = fields
+            .get("notes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if !notes.contains(&json!(text)) {
+            notes.push(json!(text));
+        }
+        fields.insert("notes".to_owned(), json!(notes));
+    };
+    if store::text(script, "sourceKind") == "compilation" {
+        let path = dir.join("compilation").join("videos.json");
+        let mut videos = read_json(&path)
+            .ok_or_else(|| "That video isn't one of this compilation's.".to_owned())?;
+        let index: usize = id
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(|| "That video isn't one of this compilation's.".to_owned())?;
+        let before = {
+            let video = store::object(&mut videos)
+                .get_mut("videos")
+                .and_then(Value::as_array_mut)
+                .and_then(|all| all.get_mut(index))
+                .ok_or_else(|| "That video isn't one of this compilation's.".to_owned())?;
+            let named = match store::text(video, "title") {
+                "" => store::text(video, "url").to_owned(),
+                title => title.to_owned(),
+            };
+            store::object(video).insert("url".to_owned(), json!(url));
+            named
+        };
+        let fields = store::object(&mut videos);
+        let skipped: Vec<Value> = fields
+            .get("skipped")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|one| one.as_str() != Some(&index.to_string()))
+            .collect();
+        fields.insert("skipped".to_owned(), json!(skipped));
+        let _ = write_atomic(&path, store::pretty(&videos).as_bytes());
+        // The old video's file goes, so the new one comes down in its place.
+        let _ = std::fs::remove_file(dir.join("compilation").join(format!("{index:02}.mp4")));
+        let _ = std::fs::remove_dir_all(dir.join("pieces"));
+        let _ = std::fs::remove_file(store::proxy_path(dir));
+        note(script, format!("{before} replaced by {url}"));
+        return Ok(());
+    }
+    let own = store::text(script, "sourceKind");
+    if own != "youtube" && own != "drive" {
+        return Err("Only a video link can be replaced.".to_owned());
+    }
+    let before = store::text(script, "sourceUrl").to_owned();
+    note(script, format!("{before} replaced by {url}"));
+    let fields = store::object(script);
+    fields.insert("sourceKind".to_owned(), json!(kind));
+    fields.insert("sourceUrl".to_owned(), json!(url));
+    let _ = std::fs::remove_dir_all(dir.join("drive"));
+    let _ = std::fs::remove_dir_all(dir.join("pieces"));
+    let _ = std::fs::remove_file(store::proxy_path(dir));
+    Ok(())
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+// ---------------------------------------------------------------- checking videos
+
+/// A YouTube video as yt-dlp reads it: its title, channel and length.
+async fn youtube_probe(app: &App, url: &str) -> Result<(String, String, Option<f64>), String> {
+    let binary = crate::youtube_auth::ytdlp(app.store.home())
+        .ok_or_else(|| format!("yt-dlp isn't on {} yet.", app.machine))?;
+    let argv = vec![
+        binary.to_string_lossy().into_owned(),
+        "--ignore-config".to_owned(),
+        "--no-warnings".to_owned(),
+        "--no-playlist".to_owned(),
+        "--skip-download".to_owned(),
+        "--print".to_owned(),
+        "%(title)s\t%(channel)s\t%(duration)s".to_owned(),
+        url.to_owned(),
+    ];
+    let output = crate::process::run_async(argv, std::time::Duration::from_secs(90))
+        .await
+        .map_err(|error| format!("yt-dlp: {error}"))?;
+    let said = output.stdout_text();
+    let line = said.lines().next().unwrap_or("").trim().to_owned();
+    if !output.status.success() || line.is_empty() {
+        return Err(crate::process::last_line(
+            &output.stderr_text(),
+            "yt-dlp couldn't read the video",
+        ));
+    }
+    let mut parts = line.split('\t');
+    let title = parts.next().unwrap_or("").to_owned();
+    let channel = parts.next().unwrap_or("").to_owned();
+    let seconds = parts.next().and_then(|one| one.parse::<f64>().ok());
+    Ok((
+        title,
+        channel,
+        seconds.map(|seconds| (seconds * 1000.0).round()),
+    ))
+}
+
+/// One line checked: what the video is, or why it can't be imported.
+async fn check_one(app: &App, url: &str, reuse: bool, earlier: Option<&str>) -> Value {
+    let (title, channel, duration, problem, warning): (
+        String,
+        String,
+        Option<f64>,
+        Option<String>,
+        Option<String>,
+    ) = if super::trello::is_doc(url) {
+        match super::preview::doc_id(url) {
+            Some(doc) => match super::preview::fetch_doc(app, &doc).await {
+                Ok((html, name)) => {
+                    let parsed = super::preview::parse(&html);
+                    let narration = parsed
+                        .blocks
+                        .iter()
+                        .any(|block| matches!(block, edit_core::ScriptBlock::Narration { .. }));
+                    let footage = parsed
+                        .blocks
+                        .iter()
+                        .any(|block| matches!(block, edit_core::ScriptBlock::Footage { .. }));
+                    let title = if parsed.title.is_empty() {
+                        name
+                    } else {
+                        parsed.title
+                    };
+                    (
+                        title,
+                        "Google Doc".to_owned(),
+                        None,
+                        (!narration).then(|| "That Doc holds no script to reuse.".to_owned()),
+                        (!footage).then(|| {
+                            "Lists no footage, so its video can't be brought in for intro clips."
+                                .to_owned()
+                        }),
+                    )
+                }
+                Err(error) => (String::new(), String::new(), None, Some(error), None),
+            },
+            None => (
+                String::new(),
+                String::new(),
+                None,
+                Some("That isn't a Google Doc link.".to_owned()),
+                None,
+            ),
+        }
+    } else if url.contains("drive.google.com") {
+        match drive_recordings(app, url).await {
+            Ok((title, recordings)) => {
+                let problem = recordings
+                    .is_empty()
+                    .then(|| "That Drive link has no recordings.".to_owned());
+                (title, "Google Drive".to_owned(), None, problem, None)
+            }
+            Err(error) => (String::new(), String::new(), None, Some(error), None),
+        }
+    } else {
+        match youtube_probe(app, url).await {
+            Ok((title, channel, duration)) => (title, channel, duration, None, None),
+            Err(error) => (String::new(), String::new(), None, Some(error), None),
+        }
+    };
+    let mut check = json!({
+        "url": url,
+        "reuse": reuse,
+        "title": title,
+        "channel": channel,
+        "durationMs": duration,
+        "problem": problem,
+        "warning": warning,
+    });
+    if let Some(earlier) = earlier {
+        store::object(&mut check).insert("earlier".to_owned(), json!(earlier));
+    }
+    check
+}
+
+/// Each line checked before anything downloads, four at a time: one video as well as a compilation's twenty. Each
+/// source is checked once however its link is written.
+pub async fn check_videos(app: &App, given: &[String]) -> Result<Vec<Value>, String> {
+    let lines = lines_in(given)?;
+    let mut wanted: Vec<(String, bool, Option<String>)> = Vec::new();
+    let mut next_reuse = 0;
+    let after = |reuse: &Value| reuse.get("after").and_then(Value::as_u64).unwrap_or(0) as usize;
+    for (index, url) in lines.urls.iter().enumerate() {
+        while let Some(reuse) = lines
+            .reuses
+            .get(next_reuse)
+            .filter(|one| after(one) == index)
+        {
+            wanted.push((
+                store::text(reuse, "url").to_owned(),
+                true,
+                reuse
+                    .get("earlier")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ));
+            next_reuse += 1;
+        }
+        wanted.push((url.clone(), false, None));
+    }
+    for reuse in lines.reuses.iter().skip(next_reuse) {
+        wanted.push((
+            store::text(reuse, "url").to_owned(),
+            true,
+            reuse
+                .get("earlier")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ));
+    }
+    Ok(futures_util::stream::iter(wanted)
+        .map(|(url, reuse, earlier)| async move {
+            check_one(app, &url, reuse, earlier.as_deref()).await
+        })
+        .buffered(4)
+        .collect()
+        .await)
+}
+
+// ---------------------------------------------------------------- the import's steps
+
+/// How an import ended without failing: ready, or paused on a question for the person.
+enum Outcome {
+    Ready,
+    Paused,
+}
+
+fn stopped(stop: &AtomicBool) -> Result<(), Failure> {
     if stop.load(Ordering::Acquire) {
-        Err(super::jobs::STOPPED.to_owned())
+        Err(Failure::of(Kind::Person, STOPPED))
     } else {
         Ok(())
     }
 }
 
-/// The import's steps: the video, its preview, its words.
-async fn run(
+/// Says where the import is: in the progress list and on its row.
+fn say(app: &App, id: &str, stage: &str, percent: u32) {
+    app.writer.imports.stage(id, stage, percent);
+    let mut args = Map::new();
+    args.insert("stage".to_owned(), json!(stage));
+    args.insert("percent".to_owned(), json!(percent));
+    args.insert("moved_ms".to_owned(), json!(now_ms()));
+    let key = key_of(id);
+    app.jobs.patch(&key, args);
+    app.jobs.beat(&key);
+}
+
+/// One recording (or video) of a case to bring in: where it's from and what it's called.
+#[derive(Clone, Debug)]
+struct Item {
+    /// Its place among the case's recordings: its files are named by it.
+    index: usize,
+    /// `drive:<id>` or a YouTube link.
+    from: String,
+    title: String,
+    url: String,
+    /// The extension its download keeps.
+    ext: String,
+}
+
+/// A recording brought in: where FFmpeg reads it (a file here, or the cloud's address) and what it holds.
+#[derive(Clone, Debug)]
+struct Fetched {
+    item: Item,
+    read: PathBuf,
+    found: media::Streams,
+}
+
+/// A Drive link's name and videos: a folder's, by name, or the one file's.
+async fn drive_recordings(
+    app: &App,
+    url: &str,
+) -> Result<(String, Vec<crate::drive_import::Listed>), String> {
+    let (folder, id) = drive_of(url)?;
+    let name = crate::drive_import::name_of(app, &id).await?;
+    if folder {
+        let videos = crate::drive_import::videos_in(app, &id).await?;
+        return Ok((name, videos));
+    }
+    Ok((
+        name.clone(),
+        vec![crate::drive_import::Listed {
+            id,
+            name,
+            size: None,
+        }],
+    ))
+}
+
+fn extension(name: &str) -> String {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_lowercase())
+        .unwrap_or_default();
+    if !ext.is_empty() && ext.len() <= 5 && ext.chars().all(|char| char.is_ascii_alphanumeric()) {
+        ext
+    } else {
+        "mp4".to_owned()
+    }
+}
+
+fn stem(name: &str) -> String {
+    name.rsplit_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .to_owned()
+}
+
+/// A Drive case's recordings, listed once and kept beside them (`drive/manifest.json`), the person's skips left out.
+async fn drive_items(app: &App, dir: &Path, script: &mut Value) -> Result<Vec<Item>, Failure> {
+    let path = dir.join("drive").join("manifest.json");
+    let manifest = match read_json(&path) {
+        Some(kept) => kept,
+        None => {
+            let (title, recordings) = drive_recordings(app, store::text(script, "sourceUrl"))
+                .await
+                .map_err(Failure::new)?;
+            if store::text(script, "title") == DRIVE_DEFAULT && !title.is_empty() {
+                store::object(script).insert("title".to_owned(), json!(title));
+            }
+            let manifest = json!({
+                "recordings": recordings.iter().map(|one| json!({"id": one.id, "name": one.name, "size": one.size})).collect::<Vec<_>>(),
+                "skipped": [],
+            });
+            let _ = std::fs::create_dir_all(dir.join("drive"));
+            let _ = write_atomic(&path, store::pretty(&manifest).as_bytes());
+            manifest
+        }
+    };
+    let skipped: Vec<String> = manifest
+        .get("skipped")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(|one| one.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let items: Vec<Item> = manifest
+        .get("recordings")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter(|(_, one)| !skipped.iter().any(|id| id == store::text(one, "id")))
+        .map(|(index, one)| Item {
+            index,
+            from: format!("drive:{}", store::text(one, "id")),
+            title: stem(store::text(one, "name")),
+            url: format!(
+                "https://drive.google.com/file/d/{}/view",
+                store::text(one, "id")
+            ),
+            ext: extension(store::text(one, "name")),
+        })
+        .collect();
+    if items.is_empty() {
+        return Err(Failure::of(
+            Kind::Person,
+            "No recordings are left to import from this folder.",
+        ));
+    }
+    Ok(items)
+}
+
+/// A compilation's videos, looked up once and kept beside them (`compilation/videos.json`), the person's skips left
+/// out. A Drive folder among them is its recordings, each a video.
+async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<Item>, Failure> {
+    let path = dir.join("compilation").join("videos.json");
+    let videos = match read_json(&path) {
+        Some(kept) => kept,
+        None => {
+            let mut listed: Vec<Value> = Vec::new();
+            for url in store::text(script, "sourceUrl")
+                .split('\n')
+                .map(str::trim)
+                .filter(|one| !one.is_empty())
+            {
+                let title = if url.contains("drive.google.com") {
+                    drive_recordings(app, url)
+                        .await
+                        .map_or_else(|_| "Drive video".to_owned(), |(name, _)| name)
+                } else {
+                    super::sources::title(app, url)
+                        .await
+                        .unwrap_or_else(|_| url.to_owned())
+                };
+                listed.push(json!({"url": url, "title": title}));
+            }
+            let videos = json!({"videos": listed, "skipped": []});
+            let _ = std::fs::create_dir_all(dir.join("compilation"));
+            let _ = write_atomic(&path, store::pretty(&videos).as_bytes());
+            videos
+        }
+    };
+    let skipped: Vec<String> = videos
+        .get("skipped")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(|one| one.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut items: Vec<Item> = Vec::new();
+    for (index, video) in videos
+        .get("videos")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        if skipped.contains(&index.to_string()) {
+            continue;
+        }
+        let url = store::text(video, "url").to_owned();
+        let title = match store::text(video, "title") {
+            "" => url.clone(),
+            title => title.to_owned(),
+        };
+        let from = match drive_of(&url) {
+            Ok((false, file)) => format!("drive:{file}"),
+            // A folder in a compilation: its first video stands for the case (its recordings listed by name).
+            Ok((true, folder)) => match crate::drive_import::videos_in(app, &folder).await {
+                Ok(found) => match found.first() {
+                    Some(first) => format!("drive:{}", first.id),
+                    None => format!("missing:That Drive folder has no recordings ({url})."),
+                },
+                Err(error) => format!("missing:{error}"),
+            },
+            Err(_) => url.clone(),
+        };
+        items.push(Item {
+            index,
+            from,
+            title,
+            url,
+            ext: "mp4".to_owned(),
+        });
+    }
+    let one_case = script.get("compilation") != Some(&json!(true));
+    if items.is_empty() || (one_case && items.len() < 2) {
+        return Err(Failure::of(
+            Kind::Person,
+            if one_case {
+                "A case across videos needs at least two of them."
+            } else {
+                "A compilation needs new footage."
+            },
+        ));
+    }
+    Ok(items)
+}
+
+/// One recording brought here (a Drive file into the case's folder) or to Edit's originals (a YouTube video), and
+/// read for what it holds.
+async fn fetch_item(
     app: &Arc<App>,
     dir: &Path,
-    script: Value,
-    stop: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    let id = store::text(&script, "id").to_owned();
-    let url = store::text(&script, "sourceUrl").to_owned();
-    let imports = &app.writer.imports;
-    imports.stage(&id, "Downloading the video", 10);
-    let shown: Arc<dyn Fn(u32) + Send + Sync> = {
-        let app = Arc::clone(app);
-        let id = id.clone();
-        Arc::new(move |percent| {
-            app.writer.imports.stage(
-                &id,
-                &format!("Downloading the video · {percent}%"),
-                10 + percent / 2,
-            )
-        })
-    };
-    let original = streamed::from_youtube(app, dir, &url, Some(shown)).await?;
-    stopped(stop)?;
-    // The recording read from this Mac's copy, else from the cloud's.
-    let recording: PathBuf = match &original.here {
-        Some(here) => here.clone(),
-        None => PathBuf::from(&original.url),
-    };
-    let found = media::streams(&recording).await?;
-    if !found.video && !found.audio {
-        return Err("That video has no picture or sound.".to_owned());
+    id: &str,
+    sub: &str,
+    item: &Item,
+) -> Result<Fetched, String> {
+    if let Some(why) = item.from.strip_prefix("missing:") {
+        return Err(why.to_owned());
     }
+    let read = if let Some(file) = item.from.strip_prefix("drive:") {
+        crate::drive_import::download(
+            app,
+            &dir.join(sub),
+            file,
+            &format!("{:02}.{}", item.index, item.ext),
+            &key_of(id),
+        )
+        .await?
+    } else {
+        let original = streamed::from_youtube(app, dir, &item.url, None).await?;
+        original
+            .here
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&original.url))
+    };
+    let found = media::streams(&read).await?;
+    if found.duration_ms <= 0.0 || (!found.video && !found.audio) {
+        return Err("no length, picture or sound could be read from it".to_owned());
+    }
+    Ok(Fetched {
+        item: item.clone(),
+        read,
+        found,
+    })
+}
+
+/// The import's steps: the footage, its preview, its words.
+async fn pipeline(
+    app: &Arc<App>,
+    dir: &Path,
+    id: &str,
+    stop: &Arc<AtomicBool>,
+) -> Result<Outcome, Failure> {
+    let mut script = store::read(dir).map_err(|error| Failure::of(Kind::Person, error.message))?;
+    say(app, id, "Reading the footage", 5);
+    let kind = store::text(&script, "sourceKind").to_owned();
+    let fetched: Vec<Fetched> = match kind.as_str() {
+        "youtube" => {
+            let url = store::text(&script, "sourceUrl").to_owned();
+            if store::text(&script, "title") == YOUTUBE_DEFAULT {
+                if let Ok(title) = super::sources::title(app, &url).await {
+                    store::object(&mut script).insert("title".to_owned(), json!(title));
+                    save(app, dir, &script)?;
+                }
+            }
+            say(app, id, "Downloading the video", 10);
+            let shown: Arc<dyn Fn(u32) + Send + Sync> = {
+                let (app, id) = (Arc::clone(app), id.to_owned());
+                Arc::new(move |percent| {
+                    say(
+                        &app,
+                        &id,
+                        &format!("Downloading the video · {percent}%"),
+                        10 + percent / 2,
+                    );
+                })
+            };
+            let original = streamed::from_youtube(app, dir, &url, Some(shown))
+                .await
+                .map_err(Failure::new)?;
+            let read = original
+                .here
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(&original.url));
+            stopped(stop)?;
+            let found = media::streams(&read).await.map_err(Failure::new)?;
+            vec![Fetched {
+                item: Item {
+                    index: 0,
+                    from: url.clone(),
+                    title: store::text(&script, "title").to_owned(),
+                    url,
+                    ext: "mp4".to_owned(),
+                },
+                read,
+                found,
+            }]
+        }
+        "drive" | "compilation" => {
+            let items = if kind == "drive" {
+                drive_items(app, dir, &mut script).await?
+            } else {
+                compilation_items(app, dir, &script).await?
+            };
+            save(app, dir, &script)?;
+            let sub = if kind == "drive" {
+                "drive"
+            } else {
+                "compilation"
+            };
+            let count = items.len();
+            say(
+                app,
+                id,
+                &format!(
+                    "Downloading {count} recording{}",
+                    if count == 1 { "" } else { "s" }
+                ),
+                10,
+            );
+            let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let results: Vec<(Item, Result<Fetched, String>)> = futures_util::stream::iter(items)
+                .map(|item| {
+                    let (app, done) = (Arc::clone(app), Arc::clone(&done));
+                    async move {
+                        let got = fetch_item(&app, dir, id, sub, &item).await;
+                        let finished = done.fetch_add(1, Ordering::AcqRel) + 1;
+                        say(
+                            &app,
+                            id,
+                            &format!("Downloading recordings · {finished} of {count}"),
+                            10 + u32::try_from(finished * 40 / count.max(1)).unwrap_or(40),
+                        );
+                        (item, got)
+                    }
+                })
+                .buffered(DOWNLOADS)
+                .collect()
+                .await;
+            stopped(stop)?;
+            let mut came: Vec<Fetched> = Vec::new();
+            let mut missing: Vec<Value> = Vec::new();
+            for (item, got) in results {
+                match got {
+                    Ok(fetched) => came.push(fetched),
+                    Err(error) => {
+                        diag::error(
+                            "writer",
+                            &format!(
+                                "{}: {} didn't come through: {error}",
+                                super::cloud::named(id, store::text(&script, "title")),
+                                item.title
+                            ),
+                        );
+                        let which = if kind == "drive" {
+                            item.from.trim_start_matches("drive:").to_owned()
+                        } else {
+                            item.index.to_string()
+                        };
+                        missing.push(json!({"id": which, "title": item.title, "error": error}));
+                    }
+                }
+            }
+            let one_case = kind == "compilation" && script.get("compilation") != Some(&json!(true));
+            let first_error = missing
+                .first()
+                .map(|one| {
+                    format!(
+                        "{}: {}",
+                        store::text(one, "title"),
+                        store::text(one, "error")
+                    )
+                })
+                .unwrap_or_default();
+            if came.is_empty() {
+                return Err(Failure::new(format!(
+                    "None of the recordings came through. {first_error}"
+                )));
+            }
+            if one_case && came.len() < 2 {
+                return Err(Failure::new(format!(
+                    "A case across videos needs at least two of them. {first_error}"
+                )));
+            }
+            store::object(&mut script).insert("missing".to_owned(), json!(missing));
+            came
+        }
+        "file" => {
+            let path = PathBuf::from(store::text(&script, "originalPath"));
+            if !path.is_file() {
+                return Err(Failure::of(
+                    Kind::Person,
+                    format!(
+                        "The video is no longer at {}. Put it back, then retry.",
+                        path.display()
+                    ),
+                ));
+            }
+            let found = media::streams(&path).await.map_err(|_| {
+                Failure::of(Kind::Person, "This file can't be read as video or audio.")
+            })?;
+            vec![Fetched {
+                item: Item {
+                    index: 0,
+                    from: String::new(),
+                    title: store::text(&script, "title").to_owned(),
+                    url: String::new(),
+                    ext: extension(&path.to_string_lossy()),
+                },
+                read: path,
+                found,
+            }]
+        }
+        other => {
+            return Err(Failure::of(
+                Kind::Person,
+                format!("A {other} script has no footage to import."),
+            ))
+        }
+    };
     stopped(stop)?;
-    imports.stage(&id, "Making the preview", 65);
+    // Its length and sound.
+    let total: f64 = fetched.iter().map(|one| one.found.duration_ms).sum();
+    if total <= 0.0 {
+        return Err(Failure::of(
+            Kind::Person,
+            "This file has no length to play.",
+        ));
+    }
+    let any_sound = fetched.iter().any(|one| one.found.audio);
+    if fetched
+        .iter()
+        .all(|one| !one.found.video && !one.found.audio)
+    {
+        return Err(Failure::of(
+            Kind::Person,
+            "That video has no picture or sound.",
+        ));
+    }
+    let no_speech = store::truthy(script.get("noSpeech"));
+    if !any_sound && !no_speech {
+        return pause(app, dir, id, script, "This video has no sound, so there is nothing to transcribe. Open it without a transcript to cut it by time, or cancel.", "no_audio");
+    }
+    // The preview.
+    say(app, id, "Making the preview", 55);
     let proxy = store::proxy_path(dir);
     let partial = proxy.with_file_name(format!(
         ".proxy-making-{}.mp4",
@@ -390,57 +1944,156 @@ async fn run(
             .take(8)
             .collect::<String>()
     ));
-    let made = media::encode_proxy(
-        &recording,
-        &partial,
-        found.duration_ms,
-        Some(Arc::clone(stop)),
-    )
-    .await;
+    let joined = fetched.len() > 1;
+    let mut parts: Vec<Value> = Vec::new();
+    let mut pieces: Vec<PathBuf> = Vec::new();
+    let made = if joined {
+        let mut at = 0.0;
+        let mut made: Result<(), String> = Ok(());
+        for (step, one) in fetched.iter().enumerate() {
+            stopped(stop)?;
+            let piece = dir
+                .join("pieces")
+                .join(format!("{:02}.mp4", one.item.index));
+            if !media::readable(&piece).await {
+                say(
+                    app,
+                    id,
+                    &format!("Making the preview · {} of {}", step + 1, fetched.len()),
+                    55 + u32::try_from(step * 15 / fetched.len()).unwrap_or(15),
+                );
+                let making = piece.with_extension("partial.mp4");
+                let encoded =
+                    media::encode_piece(&one.read, &making, &one.found, Some(Arc::clone(stop)))
+                        .await;
+                if encoded.is_ok() {
+                    let _ = std::fs::rename(&making, &piece);
+                }
+                let _ = std::fs::remove_file(&making);
+                if let Err(error) = encoded {
+                    made = Err(error);
+                    break;
+                }
+            }
+            let held = media::streams(&piece)
+                .await
+                .map_or(one.found.duration_ms, |found| found.duration_ms);
+            let mut part = json!({"title": one.item.title, "startMs": at, "durationMs": held, "audio": !one.found.video});
+            if !one.item.url.is_empty() {
+                store::object(&mut part).insert("url".to_owned(), json!(one.item.url));
+            }
+            parts.push(part);
+            pieces.push(piece);
+            at += held;
+        }
+        match made {
+            Ok(()) => media::join_pieces(&pieces, &partial, at, Some(Arc::clone(stop))).await,
+            Err(error) => Err(error),
+        }
+    } else {
+        let one = fetched
+            .first()
+            .ok_or_else(|| Failure::new("No footage came through."))?;
+        media::encode_proxy(
+            &one.read,
+            &partial,
+            one.found.duration_ms,
+            Some(Arc::clone(stop)),
+        )
+        .await
+    };
     if made.is_ok() {
-        std::fs::rename(&partial, &proxy).map_err(|error| error.to_string())?;
+        std::fs::rename(&partial, &proxy).map_err(|error| Failure::new(error.to_string()))?;
     }
     let _ = std::fs::remove_file(&partial);
-    made?;
+    made.map_err(Failure::new)?;
     stopped(stop)?;
     let duration = media::streams(&proxy)
         .await
-        .map_or(found.duration_ms, |made| made.duration_ms);
-    imports.stage(&id, "Transcribing", 80);
-    let target = dir.join("transcript").join("whole").join("transcript.json");
-    let heard = if found.audio {
-        speech::transcribe(app, &proxy, &target, duration, None)
-            .await?
-            .words
+        .map_or(total, |made| made.duration_ms);
+    // Its words, recording by recording on the joined clock.
+    let mut words: Vec<Value> = Vec::new();
+    let mut rough = false;
+    if !no_speech {
+        say(app, id, "Transcribing", 75);
+        let heard_from: Vec<(PathBuf, f64, f64, String)> = if joined {
+            parts
+                .iter()
+                .zip(pieces.iter())
+                .enumerate()
+                .map(|(at, (part, piece))| {
+                    (
+                        piece.clone(),
+                        part.get("startMs").and_then(Value::as_f64).unwrap_or(0.0),
+                        part.get("durationMs")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                        format!("part-{:02}", at + 1),
+                    )
+                })
+                .collect()
+        } else {
+            vec![(proxy.clone(), 0.0, duration, "whole".to_owned())]
+        };
+        let count = heard_from.len();
+        for (step, (file, offset, length, key)) in heard_from.into_iter().enumerate() {
+            stopped(stop)?;
+            if count > 1 {
+                say(
+                    app,
+                    id,
+                    &format!("Transcribing · {} of {count}", step + 1),
+                    75 + u32::try_from(step * 20 / count).unwrap_or(20),
+                );
+            }
+            let target = dir.join("transcript").join(&key).join("transcript.json");
+            let heard = speech::transcribe(app, &file, &target, length, None)
+                .await
+                .map_err(Failure::new)?;
+            if heard.words.is_empty()
+                || crate::transcribe::Transcript::read(&target)
+                    .is_some_and(|kept| kept.model == speech::MODEL)
+            {
+                rough = true;
+            }
+            for word in &heard.words {
+                words.push(json!({
+                    "id": format!("w{:05}", words.len()),
+                    "text": word.text,
+                    "startMs": (offset + word.start * 1000.0).round(),
+                    "endMs": (offset + word.end * 1000.0).round(),
+                    "speaker": word.speaker,
+                }));
+            }
+        }
+        stopped(stop)?;
+        if words.is_empty() {
+            return pause(app, dir, id, script, "Speech to text heard no words in this footage. Open it without a transcript to cut it by time, or cancel.", "no_words");
+        }
+    }
+    let original_path = if joined {
+        proxy.to_string_lossy().into_owned()
     } else {
-        Vec::new()
-    };
-    stopped(stop)?;
-    let words: Vec<Value> = heard
-        .iter()
-        .enumerate()
-        .map(|(at, word)| {
-            json!({
-                "id": format!("w{at:05}"),
-                "text": word.text,
-                "startMs": (word.start * 1000.0).round(),
-                "endMs": (word.end * 1000.0).round(),
-                "speaker": word.speaker,
+        fetched
+            .first()
+            .map(|one| {
+                if one.read.is_file() {
+                    one.read.to_string_lossy().into_owned()
+                } else {
+                    proxy.to_string_lossy().into_owned()
+                }
             })
-        })
-        .collect();
-    let rough = heard.is_empty()
-        || crate::transcribe::Transcript::read(&target)
-            .is_some_and(|kept| kept.model == speech::MODEL);
-    let original_path = original.here.as_ref().map_or_else(
-        || proxy.to_string_lossy().into_owned(),
-        |here| here.to_string_lossy().into_owned(),
-    );
+            .unwrap_or_default()
+    };
+    let title = store::text(&script, "title").to_owned();
+    let missing = script.get("missing").cloned();
+    let count = words.len();
     app.writer
         .update(
             dir,
             |script| {
                 let fields = store::object(script);
+                fields.insert("title".to_owned(), json!(title));
                 fields.insert("status".to_owned(), json!("ready"));
                 fields.remove("stage");
                 fields.insert("progress".to_owned(), json!(100));
@@ -452,23 +2105,118 @@ async fn run(
                     "clips".to_owned(),
                     json!([{"id": crate::transcribe::uuid(), "startMs": 0, "endMs": duration}]),
                 );
+                if joined {
+                    fields.insert("parts".to_owned(), json!(parts));
+                }
+                if let Some(missing) =
+                    missing.filter(|one| one.as_array().is_some_and(|all| !all.is_empty()))
+                {
+                    fields.insert("missing".to_owned(), missing);
+                } else {
+                    fields.remove("missing");
+                }
                 if rough {
                     fields.insert("rough".to_owned(), json!(true));
                 }
             },
             false,
         )
-        .map_err(|error| error.message)?;
-    imports.stage(&id, "Ready", 100);
+        .map_err(|error| Failure::new(error.message))?;
+    say(app, id, "Ready", 100);
     diag::info(
         "writer",
         &format!(
-            "{}: imported ({} words)",
-            super::cloud::named(&id, ""),
-            heard.len()
+            "{}: imported ({count} words{})",
+            super::cloud::named(id, &title),
+            if joined {
+                format!(", {} recordings joined", parts.len())
+            } else {
+                String::new()
+            }
         ),
     );
-    // The preview goes to the cloud beside the rounds.
-    super::cloud::send_now(app, &super::data_of(app), &id, "proxy.mp4");
-    Ok(())
+    // The preview goes to the cloud beside the rounds; joined pieces aren't needed once it's whole.
+    if joined {
+        let _ = std::fs::remove_dir_all(dir.join("pieces"));
+    }
+    super::cloud::send_now(app, &super::data_of(app), id, "proxy.mp4");
+    Ok(Outcome::Ready)
+}
+
+/// Saves what the import learned so far (a title, the recordings missing).
+fn save(app: &App, dir: &Path, script: &Value) -> Result<(), Failure> {
+    let title = store::text(script, "title").to_owned();
+    app.writer
+        .update(
+            dir,
+            |kept| {
+                store::object(kept).insert("title".to_owned(), json!(title));
+            },
+            true,
+        )
+        .map(|_| ())
+        .map_err(|error| Failure::new(error.message))
+}
+
+/// Saves a question and ends the import without failing it.
+fn pause(
+    app: &App,
+    dir: &Path,
+    id: &str,
+    script: Value,
+    summary: &str,
+    reason: &str,
+) -> Result<Outcome, Failure> {
+    let title = store::text(&script, "title").to_owned();
+    app.writer
+        .update(
+            dir,
+            |kept| {
+                let fields = store::object(kept);
+                fields.insert("title".to_owned(), json!(title));
+                fields.insert("status".to_owned(), json!("needs_choice"));
+                fields.insert("stage".to_owned(), json!("waiting"));
+                fields.insert("error".to_owned(), Value::Null);
+                fields.insert(
+                    "decision".to_owned(),
+                    json!({"kind": "no_speech", "summary": summary, "reason": reason}),
+                );
+            },
+            true,
+        )
+        .map_err(|error| Failure::new(error.message))?;
+    say(app, id, "Waiting for your choice.", 100);
+    Ok(Outcome::Paused)
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compilations_lines_keep_each_source_once() {
+        let given = vec![
+            "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp?usp=sharing".to_owned(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp".to_owned(),
+            "https://youtu.be/dQw4w9WgXcQ".to_owned(),
+        ];
+        let lines = lines_for(&given, false).unwrap();
+        assert_eq!(lines.urls.len(), 2, "{lines:?}");
+        assert_eq!(lines.dropped.len(), 2);
+        assert!(lines_for(&["https://example.com/v".to_owned()], false)
+            .unwrap_err()
+            .starts_with("Unsupported compilation source"));
+    }
+
+    #[test]
+    fn its_place_in_line_is_said() {
+        assert_eq!(ordinal(1), "1st");
+        assert_eq!(ordinal(2), "2nd");
+        assert_eq!(ordinal(3), "3rd");
+        assert_eq!(ordinal(11), "11th");
+        assert_eq!(ordinal(22), "22nd");
+        assert!(queued_line(2).contains("2nd in line"));
+    }
 }

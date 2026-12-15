@@ -1,6 +1,10 @@
 //! Where a script's footage comes from (youtube.ts, the part Script mode's core needs): a YouTube link's video id, its
 //! title, and the video itself downloaded by yt-dlp (`youtube_auth::ytdlp`: `EDIT_YTDLP`, Edit's own in `<home>/bin`,
 //! else one on PATH). A download goes beside its place and is moved in whole, so half a video is never taken for one.
+//!
+//! A source is one source however its link is written (#201, `canonical`/`dedupe`): a YouTube video by its id, a Drive
+//! file or folder by its id (`?usp=sharing` and the like left off), a Doc or Trello card by theirs, any other link
+//! without its fragment, `www.` or trailing slash. Two starts in one long video (`t=`) stay two cases.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +43,109 @@ pub fn video_id(url: &str) -> Option<String> {
             .chars()
             .all(|char| char.is_ascii_alphanumeric() || char == '-' || char == '_'))
     .then_some(id)
+}
+
+/// A start hint a YouTube link carries (`t=63`, `t=1m3s`, `start=63`), in seconds.
+fn start_hint(url: &str) -> Option<u64> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let given = parsed
+        .query_pairs()
+        .find(|(name, _)| name == "t" || name == "start")
+        .map(|(_, value)| value.into_owned())?;
+    if let Ok(seconds) = given.trim_end_matches('s').parse::<u64>() {
+        return Some(seconds);
+    }
+    let (mut total, mut number) = (0_u64, String::new());
+    for char in given.chars() {
+        match char {
+            '0'..='9' => number.push(char),
+            'h' | 'm' | 's' => {
+                let unit = match char {
+                    'h' => 3600,
+                    'm' => 60,
+                    _ => 1,
+                };
+                total += number.parse::<u64>().ok()? * unit;
+                number.clear();
+            }
+            _ => return None,
+        }
+    }
+    number.is_empty().then_some(total)
+}
+
+/// What a source link is, however it's written (#201): a YouTube video by its id (`youtu.be/X`,
+/// `watch?v=X&t=10`, `shorts/X`), a Drive file or folder by its id (`?usp=sharing`, `/view`, a trailing slash
+/// left off), a Doc and a Trello card by theirs, and any other link without its fragment, `www.` or trailing slash.
+pub fn canonical(url: &str) -> String {
+    let url = url.trim();
+    if let Some(id) = video_id(url) {
+        return format!("youtube:{id}");
+    }
+    if let Some((folder, id)) = super::trello::drive_link(url) {
+        return format!("drive-{}:{id}", if folder { "folder" } else { "file" });
+    }
+    if let Some(id) = crate::drive_import::file_id(url) {
+        return format!("drive-file:{id}");
+    }
+    if super::trello::is_doc(url) {
+        if let Some(id) = super::preview::doc_id(url) {
+            return format!("doc:{id}");
+        }
+    }
+    if let Some(id) = super::trello::card_id(url) {
+        return format!("trello:{id}");
+    }
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return url.trim_end_matches('/').to_owned();
+    };
+    parsed.set_fragment(None);
+    let host = parsed.host_str().unwrap_or("").to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_owned();
+    let path = parsed.path().trim_end_matches('/').to_owned();
+    match parsed.query().filter(|query| !query.is_empty()) {
+        Some(query) => format!("{host}{path}?{query}"),
+        None => format!("{host}{path}"),
+    }
+}
+
+/// Two links to one source: the same canonical source, unless both are one YouTube video started at two different
+/// places (`t=`): two cases cut from one long video stay two.
+pub fn same_source(a: &str, b: &str) -> bool {
+    if canonical(a) != canonical(b) {
+        return false;
+    }
+    !matches!((start_hint(a), start_hint(b)), (Some(one), Some(other)) if one != other)
+}
+
+/// A link left out as the same source as one kept before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    pub url: String,
+    pub kept: String,
+}
+
+impl Dropped {
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({"url": self.url, "sameAs": self.kept})
+    }
+}
+
+/// `items` with each source kept once (the first of each), and the links left out.
+pub fn dedupe<T>(items: Vec<T>, url_of: impl Fn(&T) -> &str) -> (Vec<T>, Vec<Dropped>) {
+    let mut kept: Vec<T> = Vec::with_capacity(items.len());
+    let mut dropped = Vec::new();
+    for item in items {
+        let url = url_of(&item);
+        match kept.iter().find(|one| same_source(url_of(one), url)) {
+            Some(first) => dropped.push(Dropped {
+                url: url.to_owned(),
+                kept: url_of(first).to_owned(),
+            }),
+            None => kept.push(item),
+        }
+    }
+    (kept, dropped)
 }
 
 fn binary(app: &App) -> Result<PathBuf, String> {
@@ -174,6 +281,7 @@ pub async fn fetch_video(
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -189,5 +297,60 @@ mod tests {
         }
         assert_eq!(video_id("https://example.com/watch?v=dQw4w9WgXcQ"), None);
         assert_eq!(video_id("https://youtube.com/watch?v=short"), None);
+    }
+
+    #[test]
+    fn one_source_however_its_link_is_written() {
+        let video = canonical("https://youtu.be/dQw4w9WgXcQ");
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10",
+            "https://m.youtube.com/shorts/dQw4w9WgXcQ",
+            "http://youtube.com/watch?feature=share&v=dQw4w9WgXcQ",
+        ] {
+            assert_eq!(canonical(url), video, "{url}");
+        }
+        let folder =
+            canonical("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp?usp=sharing");
+        for url in [
+            "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp",
+            "https://drive.google.com/drive/u/0/folders/1AbCdEfGhIjKlMnOp?usp=drive_link",
+        ] {
+            assert_eq!(canonical(url), folder, "{url}");
+        }
+        let file = canonical("https://drive.google.com/file/d/1ZyXwVuTsRqPoNmLk/view?usp=sharing");
+        assert_eq!(
+            canonical("https://drive.google.com/open?id=1ZyXwVuTsRqPoNmLk"),
+            file
+        );
+        assert_eq!(
+            canonical("https://drive.google.com/file/d/1ZyXwVuTsRqPoNmLk"),
+            file
+        );
+        assert_ne!(file, folder);
+        assert_eq!(
+            canonical("https://www.example.com/case/#top"),
+            canonical("https://example.com/case")
+        );
+    }
+
+    #[test]
+    fn duplicates_are_dropped_and_said() {
+        let given = vec![
+            "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp?usp=sharing",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp",
+            "https://youtu.be/dQw4w9WgXcQ",
+            // Two cases cut from one long video, each at its own start, stay two.
+            "https://youtu.be/aaaaaaaaaaa?t=60",
+            "https://youtu.be/aaaaaaaaaaa?t=1h2m",
+        ];
+        let (kept, dropped) = dedupe(given, |one| one);
+        assert_eq!(kept.len(), 4, "{kept:?}");
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(
+            dropped[0].kept,
+            "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp?usp=sharing"
+        );
+        assert_eq!(dropped[1].url, "https://youtu.be/dQw4w9WgXcQ");
     }
 }

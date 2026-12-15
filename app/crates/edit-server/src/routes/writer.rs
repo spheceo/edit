@@ -14,7 +14,15 @@
 //!   POST   /api/writer/scripts/{id}/proposals · reset · GET chat · DELETE chat
 //!   GET    /api/writer/scripts/{id}/build · POST build/stop · POST restore (POST build: writer_agent.rs)
 //!   GET    /api/writer/scripts/{id}/proxy · edit · docs · docs/comments · docs/{doc}/comments · POST docs
-//!   POST   /api/writer/scripts/youtube                 a script from a YouTube video
+//!   POST   /api/writer/scripts/youtube · drive · compilation   a script from a video, a Drive file or folder, or
+//!          several videos (three import at once; more wait their turn: `{…, stage: "queued", queued: true}`)
+//!   POST   /api/writer/scripts/{id}/resume · complete-transcription · speakers/retry · reuses · upload
+//!   POST   /api/writer/scripts/{id}/stop                whatever runs on it stopped, the script kept: `{stopped}`
+//!   GET    /api/writer/scripts/{id}/research · POST research · GET audit
+//!   POST   /api/writer/scripts/{id}/share · share/cancel · GET review · DELETE review · POST review/compress
+//!   PUT    /api/writer/scripts/{id}/review/approval · POST review/notes · DELETE review/notes/{note}
+//!   POST   /api/writer/scripts/{id}/review/notes/{note}/replies · review/notes/{note}/check
+//!   POST   /api/writer/videos/check · window-sources
 //!   GET    /api/writer/progress · claude · trello/{list} · POST trello/card · move · remember
 //!   POST   /api/scripts/preview                        {url}: a Doc's (or card's) script as it would import
 
@@ -22,10 +30,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
@@ -37,6 +45,54 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/api/writer/scripts", get(list))
         .route("/api/writer/scripts/youtube", post(from_youtube))
+        .route("/api/writer/scripts/drive", post(from_drive))
+        .route("/api/writer/scripts/compilation", post(from_compilation))
+        .route("/api/writer/scripts/{id}/resume", post(resume))
+        .route(
+            "/api/writer/scripts/{id}/complete-transcription",
+            post(complete_transcription),
+        )
+        .route(
+            "/api/writer/scripts/{id}/speakers/retry",
+            post(speakers_retry),
+        )
+        .route("/api/writer/scripts/{id}/stop", post(stop))
+        .route("/api/writer/scripts/{id}/reuses", post(reuses))
+        .route("/api/writer/scripts/{id}/upload", post(upload))
+        .route(
+            "/api/writer/scripts/{id}/research",
+            get(research).post(research_again),
+        )
+        .route("/api/writer/scripts/{id}/audit", get(audit))
+        .route("/api/writer/scripts/{id}/share", post(share))
+        .route("/api/writer/scripts/{id}/share/cancel", post(share_cancel))
+        .route(
+            "/api/writer/scripts/{id}/review",
+            get(review).delete(review_remove),
+        )
+        .route(
+            "/api/writer/scripts/{id}/review/compress",
+            post(review_compress),
+        )
+        .route(
+            "/api/writer/scripts/{id}/review/approval",
+            put(review_approval),
+        )
+        .route("/api/writer/scripts/{id}/review/notes", post(review_note))
+        .route(
+            "/api/writer/scripts/{id}/review/notes/{note}",
+            delete(review_note_delete),
+        )
+        .route(
+            "/api/writer/scripts/{id}/review/notes/{note}/replies",
+            post(review_reply),
+        )
+        .route(
+            "/api/writer/scripts/{id}/review/notes/{note}/check",
+            post(review_check),
+        )
+        .route("/api/writer/videos/check", post(videos_check))
+        .route("/api/writer/window-sources", post(window_sources))
         .route("/api/writer/scripts/{id}", get(read).delete(remove))
         .route("/api/writer/scripts/{id}/prepare", post(prepare))
         .route("/api/writer/scripts/{id}/open", post(open))
@@ -222,8 +278,11 @@ async fn remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Re
     if let Err(response) = checked {
         return *response;
     }
-    // Whatever runs on it, its import or Claude, is stopped first: deleting is how a script no one wants stops.
-    app.writer.imports_stop(&id);
+    // Whatever runs on it, its import (running or in line) or Claude, is stopped first, its row crossed off.
+    if app.writer.imports_stop(&id) || app.jobs.get(&writer::imports::key_of(&id)).is_some() {
+        app.jobs.cancelled(&writer::imports::key_of(&id));
+        app.jobs.end(&writer::imports::key_of(&id));
+    }
     if !app
         .writer
         .jobs
@@ -805,9 +864,7 @@ async fn doc_comments(
 async fn progress(State(app): State<Arc<App>>) -> Response {
     reply(
         run(&app, |app, data| {
-            Ok(json!(app
-                .writer
-                .progress()
+            Ok(json!(writer::imports::progress(app)
                 .into_iter()
                 .filter(|one| app.writer.sees(app, data, store::text(one, "id")))
                 .collect::<Vec<_>>()))
@@ -952,4 +1009,446 @@ async fn preview(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) 
         Ok(parsed) => ok(writer::preview::summary(&parsed)),
         Err(message) => said(message),
     }
+}
+
+/// A script made by an import route, as the page reads it.
+async fn made(app: &Arc<App>, done: ApiResult<Value>) -> Response {
+    match done {
+        Ok(script) => {
+            let app = Arc::clone(app);
+            reply(
+                run(&app, move |app, data| {
+                    Ok(app.writer.detail(app, data, script))
+                })
+                .await,
+            )
+        }
+        Err(error) => refused(error),
+    }
+}
+
+/// A script from a Drive file, or a folder of recordings joined in name order.
+async fn from_drive(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let done = writer::imports::from_drive(&app, &body).await;
+    made(&app, done).await
+}
+
+/// A compilation (or one Courtroom case across videos): each source once, the duplicates dropped said (#201).
+async fn from_compilation(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let done = writer::imports::from_compilation(&app, &body).await;
+    made(&app, done).await
+}
+
+/// Answers a paused import, or retries one that failed or was stopped.
+async fn resume(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let checked = {
+        let id = id.clone();
+        run(&app, move |app, data| app.writer.check_for(app, data, &id)).await
+    };
+    if let Err(response) = checked {
+        return *response;
+    }
+    let done = writer::imports::resume(&app, &id, &body).await;
+    made(&app, done).await
+}
+
+/// A job on one script the person may see, started on the async workers (it spawns its work).
+async fn job_on(
+    app: Arc<App>,
+    id: String,
+    start: impl FnOnce(&Arc<App>, &str) -> Result<Value, String>,
+) -> Response {
+    let checked = {
+        let id = id.clone();
+        run(&app, move |app, data| app.writer.check_for(app, data, &id)).await
+    };
+    if let Err(response) = checked {
+        return *response;
+    }
+    start(&app, &id).map_or_else(said, ok)
+}
+
+async fn complete_transcription(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    job_on(app, id, writer::work::complete).await
+}
+
+async fn speakers_retry(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    job_on(app, id, writer::work::retry_speakers).await
+}
+
+/// A compilation's reused cases' videos, brought in for its opening's intro clips (all not yet in, by default).
+async fn reuses(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let urls: Vec<String> = body
+        .get("urls")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let read = {
+        let id = id.clone();
+        run(&app, move |app, data| app.writer.read_for(app, data, &id)).await
+    };
+    if let Err(response) = read {
+        return *response;
+    }
+    writer::work::reuses(&app, &id, urls).map_or_else(said, ok)
+}
+
+/// Stops whatever runs on the script (its import, running or in line, and Claude) without deleting it (#202).
+async fn stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    on_script(app, id, |app, data, id| {
+        writer::imports::stop(app, data, id, "stopped from the script")
+    })
+    .await
+}
+
+/// A file attached to a message in the script's chat, streamed here until the message adds it to the footage.
+async fn upload(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    RawQuery(query): RawQuery,
+    request: Request,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let name = crate::http::host::query_param(&query, "name").unwrap_or_default();
+    let size = crate::http::host::query_param(&query, "size");
+    let prepared = {
+        let id = id.clone();
+        run(&app, move |app, data| {
+            let script = app.writer.read_for(app, data, &id)?;
+            if store::truthy(script.get("commentary")) {
+                return Err(bad(
+                    "A commentary takes its videos as sources: add them under Sources.",
+                ));
+            }
+            let size = match size {
+                Some(size)
+                    if !size.is_empty() && size.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    Some(
+                        size.parse::<u64>()
+                            .map_err(|_| bad("That upload's size isn't a number."))?,
+                    )
+                }
+                Some(_) => return Err(bad("That upload's size isn't a number.")),
+                None => None,
+            };
+            let dir = store::script_dir(data, &id)?;
+            let (upload, name, folder) =
+                writer::work::prepare_upload(&dir, &name, size).map_err(bad)?;
+            Ok((upload, name, folder, size))
+        })
+        .await
+    };
+    let (upload, name, folder, size) = match prepared {
+        Ok(prepared) => prepared,
+        Err(response) => return *response,
+    };
+    let partial = folder.join(format!("{name}.uploading"));
+    let pieces = {
+        use futures_util::StreamExt;
+        request
+            .into_body()
+            .into_data_stream()
+            .map(|piece| piece.map_err(|error| error.to_string()))
+    };
+    if let Err(error) = crate::uploads::stream_to_file(pieces, &partial, size, u64::MAX).await {
+        let _ = std::fs::remove_dir_all(&folder);
+        return said(format!("{name} didn't come through: {error}"));
+    }
+    if let Err(error) = std::fs::rename(&partial, folder.join(&name)) {
+        let _ = std::fs::remove_dir_all(&folder);
+        return said(error.to_string());
+    }
+    match writer::work::check_upload(&folder, &name).await {
+        Ok(()) => ok(json!({"upload": upload, "name": name})),
+        Err(message) => said(message),
+    }
+}
+
+/// The case's research as the page shows it (`null`: none yet).
+async fn research(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    on_script(app, id, |_, data, id| {
+        Ok(writer::research::shown(&store::script_dir(data, id)?))
+    })
+    .await
+}
+
+/// Looks for the case's news again.
+async fn research_again(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    writer::research::again(&app, &data, &id)
+        .await
+        .map_or_else(said, ok)
+}
+
+/// What a reviewer would flag on the script as it is, and the Letter pages its Doc runs: shown before sharing.
+async fn audit(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    reply(
+        run(&app, move |app, data| {
+            let script = app.writer.read_for(app, data, &id)?;
+            Ok(json!({
+                "measures": null,
+                "pages": writer::audit::page_count(&script),
+                "flags": writer::audit::audit(&script),
+            }))
+        })
+        .await,
+    )
+}
+
+/// Shares the script for review: it runs on its own; refused at once says so, else the script says it's sharing.
+async fn share(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    let done = match writer::reviews::start_share(&app, &data, &id) {
+        Ok(done) => done,
+        Err(message) => return said(message),
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_millis(300), done).await;
+    let script = match first {
+        Ok(Ok(Ok(script))) => script,
+        Ok(Ok(Err(stopped))) => return said(stopped.message()),
+        _ => {
+            let id = id.clone();
+            match run(&app, move |app, data| app.writer.read_for(app, data, &id)).await {
+                Ok(script) => script,
+                Err(response) => return *response,
+            }
+        }
+    };
+    reply(
+        run(&app, move |app, data| {
+            Ok(app.writer.detail(app, data, script))
+        })
+        .await,
+    )
+}
+
+async fn share_cancel(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    ok(json!({"cancelled": app.writer.reviews.cancel(&id)}))
+}
+
+/// A script's review as the page shows it: its notes, its blocks as shared, its approval.
+async fn review(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    writer::reviews::review_state(&app, &data, &id)
+        .await
+        .map_or_else(said, ok)
+}
+
+/// Deletes the script's review link for good: reviewers lose the page and their notes.
+async fn review_remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    match writer::reviews::remove_link(&app, &data, &id).await {
+        Ok(script) => ok(app.writer.detail(&app, &data, script)),
+        Err(message) => said(message),
+    }
+}
+
+/// Makes the script as it is now the review's only version, v1, on the same link.
+async fn review_compress(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    match writer::reviews::compress(&app, &data, &id).await {
+        Ok(script) => ok(app.writer.detail(&app, &data, script)),
+        Err(message) => said(message),
+    }
+}
+
+/// `{approve}`: approves the latest shared version (`false` takes it back); the review as it stands after.
+async fn review_approval(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    let done = if body.get("approve") == Some(&json!(false)) {
+        writer::reviews::unapprove(&app, &data, &id).await
+    } else {
+        writer::reviews::approve(&app, &data, &id).await.map(|_| ())
+    };
+    if let Err(message) = done {
+        return said(message);
+    }
+    writer::reviews::review_state(&app, &data, &id)
+        .await
+        .map_or_else(said, ok)
+}
+
+/// A note left from Edit on the review page, as a reviewer leaves one.
+async fn review_note(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    let details = body.get("details").cloned().unwrap_or_else(|| json!({}));
+    writer::reviews::add_note(&app, &data, &id, &field_text(&body, "text"), &details)
+        .await
+        .map_or_else(said, |()| ok(json!({"ok": true})))
+}
+
+async fn review_note_delete(
+    State(app): State<Arc<App>>,
+    UrlPath((id, note)): UrlPath<(String, String)>,
+) -> Response {
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    writer::reviews::delete_note(&app, &data, &note)
+        .await
+        .map_or_else(said, |()| ok(json!({"ok": true})))
+}
+
+async fn review_reply(
+    State(app): State<Arc<App>>,
+    UrlPath((id, note)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    writer::reviews::reply(&app, &data, &note, &field_text(&body, "text"))
+        .await
+        .map_or_else(said, |()| ok(json!({"ok": true})))
+}
+
+/// `{verdict: "confirmed" | "notFixed", text?}`: a person's word on a fix.
+async fn review_check(
+    State(app): State<Arc<App>>,
+    UrlPath((id, note)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let data = writer::data_of(&app);
+    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+        return refused(error);
+    }
+    writer::reviews::check(
+        &app,
+        &data,
+        &note,
+        &field_text(&body, "verdict"),
+        body.get("text").and_then(Value::as_str),
+    )
+    .await
+    .map_or_else(said, |()| ok(json!({"ok": true})))
+}
+
+/// `{lines}`: each video checked before anything downloads (what it is, or why it can't be imported).
+async fn videos_check(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let lines: Vec<String> = body
+        .get("lines")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    writer::imports::check_videos(&app, &lines)
+        .await
+        .map_or_else(said, |checks| ok(json!(checks)))
+}
+
+/// `{srcs}`: what Edit.app's window player reads the page's recordings from (only scripts this person may see).
+async fn window_sources(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    let body = match given(&headers, &bytes) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let srcs: Vec<String> = body
+        .get("srcs")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(|one| one.as_str().map(str::to_owned))
+                .take(200)
+                .collect()
+        })
+        .unwrap_or_default();
+    let data = writer::data_of(&app);
+    let found = writer::window::sources(&app, &srcs, |id| app.writer.sees(&app, &data, id)).await;
+    ok(found)
 }

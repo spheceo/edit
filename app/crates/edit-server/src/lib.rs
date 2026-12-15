@@ -407,6 +407,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(ideas::resumers(&app));
             resumers.extend(thumbnails::resumers(&app));
             resumers.extend(script_import::resumers(&app));
+            resumers.extend(writer::imports::resumers(&app));
             cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }

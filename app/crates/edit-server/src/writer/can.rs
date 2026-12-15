@@ -152,6 +152,14 @@ pub fn first_single_kind(given: Option<&HashSet<String>>) -> Result<&'static str
         .ok_or_else(|| refusal(INTERROGATION))
 }
 
+/// The format a new compilation starts as: the first this person may write.
+pub fn first_compilation_kind(given: Option<&HashSet<String>>) -> Result<&'static str, String> {
+    compilation_kinds(given)
+        .first()
+        .copied()
+        .ok_or_else(|| refusal(INTERROGATION_COMPILATION))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

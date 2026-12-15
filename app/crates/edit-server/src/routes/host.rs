@@ -6,7 +6,7 @@
 //!   GET  /api/host/status        what `edit status` shows (Slice 1's honest defaults for what isn't here yet)
 //!   GET  /api/host/projects      {projects: [{id, short, name, channel, cloud, here, locked_by, modified_ms, script_source}]}
 //!   GET  /api/host/jobs          {jobs: [job + short]}
-//!   POST /api/host/jobs/cancel   {key} → {cancelled, ended}
+//!   POST /api/host/jobs/cancel   {key} → {cancelled, ended, kept?}: the work stopped, not only its row crossed off
 
 use std::sync::Arc;
 
@@ -47,6 +47,24 @@ fn busy(app: &App) -> Vec<String> {
             .into_iter()
             .map(|id| format!("agent:{id}")),
     );
+    // Writer scripts importing or written by Claude here: `edit jobs cancel script:<id>` stops either.
+    let mut scripts: Vec<String> = app
+        .writer
+        .progress()
+        .iter()
+        .filter(|one| one.get("queued") != Some(&json!(true)))
+        .filter_map(|one| one.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    scripts.extend(
+        app.writer
+            .jobs
+            .running_list()
+            .into_iter()
+            .map(|(id, _, _)| id),
+    );
+    scripts.sort();
+    scripts.dedup();
+    out.extend(scripts.into_iter().map(|id| format!("script:{id}")));
     out
 }
 
@@ -276,34 +294,164 @@ async fn jobs(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(Json(json!({ "jobs": rows })).into_response())
 }
 
+/// The Writer script a key names, when it's one this computer has: `script:<id>` (its import's row, or Claude's work
+/// on it) or `script-import:<id>`.
+fn script_of(app: &App, key: &str) -> Option<String> {
+    let id = key
+        .strip_prefix("script:")
+        .or_else(|| key.strip_prefix("script-import:"))?;
+    // `script:<id>:exact` and the like are other work on the script, ended as their own rows.
+    if id.contains(':') {
+        return None;
+    }
+    let data = crate::writer::data_of(app);
+    crate::writer::store::script_dir(&data, id)
+        .ok()
+        .filter(|dir| dir.join("script.json").is_file())
+        .map(|_| id.to_owned())
+}
+
+/// Stops the work `key` names and crosses its row off (host.ts `POST /api/host/jobs/cancel`). A Writer script's
+/// import (running or in line) and Claude's work on it end at once and the script is marked stopped, so it neither
+/// finishes into a build nor comes back after a restart (#202); an export, an agent's turn (`turn:` or `agent:<project>`)
+/// and a share stop as their own Stop stops them; work listed beside the table is stopped by what lists it.
 async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
     let body = Body::read(request).await?;
     let key = match body.value("key")? {
         Some(Value::String(key)) if !key.is_empty() => key,
         _ => return Err(bad("key: one of those edit jobs lists")),
     };
-    blocking(move || {
-        let Some(job) = app.jobs.get(&key) else {
-            if app.jobs.crossed_off_recently(&key) {
-                return Ok(Json(json!({ "cancelled": key, "ended": true })).into_response());
-            }
-            return Err(bad(format!("no job {key} (edit jobs lists them)")));
-        };
-        // An ended row cancelled again says so plainly; nothing is stopped twice.
-        if !job.live() {
-            return Ok(Json(json!({ "cancelled": job.key, "ended": true })).into_response());
+    if let Some(id) = script_of(&app, &key) {
+        let worker = Arc::clone(&app);
+        let (asked, script) = (key.clone(), id.clone());
+        let stopped = blocking(move || {
+            let data = crate::writer::data_of(&worker);
+            crate::writer::imports::stop(&worker, &data, &script, "cancelled from the edit command")
+        })
+        .await??;
+        let ran = stopped.get("import") == Some(&json!(true))
+            || stopped.get("claude") == Some(&json!(true));
+        app.jobs.note_person_cancel(&asked);
+        if !ran && app.jobs.get(&asked).is_none() {
+            return Ok(Json(json!({ "cancelled": asked, "ended": true })).into_response());
         }
-        if job.kind == "export" {
+        crate::diag::info(
+            "jobs",
+            &format!("{asked} cancelled from the edit command: the script is stopped"),
+        );
+        let mut kept = Vec::new();
+        if stopped.get("import") == Some(&json!(true)) {
+            kept.push("its import stopped; Retry on the script starts it again");
+        }
+        if stopped.get("claude") == Some(&json!(true)) {
+            kept.push("Claude stopped on it; what it saved is kept");
+        }
+        return Ok(
+            Json(json!({ "cancelled": asked, "ended": false, "kept": kept.join("; ") }))
+                .into_response(),
+        );
+    }
+    // An agent's work on a project, as `/api/health` names it: the chat's Stop.
+    if let Some(project) = key.strip_prefix("agent:") {
+        if !app.agent.running(project) && app.jobs.get(&key).is_none() {
+            return Err(bad(format!("no job {key} (edit jobs lists them)")));
+        }
+        let dropped = crate::agent::stop(&app, project, true, false).await;
+        app.jobs.note_person_cancel(&key);
+        crate::diag::info(
+            "jobs",
+            &format!("{key} cancelled from the edit command: its turn stopped"),
+        );
+        return Ok(Json(dropped_answer(&key, dropped)).into_response());
+    }
+    let worker = Arc::clone(&app);
+    let asked = key.clone();
+    let found = blocking(move || worker.jobs.get(&asked)).await?;
+    let Some(job) = found else {
+        if app.jobs.crossed_off_recently(&key) {
+            return Ok(Json(json!({ "cancelled": key, "ended": true })).into_response());
+        }
+        // Work listed beside the table: stopped by the module that lists it.
+        if let Some(done) = app.jobs.cancel_shown(&key) {
+            app.jobs.note_person_cancel(&key);
+            crate::diag::info("jobs", &format!("{key} cancelled from the edit command"));
+            let mut answer =
+                serde_json::to_value(&done).unwrap_or_else(|_| json!({ "cancelled": key }));
+            if let Some(fields) = answer.as_object_mut() {
+                fields.insert("ended".to_owned(), json!(false));
+            }
+            return Ok(Json(answer).into_response());
+        }
+        return Err(bad(format!("no job {key} (edit jobs lists them)")));
+    };
+    // An ended row cancelled again says so plainly; nothing is stopped twice.
+    if !job.live() {
+        return Ok(Json(json!({ "cancelled": job.key, "ended": true })).into_response());
+    }
+    match job.kind.as_str() {
+        "export" => {
             app.exports.cancel(&job.project);
         }
+        // A turn is stopped as the chat's Stop stops it, its queued messages with it.
+        "turn" => {
+            let chat = job
+                .args
+                .get("chat")
+                .and_then(Value::as_str)
+                .filter(|chat| !chat.is_empty())
+                .unwrap_or(&job.project)
+                .to_owned();
+            let dropped = crate::agent::stop(&app, &chat, true, false).await;
+            app.jobs.cancelled(&job.key);
+            app.jobs.end(&job.key);
+            app.jobs.note_person_cancel(&job.key);
+            crate::diag::info(
+                "jobs",
+                &format!(
+                    "{} cancelled from the edit command: its turn stopped",
+                    job.key
+                ),
+            );
+            return Ok(Json(dropped_answer(&job.key, dropped)).into_response());
+        }
+        "share" => {
+            crate::reviews::cancel_share(&app, &job.project);
+        }
+        _ => {}
+    }
+    blocking(move || {
         // A wait on it (`edit wait <key>`) says it was cancelled, not that it ended well.
         app.jobs.cancelled(&job.key);
+        app.jobs.note_person_cancel(&job.key);
+        let done = app.jobs.cancel_shown(&job.key);
         app.jobs.end(&job.key);
         crate::diag::info(
             "jobs",
             &format!("{} cancelled from the edit command", job.key),
         );
-        Ok(Json(json!({ "cancelled": job.key, "ended": false })).into_response())
+        let mut answer = done
+            .and_then(|done| serde_json::to_value(done).ok())
+            .unwrap_or_else(|| json!({ "cancelled": job.key }));
+        if let Some(fields) = answer.as_object_mut() {
+            fields.insert("ended".to_owned(), json!(false));
+        }
+        Ok(Json(answer).into_response())
     })
     .await?
+}
+
+fn dropped_answer(key: &str, dropped: usize) -> Value {
+    let mut answer = json!({ "cancelled": key, "ended": false });
+    if dropped > 0 {
+        if let Some(fields) = answer.as_object_mut() {
+            fields.insert(
+                "kept".to_owned(),
+                json!(format!(
+                    "{dropped} queued message{} dropped with it",
+                    if dropped == 1 { "" } else { "s" }
+                )),
+            );
+        }
+    }
+    answer
 }

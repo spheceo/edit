@@ -79,6 +79,10 @@ export const saveClips = (id: string, revision: number, clips: Script["clips"]) 
 export const deleteScript = (id: string) =>
   http<void>(`/api/writer/scripts/${id}`, { method: "DELETE" });
 
+/** Stops whatever runs on the script (its import, running or waiting its turn, and Claude) without deleting it; Retry starts the import again. */
+export const stopScript = (id: string) =>
+  http<{ stopped: boolean; import: boolean; claude: boolean }>(`/api/writer/scripts/${id}/stop`, json({}));
+
 export const startBuild = (id: string, note: string, kind?: Kind, files?: string[]) =>
   http<BuildStatus>(`/api/writer/scripts/${id}/build`, json({ note, kind, files }));
 

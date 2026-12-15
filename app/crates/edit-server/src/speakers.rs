@@ -333,6 +333,28 @@ fn schema() -> Value {
     })
 }
 
+/// Names the voices in `words` (a Writer script's, on its own clock): Opus reads the conversation as it reads a
+/// file's. None when no word has a voice.
+pub async fn name_words(app: &App, words: &[Word]) -> Result<Vec<Speaker>, String> {
+    let voiced: Vec<Word> = words
+        .iter()
+        .filter(|word| {
+            word.speaker
+                .as_deref()
+                .is_some_and(|voice| !voice.is_empty())
+        })
+        .cloned()
+        .collect();
+    if voiced.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prompt = format!("Transcript (speaker ID: words):\n\n{}", evidence(&voiced));
+    let question = Question::new(MODEL, INSTRUCTIONS, prompt, "Claude opus naming the voices")
+        .with_schema(schema())
+        .with_effort("medium");
+    parse_named(&ask_claude::ask_json(app, question).await?)
+}
+
 async fn name(app: &Arc<App>, source: &str, target: &Path) -> Result<(), String> {
     let transcript = Transcript::read(target).ok_or_else(|| "no transcript".to_owned())?;
     let voiced: Vec<Word> = transcript

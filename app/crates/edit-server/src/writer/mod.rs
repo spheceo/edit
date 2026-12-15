@@ -1,7 +1,8 @@
 //! Script mode (Writer, apps/server/src/script): each script on disk under `<home>/writer/scripts/<id>/` in the Bun
 //! server's JSON, its versions and chat beside it, synced to every Mac through the cloud (cloud.rs) under the same
 //! lock as an edit's (locks.rs), its footage left to the cloud as room runs short (storage.rs), archived and restored
-//! from Repack's page (archive.rs), and imported from YouTube straight to Edit's originals (streamed.rs, imports.rs).
+//! from Repack's page (archive.rs), and imported (imports.rs: a YouTube video straight to Edit's originals, a Drive
+//! file or folder, a compilation; three at a time and the rest in line, each stopped without deleting it).
 //!
 //! What Slice 7b plugs in, all on `App.writer`:
 //! - `jobs.start(...)` runs a Writer Agent turn as a script's job; `jobs.on_ended` hears each end.
@@ -13,6 +14,8 @@
 //! - `write`, `update` and `assign_channel` save a body as the routes do (the lock checked, listeners told).
 
 pub mod archive;
+pub mod audit;
+pub mod blocks;
 pub mod can;
 pub mod chat;
 pub mod cloud;
@@ -23,6 +26,8 @@ pub mod jobs;
 pub mod locks;
 pub mod media;
 pub mod preview;
+pub mod research;
+pub mod reviews;
 pub mod sources;
 pub mod speech;
 pub mod storage;
@@ -30,6 +35,8 @@ pub mod store;
 pub mod streamed;
 pub mod trello;
 pub mod versions;
+pub mod window;
+pub mod work;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -56,8 +63,8 @@ pub struct Writer {
     pub locks: locks::Locks,
     pub sync: cloud::Sync,
     pub jobs: jobs::Jobs,
-    importing: Mutex<HashSet<String>>,
     pub imports: imports::Imports,
+    pub reviews: reviews::Reviews,
     pub trello: trello::Trello,
     /// What `can` reads of a script, kept by its script.json's stamp.
     seen: Mutex<HashMap<PathBuf, (String, Value)>>,
@@ -76,8 +83,8 @@ impl Writer {
             locks: locks::Locks::default(),
             sync: cloud::Sync::default(),
             jobs: jobs::Jobs::default(),
-            importing: Mutex::new(HashSet::new()),
             imports: imports::Imports::default(),
+            reviews: reviews::Reviews::default(),
             trello: trello::Trello::default(),
             seen: Mutex::new(HashMap::new()),
             saved: Mutex::new(Vec::new()),
@@ -97,18 +104,9 @@ impl Writer {
         self.jobs.running(id) || self.importing(id)
     }
 
-    /// An import runs on the script here.
+    /// An import runs on the script here, or waits its turn (imports.rs: three at once).
     pub fn importing(&self, id: &str) -> bool {
-        self.importing.lock().contains(id)
-    }
-
-    /// An import starts on the script: false when one already runs.
-    pub fn begin_import(&self, id: &str) -> bool {
-        self.importing.lock().insert(id.to_owned())
-    }
-
-    pub fn end_import(&self, id: &str) {
-        self.importing.lock().remove(id);
+        self.imports.importing(id)
     }
 
     /// Saves a script's body: refused while another computer holds its lock; every listener told.
@@ -195,12 +193,12 @@ impl Writer {
         *self.share_state.lock() = Some(Arc::new(hook));
     }
 
-    /// A script's review share, as the page shows it (`{}` with nothing shared).
+    /// A script's review share, as the page shows it (`{}` with nothing shared): reviews.rs's unless a hook answers.
     pub fn share_state(&self, id: &str) -> Value {
-        self.share_state
-            .lock()
-            .clone()
-            .map_or_else(|| json!({}), |hook| hook(id))
+        match self.share_state.lock().clone() {
+            Some(hook) => hook(id),
+            None => self.reviews.state(&self.sync, id),
+        }
     }
 
     pub fn set_shared_keys(&self, hook: impl Fn(&Path, Value) -> Value + Send + Sync + 'static) {
@@ -430,6 +428,8 @@ pub fn start(app: &Arc<App>) {
     for id in store::ids(&data) {
         app.writer.jobs.mark_interrupted(&data, &id);
     }
+    // Imports a restart cut off before they had a row of their own carry on (a stopped one never does).
+    imports::adopt_cut(app, &data);
     cloud::start(app);
     storage::start(app);
     let weak = Arc::downgrade(app);

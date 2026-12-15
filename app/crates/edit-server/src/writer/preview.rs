@@ -7,7 +7,9 @@
 //! its link names, or the last one linked) and narration between them (cut-ins); its comments are each block's notes
 //! ("first words....last words" picks a range's spoken words). Reused scripts a Doc links are read in where they're
 //! linked, at any depth (`join_cases`), and a finished video named by its review link is looked up before anything
-//! is saved. `summary` is what the import dialog shows: files, footage ranges, cut-ins and seconds.
+//! is saved. A source pasted twice, or beside a Trello card that already holds it, is read once
+//! (`sources::same_source`) and said as `duplicatesDropped`. `summary` is what the import dialog shows: files, footage
+//! ranges, cut-ins and seconds.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -1035,6 +1037,8 @@ pub struct Parsed {
     pub heading: Option<String>,
     /// A Trello card's own script, followed: `{title, covered, cases, url?}`.
     pub card_script: Option<Value>,
+    /// Links left out as the same source as one before them (#201): `{url, sameAs}`.
+    pub dropped: Vec<Value>,
 }
 
 /// The blocks as `parse` builds them: narration run on, chapter titles and comments carried to what's next.
@@ -2461,6 +2465,10 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
     let mut title = String::new();
     let mut style: Option<&'static str> = None;
     let mut card_script: Option<Value> = None;
+    // Every source once from the start: what came before a card stays unique as the card's own are spliced in, so
+    // only links after the one being read are ever left out.
+    let (unique, mut dropped) = unique_sources(sources);
+    sources = unique;
     let mut at = 0;
     while let Some(source) = sources.get(at).cloned() {
         if source.kind == "trello" {
@@ -2492,10 +2500,15 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
                 at += 1;
                 continue;
             }
-            if sources.len() - 1 + found.len() > MOST_SOURCES {
+            sources.splice(at..=at, found);
+            // A link pasted beside the card that the card holds already (or one the card lists twice) is one source,
+            // kept where it's first (#201: a card's Drive folder pasted again with `?usp=sharing` came in twice).
+            let (kept, left) = unique_sources(std::mem::take(&mut sources));
+            sources = kept;
+            dropped.extend(left);
+            if sources.len() > MOST_SOURCES {
                 return Err("Import at most 40 cases at a time.".to_owned());
             }
-            sources.splice(at..=at, found);
             continue;
         }
         if source.kind == "script" {
@@ -2563,6 +2576,19 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
         at += 1;
     }
     look_up_finished(app, &mut blocks).await?;
+    if !dropped.is_empty() {
+        crate::diag::info(
+            "writer",
+            &format!(
+                "the same source pasted twice, read once: {}",
+                dropped
+                    .iter()
+                    .map(|one| one.url.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
     if title.is_empty() {
         title = if sources.len() > 1 {
             "Compilation"
@@ -2578,8 +2604,31 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
         skipped,
         style,
         card_script,
+        dropped: dropped.iter().map(super::sources::Dropped::json).collect(),
         ..Parsed::default()
     })
+}
+
+/// Sources with each kept once, by what it is however its link is written (`sources::same_source`): a reused case
+/// and new footage of one video stay apart. The first of each is kept; the rest are said.
+fn unique_sources(given: Vec<Source>) -> (Vec<Source>, Vec<super::sources::Dropped>) {
+    let mut kept: Vec<Source> = Vec::with_capacity(given.len());
+    let mut dropped = Vec::new();
+    for source in given {
+        let first = kept.iter().find(|one| {
+            one.reuse == source.reuse
+                && one.kind != "trello"
+                && super::sources::same_source(&one.url, &source.url)
+        });
+        match first {
+            Some(first) => dropped.push(super::sources::Dropped {
+                url: source.url.clone(),
+                kept: first.url.clone(),
+            }),
+            None => kept.push(source),
+        }
+    }
+    (kept, dropped)
 }
 
 /// How much a script holds, for the import dialog's preview.
@@ -2650,6 +2699,9 @@ pub fn summary(parsed: &Parsed) -> Value {
     if let Some(card) = &parsed.card_script {
         fields.insert("cardScript".to_owned(), card.clone());
     }
+    if !parsed.dropped.is_empty() {
+        fields.insert("duplicatesDropped".to_owned(), json!(parsed.dropped));
+    }
     out
 }
 
@@ -2699,6 +2751,34 @@ mod tests {
         ] {
             assert!(pattern.is_some());
         }
+    }
+
+    #[test]
+    fn a_link_pasted_beside_its_card_is_read_once() {
+        let card = json!({"name": "Two cases", "desc": "Case 1: https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp?usp=sharing\nCase 2: https://www.youtube.com/watch?v=dQw4w9WgXcQ"});
+        let mut found = card_sources(&card);
+        found.push(Source {
+            url: "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp".to_owned(),
+            kind: "folder",
+            reuse: false,
+            case: "line-1".to_owned(),
+            earlier: None,
+            label: None,
+        });
+        found.push(Source {
+            url: "https://youtu.be/dQw4w9WgXcQ".to_owned(),
+            kind: "video",
+            reuse: false,
+            case: "line-2".to_owned(),
+            earlier: None,
+            label: None,
+        });
+        let (kept, dropped) = unique_sources(found);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(dropped.len(), 2);
+        assert!(dropped
+            .iter()
+            .any(|one| one.url == "https://youtu.be/dQw4w9WgXcQ"));
     }
 
     #[test]

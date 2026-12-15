@@ -1100,6 +1100,21 @@ async fn upload_bytes(
     Ok(())
 }
 
+/// Puts a script's file at a key Script mode may write (a review's preview), its progress said as it goes.
+pub async fn put_file(
+    app: &Arc<App>,
+    script: &str,
+    key: &str,
+    path: &Path,
+    on_progress: Option<crate::cloud::Report>,
+) -> Result<u64, Problem> {
+    let name = path.file_name().map_or_else(
+        || "file".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    upload(app, script, &name, path, key, on_progress).await
+}
+
 /// Puts bytes at a key Script mode may write.
 pub async fn put_bytes(
     app: &App,

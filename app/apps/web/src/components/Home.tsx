@@ -1,4 +1,4 @@
-import { Archive, Check, ChevronDown, ChevronRight, ListFilter, CloudDownload, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Search, Share2, Trash2, TriangleAlert, X } from "lucide-react";
+import { Archive, Check, ChevronDown, ChevronRight, ListFilter, CloudDownload, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Search, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
 import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
@@ -342,6 +342,11 @@ export function Home() {
   }
   // The server's own number, eased ahead only while it moves; still for five minutes, the line says since when (Nov 20).
   for (const one of writing) {
+    // Waiting its turn behind the three imports running (#200): said as it is, never a creeping 0%.
+    if (one.queued) {
+      importingNow.set(one.id, { word: "Queued", stopped: false, step: one.detail });
+      continue;
+    }
     const percent = creeping(one.id, one.percent, Date.now(), one.movedAt);
     importingNow.set(one.id, { word: `Importing ${Math.floor(percent)}%`, stopped: false, percent, step: (one.retryAt === undefined ? stillLine(one.movedAt) : null) ?? (one.detail || one.stage) });
   }
@@ -1252,7 +1257,7 @@ export function importShare(importing: NonNullable<ProjectStatus["importing"]>) 
 /** A script being written from its videos (Script mode's import): what it's on and how far. */
 /** `startedAt`: when the import began, as the server says. */
 /** A Script import as the server follows it (writer/imports.ts `progress`): `movedAt`, when it last moved; `retryAt`, when one waiting by itself goes again. */
-export type Writing = { id: string; title: string; stage: string; percent: number; detail: string; startedAt?: number; movedAt?: number; retryAt?: number };
+export type Writing = { id: string; title: string; stage: string; percent: number; detail: string; startedAt?: number; movedAt?: number; retryAt?: number; queued?: boolean };
 
 /** When each import and each of its steps was first seen here, by script: kept while Home is open, so reopening its dialog doesn't start the clock again. */
 const SEEN = new Map<string, Record<string, number>>();
@@ -1753,9 +1758,22 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
         }
       : null,
   );
+  // Stopped without deleting it: its import (running or in line) and Claude's work on it; Retry brings the import back (#202).
+  const mayStop = here && ((importing !== undefined && !importing.stopped && importing.in !== true) || writing);
+  const stop = async () => {
+    try {
+      const writer = await import("../script/api");
+      await writer.stopScript(script.id);
+      changedHere();
+      onChanged();
+    } catch (error) {
+      useEditor.getState().toastError(error, `stop “${script.title}”`);
+    }
+  };
   const items = withDone(
     [
       { label: "Open script", icon: <FileText size={14} />, onSelect: () => navigate(`/scripts/${script.id}`) },
+      ...(mayStop ? ([{ label: "Stop", icon: <Square size={14} />, onSelect: () => void stop() }] satisfies MenuItem[]) : []),
       ...(failed !== null ? ([{ label: "Run again", icon: <RotateCw size={14} />, onSelect: () => void write() }] satisfies MenuItem[]) : []),
       ...(mayShare ? ([{ label: "Share for review", icon: <Share2 size={14} />, onSelect: () => void shareNow() }] satisfies MenuItem[]) : []),
       ...(here

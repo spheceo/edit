@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ImportProgress } from "./types";
 import { Dialog } from "./ui";
 import { elapsed, STEPS, stepOf, stillLine } from "./import-steps";
+import { message, stopScript } from "./api";
 
 /**
  * A script's import, shown over its project in the middle of the screen:
@@ -12,13 +13,30 @@ import { elapsed, STEPS, stepOf, stillLine } from "./import-steps";
  * meter (Astra, Nov 18). Once the server hasn't seen it move for five minutes
  * (and it isn't waiting on a time of its own), the clock gives way to since
  * when nothing has come in (Nov 20: "Running for" kept counting through an
- * hour of nothing).
+ * hour of nothing). Stop ends the import (or takes it off the line while it
+ * waits its turn) without deleting the script: Home then lists it stopped,
+ * and Retry there starts it again from what it kept.
  */
-export function ImportScreen({ item, onLeave }: { item: (ImportProgress & { movedAt?: number; retryAt?: number }) | null; onLeave: () => void }) {
+export function ImportScreen({ item, onLeave }: { item: (ImportProgress & { movedAt?: number; retryAt?: number; queued?: boolean }) | null; onLeave: () => void }) {
   const shown = useRef(item);
   if (item) shown.current = item;
   const current = shown.current;
   const [now, setNow] = useState(() => Date.now());
+  const [stopping, setStopping] = useState(false);
+  const [refused, setRefused] = useState<string | null>(null);
+  const stop = async () => {
+    if (!current) return;
+    setStopping(true);
+    setRefused(null);
+    try {
+      await stopScript(current.id);
+      onLeave();
+    } catch (cause) {
+      setRefused(message(cause));
+    } finally {
+      setStopping(false);
+    }
+  };
   const step = current ? stepOf(current) : "download";
   const startedAt = current?.startedAt;
   const still = current && current.retryAt === undefined ? stillLine(current.movedAt, now) : null;
@@ -39,8 +57,11 @@ export function ImportScreen({ item, onLeave }: { item: (ImportProgress & { move
       width={720}
       footer={
         <>
-          <span className="faint">{still ?? (startedAt ? `Running for ${elapsed(now - startedAt)}` : "")}</span>
+          <span className="faint">{refused ?? (current?.queued ? "" : (still ?? (startedAt ? `Running for ${elapsed(now - startedAt)}` : "")))}</span>
           <span className="spacer" />
+          <button type="button" className="ghost" disabled={stopping} onClick={() => void stop()}>
+            {stopping ? "Stopping…" : "Stop"}
+          </button>
           <button type="button" className="primary" data-autofocus onClick={onLeave}>
             Back to projects
           </button>

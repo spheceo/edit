@@ -524,34 +524,6 @@ async fn exports_viewed(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(Json(json!({ "viewed_ms": at })).into_response())
 }
 
-/// A free name for `name` in `folder`: "name.mp4", then "name (2).mp4"…
-fn free_path(folder: &FilePath, name: &str) -> PathBuf {
-    let clean: String = name
-        .chars()
-        .map(|char| if "/\\:\0".contains(char) { ' ' } else { char })
-        .collect();
-    let clean = clean.trim();
-    let clean = if clean.is_empty() { "file" } else { clean };
-    let (stem, ext) = match clean.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
-        _ => (clean, None),
-    };
-    (1..)
-        .map(|n| {
-            let numbered = if n == 1 {
-                stem.to_owned()
-            } else {
-                format!("{stem} ({n})")
-            };
-            folder.join(match ext {
-                Some(ext) => format!("{numbered}.{ext}"),
-                None => numbered,
-            })
-        })
-        .find(|candidate| !candidate.exists())
-        .unwrap_or_else(|| folder.join(clean))
-}
-
 async fn copy_export(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
     let body = Body::read(request).await?;
     let (Some(path), Some(folder)) = (body.string("path")?, body.string("folder")?) else {
@@ -573,8 +545,10 @@ async fn copy_export(State(app): State<Arc<App>>, request: Request) -> ApiResult
             || "export.mp4".to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let to = free_path(&folder, &name);
+        let to = crate::local_files::free_path(&folder, &name);
         std::fs::copy(&path, &to).map_err(|error| bad(error.to_string()))?;
+        // Theirs to show in Finder now (local_files.rs).
+        crate::local_files::remember(&to);
         Ok(to)
     })
     .await??;
@@ -705,6 +679,14 @@ fn stored_exports(app: &App) -> Vec<Stored> {
     }
     out.sort_by_key(|one| std::cmp::Reverse(one.bytes));
     out
+}
+
+/// The files Settings → Storage lists now (what `/api/files/reveal` may show).
+pub fn stored_paths(app: &App) -> Vec<String> {
+    stored_exports(app)
+        .into_iter()
+        .map(|one| one.path)
+        .collect()
 }
 
 async fn stored(State(app): State<Arc<App>>) -> ApiResult<Response> {
@@ -856,7 +838,7 @@ fn language_to_make(project: &edit_core::Project, language: Option<&str>) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::local_files::free_path;
 
     #[test]
     fn a_copy_takes_a_free_name() {

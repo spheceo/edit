@@ -890,8 +890,12 @@ async fn effect_tools_and_pending_tools_answer_through_mcp() {
         search,
         "search_broll isn't on this Edit server yet (B-roll, links, uploads and references come with a later slice): say so to the person and go on without it."
     );
+    // The review's feedback is S6a-5's now: it answers for itself, and needs Edit's cloud.
     let feedback = refused(&client, &id, "pull_feedback", json!({})).await;
-    assert!(feedback.contains("Slice 5"), "{feedback}");
+    assert_eq!(
+        feedback,
+        "pulling the feedback needs Edit's cloud (sign in)"
+    );
     let addons = refused(&client, &id, "addons", json!({})).await;
     assert!(
         addons.starts_with("This project isn't a channel's"),

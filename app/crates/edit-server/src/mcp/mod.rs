@@ -118,12 +118,58 @@ pub struct Mcp {
     pub seen: Mutex<HashMap<String, Vec<Seen>>>,
     /// The Writer's, Ideas' and Thumbnails' per-token servers.
     pub scoped: scoped::Servers,
+    /// Each project's tool calls running now, and when one last began or ended: a turn whose agent is quiet while
+    /// Edit's tools work for it (an export, a render, a long wait) isn't stalled (agent/mod.rs `check_stalls`).
+    working: Mutex<HashMap<String, (usize, Instant)>>,
+}
+
+/// A tool call working for a project, counted while it runs (`Mcp::working`).
+pub struct Working {
+    app: Arc<App>,
+    project: String,
+}
+
+impl Working {
+    pub fn begin(app: &Arc<App>, project: &str) -> Self {
+        let mut working = app.mcp.working.lock();
+        let one = working
+            .entry(project.to_owned())
+            .or_insert((0, Instant::now()));
+        one.0 += 1;
+        one.1 = Instant::now();
+        Self {
+            app: Arc::clone(app),
+            project: project.to_owned(),
+        }
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        let mut working = self.app.mcp.working.lock();
+        if let Some(one) = working.get_mut(&self.project) {
+            one.0 = one.0.saturating_sub(1);
+            one.1 = Instant::now();
+        }
+    }
 }
 
 /// How many revisions shown to the agent are kept a project.
 const SEEN_KEPT: usize = 3;
 
 impl Mcp {
+    /// How long since Edit's tools last worked for `project`: zero while one runs, `None` when none has since Edit
+    /// started.
+    pub fn tools_quiet(&self, project: &str) -> Option<Duration> {
+        let working = self.working.lock();
+        let (running, at) = working.get(project)?;
+        Some(if *running > 0 {
+            Duration::ZERO
+        } else {
+            at.elapsed()
+        })
+    }
+
     /// The client's name for a session (`Mcp-Session-Id`); None when it isn't known (a restart since).
     pub fn session(&self, id: &str) -> Option<String> {
         self.sessions
@@ -613,7 +659,10 @@ pub async fn call(
     let tool = name.to_owned();
     let pictures = app.store.cache_dir().join(TOOL_PICTURES);
     let for_project = project.clone();
+    let working = Working::begin(app, &project);
     let work = async move {
+        // Counted while it runs, a long tool's run in the background too.
+        let _working = working;
         let answer = run_guarded(&tool, handler, call).await;
         let note = swap_note;
         match answer {

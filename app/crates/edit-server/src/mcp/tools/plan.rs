@@ -650,6 +650,13 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
     let mut project = (*current.project).clone();
     let spans = clip_spans(&project);
     let applied = apply_with(&mut project, &operations)?;
+    // No zoom past what its source holds, a soft re-upload's by its real resolution (#161); the files not measured
+    // yet are measured in the background for the next plan and the audit.
+    let zoom_capped = crate::sharpness::cap_zooms(&mut project);
+    {
+        let (app, measured) = (std::sync::Arc::clone(&call.app), (*current.project).clone());
+        tokio::spawn(async move { crate::sharpness::ensure(&app, &measured).await });
+    }
     if let Some(was) = &was {
         if *was.project != *before {
             let background = only_media_changed(&was.project, &before);
@@ -692,6 +699,17 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
         "audit": scoped,
         "smoothing_started": [],
     });
+    if !zoom_capped.is_empty() {
+        if let Some(fields) = report.as_object_mut() {
+            fields.insert(
+                "zoom_capped".to_owned(),
+                json!(zoom_capped
+                    .iter()
+                    .map(crate::sharpness::ZoomCap::said)
+                    .collect::<Vec<_>>()),
+            );
+        }
+    }
     if !applied.separated.is_empty() {
         if let Some(fields) = report.as_object_mut() {
             fields.insert(

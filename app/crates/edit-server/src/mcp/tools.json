@@ -2368,9 +2368,17 @@
     "name": "render_frame"
   },
   {
-    "description": "Render evenly spaced frames between start and end (seconds) into one grid image, to review motion or many moments at once. Each frame is labelled with its number and time, a ruler over each row; the sheet is sized for the model's eyes: 160 tokens and 140 a frame, at most 1,300 (detail \"fine\": twice that). Or times: any moments side by side.",
+    "description": "Render evenly spaced frames between start and end (seconds) into one grid image, to review motion or many moments at once. Each frame is labelled with its number and time, a ruler over each row; the sheet is sized for the model's eyes: 160 tokens and 140 a frame, at most 1,300 (detail \"fine\": twice that). Or times: any moments side by side. Or every_s (fps): a dense look, one frame every every_s seconds (down to 0.5, two a second) from start (default 0) to end (default the end of the edit), in fine sheets of 12, at most 48 frames a call (it says where the next look starts): the check of a finished cut for a source's burned-in text and logos (creators' pop-ups, watermarks, handles), speakers cut off by the frame, and black or frozen frames, which a frame every few seconds misses.",
     "inputSchema": {
       "properties": {
+        "every_s": {
+          "description": "A dense look: a frame every this many seconds (at least 0.5) through start..end, instead of count.",
+          "type": "number"
+        },
+        "fps": {
+          "description": "A dense look as frames a second (at most 2), instead of every_s.",
+          "type": "number"
+        },
         "columns": {
           "description": "Default: the grid that draws the frames largest.",
           "type": "integer"

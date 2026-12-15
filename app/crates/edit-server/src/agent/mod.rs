@@ -107,13 +107,19 @@ pub fn budget_problem(budget: f64) -> Option<String> {
     None
 }
 
+/// The longest any agent turn runs (`Timing::longest`), and how long what follows one (a review's fix) follows it.
+pub const TURN_LONGEST_MS: u64 = 12 * 3_600_000;
+
 /// How time passes and work waits (tests shorten them).
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
     /// How long a stopped turn may take to end before Edit ends it itself.
     pub stop_grace: Duration,
-    /// How long a turn may go without a word from its agent before it's ended.
+    /// How long a turn may go with nothing from its agent (no message, no tool call) and none of Edit's tools working
+    /// for it before it's ended: a long build that keeps working is never cut off by the clock (#195).
     pub stall: Duration,
+    /// The longest a turn runs, however busy (a safety cap well past any real build: a 50-minute video's took 3.5 h).
+    pub longest: Duration,
     /// How often running turns are looked at for a stall.
     pub watch_every: Duration,
     /// How long after a turn ends the person is told.
@@ -140,7 +146,8 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             stop_grace: Duration::from_secs(15),
-            stall: Duration::from_secs(25 * 60),
+            stall: Duration::from_secs(45 * 60),
+            longest: Duration::from_millis(TURN_LONGEST_MS),
             watch_every: Duration::from_secs(60),
             settle: Duration::from_secs(3),
             edit_tools_wait: Duration::from_secs(5),
@@ -397,6 +404,35 @@ impl Agents {
             .is_some_and(|chat| chat.running)
     }
 
+    /// Chat `key` as `edit project` reads it, nothing loaded: whether its turn runs, when that turn's message was
+    /// sent, and how many messages wait in its queue.
+    pub fn chat_brief(&self, key: &str) -> (bool, Option<u64>, usize) {
+        let state = self.state.lock();
+        let Some(chat) = state.chats.get(key) else {
+            return (false, None, 0);
+        };
+        let since = chat
+            .running
+            .then(|| chat.entries.iter().rev().find(|one| one.kind == "user"))
+            .flatten()
+            .map(|one| one.at);
+        (chat.running, since, chat.queue.len())
+    }
+
+    /// Chat `key`'s entries as held here, nothing loaded (`None` when it isn't): whether its turn runs, and each entry
+    /// as it's kept.
+    pub fn held_entries(&self, key: &str) -> Option<(bool, Vec<Value>)> {
+        let state = self.state.lock();
+        let chat = state.chats.get(key)?;
+        Some((
+            chat.running,
+            chat.entries
+                .iter()
+                .filter_map(|entry| serde_json::to_value(entry).ok())
+                .collect(),
+        ))
+    }
+
     /// The projects whose agent turn runs now.
     pub fn running_projects(&self) -> Vec<String> {
         let state = self.state.lock();
@@ -571,6 +607,79 @@ fn chat_mut<'a>(state: &'a mut State, app: &App, key: &str) -> &'a mut Chat {
         .chats
         .entry(key.to_owned())
         .or_insert_with(|| load_chat(app, key))
+}
+
+/// A chat's latest turn, or the turn of one message, read for a wait (waits.rs `turn_now`).
+#[derive(Clone, Debug, Default)]
+pub struct TurnView {
+    /// The turn read runs now.
+    pub running: bool,
+    /// The message asked for is still in the chat's queue, with this many before it.
+    pub queued: Option<usize>,
+    /// The message asked for is out of the queue and about to start its turn.
+    pub starting: bool,
+    /// The turn's entries: its message (the person's latest, or the one sent with the `send_id` asked for) and what
+    /// came after it, up to the next message.
+    pub entries: Vec<Entry>,
+    /// With a `send_id`: whether its message is in the chat (or its queue) at all.
+    pub found: bool,
+}
+
+/// Chat `key`'s latest turn, or (`send_id`, `edit do --wait`, #195) the turn of the message sent with that id: still
+/// queued behind another turn, about to start, running, or ended. Loads the chat when it isn't (a blocking read: call
+/// off the async workers).
+pub fn turn_view(app: &App, key: &str, send_id: Option<&str>) -> TurnView {
+    let mut state = app.agent.state.lock();
+    let starting = state.queued.contains(key);
+    let chat = chat_mut(&mut state, app, key);
+    let user = |one: &Entry| one.kind == "user";
+    let Some(send_id) = send_id else {
+        let from = chat.entries.iter().rposition(user).unwrap_or(0);
+        return TurnView {
+            running: chat.running,
+            entries: chat.entries.get(from..).unwrap_or_default().to_vec(),
+            found: true,
+            ..TurnView::default()
+        };
+    };
+    if let Some(ahead) = chat
+        .queue
+        .iter()
+        .position(|one| one.send_id.as_deref() == Some(send_id))
+    {
+        return TurnView {
+            running: chat.running,
+            queued: Some(ahead),
+            found: true,
+            ..TurnView::default()
+        };
+    }
+    let Some(from) = chat
+        .entries
+        .iter()
+        .rposition(|one| user(one) && one.send_id.as_deref() == Some(send_id))
+    else {
+        // Taken out of the queue, its user entry not in the chat yet: the gap before its turn starts.
+        return TurnView {
+            starting,
+            found: starting,
+            ..TurnView::default()
+        };
+    };
+    let next = chat
+        .entries
+        .get(from + 1..)
+        .unwrap_or_default()
+        .iter()
+        .position(user);
+    let end = next.map_or(chat.entries.len(), |at| from + 1 + at);
+    TurnView {
+        // Its turn runs while it's the chat's latest message and the chat's turn runs.
+        running: chat.running && next.is_none(),
+        entries: chat.entries.get(from..end).unwrap_or_default().to_vec(),
+        found: true,
+        ..TurnView::default()
+    }
 }
 
 /// Loads chat `key` off the async workers, when it isn't yet.
@@ -2693,23 +2802,54 @@ fn watch(app: &Arc<App>) {
     });
 }
 
-/// Ends every running turn whose agent has said nothing for the stall time.
+/// Ends every running turn that has gone quiet for the stall time: nothing from its agent (every message, tool call
+/// and result it streams counts) and none of Edit's tools working for it (a tool call running, or one ended within
+/// that time: an export or render the agent waits on keeps it alive). A turn past `longest` ends however busy.
 pub fn check_stalls(app: &Arc<App>) {
-    let stall = app.agent.timing().stall;
-    let stalled: Vec<(String, Duration)> = app
+    let timing = app.agent.timing();
+    let running: Vec<(String, Duration, Option<Duration>)> = app
         .agent
         .state
         .lock()
         .chats
         .iter()
-        .filter(|(_, chat)| chat.running && chat.heard.elapsed() >= stall)
-        .map(|(key, chat)| (key.clone(), chat.heard.elapsed()))
+        .filter(|(_, chat)| chat.running)
+        .map(|(key, chat)| {
+            (
+                key.clone(),
+                chat.heard.elapsed(),
+                chat.started.map(|at| at.elapsed()),
+            )
+        })
         .collect();
-    for (key, quiet) in stalled {
+    for (key, heard, ran) in running {
+        if ran.is_some_and(|ran| ran >= timing.longest) {
+            diag::warn(
+                "agent",
+                &format!(
+                    "{key}: the turn has run {}, Edit's longest; ending it",
+                    diag::human(timing.longest.as_secs_f64() * 1000.0)
+                ),
+            );
+            abandon(
+                app,
+                &key,
+                &format!(
+                    "This turn ran for {} hours, the longest Edit lets one run, so Edit ended it; send a message to carry on.",
+                    timing.longest.as_secs() / 3600
+                ),
+            );
+            continue;
+        }
+        let tools = app.mcp.tools_quiet(project_of(&key));
+        let quiet = tools.map_or(heard, |tools| tools.min(heard));
+        if quiet < timing.stall {
+            continue;
+        }
         diag::warn(
             "agent",
             &format!(
-                "{key}: nothing from the agent for {}; ending the turn",
+                "{key}: nothing from the agent or Edit's tools for {}; ending the turn",
                 diag::human(quiet.as_secs_f64() * 1000.0)
             ),
         );
@@ -2718,7 +2858,7 @@ pub fn check_stalls(app: &Arc<App>) {
             &key,
             &format!(
                 "The agent stopped answering (nothing for {} minutes), so Edit ended the turn; send a message to carry on.",
-                stall.as_secs() / 60
+                timing.stall.as_secs() / 60
             ),
         );
     }

@@ -59,6 +59,12 @@ impl ProjectScripts {
         self.jobs.lock().insert(id.to_owned(), job);
     }
 
+    /// Forgets project `id`'s import (its script detached, `edit script detach`).
+    pub fn forget(&self, id: &str) {
+        self.jobs.lock().remove(id);
+        self.checked.lock().remove(id);
+    }
+
     /// Whether project `id`'s import works in this process now.
     pub fn working(&self, id: &str) -> bool {
         self.working.lock().contains(id)

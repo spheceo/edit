@@ -45,7 +45,7 @@ pub fn starts_server(command: Option<&str>, rest: &[String]) -> Option<bool> {
         "clips" | "media" | "channels" | "agents" | "queue" | "models" | "chat" | "lessons"
         | "thumbs" | "ideas" => Some(false),
         // The server program's own (program.rs): `app` and `update --restart` start Edit themselves when they mean to.
-        "serve" | "app" | "launcher" | "cloud" | "update" | "support" => Some(false),
+        "serve" | "app" | "launcher" | "cloud" | "update" | "support" | "remote" => Some(false),
         "effect" => Some(matches!(
             rest.get(2).map(String::as_str),
             Some("set" | "edit")
@@ -189,9 +189,7 @@ pub async fn main(args: &[String]) -> Res<()> {
         "cloud" => commands::program::cloud(&client, &rest).await,
         "update" => commands::program::update(&client, &rest).await,
         "support" => commands::program::support(&rest),
-        "remote" => Err(Fail::new(
-            "use `bun apps/server/scripts/remote.ts` (direct Cloudflare Tunnel remote access)",
-        )),
+        "remote" => commands::program::remote(&rest),
         "mcp" => commands::misc::mcp(&client, &rest).await,
         "export" => commands::act::export(&client, &rest).await,
         "do" => commands::act::do_turn(&client, &rest).await,

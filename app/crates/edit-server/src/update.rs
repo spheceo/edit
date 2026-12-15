@@ -581,12 +581,37 @@ pub async fn set_channel(app: &App, channel: &str) -> Result<Value, String> {
     Ok(status(app).await)
 }
 
-/// Starts installing the newest release; the server starts again into it when done (`can_restart` asked again just
-/// before, as work may have started meanwhile).
-pub async fn install(
-    app: &Arc<App>,
-    can_restart: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-) -> Result<Value, String> {
+/// When an installed update may start Edit again: asked every second once it's in place.
+pub type CanRestart = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// An update that starts Edit again as soon as it's installed, whatever runs (`--now`, a person's own restart).
+pub fn at_once() -> Option<CanRestart> {
+    Some(Arc::new(|| true))
+}
+
+/// The turns an update's restart waits for (#195: an update restarted Edit three hours into a 50-minute video's
+/// build turn, and the `edit do` queued behind it and the `edit wait` on it failed): an agent turn running or about
+/// to (a queued message, a retry, one a restart cut short), and a Writer script Claude works on.
+pub fn turns_running(app: &App) -> Vec<String> {
+    let mut out = Vec::new();
+    if app.agent.has_running_turns(&app.jobs) {
+        out.push("an agent turn".to_owned());
+    }
+    let writing = app.writer.jobs.running_list();
+    if !writing.is_empty() {
+        out.push(if writing.len() == 1 {
+            "a Writer script's build".to_owned()
+        } else {
+            format!("{} Writer scripts' builds", writing.len())
+        });
+    }
+    out
+}
+
+/// Starts installing the newest release; the server starts again into it when done. `can_restart` is asked again
+/// just before, as work may have started meanwhile; `None` waits for no agent turn or Writer build to be running
+/// (`turns_running`), so an update never cuts a turn off (`at_once` for one asked to restart now).
+pub async fn install(app: &Arc<App>, can_restart: Option<CanRestart>) -> Result<Value, String> {
     if !app.updater.enabled() {
         return Err("this build doesn't update itself; pull and rebuild".to_owned());
     }
@@ -620,8 +645,26 @@ pub async fn install(
                 diag::info("update", &format!("updated to {}; restarting", release.tag));
                 // Let the request that started this (and a status poll) answer first.
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                while can_restart.as_ref().is_some_and(|can| !can()) {
-                    tokio::time::sleep(Duration::from_millis(1_000)).await;
+                let mut said = false;
+                loop {
+                    let held = match &can_restart {
+                        Some(can) => (!can()).then(Vec::new),
+                        None => Some(turns_running(&app)).filter(|turns| !turns.is_empty()),
+                    };
+                    let Some(held) = held else { break };
+                    if !said && !held.is_empty() {
+                        said = true;
+                        diag::info(
+                            "update",
+                            &format!(
+                                "{} is installed; Edit starts again on it once {} {} done",
+                                release.tag,
+                                held.join(" and "),
+                                if held.len() == 1 { "is" } else { "are" }
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(restart_look()).await;
                 }
                 restart_into(&app, exe);
             }
@@ -952,6 +995,21 @@ fn swap_in(fresh: &Path, dir: &Path, exe: &Path, name: &str) -> Result<(), Strin
         return Err(unwritable(error));
     }
     Ok(())
+}
+
+/// How often an installed update looks whether it may start Edit again (tests shorten it).
+static RESTART_LOOK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+fn restart_look() -> Duration {
+    Duration::from_millis(RESTART_LOOK_MS.load(Ordering::Relaxed))
+}
+
+/// Looks this often whether an installed update may start Edit again (tests).
+pub fn set_restart_look(every: Duration) {
+    RESTART_LOOK_MS.store(
+        u64::try_from(every.as_millis()).unwrap_or(1_000).max(10),
+        Ordering::Relaxed,
+    );
 }
 
 // ── Starting again in place ──

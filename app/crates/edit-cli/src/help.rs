@@ -52,6 +52,9 @@ USAGE
   edit script versions <id|link>  A Writer script's saved versions: who made each and what changed
   edit script restore <id|link> <version>
                           Save that version as the script again (it's kept as a new version)
+  edit script detach <project>
+                          Let an edit go of its script (its clips and media stay): a wrong edit
+                          then never syncs back over the script it came from
   edit card <trello-card-url> [--move <list name>]
                           A Trello card: board, list, labels, links, channel, script/project
   edit render <id|link> [--effect <name>] [--force] [--wait]
@@ -211,11 +214,11 @@ USAGE
       (install.sh does; Edit keeps both current as it starts).
   edit support <command> --url https://<device>.<tailnet>.ts.net
       Inspect or help an owner's already-shared Edit; `edit support help` says more.
-  edit remote enable|devices|update|update-when-idle|diagnostics|unstick|restart|history [device-id]
-  edit remote probe <device-id> <project-or-script-id>
-  edit remote resume <device-id> <project-or-script-id>
-      Remote support is always on: enable registers this Edit again now. As an admin, help a teammate's: update it,
-      get its diagnostics (what needs attention first), unstick everything stuck, restart it.
+  edit remote devices|latest [mac]|logs <mac>|crashes <mac>|reports|diagnostics <mac>|live-logs <mac>
+  edit remote call <mac> <METHOD> </api/…> [json]
+  edit remote unstick|restart [--now]|update [--now]|update-when-idle|resume|hold|release|open|say|sh <mac> …
+      As an admin (the one signed in to --home, default ~/.edit-dev; --dev for the dev relay), help a teammate's
+      computer: live through its tunnel, or from what it sent to the cloud when it's off; `edit remote help` says more.
   edit -v | --version
 
 ENV

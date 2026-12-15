@@ -4,7 +4,8 @@
 //! (`review_edit`, with a sheet of review frames when asked) and `finish_edit`.
 //!
 //! The audit here is edit_plan.ts's core: picture gaps, footage played past its end, the same picture shown in more
-//! than one place, and clips overlapping on a track. The Bun server's further checks (transcripts heard against the
+//! than one place, clips overlapping on a track, and footage zoomed past what its source holds (sharpness.rs: a soft,
+//! upscaled re-upload by its real resolution). The Bun server's further checks (transcripts heard against the
 //! edit, captions, faces, sound-effect timing, picture scans, levels, censoring, the channels' lessons, an essay's or a
 //! Short's own) rest on modules this server doesn't have yet. The brief's skills and memories come with the channels'
 //! teaching (agent_library.ts), and its instructions are the MCP server's own (agent.ts's are S6b's).
@@ -178,6 +179,8 @@ pub fn audit(project: &Project) -> Value {
             }
         }
     }
+    // Footage closer than its source holds, by its declared size or (a soft re-upload) its real one (#161).
+    issues.extend(crate::sharpness::zoom_past_source_issues(project));
     sort_issues(&mut issues);
     json!({ "issues": issues, "frames": total, "clips": project.clips.len() })
 }
@@ -847,6 +850,8 @@ async fn review_sheet(
 pub async fn review_edit(call: ToolCall) -> Answer {
     let frames = review_frames(call.args.get("frames"))?;
     let found = live(&call.app, &call.project)?;
+    // Its footage's real sharpness measured first (bounded), so the audit's zoom check knows a soft source (#161).
+    crate::sharpness::ensure(&call.app, &found.project).await;
     call.app.mcp.show_agent(&found, true);
     let report = json!({
         "rev": found.rev,
@@ -858,6 +863,7 @@ pub async fn review_edit(call: ToolCall) -> Answer {
 
 pub async fn finish_edit(call: ToolCall) -> Answer {
     let latest = live(&call.app, &call.project)?;
+    crate::sharpness::ensure(&call.app, &latest.project).await;
     call.app.media.ensure_project(&latest.project);
     Ok(text(stable_stringify(&json!({
         "rev": latest.rev,

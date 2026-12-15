@@ -34,7 +34,34 @@ pub const SCRIPT_USAGE: &str = "usage:
   edit script proposals <id|review link> [accept|reject] [<pid>…] [--json]
   edit script share <id|review link> [--wait] [--timeout 1h] [--notify] [--json]
   edit script versions <id|review link> [--json]
-  edit script restore <id|review link> <version> [--json]";
+  edit script restore <id|review link> <version> [--json]
+  edit script detach <project> [--json]";
+
+const DETACH_USAGE: &str = "usage: edit script detach <project> [--json]";
+
+/// What `edit script detach` says it did (#195): the edit kept, its script let go.
+pub fn detach_words(name: &str, short: &str, answer: &J) -> String {
+    let detached = answer.get("detached");
+    let blocks = detached.get("blocks").num().unwrap_or(0.0) as u64;
+    let source = detached.get("source").str().unwrap_or("a pasted script");
+    let scripts = answer.get("scripts").arr();
+    let writer = if scripts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; Writer script {} no longer names it as its edit",
+            scripts
+                .iter()
+                .map(|one| short_id(one.text()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    format!(
+        "{name} ({short}): detached from its script ({source}, {blocks} block{}){writer}. Its clips and media stay.",
+        if blocks == 1 { "" } else { "s" }
+    )
+}
 
 /// A length as `m:ss`, or `h:mm:ss` from an hour.
 fn clock(ms: f64) -> String {
@@ -736,6 +763,28 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             });
             Ok(())
         }
+        "detach" => {
+            given.check(&[], SCRIPT_USAGE)?;
+            let [reference] = more else {
+                return Err(Fail::new(DETACH_USAGE));
+            };
+            let found = client.resolve_project(reference).await?;
+            let answer = client
+                .api(
+                    "POST",
+                    &format!("/api/projects/{}/script/detach", encode(&found.id)),
+                    None,
+                )
+                .await?;
+            out(&if given.json {
+                obj! { "project" => found.id.as_str() }
+                    .spread(&answer)
+                    .pretty()
+            } else {
+                detach_words(&found.name, &found.short, &answer)
+            });
+            Ok(())
+        }
         "versions" => {
             given.check(&[], SCRIPT_USAGE)?;
             let [reference] = more else {
@@ -912,6 +961,33 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
 mod tests {
     use super::*;
     use crate::table::chars;
+
+    #[test]
+    fn detach_says_what_was_let_go() {
+        let answer = J::parse(r#"{"detached":{"source":"writer:6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50","blocks":12},"scripts":["6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50"],"rev":7}"#).unwrap();
+        let said = detach_words("Six Cases", "kx7jh", &answer);
+        assert!(
+            said.starts_with("Six Cases (kx7jh): detached from its script (writer:6f1c2a9e"),
+            "{said}"
+        );
+        assert!(said.contains("12 blocks"), "{said}");
+        assert!(
+            said.contains(&format!(
+                "Writer script {} no longer names it",
+                short_id("6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50")
+            )),
+            "{said}"
+        );
+        assert!(said.ends_with("Its clips and media stay."), "{said}");
+        let pasted =
+            J::parse(r#"{"detached":{"source":null,"blocks":1},"scripts":[],"rev":2}"#).unwrap();
+        assert_eq!(
+            detach_words("One", "aaaaa", &pasted),
+            "One (aaaaa): detached from its script (a pasted script, 1 block). Its clips and media stay."
+        );
+        assert!(SCRIPT_USAGE.contains("edit script detach <project>"));
+        assert!(crate::help::HELP.contains("edit script detach <project>"));
+    }
 
     #[test]
     fn scripts_fit_80_columns() {

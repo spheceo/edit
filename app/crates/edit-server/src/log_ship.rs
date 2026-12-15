@@ -749,6 +749,18 @@ pub async fn pull(
     dir: &Path,
     ending: &str,
 ) -> Result<Vec<PathBuf>, String> {
+    pull_from(&app.cloud, prefix, mac, asked, dir, ending).await
+}
+
+/// `pull` from `cloud` itself (`edit-server remote`, signed in on a home it doesn't serve).
+pub async fn pull_from(
+    cloud: &crate::cloud::Cloud,
+    prefix: &str,
+    mac: &str,
+    asked: u64,
+    dir: &Path,
+    ending: &str,
+) -> Result<Vec<PathBuf>, String> {
     let now = now_ms();
     let from = asked.max(now.saturating_sub(KEPT_DAYS * DAY));
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
@@ -756,8 +768,7 @@ pub async fn pull(
     let mut at = from - from % DAY;
     while at <= now {
         let day = day_of(&iso(at));
-        for object in app
-            .cloud
+        for object in cloud
             .list(&format!("{prefix}{mac}/{day}/"))
             .await
             .map_err(|error| error.message().to_owned())?
@@ -775,7 +786,7 @@ pub async fn pull(
     for key in keys {
         let path = dir.join(key.rsplit('/').next().unwrap_or(&key));
         if !path.exists() {
-            app.cloud
+            cloud
                 .download(&key, &path, None)
                 .await
                 .map_err(|error| error.message().to_owned())?;

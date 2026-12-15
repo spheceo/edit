@@ -7,6 +7,8 @@
 //!   GET  /api/projects/{id}/script/pull             what changed in the script Doc since the edit was made
 //!   POST /api/projects/{id}/script/pull             {apply?}: the Doc read again; `apply` takes its changed ranges
 //!   POST /api/projects/{id}/script/footage          {file, url | skip}: another link for footage, or go on without
+//!   POST /api/projects/{id}/script/detach           {detached: {source, blocks}, scripts, rev}: the edit let go of its
+//!                                                   script (#195), its clips and media kept, a revision of its own
 //!   GET  /api/projects/{id}/research                {articles, collecting, items}
 //!   POST /api/projects/{id}/research                {queries, per_query?}: images collected for review
 //!   POST /api/projects/{id}/research/{item}         {status, origin}: a found image kept, rejected or new again
@@ -37,6 +39,7 @@ pub fn routes() -> Router<Arc<App>> {
             get(pull_changes).post(pull),
         )
         .route("/api/projects/{id}/script/footage", post(footage))
+        .route("/api/projects/{id}/script/detach", post(detach))
         .route(
             "/api/projects/{id}/research",
             get(research_list).post(research_collect),
@@ -119,6 +122,59 @@ fn project_reply(app: &App, id: &str, live: &crate::store::Live) -> Response {
             live.json, live.rev
         ),
     )
+}
+
+/// The edit let go of its script (#195: a wrong edit that would otherwise sync back over the script it came from).
+/// `project.script` is cleared, with nothing else: its clips, media, captions and voice-overs stay as they are, and the
+/// save is a revision of its own (undo brings the script back). A Writer script it was made from no longer names
+/// it as its edit, and its import's job is forgotten; the script itself is never touched.
+async fn detach(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
+    live_or_404(&app, &id)?;
+    if app.project_scripts.working(&id) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "its script is importing now: wait for it (edit wait import), then detach",
+        ));
+    }
+    may_write(&app, &id)
+        .await?
+        .map_err(|why| ApiError::new(StatusCode::LOCKED, why))?;
+    let worker = Arc::clone(&app);
+    let project = id.clone();
+    let (live, (source, blocks), scripts) = crate::routes::blocking(move || {
+        let (live, detached) = worker.store.update(&project, "script-detach", |project| {
+            let Some(script) = project.script.take() else {
+                return Err("this project has no script to detach".to_owned());
+            };
+            Ok((script.source, script.blocks.len()))
+        })?;
+        worker.project_scripts.forget(&project);
+        let scripts = crate::writer_handoff::forget_project(worker.store.home(), &project)?;
+        crate::diag::info(
+            "script",
+            &format!(
+                "{}: detached from its script ({}, {} blocks); its clips stay",
+                live.project.name,
+                detached.0.as_deref().unwrap_or("pasted"),
+                detached.1
+            ),
+        );
+        Ok::<_, String>((live, detached, scripts))
+    })
+    .await?
+    .map_err(|why| {
+        if why == "this project has no script to detach" {
+            ApiError::new(StatusCode::CONFLICT, why)
+        } else {
+            bad(why)
+        }
+    })?;
+    Ok(Json(json!({
+        "detached": { "source": source, "blocks": blocks },
+        "scripts": scripts,
+        "rev": live.rev,
+    }))
+    .into_response())
 }
 
 /// The narration held, or let go: a yes isn't held again by the channel's add-on.

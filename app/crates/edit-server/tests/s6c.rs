@@ -535,8 +535,11 @@ async fn a_fast_effect_is_drawn_live_then_rendered_by_edits_compositor() {
     )
     .await;
     assert!(versions.unwrap_err().contains("signed in"));
+    // A sound is S6a-5's now: one with no sound.html says how to make it.
     let sound = tool(&client, &id, "make_sound", json!({ "name": "boom" })).await;
-    assert!(sound.unwrap_err().contains("isn't on this Edit server yet"));
+    assert!(sound
+        .unwrap_err()
+        .starts_with("effects/boom/ has no sound.html"));
     std::fs::write(dir.join("notes.txt"), "x".repeat(1500)).unwrap();
     let kept = tool(
         &client,

@@ -401,9 +401,19 @@ async fn an_export_is_rendered_listed_and_heard() {
         )
         .await;
     assert_eq!(now["export"]["state"], "done");
-    let jobs = live
-        .json(reqwest::Method::GET, "/api/host/jobs", None)
-        .await;
+    // Crossed off just after "done" is heard, as the Bun server did: the record and its clip map are written and synced
+    // between the two, which on a Mac (F_FULLFSYNC) outlasted the calls above, so asked at once it was always still
+    // listed there (Dec 15). Waited for until it's gone, or 5 s.
+    let mut jobs = Value::Null;
+    for _ in 0..100 {
+        jobs = live
+            .json(reqwest::Method::GET, "/api/host/jobs", None)
+            .await;
+        if jobs["jobs"].as_array().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(jobs["jobs"].as_array().unwrap().is_empty(), "{jobs}");
     let records: Value =
         serde_json::from_str(&std::fs::read_to_string(home.path().join("exports.json")).unwrap())

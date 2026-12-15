@@ -535,8 +535,9 @@ async fn a_fast_effect_is_drawn_live_then_rendered_by_edits_compositor() {
     )
     .await;
     assert!(versions.unwrap_err().contains("signed in"));
+    // make_sound is here since Slice 6a-5: an effect with no sound.html is told to write one.
     let sound = tool(&client, &id, "make_sound", json!({ "name": "boom" })).await;
-    assert!(sound.unwrap_err().contains("isn't on this Edit server yet"));
+    assert!(sound.unwrap_err().contains("has no sound.html"));
     std::fs::write(dir.join("notes.txt"), "x".repeat(1500)).unwrap();
     let kept = tool(
         &client,
@@ -613,6 +614,15 @@ for line in sys.stdin:
                 out.write(data)
             say({"id": ask, "frame": index, "bytes": len(data), "alpha": False, "seek_ms": 1, "shot_ms": 1, "write_ms": 1})
         say({"id": ask, "ok": True})
+    elif op == "encode":
+        # A Mac's helper makes the chunk's video itself (VideoToolbox there; FFmpeg's libx264 here), BT.709 as it does.
+        import subprocess
+        for index in message["indexes"]:
+            say({"id": ask, "frame": index, "bytes": 0, "alpha": False, "seek_ms": 1, "shot_ms": 1, "write_ms": 1})
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x00c800:s=%dx%d:r=%s,format=rgb24" % (width, height, message["rate"]),
+            "-frames:v", str(len(message["indexes"])), "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-c:v", "libx264", "-f", "mp4", message["out"]], check=True)
+        say({"id": ask, "ok": True, "restack": False})
     elif op == "shot":
         say({"id": ask, "data": base64.b64encode(png(width, height, (0, 200, 0, 255))).decode()})
     elif op == "alpha":
@@ -665,7 +675,13 @@ async fn a_page_is_rendered_in_webkit() {
     assert!(!done.stacked_alpha);
     let ops = std::fs::read_to_string(helper_dir.path().join("ops.log")).unwrap();
     assert!(ops.lines().any(|op| op == "load"), "{ops}");
-    assert!(ops.lines().any(|op| op == "frames"), "{ops}");
+    // A Mac's helper makes the video itself (render.rs); elsewhere it draws the frames FFmpeg makes it from.
+    let drew = if cfg!(target_os = "macos") {
+        "encode"
+    } else {
+        "frames"
+    };
+    assert!(ops.lines().any(|op| op == drew), "{ops}");
     let frame = client.get(&format!("/api/projects/{id}/frame/10")).await;
     assert!(
         near(middle(&frame.bytes), [0, 200, 0]),

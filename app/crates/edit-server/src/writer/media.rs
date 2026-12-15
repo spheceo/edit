@@ -7,8 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
-
 use crate::config;
 
 /// What a file holds: whether it has a picture, a sound, and how long it lasts.
@@ -23,50 +21,26 @@ fn tool(name: &str) -> String {
     config::tool(name).to_string_lossy().into_owned()
 }
 
-/// What `path` holds, from ffprobe; an error when it can't be read as footage.
+/// What `path` holds, read via `edit_engine::probe`; an error when it can't be read as footage.
 pub async fn streams(path: &Path) -> Result<Streams, String> {
-    let argv = vec![
-        tool("ffprobe"),
-        "-v".to_owned(),
-        "error".to_owned(),
-        "-show_entries".to_owned(),
-        "stream=codec_type:format=duration".to_owned(),
-        "-of".to_owned(),
-        "json".to_owned(),
-        path.to_string_lossy().into_owned(),
-    ];
-    let output = crate::process::run_async(argv, Duration::from_secs(60))
-        .await
-        .map_err(|error| format!("ffprobe: {error}"))?;
-    if !output.status.success() {
-        return Err(crate::process::last_line(
-            &String::from_utf8_lossy(&output.stderr),
-            "ffprobe couldn't read it",
-        ));
-    }
-    let found: Value = serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
-    let kinds: Vec<&str> = found
-        .get("streams")
-        .and_then(Value::as_array)
-        .map(|all| {
-            all.iter()
-                .filter_map(|one| one.get("codec_type").and_then(Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default();
-    let seconds = found
-        .get("format")
-        .and_then(|format| format.get("duration"))
-        .and_then(|duration| {
-            duration
-                .as_str()
-                .and_then(|text| text.parse::<f64>().ok())
-                .or_else(|| duration.as_f64())
-        })
-        .unwrap_or(0.0);
+    let owned = path.to_path_buf();
+    let info = tokio::task::spawn_blocking(move || {
+        edit_engine::probe::info_within(&owned, Duration::from_secs(60))
+    })
+    .await
+    .map_err(|error| format!("probe join: {error}"))??;
+    let video = info
+        .streams
+        .iter()
+        .any(|stream| stream.kind == edit_engine::probe::Kind::Video);
+    let audio = info
+        .streams
+        .iter()
+        .any(|stream| stream.kind == edit_engine::probe::Kind::Audio);
+    let seconds = info.format.duration.unwrap_or(0.0);
     Ok(Streams {
-        video: kinds.contains(&"video"),
-        audio: kinds.contains(&"audio"),
+        video,
+        audio,
         duration_ms: (seconds * 1000.0).round(),
     })
 }

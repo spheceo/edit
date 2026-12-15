@@ -517,35 +517,22 @@ fn tool(name: &str) -> String {
 async fn keyframe_before(path: &Path, time: f64) -> Result<f64, String> {
     for window in [20.0, 120.0, 600.0] {
         let from = (time - window).max(0.0);
-        let argv = vec![
-            tool("ffprobe"),
-            "-v".to_owned(),
-            "error".to_owned(),
-            "-select_streams".to_owned(),
-            "v:0".to_owned(),
-            "-skip_frame".to_owned(),
-            "nokey".to_owned(),
-            "-read_intervals".to_owned(),
-            format!("{from:.3}%{:.3}", time + 0.001),
-            "-show_entries".to_owned(),
-            "frame=best_effort_timestamp_time".to_owned(),
-            "-of".to_owned(),
-            "csv=p=0".to_owned(),
-            path.to_string_lossy().into_owned(),
-        ];
-        let output = crate::process::run_async(argv, Duration::from_secs(120))
-            .await
-            .map_err(|error| format!("Finding the excerpt's keyframe: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "Finding the excerpt's keyframe: the footage couldn't be read ({})",
-                crate::process::last_line(&output.stderr_text(), "ffprobe failed")
-            ));
-        }
-        let best = output
-            .stdout_text()
-            .lines()
-            .filter_map(|line| line.trim().trim_end_matches(',').parse::<f64>().ok())
+        let owned = path.to_path_buf();
+        let points = tokio::task::spawn_blocking(move || {
+            edit_engine::probe::keyframes(
+                &owned,
+                edit_engine::probe::Span::Between(from, time + 0.001),
+                true,
+                Duration::from_secs(120),
+            )
+        })
+        .await
+        .map_err(|error| format!("Finding the excerpt's keyframe: {error}"))?
+        .map_err(|error| {
+            format!("Finding the excerpt's keyframe: the footage couldn't be read ({error})")
+        })?;
+        let best = points
+            .into_iter()
             .filter(|pts| *pts <= time + 1e-6)
             .fold(None, |best: Option<f64>, pts| {
                 Some(best.map_or(pts, |best| best.max(pts)))

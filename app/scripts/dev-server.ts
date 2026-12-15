@@ -48,8 +48,6 @@ const WATCHED: { dir: string; recursive: boolean; matches: (file: string) => boo
         recursive: true,
         matches: (file: string) => /\.(rs|wgsl|html|js|json|txt)$/.test(file),
       })),
-      // The effect pages edit-server embeds (include_str!) until they move into its crate.
-      { dir: join(ROOT, "apps/server/src"), recursive: false, matches: (file) => file.endsWith(".html") },
     ];
 
 const say = (line: string) => console.error(`dev: ${line}`);

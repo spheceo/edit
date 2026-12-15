@@ -157,9 +157,11 @@ pub fn check_host(
     }
     // A coded effect's page has no origin of its own, so what it loads from its own folder comes as a stranger's request
     // would (an Origin of "null" or none, cross-site, no Referer): let in by the path alone, which holds the key.
+    // A graphic thumbnail's sandboxed iframe also has origin "null" and reads Edit's bundled house fonts.
     if get
         && origin.is_none_or(|origin| origin == "null")
-        && strangers.is_some_and(|prefix| path.starts_with(prefix))
+        && (strangers.is_some_and(|prefix| path.starts_with(prefix))
+            || path.starts_with("/api/thumbnails/fonts/"))
     {
         return None;
     }
@@ -215,7 +217,7 @@ pub fn check_api_access(
         return None;
     }
     // An idea's case video FFmpeg reads for frames: its random token is the key (the route 404s any other).
-    if read && idea_frames(path) {
+    if read && (idea_frames(path) || path.starts_with("/api/thumbnails/fonts/")) {
         return None;
     }
     let host = header(headers, header::HOST).unwrap_or("");

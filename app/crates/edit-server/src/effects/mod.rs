@@ -62,9 +62,9 @@ use crate::App;
 pub use hash::fingerprint;
 
 /// Edit's side of every effect page, put in ahead of the page's own code.
-pub const RUNTIME: &str = include_str!("../../../../apps/server/src/effect_runtime.html");
+pub const RUNTIME: &str = include_str!("effect_runtime.html");
 /// What Edit watches while a page gets ready: no part of a render's key, as it changes no picture.
-pub const WATCH: &str = include_str!("../../../../apps/server/src/effect_watch.html");
+pub const WATCH: &str = include_str!("effect_watch.html");
 /// The page an effect's folder must have (or `FAST_ENTRY`).
 pub const ENTRY: &str = "scene.html";
 /// An effect of text and solids Edit's compositor draws (`edit_engine::fast_effect::FastEffect`, as JSON).

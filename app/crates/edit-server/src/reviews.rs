@@ -1762,12 +1762,6 @@ fn ffmpeg() -> String {
     crate::config::tool("ffmpeg").to_string_lossy().into_owned()
 }
 
-fn ffprobe() -> String {
-    crate::config::tool("ffprobe")
-        .to_string_lossy()
-        .into_owned()
-}
-
 /// Runs a share's tool to its end (its stdout), ended by the share's Cancel or past `most`.
 async fn run_tool(argv: Vec<String>, stop: &Arc<Stop>, most: Duration) -> Result<Vec<u8>, String> {
     let stop = Arc::clone(stop);
@@ -1913,23 +1907,14 @@ fn number_of(value: Option<&Value>) -> Option<f64> {
 }
 
 async fn probe_json(path: &Path) -> Option<Value> {
-    let argv = vec![
-        ffprobe(),
-        "-v".to_owned(),
-        "error".to_owned(),
-        "-show_streams".to_owned(),
-        "-show_format".to_owned(),
-        "-of".to_owned(),
-        "json".to_owned(),
-        path.to_string_lossy().into_owned(),
-    ];
-    let done = crate::process::run_async(argv, Duration::from_secs(60))
-        .await
-        .ok()?;
-    if !done.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&done.stdout).ok()
+    let owned = path.to_path_buf();
+    let info = tokio::task::spawn_blocking(move || {
+        edit_engine::probe::info_within(&owned, Duration::from_secs(60))
+    })
+    .await
+    .ok()?
+    .ok()?;
+    Some(info.to_json(&path.to_string_lossy()))
 }
 
 fn stream_of<'a>(probe: &'a Value, kind: &str) -> Option<&'a Value> {

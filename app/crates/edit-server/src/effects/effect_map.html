@@ -1,0 +1,610 @@
+<script>
+// Edit's map for a coded effect, served as `edit-map/map.js` in the effect's
+// own folder (effect_map.ts). Google's Photorealistic 3D Tiles in CesiumJS,
+// the camera the effect's to aim in seek(t):
+//
+//   const map = await EditMap.open({ tone: "dark" });          // fills the page, under everything else on it
+//   const place = await map.find("Tarrytown Police Department");  // { lat, lon, address, ground, roof, outline, ridge }
+//   window.seek = (t) => {
+//     map.look(place, { heading: 20 - t * 3, tilt: 40, range: 350 - t * 10 });   // or map.fly({ lon, lat, height, heading, tilt, roll })
+//     const at = map.screen(place.lon, place.lat, place.roof);   // where a point is on the page, to pin anything to it
+//     map.stand(words, { ...place, height: place.roof + 4, width: 60, facing: "building" });   // an element standing in the world, upright like a sign, along the building
+//     map.glow(place, { strength: Math.min(1, t / 0.5) });       // the building lit red where it stands (a fade in, here)
+//     …
+//     return map.draw();
+//   };
+//
+// In the viewer the map plays live and sharpens as its tiles come in; in
+// Edit's own Chrome (the agent's stills, the render) draw() waits for every
+// tile the frame needs, as V1's map render did.
+(() => {
+  const here = new URL(location.href);
+  const base = new URL("edit-map/", here);
+  // Edit's own Chrome opens the page by itself; the viewer frames it.
+  const driven = window.parent === window;
+  const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+  // How long a wait for tiles goes on with none coming before it's given up. Longer than Edit's page quiet time now:
+  // Edit's tile proxy retries a hung or transiently failed tile within this time (relay.ts), and a frame must not be
+  // drawn half-loaded while one retry is still under way. A test names a shorter one (map.js?stall=ms).
+  const STALL = Number(new URL(document.currentScript?.src ?? location.href).searchParams.get("stall")) || 30000;
+
+  // The tiles' links are paths on the relay (/v1/3dtiles/…): brought under the
+  // folder, where Edit passes them on with its sign-in. On a loopback name in
+  // Chrome they're spread over t0…t7.localhost, the same tile always from the
+  // same one: six at a time a host, a map's hundreds took minutes (V1, Oct 28).
+  const loopback = /^(127\.0\.0\.1|localhost|[a-z0-9-]+\.localhost)$/i.test(here.hostname) && here.port !== "";
+  let spread = /Chrome\//.test(navigator.userAgent) && loopback;
+  let spreadProbed = spread || !loopback;
+  const probeSpread = async () => {
+    if (spreadProbed) return;
+    spreadProbed = true;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 500) : 0;
+    try {
+      const r = await fetched(`http://t0.localhost:${here.port}${base.pathname}map.js`, ctrl ? { signal: ctrl.signal } : undefined);
+      if (r.ok) spread = true;
+    } catch {
+      // Older OS without RFC 6761 *.localhost loopback resolution: stay on the page's own host.
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  const TILES = `${base.pathname}v1/3dtiles/`;
+  const tile = (href) => {
+    let url;
+    try {
+      url = new URL(String(href), here);
+    } catch {
+      return href;
+    }
+    if (url.port !== here.port) return href;
+    let path = url.pathname;
+    if (path.startsWith("/v1/3dtiles/")) path = TILES + path.slice("/v1/3dtiles/".length);
+    else if (!path.startsWith(TILES)) return href;
+    if (!spread) return `${here.protocol}//${here.host}${path}${url.search}`;
+    let hash = 0;
+    for (let i = 0; i < path.length; i++) hash = (hash * 31 + path.charCodeAt(i)) | 0;
+    return `http://t${Math.abs(hash) % 8}.localhost:${here.port}${path}${url.search}`;
+  };
+
+  // How the tiles are coming (Nov 17, Sphe's M4, busy with an import, downloads and censor checks: find() gave its
+  // heights a fixed 15 s and every map date title failed "the map's tiles didn't come in time", while they were still
+  // coming, each level of Google's tree a round trip through Edit and the relay). A wait goes on while any tile's bytes
+  // are arriving, and stops at once on a refusal, saying it (signed out, no key, today's maps used up, a key Google
+  // blocks), never as a timeout.
+  const tiles = { came: 0, waiting: 0, refused: null, failed: null };
+  const isTile = (href) => {
+    try {
+      return new URL(String(href), here).pathname.includes("/v1/3dtiles/");
+    } catch {
+      return false;
+    }
+  };
+  const answered = (status, text) => {
+    tiles.came = Date.now();
+    if (status >= 200 && status < 400) return;
+    const said = refusalOf(status, text);
+    if (said.refused) tiles.refused ??= said.words;
+    else tiles.failed = said.words;
+  };
+  const open = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    if (isTile(url) && !this.__editTile) {
+      this.__editTile = true;
+      this.addEventListener("loadstart", () => (tiles.waiting += 1));
+      this.addEventListener("progress", () => (tiles.came = Date.now()));
+      this.addEventListener("error", () => (tiles.failed = "Edit's server didn't answer"));
+      // Heard on load, ahead of Cesium's own onload (set after this), so a refusal is known before Cesium acts on it.
+      this.addEventListener("load", () => answered(this.status, this.status >= 400 ? textOf(this) : ""));
+      this.addEventListener("loadend", () => {
+        tiles.waiting = Math.max(0, tiles.waiting - 1);
+      });
+    }
+    return open.call(this, method, tile(url), ...rest);
+  };
+  const fetched = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    if (!(typeof input === "string" || input instanceof URL)) return fetched(input, init);
+    const asked = fetched(tile(input), init);
+    if (!isTile(input)) return asked;
+    tiles.waiting += 1;
+    return asked.then(
+      async (answer) => {
+        tiles.waiting = Math.max(0, tiles.waiting - 1);
+        answered(answer.status, answer.ok ? "" : await answer.clone().text().catch(() => ""));
+        return answer;
+      },
+      (error) => {
+        tiles.waiting = Math.max(0, tiles.waiting - 1);
+        if (error?.name !== "AbortError") tiles.failed = "Edit's server didn't answer";
+        throw error;
+      },
+    );
+  };
+
+  /** A failed tile request's body as text, whatever Cesium asked it as. */
+  function textOf(request) {
+    try {
+      if (request.responseType === "" || request.responseType === "text") return request.responseText;
+      if (request.responseType === "json") return JSON.stringify(request.response);
+      if (request.responseType === "arraybuffer" && request.response) return new TextDecoder().decode(request.response);
+    } catch {}
+    return "";
+  }
+
+  /**
+   * What a failed tile answer means, in a line: a refusal (the map can't come until something changes: a sign-in, the
+   * relay's key, today's maps, Google's say on the key) or a failure that may pass (a missing tile, Google or the relay
+   * down a moment, Edit offline), which only says why if the tiles then stop coming.
+   */
+  function refusalOf(status, text) {
+    let said = null;
+    let google = null;
+    try {
+      const value = JSON.parse(text);
+      if (typeof value?.error === "string") said = value.error;
+      else if (typeof value?.error?.message === "string") google = value.error.message;
+      else if (Array.isArray(value) && typeof value[0]?.error?.message === "string") google = value[0].error.message;
+    } catch {}
+    const short = (words) => (words.length > 200 ? `${words.slice(0, 199)}…` : words);
+    // Edit's relay says why in its own words: signed out, no key on it yet, too many at once, today's maps used up.
+    if (said !== null) {
+      if (/could not reach Edit's relay/.test(said)) return { refused: false, words: short(said) };
+      return { refused: status !== 404 && status !== 500 && status !== 502 && status !== 504, words: `the map's tiles were refused: ${short(said)}` };
+    }
+    const from = google === null ? "" : ` (Google: ${short(google)})`;
+    if (status === 401 || status === 403) return { refused: true, words: `Google refused the map's key${from}` };
+    if (status === 429) return { refused: true, words: `Google's map quota is used up for now${from}` };
+    if (status === 400 || status === 410) return { refused: true, words: `Google ended the map's session: look again and a new one starts${from}` };
+    return { refused: false, words: `Google answered ${status}${from}` };
+  }
+
+  // The page has no origin, so every picture is another's to it: one Cesium loads as a plain <img> (its sky's, its
+  // sun's) taints WebGL and stops the drawing. Asked for openly instead (Edit says a page of no origin may read them).
+  const Picture = window.Image;
+  window.Image = function Image(width, height) {
+    const image = new Picture(width, height);
+    image.crossOrigin = "anonymous";
+    return image;
+  };
+  window.Image.prototype = Picture.prototype;
+
+  window.CESIUM_BASE_URL = new URL("cesium/", base).href;
+  let loading = null;
+  const library = () =>
+    (loading ??= new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = new URL("cesium/Cesium.js", base).href;
+      script.onload = () => resolve(window.Cesium);
+      script.onerror = () => reject(new Error("the map library didn't load (Edit fetches it once from jsDelivr)"));
+      document.head.appendChild(script);
+    }));
+
+/*ROOF_GLOW*/
+
+  // V1's map grades (map_page.html), on the GPU as the scene's last stage:
+  // natural is a stop down, dark greyer and darker, night dark blue; none is Google's picture as it is.
+  const TONES = { none: null, natural: [0, [1, 1, 1], 1], dark: [0.65, [0.85, 0.92, 1.0], 0.72], night: [0.75, [0.55, 0.78, 1.0], 0.55] };
+  const grade = (Cesium, scene, tone) => {
+    const look = TONES[tone];
+    if (look === undefined) throw new Error(`tone is ${Object.keys(TONES).join(", ")}`);
+    if (look === null) return;
+    const [grey, tint, dim] = look;
+    const f = (x) => x.toFixed(4);
+    scene.postProcessStages.add(
+      new Cesium.PostProcessStage({
+        fragmentShader: `
+          uniform sampler2D colorTexture;
+          in vec2 v_textureCoordinates;
+          vec3 toLinear(vec3 s) { return mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), s)); }
+          vec3 toSrgb(vec3 l) { return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), l)); }
+          void main() {
+            vec4 c = texture(colorTexture, v_textureCoordinates);
+            vec3 v = toSrgb(toLinear(clamp(c.rgb, 0.0, 1.0)) * 0.5);
+            float luma = dot(v, vec3(0.2126, 0.7152, 0.0722));
+            v = (v + (luma - v) * ${f(grey)}) * vec3(${tint.map(f).join(", ")}) * ${f(dim)};
+            out_FragColor = vec4(v, c.a);
+          }`,
+      }),
+    );
+  };
+
+  async function openMap(options = {}) {
+    const [Cesium] = await Promise.all([library(), probeSpread()]);
+    const holder =
+      options.container ??
+      (() => {
+        const div = document.createElement("div");
+        div.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden";
+        document.body.prepend(div);
+        return div;
+      })();
+    // Cesium's own sizing (its widgets.css): the canvas fills the map's box.
+    const style = document.createElement("style");
+    style.textContent = ".cesium-widget, .cesium-widget canvas { width: 100%; height: 100%; display: block; }";
+    document.head.appendChild(style);
+    const credits = document.createElement("div");
+    credits.style.display = "none";
+    document.body.appendChild(credits);
+    Cesium.GoogleMaps.mapTilesApiEndpoint = new Cesium.Resource({ url: base.href });
+    Cesium.GoogleMaps.defaultApiKey = "relay";
+    // Its credit's logo is on Cesium's site, which the page can't reach: the words instead.
+    Cesium.GoogleMaps.getDefaultCredit = () => new Cesium.Credit("Google", true);
+    Cesium.RequestScheduler.maximumRequests = 64;
+    Cesium.RequestScheduler.maximumRequestsPerServer = 48;
+    const widget = new Cesium.CesiumWidget(holder, {
+      globe: false,
+      baseLayer: false,
+      useDefaultRenderLoop: false,
+      creditContainer: credits,
+      // What breaks a frame goes to the effect's runtime (it reports it), not into a panel over the picture.
+      showRenderLoopErrors: false,
+      contextOptions: { webgl: { preserveDrawingBuffer: true } },
+    });
+    const scene = widget.scene;
+    const camera = scene.camera;
+    // A map that loses its drawing (the graphics card out of memory, a tab in the background, a page holding too many
+    // maps: Chrome drops the oldest past 16) stays black for good: Cesium can't take it back (Sphe, Nov 13: "sometimes I
+    // will tab away and come back, and the screen is just blank"). The viewer's page loads itself again, and the moment
+    // it's on comes back with its ready; in Edit's Chrome the frame fails saying why (it said only "Error").
+    let lost = false;
+    widget.canvas.addEventListener("webglcontextlost", () => {
+      lost = true;
+      if (!driven) setTimeout(() => location.reload(), 500);
+    });
+    // Gone (the agent saved it again, the playhead moved on): its drawing given back now, not when Chrome gets to it,
+    // so the maps the viewer loads one after another don't add up to the 16.
+    addEventListener("pagehide", () => scene.context?._gl?.getExtension("WEBGL_lose_context")?.loseContext());
+    scene.backgroundColor = Cesium.Color.BLACK;
+    scene.rethrowRenderErrors = true;
+    scene.postProcessStages.fxaa.enabled = true;
+    scene.screenSpaceCameraController.enableInputs = false;
+    scene.screenSpaceCameraController.enableCollisionDetection = false;
+    // Live it's drawn smaller than the frame (the viewer shows it smaller still); Edit's Chrome draws it whole.
+    const preview = 0.75;
+    widget.resolutionScale = driven ? 1 : preview;
+    grade(Cesium, scene, options.tone ?? "natural");
+    // What Edit's render says of the map afterwards (effects.ts reads it): whether its frames had tiles, what failed,
+    // and the GPU it drew on. One entry a map on the page.
+    let renderer = "";
+    try {
+      const gl = scene.context?._gl;
+      const debug = gl?.getExtension("WEBGL_debug_renderer_info");
+      renderer = String((debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl?.getParameter(gl.RENDERER)) ?? "");
+    } catch {}
+    const report = {
+      version: 1,
+      driven,
+      tone: options.tone ?? "natural",
+      renderer,
+      frames: 0,
+      frames_with_tiles: 0,
+      empty_frames: 0,
+      tile_failures: 0,
+      tile_failure_keys: [],
+      last_tile_failure: null,
+      selected: 0,
+      triangles: 0,
+      pending: 0,
+      processing: 0,
+      max_geometric_error: 0,
+    };
+    (window.__editMapReports ??= []).push(report);
+    let tileset;
+    try {
+      tileset = await Cesium.createGooglePhotorealistic3DTileset(
+        { onlyUsingWithGoogleGeocoder: true },
+        { maximumScreenSpaceError: driven ? 4 : 8, enableCollision: false, showCreditsOnScreen: true },
+      );
+    } catch (error) {
+      // Cesium's own words for a refused root are "Request has failed. Status Code: 503": the answer's instead.
+      if (tiles.refused !== null) throw new Error(tiles.refused);
+      if (tiles.failed !== null) throw new Error(`the map didn't open: ${tiles.failed}`);
+      throw error instanceof Error ? error : new Error(`the map didn't open: ${String(error?.statusCode ? `status ${error.statusCode}` : error)}`);
+    }
+    // The camera moves every frame: every tile a view needs is asked for at once.
+    tileset.foveatedScreenSpaceError = false;
+    tileset.cullRequestsWhileMoving = false;
+    scene.primitives.add(tileset);
+
+    // One moment of the day, so nothing in the picture follows the clock.
+    const NOON = Cesium.JulianDate.fromIso8601("2026-06-21T12:00:00Z");
+    const LOST = "the map lost its drawing (WebGL context lost: the graphics card ran out of memory, or too many maps were open at once)";
+    const render = () => {
+      if (lost) throw new Error(LOST);
+      try {
+        widget.resize();
+        scene.initializeFrame();
+        scene.render(NOON);
+      } catch (error) {
+        throw lost ? new Error(LOST) : error;
+      }
+    };
+
+    // Tiles come in through the tileset too (a tile's content ready), which counts as them coming. One whose content
+    // fails leaves its parent in the frame (lower detail) or a hole, which the render's report says.
+    tileset.tileLoad.addEventListener(() => (tiles.came = Date.now()));
+    tileset.tileFailed?.addEventListener((error) => {
+      const key = String(error?.url ?? error?.message ?? error).slice(0, 300);
+      if (!report.tile_failure_keys.includes(key)) report.tile_failure_keys.push(key);
+      report.tile_failures = report.tile_failure_keys.length;
+      report.last_tile_failure = typeof error?.message === "string" ? error.message.slice(0, 200) : key.slice(0, 200);
+    });
+    /** Why a wait for tiles is given up: none came for STALL ms. */
+    const stalled = () =>
+      `the map's tiles stopped coming: none came in ${Math.round(STALL / 1000)} s` +
+      (tiles.waiting > 0 ? `, ${tiles.waiting} asked for and unanswered (Edit's server or its relay isn't answering)` : "") +
+      (tiles.failed !== null ? `; the last answer: ${tiles.failed}` : "");
+    // Draws Google's work out while a promise of its is pending (a height asked of the tiles needs the scene drawing), for
+    // as long as tiles keep coming: on a busy Mac a place's heights took past the 15 s they had.
+    const pump = async (promise) => {
+      let settled = false;
+      promise.then(() => (settled = true), () => (settled = true));
+      const started = Date.now();
+      while (!settled) {
+        if (tiles.refused !== null) throw new Error(tiles.refused);
+        if (Date.now() - Math.max(tiles.came, started) > STALL) throw new Error(stalled());
+        render();
+        await sleep(30);
+      }
+      return promise.catch((error) => {
+        throw tiles.refused !== null ? new Error(tiles.refused) : error instanceof Error ? error : new Error(`the map's tiles failed (${error?.statusCode ? `status ${error.statusCode}` : String(error)})`);
+      });
+    };
+    const heights = async (points) => {
+      const found = await pump(scene.sampleHeightMostDetailed(points.map(([lon, lat]) => Cesium.Cartographic.fromDegrees(lon, lat))));
+      return found.map((c) => (c && Number.isFinite(c.height) ? c.height : null));
+    };
+
+    const places = new Map();
+    /**
+     * The way its building's long side runs (a house's roof ridge, a block's front), degrees clockwise from north
+     * between 0 and 180; null without an outline (Sphe, Nov 13, of a sign stood square to the camera over a street of
+     * houses: "look at the line of the roof of the house: the elements on top aren't in line with that").
+     */
+    const ridgeOf = (outline, lat) => {
+      if (!outline) return null;
+      const across = Math.cos(toRadians(lat));
+      let best = null, most = 0;
+      for (let at = 0; at < outline.length; at++) {
+        const [a, b] = [outline[at], outline[(at + 1) % outline.length]];
+        const east = (b[0] - a[0]) * across, north = b[1] - a[1], long = Math.hypot(east, north);
+        if (long > most) { most = long; best = (Cesium.Math.toDegrees(Math.atan2(east, north)) + 360) % 180; }
+      }
+      return best;
+    };
+    /** A place by address, name or "lat, lon": where it is, the ground there, its building's outline and roof (null without one). */
+    const find = (place) => {
+      if (!places.has(place)) places.set(place, (async () => {
+        if (typeof place !== "string" || place.trim() === "") throw new Error("find(place) takes an address, a name or \"lat, lon\"");
+        const answer = await fetched(new URL(`place?q=${encodeURIComponent(place)}`, base).href);
+        const found = await answer.json();
+        if (!answer.ok) throw new Error(found.error || `couldn't find ${place}`);
+        let { lat, lon } = found;
+        let outline = Array.isArray(found.outline) && found.outline.length > 2 ? found.outline : null;
+        if (outline) {
+          // The building's middle, not the address's point (on a big lot they're far apart).
+          const first = outline[0], last = outline[outline.length - 1];
+          const ring = first[0] === last[0] && first[1] === last[1] ? outline.slice(0, -1) : outline;
+          lon = ring.reduce((sum, p) => sum + p[0], 0) / ring.length;
+          lat = ring.reduce((sum, p) => sum + p[1], 0) / ring.length;
+          outline = ring;
+        }
+        const metres = (dx, dy) => [lon + dx / (111320 * Math.cos((lat * Math.PI) / 180)), lat + dy / 110540];
+        // The ground: the lowest of a few points around it (the place itself may be a roof or a tree).
+        const around = [[lon, lat]];
+        for (let i = 0; i < 8; i++) around.push(metres(45 * Math.cos((i / 8) * Math.PI * 2), 45 * Math.sin((i / 8) * Math.PI * 2)));
+        // Looking up at the sky while the heights are found: only the tiles under the points load, not a whole
+        // view's (four render Chromes loading both at once ran past the page's 20 s to be ready).
+        camera.setView({ destination: Cesium.Cartesian3.fromDegrees(lon, lat, 900), orientation: { heading: 0, pitch: Cesium.Math.toRadians(89), roll: 0 } });
+        const ground = Math.min(...(await heights(around)).filter((h) => h !== null).concat([Infinity]));
+        let roof = null;
+        if (outline) {
+          const inside = outline.map((p) => [lon + (p[0] - lon) * 0.6, lat + (p[1] - lat) * 0.6]).concat([[lon, lat]]);
+          const tops = (await heights(inside)).filter((h) => h !== null).sort((a, b) => a - b);
+          roof = tops.length ? Math.max(ground + 3, tops[Math.floor(tops.length / 2)]) : null;
+        }
+        if (!Number.isFinite(ground)) throw new Error(`couldn't find the ground at ${place}`);
+        return { name: place, address: found.address, lat, lon, ground, roof, outline, ridge: ridgeOf(outline, lat) };
+      })());
+      // A failure is asked again next time.
+      places.get(place).catch(() => places.delete(place));
+      return places.get(place);
+    };
+
+    const toRadians = Cesium.Math.toRadians;
+    /** Wide views are drawn at 1.5x in Edit's Chrome: a city from far off is thousands of small roofs, which shimmer at 1x (V1, Oct 21). */
+    let ground = 0;
+    /** The camera circling a point: heading (degrees clockwise from north), tilt (0 straight down, 90 level), range (metres from it). */
+    const look = (target, view = {}) => {
+      const height = target.height ?? target.ground ?? 0;
+      ground = target.ground ?? height;
+      const tilt = Math.min(Math.max(view.tilt ?? 45, 0.01), 90);
+      camera.lookAt(Cesium.Cartesian3.fromDegrees(target.lon, target.lat, height), new Cesium.HeadingPitchRange(toRadians(view.heading ?? 0), toRadians(tilt - 90), view.range ?? 300));
+      camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+      if (view.roll) camera.twistRight(toRadians(view.roll));
+    };
+    /** The camera itself at a point (height in metres on the map's scale: a place's ground plus how high above it), turned: heading, tilt (0 straight down, 90 level) and roll. */
+    const fly = (view) => {
+      camera.setView({
+        destination: Cesium.Cartesian3.fromDegrees(view.lon, view.lat, view.height),
+        orientation: { heading: toRadians(view.heading ?? 0), pitch: toRadians((view.tilt ?? 0) - 90), roll: toRadians(view.roll ?? 0) },
+      });
+      if (view.ground !== undefined) ground = view.ground;
+    };
+    /** Where a point (degrees, and metres on the map's scale, as a place's ground and roof) is on the page, in its pixels; null behind the camera. */
+    const screen = (lon, lat, height = 0) => onPage(Cesium.Cartesian3.fromDegrees(lon, lat, height));
+
+    /** Where a point of the world is on the page, in its pixels; null behind the camera. */
+    const onPage = (point) => {
+      const toward = Cesium.Cartesian3.subtract(point, camera.positionWC, new Cesium.Cartesian3());
+      if (Cesium.Cartesian3.dot(toward, camera.directionWC) <= 0) return null;
+      const at = scene.cartesianToCanvasCoordinates(point);
+      if (!at) return null;
+      const box = holder.getBoundingClientRect();
+      return { x: box.left + at.x, y: box.top + at.y };
+    };
+    /**
+     * Anything on the page (text, a canvas, a card) set into the world, seen
+     * through the map's camera wherever it moves (Sphe, Nov 13: the text and
+     * waveform over a 3D aerial "doesn't seem to be standing up straight with
+     * respect to that angle… I think the agent should know the angle"; the
+     * agent had worked the geometry out by hand and stood them square to the
+     * camera, leaning back with its tilt, not upright on the ground). Upright
+     * like a sign planted at { lon, lat }, its bottom edge at `height` (metres
+     * on the map's scale; a place's ground by default), `width` metres wide and
+     * as tall as the element's shape makes it, its face turned to `facing`
+     * (degrees clockwise from north; the camera's side by default: a fixed one
+     * keeps it standing still while the camera circles it; "building": along
+     * the place's building, its roof line, face on the camera's side). `lean` tips it
+     * back on its bottom edge by that many degrees (0 upright, 90 lying on its
+     * back), `roll` turns it clockwise as seen from its front, on the middle of
+     * its bottom edge. `flat`: lying on the ground, centred on the point, its
+     * top edge away from `facing`'s side. Call it in seek(t) after aiming the camera; answers its
+     * corners on the page (top-left, top-right, bottom-right, bottom-left), or
+     * null when it's behind the camera (then hidden).
+     */
+    const stand = (element, at) => {
+      const w = element.offsetWidth || element.width, h = element.offsetHeight || element.height;
+      const width = at.width ?? 50, tall = (width * h) / w;
+      const origin = Cesium.Cartesian3.fromDegrees(at.lon, at.lat, at.height ?? at.ground ?? 0);
+      const frame = Cesium.Transforms.eastNorthUpToFixedFrame(origin);
+      const toward = Cesium.Math.toDegrees(camera.heading) + 180;
+      // "building": along its long side (the place's ridge), its face on the side the camera's on.
+      let facing = at.facing ?? toward;
+      if (facing === "building") {
+        if (typeof at.ridge !== "number") throw new Error("facing \"building\" needs a place with a building (its ridge, from find()); this one has none: give facing in degrees");
+        const sides = [at.ridge + 90, at.ridge + 270];
+        const off = (heading) => Math.abs(((heading - toward) % 360 + 540) % 360 - 180);
+        facing = off(sides[0]) <= off(sides[1]) ? sides[0] : sides[1];
+      }
+      facing = toRadians(facing);
+      // Seen from its front, its right runs a quarter turn anticlockwise of where it faces, its top straight up;
+      // leant back, its top tips away from the front (flat at 90); rolled, both turn clockwise as seen from the front.
+      const level = [Math.sin(facing - Math.PI / 2), Math.cos(facing - Math.PI / 2), 0];
+      const front = [Math.sin(facing), Math.cos(facing), 0];
+      const lean = toRadians(at.flat ? 90 : at.lean ?? 0), roll = toRadians(at.roll ?? 0);
+      const tipped = [-Math.sin(lean) * front[0], -Math.sin(lean) * front[1], Math.cos(lean)];
+      const right = level.map((one, axis) => Math.cos(roll) * one - Math.sin(roll) * tipped[axis]);
+      const rise = level.map((one, axis) => Math.sin(roll) * one + Math.cos(roll) * tipped[axis]);
+      const base = at.flat ? -tall / 2 : 0;
+      const corner = (across, up) => onPage(Cesium.Matrix4.multiplyByPoint(frame, new Cesium.Cartesian3(right[0] * across + rise[0] * up, right[1] * across + rise[1] * up, right[2] * across + rise[2] * up), new Cesium.Cartesian3()));
+      const quad = [corner(-width / 2, base + tall), corner(width / 2, base + tall), corner(width / 2, base), corner(-width / 2, base)];
+      Object.assign(element.style, { position: "absolute", left: "0px", top: "0px", margin: "0px", transformOrigin: "0 0" });
+      if (quad.some((one) => one === null)) {
+        element.style.visibility = "hidden";
+        return null;
+      }
+      // The element's box onto those four corners: a projective map from its own pixels (Heckbert's square to quad).
+      const [p0, p1, p2, p3] = quad;
+      const sx = p0.x - p1.x + p2.x - p3.x, sy = p0.y - p1.y + p2.y - p3.y;
+      const dx1 = p1.x - p2.x, dx2 = p3.x - p2.x, dy1 = p1.y - p2.y, dy2 = p3.y - p2.y;
+      const den = dx1 * dy2 - dx2 * dy1;
+      const g = (sx * dy2 - dx2 * sy) / den, k = (dx1 * sy - sx * dy1) / den;
+      const a = p1.x - p0.x + g * p1.x, b = p3.x - p0.x + k * p3.x, d = p1.y - p0.y + g * p1.y, e = p3.y - p0.y + k * p3.y;
+      element.style.transform = `matrix3d(${a / w},${d / w},0,${g / w},${b / h},${e / h},0,${k / h},0,0,1,0,${p0.x},${p0.y},0,1)`;
+      element.style.visibility = "visible";
+      return quad;
+    };
+
+    /** What the last frame Edit draws had of the tileset in it, kept for the render's report. */
+    const noteFrame = () => {
+      if (!driven) return;
+      const stats = tileset.statistics ?? {};
+      const selected = tileset._selectedTiles ?? [];
+      report.frames += 1;
+      report.selected = stats.selected ?? 0;
+      report.triangles = stats.numberOfTrianglesSelected ?? 0;
+      report.pending = (stats.numberOfPendingRequests ?? 0) + (stats.numberOfAttemptedRequests ?? 0);
+      report.processing = stats.numberOfTilesProcessing ?? 0;
+      report.max_geometric_error = selected.reduce((most, tile) => Math.max(most, tile.geometricError ?? 0), 0);
+      if (report.selected > 0 && report.triangles > 0) report.frames_with_tiles += 1;
+      else report.empty_frames += 1;
+    };
+
+    // A frame waits while its tiles keep coming, never for being slow (V1: "a render is stopped only when it stalls";
+    // capped at 6 s a frame, the first frames of a render came out a blur, Nov 12), up to 45 s in all: Edit gives a
+    // frame's drawing a minute (effects.ts). A refusal fails the frame, saying it, where it drew an empty map. So does
+    // a stall now: a frame is never drawn with tiles still missing and the render called done (#122).
+    let drawing = 0;
+    /** Draws the camera's view: live, at once and again as tiles come in; in Edit's Chrome, a Promise done once they're all in. */
+    const draw = () => {
+      if (driven) {
+        const above = camera.positionCartographic.height - ground;
+        const scale = above >= 450 ? 1.5 : 1;
+        if (widget.resolutionScale !== scale) widget.resolutionScale = scale;
+      }
+      render();
+      const mine = ++drawing;
+      if (!driven) {
+        const refine = () => {
+          if (mine !== drawing) return;
+          render();
+          if (!tileset.tilesLoaded) setTimeout(refine, 50);
+        };
+        setTimeout(refine, 50);
+        return undefined;
+      }
+      const started = Date.now();
+      const settling = (async () => {
+        await sleep(0);
+        render();
+        let idleTicks = 0;
+        while (!tileset.tilesLoaded && mine === drawing) {
+          if (tiles.refused !== null) throw new Error(tiles.refused);
+          const now = Date.now();
+          if (now - Math.max(tiles.came, started) > STALL) throw new Error(stalled());
+          if (now - started > 45000) {
+            const waiting = tiles.waiting > 0 ? `, ${tiles.waiting} asked for and unanswered` : "";
+            throw new Error(`the map's tiles didn't finish loading in 45 s${waiting}; the frame wasn't drawn`);
+          }
+          // WebKitGTK can hold tilesLoaded=false on low-priority off-screen tiles after all visible tiles finish.
+          if (!/Chrome\//.test(navigator.userAgent) && tiles.came > 0) {
+            const stats = tileset.statistics ?? {};
+            const visibleReady = (stats.selected ?? 0) > 0 && (stats.numberOfTrianglesSelected ?? 0) > 0;
+            const queueEmpty = ((stats.numberOfPendingRequests ?? 0) + (stats.numberOfAttemptedRequests ?? 0) + (stats.numberOfTilesProcessing ?? 0)) === 0;
+            if (visibleReady && queueEmpty && tiles.waiting === 0) {
+              if (++idleTicks >= 3) break;
+            } else if (visibleReady && tiles.waiting === 0 && now - Math.max(tiles.came, started) > 2500) {
+              break;
+            } else {
+              idleTicks = 0;
+            }
+          }
+          await sleep(25);
+          render();
+        }
+        if (mine === drawing) {
+          render();
+          noteFrame();
+        }
+      })();
+      // Edit's server waits on this after seek(t) whether the effect returns draw()'s promise, races it, or drops it:
+      // a frame is never taken early because the effect capped the tile wait itself (#127).
+      window.__editMapWait = () => settling;
+      return settling;
+    };
+
+    /**
+     * The place's building lit red where it really stands (roofGlow: each part at its own height, behind what's in
+     * front of it, a soft glow around), at `strength` 0 to 1, set again in seek(t) for a fade. Never the outline drawn
+     * by hand at place.roof: one height for the whole building is a slab floating over any part lower than that.
+     */
+    const glows = new Map();
+    const glow = (place, { strength = 1 } = {}) => {
+      if (!place?.outline) throw new Error("glow(place) needs a place with a building (its outline, from find()); this one has none: mark it another way, at map.screen(place.lon, place.lat, place.ground)");
+      let one = glows.get(place.outline);
+      if (one === undefined) {
+        one = roofGlow(Cesium, scene, place.outline, place.ground);
+        glows.set(place.outline, one);
+      }
+      one.strength = strength;
+      return one;
+    };
+
+    return { Cesium, widget, scene, camera, tileset, find, look, fly, screen, stand, glow, draw, render };
+  }
+
+  window.EditMap = { open: openMap };
+})();
+</script>

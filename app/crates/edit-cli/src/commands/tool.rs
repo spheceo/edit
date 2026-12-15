@@ -27,7 +27,7 @@ use crate::table::{table_fit, Fit};
 use crate::{err, obj, out, Fail, Res};
 
 /// The tools this build declares (the server's own list, the same file it serves from `/mcp`).
-const DECLARED: &str = include_str!("../../../../apps/server/src/mcp/tools.json");
+const DECLARED: &str = include_str!("../../../edit-server/src/mcp/tools.json");
 
 fn tools() -> &'static [J] {
     static TOOLS: OnceLock<J> = OnceLock::new();

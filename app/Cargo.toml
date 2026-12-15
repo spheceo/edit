@@ -50,6 +50,10 @@ opt-level = 2
 
 [profile.dev]
 opt-level = 1
+# Line tables only: keeps file:line panic backtraces while shrinking test binaries
+# from ~1.3 GB (full DWARF across wgpu/tract/engine/server) to ~40 MB and cutting
+# link times from minutes to seconds.
+debug = "line-tables-only"
 
 # Frame evaluation and the compositor run for every frame of an export and
 # every agent render; they're small, so optimising them costs little build

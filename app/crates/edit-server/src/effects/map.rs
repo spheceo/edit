@@ -31,8 +31,8 @@ fn cdn() -> String {
     format!("https://cdn.jsdelivr.net/npm/cesium@{CESIUM}/Build/Cesium/")
 }
 
-const HELPER_PAGE: &str = include_str!("../../../../apps/server/src/effect_map.html");
-const GLOW_PAGE: &str = include_str!("../../../../apps/server/src/map_glow.html");
+const HELPER_PAGE: &str = include_str!("effect_map.html");
+const GLOW_PAGE: &str = include_str!("map_glow.html");
 
 /// A page's code without its `<script>` tags.
 fn script_of(page: &str) -> &str {

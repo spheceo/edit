@@ -20,6 +20,17 @@
 # psnr, ebur128, concat into MPEG-TS, a contact sheet, minterpolate, NVENC
 # (H.264, HEVC), NVDEC, and HTTPS with its certificates checked.
 #
+# Built on an M1 Mac (Dec 15, macOS 26.3, 8 cores, 8m21s beside a cargo build):
+# `ffmpeg` 20,616,008 bytes stripped (6.3 MB xz'd), for macOS 13, against
+# Riedl's 9.0.2 at 66,332,880 beside its 66,158,064-byte ffprobe; only macOS's
+# own libraries and frameworks. Checked there: VideoToolbox H.264 and HEVC
+# encodes, its decode into scale_vt, aac_at, the stacked alpha into libx264,
+# libx265, ProRes 422 HQ, Opus with loudnorm and atempo, MP3, FLAC, the GIF
+# palette graph, drawtext, ssim, concat into MPEG-TS, and HTTPS with its
+# certificates checked (self-signed, expired and wrong-host refused).
+# prores_videotoolbox needs a ProRes engine (an M1 has none; Riedl's fails the
+# same), which Edit doesn't use: its ProRes is prores_ks.
+#
 # Kept to what Edit uses:
 # - Decoders: whatever a team's footage is (phones, bodycams, DVRs, screen
 #   recordings, downloads), so all of video's usual ones and sound's, PCM and
@@ -38,8 +49,8 @@
 #   CUDA kernels compiled by LLVM), so it's in only when clang is there.
 #   macOS: VideoToolbox (decode, encode, scale_vt) and AudioToolbox.
 #
-# Needs a C and C++ compiler, make, cmake, curl and python3; nasm is built
-# here when missing, and meson and ninja (dav1d's build) go in a venv here.
+# Needs a C and C++ compiler, make, curl and python3; nasm is built here when
+# missing, and meson, ninja and (when missing) CMake go in a venv here.
 
 set -euo pipefail
 
@@ -54,6 +65,9 @@ OS="$(uname -s)"
 mkdir -p "$WORK/dl" "$PREFIX/bin" "$PREFIX/lib/pkgconfig" "$PREFIX/include"
 export PATH="$PREFIX/bin:$PATH"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+# For the oldest macOS Edit runs on (Edit.app's minimumSystemVersion, .cargo/config.toml), every library too: clang
+# and CMake take it from here. Unset, it was built for the Mac building it (Dec 15: minos 26.0 on macOS 26).
+if [ "$OS" = Darwin ]; then export MACOSX_DEPLOYMENT_TARGET=13.0; fi
 
 # name|url|sha256
 SOURCES='
@@ -144,17 +158,22 @@ esac
 
 # Each name above (or pattern) is one of FFmpeg's: a typo would drop a codec without a word from configure.
 check_names() {
-  local src="$1" thing list name known missing=""
+  local src="$1" thing list name known one found missing=""
   for thing in decoder encoder demuxer muxer filter protocol indev; do
     case "$thing" in
       decoder) list="$DECODERS" ;; encoder) list="$ENCODERS" ;; demuxer) list="$DEMUXERS" ;;
       muxer) list="$MUXERS" ;; filter) list="$FILTERS" ;; protocol) list="$PROTOCOLS" ;; indev) list="$INDEVS" ;;
     esac
-    known="$(cd "$src" && ./configure --list-${thing}s | tr -s ' \t' '\n')"
+    known="$(cd "$src" && ./configure --list-${thing}s)"
+    # In this shell, no pipe: a reader that stopped at its match cut `echo "$known"` off (SIGPIPE), which pipefail
+    # took for no match (Dec 15 on a Mac: "not FFmpeg's: decoder:aac encoder:libmp3lame demuxer:ac3").
     for name in $list; do
-      # shellcheck disable=SC2254 # the name is a pattern
-      echo "$known" | while read -r one; do case "$one" in $name) echo yes; break ;; esac; done | grep -q yes ||
-        missing="$missing $thing:$name"
+      found=""
+      for one in $known; do
+        # shellcheck disable=SC2254 # the name is a pattern
+        case "$one" in $name) found=1; break ;; esac
+      done
+      [ -n "$found" ] || missing="$missing $thing:$name"
     done
   done
   if [ -n "$missing" ]; then
@@ -225,6 +244,14 @@ if ! command -v nasm >/dev/null 2>&1; then
   (cd "$src" && ./configure --prefix="$PREFIX" && make -j"$JOBS" && make install)
 fi
 
+# meson and ninja (dav1d's and HarfBuzz's builds) in a venv, and CMake (x265's and mbedTLS's) from it when the
+# system has none: a Mac's Command Line Tools don't include it.
+[ -x "$WORK/venv/bin/meson" ] || { python3 -m venv "$WORK/venv" && "$WORK/venv/bin/pip" install -q meson==1.6.1 ninja==1.11.1.3; }
+if ! command -v cmake >/dev/null 2>&1; then
+  [ -x "$WORK/venv/bin/cmake" ] || "$WORK/venv/bin/pip" install -q cmake==4.0.3
+  ln -sf "$WORK/venv/bin/cmake" "$PREFIX/bin/cmake"
+fi
+
 src="$(unpack x264)"
 (cd "$src" && ./configure --prefix="$PREFIX" --enable-static --disable-cli --enable-pic && make -j"$JOBS" && make install)
 
@@ -245,19 +272,19 @@ src="$(unpack opus)"
 src="$(unpack lame)"
 (cd "$src" && ./configure --prefix="$PREFIX" --enable-static --disable-shared --disable-frontend --disable-decoder && make -j"$JOBS" && make install)
 
-[ -x "$WORK/venv/bin/meson" ] || { python3 -m venv "$WORK/venv" && "$WORK/venv/bin/pip" install -q meson==1.6.1 ninja==1.11.1.3; }
 src="$(unpack dav1d)"
 (export PATH="$WORK/venv/bin:$PATH" && cd "$src" && meson setup build --prefix="$PREFIX" --libdir=lib --buildtype=release \
   --default-library=static -Denable_tools=false -Denable_tests=false && ninja -C build install)
 
 # drawtext: FreeType's glyphs, HarfBuzz's shaping (FFmpeg 7 on needs both; frame_compare.ts's labels name their
-# font file, so no fontconfig).
+# font file, so no fontconfig). HarfBuzz without assertions, as dav1d's release is: with them meson asks a Mac's
+# Apple clang 17 for _LIBCPP_ENABLE_ASSERTIONS, which its libc++ refuses (Dec 15, macOS 26).
 src="$(unpack freetype)"
 (cd "$src" && ./configure --prefix="$PREFIX" --enable-static --disable-shared --with-zlib=yes --with-bzip2=no \
   --with-png=no --with-harfbuzz=no --with-brotli=no && make -j"$JOBS" && make install)
 src="$(unpack harfbuzz)"
 (export PATH="$WORK/venv/bin:$PATH" && cd "$src" && meson setup build --prefix="$PREFIX" --libdir=lib --buildtype=release \
-  --default-library=static -Dfreetype=enabled -Dglib=disabled -Dgobject=disabled -Dcairo=disabled -Dchafa=disabled \
+  --default-library=static -Db_ndebug=if-release -Dfreetype=enabled -Dglib=disabled -Dgobject=disabled -Dcairo=disabled -Dchafa=disabled \
   -Dicu=disabled -Dgraphite2=disabled -Dtests=disabled -Ddocs=disabled -Dutilities=disabled -Dintrospection=disabled \
   && ninja -C build install)
 

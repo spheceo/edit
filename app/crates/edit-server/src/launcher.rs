@@ -92,7 +92,11 @@ pub fn keep_on_path(
     }
     let local = user_home.join(".local").join("bin");
     let mut done = Vec::new();
-    if program.parent() != Some(local.as_path()) {
+    // Against the folder as it really is, as `program` is: a home reached through a link (a Mac's /var/folders is
+    // /private/var's, Fedora Atomic's /home is /var/home) never matched, so the program was "linked" over itself,
+    // refused, and its PATH left as it was (Dec 15: the test below failed on every Mac).
+    let real_local = std::fs::canonicalize(&local).unwrap_or_else(|_| local.clone());
+    if program.parent() != Some(real_local.as_path()) {
         std::fs::create_dir_all(&local).map_err(|error| format!("{}: {error}", local.display()))?;
         match link_into(&local, program) {
             None => return Ok(None),

@@ -59,6 +59,8 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(cloud::routes())
         .merge(hearing::routes())
         .merge(writer::routes())
+        .merge(crate::writer_agent::routes())
+        .merge(crate::writer_handoff::routes())
         .merge(scripts::routes())
         .merge(crate::mcp::routes())
         .merge(crate::edit_notes::routes())

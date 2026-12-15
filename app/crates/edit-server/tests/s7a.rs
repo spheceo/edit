@@ -1018,7 +1018,7 @@ where
     }
 }
 
-/// Waits for a project's script import to end (on this server it ends failed: its runner is S7b's).
+/// Waits for a project's script import to end (failed: an Edit opened without `serve` registers no import runner).
 async fn import_ended(client: &Client, id: &str) -> Value {
     let ended = poll(
         "the import ends",

@@ -4,12 +4,12 @@
 //! the footage's own tools (`footage`: `clean_detect`, `clean_footage`, `set_loudness`, `level_footage`,
 //! `smooth_slow_motion`), the report, log, export-range and add-on tools (`reports`), S6c's effect tools
 //! (`effect_tools::dispatch`, the library and teaching ones in `library_tools`), the channel tools (`channel_tools`),
-//! speaker captions and region tracking (`speaker_captions`), `reframe` (`reframe`) and `extend_clip` (`word_cuts`).
+//! speaker captions and region tracking (`speaker_captions`), `reframe` (`reframe`), `extend_clip` (`word_cuts`),
+//! and S7b's script, voice-over, research and `reset_edit` tools (`script`).
 //!
 //! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
-//! the person and goes on: S5's reviews and shares, S7's script, research, `reset_edit` and `cover_cut_in` (it reads
-//! the script's narration), the B-roll, references, links and uploads tools, and what asks Claude to watch the
-//! footage (`watch_footage`, `find_camera_time`).
+//! the person and goes on: S5's reviews and shares, `cover_cut_in`, the B-roll, references, links and uploads tools,
+//! and what asks Claude to watch the footage (`watch_footage`, `find_camera_time`).
 
 pub mod batch;
 pub mod common;
@@ -23,6 +23,7 @@ pub mod plan;
 pub mod project;
 pub mod reports;
 pub mod review;
+pub mod script;
 pub mod work;
 
 /// The project brief (MCP's `prompts/get edit_project` and `get_project_brief`).
@@ -64,13 +65,6 @@ fn waits_on(tool: &str) -> &'static str {
     match tool {
         "pull_feedback" | "feedback_done" | "feedback_unfixed" | "feedback_answer" | "feedback_reopen"
         | "share_for_review" => "reviews and shares come with cloud sync, Slice 5",
-        "search_web" | "read_page" | "read_review" | "add_article" | "case_articles" | "look_at_found"
-        | "reject_found" | "collect_images" | "use_found" | "realign_script" | "pull_script"
-        | "place_voiceovers" | "tighten_voiceover" | "speed_voiceover" | "generate_voiceover" | "revoice_cut_in"
-        | "replace_footage" | "skip_footage" | "insert_compilation_case" | "recover_project" | "add_cut_in" => {
-            "script mode and research come with Slice 7"
-        }
-        "reset_edit" => "laying an edit out again comes with script mode, Slice 7",
         "build_edit_stage" | "search_broll" | "read_broll_source" | "import_broll" | "record_broll_observations"
         | "import_link" | "read_upload" | "youtube_reference" | "tweet_reference" | "capture_evidence"
         | "check_shots" | "review_motion" | "commentary_reverb_out" | "import_music" => {
@@ -235,6 +229,10 @@ pub fn table() -> HashMap<&'static str, Registered> {
     // effect_tools.ts (S6c)
     for (name, _) in crate::effect_tools::TOOLS {
         add(name, handler!(effect));
+    }
+    // script_tools.ts and reset.ts (S7b)
+    for (name, run) in script::TOOLS {
+        add(name, *run);
     }
     // Everything else declared: another slice's, or not ported yet.
     for tool in crate::mcp::registry::declared() {

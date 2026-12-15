@@ -12,7 +12,7 @@
 //!   PUT    /api/writer/scripts/{id}/clips · corrections · heading
 //!   GET    /api/writer/scripts/{id}/versions · versions/{version} · POST versions/{version}/restore
 //!   POST   /api/writer/scripts/{id}/proposals · reset · GET chat · DELETE chat
-//!   GET    /api/writer/scripts/{id}/build · POST build/stop · POST restore
+//!   GET    /api/writer/scripts/{id}/build · POST build/stop · POST restore (POST build: writer_agent.rs)
 //!   GET    /api/writer/scripts/{id}/proxy · edit · docs · docs/comments · docs/{doc}/comments · POST docs
 //!   POST   /api/writer/scripts/youtube                 a script from a YouTube video
 //!   GET    /api/writer/progress · claude · trello/{list} · POST trello/card · move · remember
@@ -63,7 +63,10 @@ pub fn routes() -> Router<Arc<App>> {
             get(chat_read).delete(chat_clear),
         )
         .route("/api/writer/scripts/{id}/reset", post(reset))
-        .route("/api/writer/scripts/{id}/build", get(build))
+        .route(
+            "/api/writer/scripts/{id}/build",
+            get(build).post(crate::writer_agent::build_route),
+        )
         .route("/api/writer/scripts/{id}/build/stop", post(build_stop))
         .route("/api/writer/scripts/{id}/restore", post(restore))
         .route("/api/writer/scripts/{id}/proxy", get(proxy))

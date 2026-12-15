@@ -4,8 +4,8 @@
 //! is imported, its agent isn't on a turn, and the machine has an agent slot free (slots.rs), oldest first. A project
 //! that's gone takes its message with it.
 //!
-//! Left for later slices: a script still being laid out (S7) and a channel not taught yet (the teaching gate, S6a-2)
-//! hold it too.
+//! A script still being imported or laid out holds it too (its job, or blocks not placed yet). Left for a later
+//! slice: a channel not taught yet (the teaching gate, S6a-2) holding it.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -59,10 +59,22 @@ fn forget(app: &App, project: &str) {
 
 /// Whether a project's import is still under way (or waits on the person).
 fn importing(app: &App, project: &str) -> bool {
-    app.jobs
-        .list()
-        .iter()
-        .any(|job| job.live() && job.project == project && job.kind == "import")
+    let durable = app.jobs.list().iter().any(|job| {
+        job.live()
+            && job.project == project
+            && (job.kind == "import" || job.kind == crate::script_import::KIND)
+    });
+    // A script's import, until it's done (failed or waiting on the person too), and a script not laid out yet.
+    let script = app
+        .project_scripts
+        .get(project)
+        .is_some_and(|job| job.get("state").and_then(serde_json::Value::as_str) != Some("done"));
+    durable
+        || script
+        || app
+            .store
+            .get(project)
+            .is_some_and(|live| crate::project_script::unfinished(&live.project))
 }
 
 /// Sends each waiting message whose project is ready: imported, and its agent not on a turn.

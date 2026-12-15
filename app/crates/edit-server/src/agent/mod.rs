@@ -374,6 +374,20 @@ impl Agents {
         self.state.lock().chats.contains_key(key)
     }
 
+    /// How many messages the person sent in chat `key` (Edit's own left out): a narration hold's turns.
+    pub fn person_messages(&self, key: &str) -> usize {
+        self.state.lock().chats.get(key).map_or(0, |chat| {
+            chat.entries
+                .iter()
+                .filter(|one| {
+                    one.kind == "user"
+                        && one.by.as_deref() != Some("edit")
+                        && !one.text.starts_with("(Edit, ")
+                })
+                .count()
+        })
+    }
+
     /// Whether chat `key`'s turn runs now (a chat not loaded runs none).
     pub fn running(&self, key: &str) -> bool {
         self.state

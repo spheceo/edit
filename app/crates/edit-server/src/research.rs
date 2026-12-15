@@ -258,7 +258,7 @@ static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
 });
 
 /// GETs a public address, each redirect checked.
-async fn fetch(
+pub(crate) async fn fetch(
     url: &str,
     referer: Option<&str>,
     wait: Duration,
@@ -549,7 +549,7 @@ pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) ->
     }))
 }
 
-async fn store_hits(
+pub(crate) async fn store_hits(
     home: &Path,
     project: &str,
     query: &str,

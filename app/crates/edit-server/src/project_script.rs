@@ -407,6 +407,24 @@ pub fn approve(home: &Path, project: &str) -> Result<(), String> {
     write_holds(home, &holds)
 }
 
+/// The lines drafted for approval in the person's `turn`th message (generate_voiceover asked under a hold).
+pub fn drafted(home: &Path, project: &str, turn: usize, lines: &[String]) -> Result<(), String> {
+    let mut holds = read_holds(home);
+    let mut hold = holds
+        .get(project)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut fresh = Map::new();
+            fresh.insert("since_ms".to_owned(), json!(now_ms()));
+            fresh
+        });
+    hold.insert("drafted_turn".to_owned(), json!(turn));
+    hold.insert("lines".to_owned(), json!(lines));
+    holds.insert(project.to_owned(), Value::Object(hold));
+    write_holds(home, &holds)
+}
+
 /// The project's hold, its channel's `narration-approval` add-on counted (a project it never approved is held).
 pub fn held_for(home: &Path, project: &Project) -> Option<Value> {
     if let Some(own) = hold_of(home, &project.id) {

@@ -885,10 +885,10 @@ async fn effect_tools_and_pending_tools_answer_through_mcp() {
     )
     .await
     .contains("signed in"));
-    let search = refused(&client, &id, "search_web", json!({ "query": "x" })).await;
+    let search = refused(&client, &id, "search_broll", json!({ "query": "x" })).await;
     assert_eq!(
         search,
-        "search_web isn't on this Edit server yet (script mode and research come with Slice 7): say so to the person and go on without it."
+        "search_broll isn't on this Edit server yet (B-roll, links, uploads and references come with a later slice): say so to the person and go on without it."
     );
     let feedback = refused(&client, &id, "pull_feedback", json!({})).await;
     assert!(feedback.contains("Slice 5"), "{feedback}");

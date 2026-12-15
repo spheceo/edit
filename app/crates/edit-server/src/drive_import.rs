@@ -190,7 +190,7 @@ pub async fn videos_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
 }
 
 /// A file's name, as Drive has it (a file link names only its id).
-async fn name_of(app: &App, id: &str) -> Result<String, String> {
+pub(crate) async fn name_of(app: &App, id: &str) -> Result<String, String> {
     let url = format!(
         "{API}/files/{}?fields=name&supportsAllDrives=true",
         crate::library::encode(id)
@@ -241,7 +241,7 @@ fn safe(name: &str) -> String {
 }
 
 /// Downloads Drive file `id` into `dir` as `name`, carrying on from a `.partial` it kept; its path.
-async fn download(
+pub(crate) async fn download(
     app: &App,
     dir: &Path,
     id: &str,

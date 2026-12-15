@@ -93,9 +93,12 @@ pub mod remote_actions;
 pub mod render;
 pub mod research;
 pub mod research_cloud;
+pub mod research_web;
 pub mod reviews;
 pub mod routes;
 pub mod run_lease;
+pub mod script_import;
+pub mod script_layout;
 pub mod service;
 pub mod slowed;
 pub mod speakers;
@@ -117,10 +120,14 @@ pub mod tunnel;
 pub mod update;
 pub mod uploads;
 pub mod voice;
+pub mod voiceover;
 pub mod voices;
 pub mod waits;
 pub mod window;
 pub mod writer;
+pub mod writer_agent;
+pub mod writer_auto_edit;
+pub mod writer_handoff;
 pub mod wyhash;
 pub mod youtube_auth;
 
@@ -370,6 +377,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(agent::resumers(&app));
             resumers.extend(ideas::resumers(&app));
             resumers.extend(thumbnails::resumers(&app));
+            resumers.extend(script_import::resumers(&app));
             cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }
@@ -378,6 +386,9 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     cloud_projects::start(&app);
     research_cloud::start(&app);
     writer::start(&app);
+    script_import::register(&app);
+    writer_handoff::register(&app);
+    writer_auto_edit::start(&app);
     effect_cloud::start(&app);
     ideas::start(&app);
     thumbnails::start(&app);

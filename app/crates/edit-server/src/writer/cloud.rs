@@ -2328,7 +2328,7 @@ async fn script_changes(app: &App, since: Option<f64>) -> Result<Option<Value>, 
 
 /// Every script in the cloud, newest first, as `listScripts` gives them: put together from what changed since the
 /// last pull.
-async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, Problem> {
+pub(crate) async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, Problem> {
     let sync = &app.writer.sync;
     let whose = format!(
         "{}\n{}\n{}",

@@ -2,12 +2,12 @@
 //! tools (`edit`, `plan`, `review`, `look`, `work`, `history`, `batch`), the media and library tools (`media`), what's
 //! heard in the footage (`hearing`: `transcribe`, `media_transcript`, `read_transcript`, `find_in_footage`, `listen`),
 //! the footage's own tools (`footage`: `clean_detect`, `clean_footage`, `set_loudness`, `level_footage`,
-//! `smooth_slow_motion`), the report, log, export-range and add-on tools (`reports`), and S6c's effect tools
-//! (`effect_tools::dispatch`).
+//! `smooth_slow_motion`), the report, log, export-range and add-on tools (`reports`), S6c's effect tools
+//! (`effect_tools::dispatch`), and S7b's script, voice-over, research and `reset_edit` tools (`script`).
 //!
 //! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
 //! the person and goes on: S5's reviews and shares, S6b's agent panel and the library read for each turn
-//! (`set_addon`, `other_channels`, `channel_uses`), S7's script, research and `reset_edit` tools, and the
+//! (`set_addon`, `other_channels`, `channel_uses`), and the
 //! B-roll, references, links and uploads tools. Not ported yet either: the intro's speaker captions placed by the
 //! people saying them (`caption_speakers`, `place_captions`, `track_region`), framing (`reframe`, `cover_cut_in`),
 //! `extend_clip` (it rests on the audit's word-cut checks), and what asks Claude to watch the footage
@@ -25,6 +25,7 @@ pub mod plan;
 pub mod project;
 pub mod reports;
 pub mod review;
+pub mod script;
 pub mod work;
 
 /// The project brief (MCP's `prompts/get edit_project` and `get_project_brief`).
@@ -66,13 +67,6 @@ fn waits_on(tool: &str) -> &'static str {
     match tool {
         "pull_feedback" | "feedback_done" | "feedback_unfixed" | "feedback_answer" | "feedback_reopen"
         | "share_for_review" => "reviews and shares come with cloud sync, Slice 5",
-        "search_web" | "read_page" | "read_review" | "add_article" | "case_articles" | "look_at_found"
-        | "reject_found" | "collect_images" | "use_found" | "realign_script" | "pull_script"
-        | "place_voiceovers" | "tighten_voiceover" | "speed_voiceover" | "generate_voiceover" | "revoice_cut_in"
-        | "replace_footage" | "skip_footage" | "insert_compilation_case" | "recover_project" | "add_cut_in" => {
-            "script mode and research come with Slice 7"
-        }
-        "reset_edit" => "laying an edit out again comes with script mode, Slice 7",
         "set_addon" | "other_channels" | "channel_uses" => {
             "setting a channel's add-ons and reaching other channels come with the library read for each turn, Slice 6b"
         }
@@ -219,6 +213,10 @@ pub fn table() -> HashMap<&'static str, Registered> {
     // effect_tools.ts (S6c)
     for (name, _) in crate::effect_tools::TOOLS {
         add(name, handler!(effect));
+    }
+    // script_tools.ts and reset.ts (S7b)
+    for (name, run) in script::TOOLS {
+        add(name, *run);
     }
     // Everything else declared: another slice's, or not ported yet.
     for tool in crate::mcp::registry::declared() {

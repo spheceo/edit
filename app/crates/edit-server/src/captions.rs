@@ -8,8 +8,7 @@
 //! and starred out on screen. A re-run replaces the subtitles in its span, keeping who's who (a relabel and its
 //! colour) and any subtitle moved, resized or keyframed by hand; a subtitle across either edge is made again whole.
 //!
-//! Not here yet: the intro's speaker captions placed and tracked by the people saying them (`caption_speakers`,
-//! `place_captions`, `track_region`, and `POST /api/projects/{id}/captions`), the person's own fixes kept across a
+//! The intro's speaker captions are speaker_captions.rs. Not here yet: the person's own fixes kept across a
 //! re-run (deleted lines, longer holds, corrected words), the case's names spelled as researched, the in-video look,
 //! and one colour per person across the video's other texts.
 
@@ -48,35 +47,35 @@ const READ_SUBTITLE: f64 = 0.6;
 
 /// One spoken line in a footage clip.
 #[derive(Clone, Debug)]
-struct Line {
+pub(crate) struct Line {
     /// The footage sound clip it's in.
-    clip: String,
-    words: Vec<Word>,
+    pub clip: String,
+    pub words: Vec<Word>,
     /// The transcript's voice for the first word.
-    voice: Option<String>,
+    pub voice: Option<String>,
     /// Who that voice is, when the transcript's voices are named.
-    name: Option<String>,
+    pub name: Option<String>,
     /// Their colour ("#00e5c7"), when named.
-    color: Option<String>,
+    pub color: Option<String>,
     /// Their role (officer, narrator, dispatch…; "other" when unknown).
-    role: String,
+    pub role: String,
 }
 
 impl Line {
-    fn start(&self) -> f64 {
+    pub fn start(&self) -> f64 {
         self.words.first().map_or(0.0, |word| word.start)
     }
-    fn end(&self) -> f64 {
+    pub fn end(&self) -> f64 {
         self.words.last().map_or(0.0, |word| word.end)
     }
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         self.words
             .iter()
             .map(|word| word.text.trim())
             .collect::<Vec<_>>()
             .join(" ")
     }
-    fn who(&self) -> String {
+    pub fn who(&self) -> String {
         self.name
             .clone()
             .or_else(|| self.voice.clone())
@@ -85,7 +84,7 @@ impl Line {
 }
 
 /// A line that adds nothing on screen: only fillers ("like", "um").
-fn throwaway(line: &Line) -> bool {
+pub(crate) fn throwaway(line: &Line) -> bool {
     line.words.iter().all(|word| {
         let bare = word
             .text
@@ -146,6 +145,66 @@ fn cap(word: &Word) -> Word {
     }
 }
 
+/// A voice that flips for a line or two inside one person's speech, with no pause either side, held to the speaker
+/// around it (captions.ts `holdSpeakerFlips`): diarisation's slips, not an answer. How many lines were held.
+pub(crate) fn hold_speaker_flips(lines: &mut [Line]) -> usize {
+    let mut held = 0;
+    let mut index = 0;
+    while index < lines.len() {
+        let Some(first) = lines.get(index).cloned() else {
+            break;
+        };
+        if first.voice.is_none() {
+            index += 1;
+            continue;
+        }
+        let mut current = first.clone();
+        let mut at = index + 1;
+        let same_clip =
+            |lines: &[Line], at: usize| lines.get(at).is_some_and(|line| line.clip == first.clip);
+        while same_clip(lines, at) {
+            let Some(next) = lines.get(at).cloned() else {
+                break;
+            };
+            if next.voice.is_none() || next.voice == current.voice {
+                if next.voice == current.voice {
+                    current = next;
+                }
+                at += 1;
+                continue;
+            }
+            let mut end = at + 1;
+            while same_clip(lines, end)
+                && lines.get(end).is_some_and(|line| line.voice == next.voice)
+            {
+                end += 1;
+            }
+            let last_end = lines.get(end - 1).map_or(next.end(), Line::end);
+            let real_change = end - at >= 2 || last_end - next.start() >= 2.0;
+            let before_gap = next.start() - current.end();
+            let after_gap = match lines.get(end) {
+                Some(after) if after.voice == current.voice => after.start() - last_end,
+                _ => f64::INFINITY,
+            };
+            if real_change || before_gap > 0.5 || after_gap > 0.5 {
+                current = next;
+                at = end;
+                continue;
+            }
+            for flip in lines.iter_mut().take(end).skip(at) {
+                flip.voice = current.voice.clone();
+                flip.name = current.name.clone();
+                flip.role = current.role.clone();
+                flip.color = current.color.clone();
+                held += 1;
+            }
+            at = end;
+        }
+        index = (index + 1).max(at);
+    }
+    held
+}
+
 /// The intro (frames), when the project follows a script.
 pub fn intro(project: &Project) -> Option<(i64, i64)> {
     edit_core::sections(project).intro
@@ -153,7 +212,7 @@ pub fn intro(project: &Project) -> Option<(i64, i64)> {
 
 /// The lines spoken in the footage sound `clips` between `from` and `to` (timeline frames), each with its speaker's
 /// name, colour and role, transcribing what hasn't been yet; each word ends when it could have been said.
-async fn spoken_lines(
+pub(crate) async fn spoken_lines(
     app: &Arc<App>,
     project: &Project,
     clips: &[&Clip],
@@ -383,7 +442,7 @@ fn uncrammed(spans: &[(f64, f64)], texts: &[String]) -> Vec<(f64, f64)> {
 }
 
 /// A line's text with the house words said in it starred out.
-fn starred_text(line: &Line, found: &[crate::subtitles::Found]) -> String {
+pub(crate) fn starred_text(line: &Line, found: &[crate::subtitles::Found]) -> String {
     let first = (line.start() * 1000.0).round();
     let last = line
         .words

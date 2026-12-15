@@ -4,14 +4,13 @@
 //! its own file tools in the project's effects folder; these do what code can't from there: see the page drawn,
 //! bring a picture of the project's into its folder, put it among the project's media, and the library's versions.
 //!
-//! Each of the 19 is here by its name (`TOOLS`). Those that rest on what isn't on this server yet answer so in
-//! words (`not_here`), naming what they wait on:
+//! Each of the 19 is here by its name (`TOOLS`). The library's listing, use, save and putting away by a channel's
+//! places, skills and teaching are library_tools.rs's; `effect_footage` and `effect_track` are effect_inputs.rs's.
+//! Those that rest on what isn't on this server yet answer so in words (`not_here`), naming what they wait on:
 //! - `look_at_effect` beside a reference, zoomed or gridded (frame_compare.ts), and a long stretch read by the looker
 //!   (effect_looker.ts): stills and every-frame sheets are here;
-//! - the library's listing, use, save and putting away by a channel's places (`library`, `use_from_library`,
-//!   `save_to_library`, `archive_in_library`), skills and teaching (`read_skill`, `remember`, `draft_teaching`,
-//!   `teach_drafted`): channels' places, lanes and teaching, read for each turn (S6b);
-//! - `make_sound`, `effect_footage`, `effect_track`, `effect_beneath`: sound effects and an effect's inputs.
+//! - `make_sound` (a sound's page run in a browser) and `effect_beneath` (the picture beneath, rendered from the
+//!   timeline).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -104,28 +103,46 @@ pub type Answer = Result<Vec<Content>, String>;
 type Handler = fn(Call) -> std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send>>;
 
 macro_rules! handler {
-    ($name:ident) => {
+    ($name:path) => {
         |call| Box::pin($name(call))
     };
 }
 
 /// Every effect tool by name, in effect_tools.ts's order.
 pub const TOOLS: [(&str, Handler); 19] = [
-    ("effect_track", handler!(effect_track)),
+    ("effect_track", handler!(crate::effect_inputs::effect_track)),
     ("effect_beneath", handler!(effect_beneath)),
     ("effect_versions", handler!(effect_versions)),
     ("restore_effect", handler!(restore_effect)),
-    ("library", handler!(library_tool)),
-    ("use_from_library", handler!(use_from_library)),
-    ("save_to_library", handler!(save_to_library)),
+    ("library", handler!(crate::library_tools::library_tool)),
+    (
+        "use_from_library",
+        handler!(crate::library_tools::use_from_library),
+    ),
+    (
+        "save_to_library",
+        handler!(crate::library_tools::save_to_library),
+    ),
     ("remove_effect_files", handler!(remove_effect_files)),
-    ("archive_in_library", handler!(archive_in_library)),
-    ("remember", handler!(remember)),
-    ("draft_teaching", handler!(draft_teaching)),
-    ("teach_drafted", handler!(teach_drafted)),
-    ("read_skill", handler!(read_skill)),
+    (
+        "archive_in_library",
+        handler!(crate::library_tools::archive_in_library),
+    ),
+    ("remember", handler!(crate::library_tools::remember)),
+    (
+        "draft_teaching",
+        handler!(crate::library_tools::draft_teaching),
+    ),
+    (
+        "teach_drafted",
+        handler!(crate::library_tools::teach_drafted),
+    ),
+    ("read_skill", handler!(crate::library_tools::read_skill)),
     ("make_sound", handler!(make_sound)),
-    ("effect_footage", handler!(effect_footage)),
+    (
+        "effect_footage",
+        handler!(crate::effect_inputs::effect_footage),
+    ),
     ("look_at_effect", handler!(look_at_effect)),
     ("fetch_font", handler!(fetch_font)),
     ("add_effect", handler!(add_effect)),
@@ -808,52 +825,11 @@ async fn restore_effect(call: Call) -> Answer {
 
 // ── Not on this server yet ──
 
-const PLACES: &str =
-    "it reads a channel's places, lanes and teaching, which come with the library read for each turn (S6b)";
-const INPUTS: &str = "an effect's inputs and sound effects come with a later slice";
-
-async fn library_tool(_: Call) -> Answer {
-    not_here("library", PLACES)
-}
-
-async fn use_from_library(_: Call) -> Answer {
-    not_here("use_from_library", PLACES)
-}
-
-async fn save_to_library(_: Call) -> Answer {
-    not_here("save_to_library", PLACES)
-}
-
-async fn archive_in_library(_: Call) -> Answer {
-    not_here("archive_in_library", PLACES)
-}
-
-async fn remember(_: Call) -> Answer {
-    not_here("remember", PLACES)
-}
-
-async fn draft_teaching(_: Call) -> Answer {
-    not_here("draft_teaching", PLACES)
-}
-
-async fn teach_drafted(_: Call) -> Answer {
-    not_here("teach_drafted", PLACES)
-}
-
-async fn read_skill(_: Call) -> Answer {
-    not_here("read_skill", PLACES)
-}
+const INPUTS: &str =
+    "sounds made from code and the picture beneath an effect come with a later slice";
 
 async fn make_sound(_: Call) -> Answer {
     not_here("make_sound", INPUTS)
-}
-
-async fn effect_footage(_: Call) -> Answer {
-    not_here("effect_footage", INPUTS)
-}
-
-async fn effect_track(_: Call) -> Answer {
-    not_here("effect_track", INPUTS)
 }
 
 async fn effect_beneath(_: Call) -> Answer {

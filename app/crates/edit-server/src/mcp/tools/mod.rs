@@ -2,16 +2,14 @@
 //! tools (`edit`, `plan`, `review`, `look`, `work`, `history`, `batch`), the media and library tools (`media`), what's
 //! heard in the footage (`hearing`: `transcribe`, `media_transcript`, `read_transcript`, `find_in_footage`, `listen`),
 //! the footage's own tools (`footage`: `clean_detect`, `clean_footage`, `set_loudness`, `level_footage`,
-//! `smooth_slow_motion`), the report, log, export-range and add-on tools (`reports`), and S6c's effect tools
-//! (`effect_tools::dispatch`).
+//! `smooth_slow_motion`), the report, log, export-range and add-on tools (`reports`), S6c's effect tools
+//! (`effect_tools::dispatch`, the library and teaching ones in `library_tools`), the channel tools (`channel_tools`),
+//! speaker captions and region tracking (`speaker_captions`), `reframe` (`reframe`) and `extend_clip` (`word_cuts`).
 //!
 //! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
-//! the person and goes on: S5's reviews and shares, S6b's agent panel and the library read for each turn
-//! (`set_addon`, `other_channels`, `channel_uses`), S7's script, research and `reset_edit` tools, and the
-//! B-roll, references, links and uploads tools. Not ported yet either: the intro's speaker captions placed by the
-//! people saying them (`caption_speakers`, `place_captions`, `track_region`), framing (`reframe`, `cover_cut_in`),
-//! `extend_clip` (it rests on the audit's word-cut checks), and what asks Claude to watch the footage
-//! (`watch_footage`, `find_camera_time`). Music removal, languages, subtitles and `redo_speakers` are S6a-3's.
+//! the person and goes on: S5's reviews and shares, S7's script, research, `reset_edit` and `cover_cut_in` (it reads
+//! the script's narration), the B-roll, references, links and uploads tools, and what asks Claude to watch the
+//! footage (`watch_footage`, `find_camera_time`).
 
 pub mod batch;
 pub mod common;
@@ -73,19 +71,14 @@ fn waits_on(tool: &str) -> &'static str {
             "script mode and research come with Slice 7"
         }
         "reset_edit" => "laying an edit out again comes with script mode, Slice 7",
-        "set_addon" | "other_channels" | "channel_uses" => {
-            "setting a channel's add-ons and reaching other channels come with the library read for each turn, Slice 6b"
-        }
         "build_edit_stage" | "search_broll" | "read_broll_source" | "import_broll" | "record_broll_observations"
         | "import_link" | "read_upload" | "youtube_reference" | "tweet_reference" | "capture_evidence"
         | "check_shots" | "review_motion" | "commentary_reverb_out" | "import_music" => {
             "B-roll, links, uploads and references come with a later slice"
         }
-        "caption_speakers" | "place_captions" | "track_region" => {
-            "the intro's speaker captions, placed and tracked by who says them, haven't been ported from the Bun server yet"
+        "cover_cut_in" => {
+            "covering a cut-in with B-roll reads the script's narration and voice-overs, which come with script mode, Slice 7"
         }
-        "reframe" | "cover_cut_in" => "framing by the faces in the footage hasn't been ported from the Bun server yet",
-        "extend_clip" => "putting time back for a word a cut clips waits on the audit's word-cut checks, a later slice",
         "watch_footage" | "find_camera_time" => {
             "what watches the footage with Claude hasn't been ported from the Bun server yet"
         }
@@ -154,6 +147,13 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add("read_render_log", handler!(reports::read_render_log));
     add("report_problem", handler!(reports::report_problem));
     add("addons", handler!(reports::list_addons));
+    // addon_tools.ts, channel_tools.ts, channel_uses.ts (S6a-4)
+    add("set_addon", handler!(crate::channel_tools::set_addon));
+    add(
+        "other_channels",
+        handler!(crate::channel_tools::other_channels),
+    );
+    add("channel_uses", handler!(crate::channel_tools::channel_uses));
     // reset.ts (S6b's agent panel)
     add("new_chat", handler!(new_chat));
     // media_tools.ts
@@ -209,6 +209,22 @@ pub fn table() -> HashMap<&'static str, Registered> {
         handler!(crate::subtitles_tools::mute_house_words),
     );
     add("add_subtitles", handler!(crate::captions::add_subtitles));
+    // reframe.ts and edit_tools.ts's extend_clip (S6a-4)
+    add("reframe", handler!(crate::reframe::reframe_tool));
+    add("extend_clip", handler!(crate::word_cuts::extend_clip));
+    // captions_tools.ts's speaker captions (S6a-4)
+    add(
+        "caption_speakers",
+        handler!(crate::speaker_captions::caption_speakers_tool),
+    );
+    add(
+        "place_captions",
+        handler!(crate::speaker_captions::place_captions_tool),
+    );
+    add(
+        "track_region",
+        handler!(crate::speaker_captions::track_region_tool),
+    );
     add("redo_speakers", handler!(crate::captions::redo_speakers));
     // languages.ts (S6a-3)
     add("translate_edit", handler!(crate::languages::translate_edit));

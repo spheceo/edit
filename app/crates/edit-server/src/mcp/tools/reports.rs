@@ -335,7 +335,7 @@ pub async fn set_ranges(call: ToolCall) -> Answer {
 }
 
 /// When each one runs, as the agent reads it.
-fn when_of(name: &str) -> String {
+pub(crate) fn when_of(name: &str) -> String {
     let Some(own) = addons::built_in(name) else {
         return String::new();
     };
@@ -354,7 +354,7 @@ fn when_of(name: &str) -> String {
     }
 }
 
-fn settings_text(settings: &serde_json::Map<String, Value>) -> String {
+pub(crate) fn settings_text(settings: &serde_json::Map<String, Value>) -> String {
     settings
         .iter()
         .map(|(key, value)| {
@@ -380,7 +380,7 @@ fn settings_text(settings: &serde_json::Map<String, Value>) -> String {
         .join("; ")
 }
 
-fn frame_words(name: &str) -> &'static str {
+pub(crate) fn frame_words(name: &str) -> &'static str {
     match addons::built_in(name).map(|own| own.form) {
         Some("short") => "Shorts",
         Some("long") => "long videos",

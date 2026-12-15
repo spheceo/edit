@@ -964,7 +964,7 @@ async fn the_exports_folder_and_storage_list_only_exports() {
     assert_eq!(deleted["refused"].as_array().unwrap().len(), 2, "{deleted}");
     assert!(!stray.exists());
     assert!(real.join("notes.txt").exists());
-    assert!(Path::new("/etc/hostname").exists());
+    assert!(Path::new("/etc/hosts").exists());
     let wrong = client
         .post("/api/storage/exports/delete", json!({ "paths": "all" }))
         .await;
@@ -1275,7 +1275,20 @@ async fn a_re_export_reuses_the_chunks_that_did_not_change() {
     let before = chunk_keys(&cache, &id);
     assert_eq!(before.len(), 3, "{before:?}");
     // Nothing kept from before: every frame rendered here, and the pace noted.
-    let fresh = &records(home.path(), &id)[0];
+    // `emit("done")` fires just before `remember()` writes `exports.json` (which fsyncs on macOS).
+    let fresh = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(found) = records(home.path(), &id)
+                .into_iter()
+                .find(|one| one["path"] == first.as_str())
+            {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "first export record not written");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
     assert!(fresh["fresh_fps"].as_f64().is_some(), "{fresh}");
 
     // Only the first 30 s change.
@@ -1320,11 +1333,23 @@ async fn a_re_export_reuses_the_chunks_that_did_not_change() {
     assert_eq!(after[1..], before[1..], "the rest are the same chunks");
     // Two thirds of it were copied out of the first export, not rendered again.
     assert!((made - 2.0 / 3.0).abs() < 0.02, "{made}");
-    let records = records(home.path(), &id);
-    let reused = records
-        .iter()
-        .find(|one| one["path"] == second.as_str())
-        .unwrap();
+    // `emit("done")` fires just before `remember()` writes `exports.json` (which fsyncs on macOS).
+    let reused = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(found) = records(home.path(), &id)
+                .into_iter()
+                .find(|one| one["path"] == second.as_str())
+            {
+                break found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "second export record not written"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
     assert_eq!(reused["frames"], 2700);
     assert!(
         reused.get("fresh_fps").is_none_or(Value::is_null),

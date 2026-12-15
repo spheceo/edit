@@ -6,11 +6,10 @@
 //!
 //! Each of the 19 is here by its name (`TOOLS`). The library's listing, use, save and putting away by a channel's
 //! places, skills and teaching are library_tools.rs's; `effect_footage` and `effect_track` are effect_inputs.rs's.
-//! Those that rest on what isn't on this server yet answer so in words (`not_here`), naming what they wait on:
-//! - `look_at_effect` beside a reference, zoomed or gridded (frame_compare.ts), and a long stretch read by the looker
-//!   (effect_looker.ts): stills and every-frame sheets are here;
-//! - `make_sound` (a sound's page run in a browser) and `effect_beneath` (the picture beneath, rendered from the
-//!   timeline).
+//! `make_sound` is effect_sound.rs's and `effect_beneath` effect_beneath.rs's work, answered here. Those that rest on
+//! what isn't on this server yet answer so in words (`not_here`), naming what they wait on: `look_at_effect` beside a
+//! reference, zoomed or gridded (frame_compare.ts), and a long stretch read by the looker (effect_looker.ts): stills
+//! and every-frame sheets are here.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -823,17 +822,29 @@ async fn restore_effect(call: Call) -> Answer {
     )))
 }
 
-// ── Not on this server yet ──
+// ── Sounds and what's beneath ──
 
-const INPUTS: &str =
-    "sounds made from code and the picture beneath an effect come with a later slice";
-
-async fn make_sound(_: Call) -> Answer {
-    not_here("make_sound", INPUTS)
+async fn make_sound(call: Call) -> Answer {
+    let name = call.named()?;
+    let (app, project, effect) = (Arc::clone(&call.app), call.project.clone(), name.clone());
+    let made = blocking(move || crate::effect_sound::make_sound(&app, &project, &effect)).await?;
+    Ok(text(format!(
+        "{name} is media {}: {} s. Place it as an audio clip; make_sound again after changing its code (the same media plays the new sound).",
+        made.media,
+        fixed(made.duration, 2)
+    )))
 }
 
-async fn effect_beneath(_: Call) -> Answer {
-    not_here("effect_beneath", INPUTS)
+async fn effect_beneath(call: Call) -> Answer {
+    let name = call.named()?;
+    let made = crate::effect_beneath::beneath(&call.app, &call.project, &name, false).await?;
+    Ok(text(format!(
+        "effects/{name}/{}: what the tracks below {name}'s clip show over its {} s (no sound), second t of it at second t of the effect{}. \
+Play it in the page (a <video> you seek to t and wait for, as effect_footage's) and draw it as you like: blurred, bent, refracted, cut up. Edit makes it again by itself when what's beneath changes, or the clip moves; the effect is rendered again after it. If it reads only part of the frame, say so in effects/{name}/beneath-region.json as {{\"x\":0,\"y\":0,\"width\":500,\"height\":300}} (project pixels from the frame's centre, or {{\"regions\":[…]}}): a pure regional blur outside it then doesn't make the effect again.",
+        effects::BENEATH,
+        fixed(made.seconds, 2),
+        if made.made { "" } else { " (already of what's there now)" }
+    )))
 }
 
 #[cfg(test)]

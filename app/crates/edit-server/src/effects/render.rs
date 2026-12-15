@@ -18,7 +18,7 @@
 //!
 //! Not here yet (Bun's render pipeline did these; see the slice's notes): chunked renders that give way between
 //! projects and go on from their chunks, renders brought from or sent up to the cloud, the library's versions kept,
-//! what's beneath an effect made from the timeline first, and the render's job rows and traces.
+//! and the render's job rows and traces. What's beneath an effect is made from the timeline first (effect_beneath.rs).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -255,6 +255,8 @@ pub async fn start_renders(
     app.effects
         .fetch_named_fonts(&app.store, project, &names)
         .await;
+    // What's beneath each that draws it, made again first when it changed (effect_inputs.ts `keepBeneath`).
+    crate::effect_beneath::keep(app, project, only, force).await;
     let scoped = in_scope(app);
     let fresh: Vec<String> = scoped
         .iter()

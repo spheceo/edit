@@ -366,8 +366,7 @@ pub struct Stuck<'a> {
 }
 
 /// Opens an effect's page (`url`, carrying `token`) and waits for it to be ready for as long as it's getting anywhere
-/// (effects.ts `load` and `settle`): its code running, a file arriving, a font loading, a worker answering. Refused with
-/// what it waited on once nothing happened for `waits.quiet`, or after `waits.working_most` in all.
+/// (effects.ts `load`): its code running, a file arriving, a font loading, a worker answering (`settle`).
 pub fn load(
     page: &Page,
     url: &str,
@@ -381,6 +380,66 @@ pub fn load(
         "(() => {{ if (!location.search.includes({}) || !window.__edit) return null; const now = window.__edit.waiting(); return {{ ...now, done: now.loaded }}; }})()",
         serde_json::to_string(token).unwrap_or_default()
     );
+    let never = |errors: &[String]| {
+        let mut parts = vec![format!(
+            "{}'s window.ready never resolved: its page got nowhere for {} s (no code running, nothing loading), waiting on something that never comes",
+            stuck.name,
+            waits.quiet.as_secs()
+        )];
+        let asked: Vec<String> = (stuck.missed)()
+            .iter()
+            .map(|path| format!("\"{path}\""))
+            .collect();
+        parts.push(if asked.is_empty() {
+            "a picture, font or video whose load it waits for and whose error it never hears, or a Promise nothing resolves".to_owned()
+        } else {
+            format!("it asked for {}, not in its folder", asked.join(", "))
+        });
+        if !errors.is_empty() {
+            parts.push(format!("it said: {}", errors.join("; ")));
+        }
+        format!(
+            "{}. Everything it loads must be in its own folder.",
+            parts.join(": ")
+        )
+    };
+    let done = settle(
+        page,
+        &poll,
+        waits,
+        &Settling {
+            stuck: &never,
+            endless: format!(
+                "{}'s page was still working on window.ready after {} minutes: a loop that never ends, or work to make lighter",
+                stuck.name,
+                waits.working_most.as_secs() / 60
+            ),
+            unloaded: format!("{}'s page didn't load in {}", stuck.name, page.engine()),
+        },
+    )?;
+    Ok(Loaded {
+        duration: done.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        seek: done.get("seek").and_then(Value::as_bool).unwrap_or(false),
+        ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        longest: done.get("longest").and_then(Value::as_f64).unwrap_or(0.0),
+    })
+}
+
+/// The words a page that got nowhere is failed with (effects.ts `settle`'s `said`): quiet with what it said, still
+/// working past the most, or never there at all.
+pub struct Settling<'a> {
+    pub stuck: &'a dyn Fn(&[String]) -> String,
+    pub endless: String,
+    pub unloaded: String,
+}
+
+/// Waits for `poll` (an expression answering the runtime's `waiting()` with `done`, or null before the runtime is
+/// there) to be done, for as long as the page gets anywhere (effects.ts `settle`): its main thread working (Chrome's
+/// own count, which it answers even while the page's code runs on without a break), a file arriving, a font loading,
+/// a worker answering. Refused with what it was waiting on once nothing has happened for `waits.quiet`, or after
+/// `waits.working_most` in all. Answers what `done` was.
+pub fn settle(page: &Page, poll: &str, waits: Waits, said: &Settling<'_>) -> Result<Value, String> {
+    let started = Instant::now();
     let chrome = matches!(page, Page::Chrome(_));
     if chrome {
         let _ = page.call("Performance.enable", json!({}), Duration::from_secs(5));
@@ -419,7 +478,7 @@ pub fn load(
             return Err(format!("{} closed", page.engine()));
         }
         let asked = Instant::now();
-        let state = match page.evaluate(&poll, Duration::from_secs(5)) {
+        let state = match page.evaluate(poll, Duration::from_secs(5)) {
             Ok(state) => Some(state),
             Err(error) if page.closed() => return Err(error),
             // Its code running on without a break answers nothing: working.
@@ -443,12 +502,7 @@ pub fn load(
                 })
                 .unwrap_or_default();
             if let Some(done) = state.get("done").filter(|done| !done.is_null()) {
-                return Ok(Loaded {
-                    duration: done.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
-                    seek: done.get("seek").and_then(Value::as_bool).unwrap_or(false),
-                    ms: u64::try_from(now.duration_since(started).as_millis()).unwrap_or(u64::MAX),
-                    longest: done.get("longest").and_then(Value::as_f64).unwrap_or(0.0),
-                });
+                return Ok(done.clone());
             }
             let blocked = now.duration_since(asked) > Duration::from_secs(1);
             let unheard = state.get("unheard").and_then(Value::as_f64).unwrap_or(0.0) > 0.0;
@@ -467,40 +521,12 @@ pub fn load(
         }
         if now.duration_since(working) > waits.quiet {
             if !seen {
-                return Err(format!(
-                    "{}'s page didn't load in {}",
-                    stuck.name,
-                    page.engine()
-                ));
+                return Err(said.unloaded.clone());
             }
-            let mut parts = vec![format!(
-                "{}'s window.ready never resolved: its page got nowhere for {} s (no code running, nothing loading), waiting on something that never comes",
-                stuck.name,
-                waits.quiet.as_secs()
-            )];
-            let asked: Vec<String> = (stuck.missed)()
-                .iter()
-                .map(|path| format!("\"{path}\""))
-                .collect();
-            parts.push(if asked.is_empty() {
-                "a picture, font or video whose load it waits for and whose error it never hears, or a Promise nothing resolves".to_owned()
-            } else {
-                format!("it asked for {}, not in its folder", asked.join(", "))
-            });
-            if !errors.is_empty() {
-                parts.push(format!("it said: {}", errors.join("; ")));
-            }
-            return Err(format!(
-                "{}. Everything it loads must be in its own folder.",
-                parts.join(": ")
-            ));
+            return Err((said.stuck)(&errors));
         }
         if now.duration_since(started) > waits.working_most {
-            return Err(format!(
-                "{}'s page was still working on window.ready after {} minutes: a loop that never ends, or work to make lighter",
-                stuck.name,
-                waits.working_most.as_secs() / 60
-            ));
+            return Err(said.endless.clone());
         }
         std::thread::sleep(Duration::from_millis(250));
     }

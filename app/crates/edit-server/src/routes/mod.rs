@@ -66,6 +66,7 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(crate::languages::routes())
         .merge(crate::subtitles_tools::routes())
         .merge(crate::speaker_captions::routes())
+        .merge(crate::watch::routes())
         .merge(ideas::routes())
         .merge(thumbnails::routes())
 }

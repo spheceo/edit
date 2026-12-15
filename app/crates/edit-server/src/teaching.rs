@@ -1019,18 +1019,43 @@ pub fn enqueue(app: &Arc<App>, project: &str, args: &Value, channel: Option<&str
     QUEUED_LINE.to_owned()
 }
 
-/// Tries the queue every two seconds while it holds anything due (once per server).
+/// One server's queue loop: whether it runs now, and whether its server stopped (nothing starts it again).
+struct Queue {
+    /// Held weakly: the server's allocation stays reserved while this is kept, so a new server is never taken for it.
+    app: std::sync::Weak<App>,
+    stop: Arc<tokio::sync::Notify>,
+    running: bool,
+    stopped: bool,
+}
+
+/// By the app's address, which its `Weak` keeps from being reused while the entry stands.
+static QUEUES: std::sync::LazyLock<Mutex<HashMap<usize, Queue>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+fn queue_of<'a>(queues: &'a mut HashMap<usize, Queue>, app: &Arc<App>) -> &'a mut Queue {
+    queues.retain(|_, one| one.app.strong_count() > 0);
+    queues
+        .entry(Arc::as_ptr(app) as usize)
+        .or_insert_with(|| Queue {
+            app: Arc::downgrade(app),
+            stop: Arc::new(tokio::sync::Notify::new()),
+            running: false,
+            stopped: false,
+        })
+}
+
+/// Tries the queue every two seconds while it holds anything due (once per server): at the server's start, for what a
+/// restart left waiting, and whenever a lesson is queued. A stopped server's queue isn't started again.
 pub fn start_queue(app: &Arc<App>) {
-    static RUNNING: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
-    let running = RUNNING.get_or_init(Mutex::default);
-    let id = Arc::as_ptr(app) as usize;
-    {
-        let mut running = running.lock();
-        if running.contains(&id) {
+    let stop = {
+        let mut queues = QUEUES.lock();
+        let queue = queue_of(&mut queues, app);
+        if queue.running || queue.stopped {
             return;
         }
-        running.push(id);
-    }
+        queue.running = true;
+        Arc::clone(&queue.stop)
+    };
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
         loop {
@@ -1042,10 +1067,28 @@ pub fn start_queue(app: &Arc<App>) {
             if !more {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                () = stop.notified() => break,
+            }
         }
-        running.lock().retain(|one| *one != id);
+        if let Some(app) = weak.upgrade() {
+            queue_of(&mut QUEUES.lock(), &app).running = false;
+        }
     });
+}
+
+/// Stops the server's queue loop (its server is stopping); what's queued stays in the file for the next start.
+pub fn stop_queue(app: &Arc<App>) {
+    let mut queues = QUEUES.lock();
+    let queue = queue_of(&mut queues, app);
+    queue.stopped = true;
+    queue.stop.notify_one();
+}
+
+/// Whether the server's queue loop is running now.
+pub fn queue_running(app: &Arc<App>) -> bool {
+    queue_of(&mut QUEUES.lock(), app).running
 }
 
 /// One try at what's due; whether anything is left waiting.

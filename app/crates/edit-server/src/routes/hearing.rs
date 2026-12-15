@@ -4,9 +4,8 @@
 //!   POST /api/projects/{id}/media/{media}/transcribe   → {status}: the file's processing status, its transcript
 //!                                                         pending or working
 //!
-//! The captions package's other routes (`/captions`, `/watch`, `/api/host/channels/{channel}/words`) and the edit in
-//! other languages (`/languages`) rest on the speaker captions, the watcher, the subtitles' house words and the
-//! translation, which this server doesn't have yet.
+//! The captions package's other routes are their own modules': `/captions` (speaker_captions), `/watch` (watch),
+//! `/api/host/channels/{channel}/words` (subtitles_tools) and `/languages` (languages).
 
 use std::sync::Arc;
 

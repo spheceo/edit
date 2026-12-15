@@ -5,11 +5,11 @@
 //! `smooth_slow_motion`), the report, log, export-range and add-on tools (`reports`), S6c's effect tools
 //! (`effect_tools::dispatch`, the library and teaching ones in `library_tools`), the channel tools (`channel_tools`),
 //! speaker captions and region tracking (`speaker_captions`), `reframe` (`reframe`), `extend_clip` (`word_cuts`),
-//! and S7b's script, voice-over, research and `reset_edit` tools (`script`).
+//! S7b's script, voice-over, research and `reset_edit` tools (`script`), the review's feedback and sharing
+//! (`feedback`), and watching the footage (`watch`, `camera_clock`).
 //!
 //! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
-//! the person and goes on: S5's reviews and shares, `cover_cut_in`, the B-roll, references, links and uploads tools,
-//! and what asks Claude to watch the footage (`watch_footage`, `find_camera_time`).
+//! the person and goes on: `cover_cut_in` and the B-roll, references, links and uploads tools.
 
 pub mod batch;
 pub mod common;
@@ -63,8 +63,6 @@ async fn effect(call: ToolCall) -> Answer {
 /// What a tool that is another slice's work says.
 fn waits_on(tool: &str) -> &'static str {
     match tool {
-        "pull_feedback" | "feedback_done" | "feedback_unfixed" | "feedback_answer" | "feedback_reopen"
-        | "share_for_review" => "reviews and shares come with cloud sync, Slice 5",
         "build_edit_stage" | "search_broll" | "read_broll_source" | "import_broll" | "record_broll_observations"
         | "import_link" | "read_upload" | "youtube_reference" | "tweet_reference" | "capture_evidence"
         | "check_shots" | "review_motion" | "commentary_reverb_out" | "import_music" => {
@@ -72,9 +70,6 @@ fn waits_on(tool: &str) -> &'static str {
         }
         "cover_cut_in" => {
             "covering a cut-in with B-roll reads the script's narration and voice-overs, which come with script mode, Slice 7"
-        }
-        "watch_footage" | "find_camera_time" => {
-            "what watches the footage with Claude hasn't been ported from the Bun server yet"
         }
         _ => "it hasn't been ported from the Bun server yet",
     }
@@ -225,6 +220,31 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add(
         "set_in_language",
         handler!(crate::languages::set_in_language),
+    );
+    // reviews.ts's feedback and sharing (S6a-5)
+    add("pull_feedback", handler!(crate::feedback::pull_feedback));
+    add("feedback_done", handler!(crate::feedback::feedback_done));
+    add(
+        "feedback_unfixed",
+        handler!(crate::feedback::feedback_unfixed),
+    );
+    add(
+        "feedback_answer",
+        handler!(crate::feedback::feedback_answer),
+    );
+    add(
+        "feedback_reopen",
+        handler!(crate::feedback::feedback_reopen),
+    );
+    add(
+        "share_for_review",
+        handler!(crate::feedback::share_for_review),
+    );
+    // captions_tools.ts's watching (S6a-5)
+    add("watch_footage", handler!(crate::watch::watch_footage_tool));
+    add(
+        "find_camera_time",
+        handler!(crate::camera_clock::find_camera_time_tool),
     );
     // effect_tools.ts (S6c)
     for (name, _) in crate::effect_tools::TOOLS {

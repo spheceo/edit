@@ -9,8 +9,8 @@
 //! - `effect_track`: points (boxes) in the footage under the effect followed through it by Edit's tracker, written as
 //!   `<as>.track.js`, frame by frame in frame pixels, so the effect's code draws wherever they are at any second.
 //!
-//! Not here yet: `make_sound` (a sound's page run in a browser) and `effect_beneath` (the picture beneath, rendered
-//! from the timeline).
+//! The picture beneath an effect (`effect_beneath`) is effect_beneath.rs's, and a sound made from code (`make_sound`)
+//! effect_sound.rs's.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};

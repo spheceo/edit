@@ -13,8 +13,9 @@
 //! handed over in the same write that marks the share done. Each step is written before the next starts, so a
 //! restart carries the share on from its last finished step.
 //!
-//! Left for later slices: the agent's work on notes (pull_feedback, fixes and their bands, done/unfixed, the fix's
-//! turn; S6a/S6b), shares in other languages (S6a), a share's wait for map shots and slowed shots (S6c's graphics
+//! The agent's work on notes (pull_feedback, fixes and their bands, done/unfixed, the fix's turn) is `feedback`'s: a
+//! version marks the fixes it carries as it goes up (`feedback::mark_carried`), and each look tries again those the
+//! review didn't take. Left for later slices: shares in other languages (S6a), a share's wait for map shots and slowed shots (S6c's graphics
 //! are rendered before an export anyway), review copies made from an export's chunks and on the video hardware
 //! (libx264 makes every copy here), and the transcript and chapters beside the video (S6a).
 
@@ -1468,12 +1469,25 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let share_id = text_of(&Value::Object(args.clone()), "id")
         .unwrap_or_default()
         .to_owned();
+    // When the video's edit was taken: as the share noted it, else now when the export is the edit as it is now, else
+    // unknown, and no note is marked by it.
+    let carries = args
+        .get("takenAt")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            if chosen.timeline.as_deref() == Some(exports::timeline_hash(&live.project).as_str()) {
+                now_ms()
+            } else {
+                0
+            }
+        });
     let hand = Hand {
         project: project.to_owned(),
         name: live.project.name.clone(),
         path: chosen.path.clone(),
         full_key: full_key.clone(),
         copy: copy.clone(),
+        carries,
     };
     if let Some(latest) = latest {
         let n = n_of(&latest);
@@ -1628,6 +1642,8 @@ struct Hand {
     path: String,
     full_key: String,
     copy: PathBuf,
+    /// When the video's edit was taken (ms): the notes fixed before then are in it (`feedback::mark_carried`).
+    carries: u64,
 }
 
 /// Published: noted done in the same write that lists its full-quality upload, said, and that upload started.
@@ -1689,6 +1705,8 @@ fn published(
         hand.path.clone(),
         hand.full_key.clone(),
     );
+    // The notes whose fixes this version carries read as fixed on the review now, whoever asked for the share.
+    crate::feedback::mark_carried(&app, &hand.project, version, hand.carries);
     tokio::spawn(async move {
         full_behind(&app, &project, &name, &path, &key, Some(version), None).await;
     });
@@ -2742,6 +2760,13 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
         if let Some(version) = version(&approved) {
             clear_others(app, project, version);
         }
+    }
+    // Fixes a version carries that the review didn't take when it went up: tried again.
+    if let Err(error) = crate::feedback::resolve_carried(app, None).await {
+        crate::diag::warn(
+            "review",
+            &format!("marking the notes a shared version carries as fixed: {error}"),
+        );
     }
     Ok(())
 }

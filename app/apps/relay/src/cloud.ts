@@ -46,6 +46,7 @@ import type { FeedbackEnv } from "./feedback";
 import { relayPortCtx } from "./backend/d1";
 import { stringify } from "./db/cjson";
 import { queueCleanup } from "./db/ports/cleanup";
+import { SCRIPT_CLEANUP_KIND, scriptFootageTarget } from "./db/ports/script-archive-plan";
 import { guard } from "./db/ports/rows";
 import { deletes, FRESH_MS, gather, isSweepKind, kindOf, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
 import { tellChanged } from "./changes";
@@ -674,6 +675,26 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
     }
     if (due.length < 50) break;
   }
+  // An archived script's footage (db/ports/script-archive.ts): only what the archive queued, each a footage file under
+  // a script's own `writer/scripts/<id>/files/`, never a folder, a body or a small file.
+  for (let page = 0; page < 4 && deleted < RUN_DELETES; page++) {
+    const due = await backend.cleanupsDue(50, "writer/scripts/");
+    if (due === null || due.length === 0) break;
+    for (const row of due) {
+      if (deleted >= RUN_DELETES) break;
+      let error: string | null = null;
+      try {
+        if (row.kind !== SCRIPT_CLEANUP_KIND || !scriptFootageTarget(row.target)) throw new Error("not an archived script's footage");
+        await r2Fetch(r2, "DELETE", row.target, {}, { allow404: true });
+        deleted += 1;
+      } catch (thrown) {
+        error = thrown instanceof Error ? thrown.message : String(thrown);
+        failed += 1;
+      }
+      await backend.settleCleanup(row.id, error);
+    }
+    if (due.length < 50) break;
+  }
   return { deleted, failed };
 }
 
@@ -809,6 +830,19 @@ export async function sweepFootage(env: CloudEnv): Promise<unknown> {
   const writerShared = await atMost(R2_AT_ONCE, wanted, async ({ scriptId, key }) => ({ scriptId, text: (await (await r2Fetch(r2, "GET", key, {})).text()).slice(0, 200_000) }));
   const answer = await backend.sweepFootage(writerShared);
   if (answer === undefined) throw new Error("mamagi's footage:sweep didn't answer");
+  return answer;
+}
+
+/**
+ * Idle scripts' footage archived, once a day beside the footage sweep (db/ports/script-archive.ts): its report, or
+ * null when there's no D1 or R2 here.
+ */
+export async function archiveScripts(env: CloudEnv): Promise<unknown> {
+  const r2 = r2Config(env);
+  const backend = r2 === null ? null : await backendNow(env, fileStore(r2));
+  if (!r2 || backend === null) return null;
+  const answer = await backend.archiveScripts();
+  if (answer === undefined) throw new Error("footage:archiveScripts didn't answer");
   return answer;
 }
 

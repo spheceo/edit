@@ -12,6 +12,7 @@ import { ideaPorts } from "./ports/ideas";
 import { libraryInternalPorts, libraryPorts } from "./ports/library";
 import { cleanupPorts } from "./ports/cleanup";
 import { footagePorts } from "./ports/footage";
+import { scriptArchivePorts } from "./ports/script-archive";
 import { laterPorts } from "./ports/later";
 import { mediaPorts } from "./ports/media";
 import { notePorts } from "./ports/notes";
@@ -61,6 +62,7 @@ export const PORTS = portsOf([
   ...mediaPorts,
   ...cleanupPorts,
   ...footagePorts,
+  ...scriptArchivePorts,
   ...projectsPagePorts,
   // Reviews and the review site's page (convex/reviews.ts, reviewPage.ts).
   ...reviewsPorts,

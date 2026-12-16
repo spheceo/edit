@@ -12,7 +12,7 @@
 //!   PUT    /api/writer/scripts/{id}/clips · corrections · heading
 //!   GET    /api/writer/scripts/{id}/versions · versions/{version} · POST versions/{version}/restore
 //!   POST   /api/writer/scripts/{id}/proposals · reset · GET chat · DELETE chat
-//!   GET    /api/writer/scripts/{id}/build · POST build/stop · POST restore (POST build: writer_agent.rs)
+//!   GET    /api/writer/scripts/{id}/build · POST build/stop · POST restore {leave?} (POST build: writer_agent.rs)
 //!   GET    /api/writer/scripts/{id}/proxy · edit · docs · docs/comments · docs/{doc}/comments · POST docs
 //!   POST   /api/writer/scripts/youtube · drive · compilation   a script from a video, a Drive file or folder, or
 //!          several videos (three import at once; more wait their turn: `{…, stage: "queued", queued: true}`)
@@ -460,6 +460,8 @@ async fn open(
         Err(response) => return *response,
     };
     app.writer.locks.viewing(&id, &client_of(&body));
+    // An archived script this Mac works on comes back as it's opened (writer/archive.rs).
+    tokio::spawn(archive::on_open(Arc::clone(&app), id.clone()));
     ok(app.writer.locks.status(&id, &app.writer.timing()))
 }
 
@@ -754,9 +756,19 @@ async fn build_stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -
     .await
 }
 
-async fn restore(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    on_script(app, id, |app, data, id| {
-        plain(archive::start_restore(app, data, id))
+/// Brings an archived script's footage back (the page's Try again), or (`leave`) goes on without what can't come back.
+async fn restore(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    with_body(app, id, headers, bytes, |app, data, id, body| {
+        if body.get("leave") == Some(&json!(true)) {
+            plain(archive::go_on(app, data, id))
+        } else {
+            plain(archive::start_restore(app, data, id))
+        }
     })
     .await
 }

@@ -1,0 +1,229 @@
+/**
+ * Which idle Writer scripts the footage sweep archives (script-archive.ts), worked out from what the deployment holds:
+ * pure, so the archive and its tests decide alike (Sphe, Dec 16: a script untouched for 15 days counts as done, and its
+ * footage may go from the cloud if it can come back when someone opens it again; Edit brings it back as it opens,
+ * storage.rs `bring_back`).
+ *
+ * A script is archived when all of these hold: not deleted; not archived already; untouched SCRIPT_IDLE_DAYS (its last
+ * save, and its Done or undone mark on Home, as `holds` reads them); nobody holding its lease (`writer-<id>`); ready;
+ * made from YouTube, Drive or a compilation (a disk's file or a commentary's can't come back); with footage in the cloud
+ * to free; and every recording its preview is made from told apart from any other, so Edit fetches the same again:
+ *
+ * - youtube: its `edit-shared.json` names its video (`youtube:<id>`);
+ * - drive: every recording its `drive/manifest.json` lists (the person's skips aside) has its size listed, or its hash
+ *   in Edit's originals (`edit-shared.json`), or its size as the script's own sync kept it (its row's files);
+ * - compilation: every video its `compilation/videos.json` lists (skips aside) is a YouTube video, or a Drive file or
+ *   folder; Edit takes one back only when the piece it makes from it is as long as the part the words were heard on.
+ *
+ * A reused case is a YouTube or Drive link by how it's added. What goes is only what storage.rs `is_footage` names
+ * (video and sound) under the script's own `writer/scripts/<id>/files/`: its body, transcripts, `edit-shared.json` and
+ * every other small file stay. When it can't tell, it doesn't archive.
+ */
+
+import { DAY, SCRIPT_IDLE_DAYS } from "./footage-plan";
+
+/** Who the archive says archived it (Edit's banner, and the relay keeping it until Edit says the footage is back). */
+export const ARCHIVED_BY = "the footage sweep";
+/** The cleanup queue's kind for a script's footage the archive let go. */
+export const SCRIPT_CLEANUP_KIND = "writer-footage";
+/** The kinds of script whose recordings can come back from where they came from. */
+export const ARCHIVE_KINDS = new Set(["youtube", "drive", "compilation"]);
+
+/** storage.rs `is_footage`: edit_engine's video and sound extensions, a transport stream and a part. */
+const FOOTAGE_EXTENSIONS = new Set(["mp4", "mov", "m4v", "mkv", "webm", "avi", "mts", "mxf", "wav", "mp3", "m4a", "aac", "flac", "aif", "aiff", "ogg", "opus", "ts", "part"]);
+
+export interface ScriptFile {
+  name: string;
+  key: string;
+  size: number;
+}
+
+/** A Writer script as the archive sees it. */
+export interface ArchiveScript {
+  scriptId: string;
+  title: string;
+  rev: number;
+  updatedAt: number;
+  /** Every write moves it: the row as the plan read it. */
+  changedAt: number;
+  /** Its Done or undone mark on Home (`editLater`'s `script:<id>`), when there is one. */
+  laterAt: number | null;
+  /** Its lease's end (`editLocks`' `writer-<id>`), when there is one. */
+  lockedUntil: number | null;
+  deleted: boolean;
+  archived: boolean;
+  /** Its summary's `sourceKind` and `status`. */
+  kind: string;
+  status: string;
+  files: ScriptFile[];
+}
+
+/** The small files the check reads, as text (null: the script has none, or it couldn't be read). */
+export interface ArchiveSmall {
+  shared: string | null;
+  manifest: string | null;
+  videos: string | null;
+}
+
+export const isFootage = (name: string): boolean => {
+  const at = name.lastIndexOf(".");
+  return at >= 0 && FOOTAGE_EXTENSIONS.has(name.slice(at + 1).toLowerCase());
+};
+
+const SCRIPT_ID = /^[0-9A-Fa-f-]{1,80}$/;
+
+/** A key the archive may delete: a footage file under some script's own `writer/scripts/<id>/files/`, nothing else. */
+export function scriptFootageTarget(target: string, scriptId?: string): boolean {
+  if (target.length > 1024 || /[\u0000-\u001f\u007f\\]/.test(target)) return false;
+  const segments = target.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return false;
+  const [writer, scripts, id, files, ...rest] = segments;
+  if (writer !== "writer" || scripts !== "scripts" || files !== "files" || id === undefined || !SCRIPT_ID.test(id) || rest.length === 0) return false;
+  if (scriptId !== undefined && id !== scriptId) return false;
+  return isFootage(rest[rest.length - 1]!);
+}
+
+/** A script's footage in the cloud: what its row names that's video or sound, at a key of its own. */
+export function footageOf(script: Pick<ArchiveScript, "scriptId" | "files">): ScriptFile[] {
+  const seen = new Set<string>();
+  return script.files.filter((file) => {
+    if (!isFootage(file.name) || !scriptFootageTarget(file.key, script.scriptId) || seen.has(file.key)) return false;
+    seen.add(file.key);
+    return true;
+  });
+}
+
+/** When it was last touched: its last save, or its Done or undone mark. */
+export const lastTouched = (script: Pick<ArchiveScript, "updatedAt" | "laterAt">): number => Math.max(script.updatedAt, script.laterAt ?? 0);
+
+/** Why it isn't archived on what the database alone says (null: it may be, once its recordings are told). */
+export function whyNotYet(script: ArchiveScript, now: number): string | null {
+  if (script.deleted) return "deleted";
+  if (script.archived) return "archived already";
+  if (!ARCHIVE_KINDS.has(script.kind)) return script.kind === "file" ? "a file from someone's disk" : `a ${script.kind || "script with no footage kind"}`;
+  if (script.status !== "ready") return "not ready";
+  if (now - lastTouched(script) < SCRIPT_IDLE_DAYS * DAY) return `touched in the last ${SCRIPT_IDLE_DAYS} days`;
+  if (script.lockedUntil !== null && script.lockedUntil > now) return "someone has it open";
+  if (footageOf(script).length === 0) return "no footage in the cloud";
+  return null;
+}
+
+/** The small files `whyNotBack` reads for it, by their names in the script's folder. */
+export function smallOf(script: Pick<ArchiveScript, "kind">): (keyof ArchiveSmall)[] {
+  return script.kind === "drive" ? ["shared", "manifest"] : script.kind === "compilation" ? ["shared", "videos"] : ["shared"];
+}
+
+export const SMALL_NAMES: Record<keyof ArchiveSmall, string> = { shared: "edit-shared.json", manifest: "drive/manifest.json", videos: "compilation/videos.json" };
+
+const parsed = (text: string | null): unknown => {
+  if (text === null) return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+};
+
+const record = (value: unknown): Record<string, unknown> | null => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null);
+
+/** A YouTube video's id in a link, as Edit's `sources::video_id` reads it. */
+export function youtubeId(url: string): string | null {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url.trim());
+  } catch {
+    return null;
+  }
+  const host = parsedUrl.hostname.toLowerCase().replace(/^(www\.|m\.|music\.)/, "");
+  const parts = parsedUrl.pathname.split("/").filter((part) => part !== "");
+  let id: string | null | undefined = null;
+  if (host === "youtu.be") id = parts[0];
+  else if (host === "youtube.com" || host === "youtube-nocookie.com") {
+    if (parts[0] === "watch") id = parsedUrl.searchParams.get("v");
+    else if (parts[0] === "shorts" || parts[0] === "live" || parts[0] === "embed" || parts[0] === "v") id = parts[1];
+  }
+  return typeof id === "string" && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+}
+
+/** A Drive link's file or folder, as Edit's `trello::drive_link` and `drive_import::file_id` read it. */
+export function driveOf(url: string): { folder: boolean; id: string } | null {
+  const given = url.trim();
+  const rest = given.replace(/^https?:\/\//, "");
+  if (rest === given) return null;
+  const slash = rest.indexOf("/");
+  const host = slash < 0 ? rest : rest.slice(0, slash);
+  if (host !== "drive.google.com" && host !== "drive.usercontent.google.com") return null;
+  const ok = (id: string | undefined) => id !== undefined && id.length > 10 && id.length <= 200 && /^[A-Za-z0-9_-]+$/.test(id);
+  const folder = /\/folders\/([^/?#]+)/.exec(rest)?.[1];
+  if (host === "drive.google.com" && folder !== undefined) return ok(folder) ? { folder: true, id: folder } : null;
+  const file = /\/file\/d\/([A-Za-z0-9_-]+)/.exec(rest)?.[1] ?? /[?&]id=([A-Za-z0-9_-]+)/.exec(rest)?.[1];
+  return ok(file) ? { folder: false, id: file! } : null;
+}
+
+/** imports.rs `extension`: a recording's extension as its file in the case keeps it. */
+const extensionOf = (name: string): string => {
+  const at = name.lastIndexOf(".");
+  const ext = at < 0 ? "" : name.slice(at + 1).toLowerCase();
+  return ext !== "" && ext.length <= 5 && /^[a-z0-9]+$/.test(ext) ? ext : "mp4";
+};
+
+const skippedOf = (kept: Record<string, unknown>): Set<string> => new Set(Array.isArray(kept.skipped) ? kept.skipped.filter((one): one is string => typeof one === "string") : []);
+
+/** The `edit-shared.json` entries: each source in Edit's originals, its key, and its file in the folder. */
+function sharedOf(text: string | null): { source: string; key: string; file: string | null }[] | null {
+  const value = parsed(text);
+  if (!Array.isArray(value)) return null;
+  return value.flatMap((entry) => {
+    const one = record(entry);
+    if (one === null || typeof one.source !== "string" || typeof one.key !== "string") return [];
+    return [{ source: one.source, key: one.key, file: typeof one.file === "string" ? one.file : null }];
+  });
+}
+
+/** Why its recordings can't all be told to come back the same (null: they can). */
+export function whyNotBack(script: Pick<ArchiveScript, "kind" | "files">, small: ArchiveSmall): string | null {
+  const shared = sharedOf(small.shared);
+  if (script.kind === "youtube") {
+    if (shared === null) return "its edit-shared.json couldn't be read";
+    return shared.some((one) => /^youtube:[A-Za-z0-9_-]{11}$/.test(one.source)) ? null : "it names no YouTube video";
+  }
+  if (script.kind === "drive") {
+    const manifest = record(parsed(small.manifest));
+    const recordings = Array.isArray(manifest?.recordings) ? (manifest.recordings as unknown[]) : null;
+    if (manifest === null || recordings === null || recordings.length === 0) return "its drive/manifest.json couldn't be read";
+    const skipped = skippedOf(manifest);
+    const hashed = new Set((shared ?? []).filter((one) => /^edit\/originals\/sha256\/[0-9a-fA-F]{64}\//.test(one.key) && one.file !== null).map((one) => one.file!));
+    const kept = new Map(script.files.map((file) => [file.name, file.size]));
+    let left = 0;
+    for (const [index, entry] of recordings.entries()) {
+      const one = record(entry);
+      const id = typeof one?.id === "string" ? one.id : "";
+      if (id === "") return "a recording its manifest lists has no Drive id";
+      if (skipped.has(id)) continue;
+      left += 1;
+      const name = `drive/${String(index).padStart(2, "0")}.${extensionOf(typeof one!.name === "string" ? one!.name : "")}`;
+      const size = typeof one!.size === "number" ? one!.size : 0;
+      if (size > 0 || hashed.has(name) || (kept.get(name) ?? 0) > 0) continue;
+      return "a recording is listed with no size or hash, so Drive's file can't be told from another";
+    }
+    return left > 0 ? null : "every recording was skipped";
+  }
+  if (script.kind === "compilation") {
+    const videos = record(parsed(small.videos));
+    const listed = Array.isArray(videos?.videos) ? (videos.videos as unknown[]) : null;
+    if (videos === null || listed === null || listed.length === 0) return "its compilation/videos.json couldn't be read";
+    const skipped = skippedOf(videos);
+    let left = 0;
+    for (const [index, entry] of listed.entries()) {
+      if (skipped.has(String(index))) continue;
+      const url = typeof record(entry)?.url === "string" ? (record(entry)!.url as string) : "";
+      if (youtubeId(url) === null && driveOf(url) === null) return "a video isn't a YouTube or Drive link";
+      left += 1;
+    }
+    return left > 0 ? null : "every video was skipped";
+  }
+  return `a ${script.kind} script`;
+}
+
+/** What the archive writes on the row. */
+export const archivedOf = (now: number, freedBytes: number) => ({ at: now, by: ARCHIVED_BY, freedBytes });

@@ -8,6 +8,14 @@
 //! when it's the file the script was made from (the size listed then or the sync kept, or the hash Edit's originals
 //! name; with none of them it isn't fetched), stopped with the job. What only this Mac has stays.
 //!
+//! A preview made of the recordings themselves (a compilation's videos, a Drive case's several recordings, reused
+//! cases after them, or a YouTube video read from Edit's originals: `originalPath` is the preview) is made again from
+//! them as the import made it (`rebuild`): each part fetched by its link (`stretches`: the copy the import kept here,
+//! else Edit's originals, else YouTube through yt-dlp or Drive, a case's recording by what its import kept), made its
+//! piece, and joined. Each piece must be as long as the part the words were heard on, and end where it did, within
+//! refetch.rs's slack (a quarter second, or half a percent): a compilation's Drive video has no size or hash kept, so
+//! its length is how it's told; anything else is refused and the preview isn't put in place.
+//!
 //! The rounds run a couple of minutes after Edit starts, then every ten. Folders in the scripts' root with no
 //! script.json aren't scripts: one is cleared once nothing can need it (untouched a day, not a script the cloud has,
 //! nothing at work on it, no project's media inside it), and the rest are said once.
@@ -316,7 +324,8 @@ fn making_beside(proxy: &Path) -> PathBuf {
 }
 
 /// The script's recordings back on this Mac (from the cloud, else from its YouTube link), then the preview: from the
-/// cloud when `preview` is asked for, made again when the cloud has none. Answers what couldn't come back.
+/// cloud when `preview` is asked for, made again when the cloud has none (`rebuild` when it was made from the
+/// recordings themselves). Answers what couldn't come back; Err when the preview was to be made again and couldn't.
 pub async fn bring_back(
     app: &Arc<App>,
     data: &Path,
@@ -325,7 +334,13 @@ pub async fn bring_back(
     preview: bool,
 ) -> Result<Vec<String>, String> {
     let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let script = store::read(&dir).map_err(|error| error.message)?;
+    let script = {
+        let dir = dir.clone();
+        tokio::task::spawn_blocking(move || store::read(&dir))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.message)?
+    };
     let title = store::text(&script, "title").to_owned();
     let mut missing = Vec::new();
     // A joined case's recordings, and any other footage the cloud names for it.
@@ -353,27 +368,34 @@ pub async fn bring_back(
             missing.push(name);
         }
     }
-    // The recording itself, as the import kept it.
-    let original = PathBuf::from(store::text(&script, "originalPath"));
+    // The recording itself, as the import kept it (its path as the Mac that imported it wrote it). A preview made of
+    // several (`parts`), or of a YouTube video read from Edit's originals, is the recording: it's made again below.
+    let written = store::text(&script, "originalPath").to_owned();
     let proxy = store::proxy_path(&dir);
+    let inside = in_folder(&dir, id, &written);
+    let disk = PathBuf::from(&written);
+    let mut of_recordings = !store::parts(&script).is_empty()
+        || written.is_empty()
+        || inside.as_deref() == Some("proxy.mp4");
     let mut recording: Option<PathBuf> = None;
-    if !original.as_os_str().is_empty() && original != proxy {
-        if original.is_file() {
-            recording = Some(original.clone());
-        } else if let Ok(name) = original.strip_prefix(&dir) {
-            let name = name.to_string_lossy().replace('\\', "/");
+    if !of_recordings {
+        if disk.is_file() {
+            recording = Some(disk);
+        } else if let Some(name) = inside {
+            let original = dir.join(&name);
             if let Some(job) = job {
                 job.check()?;
                 job.stage(&format!("Bringing back {title}"));
             }
-            if from_cloud(app, data, id, &dir, &name).await
+            if original.is_file()
+                || from_cloud(app, data, id, &dir, &name).await
                 || again_from_drive(app, data, id, &dir, &name, job).await
             {
-                recording = Some(original.clone());
+                recording = Some(original);
             } else if let Some(link) = youtube_link(&script) {
                 let stop = job.map(jobs::Job::flag);
                 match sources::fetch_video(app, &link, &original, None, stop).await {
-                    Ok(()) => recording = Some(original.clone()),
+                    Ok(()) => recording = Some(original),
                     Err(error) => {
                         diag::warn(
                             "writer",
@@ -388,10 +410,15 @@ pub async fn bring_back(
             } else {
                 missing.push(title.clone());
             }
+        } else if store::text(&script, "sourceKind") == "youtube" {
+            // A YouTube video whose copy is on another Mac's disk: made again from its link.
+            of_recordings = true;
+        } else {
+            missing.push(title.clone());
         }
     }
-    let in_cloud =
-        app.writer.sync.file_key(data, id, "proxy.mp4").is_some() && !archive::archived(data, id);
+    let had = app.writer.sync.file_key(data, id, "proxy.mp4").is_some();
+    let in_cloud = had && !archive::archived(data, id);
     if !proxy.is_file() && in_cloud && preview {
         cloud::fetch_file(app, data, id, "proxy.mp4").await?;
     } else if !proxy.is_file() && !in_cloud {
@@ -404,17 +431,443 @@ pub async fn bring_back(
                 .get("durationMs")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
-            let made =
-                media::encode_proxy(&recording, &partial, duration, job.map(jobs::Job::flag)).await;
-            if made.is_ok() && partial.is_file() {
-                let _ = std::fs::rename(&partial, &proxy);
+            let made = async {
+                media::encode_proxy(&recording, &partial, duration, job.map(jobs::Job::flag))
+                    .await?;
+                let length = media::streams(&partial).await?.duration_ms;
+                if duration > 0.0 && differs(length, duration) {
+                    return Err(not_the_same(&title, length, duration));
+                }
+                tokio::fs::rename(&partial, &proxy)
+                    .await
+                    .map_err(|error| error.to_string())
             }
-            let _ = std::fs::remove_file(&partial);
+            .await;
+            let _ = tokio::fs::remove_file(&partial).await;
             made?;
+            cloud::forget_purged(data, id, "proxy.mp4");
+        } else if of_recordings && had {
+            rebuild(app, data, id, &dir, &script, job).await?;
             cloud::forget_purged(data, id, "proxy.mp4");
         }
     }
     Ok(missing)
+}
+
+/// A path a script's body names (its `originalPath`, as the Mac that imported it wrote it), as a path inside this
+/// Mac's folder for the script; `None` when it isn't inside one.
+fn in_folder(dir: &Path, id: &str, written: &str) -> Option<String> {
+    if written.is_empty() {
+        return None;
+    }
+    let relative = match Path::new(written).strip_prefix(dir) {
+        Ok(rest) => rest.to_string_lossy().replace('\\', "/"),
+        Err(_) => {
+            let normal = written.replace('\\', "/");
+            let marker = format!("/scripts/{id}/");
+            let at = normal.find(&marker)?;
+            normal.get(at + marker.len()..)?.to_owned()
+        }
+    };
+    (!relative.is_empty()
+        && relative
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != ".."))
+    .then_some(relative)
+}
+
+/// Whether a preview made again is another length than the one the words were heard on: by more than refetch.rs
+/// takes as the same (a quarter second, or half a percent of a long one).
+fn differs(got_ms: f64, want_ms: f64) -> bool {
+    (got_ms - want_ms).abs()
+        > (crate::refetch::LENGTH_SLACK * 1000.0).max(want_ms * crate::refetch::LENGTH_SHARE)
+}
+
+fn not_the_same(title: &str, got_ms: f64, want_ms: f64) -> String {
+    format!(
+        "{title} came back {:.1} s long, not {:.1} s: it isn't the video the words were heard on",
+        got_ms / 1000.0,
+        want_ms / 1000.0
+    )
+}
+
+/// Where a stretch of a preview made of the recordings themselves comes back from (`stretches`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A Drive case's recording (`drive/NN.ext`): from the cloud, else Drive, by what its import kept (`from_drive`).
+    Case(String),
+    /// A Drive file (a compilation's video, a reused case), and the copy its import kept here.
+    Drive { id: String, here: Option<String> },
+    /// A Drive folder (a compilation's case): its first video, as the import took it.
+    Folder { id: String, here: Option<String> },
+    /// A YouTube video: the copy kept here, else Edit's originals, else YouTube.
+    YouTube(String),
+}
+
+/// One stretch of the preview: a recording, and where on the preview's clock the words were heard on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stretch {
+    pub title: String,
+    pub url: String,
+    pub origin: Origin,
+    pub start_ms: f64,
+    pub duration_ms: f64,
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// A kept list's skips (`skipped`: manifest ids, or a compilation's places).
+fn skips(kept: Option<&Value>) -> HashSet<String> {
+    kept.and_then(|kept| kept.get("skipped"))
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(|one| one.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn listed<'a>(kept: Option<&'a Value>, field: &str) -> &'a [Value] {
+    kept.and_then(|kept| kept.get(field))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// What a preview made of the recordings themselves (several joined, or a YouTube video read from Edit's originals)
+/// is made of, to make it again: the script's parts in order, or its one video, each with where it comes back from
+/// (the case's `drive/manifest.json`, the compilation's `compilation/videos.json`). Err: one Edit can't fetch again,
+/// or can't check once it has.
+pub fn stretches(script: &Value, dir: &Path) -> Result<Vec<Stretch>, String> {
+    let kind = store::text(script, "sourceKind");
+    let manifest = read_json(&dir.join("drive").join("manifest.json"));
+    let videos = read_json(&dir.join("compilation").join("videos.json"));
+    // The script's own recording, when a part names none (the first, before reused cases were added): its one video.
+    let own = || -> Option<String> {
+        match kind {
+            "youtube" => Some(store::text(script, "sourceUrl").to_owned()),
+            "compilation" => {
+                let skipped = skips(videos.as_ref());
+                let left: Vec<&Value> = listed(videos.as_ref(), "videos")
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| !skipped.contains(&at.to_string()))
+                    .map(|(_, one)| one)
+                    .collect();
+                match left.as_slice() {
+                    [one] => Some(store::text(one, "url").to_owned()),
+                    _ => None,
+                }
+            }
+            "drive" => {
+                let skipped = skips(manifest.as_ref());
+                let left: Vec<&Value> = listed(manifest.as_ref(), "recordings")
+                    .iter()
+                    .filter(|one| !skipped.contains(store::text(one, "id")))
+                    .collect();
+                match left.as_slice() {
+                    [one] => Some(format!(
+                        "https://drive.google.com/file/d/{}/view",
+                        store::text(one, "id")
+                    )),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    let title = store::text(script, "title");
+    let parts = store::parts(script);
+    let found: Vec<(String, Option<String>, f64, f64)> = if parts.is_empty() {
+        let duration = script
+            .get("durationMs")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        vec![(title.to_owned(), own(), 0.0, duration)]
+    } else {
+        parts
+            .iter()
+            .enumerate()
+            .map(|(at, part)| {
+                let named = match store::text(part, "title") {
+                    "" => title.to_owned(),
+                    named => named.to_owned(),
+                };
+                let url = match store::text(part, "url") {
+                    "" if at == 0 => own(),
+                    "" => None,
+                    url => Some(url.to_owned()),
+                };
+                let number = |field: &str| part.get(field).and_then(Value::as_f64).unwrap_or(0.0);
+                (named, url, number("startMs"), number("durationMs"))
+            })
+            .collect()
+    };
+    found
+        .into_iter()
+        .map(|(title, url, start_ms, duration_ms)| {
+            let url = url
+                .filter(|url| !url.trim().is_empty())
+                .ok_or_else(|| format!("{title} has no link to fetch it again from"))?;
+            if duration_ms <= 0.0 {
+                return Err(format!("{title} has no length to check it by"));
+            }
+            let origin = origin_of(kind, url.trim(), manifest.as_ref(), videos.as_ref())
+                .ok_or_else(|| format!("{title} came from {url}, which Edit can't fetch again"))?;
+            Ok(Stretch {
+                title,
+                url,
+                origin,
+                start_ms,
+                duration_ms,
+            })
+        })
+        .collect()
+}
+
+/// Where a recording comes back from by its link.
+fn origin_of(
+    kind: &str,
+    url: &str,
+    manifest: Option<&Value>,
+    videos: Option<&Value>,
+) -> Option<Origin> {
+    if let Some(video) = sources::video_id(url) {
+        return Some(Origin::YouTube(video));
+    }
+    let (folder, file) = super::trello::drive_link(url)
+        .or_else(|| crate::drive_import::file_id(url).map(|id| (false, id)))?;
+    // The copy a compilation's import kept of it (`compilation/NN.mp4`, NN its place in the list).
+    let here = listed(videos, "videos")
+        .iter()
+        .position(|one| store::text(one, "url").trim() == url)
+        .map(|at| format!("compilation/{at:02}.mp4"));
+    if folder {
+        return Some(Origin::Folder { id: file, here });
+    }
+    if kind == "drive" {
+        if let Some((at, one)) = listed(manifest, "recordings")
+            .iter()
+            .enumerate()
+            .find(|(_, one)| store::text(one, "id") == file)
+        {
+            return Some(Origin::Case(format!(
+                "drive/{at:02}.{}",
+                super::imports::extension(store::text(one, "name"))
+            )));
+        }
+    }
+    Some(Origin::Drive { id: file, here })
+}
+
+/// The copy of a stretch's recording the import kept in the script's folder, and the keys Edit's originals hold it at.
+fn kept_copy(dir: &Path, origin: &Origin) -> (Option<PathBuf>, Vec<String>) {
+    let usable = |path: &PathBuf| {
+        path.is_file()
+            && is_footage(&path.to_string_lossy())
+            && !store::in_the_making(&path.file_name().unwrap_or_default().to_string_lossy())
+    };
+    match origin {
+        Origin::Case(name) => (Some(dir.join(name)).filter(usable), Vec::new()),
+        Origin::Drive { here, .. } | Origin::Folder { here, .. } => (
+            here.as_ref().map(|name| dir.join(name)).filter(usable),
+            Vec::new(),
+        ),
+        Origin::YouTube(video) => {
+            let source = format!("youtube:{video}");
+            let entries: Vec<Value> = read_json(&dir.join("edit-shared.json"))
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|one| store::text(one, "source") == source)
+                .collect();
+            let copies = dir.join(".originals").join(format!("youtube-{video}"));
+            let here = entries
+                .iter()
+                .filter_map(|one| one.get("file").and_then(Value::as_str))
+                .map(|file| dir.join(file))
+                .chain(
+                    std::fs::read_dir(&copies)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|entry| entry.path()),
+                )
+                .find(usable);
+            let keys = entries
+                .iter()
+                .map(|one| store::text(one, "key").to_owned())
+                .filter(|key| !key.is_empty())
+                .collect();
+            (here, keys)
+        }
+    }
+}
+
+/// A stretch's recording on this Mac: the copy its import kept, else Edit's originals (a YouTube video, a Drive
+/// case's recording), else where it came from. Downloads land in `again` (a dot folder: no sync or room round reads it).
+#[allow(clippy::too_many_arguments)]
+async fn fetch_stretch(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    dir: &Path,
+    again: &Path,
+    step: usize,
+    stretch: &Stretch,
+    job: Option<&jobs::Job>,
+) -> Result<PathBuf, String> {
+    let stop = job.map(jobs::Job::flag);
+    let title = &stretch.title;
+    let (here, keys) = {
+        let (dir, origin) = (dir.to_path_buf(), stretch.origin.clone());
+        tokio::task::spawn_blocking(move || kept_copy(&dir, &origin))
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    if let Some(path) = here {
+        return Ok(path);
+    }
+    match &stretch.origin {
+        Origin::Case(name) => {
+            if from_cloud(app, data, id, dir, name).await {
+                return Ok(dir.join(name));
+            }
+            match from_drive(app, data, id, dir, name, stop).await {
+                Some(Ok(())) => Ok(dir.join(name)),
+                Some(Err(why)) => Err(format!("{title} didn't come back from Drive: {why}")),
+                None => Err(format!(
+                    "{title} can't come back: its Drive file isn't known"
+                )),
+            }
+        }
+        Origin::Drive { id: file, .. } | Origin::Folder { id: file, .. } => {
+            let file = if matches!(stretch.origin, Origin::Folder { .. }) {
+                crate::drive_import::videos_in(app, file)
+                    .await
+                    .map_err(|why| format!("{title} didn't come back from Drive: {why}"))?
+                    .first()
+                    .map(|one| one.id.clone())
+                    .ok_or_else(|| format!("{title}'s Drive folder has no video now"))?
+            } else {
+                file.clone()
+            };
+            crate::drive_import::download(
+                app,
+                again,
+                &file,
+                &format!("{step:02}.mp4"),
+                "",
+                stop.as_deref(),
+            )
+            .await
+            .map_err(|why| format!("{title} didn't come back from Drive: {why}"))
+        }
+        Origin::YouTube(_) => {
+            let dest = again.join(format!("{step:02}.mp4"));
+            for key in &keys {
+                if app.cloud.download(key, &dest, None).await.is_ok() {
+                    return Ok(dest);
+                }
+            }
+            sources::fetch_video(app, &stretch.url, &dest, None, stop)
+                .await
+                .map_err(|why| format!("{title} didn't come back from YouTube: {why}"))?;
+            Ok(dest)
+        }
+    }
+}
+
+/// The preview made again from the recordings, as the import made it: one encoded whole, several each made its piece
+/// and joined. Each must come back as long as the part the words were heard on, and end where it did (`differs`): a
+/// file at the same link that isn't the same video is refused, and nothing is put in place.
+async fn rebuild(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    dir: &Path,
+    script: &Value,
+    job: Option<&jobs::Job>,
+) -> Result<(), String> {
+    let found = {
+        let (dir, script) = (dir.to_path_buf(), script.clone());
+        tokio::task::spawn_blocking(move || stretches(&script, &dir))
+            .await
+            .map_err(|error| error.to_string())??
+    };
+    let again = dir.join(".again");
+    let proxy = store::proxy_path(dir);
+    let partial = making_beside(&proxy);
+    let count = found.len();
+    let stop = || job.map(jobs::Job::flag);
+    let made = async {
+        let mut pieces = Vec::new();
+        let mut at = 0.0;
+        for (step, stretch) in found.iter().enumerate() {
+            if let Some(job) = job {
+                job.check()?;
+                job.stage(&if count > 1 {
+                    format!("Bringing back {} · {} of {count}", stretch.title, step + 1)
+                } else {
+                    format!("Bringing back {}", stretch.title)
+                });
+            }
+            let file = fetch_stretch(app, data, id, dir, &again, step, stretch, job).await?;
+            let streams = media::streams(&file).await?;
+            if let Some(job) = job {
+                job.check()?;
+                job.stage("Rebuilding the preview");
+            }
+            let length = if count == 1 {
+                media::encode_proxy(&file, &partial, stretch.duration_ms, stop()).await?;
+                media::streams(&partial).await?.duration_ms
+            } else {
+                let piece = again.join("pieces").join(format!("{step:02}.mp4"));
+                if let Some(parent) = piece.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                media::encode_piece(&file, &piece, &streams, stop()).await?;
+                let length = media::streams(&piece).await?.duration_ms;
+                pieces.push(piece);
+                length
+            };
+            at += length;
+            if differs(length, stretch.duration_ms)
+                || differs(at, stretch.start_ms + stretch.duration_ms)
+            {
+                return Err(not_the_same(&stretch.title, length, stretch.duration_ms));
+            }
+        }
+        if count > 1 {
+            if let Some(job) = job {
+                job.check()?;
+            }
+            media::join_pieces(&pieces, &partial, at, stop()).await?;
+        }
+        tokio::fs::rename(&partial, &proxy)
+            .await
+            .map_err(|error| error.to_string())
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&partial).await;
+    // Kept when it failed, so a Drive download carries on from what it has next time.
+    if made.is_ok() {
+        let _ = tokio::fs::remove_dir_all(&again).await;
+    }
+    made?;
+    diag::info(
+        "writer",
+        &format!(
+            "{}: the preview made again from {count} recording{}",
+            cloud::named(id, store::text(script, "title")),
+            if count == 1 { "" } else { "s" }
+        ),
+    );
+    Ok(())
 }
 
 /// `from_drive`, said when it fails: whether `name` came back.
@@ -686,4 +1139,165 @@ pub fn start(app: &Arc<App>) {
             tokio::time::sleep(EVERY).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "edit-stretches-{name}-{}",
+            crate::transcribe::uuid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(dir: &Path, name: &str, value: &Value) {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_path_the_importing_mac_wrote_is_read_inside_this_macs_folder() {
+        let dir = Path::new("/Users/me/.edit/writer/scripts/abc123");
+        assert_eq!(
+            in_folder(
+                dir,
+                "abc123",
+                "/Users/me/.edit/writer/scripts/abc123/proxy.mp4"
+            )
+            .as_deref(),
+            Some("proxy.mp4")
+        );
+        assert_eq!(
+            in_folder(
+                dir,
+                "abc123",
+                "/Users/someone/.edit/writer/scripts/abc123/drive/00.mov"
+            )
+            .as_deref(),
+            Some("drive/00.mov")
+        );
+        assert_eq!(
+            in_folder(dir, "abc123", "/Users/someone/Desktop/talk.mov"),
+            None
+        );
+        assert_eq!(
+            in_folder(dir, "abc123", "/x/scripts/abc123/../other/proxy.mp4"),
+            None
+        );
+        assert_eq!(in_folder(dir, "abc123", ""), None);
+    }
+
+    #[test]
+    fn a_length_within_refetchs_slack_is_the_same_video() {
+        assert!(!differs(10_200.0, 10_000.0));
+        assert!(differs(10_300.0, 10_000.0));
+        // Half a percent of an hour is 18 s.
+        assert!(!differs(3_610_000.0, 3_600_000.0));
+        assert!(differs(3_620_000.0, 3_600_000.0));
+    }
+
+    #[test]
+    fn a_compilations_parts_come_back_from_their_links() {
+        let dir = folder("compilation");
+        write(
+            &dir,
+            "compilation/videos.json",
+            &json!({
+                "videos": [
+                    {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "title": "One"},
+                    {"url": "https://example.com/gone.mp4", "title": "Skipped"},
+                    {"url": "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view", "title": "Two"},
+                    {"url": "https://drive.google.com/drive/folders/1FoLdErIdAbCdEfGh", "title": "Three"}
+                ],
+                "skipped": ["1"]
+            }),
+        );
+        let script = json!({
+            "title": "Compiled",
+            "sourceKind": "compilation",
+            "parts": [
+                {"title": "One", "startMs": 0, "durationMs": 1000, "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+                {"title": "Two", "startMs": 1000, "durationMs": 2000, "url": "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view"},
+                {"title": "Three", "startMs": 3000, "durationMs": 500, "url": "https://drive.google.com/drive/folders/1FoLdErIdAbCdEfGh"}
+            ]
+        });
+        let found = stretches(&script, &dir).unwrap();
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].origin, Origin::YouTube("dQw4w9WgXcQ".to_owned()));
+        assert_eq!(
+            found[1].origin,
+            Origin::Drive {
+                id: "1AbCdEfGhIjKlMnOp".to_owned(),
+                here: Some("compilation/02.mp4".to_owned())
+            }
+        );
+        assert_eq!(
+            found[2].origin,
+            Origin::Folder {
+                id: "1FoLdErIdAbCdEfGh".to_owned(),
+                here: Some("compilation/03.mp4".to_owned())
+            }
+        );
+        assert_eq!((found[1].start_ms, found[1].duration_ms), (1000.0, 2000.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_part_edit_cant_fetch_or_check_again_is_refused() {
+        let dir = folder("refused");
+        let with = |part: Value| json!({"title": "T", "sourceKind": "compilation", "parts": [part, {"title": "B", "startMs": 1, "durationMs": 1, "url": "https://youtu.be/dQw4w9WgXcQ"}]});
+        let err = stretches(&with(json!({"title": "A", "startMs": 0, "durationMs": 1000, "url": "https://example.com/a.mp4"})), &dir).unwrap_err();
+        assert!(err.contains("can't fetch again"), "{err}");
+        let err = stretches(&with(json!({"title": "A", "startMs": 0, "durationMs": 0, "url": "https://youtu.be/dQw4w9WgXcQ"})), &dir).unwrap_err();
+        assert!(err.contains("no length"), "{err}");
+        // A part with no link, with a compilation of several videos, has nothing to fetch.
+        let err = stretches(&json!({"title": "T", "sourceKind": "compilation", "parts": [{"title": "A", "startMs": 0, "durationMs": 1}, {"title": "B", "startMs": 1, "durationMs": 1}]}), &dir).unwrap_err();
+        assert!(err.contains("no link"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_drive_cases_recordings_and_a_youtube_video_have_their_own_origins() {
+        let dir = folder("case");
+        write(
+            &dir,
+            "drive/manifest.json",
+            &json!({"recordings": [{"id": "1RecOnEaBcDeFgHiJ", "name": "Cam A.MOV", "size": 10}, {"id": "1RecTwOaBcDeFgHiJ", "name": "b.mp4", "size": 20}], "skipped": []}),
+        );
+        let script = json!({
+            "title": "Case",
+            "sourceKind": "drive",
+            "parts": [
+                {"title": "Cam A", "startMs": 0, "durationMs": 1000, "url": "https://drive.google.com/file/d/1RecOnEaBcDeFgHiJ/view"},
+                {"title": "b", "startMs": 1000, "durationMs": 1000, "url": "https://drive.google.com/file/d/1RecTwOaBcDeFgHiJ/view"}
+            ]
+        });
+        let found = stretches(&script, &dir).unwrap();
+        assert_eq!(
+            found[0].origin,
+            Origin::Case(format!(
+                "drive/00.{}",
+                super::super::imports::extension("Cam A.MOV")
+            ))
+        );
+        assert_eq!(
+            found[1].origin,
+            Origin::Case(format!(
+                "drive/01.{}",
+                super::super::imports::extension("b.mp4")
+            ))
+        );
+        let one = json!({"title": "Video", "sourceKind": "youtube", "sourceUrl": "https://youtu.be/dQw4w9WgXcQ", "durationMs": 5000});
+        let found = stretches(&one, &dir).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].origin, Origin::YouTube("dQw4w9WgXcQ".to_owned()));
+        assert_eq!(found[0].duration_ms, 5000.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

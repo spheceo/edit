@@ -267,6 +267,10 @@ export function onReviews(then: () => void): () => void {
 export const restoreScript = (id: string) =>
   http<BuildStatus>(`/api/writer/scripts/${id}/restore`, json({}));
 
+/** Goes on without the archived footage that couldn't come back: the script editable again, its preview as it is. */
+export const leaveArchive = (id: string) =>
+  http<unknown>(`/api/writer/scripts/${id}/restore`, json({ leave: true }));
+
 /** A script starter's photo, kept on this Mac: a src for <img>, or null (show initials). */
 export const avatarSrc = async (_sub: string, picture: string): Promise<string | null> => `/api/avatar?url=${encodeURIComponent(picture)}`;
 

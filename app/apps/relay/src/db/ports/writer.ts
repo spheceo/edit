@@ -2,6 +2,7 @@ import { forbidden, mayClearRestore, mayDoScriptWork, mayReadScript, mayWriteScr
 import { CREATOR, keptCreator, shownCreator, type Creator } from "../creator";
 import { AGAIN, CALLER, callerOf, changed, checkArgs, docsOf, fail, newRowId, retried, uniqueBy, v, type Doc, type Port, type PortCtx } from "../port-kit";
 import { insertUnlessOf, patchOf } from "../rows";
+import { ARCHIVED_BY } from "./script-archive-plan";
 
 /**
  * Script mode's scripts on D1 (accounts' convex/writer.ts, D1_REWRITE.md step
@@ -200,17 +201,23 @@ const setHandoff: Port = {
   },
 };
 
-/** Says an archived script is back: clears `restore` and `archived`. Harmless with nothing to clear. */
+/**
+ * Says an archived script is back: clears `restore` and `archived`. Harmless with nothing to clear. The footage sweep's
+ * archive (script-archive.ts) stays until the Mac says its footage is back (`back`): an Edit from nightly-139 or before
+ * says so after a restore that can't make a compilation's preview again, and its archive is kept for one that can.
+ */
 const clearRestore: Port = {
   kind: "mutation",
   async run(ctx, args) {
-    checkArgs(args, { scriptId: v.string, caller: CALLER });
+    checkArgs(args, { scriptId: v.string, back: v.optional(v.boolean), caller: CALLER });
     const caller = callerOf(args);
     const row = await scriptOf(ctx, args.scriptId);
     // Who writes scripts, or holds this script's channel.
     if (caller && !mayClearRestore(caller, row?.summary)) throw forbidden("Your account can't write scripts. Ask an admin at accounts.spheceo.com.");
     if (!row) return { cleared: false };
-    const { set, values } = patchOf("writerScripts", { restore: undefined, archived: undefined, changedAt: ctx.now() });
+    const swept = (row.archived as { by?: unknown } | null | undefined)?.by === ARCHIVED_BY;
+    const keep = swept && args.back !== true;
+    const { set, values } = patchOf("writerScripts", { restore: undefined, ...(keep ? {} : { archived: undefined }), changedAt: ctx.now() });
     await ctx.db.prepare(`UPDATE "writerScripts" SET ${set} WHERE "_id" = ?`).bind(...values, row._id).run();
     return { cleared: true };
   },

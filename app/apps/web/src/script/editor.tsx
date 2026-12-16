@@ -931,7 +931,9 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
                     />
                   ) : undefined,
                   placeholder: archived
-                    ? "The footage is archived: restore it to change the script"
+                    ? script.archive?.failure
+                      ? "The footage couldn't come back"
+                      : "The footage is coming back"
                     : cueCount && markedCount > 0
                       ? markedCount === 1
                         ? "What should we do with this clip?"

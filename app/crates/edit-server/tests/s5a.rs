@@ -471,6 +471,7 @@ async fn mock() -> (String, Shared) {
     let router = Router::new()
         .route("/v1/cloud/r2/{*route}", post(r2))
         .route("/v1/cloud/convex", post(convex))
+        .route("/v1/cloud/writer/convex", post(convex))
         .route("/r2/{*key}", put(object_put).get(object_get))
         .route("/part/{id}/{n}", put(part_put))
         .route("/upload", post(storage_post))
@@ -2240,4 +2241,239 @@ async fn the_chat_and_research_follow_a_cloud_project_to_another_machine() {
 
     cloud_projects::shutdown(&a.app).await;
     cloud_projects::shutdown(&b.app).await;
+}
+
+// ── An archived script's footage, back as it's opened ──
+
+/// A stand-in yt-dlp at `<home>/bin/yt-dlp` that "downloads" any video by copying `source` to its `-o`.
+fn fake_ytdlp(app: &edit_server::App, source: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = app.store.home().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("yt-dlp");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncp \"{}\" \"$out\"\n",
+            source.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A compilation of a YouTube video and a Drive file, archived by the footage sweep: no copy of either on this Mac, no
+/// preview, its preview's key in the cloud as this Mac last synced it. Answers its folder.
+fn archived_compilation(
+    app: &edit_server::App,
+    world: &Shared,
+    id: &str,
+    youtube: &std::path::Path,
+    on_drive: &std::path::Path,
+    drive_ms: f64,
+) -> PathBuf {
+    let data = edit_server::writer::data_of(app);
+    let dir = data.join("scripts").join(id);
+    std::fs::create_dir_all(dir.join("compilation")).unwrap();
+    let length =
+        |path: &std::path::Path| edit_engine::media::probe(path).unwrap().duration * 1000.0;
+    let first = length(youtube);
+    fake_ytdlp(app, youtube);
+    world.lock().unwrap().drive.insert(
+        "1AbCdEfGhIjKlMnOp".into(),
+        ("two.mp4".into(), std::fs::read(on_drive).unwrap()),
+    );
+    let (yt, drive) = (
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view",
+    );
+    std::fs::write(
+        dir.join("script.json"),
+        serde_json::to_vec(&json!({
+            "id": id, "title": "Compiled", "sourceKind": "compilation", "status": "ready",
+            "originalPath": dir.join("proxy.mp4"), "durationMs": first + drive_ms,
+            "parts": [
+                { "title": "One", "startMs": 0.0, "durationMs": first, "audio": "", "url": yt },
+                { "title": "Two", "startMs": first, "durationMs": drive_ms, "audio": "", "url": drive },
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("compilation").join("videos.json"),
+        serde_json::to_vec(&json!({
+            "videos": [{ "url": yt, "title": "One" }, { "url": drive, "title": "Two" }],
+            "skipped": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("edit-shared.json"), b"[]").unwrap();
+    std::fs::create_dir_all(data.join("cloud")).unwrap();
+    std::fs::write(
+        data.join("cloud").join("ledger.json"),
+        serde_json::to_vec(&json!({ "scripts": { id: { "rev": 1, "body": "b", "files": {
+            "proxy.mp4": { "key": format!("writer/scripts/{id}/files/u-1/proxy.mp4"), "size": 1, "mtime": 1 },
+        } } } }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("cloud").join("archive.json"),
+        serde_json::to_vec(&json!({ id: {
+            "archived": { "at": 5.0, "by": "the footage sweep", "freedBytes": 1 }, "restore": null,
+        } }))
+        .unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compilations_preview_is_made_again_from_youtube_and_drive() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let made = tempfile::tempdir().unwrap();
+    let one = video(made.path(), "one.mp4", 2, 30);
+    let two = video(made.path(), "two.mp4", 3, 30);
+    let longer = video(made.path(), "longer.mp4", 5, 30);
+    let data = edit_server::writer::data_of(&app);
+    let two_ms = edit_engine::media::probe(&two).unwrap().duration * 1000.0;
+
+    // Drive's file at the link isn't the one the words were heard on now: nothing is put in place.
+    let id = "0123abcd-0000-4000-8000-00000000c0a1";
+    let dir = archived_compilation(&app, &world, id, &one, &longer, two_ms);
+    let refused = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("Two came back"), "{refused}");
+    assert!(!dir.join("proxy.mp4").exists());
+
+    // As it was: both fetched, each made its piece, and joined as long as the script's parts.
+    world.lock().unwrap().drive.insert(
+        "1AbCdEfGhIjKlMnOp".into(),
+        ("two.mp4".into(), std::fs::read(&two).unwrap()),
+    );
+    let _ = std::fs::remove_dir_all(dir.join(".again"));
+    let missing = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
+        .await
+        .unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+    let preview = edit_engine::media::probe(&dir.join("proxy.mp4")).unwrap();
+    let want = edit_engine::media::probe(&one).unwrap().duration + two_ms / 1000.0;
+    assert!(
+        (preview.duration - want).abs() < 0.3,
+        "{} vs {want}",
+        preview.duration
+    );
+    assert!(!dir.join(".again").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let made = tempfile::tempdir().unwrap();
+    let one = video(made.path(), "one.mp4", 2, 30);
+    let two = video(made.path(), "two.mp4", 2, 30);
+    let two_ms = edit_engine::media::probe(&two).unwrap().duration * 1000.0;
+    let id = "0123abcd-0000-4000-8000-00000000c0a2";
+    let held = "0123abcd-0000-4000-8000-00000000c0a3";
+    let dir = archived_compilation(&app, &world, id, &one, &two, two_ms);
+    // Another, held by a teammate (the ledger and archive name only one script at a time: both written again).
+    let theirs = archived_compilation(&app, &world, held, &one, &two, two_ms);
+    let data = edit_server::writer::data_of(&app);
+    for (name, file) in [("ledger.json", "scripts"), ("archive.json", "")] {
+        let path = data.join("cloud").join(name);
+        let mut all: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entry = |id: &str| -> Value {
+            if file.is_empty() {
+                json!({ "archived": { "at": 5.0, "by": "the footage sweep", "freedBytes": 1 }, "restore": null })
+            } else {
+                json!({ "rev": 1, "body": "b", "files": {
+                    "proxy.mp4": { "key": format!("writer/scripts/{id}/files/u-1/proxy.mp4"), "size": 1, "mtime": 1 },
+                } })
+            }
+        };
+        let into = if file.is_empty() {
+            &mut all
+        } else {
+            &mut all[file]
+        };
+        into[id] = entry(id);
+        into[held] = entry(held);
+        std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+    }
+    world.lock().unwrap().locks.insert(
+        format!("writer-{held}"),
+        Lock {
+            holder: "a teammate's Mac".into(),
+            token: "theirs".into(),
+            until: now_ms() + 600_000,
+        },
+    );
+
+    // Opened here with nothing asked: the one this Mac may work on comes back, and the cloud hears it's back; the
+    // teammate's is only looked at, and nothing of it is fetched.
+    let began = std::time::Instant::now();
+    loop {
+        for one in [id, held] {
+            assert!(client
+                .post(&format!("/api/writer/scripts/{one}/open"), json!({}))
+                .await
+                .status
+                .is_success());
+        }
+        let told = world.lock().unwrap().calls.iter().any(|(path, args)| {
+            path == "writer:clearRestore"
+                && args["scriptId"] == json!(id)
+                && args["back"] == json!(true)
+        });
+        if dir.join("proxy.mp4").is_file() && told {
+            break;
+        }
+        assert!(
+            began.elapsed() < PATIENCE * 2,
+            "never came back: {:?}, {}, {:?}, {:?}",
+            app.writer.locks.state(id),
+            std::fs::read_to_string(data.join("cloud").join("archive-local.json"))
+                .unwrap_or_default(),
+            world
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|one| one.file_name())
+                .collect::<Vec<_>>(),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!theirs.join("proxy.mp4").exists());
+    assert!(!theirs.join(".again").exists());
+    assert!(!world
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|(path, args)| path == "writer:clearRestore" && args["scriptId"] == json!(held)));
+    let script = client.get(&format!("/api/writer/scripts/{id}")).await;
+    assert!(script.json()["archive"].is_null(), "{}", script.json());
 }

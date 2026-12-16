@@ -1752,6 +1752,73 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_cases_recordings_come_back_from_drive() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let (first, second) = (noise(300_000, 4), noise(200_000, 5));
+    {
+        let mut world = world.lock().unwrap();
+        world
+            .drive
+            .insert("RECfile000000001".into(), ("a.mp4".into(), first.clone()));
+        world
+            .drive
+            .insert("RECfile000000002".into(), ("b.mp4".into(), second.clone()));
+    }
+    // A Drive case of two recordings, their files gone from this Mac and from the cloud; the second changed on Drive
+    // since (another size than its import listed).
+    let data = edit_server::writer::data_of(&app);
+    let id = "0123abcd-0000-4000-8000-00000000d5ab";
+    let dir = data.join("scripts").join(id);
+    std::fs::create_dir_all(dir.join("drive")).unwrap();
+    let recording = dir.join("drive").join("00.mp4");
+    std::fs::write(
+        dir.join("script.json"),
+        serde_json::to_vec(&json!({
+            "id": id, "title": "Case", "sourceKind": "drive",
+            "sourceUrl": "https://drive.google.com/drive/folders/CASEfolder00001",
+            "originalPath": recording, "status": "ready",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("drive").join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "recordings": [
+                { "id": "RECfile000000001", "name": "a.mp4", "size": first.len() },
+                { "id": "RECfile000000002", "name": "b.mp4", "size": 999 },
+            ],
+            "skipped": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("edit-shared.json"),
+        serde_json::to_vec(&json!([
+            { "file": "drive/01.mp4", "key": "edit/originals/sha256/0000/b.mp4" },
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("proxy.mp4"), b"preview").unwrap();
+
+    let missing = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
+        .await
+        .unwrap();
+    // The first is back, byte for byte; the second isn't put in its place.
+    assert_eq!(std::fs::read(&recording).unwrap(), first);
+    assert_eq!(missing, vec!["drive/01.mp4".to_owned()]);
+    assert!(!dir.join("drive").join("01.mp4").exists());
+    assert!(!dir.join("drive").join(".again").join("01.mp4").exists());
+    assert!(!dir.join("drive").join(".again").join("00.mp4").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn footage_is_pulled_here_held_and_let_go() {
     let _turn = SERIAL.lock().await;
     let (base, world) = mock().await;

@@ -3,8 +3,9 @@
 //! (cloud_media's `keep_free`, 15 GB), the scripts left alone longest first. A script that goes has every footage file
 //! the cloud holds deleted here: one the script's own sync keeps on R2 at the same size and time (its ledger), or one
 //! in Edit's originals (`edit-shared.json`). The preview then plays from the cloud (cloud.rs `stream`); work that
-//! needs a file brings it back first (`bring_back`), from the cloud, else from its YouTube link. What only this Mac
-//! has stays.
+//! needs a file brings it back first (`bring_back`), from the cloud, else from where it came from: its YouTube link, or
+//! for a Drive case's recording (`drive/NN.ext`) the Drive file its import listed (`drive/manifest.json`), taken only
+//! at the size listed then. What only this Mac has stays.
 //!
 //! The rounds run a couple of minutes after Edit starts, then every ten. Folders in the scripts' root with no
 //! script.json aren't scripts: one is cleared once nothing can need it (untouched a day, not a script the cloud has,
@@ -207,6 +208,48 @@ async fn from_cloud(app: &Arc<App>, data: &Path, id: &str, dir: &Path, name: &st
     }
 }
 
+/// A Drive case's recording `name` (`drive/NN.ext`, NN its place in the import's `drive/manifest.json`) downloaded
+/// again from Drive. `None`: it isn't one. It's downloaded beside (`drive/.again/`) and put in place only at the size
+/// Drive listed at import, when it listed one: a file changed since isn't the one the script's words were timed on.
+async fn from_drive(app: &Arc<App>, dir: &Path, name: &str) -> Option<Result<(), String>> {
+    let file = name.strip_prefix("drive/")?;
+    let (stem, _) = file.rsplit_once('.')?;
+    let index: usize = stem.parse().ok()?;
+    let listed = tokio::fs::read_to_string(dir.join("drive").join("manifest.json"))
+        .await
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
+    let one = listed.get("recordings")?.as_array()?.get(index)?;
+    let drive_id = store::text(one, "id").to_owned();
+    if drive_id.is_empty() {
+        return None;
+    }
+    let size = one.get("size").and_then(Value::as_u64);
+    let beside = dir.join("drive").join(".again");
+    let fetched = async {
+        let got = crate::drive_import::download(app, &beside, &drive_id, file, "").await?;
+        let got_size = tokio::fs::metadata(&got)
+            .await
+            .map_err(|error| error.to_string())?
+            .len();
+        if let Some(size) = size.filter(|size| *size != got_size) {
+            let _ = tokio::fs::remove_file(&got).await;
+            return Err(format!(
+                "Drive's file is {got_size} bytes now, not the {size} it was when the script was made"
+            ));
+        }
+        let place = dir.join(name);
+        if place.is_file() {
+            let _ = tokio::fs::remove_file(&got).await;
+            return Ok(());
+        }
+        tokio::fs::rename(&got, &place)
+            .await
+            .map_err(|error| error.to_string())
+    };
+    Some(fetched.await)
+}
+
 /// Where a preview is made before it's moved into place: hidden, so the sync leaves it, and an .mp4 for FFmpeg.
 fn making_beside(proxy: &Path) -> PathBuf {
     let short: String = crate::transcribe::uuid().chars().take(8).collect();
@@ -245,7 +288,9 @@ pub async fn bring_back(
             job.check()?;
             job.stage(&format!("Bringing back {name}"));
         }
-        if !from_cloud(app, data, id, &dir, &name).await {
+        if !from_cloud(app, data, id, &dir, &name).await
+            && !again_from_drive(app, id, &dir, &name).await
+        {
             missing.push(name);
         }
     }
@@ -262,7 +307,9 @@ pub async fn bring_back(
                 job.check()?;
                 job.stage(&format!("Bringing back {title}"));
             }
-            if from_cloud(app, data, id, &dir, &name).await {
+            if from_cloud(app, data, id, &dir, &name).await
+                || again_from_drive(app, id, &dir, &name).await
+            {
                 recording = Some(original.clone());
             } else if let Some(link) = youtube_link(&script) {
                 let stop = job.map(jobs::Job::flag);
@@ -309,6 +356,24 @@ pub async fn bring_back(
         }
     }
     Ok(missing)
+}
+
+/// `from_drive`, said when it fails: whether `name` came back.
+async fn again_from_drive(app: &Arc<App>, id: &str, dir: &Path, name: &str) -> bool {
+    match from_drive(app, dir, name).await {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            diag::warn(
+                "writer",
+                &format!(
+                    "{}: {name} didn't come back from Drive: {error}",
+                    cloud::named(id, "")
+                ),
+            );
+            false
+        }
+        None => false,
+    }
 }
 
 /// The YouTube link a script's recording came from.

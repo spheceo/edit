@@ -25,6 +25,8 @@
  *   (`/v1/cloud/google/token` handed out the team's Google token until Nov 4: Drive goes through
  *   `/v1/google/…` now, google.ts, and the token never leaves the relay)
  *   /v1/cloud/writer/…              Script mode's scripts, their reviews and lessons, under Writer's rules (writer_cloud.ts)
+ *
+ * The dev relay reads footage its bucket hasn't got from the live relay's, read only (live_footage.ts).
  */
 import { allow, burstKey, forbiddenOf, withCaller, type AuthEnv, type Caller, type Permission } from "./auth";
 import { bodyRefused, channelRefused, EDIT_CALLS, grantedTo, ideaRefused, isAdmin, LISTABLE, maxExpires, mayWork, PROJECT_BODIES, PROJECT_WRITES, projectOfKey, reportRefused, shapeOf, UNAVAILABLE, WRITABLE } from "./authz";
@@ -33,6 +35,7 @@ import { cancelJob, driveJob, jobStatus, type JobsEnv } from "./jobs";
 import { readable as scriptReadable, scriptKeyRefused, writerCloud } from "./writer_cloud";
 import { mediaUrl, type MediaEnv } from "./media";
 import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from "./live_channels";
+import { liveHead, listsThrough, liveList, liveUrl, wroteHere, type LiveFootageEnv } from "./live_footage";
 import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
 import { backendNow, backendReading, StoreUnreachable } from "./backend";
 import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
@@ -49,7 +52,7 @@ import { tellChanged } from "./changes";
 import { BadRequest, Forbidden, isObject, json, Upstream } from "./http";
 import { encodePath, fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
 
-export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
+export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv, LiveFootageEnv {
   /** The environment's D1 database. */
   DB?: D1;
   /** The review links' live pages (feedback.ts), told when a write on D1 changed their review. */
@@ -177,7 +180,7 @@ export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv,
   const r2 = r2Config(env);
   if (!r2) return json(503, { error: "Cloud storage is not configured on the relay yet." });
   try {
-    return await handler(body, r2, { found, env, ...(ctx === undefined ? {} : { later: (promise: Promise<unknown>) => ctx.waitUntil(promise) }) });
+    return await handler(body, r2, { found, env, authorization: request.headers.get("authorization") ?? "", ...(ctx === undefined ? {} : { later: (promise: Promise<unknown>) => ctx.waitUntil(promise) }) });
   } catch (error) {
     if (error instanceof BadRequest) return json(400, { error: error.message });
     if (error instanceof Forbidden) return json(403, { error: error.message });
@@ -217,6 +220,8 @@ async function jobOwner(env: CloudEnv, id: string, sub?: string): Promise<string
 interface Access {
   found: Caller;
   env: CloudEnv;
+  /** The caller's own sign-in, as sent: the dev relay asks the live one with it (live_footage.ts). */
+  authorization?: string;
   /** Work done after the answer (a footage read noted: footage_use.ts). */
   later?: (promise: Promise<unknown>) => void;
 }
@@ -257,6 +262,14 @@ async function mayOpen(access: Access, projectId: string): Promise<void> {
   if (kept.summary !== null && !mayWork(shapeOf(kept.summary), given)) throw new Forbidden(UNAVAILABLE);
 }
 
+/** Multipart uploads and HEADs (r2.ts), each key checked here; a write's key is dev's from now on (live_footage.ts). */
+const files = fileRoutes(async (value, operation, access: Access) => {
+  const key = needKey(value);
+  await mayTouch(access, operation, key);
+  if (operation === "write") wroteHere(key);
+  return key;
+});
+
 const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: Access) => Promise<Response>> = {
   async url(body, r2, access) {
     const method = body.method === undefined ? "GET" : body.method;
@@ -275,6 +288,12 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
       expires = body.expires;
     }
     expires = Math.min(expires, maxExpires(method, key));
+    // The dev relay: footage only prod's bucket has, read from there (live_footage.ts); a PUT is dev's from now on.
+    if (method === "PUT") wroteHere(key);
+    else if (!key.startsWith("writer/")) {
+      const live = await liveUrl(access.env, r2, key, body, access.authorization ?? "");
+      if (live !== null) return live;
+    }
     // A proxy through the relay's edge cache when it's set up and asked for (media.ts), else straight to R2.
     const edge = method === "GET" && body.edge === true ? await mediaUrl(access.env, key, expires) : null;
     // A machine reading footage: its last read kept (footage_use.ts), after the answer.
@@ -282,11 +301,12 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     return json(200, { url: edge ?? (await objectUrl(r2, method, key, {}, expires)), expires, ...(edge === null ? {} : { edge: true }) });
   },
 
-  ...fileRoutes(async (value, operation, access: Access) => {
-    const key = needKey(value);
-    await mayTouch(access, operation, key);
-    return key;
-  }),
+  ...files,
+
+  // Whether R2 has a key: on the dev relay, prod's word when only prod has it (live_footage.ts).
+  async head(body, r2, access) {
+    return liveHead(access.env, needKey(body.key), await files.head!(body, r2, access), access.authorization ?? "");
+  },
 
   // One of a project's exports or review files copied to another of its keys inside R2 (Nov 22): a share of an export
   // already archived, or one that followed a plain export's upload, sent the same gigabytes up a second time (JJ's
@@ -359,7 +379,10 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     const refused = bodyRefused(body.prefix);
     if (refused !== null) throw new Forbidden(refused);
     if (!isAdmin(access.found) && !body.prefix.startsWith(LISTABLE) && !(await deletedReviewFiles(access, [body.prefix]))) throw new Forbidden(`Only ${LISTABLE} can be listed.`);
-    return listObjects(r2, body.prefix, body.cursor, (key) => key.startsWith("edit/") && !key.startsWith(PROJECT_BODIES));
+    const prefix = body.prefix;
+    const own = (cursor: unknown) => listObjects(r2, prefix, cursor, (key) => key.startsWith("edit/") && !key.startsWith(PROJECT_BODIES));
+    // The dev relay: a source's analysis prod has listed after dev's own (live_footage.ts).
+    return listsThrough(access.env, prefix, body.cursor) ? liveList(access.env, prefix, body.cursor, own, access.authorization ?? "") : own(body.cursor);
   },
 };
 

@@ -283,8 +283,8 @@ namespace_id = "8711"
 limit = 20
 period = 60
 
-# The live relay, bound (a fetch by its address is refused, error 1042): thumbnails' OpenArt (openart.ts) and the one
-# channel list (live_channels.ts).
+# The live relay, bound (a fetch by its address is refused, error 1042): thumbnails' OpenArt (openart.ts), the one
+# channel list (live_channels.ts), and footage dev's bucket hasn't got, read only (live_footage.ts).
 [[env.dev.services]]
 binding = "LIVE_RELAY"
 service = "edit-relay"

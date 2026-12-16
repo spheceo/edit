@@ -777,3 +777,106 @@ async fn a_restart_after_the_search_adds_what_it_chose_without_searching_again()
     assert!(!dir.join(".added/hunt.json").exists());
     assert!(app.jobs.get(&format!("hunt:{id}")).is_none());
 }
+
+/// A file's length in seconds, as FFprobe reads it.
+fn seconds(path: &FsPath) -> f64 {
+    let probed = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&probed.stdout)
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// The search's video added to script `id`'s footage as a job of the script's (links.rs `add_videos`): how it ended.
+async fn add_found(app: &Arc<App>, id: &str, dir: &FsPath) -> Value {
+    let data = app.store.home().join("script");
+    let (run, which, folder) = (Arc::clone(app), id.to_owned(), dir.to_path_buf());
+    let work = edit_server::script::jobs::Work {
+        kind: "link",
+        what: "adding the footage".to_owned(),
+    };
+    app.script
+        .jobs
+        .start(
+            &data,
+            id,
+            "Jane Doe Interview",
+            work,
+            move |job| async move {
+                let videos = [edit_server::script::links::Video {
+                    url: format!("https://www.youtube.com/watch?v={FOUND}"),
+                    title: "Jane Doe interrogation full".to_owned(),
+                }];
+                let (added, failed) =
+                    edit_server::script::links::add_videos(&run, &job, &which, &folder, &videos)
+                        .await?;
+                Ok((format!("{} added; {failed:?}", added.len()), 0.0))
+            },
+        )
+        .unwrap();
+    ended(app, id).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn footage_the_script_couldnt_save_leaves_the_preview_as_it_was_and_goes_in_once_when_asked_again(
+) {
+    let _turn = SERIAL.lock().await;
+    if !tools() {
+        return;
+    }
+    let home = Home::new();
+    let (base, world) = mock().await;
+    let id = "b1a1d000-0000-4000-8000-000000000004";
+    let client = Client::open(&home);
+    let app = Arc::clone(&client.app);
+    sign_in(&app, &base);
+    let dir = put_script(&app, id);
+    let scratch = tempfile::tempdir().unwrap();
+    hearing(scratch.path());
+    let found = scratch.path().join("found.mp4");
+    test_video(&found);
+    in_originals(&world, std::fs::read(&found).unwrap());
+    let proxy = dir.join("proxy.mp4");
+    let alone = seconds(&proxy);
+
+    // Another computer holds the script as the video is joined on: its save is refused, and the preview stays as the
+    // script still says it is.
+    app.script.locks.elsewhere_for_tests(id, Some("Studio Mac"));
+    let refused = add_found(&app, id, &dir).await;
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("read-only")),
+        "{refused}"
+    );
+    let script = read_json(&dir.join("script.json"));
+    assert!(script["parts"].as_array().unwrap().is_empty(), "{script}");
+    assert_eq!(script["durationMs"], 6000);
+    assert!((seconds(&proxy) - alone).abs() < 0.5, "{}", seconds(&proxy));
+
+    // Asked again once it's this Mac's: the video goes in once, the preview and the script agreeing.
+    app.script.locks.elsewhere_for_tests(id, None);
+    let added = add_found(&app, id, &dir).await;
+    assert!(added["error"].is_null(), "{added}");
+    let script = read_json(&dir.join("script.json"));
+    assert_eq!(script["parts"].as_array().unwrap().len(), 2, "{script}");
+    let length = script["durationMs"].as_f64().unwrap() / 1000.0;
+    let preview = seconds(&proxy);
+    assert!((preview - 2.0 * alone).abs() < 1.0, "{preview} s");
+    assert!(
+        (preview - length).abs() < 0.5,
+        "{preview} s against {length} s"
+    );
+    edit_server::script::speech::use_helper(None);
+}

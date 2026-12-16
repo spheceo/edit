@@ -364,8 +364,9 @@ async fn join_on(
             let _ = copy_dir(&one.hearing, &key);
         }
     }
-    // The new preview takes the old one's place at once (the same folder, so the same disk).
-    std::fs::rename(&joined, &proxy).map_err(|error| error.to_string())?;
+    // The script saves its new footage first, and only then does the new preview take the old one's place (the same
+    // folder, so the same disk): a save refused (another computer holds the script) or failed leaves the preview as it
+    // was, so asking again joins onto the same footage, never onto a preview that has the videos already.
     let written = store::written(&before);
     let original = proxy.to_string_lossy().into_owned();
     app.script
@@ -388,6 +389,25 @@ async fn join_on(
             false,
         )
         .map_err(|error| error.message)?;
+    if let Err(error) = std::fs::rename(&joined, &proxy) {
+        // The preview stayed as it was: so does the script's footage.
+        let _ = app.script.update(
+            dir,
+            |script| {
+                let fields = store::object(script);
+                for field in ["parts", "words", "durationMs", "originalPath", "clips"] {
+                    match before.get(field) {
+                        Some(was) => fields.insert(field.to_owned(), was.clone()),
+                        None => fields.remove(field),
+                    };
+                }
+            },
+            false,
+        );
+        return Err(format!(
+            "The new preview couldn't take the old one's place: {error}"
+        ));
+    }
     if base != proxy {
         let _ = std::fs::remove_file(&base);
     }

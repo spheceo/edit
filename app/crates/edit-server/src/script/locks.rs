@@ -321,6 +321,18 @@ impl Locks {
         self.with(id, |lock| lock.pushed_at = Some(now));
     }
 
+    /// Tests: `id` held by another computer (`holder`), or by nobody again (`None`), without a second Mac.
+    pub fn elsewhere_for_tests(&self, id: &str, holder: Option<&str>) {
+        self.with(id, |lock| {
+            lock.state = if holder.is_some() {
+                State::Elsewhere
+            } else {
+                State::None
+            };
+            lock.holder = holder.map(str::to_owned);
+        });
+    }
+
     /// Tests: make a held lock look unrenewed by `ms` (its lease-risk path without waiting two minutes).
     pub fn unrenewed_for_tests(&self, id: &str, ms: u64) {
         let now = self.now();

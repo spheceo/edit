@@ -1,9 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Merged into Edit.app's Info.plist by `tauri build` / `tauri bundle` (beside tauri.conf.json).
-     Without these, macOS refuses Edit (and the `edit serve` it starts) these folders without asking. -->
+     Without the folder reasons, macOS refuses Edit (and the `edit serve` it starts) these folders without asking.
+     LSUIElement: every process of Edit.app starts with no Dock tile and no menu bar. Only a window becomes an
+     ordinary app, as tao finishes launching it, which a home's window reaches only once it holds the home
+     (src/single.rs, main.rs): an Edit opened again while one is open never shows in the Dock, not even for a moment,
+     and the server and helpers inside never do. -->
 <plist version="1.0">
 <dict>
+  <key>LSUIElement</key>
+  <true/>
   <key>NSDesktopFolderUsageDescription</key>
   <string>Edit opens footage on your Desktop and can save exports there.</string>
   <key>NSDocumentsFolderUsageDescription</key>

@@ -10,9 +10,18 @@
 //! before it's ever a window, so the Dock never shows it. A window opened to replace the one before (an update, a
 //! relaunch: `--replacing`, `--relaunched`) waits for that one to let go instead, as does one opened while the
 //! other is quitting. Each home has its own: a dev window (`--dev`) and the installed Edit run side by side.
+//!
+//! Never two in the Dock, not even for a moment (Sphe, Dec 16: the M4 saw a second Edit registered as a Dock app
+//! for 0.5 to 1.4 s before it handed over). LaunchServices put a process opened from Edit.app in the Dock as it
+//! started, from its Info.plist, whatever the process then did. So every process of Edit.app starts with no Dock
+//! tile (`LSUIElement`, crates/edit-window/Info.plist), and a window becomes an ordinary app (tile, menu bar, in
+//! front) only once tao finishes launching it, which main.rs reaches only after `claim` here: tao sets the
+//! activation policy to regular and activates the app then, and the window is made (and ordered front) after. A
+//! window that loses `claim` goes before AppKit is touched at all. A replacement also waits for the window it
+//! replaces to be gone, not just to let go (`gone`), so the old one's exit and the new one's start never overlap.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -70,7 +79,10 @@ pub fn claim(home: &Path, page: Option<&str>, replacing: bool) -> Option<Held> {
     let mut until = Instant::now() + if replacing { HANDOVER } else { Duration::ZERO };
     let mut asked = false;
     loop {
-        if let Some(held) = hold(home) {
+        if let Some((held, before)) = hold(home) {
+            if replacing {
+                gone(before, Instant::now() + HANDOVER);
+            }
             return Some(held);
         }
         if Instant::now() >= until {
@@ -87,17 +99,26 @@ pub fn claim(home: &Path, page: Option<&str>, replacing: bool) -> Option<Held> {
     }
 }
 
-/// The home's lock, when no other window holds it, with its socket bound.
-fn hold(home: &Path) -> Option<Held> {
+/// The home's lock, when no other window holds it, with its socket bound, and the program that held it before.
+fn hold(home: &Path) -> Option<(Held, Option<u32>)> {
     let mut lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
         .open(home.join("window.lock"))
         .ok()?;
     lock.try_lock().ok()?;
-    // Which program holds it, for whoever looks.
+    let mut said = String::new();
+    let _ = lock.read_to_string(&mut said);
+    let before = said
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != std::process::id());
+    // Which program holds it, for whoever looks (and the window replacing it, to wait for it to go).
     let _ = lock.set_len(0);
+    let _ = lock.rewind();
     let _ = writeln!(lock, "{}", std::process::id());
     let socket = socket_path(home);
     // One left by a window that ended without letting go: the lock says it's gone.
@@ -105,11 +126,26 @@ fn hold(home: &Path) -> Option<Held> {
     let listener = UnixListener::bind(&socket)
         .map_err(|error| eprintln!("edit: {}: {error}", socket.display()))
         .ok();
-    Some(Held {
-        lock,
-        socket,
-        listener,
-    })
+    Some((
+        Held {
+            lock,
+            socket,
+            listener,
+        },
+        before,
+    ))
+}
+
+/// Waits (until `by`) for `pid`, the window this one replaces, to be gone: it let go of the home as it opened this
+/// one and is still in the Dock until it exits (main.rs `hand_over`, gone within `EXIT_WITHIN`).
+fn gone(pid: Option<u32>, by: Instant) {
+    let Some(pid) = pid.and_then(|pid| libc::pid_t::try_from(pid).ok()) else {
+        return;
+    };
+    // SAFETY: signal 0 only checks the process exists and sends nothing; `pid` is positive, never a group.
+    while pid > 0 && unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < by {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Asks the window holding the home to come forward.
@@ -242,7 +278,7 @@ mod tests {
     fn a_window_replacing_another_waits_for_it() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().to_path_buf();
-        let first = hold(&path).expect("the first window takes the home");
+        let (first, _) = hold(&path).expect("the first window takes the home");
         let going = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
             drop(first);
@@ -254,7 +290,7 @@ mod tests {
 
         // Quitting: it says so, and the new one waits for it.
         let other = tempfile::tempdir().unwrap();
-        let quitting = hold(other.path()).expect("the first window takes the home");
+        let (quitting, _) = hold(other.path()).expect("the first window takes the home");
         let asks = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&asks);
         let socket = quitting.socket.clone();
@@ -275,6 +311,61 @@ mod tests {
         assert!(claim(other.path(), None, false).is_some());
         assert_eq!(asks.load(Ordering::SeqCst), 1);
         answering.join().unwrap();
+    }
+
+    /// A replacement holds the home once the window before lets go, but stays out of the Dock until that window's
+    /// program is gone; a window opened anew doesn't wait on whoever held the home last.
+    #[test]
+    fn a_replacement_waits_for_the_window_before_to_be_gone() {
+        let home = tempfile::tempdir().unwrap();
+        let mut before = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // The window before, after it let go: its program still running.
+        std::fs::write(
+            home.path().join("window.lock"),
+            format!("{}\n", before.id()),
+        )
+        .unwrap();
+        let going = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            before.kill().unwrap();
+            before.wait().unwrap();
+        });
+        let started = Instant::now();
+        let held = claim(home.path(), None, true).expect("the replacement takes the home");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        going.join().unwrap();
+        let said = std::fs::read_to_string(home.path().join("window.lock")).unwrap();
+        assert_eq!(said, format!("{}\n", std::process::id()));
+        drop(held);
+
+        let fresh = tempfile::tempdir().unwrap();
+        let mut running = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            fresh.path().join("window.lock"),
+            format!("{}\n", running.id()),
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert!(claim(fresh.path(), None, false).is_some());
+        assert!(started.elapsed() < Duration::from_millis(300));
+        running.kill().unwrap();
+        running.wait().unwrap();
+    }
+
+    /// Every process of Edit.app starts out of the Dock: only a window that holds its home becomes an app there.
+    #[test]
+    fn edit_app_starts_out_of_the_dock() {
+        let plist = include_str!("../Info.plist");
+        let (_, after) = plist
+            .split_once("<key>LSUIElement</key>")
+            .expect("LSUIElement");
+        assert!(after.trim_start().starts_with("<true/>"));
     }
 
     #[test]

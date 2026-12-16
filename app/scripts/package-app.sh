@@ -51,6 +51,8 @@ ditto "$built" "$app"
 for key in NSDesktopFolderUsageDescription NSDocumentsFolderUsageDescription NSDownloadsFolderUsageDescription; do
   /usr/libexec/PlistBuddy -c "Print :$key" "$app/Contents/Info.plist" >/dev/null || { echo "Edit.app's Info.plist has no $key" >&2; exit 1; }
 done
+# Its LSUIElement too: without it, an Edit opened while one is open shows in the Dock until it hands over (single.rs).
+[[ "$(/usr/libexec/PlistBuddy -c "Print :LSUIElement" "$app/Contents/Info.plist")" == true ]] || { echo "Edit.app's Info.plist has no LSUIElement" >&2; exit 1; }
 
 identity=-
 runtime=()

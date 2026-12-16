@@ -48,6 +48,16 @@
 //! the new build after an update or a relaunch waits for the old one to let
 //! go, and the old one lets go as it opens it and is gone within
 //! `EXIT_WITHIN` even if its exit stalls.
+//!
+//! In the Dock only once it holds its home: Edit.app starts every process as
+//! a UI element (`LSUIElement` in Info.plist: no tile, no menu bar), and tao
+//! makes this one an ordinary app (activation policy regular, then activated,
+//! the window made after and ordered front) as it finishes launching, in
+//! `run`, which a home's window reaches only after `single::claim`. Nothing
+//! else here sets the policy: not before `claim` (AppKit isn't touched until
+//! `run`), and the closed window in host mode leaves the Dock by quitting.
+//! `edit-window serve` and the helpers in Resources never become apps
+//! (edit-webkit sets itself prohibited).
 
 #[cfg(target_os = "macos")]
 mod dock_icon;
@@ -389,7 +399,8 @@ fn follow_server(
 /// leave two Edits in the Dock.
 const EXIT_WITHIN: Duration = Duration::from_secs(10);
 
-/// Lets the replacement just opened have the home at once, and makes sure this program is gone soon after.
+/// Lets the replacement just opened have the home at once, and makes sure this program is gone soon after (the
+/// replacement waits for that before it's in the Dock: single.rs `gone`).
 fn hand_over() {
     single::let_go();
     std::thread::spawn(|| {

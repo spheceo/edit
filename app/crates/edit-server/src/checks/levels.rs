@@ -47,7 +47,7 @@ fn key(stretch: &Stretch) -> Key {
     )
 }
 
-pub fn measured(stretch: &Stretch) -> Level {
+pub(crate) fn measured(stretch: &Stretch) -> Level {
     HEARD
         .lock()
         .get(&key(stretch))
@@ -55,7 +55,7 @@ pub fn measured(stretch: &Stretch) -> Level {
 }
 
 /// Starts measuring `wanted`, a file at a time; how many of them are on their way.
-pub fn measure(project: &Project, wanted: Vec<Stretch>) -> usize {
+pub(crate) fn measure(project: &Project, wanted: Vec<Stretch>) -> usize {
     let mut files: BTreeMap<PathBuf, Vec<Stretch>> = BTreeMap::new();
     for stretch in wanted {
         let file = files.entry(stretch.path.clone()).or_default();
@@ -113,7 +113,7 @@ fn stretch(view: &View, clip: &Clip, media: &Media, (from, to): (i64, i64)) -> S
 }
 
 /// The issues, and the stretches that have to be measured for the rest.
-pub fn issues(
+pub(crate) fn issues(
     view: &View,
     footage: &[Footage],
     level: impl Fn(&Stretch) -> Level,

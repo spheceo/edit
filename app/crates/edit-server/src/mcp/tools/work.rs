@@ -6,7 +6,7 @@
 //! A pasted link coming in and a B-roll import (`link`, `import`: coming.rs) are waited on too, a link a minute at a
 //! time so the person hears how far it is between waits.
 //!
-//! Not here yet: waiting on map shots and the watcher, and an export's wait for smoothing or map shots first.
+//! Not here yet: waiting on map shots and the watcher.
 
 use std::time::{Duration, Instant};
 
@@ -69,13 +69,16 @@ pub async fn export(call: ToolCall) -> Answer {
         drive,
         ..crate::exports::Extra::default()
     };
-    let app = std::sync::Arc::clone(&call.app);
-    let project = (*found.project).clone();
-    let started = super::common::blocking(move || {
-        crate::exports::start(&app, project, options, &resolved, extra, None)
-    })
-    .await?;
-    let mut said = format!("export started → {}", started.display());
+    let asked =
+        crate::exports::start_ready(&call.app, &call.project, options, resolved, extra, None)
+            .await?;
+    let mut said = match &asked.waits {
+        None => format!("export started → {}", asked.path.display()),
+        Some(waits) => format!(
+            "export queued → {} ({waits}): it starts by itself after that, with the edit as it is then",
+            asked.path.display()
+        ),
+    };
     match drive {
         Some(true) => said.push_str(". It's uploaded to the team's Drive when it's done (a subtitled video to Subtitles); the link is then the project's drive.url (get_edit_context)."),
         Some(false) => said.push_str(". It isn't uploaded to Drive (drive: false)."),
@@ -101,7 +104,11 @@ fn normalize(path: &std::path::Path) -> std::path::PathBuf {
 
 /// The project's export under way, in words.
 fn exporting(app: &App, project: &str) -> Option<String> {
-    app.exports.running_for(project)?;
+    if app.exports.running_for(project).is_none() {
+        let now = app.exports.now(project);
+        let waits = now.filter(|now| now.state == "queued")?.waiting?;
+        return Some(format!("the export into its file ({waits})"));
+    }
     let share = app
         .exports
         .now(project)

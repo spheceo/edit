@@ -41,6 +41,7 @@ pub mod hash;
 pub mod live;
 pub mod look;
 pub mod map;
+pub mod ready;
 pub mod render;
 pub mod serve;
 pub mod watch;

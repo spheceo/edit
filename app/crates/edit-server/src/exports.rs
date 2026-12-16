@@ -16,7 +16,7 @@
 //! quit Edit). Its bar is `export_bar::ExportBar`'s, never going back. A failure that passes (the disk's room, the
 //! cloud's allowance, Drive's limit, a sign-in, the encoder, a dropped connection) waits in the job table and goes
 //! again by itself (`resumers`: the same resumer a restart uses, from the timeline kept); anything else fails with
-//! Retry (`replay`), kept failed for the next build to try once.
+//! Retry (`replay`); trying it once by itself after an update isn't here yet (TODO.md).
 //!
 //! A finished file is listed in `<home>/exports.json` (the Bun server's file too: 30 whole exports a project and 200
 //! parts), with its timeline's fingerprint, revision and language, its clip map in `<home>/export-maps/`, and this
@@ -25,8 +25,14 @@
 //!
 //! Left for later slices, each a clean seam here: the cloud copy of a finished export, fetching the last one back to
 //! copy its chunks, cloud originals and their excerpts (`prepare_footage`), shares and their review copies, Drive
-//! uploads (S5); waiting for graphics and remaking an effect's render it can't read (S6c). An edit in a language not
-//! made yet is made first by the export route (routes/exports.rs `start_now`, languages.rs).
+//! uploads (S5); remaking an effect's render it can't read (S6c).
+//!
+//! An export asked for (`start_ready`: the Export button, Retry, the agent's `export`) waits for what it shows to be
+//! made first: the edit in a language not made yet (languages.rs), its graphics' renders and its slowed shots
+//! (effects/ready.rs). It's in the queue from the start, saying what it waits for; Cancel, a graphic that can't be
+//! made or 20 minutes ends the wait, said in words with Retry, and the edit as it is by then is what's exported. The
+//! wait isn't in the job table: a restart during it forgets the export. `begin` itself refuses an edit with a graphic
+//! never rendered (`undrawn`), so none goes out with a clear picture in its place whoever starts it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -43,6 +49,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::channel_marks::{Logo, Look};
+use crate::effects::ready;
 use crate::export_bar::{self, ExportBar, Sizes, JOIN_SHARE, SOUND_SHARE};
 use crate::export_capacity::{self, Machine, THIS_MACHINE};
 use crate::failure::{self, Failure, Kind};
@@ -290,6 +297,8 @@ pub struct Exports {
     app: OnceLock<Weak<App>>,
     /// Batches of marked stretches (ranges.rs).
     pub ranges: crate::ranges::Batches,
+    /// Exports waiting for what they show to be made (`start_ready`), by project: what their Cancel sets.
+    preparing: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 /// A place among the exports, held by smooth playback's render: given back when dropped.
@@ -424,6 +433,10 @@ impl Exports {
 
     /// Stops project `id`'s export, or takes it out of the line; false when there's none.
     pub fn cancel(&self, id: &str) -> bool {
+        if let Some(stop) = self.preparing.lock().get(id) {
+            stop.store(true, Ordering::Release);
+            return true;
+        }
         let queued = {
             let mut reg = self.reg.lock();
             let Some(running) = reg.jobs.get_mut(id) else {
@@ -1229,15 +1242,241 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
     app.store.events.emit_value(&event);
 }
 
-/// An outcome said once its export has left the registry (a queued one cancelled).
+/// An export that isn't in the registry said: a queued one cancelled, one still waiting for what it shows.
 fn publish_ended(app: &App, activity: Activity) {
-    let event = json!({ "type": "export", "id": activity.id, "state": activity.state, "progress": activity.progress, "path": activity.path });
+    let mut event = shown(&activity);
+    if let Some(event) = event.as_object_mut() {
+        event.insert("type".to_owned(), json!("export"));
+        event.insert("id".to_owned(), json!(activity.id));
+    }
     app.exports
         .reg
         .lock()
         .recent
         .insert(activity.id.clone(), activity);
     app.store.events.emit_value(&event);
+}
+
+/// What an export waiting for its graphics is cancelled with.
+const WAIT_CANCELLED: &str = "cancelled";
+
+/// An export waiting for what it shows, taken out of `preparing` however its wait ends.
+struct Preparing {
+    app: Arc<App>,
+    id: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        self.app.exports.preparing.lock().remove(&self.id);
+    }
+}
+
+/// Says project `id`'s export, not started yet, is in `state`.
+fn say_unstarted(app: &App, id: &str, path: &Path, state: &'static str, why: Option<String>) {
+    let name = app
+        .store
+        .get(id)
+        .map_or_else(String::new, |live| live.project.name.clone());
+    let (error, waiting) = if state == "queued" {
+        (None, why)
+    } else {
+        (why, None)
+    };
+    let activity = Activity {
+        id: id.to_owned(),
+        name,
+        path: path.to_string_lossy().into_owned(),
+        state,
+        updated_ms: now_ms(),
+        error,
+        waiting,
+        ..Activity::default()
+    };
+    publish_ended(app, activity);
+}
+
+/// What an export asked for now comes to: its file, its render started, or (`waits`) started once what it shows is
+/// made, which `waits` says.
+pub struct Asked {
+    pub path: PathBuf,
+    pub waits: Option<String>,
+}
+
+/// Starts an export of project `id`'s edit once what it shows is made (see the top): at once when it all is, else in
+/// the background, the queue saying what it waits for.
+pub async fn start_ready(
+    app: &Arc<App>,
+    id: &str,
+    options: ExportOptions,
+    output: PathBuf,
+    extra: Extra,
+    mark: Option<Mark>,
+) -> Result<Asked, String> {
+    let live = app.store.get(id).ok_or("no such project")?;
+    let language = extra
+        .language
+        .clone()
+        .filter(|code| code != crate::in_language::ORIGINAL)
+        .filter(|code| !crate::languages::ready_in(&live.project, code));
+    let only = graphics_in(&live.project, options.range);
+    let mut waits: Vec<String> = Vec::new();
+    if let Some(code) = &language {
+        let name = crate::in_language::language_name(code);
+        waits.push(format!("making it in {name}"));
+    }
+    let undrawn = ready::unready(app, id, only.as_ref()).await?;
+    if !undrawn.is_empty() {
+        waits.push(undrawn_line(&undrawn));
+    }
+    if ready::smoothing_now(app, id) {
+        waits.push("waiting for slowed shots to smooth".to_owned());
+    }
+    let expected = edit_engine::export::with_extension(&output, options.format);
+    let Some(first) = waits.first().cloned() else {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        let path = tokio::task::spawn_blocking(move || {
+            start_live(&app, &id, options, &output, extra, mark)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        return Ok(Asked { path, waits: None });
+    };
+    if let Some((into, _, _)) = app.exports.running_for(id) {
+        return Err(format!("this project already has an export running (into {into}): wait for it (wait {{for: [\"export\"]}}) or cancel it"));
+    }
+    let preparing = {
+        let mut all = app.exports.preparing.lock();
+        if all.contains_key(id) {
+            return Err("this project already has an export waiting for its graphics: cancel it first to start another".to_owned());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        all.insert(id.to_owned(), Arc::clone(&stop));
+        Preparing {
+            app: Arc::clone(app),
+            id: id.to_owned(),
+            stop,
+        }
+    };
+    app.exports.reg.lock().held.insert(
+        id.to_owned(),
+        Held {
+            options: options.clone(),
+            output: output.clone(),
+            extra: Extra {
+                rev: None,
+                ..extra.clone()
+            },
+        },
+    );
+    say_unstarted(app, id, &expected, "queued", Some(first));
+    let shown = expected.clone();
+    tokio::spawn(async move {
+        let (app, id) = (Arc::clone(&preparing.app), preparing.id.clone());
+        let made = async {
+            if let Some(code) = &language {
+                crate::languages::translate(&app, &id, code).await?;
+            }
+            let stop = Some(preparing.stop.as_ref());
+            let undrawn = ready::unready(&app, &id, only.as_ref()).await?;
+            if !undrawn.is_empty() {
+                say_unstarted(&app, &id, &shown, "queued", Some(undrawn_line(&undrawn)));
+                ready::renders(&app, &id, only.as_ref(), ready::MOST, stop).await?;
+            }
+            if ready::smoothing_now(&app, &id) {
+                let line = "waiting for slowed shots to smooth".to_owned();
+                say_unstarted(&app, &id, &shown, "queued", Some(line));
+                ready::smoothing(&app, &id, ready::MOST, stop).await?;
+            }
+            if preparing.stop.load(Ordering::Acquire) {
+                return Err(WAIT_CANCELLED.to_owned());
+            }
+            let (worker, own) = (Arc::clone(&app), id.clone());
+            tokio::task::spawn_blocking(move || {
+                // The edit as it is now: its renders landed in it while this waited.
+                let extra = Extra { rev: None, ..extra };
+                start_live(&worker, &own, options, &output, extra, mark)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        .await;
+        let cancelled = preparing.stop.load(Ordering::Acquire);
+        drop(preparing);
+        match made {
+            // Cancelled as it started: stopped now it's there.
+            Ok(_) if cancelled => {
+                app.exports.cancel(&id);
+            }
+            Ok(_) => {}
+            Err(_) if cancelled => say_unstarted(&app, &id, &shown, "cancelled", None),
+            Err(why) => {
+                crate::diag::warn("export", &format!("{id}: {why}"));
+                say_unstarted(&app, &id, &shown, "failed", Some(why));
+            }
+        }
+    });
+    Ok(Asked {
+        path: expected,
+        waits: Some(waits.join(", then ")),
+    })
+}
+
+fn start_live(
+    app: &Arc<App>,
+    id: &str,
+    options: ExportOptions,
+    output: &Path,
+    extra: Extra,
+    mark: Option<Mark>,
+) -> Result<PathBuf, String> {
+    let live = app.store.get(id).ok_or("the project is gone")?;
+    start(app, (*live.project).clone(), options, output, extra, mark)
+}
+
+fn undrawn_line(undrawn: &[crate::effects::Needed]) -> String {
+    let names: Vec<&str> = undrawn.iter().map(|one| one.name.as_str()).collect();
+    format!(
+        "waiting for {} to render: {}",
+        if names.len() == 1 {
+            "a graphic"
+        } else {
+            "its graphics"
+        },
+        names.join(", ")
+    )
+}
+
+/// The graphics an export of `range` shows, by name; `None`: every one on the timeline.
+pub fn graphics_in(project: &Project, range: Option<[i64; 2]>) -> Option<HashSet<String>> {
+    let [start, end] = range?;
+    let shown = project.clips.iter().filter_map(|clip| {
+        let edit_core::ClipContent::Video { media, .. } = &clip.content else {
+            return None;
+        };
+        let here = clip.start < end && clip.end() > start;
+        project.media(media).filter(|_| here)?.effect.clone()
+    });
+    Some(shown.collect())
+}
+
+/// Why `project` can't go out yet: a graphic between frames `start` and `end` whose media is still the clear picture
+/// it's placed as, never rendered.
+fn undrawn(project: &Project, start: i64, end: i64) -> Option<String> {
+    let shown = graphics_in(project, Some([start, end]))?;
+    let mut names: Vec<&str> = project
+        .media
+        .iter()
+        .filter(|media| media.effect_key.is_none())
+        .filter_map(|media| media.effect.as_deref())
+        .filter(|name| shown.contains(*name))
+        .collect();
+    names.sort_unstable();
+    (!names.is_empty()).then(|| {
+        let names = names.join(", ");
+        format!("The edit has graphics not rendered yet ({names}): export again once they are (edit render makes them).")
+    })
 }
 
 /// This export's whole time from this computer's measured pace, or from its own once that's clear.
@@ -1687,6 +1926,9 @@ fn begin(
             .map(|live| live.rev)
     });
     let plan = edit_engine::render::export_plan(&project, &options)?;
+    if let Some(undrawn) = undrawn(&project, plan.start, plan.end) {
+        return Err(undrawn);
+    }
     let mut attrs = Map::new();
     attrs.insert("frames".to_owned(), json!((plan.end - plan.start).max(0)));
     span.set(attrs);

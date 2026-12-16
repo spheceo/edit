@@ -15,8 +15,12 @@
 //!
 //! The agent's work on notes (pull_feedback, fixes and their bands, done/unfixed, the fix's turn) is `feedback`'s: a
 //! version marks the fixes it carries as it goes up (`feedback::mark_carried`), and each look tries again those the
-//! review didn't take. Left for later slices: shares in other languages (S6a), a share's wait for map shots and slowed shots (S6c's graphics
-//! are rendered before an export anyway), review copies made from an export's chunks and on the video hardware
+//! review didn't take.
+//!
+//! The edit is taken once its graphics and slowed shots are ready (effects/ready.rs); graphics still rendering after
+//! 20 minutes put the share off, and it goes on as the last one lands.
+//!
+//! Left for later slices: shares in other languages (S6a), review copies made from an export's chunks and on the video hardware
 //! (libx264 makes every copy here), and the transcript and chapters beside the video (S6a).
 
 use std::collections::{HashMap, HashSet};
@@ -31,6 +35,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use tokio::sync::Notify;
 
+use crate::effects::ready;
 use crate::events::Severity;
 use crate::exports::{self, ExportRecord, Extra};
 use crate::files::{now_ms, write_atomic};
@@ -896,6 +901,29 @@ fn one(name: &str, value: Value) -> Map<String, Value> {
     map
 }
 
+/// What a share waiting between its tries for its graphics says.
+const GRAPHICS_WAIT: &str = "Waiting for its graphics to render. The link comes by itself.";
+
+/// The share waiting on its graphics goes on as the last one lands, not at its next try.
+fn wake_when_drawn(app: &Arc<App>, project: &str) {
+    let (weak, project) = (Arc::downgrade(app), project.to_owned());
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let Some(app) = weak.upgrade() else { return };
+            // Ended by its row moving on any way: crossed off, failed, or its next try begun.
+            if share_job(&app, &project).is_none_or(|job| job.state != State::Waiting) {
+                return;
+            }
+            if matches!(ready::unready(&app, &project, None).await, Ok(left) if left.is_empty()) {
+                app.jobs
+                    .wake_now(&share_key(&project), "its graphics are rendered");
+                return;
+            }
+        }
+    });
+}
+
 /// Runs a listed share from its last finished step to its end: published (done), failed (kept, said), waiting
 /// (trouble that passes: it goes on by itself) or cancelled (crossed off).
 async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
@@ -930,12 +958,18 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                     || message.starts_with("no such project")
                     || message.starts_with("the review copy came out wrong");
                 if !person && kind.is_none_or(crate::failure::waits_by_itself) {
-                    let line = if kind.is_none() {
+                    let drawing = ready::still_rendering(message);
+                    let line = if drawing {
+                        GRAPHICS_WAIT
+                    } else if kind.is_none() {
                         "Sharing ran into a problem Edit didn't recognise: it tries again by itself. The link comes once it's through."
                     } else {
                         "Waiting for the connection. The link comes by itself."
                     };
                     app.jobs.wait(&key, &failure, Some(line));
+                    if drawing {
+                        wake_when_drawn(app, project);
+                    }
                     crate::diag::warn(
                         "review",
                         &format!("{project}: sharing waits: {message}; it goes on by itself"),
@@ -1026,6 +1060,16 @@ async fn export_step(
             edit
         }
         None => {
+            // Never a clear picture where a graphic is, or a slowed shot half smoothed.
+            let stop = app.reviews.stop_of(project);
+            app.reviews.say(project, "waiting for its graphics");
+            let drawn = ready::renders(app, project, None, ready::MOST, Some(&stop.flag)).await;
+            app.reviews.halted(project)?;
+            drawn?;
+            app.reviews.say(project, "waiting for slowed shots");
+            let swapped = ready::smoothing(app, project, ready::MOST, Some(&stop.flag)).await;
+            app.reviews.halted(project)?;
+            swapped?;
             let Some(live) = app.store.get(project) else {
                 return Err("no such project".to_owned());
             };

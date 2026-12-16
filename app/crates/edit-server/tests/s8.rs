@@ -884,9 +884,16 @@ async fn thumbnails_are_made_listed_changed_commented_and_removed() {
         .as_str()
         .unwrap()
         .to_owned();
+    // Both made, and both up in the cloud: a change answers at once with the rev it has (team_docs.rs `settle_ms`
+    // is 0), so one made a moment before can still be at rev 0 on a slow machine.
     let list = edit
         .until("/api/thumbnails", |list| {
-            list["thumbnails"].as_array().map(Vec::len) == Some(2)
+            list["thumbnails"].as_array().is_some_and(|rows| {
+                rows.len() == 2
+                    && rows
+                        .iter()
+                        .all(|row| row["rev"].as_i64().is_some_and(|rev| rev >= 1))
+            })
         })
         .await;
     let titles: Vec<&str> = list["thumbnails"]

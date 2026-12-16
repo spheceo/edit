@@ -1,6 +1,8 @@
 // Signing in to Edit (accounts.spheceo.com): needed before anything else, since the relay
 // answers signed-in people only. On the Mac running Edit, the browser’s sign-in; from another
-// device (Edit over Tailscale), or when asked, a code typed at the accounts site.
+// device (Edit over Tailscale), or when asked, a code typed at the accounts site. A newer Edit offers itself here
+// too: updating needs no sign-in, and a build whose sign-in is broken is mended only by the next one (Dec 16, JJ on
+// nightly-139: "I can't update cuz I can't sign in").
 
 import { ExternalLink, RotateCw } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
@@ -9,6 +11,7 @@ import { accountAskAgainMs, accountGate, loadAccount, onThisMac, signIn, signInW
 import { Tile } from "./Logo";
 import { Loader } from "./Logo";
 import { Button } from "./ui";
+import { UpdateButton } from "./UpdateButton";
 
 /** The app once someone’s signed in; this screen until then. */
 export function SignInGate({ children }: { children: ReactNode }) {
@@ -117,6 +120,9 @@ function SignInScreen() {
         )}
         {account.problem !== null && <div className="mt-4 text-[13px] text-danger">{account.problem}</div>}
         <p className="mt-6 text-[12px] text-faint">Only people an admin has added can sign in.</p>
+        <div className="mt-4 empty:hidden">
+          <UpdateButton />
+        </div>
       </div>
     </div>
   );

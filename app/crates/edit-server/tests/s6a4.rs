@@ -974,7 +974,10 @@ async fn what_isnt_ported_says_so() {
     let client = Client::open(&home);
     let id = client.new_project("Pending").await;
     let said = refused(&client, &id, "cover_cut_in", json!({})).await;
-    assert!(said.contains("place the shots with the editing tools"), "{said}");
+    assert!(
+        said.contains("place the shots with the editing tools"),
+        "{said}"
+    );
 }
 
 // ── What an effect is given: footage, its sound, and points followed ──

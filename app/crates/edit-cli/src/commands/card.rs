@@ -1,5 +1,5 @@
 //! `edit card` (cli_card.ts, #141): a Trello card as Edit understands it, read only: its board, list, title, labels
-//! and script links, the channel Edit picks for it, and the Writer script or edit project already made from it.
+//! and script links, the channel Edit picks for it, and the script or edit project already made from it.
 //! `--move <list>` (#187) is the one write: the relay moves the card to that list on its board.
 
 use crate::client::Client;
@@ -153,7 +153,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         let moved = client
             .api(
                 "POST",
-                "/api/writer/trello/move",
+                "/api/script/trello/move",
                 Some(&obj! { "link" => link.as_str(), "list" => list }),
             )
             .await?;
@@ -176,7 +176,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     }
     let (card, scripts, projects, channels) = tokio::join!(
         read_trello_card(client, link),
-        client.api("GET", "/api/host/writer-scripts", None),
+        client.api("GET", "/api/host/scripts", None),
         client.api("GET", "/api/host/projects", None),
         client.api("GET", "/api/channels", None)
     );

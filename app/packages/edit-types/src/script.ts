@@ -1,6 +1,6 @@
-// Script mode's data (Writer's, merged into Edit Oct 29 2026), as the server
+// Script mode's data, as the server
 // keeps it and the UI shows it: one shape for both sides. A script's file is
-// `<home>/writer/scripts/<id>/script.json`, the same body Writer synced.
+// `<home>/script/scripts/<id>/script.json`, the same body the cloud keeps.
 
 import type { SpokenBy } from "./generated";
 
@@ -133,9 +133,9 @@ export type Script = {
   notes?: string[];
   kind?: Kind;
   compilation?: boolean;
-  /** The YouTube channel it's for (Edit's channels.ts): its writer is taught that channel's Script lane. Absent: none. */
+  /** The YouTube channel it's for (Edit's channels.ts): its agent is taught that channel's Script lane. Absent: none. */
   channel?: string;
-  /** The Trello card it was started from (writer-cli's script new and edit new), so the card and script find each other again. */
+  /** The Trello card it was started from (`edit script new` and `edit new`), so the card and script find each other again. */
   trello?: string;
   /** The channel's script style it's written in (script_styles.ts: a `style-<name>` lesson), picked by saying so; absent: the channel's default style, if it has one. */
   style?: string;
@@ -143,8 +143,6 @@ export type Script = {
   /** Who each voice is, "Name (Role)" or a role, by speaker ID. */
   speakers?: Record<string, string>;
   suspects?: string[];
-  /** A commentary project's sources and written script. */
-  commentary?: Commentary;
   /** Its review link on Repack, once shared. */
   review?: ReviewLink | null;
   /** Archived from Repack's page: its footage is gone until restored. */
@@ -190,7 +188,7 @@ export type Script = {
 };
 
 /**
- * A script share's steps as the server goes through them (writer/reviews.ts;
+ * A script share's steps as the server goes through them (script/reviews.ts;
  * Sphe, Nov 22: "I don't have a very good breakdown in the UI of the
  * progress, as well as I do with the editing"): its preview checked in the
  * cloud, the script's snapshot sent, its preview brought here when only the
@@ -215,7 +213,7 @@ export type ShareStep = {
   waits?: boolean;
 };
 
-/** A share under way: its stage word, its steps, and the whole of it 0–1 by the bytes it moves (null when it moves none worth counting, a commentary's). */
+/** A share under way: its stage word, its steps, and the whole of it 0–1 by the bytes it moves (null when it moves none worth counting). */
 export type Sharing = { startedAt: number; stage?: string; version?: number; steps?: ShareStep[]; progress?: number | null; leftS?: number | null };
 
 /**
@@ -251,8 +249,6 @@ export type Summary = {
   test?: boolean;
   /** A test script brought forth: on Home, marked Test. */
   shown?: boolean;
-  /** Footage a commentary was written from: that commentary's title. The list keeps it inside it. */
-  inCommentary?: string;
   /** The cloud refused its last save: what it said. Shown as "Not in the cloud". */
   cloudRefused?: string;
   /** Interrogation, FOIA or Courtroom. */
@@ -277,8 +273,6 @@ export type Summary = {
   decision?: Decision;
   /** Recordings that didn't come in (`Script.missing`). */
   missing?: MissingRecording[];
-  /** A commentary script's narration words, once written. */
-  draftWords: number;
   compilation: boolean;
   /** Claude's last run on it ended without finishing (an API error, Edit closing, stopped): when, and what the chat said. Home lists it under Needs you. */
   runFailed?: { at: number; error: string } | null;
@@ -321,7 +315,7 @@ export type Article = {
 
 export type Research = { articles: Article[]; queries: string[]; at: number; problem?: string; stamps?: StampedDate[] };
 
-/** A recording's date as its camera burned it into the picture (writer/stamp.ts): read at each build, never saved. */
+/** A recording's date as its camera burned it into the picture (script/stamp.ts): read at each build, never saved. */
 export type StampedDate = { recording: number; date: string; shown: string };
 
 /** A script build. It runs on the Mac; the page only asks how it is going. */
@@ -335,49 +329,6 @@ export type BuildStatus = {
   error: string | null;
   /** While it runs: what Claude has said so far and the tools it ran, for the chat's live turn; `parts`: its words, reasoning and tools in the order they happened. */
   turn?: { text: string; trace: ToolGroup[]; parts?: ({ kind: "thinking"; text: string; active: boolean } | { kind: "text"; text: string } | { kind: "tools"; calls: ToolGroup["calls"] })[] };
-};
-
-/** A moment a commentary brief needs, as the clip search planned it. */
-export type Need = { id: string; chapter: string; what: string; visual: boolean; queries: string[] };
-
-export type FoundVideo = {
-  id: string;
-  title: string;
-  channel: string;
-  durationMs: number;
-  views?: number;
-  needs: string[];
-  given: boolean;
-  about: string;
-  problem?: string;
-  source?: string;
-  /** YouTube gave no captions, so Writer transcribed its audio. */
-  heard: boolean;
-};
-
-/** A clip found in a YouTube video's captions, its words checked against them. */
-export type Found = {
-  need: string;
-  video: string;
-  startMs: number;
-  endMs: number;
-  quote: string;
-  why: string;
-  strength: "strong" | "partial";
-  look?: { shows: "yes" | "no" | "unsure"; seen: string; frames: string };
-};
-
-/** The last clip search for a commentary project. */
-export type Finds = {
-  needs: Need[];
-  videos: FoundVideo[];
-  clips: Found[];
-  searches: number;
-  problems: string[];
-  costUsd: number;
-  startedAt: number;
-  finishedAt: number;
-  dir: string;
 };
 
 /** One thing a reviewer marked on the Doc: a comment, or a highlight on its own. */
@@ -440,70 +391,11 @@ export type Feedback = {
   costUsd: number;
 };
 
-/** A lesson kept from a review. Every commentary build reads it. */
+/** A lesson kept from a review. */
 export type Lesson = { id: string; title: string; text: string; script: string; scriptTitle: string; pulledAt: number; score?: number; keptAt: number };
 
 /** A step in learning from feedback, run as a job. */
 export type LearnStep = { step: "round" } | { step: "improve" } | { step: "finish"; round: number };
-
-/** What a commentary source is for: the producer's brief, evidence, or a past script for the house style. */
-export type Role = "brief" | "evidence" | "style";
-
-export type Source = {
-  id: string;
-  title: string;
-  role: Role;
-  /** A link, a path on this Mac, "pasted", or "writer:<script id>". */
-  origin: string;
-  chars: number;
-  timed: boolean;
-  preview: string;
-  addedAt: number;
-};
-
-/** A moment in a source recording the script plays. */
-export type Cite = {
-  source: string;
-  video: string;
-  link?: string;
-  startMs: number;
-  endMs: number;
-  quote: string;
-  verify?: string;
-};
-
-export type Piece = { kind: "say"; text: string } | ({ kind: "clip" } & Cite);
-
-/** `id` is given when the script is first shared, and kept: review notes anchor to it. */
-/**
- * What one line of a paragraph's note is on: the narration words it's about (commentary.rs Mark).
- * A quote pop-up's words are what someone said, typed out on screen instead of a clip.
- */
-export type NoteMark = { line: string; on: string; quote?: { who: string; said: Cite } };
-
-export type Paragraph = { id?: string; pieces: Piece[]; note?: string; marks?: NoteMark[] };
-
-export type Section = { heading: string; paragraphs: Paragraph[] };
-
-export type Draft = {
-  open: Cite[];
-  sections: Section[];
-  checks: string[];
-  report: string;
-  writtenAt: number;
-};
-
-/** How a commentary script balances narration against clips: the channel's clip-led way, or narration-led like Turkey Tom's documentaries. */
-export type Pacing = "channel" | "documentary";
-
-export type Commentary = { pacing?: Pacing; sources: Source[]; draft?: Draft };
-
-export type Adding =
-  | { kind: "link"; url: string }
-  | { kind: "reviewer"; author: string; choices: { reference: string; text: string }[] }
-  | { kind: "file"; path: string }
-  | { kind: "text"; title: string; text: string }
-  | { kind: "writer"; id: string };
 
 /** A Google Doc exported from a script, as Drive has it now. */
 export type DocFile = {
@@ -569,7 +461,7 @@ export type ChatTurn = {
 export type Focus = { selected: string[]; picked: [number, number] | null; playheadMs: number | null; pointed?: boolean };
 
 /** A saved version of a footage script: who made it and what changed. */
-/** `kept`: a Mac's version the cloud overtook before it got there (writer/cloud.ts), kept here rather than as a "(conflicted copy)". */
+/** `kept`: a Mac's version the cloud overtook before it got there (script/cloud.ts), kept here rather than as a "(conflicted copy)". */
 export type Version = { id: string; at: number; author: "you" | "claude" | "edit" | "before" | "kept"; summary: string; base?: string; restored?: number };
 
 /** What a version holds. */
@@ -599,7 +491,7 @@ export type TrelloCard = {
   list?: string | null;
   listName?: string | null;
 };
-/** A producer's brief as Writer read it (brief.rs): each link labelled by the line that names it. */
+/** A producer's brief as script mode reads it (brief.rs): each link labelled by the line that names it. */
 export type BriefRole = "hearing" | "supporting" | "background" | "article";
 export type BriefLink = { url: string; label: string; role: BriefRole; part?: number };
 export type Brief = { title: string; notes: string; links: BriefLink[] };
@@ -639,7 +531,7 @@ export type ReviewNote = {
   anchor: ReviewAnchor | null;
   text: string;
   author: string;
-  /** Left from Writer (a note of our own, or Writer's reply), not by a reviewer. */
+  /** Left from script mode (a note of our own, or script mode's reply), not by a reviewer. */
   fromApp?: boolean;
   status: "open" | "done";
   doneInVersion?: number | null;
@@ -674,7 +566,3 @@ export type ReviewNote = {
 };
 /** A review's approved version: the link takes no more notes, and Repack deletes the other versions' files (their notes stay). */
 export type ReviewApproval = { version: number; by: string; at: number };
-
-/** A stretch of a YouTube video a commentary plays, downloaded beside it (footage.rs). */
-export type FootagePiece = { video: string; fromMs: number; toMs: number; file: string };
-export type Footage = { pieces: FootagePiece[]; dir: string; pending: number; failed: number };

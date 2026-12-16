@@ -169,12 +169,6 @@ pub const FONTS: &[BuiltInFont] = &[
         file: "Arimo-Bold.ttf",
         later: false,
     },
-    BuiltInFont {
-        family: "Akwe Pro",
-        weight: 700,
-        file: "AkwePro-Bold.otf",
-        later: true,
-    },
 ];
 
 fn faces(only_keyed: bool) -> String {

@@ -30,8 +30,8 @@ import {
 } from "./review-store";
 
 /**
- * accounts' convex/reviews.ts on D1 (D1_REWRITE.md, step 3, reviews): the reviews Edit and Writer read and write
- * through their relay routes (cloud.ts `/v1/cloud/convex` as "edit", writer_cloud.ts as "writer"), each function
+ * accounts' convex/reviews.ts on D1 (D1_REWRITE.md, step 3, reviews): the reviews Edit reads and writes
+ * through its relay routes (cloud.ts `/v1/cloud/convex` as "edit", script_cloud.ts as `SCRIPT_APP`), each function
  * with its real contract: the same arguments (validate.ts), the same checks in the same order, the same answers and
  * the same typed refusals (`invalid`, `missing`, `closed`, `forbidden`), keyed by what the apps hold (a review by
  * its source or id, a note by its id: Convex `_id`s kept as row keys, new ones made by ids.ts so they can't collide).
@@ -685,8 +685,8 @@ function machineOf(value: string) {
  * Writes are spared when nothing changed and the last check-in is this recent. What reads `lastSeenAt` bounds it:
  * accounts' Computers page shows an app open while it checked in within MACHINE_ON_MS (2 min, ports/accounts.ts),
  * and "last seen" to the minute. Edit checks in every 2 min (server reviews.ts POLL_MS), so each of its check-ins
- * still writes; the Writer every 45 s, so every other one does (every 90 s, under the 2 min). Faster than 10 s it
- * wrote all of the Writer's (Dec 6: 84 an hour a Mac); a cadence that this and its own interval would push past
+ * still writes; script mode's every 45 s, so every other one does (every 90 s, under the 2 min). Faster than 10 s it
+ * wrote all of script mode's (Dec 6: 84 an hour a Mac); a cadence that this and its own interval would push past
  * MACHINE_ON_MS would show an open app as closed.
  */
 const CHECK_IN_WRITE_MS = 60_000;

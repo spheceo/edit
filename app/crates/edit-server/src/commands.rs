@@ -60,7 +60,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
         Some("update") => on_runtime(update(args.collect())),
         Some("support") => on_runtime(support(args.collect())),
         Some("remote") => on_runtime(crate::remote_cli::main(args.collect())),
-        Some("launcher") => match crate::launcher::keep() {
+        Some("launcher") => match crate::launcher::keep(&crate::config::default_home()) {
             Ok(Some(did)) => {
                 println!("edit: {did} (a new terminal has it)");
                 ExitCode::SUCCESS

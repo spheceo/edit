@@ -76,9 +76,9 @@ func render(scale: CGFloat) -> Data {
     glow(editX, iconY, radius: 118, color: NSColor.white.withAlphaComponent(0.09))
     glow(appsX, iconY, radius: 118, color: NSColor.white.withAlphaComponent(0.09))
     // The mark's colours behind Edit: blue up left, pink right, yellow below.
-    glow(editX - 26, iconY - 26, radius: 92, color: rgb(0x5b8cff, 0.42))
-    glow(editX + 30, iconY + 4, radius: 84, color: rgb(0xff4f9a, 0.34))
-    glow(editX - 6, iconY + 36, radius: 84, color: rgb(0xffc23d, 0.26))
+    glow(editX - 26, iconY - 26, radius: 92, color: rgb(0x668bf7, 0.42))
+    glow(editX + 30, iconY + 4, radius: 84, color: rgb(0xec5d99, 0.34))
+    glow(editX - 6, iconY + 36, radius: 84, color: rgb(0xf6c458, 0.26))
 
     // The dotted arc from Edit to Applications, and its head.
     let arc = NSBezierPath()

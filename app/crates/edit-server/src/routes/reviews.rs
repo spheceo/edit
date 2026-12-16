@@ -342,7 +342,7 @@ async fn update_status(State(app): State<Arc<App>>) -> Response {
     Json(crate::update::status(&app).await).into_response()
 }
 
-/// Installs the newest release. Edit starts again on it once no agent turn or Writer build runs (#195), or at once
+/// Installs the newest release. Edit starts again on it once no agent turn or script build runs (#195), or at once
 /// with `?now=1` (or `{now: true}`).
 async fn update_install(
     State(app): State<Arc<App>>,

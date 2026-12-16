@@ -29,8 +29,9 @@ export function TopBar({ onShare, footage = null }: { onShare: () => void; foota
   const projectId = useEditor((state) => state.project?.id);
   const down = useConnection((state) => state.down);
   const exportState = useEditor((state) => state.exportState);
-  // Made from a script in Script mode: the same project's other mode.
-  const scriptId = useEditor((state) => state.project?.script?.source)?.match(/^writer:([\w-]+)$/)?.[1];
+  // Made from a script in Script mode: the same project's other mode (`script:<id>`; `writer:<id>` from before the
+  // rename, the server's project_script.rs `script_of_source`).
+  const scriptId = useEditor((state) => state.project?.script?.source)?.match(/^(?:script|writer):([\w-]+)$/)?.[1];
 
   return (
     <header className="relative flex h-12 shrink-0 items-center gap-2 px-3">

@@ -29,7 +29,7 @@ vi.mock("../lib/decoder", async (original) => {
   };
 });
 
-const SRC = "/api/writer/scripts/s/proxy?v=1";
+const SRC = "/api/script/scripts/s/proxy?v=1";
 const proxy: CutSource = { path: "/scripts/s/proxy.mp4", width: 1280, height: 720, durationMs: 600_000, fps: 30, sound: true };
 const clips = [{ id: "a", startMs: 60_000, endMs: 80_000 }, { id: "b", startMs: 5_000, endMs: 15_000 }] as Item[];
 const here = { cache: "/cache", sources: { [SRC]: proxy }, coming: [] as string[] };
@@ -135,8 +135,8 @@ describe("the script's player, chosen where it runs", () => {
     expect(player.drawnBy).toBe("page");
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sources.ask).toHaveBeenCalledTimes(1);
-    // A commentary's clip whose footage has arrived names a new recording: asked about then.
-    const other = "/api/writer/scripts/s/footage/yt-abc-0.mp4";
+    // A clip whose footage has arrived names a new recording: asked about then.
+    const other = "/api/script/scripts/s/footage/yt-abc-0.mp4";
     sources.ask.mockResolvedValue({ cache: "/cache", sources: { [SRC]: proxy, [other]: { ...proxy, path: "/scripts/s/footage/yt-abc-0.mp4" } }, coming: [] });
     player.update([...clips, { id: "c", startMs: 0, endMs: 3_000, src: other } as Item]);
     await page.settle();

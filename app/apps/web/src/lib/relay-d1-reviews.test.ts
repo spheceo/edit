@@ -17,6 +17,7 @@ import { answerOf } from "../../../relay/src/db/ports";
 import { SCHEMA } from "../../../relay/src/db/rows";
 import { SERVICE_HEADER } from "../../../relay/src/feedback";
 import relay, { type Env } from "../../../relay/src/index";
+import { SCRIPT_KEYS } from "../../../relay/src/script_names";
 
 const ISSUER = "https://accounts.spheceo.com";
 const SERVICE = "service-token";
@@ -101,16 +102,16 @@ describe("reviews on D1, through the relay", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it("on d1, Script mode's review calls are Writer's on D1, whatever app the caller names, and tell the link's pages", async () => {
+  it("on d1, Script mode's review calls are under the scripts' app on D1, whatever app the caller names, and tell the link's pages", async () => {
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
     const { env, told } = await withState("d1");
-    const writerCall = (kind: string, path: string, args: Record<string, unknown>) =>
-      relay.fetch(new Request("https://relay.test/v1/cloud/writer/convex", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${ADMIN}` }, body: JSON.stringify({ kind, path, args }) }), env);
-    const shared = (await (await writerCall("mutation", "reviews:publish", { app: "edit", sourceId: "s-d1", title: "Script", kind: "script", key: "writer/reviews/s-d1/v1/script.json", meta: { blocks: [] } })).json()) as { status: string; value: { token: string } };
+    const scriptCall = (kind: string, path: string, args: Record<string, unknown>) =>
+      relay.fetch(new Request("https://relay.test/v1/cloud/scripts/convex", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${ADMIN}` }, body: JSON.stringify({ kind, path, args }) }), env);
+    const shared = (await (await scriptCall("mutation", "reviews:publish", { app: "edit", sourceId: "s-d1", title: "Script", kind: "script", key: `${SCRIPT_KEYS}reviews/s-d1/v1/script.json`, meta: { blocks: [] } })).json()) as { status: string; value: { token: string } };
     expect(shared.status).toBe("success");
     expect(told).toEqual([{ link: shared.value.token, path: "/changed", method: "POST" }]);
-    expect(await (await writerCall("query", "reviews:get", { sourceId: "s-d1" })).json()).toMatchObject({ status: "success", value: { sourceId: "s-d1", token: shared.value.token } });
+    expect(await (await scriptCall("query", "reviews:get", { sourceId: "s-d1" })).json()).toMatchObject({ status: "success", value: { sourceId: "s-d1", token: shared.value.token } });
     expect(upstream).not.toHaveBeenCalled();
   });
 

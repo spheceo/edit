@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { askConfirm } from "./confirm";
 import { approveReview, cancelScriptShare, compressReview, deleteReviewLink, getScript, leaveArchive, restoreScript, message, onReviews, reviewNotes, scriptAudit, shareScript } from "./api";
 import { makeDoc } from "./docs-dialog";
-import type { BuildStatus, Cite, DocFile, Paragraph, ReviewApproval, ReviewBlock, ReviewNote, Script, ShareFailed, ShareStep, Sharing } from "./types";
+import type { BuildStatus, DocFile, ReviewApproval, ReviewBlock, ReviewNote, Script, ShareFailed, ShareStep, Sharing } from "./types";
 import { useGrants } from "./can";
 import { Dialog, Icon } from "./ui";
 import { ShareRunning, ShareSteps } from "./share-progress";
@@ -60,47 +60,6 @@ export function bandsOf(notes: ReviewNote[]): Map<string, Band[]> {
   return out;
 }
 
-/** A moment as blocks.rs prints a clip: whole seconds, rounded down. */
-function stamp(ms: number) {
-  const seconds = Math.floor(Math.max(0, ms) / 1000);
-  const hours = Math.floor(seconds / 3600);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return hours > 0 ? `${hours}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}` : `${Math.floor(seconds / 60)}:${pad(seconds % 60)}`;
-}
-
-const citeLine = (cite: Cite) => `[${cite.video} ${stamp(cite.startMs)}–${stamp(cite.endMs)}]${cite.quote.trim() ? ` "${cite.quote.trim()}"` : ""}`;
-
-/**
- * A paragraph's bands, piece by piece: its text is each piece on its own
- * line (blocks.rs paragraph_text), so a band on narration lands in that
- * piece's own offsets, and one touching a clip marks the clip.
- */
-export function pieceBands(paragraph: Paragraph, bands: Band[] | undefined): Map<number, Band[]> {
-  const out = new Map<number, Band[]>();
-  if (!bands?.length) return out;
-  let at = 0;
-  paragraph.pieces.forEach((piece, index) => {
-    const text = piece.kind === "say" ? piece.text : citeLine(piece);
-    const [from, to] = [at, at + text.length];
-    for (const band of bands) {
-      // An empty band at a piece's start belongs to it; elsewhere a band must overlap.
-      const touches = band.start === band.end ? band.start >= from && band.start <= to : band.start < to && band.end > from;
-      if (!touches) continue;
-      const local = { ...band, start: Math.max(0, band.start - from), end: Math.min(text.length, band.end - from) };
-      out.set(index, [...(out.get(index) ?? []), local]);
-    }
-    at = to + 1;
-  });
-  return out;
-}
-
-/** Where a piece's text starts in its paragraph's block text (each piece on its own line, blocks.rs paragraph_text): a comment's words are named there. */
-export function pieceOffset(paragraph: Paragraph, index: number) {
-  let at = 0;
-  paragraph.pieces.slice(0, index).forEach((piece) => (at += (piece.kind === "say" ? piece.text : citeLine(piece)).length + 1));
-  return at;
-}
-
 /** What an element-wide band carries (a timestamp, a clip, a heading): its notes, for their colour and lighting. */
 export function bandProps(bands: Band[] | undefined) {
   if (!bands?.length) return {};
@@ -113,8 +72,8 @@ const when = (ms: number) => new Date(ms).toLocaleString([], { month: "short", d
 
 const docWhen = (value: string | number) => new Date(value).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 
-/** The script can become a Doc: a commentary once it has a draft, a footage script once it has a cut-in. */
-const docReady = (script: Script) => (script.commentary ? !!script.commentary.draft : script.clips.some((clip) => clip.kind === "cut-in"));
+/** The script can become a Doc once it has a cut-in. */
+const docReady = (script: Script) => script.clips.some((clip) => clip.kind === "cut-in");
 
 /**
  * Export the script as a Google Doc, the share dialog's extra row (the edit

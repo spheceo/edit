@@ -1,6 +1,6 @@
 // A message to a script that may ask for more of the case's footage found on
 // YouTube (Sphe, Nov 18: "research and find more footage for this case"):
-// the server reads it for that first (writer/finder.ts), where Opus decides
+// the server reads it for that first (script/finder.ts), where Opus decides
 // for sure, and the page shows it as said, not as "Build the script. …", on a
 // script not built yet. Cheap, before any Claude turn: an ask to find, search,
 // research or get, about footage or the kinds of it.

@@ -10,7 +10,7 @@ import { LitStyle } from "./comments";
 import { ImportScreen } from "./import-screen";
 import { lastOpened } from "./opened";
 import { navigate, usePath } from "../lib/route";
-import "./writer.css";
+import "./script.css";
 import type { ImportProgress, Script } from "./types";
 
 /** How often an open script says so (apps/server/src/sync_core.ts TIMING.HEARTBEAT), and who's saying it. */
@@ -142,7 +142,7 @@ export function ScriptMode() {
       });
   }, [route, ready]);
 
-  // Open here: the script's cloud lock is kept while the page says so (apps/server/src/writer/locks.ts), and
+  // Open here: the script's cloud lock is kept while the page says so (apps/server/src/script/locks.ts), and
   // another computer holding it makes it read-only here, with Take over.
   const [heldBy, setHeldBy] = useState<string | null>(null);
   const [lockNote, setLockNote] = useState<string | null>(null);
@@ -239,7 +239,7 @@ export function ScriptMode() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [!!importing, importing?.stage, route, ready]);
   return (
-    <div className="writer-root">
+    <div className="script-root">
       <ConfirmHost />
       {needsPreparation ? (
         <ProjectPreparation key={scriptId} id={scriptId} lane="script" onReady={async () => {

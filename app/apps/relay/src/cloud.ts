@@ -24,7 +24,8 @@
  *   /v1/cloud/jobs/cancel           {id}         → {ok}
  *   (`/v1/cloud/google/token` handed out the team's Google token until Nov 4: Drive goes through
  *   `/v1/google/…` now, google.ts, and the token never leaves the relay)
- *   /v1/cloud/writer/…              Script mode's scripts, their reviews and lessons, under Writer's rules (writer_cloud.ts)
+ *   /v1/cloud/scripts/…             Script mode's scripts, their reviews and lessons, under its rules (script_cloud.ts;
+ *                                   an older build's and the iPhone app's `OLD_SCRIPT_ROUTE` is the same)
  *
  * The dev relay reads footage its bucket hasn't got from the live relay's, read only (live_footage.ts).
  */
@@ -32,7 +33,8 @@ import { allow, burstKey, forbiddenOf, withCaller, type AuthEnv, type Caller, ty
 import { bodyRefused, channelRefused, EDIT_CALLS, grantedTo, ideaRefused, isAdmin, LISTABLE, maxExpires, mayWork, PROJECT_BODIES, PROJECT_WRITES, projectOfKey, reportRefused, shapeOf, UNAVAILABLE, WRITABLE } from "./authz";
 import { mayUseDrive, NO_DRIVE } from "./google";
 import { cancelJob, driveJob, jobStatus, type JobsEnv } from "./jobs";
-import { readable as scriptReadable, scriptKeyRefused, writerCloud } from "./writer_cloud";
+import { readable as scriptReadable, scriptCloud, scriptKeyRefused } from "./script_cloud";
+import { OLD_SCRIPT_ROUTE, renamedCall, SCRIPT_KEYS } from "./script_names";
 import { mediaUrl, type MediaEnv } from "./media";
 import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from "./live_channels";
 import { liveHead, listsThrough, liveList, liveUrl, wroteHere, type LiveFootageEnv } from "./live_footage";
@@ -74,18 +76,21 @@ const DEFAULT_EXPIRES: Record<string, number> = { GET: HOUR, PUT: HOUR, HEAD: HO
 const MAX_DELETE = 40;
 const MAX_BODY = 8 * 1024 * 1024;
 const CONVEX_KINDS = new Set(["query", "mutation", "action"]);
-/** Repack's reviews (always as Edit) and Writer's scripts, read only (the handoff). */
+/** Repack's reviews (always as Edit) and script mode's scripts, read only (the handoff). */
 const REVIEWS_PATH = /^reviews:[A-Za-z_][A-Za-z0-9_]*$/;
 /**
- * Writer's script reads Edit's handoff makes: the list (an older build's), what changed of it since a cursor (Dec 6),
- * and one script. `scriptChanges` is asked as the relay itself, so its filter (writer_cloud.ts `readable`) can name
+ * The script reads Edit's handoff makes: the list (an older build's), what changed of it since a cursor (Dec 6),
+ * and one script (an older build asks them as `writer:…`, script_names.ts `renamedCall`). `scriptChanges` is asked
+ * as the relay itself, so its filter (script_cloud.ts `readable`) can name
  * a changed script the caller may no longer see (`gone`) and the handoff drop it; it sees no more than the list.
  */
-export const WRITER_READS = new Set(["writer:listScripts", "writer:scriptChanges", "writer:getScript"]);
+export const SCRIPT_READS = new Set(["scripts:listScripts", "scripts:scriptChanges", "scripts:getScript"]);
+/** Script mode's own routes (script_cloud.ts). */
+const SCRIPT_ROUTE = "/v1/cloud/scripts/";
 /** Asked as the relay itself, then left to what the caller may see (above). */
 const callerless = (path: string, args: Record<string, unknown>): Record<string, unknown> => {
   const { caller: _sent, ...rest } = args;
-  return path === "writer:scriptChanges" ? rest : args;
+  return path === "scripts:scriptChanges" ? rest : args;
 };
 /** The reviews functions Edit calls, each as its kind (the audit, Oct 23: any reviews:* went through with the service token). */
 export const REVIEW_CALLS = new Map<string, string>([
@@ -106,7 +111,7 @@ const mayShareReviews = (found: Caller) => isAdmin(found) || found.kind === "per
 
 /** Whether Edit may call Convex function `path` as `kind` through `/v1/cloud/convex` (an older build's calls are checked against it: relay-old-clients.test.ts). */
 export const callable = (path: string, kind: string) =>
-  EDIT_CALLS.get(path) === kind || (REVIEWS_PATH.test(path) && REVIEW_CALLS.get(path) === kind) || (WRITER_READS.has(path) && kind === "query");
+  EDIT_CALLS.get(path) === kind || (REVIEWS_PATH.test(path) && REVIEW_CALLS.get(path) === kind) || (SCRIPT_READS.has(renamedCall(path)) && kind === "query");
 
 /** Each cloud route's permission: `use` for all of them (accounts' contract v2); null for a route that isn't one. */
 function permissionOf(route: string): Permission | null {
@@ -115,12 +120,13 @@ function permissionOf(route: string): Permission | null {
 }
 
 export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv, ctx?: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {
-  // Script mode's scripts, reviews and lessons, under Writer's rules (writer_cloud.ts).
-  if (url.pathname.startsWith("/v1/cloud/writer/")) {
+  // Script mode's scripts, reviews and lessons, under its rules (script_cloud.ts), by either route's name.
+  const scriptRoute = [SCRIPT_ROUTE, OLD_SCRIPT_ROUTE].find((prefix) => url.pathname.startsWith(prefix));
+  if (scriptRoute !== undefined) {
     const found = await allow(request, env, "use", url.pathname.slice("/v1/".length));
     if (found instanceof Response) return found;
-    if (env.CLOUD_BURST !== undefined && !(await env.CLOUD_BURST.limit({ key: `writer:${burstKey(request, found)}` })).success) return json(429, { error: "Too many cloud requests at once; try again in a minute." });
-    return writerCloud(request, url, env, found);
+    if (env.CLOUD_BURST !== undefined && !(await env.CLOUD_BURST.limit({ key: `scripts:${burstKey(request, found)}` })).success) return json(429, { error: "Too many cloud requests at once; try again in a minute." });
+    return scriptCloud(request, url, url.pathname.slice(scriptRoute.length), env, found);
   }
   // Retired Nov 4 (the security audit): the team's Google token no longer leaves the relay.
   if (url.pathname === "/v1/cloud/google/token") return json(410, { error: "This Edit is out of date: update it (Edit → Update) to use Google Drive." });
@@ -190,9 +196,9 @@ export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv,
   }
 }
 
-/** A Writer script's key Edit may read (`writer/scripts/…`), with the same rules as `validKey`. */
-export function writerReadable(key: unknown): key is string {
-  return typeof key === "string" && key.startsWith("writer/scripts/") && validKey(`edit/${key.slice("writer/".length)}`);
+/** A script's key Edit may read (under `SCRIPT_KEYS` `scripts/`), with the same rules as `validKey`. */
+export function scriptFileReadable(key: unknown): key is string {
+  return typeof key === "string" && key.startsWith(`${SCRIPT_KEYS}scripts/`) && validKey(`edit/${key.slice(SCRIPT_KEYS.length)}`);
 }
 
 /** A key Edit may touch: under `edit/`, no empty, `.` or `..` segments, no control characters. */
@@ -275,10 +281,10 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
   async url(body, r2, access) {
     const method = body.method === undefined ? "GET" : body.method;
     if (method !== "GET" && method !== "PUT" && method !== "HEAD") throw new BadRequest("method must be GET, PUT or HEAD.");
-    // Writer's scripts (bodies and their files) are read for the handoff, never written.
-    const key = method !== "PUT" && writerReadable(body.key) ? body.key : needKey(body.key);
-    if (!key.startsWith("writer/")) await mayTouch(access, method === "PUT" ? "write" : "read", key);
-    // A script's files, for the handoff: only a script the caller may see (writer_cloud.ts).
+    // Script mode's scripts (bodies and their files) are read here for the handoff, never written.
+    const key = method !== "PUT" && scriptFileReadable(body.key) ? body.key : needKey(body.key);
+    if (!key.startsWith(SCRIPT_KEYS)) await mayTouch(access, method === "PUT" ? "write" : "read", key);
+    // A script's files, for the handoff: only a script the caller may see (script_cloud.ts).
     else {
       const refused = await scriptKeyRefused(access.env, access.found, key, false);
       if (refused !== null) return refused;
@@ -291,7 +297,7 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     expires = Math.min(expires, maxExpires(method, key));
     // The dev relay: footage only prod's bucket has, read from there (live_footage.ts); a PUT is dev's from now on.
     if (method === "PUT") wroteHere(key);
-    else if (!key.startsWith("writer/")) {
+    else if (!key.startsWith(SCRIPT_KEYS)) {
       const live = await liveUrl(access.env, r2, key, body, access.authorization ?? "");
       if (live !== null) return live;
     }
@@ -407,7 +413,7 @@ export function needKey(key: unknown): string {
 
 /**
  * Calls an `edit:` function (or a `reviews:` one, as Edit, or one of
- * Writer's script reads) with the service token added to its args.
+ * script mode's reads) with the service token added to its args.
  */
 /**
  * Who started a project, for `edit:commitProject` (Convex keeps it on the
@@ -459,8 +465,9 @@ export const portCtx = (db: D1, origin: string, r2: R2 | null = null): PortCtx &
 async function convex(body: Record<string, unknown>, env: CloudEnv, found: Caller, origin: string): Promise<Response> {
   const kind = body.kind;
   if (typeof kind !== "string" || !CONVEX_KINDS.has(kind)) return json(400, { error: "kind must be query, mutation or action." });
+  body.path = renamedCall(body.path);
   if (typeof body.path !== "string" || !callable(body.path, kind)) {
-    return json(403, { error: "Only the edit: and reviews: functions Edit calls, and Writer's script reads, can be called." });
+    return json(403, { error: "Only the edit: and reviews: functions Edit calls, and script mode's reads, can be called." });
   }
   if (body.args !== undefined && !isObject(body.args)) return json(400, { error: "args must be an object." });
   if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
@@ -522,8 +529,8 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     let value: unknown = parsed.value ?? null;
     if (given !== null && body.path === "edit:listProjects" && Array.isArray(value)) value = value.filter((card) => mayWork(shapeOf(isObject(card) ? card.summary : null), given));
     if (given !== null && body.path === "edit:getProject" && isObject(value) && !mayWork(shapeOf(value.summary), given)) return json(403, { error: UNAVAILABLE });
-    // Writer's scripts (the handoff's reads): only those the caller may see.
-    if (WRITER_READS.has(body.path)) {
+    // Script mode's scripts (the handoff's reads): only those the caller may see.
+    if (SCRIPT_READS.has(body.path)) {
       const left = await scriptReadable(body.path, value, env, found);
       if (left instanceof Response) return left;
       value = left;
@@ -679,9 +686,9 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
     if (due.length < 50) break;
   }
   // An archived script's footage (db/ports/script-archive.ts): only what the archive queued, each a footage file under
-  // a script's own `writer/scripts/<id>/files/`, never a folder, a body or a small file.
+  // a script's own `SCRIPT_KEYS` `scripts/<id>/files/`, never a folder, a body or a small file.
   for (let page = 0; page < 4 && deleted < RUN_DELETES; page++) {
-    const due = await backend.cleanupsDue(50, "writer/scripts/");
+    const due = await backend.cleanupsDue(50, `${SCRIPT_KEYS}scripts/`);
     if (due === null || due.length === 0) break;
     for (const row of due) {
       if (deleted >= RUN_DELETES) break;
@@ -810,7 +817,7 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
 
 /**
  * The footage sweep, once a day (mamagi footage.ts, Sphe, Nov 15): what
- * Writer's live scripts keep in Edit's originals is named in their
+ * live scripts keep in Edit's originals is named in their
  * `edit-shared.json` on R2, read here and sent along, since Convex can't read
  * R2. One that can't be read stops the sweep: nothing is cleared on a guess.
  * Off until mamagi's switch is on, it only says what it would clear.
@@ -820,24 +827,24 @@ export async function sweepFootage(env: CloudEnv): Promise<unknown> {
   const backend = r2 === null ? null : await backendNow(env, fileStore(r2));
   if (!r2 || backend === null) return null;
   const scripts = await backend.scripts();
-  if (scripts === null) throw new Error("Writer's scripts couldn't be listed");
+  if (scripts === null) throw new Error("The scripts couldn't be listed");
   const wanted: { scriptId: string; key: string }[] = [];
   for (const script of scripts as { scriptId?: unknown; deletedAt?: unknown; files?: unknown }[]) {
     if (script.deletedAt !== null && script.deletedAt !== undefined) continue;
     for (const file of Array.isArray(script.files) ? (script.files as { name?: unknown; key?: unknown }[]) : []) {
-      if (file.name !== "edit-shared.json" || typeof file.key !== "string" || !writerReadable(file.key)) continue;
+      if (file.name !== "edit-shared.json" || typeof file.key !== "string" || !scriptFileReadable(file.key)) continue;
       wanted.push({ scriptId: String(script.scriptId), key: file.key });
     }
   }
   // Read `R2_AT_ONCE` at a time (Dec 6: 148 of them, one after another), kept in the scripts' order.
-  const writerShared = await atMost(R2_AT_ONCE, wanted, async ({ scriptId, key }) => ({ scriptId, text: (await (await r2Fetch(r2, "GET", key, {})).text()).slice(0, 200_000) }));
-  const answer = await backend.sweepFootage(writerShared);
+  const scriptShared = await atMost(R2_AT_ONCE, wanted, async ({ scriptId, key }) => ({ scriptId, text: (await (await r2Fetch(r2, "GET", key, {})).text()).slice(0, 200_000) }));
+  const answer = await backend.sweepFootage(scriptShared);
   if (answer === undefined) throw new Error("mamagi's footage:sweep didn't answer");
   return answer;
 }
 
 /** Where the script archive keeps, between runs, why each script it read waits (db/ports/script-archive.ts `known`). */
-const ARCHIVE_KNOWN = "writer/archive/known.json";
+const ARCHIVE_KNOWN = `${SCRIPT_KEYS}archive/known.json`;
 
 /**
  * Idle scripts' footage archived, once a day beside the footage sweep (db/ports/script-archive.ts): its report, or

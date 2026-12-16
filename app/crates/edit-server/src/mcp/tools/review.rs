@@ -6,8 +6,8 @@
 //! The audit here is edit_plan.ts's core: picture gaps, footage played past its end, the same picture shown in more
 //! than one place, clips overlapping on a track, and footage zoomed past what its source holds (sharpness.rs: a soft,
 //! upscaled re-upload by its real resolution). The Bun server's further checks (transcripts heard against the
-//! edit, captions, faces, sound-effect timing, picture scans, levels, censoring, the channels' lessons, an essay's or a
-//! Short's own) rest on modules this server doesn't have yet. The brief's skills and memories come with the channels'
+//! edit, captions, faces, sound-effect timing, picture scans, levels, censoring, the channels' lessons, a Short's
+//! own) rest on modules this server doesn't have yet. The brief's skills and memories come with the channels'
 //! teaching (agent_library.ts), and its instructions are the MCP server's own (agent.ts's are S6b's).
 
 use std::collections::{BTreeMap, HashSet};

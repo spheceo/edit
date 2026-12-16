@@ -1,11 +1,11 @@
 /**
- * Which idle Writer scripts the footage sweep archives (script-archive.ts), worked out from what the deployment holds:
+ * Which idle scripts the footage sweep archives (script-archive.ts), worked out from what the deployment holds:
  * pure, so the archive and its tests decide alike (Sphe, Dec 16: a script untouched for 15 days counts as done, and its
  * footage may go from the cloud if it can come back when someone opens it again; Edit brings it back as it opens,
  * storage.rs `bring_back`).
  *
  * A script is archived when all of these hold: not deleted; not archived already; untouched SCRIPT_IDLE_DAYS (its last
- * save, and its Done or undone mark on Home, as `holds` reads them); nobody holding its lease (`writer-<id>`); ready;
+ * save, and its Done or undone mark on Home, as `holds` reads them); nobody holding its lease (`SCRIPT_LOCK_PREFIX` + id); ready;
  * made from YouTube, Drive or a compilation (a disk's file or a commentary's can't come back); with footage in the cloud
  * to free; and every recording its preview is made from told apart from any other, so Edit fetches the same again:
  *
@@ -22,16 +22,21 @@
  *   stretch's exact cut, pieces, a download left partway).
  *
  * A reused case is a YouTube or Drive link by how it's added. What goes is only what storage.rs `is_footage` names
- * (video and sound) under the script's own `writer/scripts/<id>/files/`, and only what R2 still holds (a key a Mac's
+ * (video and sound) under the script's own `SCRIPT_KEYS` `scripts/<id>/files/`, and only what R2 still holds (a key a Mac's
  * "Go on without it" left named but the last archive deleted isn't counted): its body, transcripts,
  * `edit-shared.json` and every other small file stay. When it can't tell, it doesn't archive.
  */
 
 import { DAY, SCRIPT_IDLE_DAYS } from "./footage-plan";
+import { SCRIPT_KEYS } from "../../script_names";
 
 /** Who the archive says archived it (Edit's banner, and the relay keeping it until Edit says the footage is back). */
 export const ARCHIVED_BY = "the footage sweep";
-/** The cleanup queue's kind for a script's footage the archive let go. */
+/**
+ * The cleanup queue's kind for a script's footage the archive let go: the name it was first queued under (nightly-143),
+ * kept as it is, like the names in script_names.ts, so rows queued before the rename are still deleted (cloud.ts
+ * `emptyCleanups`). Only this relay reads it.
+ */
 export const SCRIPT_CLEANUP_KIND = "writer-footage";
 /** The kinds of script whose recordings can come back from where they came from. */
 export const ARCHIVE_KINDS = new Set(["youtube", "drive", "compilation"]);
@@ -45,7 +50,7 @@ export interface ScriptFile {
   size: number;
 }
 
-/** A Writer script as the archive sees it. */
+/** A script as the archive sees it. */
 export interface ArchiveScript {
   scriptId: string;
   title: string;
@@ -55,7 +60,7 @@ export interface ArchiveScript {
   changedAt: number;
   /** Its Done or undone mark on Home (`editLater`'s `script:<id>`), when there is one. */
   laterAt: number | null;
-  /** Its lease's end (`editLocks`' `writer-<id>`), when there is one. */
+  /** Its lease's end (`editLocks`' `SCRIPT_LOCK_PREFIX` + id), when there is one. */
   lockedUntil: number | null;
   deleted: boolean;
   archived: boolean;
@@ -83,13 +88,14 @@ export const isFootage = (name: string): boolean => {
 
 const SCRIPT_ID = /^[0-9A-Fa-f-]{1,80}$/;
 
-/** A key the archive may delete: a footage file under some script's own `writer/scripts/<id>/files/`, nothing else. */
+/** A key the archive may delete: a footage file under some script's own `SCRIPT_KEYS` `scripts/<id>/files/`, nothing else. */
 export function scriptFootageTarget(target: string, scriptId?: string): boolean {
   if (target.length > 1024 || /[\u0000-\u001f\u007f\\]/.test(target)) return false;
-  const segments = target.split("/");
+  if (!target.startsWith(SCRIPT_KEYS)) return false;
+  const segments = target.slice(SCRIPT_KEYS.length).split("/");
   if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return false;
-  const [writer, scripts, id, files, ...rest] = segments;
-  if (writer !== "writer" || scripts !== "scripts" || files !== "files" || id === undefined || !SCRIPT_ID.test(id) || rest.length === 0) return false;
+  const [scripts, id, files, ...rest] = segments;
+  if (scripts !== "scripts" || files !== "files" || id === undefined || !SCRIPT_ID.test(id) || rest.length === 0) return false;
   if (scriptId !== undefined && id !== scriptId) return false;
   return isFootage(rest[rest.length - 1]!);
 }

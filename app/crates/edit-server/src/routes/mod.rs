@@ -19,12 +19,12 @@ pub mod media;
 pub mod playback;
 pub mod projects;
 pub mod reviews;
+pub mod script;
 pub mod scripts;
 pub mod shell;
 pub mod streams;
 pub mod thumbnails;
 pub mod waits;
-pub mod writer;
 pub mod youtube;
 
 use std::sync::Arc;
@@ -58,9 +58,9 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(effects::routes())
         .merge(cloud::routes())
         .merge(hearing::routes())
-        .merge(writer::routes())
-        .merge(crate::writer_agent::routes())
-        .merge(crate::writer_handoff::routes())
+        .merge(script::routes())
+        .merge(crate::script_agent::routes())
+        .merge(crate::script_handoff::routes())
         .merge(scripts::routes())
         .merge(crate::mcp::routes())
         .merge(crate::edit_notes::routes())
@@ -76,6 +76,7 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(crate::take_voice::routes())
         .merge(crate::project_state::routes())
         .merge(crate::teaching_read::routes())
+        .merge(crate::app_icon::routes())
 }
 
 /// Runs file and CPU work off the async workers; a panic in it answers 500.

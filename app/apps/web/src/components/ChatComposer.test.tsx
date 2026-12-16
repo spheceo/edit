@@ -16,7 +16,7 @@ let saved: string[];
 /** What the chat's send answers (false: it didn't go). */
 let answer: SendResult;
 
-/** A chat that keeps its own words, as Writer's do (useChatDraft). */
+/** A chat that keeps its own words, as script mode's do (useChatDraft). */
 function Controlled({ initial }: { initial: string }) {
   const [value, setValue] = useState(initial);
   return (

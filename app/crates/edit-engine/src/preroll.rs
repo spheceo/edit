@@ -161,13 +161,13 @@ pub(crate) fn stretches(
 }
 
 /// Whether `path` is this server's loopback stream of a cloud preview (`…/api/cloud/preview?key=`, or a script's
-/// preview in the cloud, `…/api/writer/scripts/<id>/proxy`), whose bytes it keeps in blocks on disk as they're read:
+/// preview in the cloud, `…/api/script/scripts/<id>/proxy`), whose bytes it keeps in blocks on disk as they're read:
 /// what's worth reading ahead.
 pub(crate) fn through_server(path: &std::path::Path) -> bool {
     path.to_str().is_some_and(|text| {
         (text.starts_with("http://127.0.0.1:") || text.starts_with("http://localhost:"))
             && (text.contains("/api/cloud/preview?")
-                || (text.contains("/api/writer/scripts/")
+                || (text.contains("/api/script/scripts/")
                     && text
                         .split('?')
                         .next()
@@ -581,13 +581,13 @@ mod tests {
             "http://127.0.0.1:7700/api/cloud/preview?key=edit%2Fproxies%2Fa.mp4"
         )));
         assert!(through_server(Path::new(
-            "http://127.0.0.1:7700/api/writer/scripts/7d0e4c1a-2b3f-4a5e-8c9d-0f1e2d3c4b5a/proxy"
+            "http://127.0.0.1:7700/api/script/scripts/7d0e4c1a-2b3f-4a5e-8c9d-0f1e2d3c4b5a/proxy"
         )));
         assert!(!through_server(Path::new(
-            "http://127.0.0.1:7700/api/writer/scripts/7d0e4c1a/footage/yt-0.mp4"
+            "http://127.0.0.1:7700/api/script/scripts/7d0e4c1a/footage/yt-0.mp4"
         )));
         assert!(!through_server(Path::new(
-            "/Users/x/.edit/writer/scripts/a/proxy.mp4"
+            "/Users/x/.edit/script/scripts/a/proxy.mp4"
         )));
         assert!(!through_server(Path::new(
             "https://example.com/api/cloud/preview?key=a"

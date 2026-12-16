@@ -19,7 +19,7 @@
 //   at two widths against the same server. Between them it opens a script
 //   as well (Script mode plays on the editor's player):
 //   one written as an import leaves it, its preview made the same
-//   way, and through window.__editScript (writer/player.ts) asserts the
+//   way, and through window.__editScript (script/player.ts) asserts the
 //   monitor's first picture, a 3 s play across a cut, a drag that settles
 //   where it stopped, a footage moment outside the cut shown as the source,
 //   and no error.
@@ -444,7 +444,7 @@ const scriptMs = scriptCut.reduce((sum, clip) => sum + clip.endMs - clip.startMs
 
 /** A script as an import leaves one in the data folder: script.json and its 30 fps preview, 20 s long. */
 function makeScript(): boolean {
-  const dir = join(home, "writer", "scripts", SCRIPT_ID);
+  const dir = join(home, "script", "scripts", SCRIPT_ID);
   mkdirSync(dir, { recursive: true });
   const ffmpeg = process.env.EDIT_FFMPEG ?? "ffmpeg";
   const made = Bun.spawnSync([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-f", "lavfi", "-i", "sine=frequency=330", "-t", "20", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30", "-c:a", "aac", "-ac", "2", "-movflags", "+faststart", join(dir, "proxy.mp4")]);

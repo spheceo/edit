@@ -4,6 +4,7 @@ import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
 import { CLEANUP_KIND, clearedMedia, due, footageOf, identities, lastActive, plan, refetchable, registrySources, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
 import { docsOf, guard, retried, v, validate, type Doc } from "./rows";
+import { SCRIPTS_TABLE } from "../../script_names";
 
 /**
  * The footage sweep on D1 (convex/footage.ts and footageSweep.ts, Sphe, Nov
@@ -11,7 +12,7 @@ import { docsOf, guard, retried, v, validate, type Doc } from "./rows";
  * it uses deleted from R2, to be fetched again from its sources when someone
  * brings it back. Which footage is footage-plan.ts (accounts' footagePlan.ts,
  * copied as it is). The relay runs `footage:sweep` once a day (index.ts),
- * sending what Writer's live scripts hold in their `edit-shared.json`.
+ * sending what the live scripts hold in their `edit-shared.json`.
  *
  * - `footage:state`, `footage:registry` (internal queries): what the sweep
  *   reads, bodies aside.
@@ -98,7 +99,7 @@ async function gather(ctx: PortCtx): Promise<{ state: State; keys: Map<string, s
     for (const ref of identities(text)) if (!held.has(ref)) held.set(ref, who);
   };
   const scripts: State["scripts"] = [];
-  await eachPage<ScriptDoc>(ctx, "writerScripts", 4000, (page) => {
+  await eachPage<ScriptDoc>(ctx, SCRIPTS_TABLE, 4000, (page) => {
     for (const row of page) {
       if (row.deletedAt) continue;
       const mark = scriptLater.get(row.scriptId);
@@ -240,12 +241,12 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
 }
 
 /** The sweep's work (convex/footageSweep.ts `run`): every body read, the plan made, cleared when it may be; the report. */
-async function run(ctx: PortCtx, writerShared: { scriptId: string; text: string }[]): Promise<unknown> {
+async function run(ctx: PortCtx, scriptShared: { scriptId: string; text: string }[]): Promise<unknown> {
   const files = ctx.files;
   if (files === undefined) throw new Error("The footage sweep reads project bodies from R2, which this relay can't reach.");
   const { state: found, keys } = await gather(ctx);
   const shared = new Map<string, string[]>();
-  for (const { scriptId, text } of writerShared) shared.set(scriptId, [...(shared.get(scriptId) ?? []), ...identities(text)]);
+  for (const { scriptId, text } of scriptShared) shared.set(scriptId, [...(shared.get(scriptId) ?? []), ...identities(text)]);
   const scripts: SweepScript[] = found.scripts.map(({ shared: _shared, refs, ...script }) => ({ ...script, refs: new Set([...refs, ...(shared.get(script.scriptId) ?? [])]) }));
   const unseen = found.scripts.filter((script) => script.shared && !shared.has(script.scriptId));
   // Each body read and let go, `BODIES` at a time, in the projects' order.
@@ -294,7 +295,7 @@ async function run(ctx: PortCtx, writerShared: { scriptId: string; text: string 
       : { cleared: 0 };
   return {
     dryRun: !clearing,
-    ...(unseen.length > 0 ? { writerUnseen: unseen.length } : {}),
+    ...(unseen.length > 0 ? { scriptsUnseen: unseen.length } : {}),
     ...(done.why !== undefined ? { notCleared: done.why } : {}),
     projects: planned.filter((one) => one.units.length > 0).length,
     cleared: done.cleared,
@@ -309,7 +310,7 @@ async function run(ctx: PortCtx, writerShared: { scriptId: string; text: string 
   };
 }
 
-const writerSharedArg = v.array(v.object({ scriptId: v.string(), text: v.string() }));
+const scriptSharedArg = v.array(v.object({ scriptId: v.string(), text: v.string() }));
 
 export const footagePorts: [string, Port][] = [
   [
@@ -351,8 +352,8 @@ export const footagePorts: [string, Port][] = [
       kind: "action",
       internal: true,
       async run(ctx, args) {
-        validate(args, { writerShared: writerSharedArg });
-        return run(ctx, args.writerShared as { scriptId: string; text: string }[]);
+        validate(args, { scriptShared: scriptSharedArg });
+        return run(ctx, args.scriptShared as { scriptId: string; text: string }[]);
       },
     },
   ],
@@ -361,8 +362,8 @@ export const footagePorts: [string, Port][] = [
     {
       kind: "action",
       async run(ctx, args) {
-        validate(args, { writerShared: writerSharedArg });
-        return run(ctx, args.writerShared as { scriptId: string; text: string }[]);
+        validate(args, { scriptShared: scriptSharedArg });
+        return run(ctx, args.scriptShared as { scriptId: string; text: string }[]);
       },
     },
   ],

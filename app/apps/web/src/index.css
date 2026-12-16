@@ -275,8 +275,8 @@ html.viewer-full [data-viewer-full] *:not(.invisible, .invisible *) {
   45% { transform: scaleX(.42); opacity: .55; }
 }
 @keyframes edit-loader-head {
-  0%, 100% { transform: translateX(-30px); }
-  50% { transform: translateX(6px); }
+  0%, 100% { transform: translateX(-13px); }
+  50% { transform: translateX(1px); }
 }
 @media (prefers-reduced-motion: reduce) {
   .edit-loader .loader-clip, .edit-loader .loader-head { animation: none; }

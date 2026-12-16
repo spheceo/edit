@@ -47,16 +47,16 @@ fn busy(app: &App) -> Vec<String> {
             .into_iter()
             .map(|id| format!("agent:{id}")),
     );
-    // Writer scripts importing or written by Claude here: `edit jobs cancel script:<id>` stops either.
+    // scripts importing or written by Claude here: `edit jobs cancel script:<id>` stops either.
     let mut scripts: Vec<String> = app
-        .writer
+        .script
         .progress()
         .iter()
         .filter(|one| one.get("queued") != Some(&json!(true)))
         .filter_map(|one| one.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
     scripts.extend(
-        app.writer
+        app.script
             .jobs
             .running_list()
             .into_iter()
@@ -294,7 +294,7 @@ async fn jobs(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(Json(json!({ "jobs": rows })).into_response())
 }
 
-/// The Writer script a key names, when it's one this computer has: `script:<id>` (its import's row, or Claude's work
+/// The script a key names, when it's one this computer has: `script:<id>` (its import's row, or Claude's work
 /// on it) or `script-import:<id>`.
 fn script_of(app: &App, key: &str) -> Option<String> {
     let id = key
@@ -304,14 +304,14 @@ fn script_of(app: &App, key: &str) -> Option<String> {
     if id.contains(':') {
         return None;
     }
-    let data = crate::writer::data_of(app);
-    crate::writer::store::script_dir(&data, id)
+    let data = crate::script::data_of(app);
+    crate::script::store::script_dir(&data, id)
         .ok()
         .filter(|dir| dir.join("script.json").is_file())
         .map(|_| id.to_owned())
 }
 
-/// Stops the work `key` names and crosses its row off (host.ts `POST /api/host/jobs/cancel`). A Writer script's
+/// Stops the work `key` names and crosses its row off (host.ts `POST /api/host/jobs/cancel`). A script's
 /// import (running or in line) and Claude's work on it end at once and the script is marked stopped, so it neither
 /// finishes into a build nor comes back after a restart (#202); an export, an agent's turn (`turn:` or `agent:<project>`)
 /// and a share stop as their own Stop stops them; work listed beside the table is stopped by what lists it.
@@ -325,8 +325,8 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> ApiResult<
         let worker = Arc::clone(&app);
         let (asked, script) = (key.clone(), id.clone());
         let stopped = blocking(move || {
-            let data = crate::writer::data_of(&worker);
-            crate::writer::imports::stop(&worker, &data, &script, "cancelled from the edit command")
+            let data = crate::script::data_of(&worker);
+            crate::script::imports::stop(&worker, &data, &script, "cancelled from the edit command")
         })
         .await??;
         let ran = stopped.get("import") == Some(&json!(true))

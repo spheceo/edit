@@ -76,7 +76,7 @@ pub fn link_of(raw: &str) -> Result<Link, String> {
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return Err("Give an http or https link.".to_owned());
     }
-    if let Some(id) = crate::writer::sources::video_id(url) {
+    if let Some(id) = crate::script::sources::video_id(url) {
         return Ok(Link::YouTube {
             url: format!("https://www.youtube.com/watch?v={id}"),
             id,
@@ -195,16 +195,16 @@ pub async fn fetch(
         }
         Link::Page { url } => {
             // A post (a reel, an X video) where refetch.rs keeps one, so it can be fetched again by itself.
-            let origin = crate::writer::preview::post_file(url);
-            let (dir, file) = match origin.as_deref().and_then(crate::writer::preview::post_url) {
+            let origin = crate::script::preview::post_file(url);
+            let (dir, file) = match origin.as_deref().and_then(crate::script::preview::post_url) {
                 Some(post) => (root.join("posts").join(short_hash(&post)), "post.mp4"),
                 None => (root.join("links").join(short_hash(url)), "video.mp4"),
             };
             let dest = dir.join(file);
             let work = Box::pin(async move {
                 let (title, got) = tokio::join!(
-                    crate::writer::sources::title(app, url),
-                    crate::writer::sources::fetch_with_ytdlp(
+                    crate::script::sources::title(app, url),
+                    crate::script::sources::fetch_with_ytdlp(
                         app,
                         url,
                         &dest,
@@ -305,7 +305,7 @@ async fn youtube_whole(
     routes.push(None);
     let mut last = "YouTube didn't answer".to_owned();
     for proxy in routes {
-        let got = crate::writer::sources::fetch_through(
+        let got = crate::script::sources::fetch_through(
             app,
             url,
             dest,

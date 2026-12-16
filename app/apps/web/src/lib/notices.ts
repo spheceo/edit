@@ -8,6 +8,7 @@
 // click there opens the page through `edit:open`. Settings → Notifications
 // turns them back on after a "Don't Allow" (`permission`, `turnOn`, `sendTest`).
 
+import { iconUrl, useAppIcon } from "./appIcon";
 import { navigate, onPath } from "./route";
 import { sendEvent, useEditor } from "./store";
 
@@ -132,7 +133,7 @@ async function show(how: unknown, notice: Notice): Promise<boolean> {
   if (how !== "system" || !mayShow()) return false;
   // Each its own tag: one tagged as another still in the list replaces it without a sound or a banner, so a project's
   // second "Changes are done", or a second test, seemed never to come (Nov 16).
-  const options = { body: notice.body, tag: `${notice.key}:${Date.now()}`, icon: "/apple-touch-icon.png" };
+  const options = { body: notice.body, tag: `${notice.key}:${Date.now()}`, icon: iconUrl(useAppIcon.getState().style, "180") };
   // From the service worker where there is one: a phone's browser shows none from a page, and its click finds the tab.
   const registration = await noticesWorker().catch(() => null);
   if (registration !== null) {

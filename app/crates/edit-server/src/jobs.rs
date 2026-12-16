@@ -14,7 +14,7 @@
 //! rows that are due are started again (`wake`); a wait due sooner than that gets a timer of its own (`wake_at`).
 //! Work an admin held back (`held-work.json`) isn't started again until it's let go; a restart Edit made on
 //! purpose (`restart.json`) doesn't count against the work it cut. What ends a row is told to those listening
-//! (`on_ended`: the Writer's, Slice 7) and, for the kinds people wait on, to the feed (`on_notice`, events.rs).
+//! (`on_ended`: script mode's, Slice 7) and, for the kinds people wait on, to the feed (`on_notice`, events.rs).
 //!
 //! The file stays an array of plain objects, readable by hand, and is the same file the Bun server keeps: fields
 //! this server doesn't know are kept as they were read, and a row it can't read at all is written back untouched.

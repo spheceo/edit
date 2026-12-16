@@ -106,7 +106,7 @@ fn place_of(base: &str) -> Option<Place> {
         return cloud_media::youtube_id_ok(id).then(|| Place::YouTube(id.to_owned()));
     }
     if base.starts_with("post:") {
-        return crate::writer::preview::post_url(base).map(Place::Post);
+        return crate::script::preview::post_url(base).map(Place::Post);
     }
     None
 }
@@ -138,10 +138,10 @@ pub fn of_link(url: &str) -> Option<String> {
     if let Some(id) = crate::drive_import::file_id(url) {
         return cloud_media::drive_id_ok(&id).then(|| format!("drive:{id}"));
     }
-    if let Some(id) = crate::writer::sources::video_id(url) {
+    if let Some(id) = crate::script::sources::video_id(url) {
         return Some(format!("youtube:{id}"));
     }
-    crate::writer::preview::post_file(url)
+    crate::script::preview::post_file(url)
 }
 
 /// Where a medium is fetched again from: a link given for it, its `origin`, else a cloud source that names its place
@@ -224,12 +224,12 @@ async fn fetch_from(
                 .join(video)
                 .join(format!("{video}.mp4"));
             let url = format!("https://www.youtube.com/watch?v={video}");
-            crate::writer::sources::fetch_video(app, &url, &dest, beat, Some(stop)).await?;
+            crate::script::sources::fetch_video(app, &url, &dest, beat, Some(stop)).await?;
             Ok(dest)
         }
         Place::Post(url) => {
             let dest = root.join("posts").join(short_hash(url)).join("post.mp4");
-            crate::writer::sources::fetch_with_ytdlp(app, url, &dest, beat, Some(stop)).await?;
+            crate::script::sources::fetch_with_ytdlp(app, url, &dest, beat, Some(stop)).await?;
             Ok(dest)
         }
     }

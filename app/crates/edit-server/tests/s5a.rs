@@ -25,7 +25,9 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use common::{bare, Client, Home, HOST};
 use edit_core::{Clip, Media, Project, Track};
+use edit_server::cloud::SCRIPT_KEYS;
 use edit_server::cloud_blocks::Priority;
+use edit_server::script::locks::LOCK_PREFIX;
 use edit_server::{archive, cloud_media, cloud_projects, refetch, research_cloud};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -471,7 +473,7 @@ async fn mock() -> (String, Shared) {
     let router = Router::new()
         .route("/v1/cloud/r2/{*route}", post(r2))
         .route("/v1/cloud/convex", post(convex))
-        .route("/v1/cloud/writer/convex", post(convex))
+        .route("/v1/cloud/scripts/convex", post(convex))
         .route("/r2/{*key}", put(object_put).get(object_get))
         .route("/part/{id}/{n}", put(part_put))
         .route("/upload", post(storage_post))
@@ -2018,7 +2020,7 @@ async fn a_drive_cases_recordings_come_back_from_drive() {
     // A Drive case of four recordings, their files gone from this Mac and from the cloud: the second changed on Drive
     // since (another size than its import listed); the third and fourth were listed with no size, the third's hash
     // known from Edit's originals, nothing known of the fourth.
-    let data = edit_server::writer::data_of(&app);
+    let data = edit_server::script::data_of(&app);
     let id = "0123abcd-0000-4000-8000-00000000d5ab";
     let dir = data.join("scripts").join(id);
     std::fs::create_dir_all(dir.join("drive")).unwrap();
@@ -2059,7 +2061,7 @@ async fn a_drive_cases_recordings_come_back_from_drive() {
     .unwrap();
     std::fs::write(dir.join("proxy.mp4"), b"preview").unwrap();
 
-    let missing = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
+    let missing = edit_server::script::storage::bring_back(&app, &data, id, None, false)
         .await
         .unwrap();
     // The first is back, byte for byte, and the third by its hash; the second isn't put in its place, and the fourth
@@ -2272,7 +2274,7 @@ fn archived_compilation(
     on_drive: &std::path::Path,
     drive_ms: f64,
 ) -> PathBuf {
-    let data = edit_server::writer::data_of(app);
+    let data = edit_server::script::data_of(app);
     let dir = data.join("scripts").join(id);
     std::fs::create_dir_all(dir.join("compilation")).unwrap();
     let length =
@@ -2314,7 +2316,7 @@ fn archived_compilation(
     std::fs::write(
         data.join("cloud").join("ledger.json"),
         serde_json::to_vec(&json!({ "scripts": { id: { "rev": 1, "body": "b", "files": {
-            "proxy.mp4": { "key": format!("writer/scripts/{id}/files/u-1/proxy.mp4"), "size": 1, "mtime": 1 },
+            "proxy.mp4": { "key": format!("{SCRIPT_KEYS}scripts/{id}/files/u-1/proxy.mp4"), "size": 1, "mtime": 1 },
         } } } }))
         .unwrap(),
     )
@@ -2344,13 +2346,13 @@ async fn a_compilations_preview_is_made_again_from_youtube_and_drive() {
     let one = video(made.path(), "one.mp4", 2, 30);
     let two = video(made.path(), "two.mp4", 3, 30);
     let longer = video(made.path(), "longer.mp4", 5, 30);
-    let data = edit_server::writer::data_of(&app);
+    let data = edit_server::script::data_of(&app);
     let two_ms = edit_engine::media::probe(&two).unwrap().duration * 1000.0;
 
     // Drive's file at the link isn't the one the words were heard on now: nothing is put in place.
     let id = "0123abcd-0000-4000-8000-00000000c0a1";
     let dir = archived_compilation(&app, &world, id, &one, &longer, two_ms);
-    let refused = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
+    let refused = edit_server::script::storage::bring_back(&app, &data, id, None, false)
         .await
         .unwrap_err();
     assert!(refused.contains("Two came back"), "{refused}");
@@ -2362,7 +2364,7 @@ async fn a_compilations_preview_is_made_again_from_youtube_and_drive() {
         ("two.mp4".into(), std::fs::read(&two).unwrap()),
     );
     let _ = std::fs::remove_dir_all(dir.join(".again"));
-    let missing = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
+    let missing = edit_server::script::storage::bring_back(&app, &data, id, None, false)
         .await
         .unwrap();
     assert!(missing.is_empty(), "{missing:?}");
@@ -2395,7 +2397,7 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
     let dir = archived_compilation(&app, &world, id, &one, &two, two_ms);
     // Another, held by a teammate (the ledger and archive name only one script at a time: both written again).
     let theirs = archived_compilation(&app, &world, held, &one, &two, two_ms);
-    let data = edit_server::writer::data_of(&app);
+    let data = edit_server::script::data_of(&app);
     for (name, file) in [("ledger.json", "scripts"), ("archive.json", "")] {
         let path = data.join("cloud").join(name);
         let mut all: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -2404,7 +2406,7 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
                 json!({ "archived": { "at": 5.0, "by": "the footage sweep", "freedBytes": 1 }, "restore": null })
             } else {
                 json!({ "rev": 1, "body": "b", "files": {
-                    "proxy.mp4": { "key": format!("writer/scripts/{id}/files/u-1/proxy.mp4"), "size": 1, "mtime": 1 },
+                    "proxy.mp4": { "key": format!("{SCRIPT_KEYS}scripts/{id}/files/u-1/proxy.mp4"), "size": 1, "mtime": 1 },
                 } })
             }
         };
@@ -2424,12 +2426,12 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
     )
     .unwrap();
     let shown = client
-        .get(&format!("/api/writer/scripts/{id}"))
+        .get(&format!("/api/script/scripts/{id}"))
         .await
         .json();
     assert_eq!(shown["archive"]["restoring"], json!(false), "{shown}");
     world.lock().unwrap().locks.insert(
-        format!("writer-{held}"),
+        format!("{LOCK_PREFIX}{held}"),
         Lock {
             holder: "a teammate's Mac".into(),
             token: "theirs".into(),
@@ -2443,13 +2445,13 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
     loop {
         for one in [id, held] {
             assert!(client
-                .post(&format!("/api/writer/scripts/{one}/open"), json!({}))
+                .post(&format!("/api/script/scripts/{one}/open"), json!({}))
                 .await
                 .status
                 .is_success());
         }
         let told = world.lock().unwrap().calls.iter().any(|(path, args)| {
-            path == "writer:clearRestore"
+            path == "scripts:clearRestore"
                 && args["scriptId"] == json!(id)
                 && args["back"] == json!(true)
         });
@@ -2459,7 +2461,7 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
         assert!(
             began.elapsed() < PATIENCE * 2,
             "never came back: {:?}, {}, {:?}, {:?}",
-            app.writer.locks.state(id),
+            app.script.locks.state(id),
             std::fs::read_to_string(data.join("cloud").join("archive-local.json"))
                 .unwrap_or_default(),
             world
@@ -2484,8 +2486,8 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
         .unwrap()
         .calls
         .iter()
-        .any(|(path, args)| path == "writer:clearRestore" && args["scriptId"] == json!(held)));
-    let script = client.get(&format!("/api/writer/scripts/{id}")).await;
+        .any(|(path, args)| path == "scripts:clearRestore" && args["scriptId"] == json!(held)));
+    let script = client.get(&format!("/api/script/scripts/{id}")).await;
     assert!(script.json()["archive"].is_null(), "{}", script.json());
 }
 
@@ -2503,7 +2505,7 @@ async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_come
     let made = tempfile::tempdir().unwrap();
     let one = video(made.path(), "one.mp4", 2, 30);
     let one_ms = edit_engine::media::probe(&one).unwrap().duration * 1000.0;
-    let data = edit_server::writer::data_of(&app);
+    let data = edit_server::script::data_of(&app);
     let (id, left) = (
         "0123abcd-0000-4000-8000-00000000c0b1",
         "0123abcd-0000-4000-8000-00000000c0b2",
@@ -2542,7 +2544,7 @@ async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_come
         std::fs::copy(&one, dir.join("compilation").join("00.mp4")).unwrap();
         std::fs::copy(&one, dir.join("proxy.mp4")).unwrap();
         std::fs::write(dir.join("compilation").join("01.mp4"), b"only here").unwrap();
-        let key = |name: &str| format!("writer/scripts/{script}/files/u-1/{name}");
+        let key = |name: &str| format!("{SCRIPT_KEYS}scripts/{script}/files/u-1/{name}");
         ledger["scripts"][script] = json!({ "rev": 1, "body": "b", "files": {
             "proxy.mp4": { "key": key("proxy.mp4"), "size": 1, "mtime": 1 },
             "compilation/00.mp4": { "key": key("compilation/00.mp4"), "size": 1, "mtime": 1 },
@@ -2562,7 +2564,7 @@ async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_come
     .unwrap();
 
     // The archive heard: what the sweep took from the cloud goes here too; what only this Mac had stays.
-    edit_server::writer::archive::react(&app, &data);
+    edit_server::script::archive::react(&app, &data);
     let dir = data.join("scripts").join(id);
     assert!(!dir.join("proxy.mp4").exists());
     assert!(!dir.join("compilation").join("00.mp4").exists());
@@ -2572,7 +2574,7 @@ async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_come
     );
 
     // The one video comes back from its link, and the preview is made from it.
-    let missing = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
+    let missing = edit_server::script::storage::bring_back(&app, &data, id, None, false)
         .await
         .unwrap();
     assert!(missing.is_empty(), "{missing:?}");
@@ -2591,20 +2593,20 @@ async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_come
     // next push names it no more.
     let answer = client
         .post(
-            &format!("/api/writer/scripts/{left}/restore"),
+            &format!("/api/script/scripts/{left}/restore"),
             json!({ "leave": true }),
         )
         .await;
     assert!(answer.status.is_success(), "{}", answer.text());
-    let gone = edit_server::writer::archive::gone(&data, left);
+    let gone = edit_server::script::archive::gone(&data, left);
     assert_eq!(
         gone.get("proxy.mp4").map(String::as_str),
-        Some(format!("writer/scripts/{left}/files/u-1/proxy.mp4").as_str())
+        Some(format!("{SCRIPT_KEYS}scripts/{left}/files/u-1/proxy.mp4").as_str())
     );
     assert!(gone.contains_key("compilation/00.mp4"));
     until("the cloud told it's back", || {
         world.lock().unwrap().calls.iter().any(|(path, args)| {
-            path == "writer:clearRestore"
+            path == "scripts:clearRestore"
                 && args["scriptId"] == json!(left)
                 && args["back"] == json!(true)
         })

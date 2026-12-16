@@ -47,12 +47,12 @@ for r in orphan_rows:
         if i.startswith('project/'):
             dead[i[8:]] += r['size']
 print('  of deleted projects:', {k: round(v / GB, 1) for k, v in dead.most_common(12)})
-# Writer-only footage (no Edit project but a live script)
+# Footage only scripts hold (no Edit project but a live script)
 wr = collections.Counter()
 for r in edit:
-    if not r['projs'] and r['others'] and all(o.startswith('writer') for o in r['others']):
+    if not r['projs'] and r['others'] and all(o.startswith('script') for o in r['others']):
         wr[r['kind']] += r['size']
-print('  held only by live Writer scripts (not orphans):', {k: round(v / GB, 1) for k, v in wr.items()}, round(sum(wr.values()) / GB, 1))
+print('  held only by live scripts (not orphans):', {k: round(v / GB, 1) for k, v in wr.items()}, round(sum(wr.values()) / GB, 1))
 
 # Finished --------------------------------------------------------------------
 done = {l['key'][5:]: l['at'] for l in later if l['key'].startswith('edit:') and l.get('done')}

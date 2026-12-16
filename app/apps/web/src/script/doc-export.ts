@@ -3,16 +3,14 @@ import type { DocContent } from "./docx";
 import { noteRange } from "./notes";
 import type { Clip, Script, Word } from "./types";
 
-/** The name on the notes Writer writes on a Doc, as Repack signs its own. */
+/** The name on the notes script mode writes on a Doc, as Repack signs its own. */
 export const COMMENT_AUTHOR = "GeniusScriptwriter10";
 export const BLUR_NOTE = "Note to editor: Blur this";
-/** The commentary channel marks words for a bleep or blur with a plain "Censor". */
-export const CENSOR_NOTE = "Censor";
 /** What a reused case's transition prints when nothing is written on it, for its link's comment to sit on. */
 export const REUSE_MARK = "REUSE";
 
 /** Writes a Doc's text while keeping its styles and comments in Docs' indexes. */
-function writer() {
+function docText() {
   const content: DocContent = { text: "", styles: [], notes: [] };
   const at = () => content.text.length + 1;
   const append = (value: string, style?: Omit<DocContent["styles"][number], "start" | "end">) => {
@@ -33,14 +31,11 @@ const SENSITIVE =
 const HUNGER = /\b(?:starv(?:e|es|ed|ing|ation)|malnourish(?:ed|ment)?|malnutrition)\b/gi;
 const CHILD = /\b(?:child(?:ren)?|kids?|boys?|girls?|sons?|daughters?|bab(?:y|ies)|infants?|toddlers?|minors?|teen(?:ager)?s?)\b/i;
 const AGE = /\b(\d{1,2})[- ]years?[- ]old\b/gi;
-/** What the commentary scripts also censor: death, slurs and the rest the old scripts flag. */
-const CENSORED = /\b(?:death|deaths|dead|die|dies|died|dying|grooming|groom(?:ed|er|ers)?|masturbat\w*|drugs?|meth|weed|cocaine|overdos\w*|shoot(?:ing|ings)?|guns?)\b/gi;
 
 /** The words of a narration to blur, as [start, end) offsets into it. */
-export function blurSpans(narration: string, extra = false): [number, number][] {
+export function blurSpans(narration: string): [number, number][] {
   const found: [number, number][] = [];
   for (const match of narration.matchAll(SENSITIVE)) found.push([match.index, match.index + match[0].length]);
-  if (extra) for (const match of narration.matchAll(CENSORED)) found.push([match.index, match.index + match[0].length]);
   // One sentence at a time: a child elsewhere in the paragraph does not count.
   for (const sentence of narration.matchAll(/[^.!?…]+[.!?…]*/g)) {
     const text = sentence[0];
@@ -154,7 +149,7 @@ export function caseStarts(script: Pick<Script, "clips" | "compilation" | "title
  * for text that has no links.
  */
 export function footageContent(script: Script, copy = false): DocContent {
-  const { content, at: here, append, note } = writer();
+  const { content, at: here, append, note } = docText();
   append(`${heading(script)}\n`, { title: true });
   const assets = assetLinks(script);
   if (assets.length) {

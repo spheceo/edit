@@ -10,7 +10,9 @@
 //!
 //! On Linux the desktop entry (`~/.local/share/applications/edit.desktop`, its icon beside) opens `edit app`, whose
 //! window is Chrome's app window onto edit.localhost (Chrome names an app window's Wayland app ID by its host, so the
-//! entry's StartupWMClass claims Edit's window and not other 127.0.0.1 pages).
+//! entry's StartupWMClass claims Edit's window and not other 127.0.0.1 pages). Its icon is the style picked in
+//! Settings (app_icon.rs), named by its style (`~/.local/share/icons/edit-<style>.png`) so a desktop showing the
+//! entry sees a new file when it's changed, not the same name with other pixels it may have kept.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,16 +22,28 @@ use crate::{config, diag};
 const MARK: &str = "# Edit's command (edit) on PATH";
 /// Chrome's Wayland app ID for Edit's app window onto edit.localhost (its Default profile).
 pub const WINDOW_APP_ID: &str = "chrome-edit.localhost__-Default";
-static ICON: &[u8] = include_bytes!("../../../assets/brand/edit-icon-1024.png");
+/// Each style's desktop icon (scripts/icons.ts), in app_icon.rs `STYLES`' order.
+static ICONS: [&[u8]; 4] = [
+    include_bytes!("../../../assets/brand/linux/default.png"),
+    include_bytes!("../../../assets/brand/linux/dark.png"),
+    include_bytes!("../../../assets/brand/linux/light.png"),
+    include_bytes!("../../../assets/brand/linux/colour-light.png"),
+];
+
+/// Whether this server keeps Edit on PATH and in the desktop's apps: a release's, on its own data (not a trial's).
+fn keeps() -> bool {
+    crate::update::release_build() && std::env::var("EDIT_TRIALS").as_deref() != Ok("1")
+}
 
 /// A release's server, on its own data (not a trial server's), keeps `edit` on PATH and in the desktop's apps.
-pub fn start() {
-    if !crate::update::release_build() || std::env::var("EDIT_TRIALS").as_deref() == Ok("1") {
+pub fn start(home: &Path) {
+    if !keeps() {
         return;
     }
-    tokio::spawn(async {
+    let home = home.to_path_buf();
+    tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let kept = tokio::task::spawn_blocking(keep).await;
+        let kept = tokio::task::spawn_blocking(move || keep(&home)).await;
         match kept {
             Ok(Ok(Some(did))) => diag::info("edit", &format!("the edit command: {did}")),
             Ok(Ok(None)) => {}
@@ -45,11 +59,27 @@ pub fn start() {
     });
 }
 
-/// Both, now: what changed, or None when it was all so already.
-pub fn keep() -> Result<Option<String>, String> {
+/// The icon picked in Settings into the desktop's apps now (Linux; nothing elsewhere or in a source build).
+pub fn show_icon(style: &'static str) {
+    if !cfg!(target_os = "linux") || !keeps() {
+        return;
+    }
+    let Some(program) = command() else { return };
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = keep_launcher(&program, style) {
+            diag::warn(
+                "app",
+                &format!("Edit's icon in the desktop's apps: {error}"),
+            );
+        }
+    });
+}
+
+/// Both, now, with `home`'s icon: what changed, or None when it was all so already.
+pub fn keep(home: &Path) -> Result<Option<String>, String> {
     let program = command().ok_or("this Edit has no edit command beside it")?;
     if cfg!(target_os = "linux") {
-        if let Err(error) = keep_launcher(&program) {
+        if let Err(error) = keep_launcher(&program, crate::app_icon::read(home)) {
             diag::warn(
                 "app",
                 &format!("adding Edit to the desktop's apps: {error}"),
@@ -249,18 +279,40 @@ fn writable(dir: &Path) -> bool {
     }
 }
 
-/// Puts Edit in this Linux desktop's apps (its entry and icon), opening `program app`; written only when changed.
-pub fn keep_launcher(program: &Path) -> Result<(), String> {
+/// Puts Edit in this Linux desktop's apps (its entry and `style`'s icon), opening `program app`; written only when
+/// changed, the other styles' icons (and the one before styles, `edit.png`) taken away once the entry has moved on.
+pub fn keep_launcher(program: &Path, style: &str) -> Result<(), String> {
     let data = match std::env::var_os("XDG_DATA_HOME") {
         Some(given) if !given.is_empty() => PathBuf::from(given),
         _ => crate::files::user_home().join(".local").join("share"),
     };
-    let icon = data.join("icons").join("edit.png");
-    keep_file(&icon, ICON)?;
+    keep_launcher_in(&data, program, style)
+}
+
+/// `style` and its desktop icon (Default's for one that isn't a style).
+fn icon_of(style: &str) -> (&'static str, &'static [u8]) {
+    let mut all = crate::app_icon::STYLES.into_iter().zip(ICONS);
+    let default = all
+        .clone()
+        .next()
+        .unwrap_or((crate::app_icon::DEFAULT, &[]));
+    all.find(|(one, _)| *one == style).unwrap_or(default)
+}
+
+fn keep_launcher_in(data: &Path, program: &Path, style: &str) -> Result<(), String> {
+    let (style, bytes) = icon_of(style);
+    let icons = data.join("icons");
+    let icon = icons.join(format!("edit-{style}.png"));
+    keep_file(&icon, bytes)?;
     keep_file(
         &data.join("applications").join("edit.desktop"),
         entry_text(program, &icon).as_bytes(),
-    )
+    )?;
+    for other in crate::app_icon::STYLES.iter().filter(|one| **one != style) {
+        let _ = std::fs::remove_file(icons.join(format!("edit-{other}.png")));
+    }
+    let _ = std::fs::remove_file(icons.join("edit.png"));
+    Ok(())
 }
 
 /// The desktop entry for `program`, opening Edit's window.
@@ -376,6 +428,30 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             format!("alias x=y\n{line}alias z=w\n")
         );
+    }
+
+    #[test]
+    fn the_entry_shows_the_icon_picked_and_only_it() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path();
+        let program = Path::new("/usr/bin/edit");
+        std::fs::create_dir_all(data.join("icons")).unwrap();
+        std::fs::write(data.join("icons/edit.png"), "before styles").unwrap();
+        keep_launcher_in(data, program, "default").unwrap();
+        let entry = || std::fs::read_to_string(data.join("applications/edit.desktop")).unwrap();
+        assert!(entry().contains("/icons/edit-default.png\n"), "{}", entry());
+        assert!(!data.join("icons/edit.png").exists());
+        keep_launcher_in(data, program, "colour-light").unwrap();
+        assert!(
+            entry().contains("/icons/edit-colour-light.png\n"),
+            "{}",
+            entry()
+        );
+        assert_eq!(
+            std::fs::read(data.join("icons/edit-colour-light.png")).unwrap(),
+            icon_of("colour-light").1
+        );
+        assert!(!data.join("icons/edit-default.png").exists());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// Bun's string matchers, which Writer's tests were written with, for vitest.
+// Bun's string matchers, which script mode's tests were written with, for vitest.
 import { expect } from "vitest";
 
 expect.extend({

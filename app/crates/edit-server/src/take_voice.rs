@@ -10,7 +10,7 @@
 //! projects (voice.rs, `<home>/voice`), whose every take kept its voice: the same file there gives its record, saved
 //! as Edit's own background work (a read never takes a cloud project's lock; refused, it's kept for the next read). A
 //! recording of the team's (not one of Edit's takes) is a "recording". The takes' voices aren't written back into a
-//! Writer script's cut-ins here: the media keeps the record.
+//! script's cut-ins here: the media keeps the record.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};

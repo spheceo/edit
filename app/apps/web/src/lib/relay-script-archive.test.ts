@@ -11,15 +11,16 @@ import { local } from "../../../relay/src/db/local";
 import type { FileStore, PortCtx } from "../../../relay/src/db/port-kit";
 import { answerOf } from "../../../relay/src/db/ports";
 import { archiveScripts } from "../../../relay/src/db/ports/script-archive";
-import { ARCHIVED_BY, footageOf, scriptFootageTarget, whyNotBack, whyNotYet, type ArchiveScript } from "../../../relay/src/db/ports/script-archive-plan";
+import { ARCHIVED_BY, footageOf, SCRIPT_CLEANUP_KIND, scriptFootageTarget, whyNotBack, whyNotYet, type ArchiveScript } from "../../../relay/src/db/ports/script-archive-plan";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
+import { SCRIPT_KEYS, SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../../relay/src/script_names";
 
 const NOW = 1_800_000_000_000;
 const DAY = 86_400_000;
 const YT = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 const DRIVE = "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view";
 
-const key = (id: string, name: string) => `writer/scripts/${id}/files/u-1/${name}`;
+const key = (id: string, name: string) => `${SCRIPT_KEYS}scripts/${id}/files/u-1/${name}`;
 
 const script = (over: Partial<ArchiveScript> = {}): ArchiveScript => ({
   scriptId: "abc1",
@@ -68,16 +69,16 @@ describe("which scripts the archive takes (Dec 16: untouched 15 days, nobody on 
       { name: "transcript.json", key: key("abc1", "transcript.json"), size: 1 },
       { name: "edit-shared.json", key: key("abc1", "edit-shared.json"), size: 1 },
       { name: "other.mp4", key: key("abc2", "other.mp4"), size: 1 },
-      { name: "body.mp4", key: "writer/scripts/abc1/body.mp4", size: 1 },
+      { name: "body.mp4", key: `${SCRIPT_KEYS}scripts/abc1/body.mp4`, size: 1 },
     ];
     expect(footageOf({ scriptId: "abc1", files }).map((file) => file.name)).toEqual(["proxy.mp4", "pieces/00.mp4", "exact/stretch.m4a"]);
-    expect(scriptFootageTarget("writer/scripts/abc1/files/u-1/proxy.mp4")).toBe(true);
-    expect(scriptFootageTarget("writer/scripts/abc1/files/u-1/transcript.json")).toBe(false);
-    expect(scriptFootageTarget("writer/scripts/abc1/files/../../x/proxy.mp4")).toBe(false);
-    expect(scriptFootageTarget("writer/scripts/abc1/files/")).toBe(false);
-    expect(scriptFootageTarget("writer/scripts/abc1/proxy.mp4")).toBe(false);
+    expect(scriptFootageTarget(`${SCRIPT_KEYS}scripts/abc1/files/u-1/proxy.mp4`)).toBe(true);
+    expect(scriptFootageTarget(`${SCRIPT_KEYS}scripts/abc1/files/u-1/transcript.json`)).toBe(false);
+    expect(scriptFootageTarget(`${SCRIPT_KEYS}scripts/abc1/files/../../x/proxy.mp4`)).toBe(false);
+    expect(scriptFootageTarget(`${SCRIPT_KEYS}scripts/abc1/files/`)).toBe(false);
+    expect(scriptFootageTarget(`${SCRIPT_KEYS}scripts/abc1/proxy.mp4`)).toBe(false);
     expect(scriptFootageTarget("edit/originals/sha256/x/proxy.mp4")).toBe(false);
-    expect(scriptFootageTarget("writer/scripts/abc1/files/u-1/proxy.mp4", "abc2")).toBe(false);
+    expect(scriptFootageTarget(`${SCRIPT_KEYS}scripts/abc1/files/u-1/proxy.mp4`, "abc2")).toBe(false);
   });
 
   it("archives only what it can tell will come back the same", () => {
@@ -150,11 +151,11 @@ describe("footage:archiveScripts on D1", () => {
         files.push({ name, key: key(scriptId, name), size: text.length });
         texts.set(key(scriptId, name), text);
       }
-      await put(d1.db, "writerScripts", {
+      await put(d1.db, SCRIPTS_TABLE, {
         scriptId,
         title: `Script ${scriptId}`,
         rev: 4,
-        bodyKey: `writer/scripts/${scriptId}/body-4.json`,
+        bodyKey: `${SCRIPT_KEYS}scripts/${scriptId}/body-4.json`,
         bodySize: 100,
         files,
         summary: { sourceKind: kind, status: "ready", durationMs: 60_000 },
@@ -177,7 +178,7 @@ describe("footage:archiveScripts on D1", () => {
     };
     const ctx: PortCtx = { db: d1.db, now: () => NOW, random: (n) => crypto.getRandomValues(new Uint8Array(n)), origin: "https://relay.test", files };
     const row = async (scriptId: string) =>
-      d1.db.prepare('SELECT "rev", "updatedAt", "changedAt", "archived" FROM "writerScripts" WHERE "scriptId" = ?').bind(scriptId).first<{ rev: number; updatedAt: number; changedAt: number; archived: string | null }>();
+      d1.db.prepare(`SELECT "rev", "updatedAt", "changedAt", "archived" FROM "${SCRIPTS_TABLE}" WHERE "scriptId" = ?`).bind(scriptId).first<{ rev: number; updatedAt: number; changedAt: number; archived: string | null }>();
     const queued = async () => (await d1.db.prepare('SELECT "kind", "target" FROM "cleanup" ORDER BY "target"').all<{ kind: string; target: string }>()).results;
     return { d1, put, putScript, ctx, row, queued, texts, gone, read };
   }
@@ -194,7 +195,7 @@ describe("footage:archiveScripts on D1", () => {
       await putScript("aa04", "compilation", { "compilation/videos.json": videos }, { updatedAt: NOW - 3 * DAY });
       await putScript("aa05", "file", {});
       await putScript("aa06", "compilation", { "compilation/videos.json": videos });
-      await put(d1.db, "editLocks", { projectId: "writer-aa06", holder: "Mac", token: "t", until: NOW + 60_000 });
+      await put(d1.db, "editLocks", { projectId: `${SCRIPT_LOCK_PREFIX}aa06`, holder: "Mac", token: "t", until: NOW + 60_000 });
       await putScript("aa07", "youtube", { "edit-shared.json": shared });
       await put(d1.db, "editLater", { key: "script:aa07", done: true, at: NOW - 2 * DAY, by: { sub: "s", name: "Sphe" } });
 
@@ -221,8 +222,8 @@ describe("footage:archiveScripts on D1", () => {
       // Its rev and last save are as they were, so no Mac's next save conflicts; `changedAt` moved, so every Mac hears it.
       expect([archived!.rev, archived!.updatedAt, archived!.changedAt]).toEqual([4, NOW - 20 * DAY, NOW]);
       expect(await queued()).toEqual([
-        { kind: "writer-footage", target: key("aa01", "proxy.mp4") },
-        { kind: "writer-footage", target: key("aa02", "proxy.mp4") },
+        { kind: SCRIPT_CLEANUP_KIND, target: key("aa01", "proxy.mp4") },
+        { kind: SCRIPT_CLEANUP_KIND, target: key("aa02", "proxy.mp4") },
       ]);
       // A second run finds nothing more to take.
       expect(await archiveScripts(ctx, true)).toMatchObject({ archived: 0 });
@@ -259,7 +260,7 @@ describe("footage:archiveScripts on D1", () => {
       expect(read.length).toBe(reads);
       expect(second).toMatchObject({ archived: 0, notReadAgain: 2, waiting: first.waiting });
       // Once it changes (its push landed, or a save), it's read again.
-      await d1.db.prepare('UPDATE "writerScripts" SET "changedAt" = ? WHERE "scriptId" = ?').bind(NOW - 16 * DAY, "dd02").run();
+      await d1.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET "changedAt" = ? WHERE "scriptId" = ?`).bind(NOW - 16 * DAY, "dd02").run();
       await archiveScripts(ctx, true, second.known);
       expect(read.length).toBeGreaterThan(reads);
     } finally {
@@ -276,7 +277,7 @@ describe("footage:archiveScripts on D1", () => {
         files: {
           ...ctx.files!,
           text: async (k) => {
-            await d1.db.prepare('UPDATE "writerScripts" SET "rev" = 5, "updatedAt" = ?, "changedAt" = ? WHERE "scriptId" = ?').bind(NOW, NOW, "bb01").run();
+            await d1.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET "rev" = 5, "updatedAt" = ?, "changedAt" = ? WHERE "scriptId" = ?`).bind(NOW, NOW, "bb01").run();
             return ctx.files!.text(k);
           },
         },
@@ -296,12 +297,12 @@ describe("footage:archiveScripts on D1", () => {
       await putScript("cc02", "youtube", { "edit-shared.json": shared }, { archived: { at: NOW - DAY, by: "Sphe", freedBytes: 1 } });
       expect(await archiveScripts(ctx, true)).toMatchObject({ archived: 1 });
       // An Edit from nightly-139 or before says it's back without `back`, after a restore that can't make every preview.
-      expect(await answerOf("writer:clearRestore", "mutation", ctx, { scriptId: "cc01" })).toEqual({ status: "success", value: { cleared: true } });
+      expect(await answerOf("scripts:clearRestore", "mutation", ctx, { scriptId: "cc01" })).toEqual({ status: "success", value: { cleared: true } });
       expect((await row("cc01"))!.archived).not.toBeNull();
-      expect(await answerOf("writer:clearRestore", "mutation", ctx, { scriptId: "cc01", back: true })).toEqual({ status: "success", value: { cleared: true } });
+      expect(await answerOf("scripts:clearRestore", "mutation", ctx, { scriptId: "cc01", back: true })).toEqual({ status: "success", value: { cleared: true } });
       expect((await row("cc01"))!.archived).toBeNull();
       // Repack's archive comes off as before.
-      expect(await answerOf("writer:clearRestore", "mutation", ctx, { scriptId: "cc02" })).toEqual({ status: "success", value: { cleared: true } });
+      expect(await answerOf("scripts:clearRestore", "mutation", ctx, { scriptId: "cc02" })).toEqual({ status: "success", value: { cleared: true } });
       expect((await row("cc02"))!.archived).toBeNull();
     } finally {
       await d1.dispose();

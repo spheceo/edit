@@ -22,7 +22,7 @@ export async function makeDoc(script: Script, draft: boolean) {
   return exportDoc(script.id, draft, base64(docx));
 }
 
-/** Comments people left, not the notes Writer put on the Doc itself. */
+/** Comments people left, not the notes Edit put on the Doc itself. */
 const people = (comments: DocComment[]) =>
   comments.filter((comment) => !comment.deleted && comment.author?.displayName !== COMMENT_AUTHOR && comment.content?.trim());
 
@@ -133,7 +133,7 @@ export function DocsDialog({
 
   const shown = comments ? people(comments).filter((comment) => showResolved || !comment.resolved) : [];
   const open_ = comments ? people(comments).filter((comment) => !comment.resolved) : [];
-  const exportable = script.commentary ? !!script.commentary.draft : script.clips.some((clip) => clip.kind === "cut-in");
+  const exportable = script.clips.some((clip) => clip.kind === "cut-in");
 
   return (
     <Dialog

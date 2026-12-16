@@ -1896,7 +1896,6 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
             matches!(clip.content, ClipContent::Video { .. })
                 && clip.contains(at_frame)
                 && clip.id != asked.follow
-                && clip.name.as_deref() != Some("Janitor · arrow")
                 && ceiling.is_none_or(|ceiling| rank(&clip.track).is_none_or(|own| own <= ceiling))
         })
         .max_by_key(|clip| rank(&clip.track).map_or(-1, |own| own as i64))

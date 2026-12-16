@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vitest";
 
 import { deletes, doneFor, plan, projectRefs, SWEEP_ON, WAY_BACK_RETIRED, type LiveVersion, type Obj, type ProjectRefs, type SweepInput } from "../../../relay/src/r2_sweep";
+import { SCRIPT_APP, SCRIPT_KEYS } from "../../../relay/src/script_names";
 
 const NOW = Date.UTC(2026, 11, 6);
 const DAY = 86_400_000;
@@ -102,11 +103,11 @@ describe("the R2 sweep's plan", () => {
       version("p1", 1, ["edit/reviews/p1/v1/video.mp4", "edit/reviews/p1/v1/poster.jpg", "edit/reviews/p1/shared/transcript.json"]),
       version("p1", 2, ["edit/reviews/p1/v2/video.mp4", "edit/reviews/p1/v2/poster.jpg"]),
       version("p1", 3, ["edit/reviews/p1/v3/video.mp4", "edit/reviews/p1/shared/transcript.json"]),
-      // A live project's older version, and a done Writer script's review: both stay.
+      // A live project's older version, and a done script's review: both stay.
       version("p2", 1, ["edit/reviews/p2/v1/video.mp4"]),
       version("p2", 2, ["edit/reviews/p2/v2/video.mp4"]),
-      version("s1", 1, ["writer/reviews/s1/v1/script.json"], "writer"),
-      version("s1", 2, ["writer/reviews/s1/v2/script.json"], "writer"),
+      version("s1", 1, [`${SCRIPT_KEYS}reviews/s1/v1/script.json`], SCRIPT_APP),
+      version("s1", 2, [`${SCRIPT_KEYS}reviews/s1/v2/script.json`], SCRIPT_APP),
     ];
     const swept = plan(input([
       old("edit/reviews/p1/v1/video.mp4", 60, 1000),

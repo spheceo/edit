@@ -1,11 +1,11 @@
-//! `edit new` (cli_new.ts, #39) and starting a Writer script (cli_writer_start.ts):
+//! `edit new` (cli_new.ts, #39) and starting a script (cli_script_start.ts):
 //!
 //!   edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify] [--hold-narration]
 //!
 //! Each link (a Google Doc script, Drive footage, YouTube videos: what New project takes) becomes its own project,
 //! all at once: its script read (`/api/scripts/preview`), the project made on the channel (`POST /api/projects`), the
-//! script attached and its import started (`/script`), a refused script leaving no empty project behind. A Writer
-//! script or review link starts its edit from the finished script; a Trello card is Writer's first (#135). `--start`
+//! script attached and its import started (`/script`), a refused script leaving no empty project behind. A script
+//! or its review link starts its edit from the finished script; a Trello card is script mode's first (#135). `--start`
 //! gives it Home's first message once its import is in; `--wait` follows each import; `--notify` leaves a watch.
 
 use crate::client::{is_review_link, Client};
@@ -16,7 +16,7 @@ use crate::wait::{wait_and_say, Notify, Say};
 use crate::words::now_ms;
 use crate::{err, obj, out, Fail, Res};
 
-const USAGE: &str = "usage: edit new <script-url|writer-link|script-id> [<url2> …] [--channel <name>] [--name \"…\"] [--start] [--wait] [--notify] [--hold-narration] [--json]";
+const USAGE: &str = "usage: edit new <script-url|script-link|script-id> [<url2> …] [--channel <name>] [--name \"…\"] [--start] [--wait] [--notify] [--hold-narration] [--json]";
 
 /// The first message `--start` gives a project: Home's, word for word (Home.tsx `create`).
 pub const START: &str = "Start the editing workflow.";
@@ -140,7 +140,7 @@ pub async fn read_trello_card(client: &Client, link: &str) -> Res<J> {
     client
         .api(
             "POST",
-            "/api/writer/trello/card",
+            "/api/script/trello/card",
             Some(&obj! { "link" => link }),
         )
         .await
@@ -164,7 +164,7 @@ fn drive_link(text: &str) -> bool {
         .is_some_and(|rest| rest.starts_with("drive.google.com/"))
 }
 
-/// How a Writer script is started.
+/// How a script is started.
 #[derive(Default)]
 pub struct Start<'a> {
     pub channel: String,
@@ -177,7 +177,7 @@ pub struct Start<'a> {
 }
 
 /// Starts one script from `inputs` (each a YouTube, Drive or Trello-card link): the created script and its card.
-pub async fn start_writer_script(
+pub async fn start_script(
     client: &Client,
     inputs: &[String],
     options: Start<'_>,
@@ -232,7 +232,7 @@ pub async fn start_writer_script(
             client
                 .api(
                     "POST",
-                    &format!("/api/writer/scripts/{kind}"),
+                    &format!("/api/script/scripts/{kind}"),
                     Some(&common.spread(&obj! { "url" => url.as_str() })),
                 )
                 .await?
@@ -243,7 +243,7 @@ pub async fn start_writer_script(
                 let checked = client
                     .api(
                         "POST",
-                        "/api/writer/videos/check",
+                        "/api/script/videos/check",
                         Some(&obj! { "lines" => J::Arr(usable.iter().map(J::from).collect()) }),
                     )
                     .await
@@ -262,7 +262,7 @@ pub async fn start_writer_script(
             }
             let body = common.spread(&obj! { "title" => title.as_str(), "urls" => J::Arr(usable.iter().map(J::from).collect()), "case" => options.one_case });
             client
-                .api("POST", "/api/writer/scripts/compilation", Some(&body))
+                .api("POST", "/api/script/scripts/compilation", Some(&body))
                 .await?
         }
     };
@@ -276,8 +276,8 @@ pub fn channel_from_card(card: Option<&J>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Whether `reference` could be a Writer script review link or id (not a Doc, Trello, Drive, or YouTube URL).
-fn may_be_writer_ref(reference: &str) -> bool {
+/// Whether `reference` could be a script review link or id (not a Doc, Trello, Drive, or YouTube URL).
+fn may_be_script_ref(reference: &str) -> bool {
     let trimmed = reference.trim();
     if is_review_link(trimmed) {
         return true;
@@ -349,7 +349,7 @@ fn handoff_body(how: &How<'_>) -> J {
     }
 }
 
-/// One link or Writer script made into a project, its import started (and its first message given, with `start`).
+/// One link or script made into a project, its import started (and its first message given, with `start`).
 async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
     let name = how.name.map(str::trim).filter(|name| !name.is_empty());
     let channel_title = |fallback: Option<String>| {
@@ -359,27 +359,27 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             fallback
         }
     };
-    if may_be_writer_ref(url) {
-        if let Ok(writer) = client.resolve_writer_script(url).await {
-            let status = writer.get("status").text();
+    if may_be_script_ref(url) {
+        if let Ok(found) = client.resolve_script(url).await {
+            let status = found.get("status").text();
             if status != "ready" {
                 let why = match status {
-                    "writing" => "Writer is still writing it".to_owned(),
+                    "writing" => "Its script is still being written".to_owned(),
                     "failed" => "its build failed".to_owned(),
                     "unwritten" => "it isn't written yet".to_owned(),
                     other => format!("its import is {other}"),
                 };
                 return Err(Fail::new(format!(
                     "{} can't start an edit: {why}.",
-                    writer.get("title").text()
+                    found.get("title").text()
                 )));
             }
             let imported = client
                 .api(
                     "POST",
                     &format!(
-                        "/api/writer/handoff/{}/import",
-                        encode(writer.get("id").text())
+                        "/api/script/handoff/{}/import",
+                        encode(found.get("id").text())
                     ),
                     Some(&handoff_body(how)),
                 )
@@ -389,8 +389,8 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             return Ok(Made {
                 url: url.to_owned(),
                 short: short_id(&project),
-                name: name.map_or_else(|| writer.get("title").cell(), str::to_owned),
-                channel: channel_title(writer.get("channel").str().map(str::to_owned)),
+                name: name.map_or_else(|| found.get("title").cell(), str::to_owned),
+                channel: channel_title(found.get("channel").str().map(str::to_owned)),
                 started: how.start,
                 script: None,
                 id: project,
@@ -399,7 +399,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
     }
     if url.contains("trello.com/c/") {
         let card = read_trello_card(client, url).await?;
-        let listed = client.api("GET", "/api/host/writer-scripts", None).await?;
+        let listed = client.api("GET", "/api/host/scripts", None).await?;
         let scripts = listed.get("scripts").arr();
         let existing = scripts
             .iter()
@@ -426,9 +426,9 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         }
         if let Some(existing) = existing {
             let id = existing.get("id").text().to_owned();
-            // A script already made from the card is the one Writer finishes; an unwritten one is never laid out as a mute edit (#135).
+            // A script already made from the card is the one script mode finishes; an unwritten one is never laid out as a mute edit (#135).
             let detail = client
-                .api("GET", &format!("/api/writer/scripts/{}", encode(&id)), None)
+                .api("GET", &format!("/api/script/scripts/{}", encode(&id)), None)
                 .await?;
             let footage = detail
                 .get("importStatus")
@@ -446,7 +446,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                     client
                         .api(
                             "POST",
-                            &format!("/api/writer/scripts/{}/build", encode(&id)),
+                            &format!("/api/script/scripts/{}/build", encode(&id)),
                             Some(&obj! { "note" => "", "review" => true }),
                         )
                         .await?;
@@ -454,7 +454,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                 client
                     .api(
                         "POST",
-                        &format!("/api/writer/scripts/{}/auto-edit", encode(&id)),
+                        &format!("/api/script/scripts/{}/auto-edit", encode(&id)),
                         Some(&auto),
                     )
                     .await?;
@@ -471,7 +471,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             let imported = client
                 .api(
                     "POST",
-                    &format!("/api/writer/handoff/{}/import", encode(&id)),
+                    &format!("/api/script/handoff/{}/import", encode(&id)),
                     Some(&handoff_body(how)),
                 )
                 .await?;
@@ -500,7 +500,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         if how.explicit {
             let remember = obj! { "board" => card.get("board").clone(), "boardName" => card.get("boardName").clone(), "list" => card.get("list").clone(), "listName" => card.get("listName").clone(), "channel" => key.as_str() };
             let _ = client
-                .api("POST", "/api/writer/trello/remember", Some(&remember))
+                .api("POST", "/api/script/trello/remember", Some(&remember))
                 .await;
         }
         let one_case = how
@@ -508,7 +508,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
             .iter()
             .find(|one| one.get("key").str() == Some(key.as_str()))
             .is_some_and(|one| one.get("compilation").bool() == Some(false));
-        let (script, _) = start_writer_script(
+        let (script, _) = start_script(
             client,
             &[url.to_owned()],
             Start {
@@ -525,7 +525,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
         client
             .api(
                 "POST",
-                &format!("/api/writer/scripts/{}/auto-edit", encode(&id)),
+                &format!("/api/script/scripts/{}/auto-edit", encode(&id)),
                 Some(&auto),
             )
             .await?;
@@ -663,7 +663,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             let picked = default_channel(&channels, listed.get("projects").arr());
             let needs = urls
                 .iter()
-                .any(|url| !may_be_writer_ref(url) && !url.contains("trello.com/c/"));
+                .any(|url| !may_be_script_ref(url) && !url.contains("trello.com/c/"));
             if picked.is_none() && needs {
                 return Err(Fail::new(format!(
                     "say which channel with --channel: {}",
@@ -705,8 +705,13 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             let result = make(client, url, how).await;
             if !json {
                 match &result {
-                    Ok(one) if one.script.is_none() => out(&format!("{}  {}  {}", one.id, one.short, one.name)),
-                    Ok(one) => out(&format!("{}  {}  {}  Writer script started; its edit is made once the script is written", one.id, one.short, one.name)),
+                    Ok(one) if one.script.is_none() => {
+                        out(&format!("{}  {}  {}", one.id, one.short, one.name))
+                    }
+                    Ok(one) => out(&format!(
+                        "{}  {}  {}  script started; its edit is made once the script is written",
+                        one.id, one.short, one.name
+                    )),
                     Err(error) => err(&format!("edit: {url}: {}", error.message)),
                 }
             }

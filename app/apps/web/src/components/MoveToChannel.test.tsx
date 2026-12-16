@@ -54,7 +54,7 @@ it("prepares a script before opening it, and asks once if the server needs its c
   expect(onReady).not.toHaveBeenCalled();
   act(() => button("Cuffed & Caught").click());
   await act(async () => button("Continue").click());
-  expect(mocks.request).toHaveBeenLastCalledWith("POST", "/api/writer/scripts/a1/prepare", { channel: CHANNEL.key });
+  expect(mocks.request).toHaveBeenLastCalledWith("POST", "/api/script/scripts/a1/prepare", { channel: CHANNEL.key });
   expect(onReady).toHaveBeenCalledOnce();
 });
 

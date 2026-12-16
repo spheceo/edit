@@ -1,17 +1,21 @@
+import * as fs from "node:fs";
+
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
-import { atMost, emptyCleanups, forgetProjects, sweepFootage, validKey, validPrefix, writerReadable } from "../../../relay/src/cloud";
+import { atMost, emptyCleanups, forgetProjects, sweepFootage, validKey, validPrefix, scriptFileReadable } from "../../../relay/src/cloud";
 import { bodyKey } from "../../../relay/src/db/bodies";
 import { stringify } from "../../../relay/src/db/cjson";
 import type { D1 } from "../../../relay/src/db/d1";
 import { encode } from "../../../relay/src/db/ids";
 import { local, type Local } from "../../../relay/src/db/local";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
+import { SCRIPT_CLEANUP_KIND } from "../../../relay/src/db/ports/script-archive-plan";
 import { presign } from "../../../relay/src/r2";
-import { forgetScripts } from "../../../relay/src/writer_cloud";
+import { forgetScripts } from "../../../relay/src/script_cloud";
 import relay, { TranscriptionBudget, type Env } from "../../../relay/src/index";
 import { signed } from "../../../relay/src/transcribe_jobs";
+import { DOC_KIND_PROPERTY, DOC_SCRIPT_PROPERTY, DOCS_FOLDER, OLD_SCRIPT_ROUTE, renamedCall, SCRIPT_APP, SCRIPT_KEYS, SCRIPTS_TABLE } from "../../../relay/src/script_names";
 
 const NUMBERS = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i]));
 let d1: Local;
@@ -35,7 +39,7 @@ async function seedProject(p: Record<string, unknown>) {
 }
 
 async function seedScript(s: Record<string, unknown>) {
-  await putRow(d1.db, "writerScripts", { title: String(s.scriptId), rev: 1, bodyKey: `writer/scripts/${String(s.scriptId)}/body/1-ff.json`, bodySize: 2, summary: {}, files: [], updatedAt: 1, changedAt: 1, updatedBy: "s", ...s });
+  await putRow(d1.db, SCRIPTS_TABLE, { title: String(s.scriptId), rev: 1, bodyKey: `${SCRIPT_KEYS}scripts/${String(s.scriptId)}/body/1-ff.json`, bodySize: 2, summary: {}, files: [], updatedAt: 1, changedAt: 1, updatedBy: "s", ...s });
 }
 
 /** A signed-in person's token (every permission), checked against a key of the test's own. */
@@ -46,9 +50,11 @@ let NAMED = "";
 let SUBS = "";
 let EDITOR = "";
 let ADMIN = "";
-/** Script mode (Writer's capabilities in Edit): an interrogation writer who shares reviews, and an Edit-only editor. */
-let WRITER = "";
+/** Script mode: someone who writes interrogation scripts and shares their reviews, and an Edit-only editor. */
+let SCRIPTER = "";
 let USE_ONLY = "";
+/** A token from before commentary and horror were taken out (Dec 2026), still carrying their ids. */
+let OLD_KINDS = "";
 beforeAll(async () => {
   d1 = await local();
   await d1.db.batch([...NUMBERS].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
@@ -62,8 +68,9 @@ beforeAll(async () => {
   SUBS = await sign({ perms: ["use", "video.subtitles"], admin: false }, "person-s");
   EDITOR = await sign({ perms: ["use", "edit.bodycam", "video.subtitles"], admin: false });
   ADMIN = await sign({ perms: ["use"], admin: true }, "person-a");
-  WRITER = await sign({ perms: ["use", "scripts.interrogation"], admin: false }, "person-w");
+  SCRIPTER = await sign({ perms: ["use", "scripts.interrogation"], admin: false }, "person-w");
   USE_ONLY = await sign({ perms: ["use", "cloud", "drive"], admin: false }, "person-u");
+  OLD_KINDS = await sign({ perms: ["use", "edit.commentary", "edit.horror", "scripts.commentary"], admin: false }, "person-o");
   vi.spyOn(console, "log").mockImplementation(() => {});
 }, 60_000);
 afterAll(async () => {
@@ -159,7 +166,7 @@ describe("relay cloud endpoints", () => {
   };
   afterEach(() => { vi.unstubAllGlobals(); forgetProjects(); forgetScripts(); });
 
-  it.each([["r2", "edit/test.bin"], ["writer/r2", "writer/test.bin"]])(
+  it.each([["r2", "edit/test.bin"], ["scripts/r2", `${SCRIPT_KEYS}test.bin`]])(
     "completes %s multipart uploads and reports R2 failures",
     async (route, key) => {
       const upstream = vi.fn(async (_url: string, init: RequestInit) => {
@@ -210,124 +217,153 @@ describe("relay cloud endpoints", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it("reads Writer's scripts for the handoff, never writes them, and calls only edit:, reviews: and Writer's two reads", async () => {
-    await clearD1("writerScripts", "reviews", "reviewVersions", "reviewNotes", "editProjects");
-    expect(writerReadable("writer/scripts/abc/body/3-ff.json")).toBe(true);
-    for (const key of ["writer/lessons.json", "writer/scripts/../x", "writer/scripts/a//b", "repack/scripts/a"]) expect(writerReadable(key)).toBe(false);
-    expect((await call("r2/url", { key: "writer/scripts/abc/body/3-ff.json" })).status).toBe(200);
-    expect((await call("r2/url", { key: "writer/scripts/abc/body/3-ff.json", method: "PUT" })).status).toBe(400);
-    expect((await call("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "abc" } })).status).toBe(200);
-    expect((await call("convex", { kind: "mutation", path: "writer:commitScript", args: {} })).status).toBe(403);
+  it("reads script mode's scripts for the handoff, never writes them, and calls only edit:, reviews: and the script reads", async () => {
+    await clearD1(SCRIPTS_TABLE, "reviews", "reviewVersions", "reviewNotes", "editProjects");
+    expect(scriptFileReadable(`${SCRIPT_KEYS}scripts/abc/body/3-ff.json`)).toBe(true);
+    for (const key of [`${SCRIPT_KEYS}lessons.json`, `${SCRIPT_KEYS}scripts/../x`, `${SCRIPT_KEYS}scripts/a//b`, "repack/scripts/a"]) expect(scriptFileReadable(key)).toBe(false);
+    expect((await call("r2/url", { key: `${SCRIPT_KEYS}scripts/abc/body/3-ff.json` })).status).toBe(200);
+    expect((await call("r2/url", { key: `${SCRIPT_KEYS}scripts/abc/body/3-ff.json`, method: "PUT" })).status).toBe(400);
+    expect((await call("convex", { kind: "query", path: "scripts:getScript", args: { scriptId: "abc" } })).status).toBe(200);
+    expect((await call("convex", { kind: "mutation", path: "scripts:commitScript", args: {} })).status).toBe(403);
     expect((await call("convex", { kind: "mutation", path: "records:anything", args: {} })).status).toBe(403);
     // A review call is always Edit's, whatever it says.
-    const pub = await call("convex", { kind: "mutation", path: "reviews:publish", args: { app: "writer", sourceId: "p1", title: "P1", kind: "video", key: "edit/reviews/p1/v1/v.mp4", meta: {}, by: "s" } });
+    const pub = await call("convex", { kind: "mutation", path: "reviews:publish", args: { app: SCRIPT_APP, sourceId: "p1", title: "P1", kind: "video", key: "edit/reviews/p1/v1/v.mp4", meta: {}, by: "s" } });
     expect(pub.status).toBe(200);
     expect(await d1.db.prepare('SELECT "app" FROM "reviews" WHERE "sourceId" = ?').bind("p1").first()).toEqual({ app: "edit" });
     // Only the reviews functions Edit calls, each as its kind.
     expect((await call("convex", { kind: "mutation", path: "reviews:setAccess", args: {} })).status).toBe(403);
     expect((await call("convex", { kind: "mutation", path: "reviews:get", args: {} })).status).toBe(403);
-    expect((await call("convex", { kind: "query", path: "reviews:get", args: { app: "writer", sourceId: "p1" } })).status).toBe(200);
+    expect((await call("convex", { kind: "query", path: "reviews:get", args: { app: SCRIPT_APP, sourceId: "p1" } })).status).toBe(200);
     // Deleting a review link for good: anyone signed in, always Edit's review.
-    const remove = (token: string) => call("convex", { kind: "mutation", path: "reviews:remove", args: { app: "writer", sourceId: "p1" } }, { token });
+    const remove = (token: string) => call("convex", { kind: "mutation", path: "reviews:remove", args: { app: SCRIPT_APP, sourceId: "p1" } }, { token });
     expect((await call("convex", { kind: "query", path: "reviews:remove", args: {} }, { token: ADMIN })).status).toBe(403);
-    for (const token of [PERSON, EDITOR, USE_ONLY, WRITER, ADMIN]) {
+    for (const token of [PERSON, EDITOR, USE_ONLY, SCRIPTER, ADMIN]) {
       expect((await remove(token)).status).toBe(200);
     }
     expect(await d1.db.prepare('SELECT 1 FROM "reviews" WHERE "app" = ? AND "sourceId" = ?').bind("edit", "p1").first()).toBeNull();
   });
 
-  it("Script mode's cloud keeps Writer's rules: reads for who writes or edits the script's kind, writes for script work of the script's kind, reviews as Writer", async () => {
-    await clearD1("writerScripts", "reviews", "reviewVersions", "reviewNotes");
+  it("Script mode's cloud keeps its rules: reads for who writes or edits the script's kind, writes for script work of the script's kind, reviews under the scripts' app", async () => {
+    await clearD1(SCRIPTS_TABLE, "reviews", "reviewVersions", "reviewNotes");
     await seedScript({ scriptId: "a", summary: { kind: "interrogation" } });
     vi.stubGlobal("fetch", async () => new Response(null, { status: 204 }));
-    const writer = (route: string, body: unknown, token: string) => call(`writer/${route}`, body, { token });
-    // Reading: the interrogation writer and an admin; a bodycam editor and a subtitler not.
-    expect((await writer("r2/url", { key: "writer/scripts/a/body/1-ff.json" }, WRITER)).status).toBe(200);
-    expect((await writer("r2/url", { key: "writer/scripts/a/body/1-ff.json" }, ADMIN)).status).toBe(200);
-    expect((await writer("r2/url", { key: "writer/scripts/a/body/1-ff.json" }, EDITOR)).status).toBe(403);
-    expect((await writer("r2/url", { key: "writer/scripts/a/body/1-ff.json" }, SUBS)).status).toBe(403);
-    expect((await writer("convex", { kind: "query", path: "writer:listScripts" }, EDITOR)).status).toBe(200);
-    // Writing needs script work: an Edit-only editor can't, a writer can.
-    expect((await writer("r2/url", { key: "writer/scripts/a/body/2-ff.json", method: "PUT" }, EDITOR)).status).toBe(403);
-    expect((await writer("r2/url", { key: "writer/scripts/a/body/2-ff.json", method: "PUT" }, WRITER)).status).toBe(200);
+    const scriptCall = (route: string, body: unknown, token: string) => call(`scripts/${route}`, body, { token });
+    // Reading: the interrogation scripter and an admin; a bodycam editor and a subtitler not.
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/a/body/1-ff.json` }, SCRIPTER)).status).toBe(200);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/a/body/1-ff.json` }, ADMIN)).status).toBe(200);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/a/body/1-ff.json` }, EDITOR)).status).toBe(403);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/a/body/1-ff.json` }, SUBS)).status).toBe(403);
+    expect((await scriptCall("convex", { kind: "query", path: "scripts:listScripts" }, EDITOR)).status).toBe(200);
+    // Writing needs script work: an Edit-only editor can't, a scripter can.
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/a/body/2-ff.json`, method: "PUT" }, EDITOR)).status).toBe(403);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/a/body/2-ff.json`, method: "PUT" }, SCRIPTER)).status).toBe(200);
     // The shared lessons need review.lessons.
-    expect((await writer("r2/url", { key: "writer/lessons.json", method: "PUT" }, WRITER)).status).toBe(403);
-    expect((await writer("r2/url", { key: "writer/lessons.json", method: "PUT" }, ADMIN)).status).toBe(200);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}lessons.json`, method: "PUT" }, SCRIPTER)).status).toBe(403);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}lessons.json`, method: "PUT" }, ADMIN)).status).toBe(200);
     // `use` with no capability is no one's admin: it reads no script, and writes nothing.
-    expect((await writer("r2/url", { key: "writer/scripts/a/body/1-ff.json" }, USE_ONLY)).status).toBe(403);
-    expect((await writer("convex", { kind: "mutation", path: "writer:commitScript", args: { summary: { kind: "interrogation" } } }, USE_ONLY)).status).toBe(403);
-    expect((await writer("r2/url", { key: "writer/lessons.json", method: "PUT" }, USE_ONLY)).status).toBe(403);
-    // A commit of the writer's own kind goes through; another kind's doesn't.
-    expect((await writer("convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId: "a", summary: { kind: "interrogation" } } }, WRITER)).status).toBe(200);
-    expect((await writer("convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId: "a", summary: { kind: "courtroom" } } }, WRITER)).status).toBe(403);
-    expect((await writer("convex", { kind: "mutation", path: "writer:commitScript", args: { summary: { kind: "interrogation" } } }, EDITOR)).status).toBe(403);
-    // Reviews: shared by who writes the script, always as Writer.
-    expect((await writer("convex", { kind: "mutation", path: "reviews:publish", args: { app: "edit", sourceId: "a" } }, EDITOR)).status).toBe(403);
-    expect((await writer("convex", { kind: "mutation", path: "reviews:publish", args: { app: "edit", sourceId: "a", title: "A", kind: "script", key: "writer/reviews/a/v1/s.json", meta: {}, by: "w" } }, WRITER)).status).toBe(200);
-    expect(await d1.db.prepare('SELECT "app" FROM "reviews" WHERE "sourceId" = ?').bind("a").first()).toEqual({ app: "writer" });
-    // A script's review link is deleted by who writes the script, as Writer's.
-    expect((await writer("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "a" } }, EDITOR)).status).toBe(403);
-    expect((await writer("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "a" } }, USE_ONLY)).status).toBe(403);
-    expect((await writer("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "a" } }, WRITER)).status).toBe(200);
-    expect(await d1.db.prepare('SELECT 1 FROM "reviews" WHERE "app" = ? AND "sourceId" = ?').bind("writer", "a").first()).toBeNull();
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/a/body/1-ff.json` }, USE_ONLY)).status).toBe(403);
+    expect((await scriptCall("convex", { kind: "mutation", path: "scripts:commitScript", args: { summary: { kind: "interrogation" } } }, USE_ONLY)).status).toBe(403);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}lessons.json`, method: "PUT" }, USE_ONLY)).status).toBe(403);
+    // A commit of the scripter's own kind goes through; another kind's doesn't.
+    expect((await scriptCall("convex", { kind: "mutation", path: "scripts:commitScript", args: { scriptId: "a", summary: { kind: "interrogation" } } }, SCRIPTER)).status).toBe(200);
+    expect((await scriptCall("convex", { kind: "mutation", path: "scripts:commitScript", args: { scriptId: "a", summary: { kind: "courtroom" } } }, SCRIPTER)).status).toBe(403);
+    expect((await scriptCall("convex", { kind: "mutation", path: "scripts:commitScript", args: { summary: { kind: "interrogation" } } }, EDITOR)).status).toBe(403);
+    // Reviews: shared by who writes the script, always under the scripts' app.
+    expect((await scriptCall("convex", { kind: "mutation", path: "reviews:publish", args: { app: "edit", sourceId: "a" } }, EDITOR)).status).toBe(403);
+    expect((await scriptCall("convex", { kind: "mutation", path: "reviews:publish", args: { app: "edit", sourceId: "a", title: "A", kind: "script", key: `${SCRIPT_KEYS}reviews/a/v1/s.json`, meta: {}, by: "w" } }, SCRIPTER)).status).toBe(200);
+    expect(await d1.db.prepare('SELECT "app" FROM "reviews" WHERE "sourceId" = ?').bind("a").first()).toEqual({ app: SCRIPT_APP });
+    // A script's review link is deleted by who writes the script.
+    expect((await scriptCall("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "a" } }, EDITOR)).status).toBe(403);
+    expect((await scriptCall("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "a" } }, USE_ONLY)).status).toBe(403);
+    expect((await scriptCall("convex", { kind: "mutation", path: "reviews:remove", args: { app: "edit", sourceId: "a" } }, SCRIPTER)).status).toBe(200);
+    expect(await d1.db.prepare('SELECT 1 FROM "reviews" WHERE "app" = ? AND "sourceId" = ?').bind(SCRIPT_APP, "a").first()).toBeNull();
     // A delete is judged by what the script is in the cloud.
-    expect((await writer("convex", { kind: "mutation", path: "writer:deleteScript", args: { scriptId: "a" } }, WRITER)).status).toBe(200);
-    // Nothing else is reachable, and keys stay under writer/ (or Edit's shared footage, never deleted from here).
-    expect((await writer("convex", { kind: "mutation", path: "edit:deleteProject", args: {} }, ADMIN)).status).toBe(403);
-    expect((await writer("r2/url", { key: "edit/projects/p/project.json" }, WRITER)).status).toBe(400);
-    expect((await writer("r2/url", { key: "edit/originals/youtube/x/a.mp4", method: "PUT" }, WRITER)).status).toBe(200);
-    expect((await writer("r2/delete", { keys: ["edit/originals/youtube/x/a.mp4"] }, WRITER)).status).toBe(400);
-    expect((await writer("r2/list", { prefix: "edit/" }, ADMIN)).status).toBe(400);
+    expect((await scriptCall("convex", { kind: "mutation", path: "scripts:deleteScript", args: { scriptId: "a" } }, SCRIPTER)).status).toBe(200);
+    // Nothing else is reachable, and keys stay under SCRIPT_KEYS (or Edit's shared footage, never deleted from here).
+    expect((await scriptCall("convex", { kind: "mutation", path: "edit:deleteProject", args: {} }, ADMIN)).status).toBe(403);
+    expect((await scriptCall("r2/url", { key: "edit/projects/p/project.json" }, SCRIPTER)).status).toBe(400);
+    expect((await scriptCall("r2/url", { key: "edit/originals/youtube/x/a.mp4", method: "PUT" }, SCRIPTER)).status).toBe(200);
+    expect((await scriptCall("r2/delete", { keys: ["edit/originals/youtube/x/a.mp4"] }, SCRIPTER)).status).toBe(400);
+    expect((await scriptCall("r2/list", { prefix: "edit/" }, ADMIN)).status).toBe(400);
     // Listing is only of one script's own files (a deleted review link's), for who may see it.
     await seedScript({ scriptId: "b", summary: { kind: "interrogation" } });
-    expect((await writer("r2/list", { prefix: "writer/" }, WRITER)).status).toBe(403);
-    expect((await writer("r2/list", { prefix: "writer/reviews/b/" }, WRITER)).status).toBe(200);
-    expect((await writer("r2/list", { prefix: "writer/reviews/b/" }, EDITOR)).status).toBe(403);
+    expect((await scriptCall("r2/list", { prefix: SCRIPT_KEYS }, SCRIPTER)).status).toBe(403);
+    expect((await scriptCall("r2/list", { prefix: `${SCRIPT_KEYS}reviews/b/` }, SCRIPTER)).status).toBe(200);
+    expect((await scriptCall("r2/list", { prefix: `${SCRIPT_KEYS}reviews/b/` }, EDITOR)).status).toBe(403);
     // Problem reports: anyone puts one, only an admin reads them.
-    expect((await writer("r2/url", { key: "writer/reports/r1.json", method: "PUT" }, EDITOR)).status).toBe(200);
-    expect((await writer("r2/url", { key: "writer/reports/r1.json" }, WRITER)).status).toBe(403);
-    expect((await writer("r2/url", { key: "writer/reports/r1.json" }, ADMIN)).status).toBe(200);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}reports/r1.json`, method: "PUT" }, EDITOR)).status).toBe(200);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}reports/r1.json` }, SCRIPTER)).status).toBe(403);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}reports/r1.json` }, ADMIN)).status).toBe(200);
   });
 
   it("a script is seen only by who writes its kind or edits its style, on either route (Nov 4)", async () => {
-    await clearD1("writerScripts", "reviews", "reviewVersions", "reviewNotes");
+    await clearD1(SCRIPTS_TABLE, "reviews", "reviewVersions", "reviewNotes");
     await seedScript({ scriptId: "i1", summary: { kind: "interrogation" } });
     await seedScript({ scriptId: "c1", summary: { kind: "courtroom" } });
     await seedScript({ scriptId: "f1", summary: { kind: "foia" } });
     const seedReview = async (sourceId: string, seq: number) => {
-      const reviewId = await putRow(d1.db, "reviews", { app: "writer", sourceId, title: sourceId, token: `tok-${sourceId}-1234567890`, access: "open", currentVersion: 1, openCount: 1, noteCount: 1, createdBy: "w", createdAt: 1, updatedAt: 1 });
-      await putRow(d1.db, "reviewVersions", { reviewId, n: 1, kind: "script", key: `writer/reviews/${sourceId}/v1/s.json`, meta: {}, createdBy: "w", createdAt: 1 });
-      await putRow(d1.db, "reviewNotes", { reviewId, app: "writer", sourceId, version: 1, text: "hi", author: "Ana", fromApp: false, status: "open", seq, createdAt: 1, updatedAt: 1 });
+      const reviewId = await putRow(d1.db, "reviews", { app: SCRIPT_APP, sourceId, title: sourceId, token: `tok-${sourceId}-1234567890`, access: "open", currentVersion: 1, openCount: 1, noteCount: 1, createdBy: "w", createdAt: 1, updatedAt: 1 });
+      await putRow(d1.db, "reviewVersions", { reviewId, n: 1, kind: "script", key: `${SCRIPT_KEYS}reviews/${sourceId}/v1/s.json`, meta: {}, createdBy: "w", createdAt: 1 });
+      await putRow(d1.db, "reviewNotes", { reviewId, app: SCRIPT_APP, sourceId, version: 1, text: "hi", author: "Ana", fromApp: false, status: "open", seq, createdAt: 1, updatedAt: 1 });
     };
     await seedReview("i1", 1);
     await seedReview("c1", 2);
     await seedReview("f1", 3);
     await seedReview("gone", 4);
-    const listed = async (route: string, token: string) => ((await (await call(route, { kind: "query", path: "writer:listScripts" }, { token })).json()) as { value: { scriptId: string }[] }).value.map((row) => row.scriptId).sort();
-    // The interrogation writer: their kind. The bodycam editor: foia scripts (made into bodycam edits). The subtitler: none.
-    expect(await listed("writer/convex", WRITER)).toEqual(["i1"]);
+    const listed = async (route: string, token: string) => ((await (await call(route, { kind: "query", path: "scripts:listScripts" }, { token })).json()) as { value: { scriptId: string }[] }).value.map((row) => row.scriptId).sort();
+    // The interrogation scripter: their kind. The bodycam editor: foia scripts (made into bodycam edits). The subtitler: none.
+    expect(await listed("scripts/convex", SCRIPTER)).toEqual(["i1"]);
     expect(await listed("convex", EDITOR)).toEqual(["f1"]);
     expect(await listed("convex", SUBS)).toEqual([]);
     expect(await listed("convex", ADMIN)).toEqual(["c1", "f1", "i1"]);
     // What changed since a cursor, the same way: only their kind's.
-    const changed = (await (await call("writer/convex", { kind: "query", path: "writer:scriptChanges", args: { since: 0 } }, { token: WRITER })).json()) as { value: { cursor: number; scripts: { scriptId: string }[] } };
+    const changed = (await (await call("scripts/convex", { kind: "query", path: "scripts:scriptChanges", args: { since: 0 } }, { token: SCRIPTER })).json()) as { value: { cursor: number; scripts: { scriptId: string }[] } };
     expect(changed.value.scripts.map((row) => row.scriptId)).toEqual(["i1"]);
-    expect((await call("writer/convex", { kind: "query", path: "writer:getScript", args: { scriptId: "c1" } }, { token: WRITER })).status).toBe(403);
-    expect((await call("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "i1" } }, { token: EDITOR })).status).toBe(403);
-    expect((await call("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "f1" } }, { token: EDITOR })).status).toBe(200);
+    expect((await call("scripts/convex", { kind: "query", path: "scripts:getScript", args: { scriptId: "c1" } }, { token: SCRIPTER })).status).toBe(403);
+    expect((await call("convex", { kind: "query", path: "scripts:getScript", args: { scriptId: "i1" } }, { token: EDITOR })).status).toBe(403);
+    expect((await call("convex", { kind: "query", path: "scripts:getScript", args: { scriptId: "f1" } }, { token: EDITOR })).status).toBe(200);
     // Its files for the handoff, on Edit's route.
-    expect((await call("r2/url", { key: "writer/scripts/c1/body/1-ff.json" }, { token: EDITOR })).status).toBe(403);
-    expect((await call("r2/url", { key: "writer/scripts/f1/body/1-ff.json" }, { token: EDITOR })).status).toBe(200);
+    expect((await call("r2/url", { key: `${SCRIPT_KEYS}scripts/c1/body/1-ff.json` }, { token: EDITOR })).status).toBe(403);
+    expect((await call("r2/url", { key: `${SCRIPT_KEYS}scripts/f1/body/1-ff.json` }, { token: EDITOR })).status).toBe(200);
     // Another kind's script isn't committed over, even as one's own kind.
-    expect((await call("writer/convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId: "c1", summary: { kind: "interrogation" } } }, { token: WRITER })).status).toBe(403);
+    expect((await call("scripts/convex", { kind: "mutation", path: "scripts:commitScript", args: { scriptId: "c1", summary: { kind: "interrogation" } } }, { token: SCRIPTER })).status).toBe(403);
     // Its reviews: listed, read and changed only for who may see the script.
-    const open = (await (await call("writer/convex", { kind: "query", path: "reviews:open" }, { token: WRITER })).json()) as { value: { sourceId: string }[] };
+    const open = (await (await call("scripts/convex", { kind: "query", path: "reviews:open" }, { token: SCRIPTER })).json()) as { value: { sourceId: string }[] };
     expect(open.value.map((row) => row.sourceId).sort()).toEqual(["gone", "i1"]);
-    const changes = (await (await call("writer/convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: WRITER })).json()) as { value: { notes: { sourceId: string }[]; cursor: number } };
+    const changes = (await (await call("scripts/convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: SCRIPTER })).json()) as { value: { notes: { sourceId: string }[]; cursor: number } };
     expect(changes.value.notes.map((n) => n.sourceId).sort()).toEqual(["gone", "i1"]);
-    expect((await call("writer/convex", { kind: "query", path: "reviews:get", args: { sourceId: "c1" } }, { token: WRITER })).status).toBe(403);
-    expect((await call("writer/convex", { kind: "mutation", path: "reviews:approve", args: { sourceId: "c1" } }, { token: WRITER })).status).toBe(403);
-    expect((await call("writer/convex", { kind: "mutation", path: "reviews:approve", args: { sourceId: "i1", version: 1, by: "w" } }, { token: WRITER })).status).toBe(200);
+    expect((await call("scripts/convex", { kind: "query", path: "reviews:get", args: { sourceId: "c1" } }, { token: SCRIPTER })).status).toBe(403);
+    expect((await call("scripts/convex", { kind: "mutation", path: "reviews:approve", args: { sourceId: "c1" } }, { token: SCRIPTER })).status).toBe(403);
+    expect((await call("scripts/convex", { kind: "mutation", path: "reviews:approve", args: { sourceId: "i1", version: 1, by: "w" } }, { token: SCRIPTER })).status).toBe(200);
+  });
+
+  // What's stored or read outside this relay under script mode's first names (script_names.ts): changed only with
+  // those places (TODO.md), never by a rename here.
+  it("keeps the names the review site, Repack, accounts, Drive and older builds know script mode's data by", () => {
+    expect([SCRIPT_KEYS, SCRIPT_APP, SCRIPTS_TABLE, DOCS_FOLDER, DOC_SCRIPT_PROPERTY, DOC_KIND_PROPERTY, OLD_SCRIPT_ROUTE]).toEqual(["writer/", "writer", "writerScripts", "Writer scripts", "writerScript", "writerKind", "/v1/cloud/writer/"]);
+    expect(renamedCall("writer:getScript")).toBe("scripts:getScript");
+    expect(renamedCall("scripts:getScript")).toBe("scripts:getScript");
+    expect(renamedCall("edit:getProject")).toBe("edit:getProject");
+    expect(renamedCall(7)).toBe(7);
+  });
+
+  // Older builds and the iPhone app call script mode by the names it had before (TODO.md): the same rules answer them.
+  it("answers an older build's script route and `writer:` names as script mode's own", async () => {
+    await clearD1(SCRIPTS_TABLE, "reviews", "reviewVersions", "reviewNotes");
+    await seedScript({ scriptId: "i1", summary: { kind: "interrogation" } });
+    await seedScript({ scriptId: "c1", summary: { kind: "courtroom" } });
+    const listed = async (route: string, token: string) => ((await (await call(route, { kind: "query", path: "writer:listScripts" }, { token })).json()) as { value: { scriptId: string }[] }).value.map((row) => row.scriptId).sort();
+    expect(await listed("writer/convex", SCRIPTER)).toEqual(["i1"]);
+    expect(await listed("convex", ADMIN)).toEqual(["c1", "i1"]);
+    expect((await call("writer/convex", { kind: "query", path: "writer:getScript", args: { scriptId: "c1" } }, { token: SCRIPTER })).status).toBe(403);
+    expect((await call("writer/convex", { kind: "query", path: "writer:getScript", args: { scriptId: "i1" } }, { token: SCRIPTER })).status).toBe(200);
+    expect((await call("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "i1" } }, { token: EDITOR })).status).toBe(403);
+    expect((await call("writer/convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId: "c1", summary: { kind: "interrogation" } } }, { token: SCRIPTER })).status).toBe(403);
+    expect((await call("writer/r2/url", { key: `${SCRIPT_KEYS}scripts/i1/body/1-ff.json` }, { token: SCRIPTER })).status).toBe(200);
+    expect((await call("writer/r2/url", { key: `${SCRIPT_KEYS}scripts/c1/body/1-ff.json` }, { token: SCRIPTER })).status).toBe(403);
+    // Only the old names of script mode's own functions: nothing else gets in under them.
+    expect((await call("writer/convex", { kind: "mutation", path: "writer:setHandoff", args: {} }, { token: ADMIN })).status).toBe(403);
+    expect((await call("convex", { kind: "mutation", path: "writer:commitScript", args: {} }, { token: ADMIN })).status).toBe(403);
   });
 
   it("a project's chat, exports, research and reviews are only for who may work on it (Nov 4)", async () => {
@@ -365,7 +401,7 @@ describe("relay cloud endpoints", () => {
   });
 
   it("Script mode's cloud has its own limit, not the 4 a minute of maps and lookups", async () => {
-    const read = (limits: Partial<Env>) => call("writer/convex", { kind: "query", path: "writer:listScripts" }, { env: envOf(limits) });
+    const read = (limits: Partial<Env>) => call("scripts/convex", { kind: "query", path: "scripts:listScripts" }, { env: envOf(limits) });
     const no = { limit: async () => ({ success: false }) };
     const yes = { limit: async () => ({ success: true }) };
     expect((await read({ BURST: no, CLOUD_BURST: yes } as Partial<Env>)).status).toBe(200);
@@ -375,7 +411,7 @@ describe("relay cloud endpoints", () => {
   it("publishes Script mode's capabilities with Edit's, their ids unchanged", async () => {
     const answer = await relay.fetch(new Request("https://relay.test/.well-known/spheceo-app.json"), envOf());
     const ids = ((await answer.json()) as { capabilities: { id: string }[] }).capabilities.map((one) => one.id);
-    for (const id of ["edit.bodycam", "scripts.interrogation", "scripts.commentary", "review.lessons"]) expect(ids).toContain(id);
+    for (const id of ["edit.bodycam", "scripts.interrogation", "review.lessons"]) expect(ids).toContain(id);
     expect(ids).not.toContain("review.share");
   });
 
@@ -495,6 +531,15 @@ describe("relay cloud endpoints", () => {
     expect((await call("convex", { kind: "query", path: "edit:listMedia", args: {} })).status).toBe(200);
   });
 
+  it("reads a project saved in a style Edit took out as bodycam, and an old kind's id fails nothing", async () => {
+    await seedCloud([{ projectId: "p4", summary: { style: "horror" } }]);
+    expect((await call("convex", { kind: "mutation", path: "edit:acquireLock", args: { projectId: "p4", holder: "x" } }, { token: EDITOR })).status).toBe(200);
+    const listed = await call("convex", { kind: "query", path: "edit:listProjects", args: {} }, { token: OLD_KINDS });
+    expect(listed.status).toBe(200);
+    expect(((await listed.json()) as { value: unknown[] }).value).toEqual([]);
+    expect((await call("convex", { kind: "query", path: "edit:getProject", args: { projectId: "p4" } }, { token: OLD_KINDS })).status).toBe(403);
+  });
+
   it("keeps a project outside the caller's kinds of video from being read or changed", async () => {
     await seedCloud([bodycam, { projectId: "p2", summary: { style: "bodycam", subtitles: true } }, { projectId: "p3", summary: { footageOnly: true } }]);
     // A subtitler: the bodycam edit is left out of the list, refused when opened, locked or saved.
@@ -588,16 +633,16 @@ describe("relay cloud endpoints", () => {
     await seedCloud([]);
     // The review still there: only an admin.
     await putRow(d1.db, "reviews", { app: "edit", sourceId: "p1", title: "P1", token: "tok-p1-1234567890", access: "open", currentVersion: 1, openCount: 0, noteCount: 0, createdBy: "e", createdAt: 1, updatedAt: 1 });
-    expect((await call("r2/delete", { keys: files }, { token: WRITER })).status).toBe(403);
-    expect((await call("r2/list", { prefix: "edit/reviews/p1/" }, { token: WRITER })).status).toBe(403);
+    expect((await call("r2/delete", { keys: files }, { token: SCRIPTER })).status).toBe(403);
+    expect((await call("r2/list", { prefix: "edit/reviews/p1/" }, { token: SCRIPTER })).status).toBe(403);
     // Gone: anyone signed in deletes and lists its files, nothing beyond them.
     await clearD1("reviews");
-    expect((await call("r2/delete", { keys: files }, { token: WRITER })).status).toBe(200);
-    expect((await call("r2/list", { prefix: "edit/reviews/p1/" }, { token: WRITER })).status).toBe(200);
+    expect((await call("r2/delete", { keys: files }, { token: SCRIPTER })).status).toBe(200);
+    expect((await call("r2/list", { prefix: "edit/reviews/p1/" }, { token: SCRIPTER })).status).toBe(200);
     expect((await call("r2/delete", { keys: files })).status).toBe(200);
-    expect((await call("r2/delete", { keys: [...files, "edit/reviews/p2/v1/edit.mp4"] }, { token: WRITER })).status).toBe(403);
-    expect((await call("r2/delete", { keys: ["edit/originals/drive/f/a.mp4"] }, { token: WRITER })).status).toBe(403);
-    expect((await call("r2/list", { prefix: "edit/reviews/" }, { token: WRITER })).status).toBe(403);
+    expect((await call("r2/delete", { keys: [...files, "edit/reviews/p2/v1/edit.mp4"] }, { token: SCRIPTER })).status).toBe(403);
+    expect((await call("r2/delete", { keys: ["edit/originals/drive/f/a.mp4"] }, { token: SCRIPTER })).status).toBe(403);
+    expect((await call("r2/list", { prefix: "edit/reviews/" }, { token: SCRIPTER })).status).toBe(403);
   });
 
   it("whoever may work on a project deletes its export archives, never footage or another project's (Nov 11)", async () => {
@@ -694,7 +739,7 @@ describe("relay cloud: Edit's queued files", () => {
     await clearD1("cleanup");
     const c1 = await putRow(d1.db, "cleanup", { kind: "r2", target: "edit/reviews/p1/v1/video.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
     const c2 = await putRow(d1.db, "cleanup", { kind: "r2", target: "edit/reviews/p1/v1/broken.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    await putRow(d1.db, "cleanup", { kind: "r2", target: "writer/x", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    await putRow(d1.db, "cleanup", { kind: "r2", target: `${SCRIPT_KEYS}x`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
     const deleted: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       const key = decodeURIComponent(new URL(String(url)).pathname.split("/").slice(2).join("/"));
@@ -735,28 +780,30 @@ describe("relay cloud: Edit's queued files", () => {
     expect(await d1.db.prepare('SELECT "attempts" FROM "cleanup" WHERE "_id" = ?').bind(c3).first()).toEqual({ attempts: 1 });
   });
 
-  it("deletes an archived script's footage the archive queued, and nothing else under writer/ (Dec 16)", async () => {
+  it("deletes an archived script's footage the archive queued, and nothing else under the scripts' keys (Dec 16)", async () => {
     await clearD1("cleanup");
-    const c1 = await putRow(d1.db, "cleanup", { kind: "writer-footage", target: "writer/scripts/abc1/files/u-1/proxy.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    const c2 = await putRow(d1.db, "cleanup", { kind: "writer-footage", target: "writer/scripts/abc1/files/u-1/transcript.json", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    const c3 = await putRow(d1.db, "cleanup", { kind: "r2", target: "writer/scripts/abc1/files/u-1/pieces/00.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
-    const c4 = await putRow(d1.db, "cleanup", { kind: "writer-footage", target: "writer/scripts/abc1/", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c1 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/proxy.mp4`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c2 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/transcript.json`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c3 = await putRow(d1.db, "cleanup", { kind: "r2", target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/pieces/00.mp4`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c4 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    // Queued by the relay of nightly-143, before script mode's rename: deleted all the same.
+    const c5 = await putRow(d1.db, "cleanup", { kind: "writer-footage", target: "writer/scripts/abc2/files/u-1/proxy.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
     const deleted: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       deleted.push(decodeURIComponent(new URL(String(url)).pathname.split("/").slice(2).join("/")));
       return new Response(null, { status: 204 });
     }));
     const env = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "key", R2_SECRET_ACCESS_KEY: "secret", R2_BUCKET: "bucket", DB: d1.db } as unknown as Env;
-    expect(await emptyCleanups(env)).toEqual({ deleted: 1, failed: 3 });
-    expect(deleted).toEqual(["writer/scripts/abc1/files/u-1/proxy.mp4"]);
-    expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(c1).first()).toBeNull();
+    expect(await emptyCleanups(env)).toEqual({ deleted: 2, failed: 3 });
+    expect(deleted.sort()).toEqual([`${SCRIPT_KEYS}scripts/abc1/files/u-1/proxy.mp4`, "writer/scripts/abc2/files/u-1/proxy.mp4"]);
+    for (const gone of [c1, c5]) expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(gone).first()).toBeNull();
     for (const kept of [c2, c3, c4]) expect(await d1.db.prepare('SELECT "attempts", "lastError" FROM "cleanup" WHERE "_id" = ?').bind(kept).first()).toEqual({ attempts: 1, lastError: "not an archived script's footage" });
   });
 
-  it("sends the footage sweep what Writer's live scripts keep in Edit's originals, and stops when one can't be read", async () => {
-    await clearD1("writerScripts", "editProjects", "editMedia", "cleanup");
-    await seedScript({ scriptId: "s1", files: [{ name: "edit-shared.json", key: "writer/scripts/s1/files/r1/edit-shared.json", size: 10 }, { name: "chat.json", key: "writer/scripts/s1/files/r1/chat.json", size: 10 }] });
-    await seedScript({ scriptId: "s2", deletedAt: 5, files: [{ name: "edit-shared.json", key: "writer/scripts/s2/files/r1/edit-shared.json", size: 10 }] });
+  it("sends the footage sweep what the live scripts keep in Edit's originals, and stops when one can't be read", async () => {
+    await clearD1(SCRIPTS_TABLE, "editProjects", "editMedia", "cleanup");
+    await seedScript({ scriptId: "s1", files: [{ name: "edit-shared.json", key: `${SCRIPT_KEYS}scripts/s1/files/r1/edit-shared.json`, size: 10 }, { name: "chat.json", key: `${SCRIPT_KEYS}scripts/s1/files/r1/chat.json`, size: 10 }] });
+    await seedScript({ scriptId: "s2", deletedAt: 5, files: [{ name: "edit-shared.json", key: `${SCRIPT_KEYS}scripts/s2/files/r1/edit-shared.json`, size: 10 }] });
     let broken = false;
     vi.stubGlobal("fetch", vi.fn(async () => {
       if (broken) return new Response("<Error><Code>InternalError</Code></Error>", { status: 500 });
@@ -853,7 +900,7 @@ describe("relay: the team's Google Drive, its token kept here (Nov 4)", () => {
     const upstream = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       if (url.host === "oauth2.googleapis.com") return Response.json({ access_token: "ya29.team", expires_in: 3599 });
-      if (url.pathname === "/drive/v3/files" && (url.searchParams.get("q") ?? "").includes("Writer scripts")) return Response.json({ files: [{ id: "writerFolder01" }] });
+      if (url.pathname === "/drive/v3/files" && (url.searchParams.get("q") ?? "").includes(DOCS_FOLDER)) return Response.json({ files: [{ id: "docsFolder01" }] });
       if (url.searchParams.get("fields") === "parents") return Response.json({ parents: url.pathname.includes("insideFile") ? [EXPORTS] : ["someOtherFolder"] });
       return new Response(init?.method === "POST" ? "{}" : "bytes", { headers: { "content-type": "application/octet-stream", location: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc" } });
     });
@@ -889,10 +936,30 @@ describe("relay: the team's Google Drive, its token kept here (Nov 4)", () => {
     expect(upstream.mock.calls.filter(([input]) => !String(input).includes("oauth2"))).toHaveLength(0);
     // Edit's own searches, as its server builds them.
     expect((await list("'abcdefghijk1' in parents and trashed = false")).status).toBe(200);
-    expect((await list("name = 'Writer scripts' and mimeType = 'application/vnd.google-apps.folder' and 'root' in parents and trashed = false")).status).toBe(200);
-    expect((await list("'writerFolder01' in parents and mimeType = 'application/vnd.google-apps.document' and appProperties has { key='writerScript' and value='abcdef12' }")).status).toBe(200);
+    expect((await list(`name = '${DOCS_FOLDER}' and mimeType = 'application/vnd.google-apps.folder' and 'root' in parents and trashed = false`)).status).toBe(200);
+    expect((await list(`'docsFolder01' in parents and mimeType = 'application/vnd.google-apps.document' and appProperties has { key='${DOC_SCRIPT_PROPERTY}' and value='abcdef12' }`)).status).toBe(200);
     // An admin may search.
     expect((await list("name contains 'contract'", ADMIN)).status).toBe(200);
+  });
+
+  it("lets the Rust server's Docs folder through as it asks for it: searched for by a teammate, made when missing", async () => {
+    // Read from the server's source (script/docs.rs), so a rename there that the gateway would refuse fails here.
+    const docs = fs.readFileSync(new URL("../../../../crates/edit-server/src/script/docs.rs", import.meta.url), "utf8");
+    const constant = (name: string) => new RegExp(`const ${name}: &str = "([^"]*)";`).exec(docs)?.[1];
+    const folder = constant("FOLDER");
+    const mime = constant("FOLDER_MIME");
+    const template = /let query = format!\("(name = '\{FOLDER\}'[^"]*)"\);/.exec(docs)?.[1];
+    expect([folder, mime, template].every((one) => one !== undefined)).toBe(true);
+    const q = template!.replace("{FOLDER}", folder!).replace("{FOLDER_MIME}", mime!);
+    const upstream = stand();
+    const found = await ask("GET", `www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1`, { token: SUBS });
+    expect(found.status).toBe(200);
+    expect(await found.json()).toEqual({ files: [{ id: "docsFolder01" }] });
+    for (const token of [PERSON, ADMIN]) {
+      const made = await ask("POST", "www.googleapis.com/drive/v3/files?fields=id", { token, body: JSON.stringify({ name: folder, mimeType: mime }) });
+      expect(made.status).toBe(200);
+    }
+    expect(upstream.mock.calls.filter(([input]) => !String(input).includes("oauth2")).length).toBeGreaterThanOrEqual(3);
   });
 
   it("gives the YouTube proxy only to someone with a kind of work", async () => {
@@ -940,13 +1007,13 @@ describe("relay: the team's Google Drive, its token kept here (Nov 4)", () => {
     expect((await share("insideFile123", { type: "anyone", role: "writer" })).status).toBe(403);
     // A script's Doc: multipart, into the scripts' folder only.
     const docx = (parents: string[]) => ask("POST", "www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,createdTime", { type: "multipart/related; boundary=b1", body: `--b1\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ name: "S", parents })}\r\n--b1\r\nContent-Type: x\r\n\r\nDOCX\r\n--b1--` });
-    expect((await docx(["writerFolder01"])).status).toBe(200);
+    expect((await docx(["docsFolder01"])).status).toBe(200);
     expect((await docx(["someOtherFolder"])).status).toBe(403);
     // The scripts' folder is the only folder made.
     const folder = (body: unknown) => ask("POST", "www.googleapis.com/drive/v3/files?fields=id", { body: JSON.stringify(body) });
-    expect((await folder({ name: "Writer scripts", mimeType: "application/vnd.google-apps.folder" })).status).toBe(200);
+    expect((await folder({ name: `${DOCS_FOLDER}`, mimeType: "application/vnd.google-apps.folder" })).status).toBe(200);
     expect((await folder({ name: "Anything", mimeType: "application/vnd.google-apps.folder" })).status).toBe(403);
-    expect((await folder({ name: "Writer scripts", mimeType: "application/vnd.google-apps.folder", parents: ["x"] })).status).toBe(403);
+    expect((await folder({ name: `${DOCS_FOLDER}`, mimeType: "application/vnd.google-apps.folder", parents: ["x"] })).status).toBe(403);
   });
 });
 

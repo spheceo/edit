@@ -1,4 +1,4 @@
-//! `edit scripts` and `edit script` (cli_script.ts, #54): Writer script commands mirroring `edit projects` /
+//! `edit scripts` and `edit script` (cli_script.ts, #54): script commands mirroring `edit projects` /
 //! `edit project`.
 //!
 //!   edit scripts                                         short · title · channel · status · review link · id
@@ -14,7 +14,7 @@
 use crate::client::Client;
 use crate::commands::new::{
     channel_from_card, channel_named, default_channel, needs_first_build, read_trello_card,
-    start_writer_script, Start,
+    start_script, Start,
 };
 use crate::flags::Flags;
 use crate::json::J;
@@ -45,11 +45,11 @@ pub fn detach_words(name: &str, short: &str, answer: &J) -> String {
     let blocks = detached.get("blocks").num().unwrap_or(0.0) as u64;
     let source = detached.get("source").str().unwrap_or("a pasted script");
     let scripts = answer.get("scripts").arr();
-    let writer = if scripts.is_empty() {
+    let named = if scripts.is_empty() {
         String::new()
     } else {
         format!(
-            "; Writer script {} no longer names it as its edit",
+            "; script {} no longer names it as its edit",
             scripts
                 .iter()
                 .map(|one| short_id(one.text()))
@@ -58,7 +58,7 @@ pub fn detach_words(name: &str, short: &str, answer: &J) -> String {
         )
     };
     format!(
-        "{name} ({short}): detached from its script ({source}, {blocks} block{}){writer}. Its clips and media stay.",
+        "{name} ({short}): detached from its script ({source}, {blocks} block{}){named}. Its clips and media stay.",
         if blocks == 1 { "" } else { "s" }
     )
 }
@@ -101,7 +101,7 @@ fn spaced(text: &str) -> String {
 /// `edit scripts`: a line each, its channel by name; the title, review link and full id cut first.
 pub fn scripts_table(scripts: &[J], room: usize, channels: &[(String, String)]) -> String {
     if scripts.is_empty() {
-        return "No Writer scripts yet".to_owned();
+        return "No scripts yet".to_owned();
     }
     let show_where = scripts
         .iter()
@@ -172,7 +172,7 @@ pub fn scripts_table(scripts: &[J], room: usize, channels: &[(String, String)]) 
 fn author(id: &str) -> String {
     match id {
         "you" => "the producer",
-        "claude" => "Writer",
+        "claude" => "Claude",
         "edit" => "the edit",
         "before" => "as it was",
         "kept" => "kept",
@@ -338,35 +338,6 @@ pub fn outline_text(outline: &J, room: usize) -> String {
         outline.get("title").text(),
         outline.get("short").text()
     );
-    if outline.get("commentary").is_true() {
-        let mut lines = vec![format!("{title} — commentary outline")];
-        for section in outline.get("sections").arr() {
-            lines.push(String::new());
-            lines.push(format!(
-                "## {}. {}",
-                section.get("index").cell(),
-                section.get("heading").text()
-            ));
-            for paragraph in section.get("paragraphs").arr() {
-                let clips = paragraph.get("clips").num().unwrap_or(0.0);
-                let clips = if clips > 0.0 {
-                    format!(", {} clips", J::number_text(clips))
-                } else {
-                    String::new()
-                };
-                lines.push(format!(
-                    "  p{} ({} words{clips}): {}",
-                    paragraph.get("index").cell(),
-                    paragraph.get("words").cell(),
-                    clip(
-                        &spaced(paragraph.get("text").text()),
-                        room.saturating_sub(28).max(40)
-                    )
-                ));
-            }
-        }
-        return lines.join("\n");
-    }
     let items = outline.get("items").arr();
     let mut lines = vec![format!(
         "{title} — {} · {} items",
@@ -458,7 +429,7 @@ async fn channel_for_new(
         .ok_or_else(|| Fail::new("Choose a channel with --channel."))
 }
 
-/// Follows a Writer script's work to its end, as `--wait` does: its exit code as the command's.
+/// Follows a script's work to its end, as `--wait` does: its exit code as the command's.
 async fn follow(client: &Client, given: &Flags, found_id: &str, title: &str) -> Res<()> {
     let timeout = timeout_of(given.get("timeout").as_deref())?;
     let query = vec![
@@ -489,7 +460,7 @@ async fn follow(client: &Client, given: &Flags, found_id: &str, title: &str) -> 
 }
 
 fn script_path(id: &str) -> String {
-    format!("/api/writer/scripts/{}", encode(id))
+    format!("/api/script/scripts/{}", encode(id))
 }
 
 /// `edit scripts …` or `edit script …`.
@@ -505,9 +476,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             return Err(Fail::new(SCRIPTS_USAGE));
         }
         let url = if given.has("all") {
-            "/api/host/writer-scripts?all=1"
+            "/api/host/scripts?all=1"
         } else {
-            "/api/host/writer-scripts"
+            "/api/host/scripts"
         };
         let (listed, done) = tokio::join!(client.api("GET", url, None), client.done_keys());
         let listed = listed?;
@@ -553,7 +524,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let pulled = client
                 .api(
                     "POST",
-                    "/api/host/writer-scripts/pull",
+                    "/api/host/scripts/pull",
                     Some(&obj! { "ref" => reference }),
                 )
                 .await?;
@@ -605,7 +576,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 no_build: false,
                 card: peek,
             };
-            let (script, card) = start_writer_script(client, &inputs, options).await?;
+            let (script, card) = start_script(client, &inputs, options).await?;
             let id = script.get("id").text().to_owned();
             let short = short_id(&id);
             if !given.has("wait") {
@@ -617,7 +588,11 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 out(&if given.json {
                     value.pretty()
                 } else {
-                    format!("{} ({short}): Writer script started on {}. Follow with: edit wait script {short}", script.get("title").text(), channel.get("title").text())
+                    format!(
+                        "{} ({short}): script started on {}. Follow with: edit wait script {short}",
+                        script.get("title").text(),
+                        channel.get("title").text()
+                    )
                 });
                 return Ok(());
             }
@@ -631,7 +606,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let [reference] = more else {
                 return Err(Fail::new("usage: edit script build <id|review link> [--note <note>] [--no-review] [--wait]"));
             };
-            let found = client.resolve_writer_script(reference).await?;
+            let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
                 found.get("id").text(),
                 found.get("short").text(),
@@ -657,7 +632,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             if words.is_empty() {
                 return Err(Fail::new("usage: edit script revise <id|review link> \"<request>\" [--wait] [--timeout 1h] [--notify]"));
             }
-            let found = client.resolve_writer_script(reference).await?;
+            let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
                 found.get("id").text(),
                 found.get("short").text(),
@@ -700,7 +675,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     "usage: edit script proposals <id|review link> [accept|reject] [<pid>…]",
                 ));
             };
-            let found = client.resolve_writer_script(reference).await?;
+            let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
                 found.get("id").text(),
                 found.get("short").text(),
@@ -790,7 +765,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let [reference] = more else {
                 return Err(Fail::new("usage: edit script versions <id|review link>"));
             };
-            let found = client.resolve_writer_script(reference).await?;
+            let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
                 found.get("id").text(),
                 found.get("short").text(),
@@ -816,7 +791,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     "usage: edit script restore <id|review link> <version>",
                 ));
             };
-            let found = client.resolve_writer_script(reference).await?;
+            let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
                 found.get("id").text(),
                 found.get("short").text(),
@@ -862,7 +837,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     "usage: edit script share <id|review link> [--wait] [--timeout 1h] [--notify]",
                 ));
             };
-            let found = client.resolve_writer_script(reference).await?;
+            let found = client.resolve_script(reference).await?;
             let (id, short, title) = (
                 found.get("id").text(),
                 found.get("short").text(),
@@ -918,13 +893,13 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             if !more.is_empty() {
                 return Err(Fail::new(SCRIPT_USAGE));
             }
-            let found = client.resolve_writer_script(first).await?;
+            let found = client.resolve_script(first).await?;
             let id = found.get("id").text();
             if given.has("outline") {
                 let outline = client
                     .api(
                         "GET",
-                        &format!("/api/host/writer-scripts/{}/outline", encode(id)),
+                        &format!("/api/host/scripts/{}/outline", encode(id)),
                         None,
                     )
                     .await?;
@@ -964,16 +939,16 @@ mod tests {
 
     #[test]
     fn detach_says_what_was_let_go() {
-        let answer = J::parse(r#"{"detached":{"source":"writer:6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50","blocks":12},"scripts":["6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50"],"rev":7}"#).unwrap();
+        let answer = J::parse(r#"{"detached":{"source":"script:6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50","blocks":12},"scripts":["6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50"],"rev":7}"#).unwrap();
         let said = detach_words("Six Cases", "kx7jh", &answer);
         assert!(
-            said.starts_with("Six Cases (kx7jh): detached from its script (writer:6f1c2a9e"),
+            said.starts_with("Six Cases (kx7jh): detached from its script (script:6f1c2a9e"),
             "{said}"
         );
         assert!(said.contains("12 blocks"), "{said}");
         assert!(
             said.contains(&format!(
-                "Writer script {} no longer names it",
+                "script {} no longer names it",
                 short_id("6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50")
             )),
             "{said}"

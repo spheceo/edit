@@ -7,7 +7,7 @@ import { overallLine, stepName, stepRight, stepShare } from "./share-steps";
  * Nov 22, the mock's second state): one number with its time left and one
  * bar, then each step on its own line, done with how long it took, under way
  * with its own bar, waiting with what it will send. Every figure is the
- * server's (writer/reviews.ts shareState); a step it can't count says how
+ * server's (script/reviews.ts shareState); a step it can't count says how
  * long it has run instead. Done, the same list says what each took.
  */
 export function ShareSteps({ steps, version, durationMs }: { steps: ShareStep[]; version?: number; durationMs?: number }) {

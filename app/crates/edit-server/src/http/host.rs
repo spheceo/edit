@@ -239,7 +239,7 @@ pub fn check_api_access(
     }
     // Native players and FFmpeg read local media with `?token=`.
     if read
-        && (media_path(path) || writer_proxy(path))
+        && (media_path(path) || script_proxy(path))
         && query
             .and_then(|query| query_param(query, "token"))
             .is_some_and(|given| same_secret(&given, token))
@@ -262,9 +262,9 @@ fn idea_frames(path: &str) -> bool {
         .is_some_and(|token| !token.is_empty() && !token.contains('/'))
 }
 
-/// `/api/writer/scripts/{id}/proxy`.
-fn writer_proxy(path: &str) -> bool {
-    path.strip_prefix("/api/writer/scripts/")
+/// `/api/script/scripts/{id}/proxy`.
+fn script_proxy(path: &str) -> bool {
+    path.strip_prefix("/api/script/scripts/")
         .and_then(|rest| rest.strip_suffix("/proxy"))
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }

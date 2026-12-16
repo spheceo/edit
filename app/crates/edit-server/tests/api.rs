@@ -243,7 +243,7 @@ async fn projects_are_made_read_and_listed() {
     assert_eq!(wrong.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         wrong.text(),
-        "Failed to deserialize the JSON body into the target type: style: unknown variant `musical`, expected one of `bodycam`, `interrogation`, `courtroom`, `commentary`, `shorts`"
+        "Failed to deserialize the JSON body into the target type: style: unknown variant `musical`, expected one of `bodycam`, `interrogation`, `courtroom`, `shorts`"
     );
     let unnamed = client.post("/api/projects", json!({})).await;
     assert_eq!(

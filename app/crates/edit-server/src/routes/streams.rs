@@ -86,6 +86,8 @@ async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool) {
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => continue,
             },
+            // The server is stopping: the page reconnects to the next one.
+            () = app.platform.closing() => break,
         };
         if socket.send(Message::Text(text.into())).await.is_err() {
             break;
@@ -143,6 +145,7 @@ async fn events(
                 },
                 () = tokio::time::sleep(BEAT_AFTER) => line(json!({ "beat": now_ms() })),
                 () = send.closed() => return,
+                () = app.platform.closing() => return,
             };
             if send.send(said).await.is_err() {
                 return;

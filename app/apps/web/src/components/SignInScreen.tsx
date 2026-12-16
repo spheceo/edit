@@ -3,11 +3,15 @@
 // device (Edit over Tailscale), or when asked, a code typed at the accounts site. A newer Edit offers itself here
 // too: updating needs no sign-in, and a build whose sign-in is broken is mended only by the next one (Dec 16, JJ on
 // nightly-139: "I can't update cuz I can't sign in").
+// The accounts site out of reach is said only once the server has looked and it didn't answer; the server looks again
+// by itself every few seconds then (and at once when the browser sees the network come back), and the page hears it
+// (the gate's asks, the `account` event), so the note goes and the buttons wake with nothing to press. It had a "Try
+// again" that only read the old answer again, and a Mac that opened Edit offline kept the note for ten minutes, Dec 16.
 
-import { ExternalLink, RotateCw } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
-import { accountAskAgainMs, accountGate, loadAccount, onThisMac, signIn, signInWithCode, useAccount } from "../lib/account";
+import { accountAskAgainMs, accountGate, checkAccountsSite, loadAccount, onThisMac, signIn, signInWithCode, useAccount } from "../lib/account";
 import { Tile } from "./Logo";
 import { Loader } from "./Logo";
 import { Button } from "./ui";
@@ -28,6 +32,14 @@ export function SignInGate({ children }: { children: ReactNode }) {
     const timer = window.setInterval(() => void loadAccount(), again);
     return () => window.clearInterval(timer);
   }, [again]);
+  // The network back: the accounts site is looked at now, not at the server's next look.
+  const signingIn = gate === "sign-in";
+  useEffect(() => {
+    if (!signingIn) return;
+    const back = () => void checkAccountsSite();
+    window.addEventListener("online", back);
+    return () => window.removeEventListener("online", back);
+  }, [signingIn]);
   // Who's signed in still coming: Edit's loader, as the page shows before the app's code is in.
   if (gate === "waiting")
     return (
@@ -58,6 +70,7 @@ function SignInScreen() {
   const waiting = useAccount((state) => state.waiting);
   const local = onThisMac();
   const device = account.device;
+  const unreachable = account.available === false;
   return (
     <div className="grid h-full place-items-center overflow-y-auto px-6 py-12 text-[14px] leading-normal">
       <div className="w-[330px]">
@@ -87,7 +100,7 @@ function SignInScreen() {
             </p>
             {local ? (
               <>
-                <Button size="lg" className="w-full border-line-strong bg-panel hover:bg-raised" disabled={waiting || !account.available} onClick={() => void signIn()}>
+                <Button size="lg" className="w-full border-line-strong bg-panel hover:bg-raised" disabled={waiting || unreachable} onClick={() => void signIn()}>
                   <GoogleG />
                   {waiting ? "Finish signing in in your browser…" : "Continue with Google"}
                 </Button>
@@ -95,7 +108,7 @@ function SignInScreen() {
                   On another device?{" "}
                   <button
                     className="text-secondary underline decoration-line-strong underline-offset-[3px] hover:text-fg disabled:opacity-45"
-                    disabled={waiting || !account.available}
+                    disabled={waiting || unreachable}
                     onClick={() => void signInWithCode()}
                   >
                     Sign in with a code
@@ -103,19 +116,16 @@ function SignInScreen() {
                 </p>
               </>
             ) : (
-              <Button size="lg" className="w-full border-line-strong bg-panel hover:bg-raised" disabled={waiting || !account.available} onClick={() => void signInWithCode()}>
+              <Button size="lg" className="w-full border-line-strong bg-panel hover:bg-raised" disabled={waiting || unreachable} onClick={() => void signInWithCode()}>
                 {waiting ? "Starting…" : "Sign in with a code"}
               </Button>
             )}
           </>
         )}
 
-        {!account.available && (
-          <div className="mt-5 flex items-center gap-2 rounded-lg bg-warning-soft px-3 py-2.5 text-[13px] text-warning">
-            Can’t reach {account.accounts.replace(/^https?:\/\//u, "")} right now.
-            <button className="ml-auto inline-flex items-center gap-1 text-fg underline-offset-2 hover:underline" onClick={() => void loadAccount()}>
-              <RotateCw size={12} /> Try again
-            </button>
+        {unreachable && (
+          <div className="mt-5 rounded-lg bg-warning-soft px-3 py-2.5 text-[13px] text-warning">
+            Can’t reach {account.accounts.replace(/^https?:\/\//u, "")} right now. Edit keeps trying.
           </div>
         )}
         {account.problem !== null && <div className="mt-4 text-[13px] text-danger">{account.problem}</div>}

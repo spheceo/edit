@@ -3,7 +3,7 @@
 //! relay (`/v1/cloud/r2/*`) and move the bytes straight to R2; Convex calls
 //! go through `/v1/cloud/convex`.
 //!
-//! - Keys are Edit's (`edit/…`; Script mode's `writer/…` for uploads), no
+//! - Keys are Edit's (`edit/…`; script mode's under `SCRIPT_KEYS` for uploads), no
 //!   empty, `.` or `..` segments, no control characters or backslashes.
 //! - Uploads: one PUT when it fits in a part, else a multipart upload of
 //!   16 MiB parts, eight at once, each part tried four times (2, 4, 8 s
@@ -39,6 +39,10 @@ use crate::diag;
 use crate::files::now_ms;
 use crate::relay::Relay;
 use crate::service::{self, Kind, ServiceError};
+
+/// Where script mode's files sit in the team's R2 bucket. The prefix is the one they were first stored under; the
+/// review site and Repack read the same keys, so it stays until they move with it (TODO.md).
+pub const SCRIPT_KEYS: &str = "writer/";
 
 const MIB: u64 = 1024 * 1024;
 /// A file's parts, and how many go at once.
@@ -186,22 +190,22 @@ fn check_key(key: &str) -> Result<(), CloudError> {
     }
 }
 
-/// A key an upload may go to: Edit's, or Script mode's (`writer/`), by the same rule.
+/// A key an upload may go to: Edit's, or script mode's (`SCRIPT_KEYS`), by the same rule.
 fn check_upload_key(key: &str) -> Result<(), CloudError> {
-    let writer = key
-        .strip_prefix("writer/")
+    let script = key
+        .strip_prefix(SCRIPT_KEYS)
         .is_some_and(|rest| valid_key(&format!("edit/{rest}")));
-    if valid_key(key) || writer {
+    if valid_key(key) || script {
         Ok(())
     } else {
         check_key(key)
     }
 }
 
-/// The relay's R2 route for `key`: Script mode's keys go through its writer routes.
+/// The relay's R2 route for `key`: script mode's keys go through its own routes.
 fn r2(key: &str, route: &str) -> String {
-    if key.starts_with("writer/") {
-        format!("writer/r2/{route}")
+    if key.starts_with(SCRIPT_KEYS) {
+        format!("scripts/r2/{route}")
     } else {
         format!("r2/{route}")
     }
@@ -954,7 +958,8 @@ impl Cloud {
     ) -> Result<String, CloudError> {
         let script = verb != Verb::Put
             && key
-                .strip_prefix("writer/scripts/")
+                .strip_prefix(SCRIPT_KEYS)
+                .and_then(|rest| rest.strip_prefix("scripts/"))
                 .is_some_and(|rest| valid_key(&format!("edit/scripts/{rest}")));
         if !script {
             check_key(key)?;
@@ -1270,6 +1275,10 @@ impl Cloud {
             progress.add(up);
         }
         let shared = Arc::new(Mutex::new(state.clone()));
+        // The journal is written one part at a time, each write taking the newest state when its turn comes: parts
+        // finish side by side, and a snapshot taken earlier but written later would drop a part already up (it was
+        // then sent again on the next try).
+        let journaling = tokio::sync::Mutex::new(());
         let failed = AtomicBool::new(false);
         let results: Vec<Result<(), CloudError>> = futures_util::stream::iter(missing)
             .map(|n| {
@@ -1279,6 +1288,7 @@ impl Cloud {
                     (state.key.clone(), state.upload_id.clone(), state.part);
                 let journal = journal.map(Path::to_path_buf);
                 let failed = &failed;
+                let journaling = &journaling;
                 async move {
                     if failed.load(Ordering::Acquire) {
                         return Ok(());
@@ -1301,12 +1311,11 @@ impl Cloud {
                         .put_part(&key, &upload_id, n, Arc::new(data), progress)
                         .await
                         .inspect_err(|_| failed.store(true, Ordering::Release))?;
-                    let saved = {
-                        let mut held = shared.lock();
-                        held.parts.insert(n.to_string(), etag);
-                        held.clone()
-                    };
+                    shared.lock().parts.insert(n.to_string(), etag);
                     if let Some(journal) = journal {
+                        // Ends when the write before it is on disk (each is one small file).
+                        let _turn = journaling.lock().await;
+                        let saved = shared.lock().clone();
                         blocking(move || write_journal(&journal, &saved)).await??;
                     }
                     let _ = source;
@@ -1387,7 +1396,7 @@ impl Cloud {
                 .retry(&format!("upload of {key}"), || {
                     let data = Arc::clone(&data);
                     async move {
-                        let url = if key.starts_with("writer/") {
+                        let url = if key.starts_with(SCRIPT_KEYS) {
                             self.relay_json(
                                 &r2(key, "url"),
                                 &json!({ "key": key, "method": "PUT" }),
@@ -1946,8 +1955,8 @@ mod tests {
         assert!(!valid_key("edit/../a"));
         assert!(!valid_key("edit/a\\b"));
         assert!(!valid_key("edit/a\u{1}"));
-        assert!(check_upload_key("writer/scripts/a.json").is_ok());
-        assert!(check_upload_key("writer/../a").is_err());
+        assert!(check_upload_key(&format!("{SCRIPT_KEYS}scripts/a.json")).is_ok());
+        assert!(check_upload_key(&format!("{SCRIPT_KEYS}../a")).is_err());
     }
 
     #[test]

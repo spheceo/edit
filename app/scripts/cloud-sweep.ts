@@ -4,8 +4,8 @@
  * Report only unless `--delete`, which writes and deletes nothing; then it
  * deletes only what has been unreferenced at every deleting run for
  * GRACE_DAYS (a teammate's Mac may hold a project not pushed yet), noted in
- * `edit/sweep/unreferenced.json`. What a live Writer script uses is read from
- * its `edit-shared.json` under `writer/scripts/` (read only). The bucket is
+ * `edit/sweep/unreferenced.json`. What a live script uses is read from
+ * its `edit-shared.json` under script mode's R2 prefix (read only). The bucket is
  * shared with Repack: nothing outside `edit/` is touched.
  *
  *   infisical run --projectId=… --env=dev --path=/edit-relay --silent -- bun scripts/cloud-sweep.ts [--delete]
@@ -81,16 +81,19 @@ for (const card of projects) {
   if (!answer.ok) throw new Error(`a project's body didn't load (${answer.status}): nothing is deleted when one can't be read`);
   read(await answer.text());
 }
+/** Script mode's R2 prefix (crates/edit-server/src/cloud.rs `SCRIPT_KEYS`). */
+const SCRIPT_KEYS = "writer/";
+// Convex names the function by its module in accounts (convex/writer.ts), not Edit's.
 const scripts = (await convex("query", "writer:listScripts", {})) as { scriptId?: string; deletedAt?: number }[];
 for (const row of scripts) {
   if (row.deletedAt !== undefined && row.deletedAt !== null) continue;
   read(JSON.stringify(row));
-  // The footage a script uses is named in its edit-shared.json (writer/handoff.ts), pushed with its files, not in
+  // The footage a script uses is named in its edit-shared.json (script/handoff.ts), pushed with its files, not in
   // its row: read here, every version of it, or that footage counts as unused (Nov 11: 83.7 GB of live scripts' originals).
   if (typeof row.scriptId !== "string") throw new Error("a script without an id: nothing is deleted when one can't be read");
   let token: string | undefined;
   do {
-    const page = await s3.list({ prefix: `writer/scripts/${row.scriptId}/files/`, maxKeys: 1000, ...(token !== undefined ? { continuationToken: token } : {}) });
+    const page = await s3.list({ prefix: `${SCRIPT_KEYS}scripts/${row.scriptId}/files/`, maxKeys: 1000, ...(token !== undefined ? { continuationToken: token } : {}) });
     for (const one of page.contents ?? []) if (one.key.endsWith("/edit-shared.json")) read(await s3.file(one.key).text());
     token = page.isTruncated === true ? page.nextContinuationToken : undefined;
   } while (token !== undefined);

@@ -7,6 +7,7 @@ import { allow, budgetKey, caller, CHECK_MS, forgetKeys, readCutOffsWith, useKey
 import { cloud } from "../../../relay/src/cloud";
 import { mayWork, reportRefused, shapeOf, WRITABLE } from "../../../relay/src/authz";
 import relay, { type Env } from "../../../relay/src/index";
+import { DOC_KIND_PROPERTY, DOC_SCRIPT_PROPERTY, DOCS_FOLDER } from "../../../relay/src/script_names";
 
 const ISSUER = "https://accounts.example.test";
 let privateKey: CryptoKey;
@@ -75,7 +76,7 @@ describe("relay sign-in gate", () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     expect(((await allow(asked(await token({ perms: ["cloud"] })), env(), "use", "transcribe")) as Response).status).toBe(403);
     expect(((await allow(asked(await token({}, { exp: Math.floor(Date.now() / 1000) - 120 })), env(), "use", "transcribe")) as Response).status).toBe(401);
-    expect(((await allow(asked(await token({}, { aud: "writer" })), env(), "use", "transcribe")) as Response).status).toBe(401);
+    expect(((await allow(asked(await token({}, { aud: "repack" })), env(), "use", "transcribe")) as Response).status).toBe(401);
     expect(((await allow(asked(await token({}, { iss: "https://evil.test" })), env(), "use", "transcribe")) as Response).status).toBe(401);
     expect(((await allow(asked(await token({}, { key: other })), env(), "use", "transcribe")) as Response).status).toBe(401);
     expect(((await allow(asked("not-a-token"), env(), "use", "transcribe")) as Response).status).toBe(401);
@@ -127,7 +128,7 @@ describe("relay sign-in gate", () => {
     listed([{ sub: "person-1", at: Date.now() - 120_000 }]);
     expect(await caller(asked(made), env())).not.toBeNull();
     // Another app's access taken away isn't Edit's.
-    listed([{ sub: "person-1", at: Date.now() + 1_000, aud: "writer" }]);
+    listed([{ sub: "person-1", at: Date.now() + 1_000, aud: "repack" }]);
     expect(await caller(asked(made), env())).not.toBeNull();
     // The list unreadable: nobody is refused for it (the relay never goes down with the accounts site).
     readCutOffsWith(async () => new Response("down", { status: 503 }));
@@ -161,9 +162,9 @@ describe("relay sign-in gate", () => {
     const google = vi.fn(async (input: string | URL) => {
       const url = String(input);
       if (url.startsWith("https://oauth2.googleapis.com/token")) return Response.json({ access_token: "a", expires_in: 3600 });
-      if (url.includes("name+%3D+%27Writer+scripts%27") || url.includes("name = 'Writer scripts'") || decodeURIComponent(url).includes("name = 'Writer scripts'")) return Response.json({ files: [{ id: "folder1" }] });
-      expect(decodeURIComponent(url.replace(/\+/g, " "))).toContain("appProperties has { key='writerScript' and value='abcdef12' }");
-      return Response.json({ files: [{ id: "doc1", name: "(DRAFT) Case", createdTime: "2026-10-30T00:00:00Z", appProperties: { writerKind: "draft" } }] });
+      if (url.includes(`name+%3D+%27${DOCS_FOLDER.replace(/ /g, "+")}%27`) || url.includes(`name = '${DOCS_FOLDER}'`) || decodeURIComponent(url).includes(`name = '${DOCS_FOLDER}'`)) return Response.json({ files: [{ id: "folder1" }] });
+      expect(decodeURIComponent(url.replace(/\+/g, " "))).toContain(`appProperties has { key='${DOC_SCRIPT_PROPERTY}' and value='abcdef12' }`);
+      return Response.json({ files: [{ id: "doc1", name: "(DRAFT) Case", createdTime: "2026-10-30T00:00:00Z", appProperties: { [DOC_KIND_PROPERTY]: "draft" } }] });
     });
     vi.stubGlobal("fetch", google);
     const route = "https://relay/v1/docs/exports?script=abcdef12";

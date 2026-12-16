@@ -588,6 +588,11 @@ func plain(_ value: Any?) -> Any {
   return JSONSerialization.isValidJSONObject([value]) ? value : String(describing: value)
 }
 
+// Never in the Dock, never the app in front: set before the page's window is made (`Page`, below; it was set after,
+// at the end, until Dec 16), so there's no moment this is an ordinary app.
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+
 let arguments = CommandLine.arguments
 let page = Page(width: Int(arguments.count > 1 ? arguments[1] : "") ?? 1920, height: Int(arguments.count > 2 ? arguments[2] : "") ?? 1080)
 
@@ -795,9 +800,6 @@ func handle(_ line: String) {
 }
 
 signal(SIGPIPE, SIG_IGN)
-let app = NSApplication.shared
-// Never in the Dock, never the app in front.
-app.setActivationPolicy(.prohibited)
 // Kept from App Nap, which slows a program with no window on screen to a crawl.
 let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "drawing an effect's frames")
 DispatchQueue.global().async {

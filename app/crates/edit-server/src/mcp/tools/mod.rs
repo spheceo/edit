@@ -1,4 +1,4 @@
-//! Who answers each of the 133 MCP tools (registry.ts's `registerTool` calls, gathered in one table): the editing
+//! Who answers each of the 130 MCP tools (registry.ts's `registerTool` calls, gathered in one table): the editing
 //! tools (`edit`, `plan`, `review`, `look`, `work`, `history`, `batch`), the media and library tools (`media`), what's
 //! heard in the footage (`hearing`: `transcribe`, `media_transcript`, `read_transcript`, `find_in_footage`, `listen`),
 //! the footage's own tools (`footage`: `clean_detect`, `clean_footage`, `set_loudness`, `level_footage`,
@@ -254,42 +254,20 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add("import_link", handler!(crate::links::import_link));
     // shorts.ts: a Short's song
     add("import_music", handler!(crate::short_music::import_music));
-    // commentary_effects.ts
-    add(
-        "commentary_reverb_out",
-        handler!(crate::commentary_effects::commentary_reverb_out),
-    );
     // uploads.ts: a dropped file's words
     add("read_upload", handler!(crate::upload_words::read_upload));
-    // commentary_sources.ts: B-roll research and the details a commentary graphic shows
-    add(
-        "search_broll",
-        handler!(crate::commentary_sources::search_broll),
-    );
+    // commentary_sources.ts: B-roll research and evidence captures (broll.rs)
+    add("search_broll", handler!(crate::broll::search_broll));
     add(
         "read_broll_source",
-        handler!(crate::commentary_sources::read_broll_source),
+        handler!(crate::broll::read_broll_source),
     );
-    add(
-        "import_broll",
-        handler!(crate::commentary_sources::import_broll),
-    );
+    add("import_broll", handler!(crate::broll::import_broll));
     add(
         "record_broll_observations",
-        handler!(crate::commentary_sources::record_broll_observations),
+        handler!(crate::broll::record_broll_observations),
     );
-    add(
-        "youtube_reference",
-        handler!(crate::commentary_sources::youtube_reference),
-    );
-    add(
-        "tweet_reference",
-        handler!(crate::commentary_sources::tweet_reference),
-    );
-    add(
-        "capture_evidence",
-        handler!(crate::commentary_sources::capture_evidence),
-    );
+    add("capture_evidence", handler!(crate::broll::capture_evidence));
     // effect_tools.ts (S6c)
     for (name, _) in crate::effect_tools::TOOLS {
         add(name, handler!(effect));
@@ -319,7 +297,7 @@ mod tests {
     use super::*;
 
     /// Every tool tools.json declares has its own handler, but the few named in `PENDING` (#nightly-141: a pasted
-    /// link answered "isn't on this Edit server yet" once the Bun server went).
+    /// link answered "isn't on this Edit server yet" once the Bun server went), and every handler a declared tool.
     #[test]
     fn every_declared_tool_is_answered() {
         let unanswered = crate::mcp::registry::unregistered();
@@ -340,5 +318,13 @@ mod tests {
             };
             assert!(table.contains_key(name), "{name} has no handler");
         }
+        // And no handler for a tool tools.json doesn't declare (one taken out, as commentary's were, goes from both).
+        let mut extra: Vec<&str> = table
+            .keys()
+            .copied()
+            .filter(|name| !crate::mcp::registry::is_declared(name))
+            .collect();
+        extra.sort_unstable();
+        assert!(extra.is_empty(), "handled but not declared: {extra:?}");
     }
 }

@@ -41,11 +41,11 @@ function Picker({ title, extensions, onDone }: { title: string; extensions: stri
       .then((next) => {
         setListing(next);
         setProblem(null);
-        localStorage.setItem("writer.pickFolder", next.path);
+        localStorage.setItem("script.pickFolder", next.path);
       })
       .catch((cause) => setProblem(message(cause)));
   useEffect(() => {
-    void go(localStorage.getItem("writer.pickFolder") ?? undefined);
+    void go(localStorage.getItem("script.pickFolder") ?? undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const close = (path: string | null) => {

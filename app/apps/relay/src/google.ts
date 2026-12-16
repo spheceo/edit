@@ -14,7 +14,7 @@
 //   GET    drive/v3/files/<id>               a file's details, or its bytes (alt=media, ranges)
 //   GET    drive/v3/files/<id>/export        a Doc as HTML or text
 //   GET    drive/v3/files/<id>/comments      a script's exported Doc's comments
-//   POST   drive/v3/files                    the "Writer scripts" folder, made once
+//   POST   drive/v3/files                    the scripts' Docs folder (DOCS_FOLDER), made once
 //   POST   upload/drive/v3/files             a new file in one of Edit's folders (a script's
 //                                            Doc, multipart; an export, a resumable session)
 //   PATCH  upload/drive/v3/files/<id>        new contents for a file in Edit's folders (a re-export)
@@ -28,6 +28,7 @@
 import { allow, burstKey, type AuthEnv, type Caller } from "./auth";
 import { docsFolder, docsToken } from "./docs";
 import type { JobsEnv } from "./jobs";
+import { DOC_SCRIPT_PROPERTY, DOCS_FOLDER } from "./script_names";
 
 export interface GoogleEnv extends JobsEnv, AuthEnv {
   CLOUD_BURST?: { limit(options: { key: string }): Promise<{ success: boolean }> };
@@ -37,7 +38,6 @@ const HOST = "www.googleapis.com";
 /** Where Edit puts exports: subtitled videos (Repack's Subtitles), and edits before Oct 17 (Render). Edit's drive.ts names them. */
 export const EXPORT_FOLDERS = ["12q4jbYhXI53BYZtTwOxzFEOJV2d1wJTk", "15Fp5Zq_RKwYRohpE5t_uEho8T2Q1RwwL"];
 const FOLDER_MIME = "application/vnd.google-apps.folder";
-const DOCS_FOLDER = "Writer scripts";
 /** A script's Doc export (docx) with its metadata: well under this. */
 const MAX_MULTIPART = 12 * 1024 * 1024;
 const MAX_JSON = 64 * 1024;
@@ -82,8 +82,8 @@ export function routeOf(method: string, path: string, query: URLSearchParams): R
  */
 const SEARCHES = [
   new RegExp(`^'${ID}' in parents and trashed = false$`),
-  /^name = 'Writer scripts' and mimeType = 'application\/vnd\.google-apps\.folder' and 'root' in parents and trashed = false$/,
-  new RegExp(`^'${ID}' in parents and mimeType = 'application/vnd\\.google-apps\\.document' and appProperties has \\{ key='writerScript' and value='[A-Za-z0-9-]{1,80}' \\}$`),
+  new RegExp(`^name = '${DOCS_FOLDER}' and mimeType = 'application/vnd\\.google-apps\\.folder' and 'root' in parents and trashed = false$`),
+  new RegExp(`^'${ID}' in parents and mimeType = 'application/vnd\\.google-apps\\.document' and appProperties has \\{ key='${DOC_SCRIPT_PROPERTY}' and value='[A-Za-z0-9-]{1,80}' \\}$`),
 ];
 
 /** Whether a listing's `q` is one of Edit's searches. */

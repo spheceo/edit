@@ -7,7 +7,7 @@ import { THIS_MACHINE } from "../lib/platform";
  * A script share's steps in words, as its dialog and its row on Home say
  * them (Sphe, Nov 22: "I don't have a very good breakdown in the UI of the
  * progress, as well as I do with the editing"). Only what the server says
- * (writer/reviews.ts shareState): a percent where it counted bytes, a time
+ * (script/reviews.ts shareState): a percent where it counted bytes, a time
  * left where it measured a rate, else how long the step has run. Pure, so
  * Home takes it without the script page.
  *

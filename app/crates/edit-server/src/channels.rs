@@ -47,12 +47,10 @@ const ADDON_PREFIX: &str = "addon-";
 pub const MOVE_ORIGIN: &str = "ui-home";
 
 /// The styles and how they're named (model.ts `STYLES`), with their narrators (styles.ts `VOICES`).
-const STYLES: [(&str, &str, Option<&str>); 6] = [
+const STYLES: [(&str, &str, Option<&str>); 4] = [
     ("bodycam", "Bodycam", Some(HOUSE_VOICE)),
     ("interrogation", "Interrogation", None),
     ("courtroom", "Courtroom", Some("vVj9i7yXuhHiV9JHF0kj")),
-    ("commentary", "Commentary", Some("QWUeV5PUhJjaGUhu0cKp")),
-    ("horror", "Horror", None),
     ("shorts", "Shorts", None),
 ];
 
@@ -921,7 +919,7 @@ pub fn work_for(app: &App, id: &str) -> Vec<String> {
                 "playback" => "a smooth playback render",
                 "clean" => "cleaning overlays",
                 "script" | "missing" => "a script's import",
-                "writer" => "Claude on a script",
+                "hunt" => "a script's footage search",
                 _ => "work",
             };
             said.push(words.to_owned());
@@ -1111,7 +1109,7 @@ pub async fn prepare_edit(app: &Arc<App>, id: &str, choice: Option<Value>) -> Ap
         .script
         .as_ref()
         .and_then(|script| script.source.as_deref())
-        .and_then(|source| source.strip_prefix("writer:"))
+        .and_then(crate::project_script::script_of_source)
         .map(str::to_owned);
     let mut linked = project
         .channel
@@ -1119,7 +1117,8 @@ pub async fn prepare_edit(app: &Arc<App>, id: &str, choice: Option<Value>) -> Ap
         .filter(|channel| !channel.is_empty());
     if linked.is_none() && choice.is_none() {
         if let Some(script) = script {
-            linked = linked_channel(app, "writer:getScript", json!({ "scriptId": script })).await?;
+            linked =
+                linked_channel(app, "scripts:getScript", json!({ "scriptId": script })).await?;
         }
     }
     let Some(channel) = destination(app, choice.as_ref(), linked.as_deref()).await? else {

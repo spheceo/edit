@@ -11,7 +11,7 @@ import { Button } from "./ui";
  * often it's tried (deleted, never shared, private; a dropped connection is
  * tried again by itself and never shows here), with its two answers, and one
  * for them all. Said where the edit would be (the Viewer), since the Downloads
- * tab that held them is gone: the first horror import (Nov 4) waited with
+ * tab that held them is gone: an import of Nov 4 waited with
  * nothing to press anywhere. Each answer says what it does: the edit is made
  * with the file's parts left black (they hold their place), or another link.
  */

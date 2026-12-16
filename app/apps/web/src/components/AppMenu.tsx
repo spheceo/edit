@@ -1,10 +1,11 @@
 // The account menu and its dialogs. Settings covers the account, notifications,
-// running in the background, YouTube, exports, storage, and updates.
+// running in the background, YouTube, exports, storage, the app's icon, and updates.
 
 import { ChevronDown, Ellipsis, LogIn, LogOut, ScrollText, Settings, UserRound } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { loadAccount, signIn, signOut, useAccount } from "../lib/account";
+import { chooseAppIcon, ICON_STYLES, iconUrl, useAppIcon } from "../lib/appIcon";
 import { closeDialog, openDialog, useDialogs } from "../lib/dialogs";
 import { copyText } from "../lib/diagnostics";
 import { chooseChannel, useUpdate, watchUpdates, type UpdateChannel } from "../lib/update";
@@ -39,7 +40,7 @@ export function AppMenu({ row = false }: { row?: boolean } = {}) {
     { separator: true },
     person !== null
       ? { label: "Sign out", icon: <LogOut size={14} />, onSelect: () => void signOut() }
-      : { label: "Sign in…", icon: <LogIn size={14} />, disabled: account === null || !account.available, onSelect: () => void signIn() },
+      : { label: "Sign in…", icon: <LogIn size={14} />, disabled: account === null || account.available === false, onSelect: () => void signIn() },
   ];
   const open = (event: React.MouseEvent<HTMLElement>) => toggleMenu(event.currentTarget, items, { width: 260, ...(row ? { at: { x: event.currentTarget.getBoundingClientRect().left, y: event.currentTarget.getBoundingClientRect().bottom + 4 } } : {}) });
   if (row && person !== null) {
@@ -376,6 +377,40 @@ function BackgroundGroup() {
   );
 }
 
+/** The four icon styles (lib/appIcon.ts): a click puts one on the tab, in the Dock or the desktop's apps at once. */
+function AppIconGroup() {
+  const style = useAppIcon((state) => state.style);
+  const [error, setError] = useState<string | null>(null);
+  const pick = (next: (typeof ICON_STYLES)[number]["id"]) => {
+    if (next === style) return;
+    setError(null);
+    chooseAppIcon(next).catch((reason: Error) => setError(reason.message));
+  };
+  return (
+    <Group title="App icon">
+      <div role="radiogroup" aria-label="App icon" className="flex items-center gap-3 px-3 py-3">
+        {ICON_STYLES.map((one) => (
+          <button
+            key={one.id}
+            role="radio"
+            aria-checked={one.id === style}
+            aria-label={one.label}
+            title={one.label}
+            onClick={() => pick(one.id)}
+            className={cx(
+              "rounded-[14px] p-[3px] transition-shadow duration-150",
+              one.id === style ? "shadow-[0_0_0_2px_var(--color-fg)]" : "hover:shadow-[0_0_0_2px_var(--color-line-strong)]",
+            )}
+          >
+            <img src={iconUrl(one.id)} width={44} height={44} alt="" className="block" />
+          </button>
+        ))}
+      </div>
+      {error && <p className="border-t border-line px-3 py-2.5 text-[12px] text-danger">{error}</p>}
+    </Group>
+  );
+}
+
 /** Edit's settings, with the build number and Done at the foot. */
 function SettingsDialog() {
   const person = useAccount((state) => (state.account?.signed_in ? state.account.person : null));
@@ -404,6 +439,7 @@ function SettingsDialog() {
         <YoutubeGroup />
         <ExportsSettings />
         <StorageSettings />
+        <AppIconGroup />
         <Group title="Updates">
           <Row name="Channel" detail={said} bad={error ?? undefined}>
             <Select
@@ -439,7 +475,7 @@ function DialogHeader({ title }: { title: string }) {
   );
 }
 
-/** A titled group of rows, as Writer's Settings lays them out. */
+/** A titled group of rows, as script mode's Settings lays them out. */
 function Group({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="flex flex-col">

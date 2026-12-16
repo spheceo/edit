@@ -64,7 +64,7 @@ fn projects_lists_them_with_their_channels() {
 #[test]
 fn scripts_all_asks_for_every_script() {
     let server = mock(|req| match req.route() {
-        "/api/host/writer-scripts" => Some(json(j!({ "scripts": [
+        "/api/host/scripts" => Some(json(j!({ "scripts": [
             { "id": "6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50", "short": "abcd0", "title": "The traffic stop", "channel": "ch-1", "status": "ready", "proposalsCount": 0, "editProject": { "id": ID } }
         ] }))),
         "/api/channels" => Some(json(channels())),
@@ -76,7 +76,7 @@ fn scripts_all_asks_for_every_script() {
     let home = running_home(server.port);
     let ran = edit(home.path(), server.port, &["scripts", "--all", "--json"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    let asked = server.find("GET", "/api/host/writer-scripts").unwrap();
+    let asked = server.find("GET", "/api/host/scripts").unwrap();
     assert_eq!(asked.query("all").as_deref(), Some("1"));
     let listed: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
     assert_eq!(listed[0]["title"], "The traffic stop");
@@ -90,7 +90,7 @@ fn scripts_all_asks_for_every_script() {
     let plain = server
         .requests()
         .into_iter()
-        .filter(|one| one.route() == "/api/host/writer-scripts")
+        .filter(|one| one.route() == "/api/host/scripts")
         .nth(1)
         .unwrap();
     assert_eq!(plain.query("all"), None);

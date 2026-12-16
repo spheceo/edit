@@ -1,6 +1,6 @@
 // A channel given is all a person needs to work on that channel (Sphe, Nov 21:
 // "a channel I've given a person access to should be all they need"), on the
-// relay as in Edit (apps/server/src/kinds.ts, writer/can.ts, ideas/routes.ts):
+// relay as in Edit (apps/server/src/kinds.ts, script/can.ts, ideas/routes.ts):
 // its edits, scripts, ideas and thumbnails by the channel alone, in full or by
 // its label; work of no channel by its kind, as before; a channel's own files
 // by their own rule. Against a stand-in Convex.
@@ -19,7 +19,8 @@ import { local, type Local } from "../../../relay/src/db/local";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 import { mayIdeas } from "../../../relay/src/ideas";
 import relay, { type Env } from "../../../relay/src/index";
-import { forgetScripts, mayReadScript } from "../../../relay/src/writer_cloud";
+import { forgetScripts, mayReadScript } from "../../../relay/src/script_cloud";
+import { SCRIPT_KEYS, SCRIPTS_TABLE } from "../../../relay/src/script_names";
 
 const X = "inspectorted1";
 const Y = "drinsanity";
@@ -29,7 +30,7 @@ const PEOPLE: Record<string, { perms: string[]; admin?: boolean }> = {
   channel: { perms: ["use", `channel.${X}`] },
   label: { perms: ["use", `channel.${X}.label`] },
   editor: { perms: ["use", "edit.bodycam"] },
-  writer: { perms: ["use", "scripts.interrogation"] },
+  scripter: { perms: ["use", "scripts.interrogation"] },
   ideas: { perms: ["use", "ideas.interrogation"] },
   subtitler: { perms: ["use", "video.subtitles"] },
   admin: { perms: ["use"], admin: true },
@@ -88,7 +89,7 @@ async function put(db: D1, table: string, fields: Record<string, unknown>): Prom
 async function seedD1(rows: { projects?: Record<string, Record<string, unknown>>; scripts?: Record<string, Record<string, unknown>>; ideas?: Record<string, Record<string, unknown>> }) {
   await d1.db.batch([
     d1.db.prepare('DELETE FROM "editProjects"'),
-    d1.db.prepare('DELETE FROM "writerScripts"'),
+    d1.db.prepare(`DELETE FROM "${SCRIPTS_TABLE}"`),
     d1.db.prepare('DELETE FROM "ideas"'),
   ]);
   for (const p of Object.values(rows.projects ?? {})) {
@@ -96,7 +97,7 @@ async function seedD1(rows: { projects?: Record<string, Record<string, unknown>>
     await put(d1.db, "editProjects", { name: String(p.projectId), rev: 1, body, bodySize: 2, updatedAt: 1, updatedBy: "s", ...p });
   }
   for (const s of Object.values(rows.scripts ?? {})) {
-    await put(d1.db, "writerScripts", { title: String(s.scriptId), rev: 1, bodyKey: `writer/scripts/${String(s.scriptId)}/body/1-ff.json`, bodySize: 2, files: [], updatedAt: 1, updatedBy: "s", ...s });
+    await put(d1.db, SCRIPTS_TABLE, { title: String(s.scriptId), rev: 1, bodyKey: `${SCRIPT_KEYS}scripts/${String(s.scriptId)}/body/1-ff.json`, bodySize: 2, files: [], updatedAt: 1, updatedBy: "s", ...s });
   }
   for (const idea of Object.values(rows.ideas ?? {})) {
     await put(d1.db, "ideas", { rev: 1, body: {}, updatedAt: 1, updatedBy: "s", ...idea });
@@ -111,7 +112,7 @@ const post = (path: string, body: unknown, who: string) =>
   relay.fetch(new Request(`https://relay.test${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${tokens[who]}` }, body: JSON.stringify(body) }), envOf());
 const get = (path: string, who: string) => relay.fetch(new Request(`https://relay.test${path}`, { headers: { authorization: `Bearer ${tokens[who]}` } }), envOf());
 const edit = (path: string, args: Record<string, unknown>, who: string) => post("/v1/cloud/convex", { kind: path === "edit:commitProject" ? "mutation" : "query", path, args }, who);
-const writer = (route: string, body: unknown, who: string) => post(`/v1/cloud/writer/${route}`, body, who);
+const scriptCall = (route: string, body: unknown, who: string) => post(`/v1/cloud/scripts/${route}`, body, who);
 const ideas = (path: string, kind: string, args: Record<string, unknown>, who: string) => post("/v1/ideas/convex", { kind, path, args }, who);
 const person = (perms: string[], admin = false): Caller => ({ kind: "person", sub: "s", perms, admin });
 
@@ -177,54 +178,54 @@ describe("a channel's projects: the channel alone (Nov 21)", () => {
 describe("a channel's scripts: the channel alone (Nov 21)", () => {
   const scripts = {
     sx: { scriptId: "sx", summary: { kind: "interrogation", channel: X } },
-    cx: { scriptId: "cx", summary: { sourceKind: "commentary", channel: X } },
+    cx: { scriptId: "cx", summary: { kind: "foia", channel: X } },
     sy: { scriptId: "sy", summary: { kind: "interrogation", channel: Y } },
     sn: { scriptId: "sn", summary: { kind: "interrogation" } },
   };
-  const commit = (scriptId: string, summary: unknown, who: string) => writer("convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId, summary } }, who);
+  const commit = (scriptId: string, summary: unknown, who: string) => scriptCall("convex", { kind: "mutation", path: "scripts:commitScript", args: { scriptId, summary } }, who);
 
   it("made, saved, read and listed by who holds the channel, in full or by its label", async () => {
     await seedD1({ scripts });
     for (const who of ["channel", "label"]) {
       expect((await commit("new1", { kind: "interrogation", channel: X }, who)).status).toBe(200);
-      expect((await commit("new2", { sourceKind: "commentary", channel: X }, who)).status).toBe(200);
+      expect((await commit("new2", { kind: "foia", channel: X }, who)).status).toBe(200);
       expect((await commit("sx", { kind: "courtroom", compilation: true, channel: X }, who)).status).toBe(200);
       expect((await commit("new3", { kind: "interrogation", channel: Y }, who)).status).toBe(403);
       expect((await commit("new4", { kind: "interrogation" }, who)).status).toBe(403);
       // A commit that says nothing of what it is makes a script of no channel: a kind of script, as before.
-      expect((await writer("convex", { kind: "mutation", path: "writer:commitScript", args: { scriptId: "new5" } }, who)).status).toBe(403);
+      expect((await scriptCall("convex", { kind: "mutation", path: "scripts:commitScript", args: { scriptId: "new5" } }, who)).status).toBe(403);
       expect((await commit("sn", { kind: "interrogation", channel: X }, who)).status).toBe(403);
       expect((await commit("sx", { kind: "interrogation" }, who)).status).toBe(403);
-      expect((await writer("r2/url", { key: "writer/scripts/sx/body/1-ff.json" }, who)).status).toBe(200);
-      expect((await writer("r2/url", { key: "writer/scripts/cx/body/2-ff.json", method: "PUT" }, who)).status).toBe(200);
-      expect((await writer("r2/url", { key: "writer/scripts/sy/body/1-ff.json" }, who)).status).toBe(403);
-      expect((await writer("r2/url", { key: "writer/scripts/sn/body/1-ff.json" }, who)).status).toBe(403);
-      expect((await writer("r2/url", { key: "writer/scripts/sn/body/2-ff.json", method: "PUT" }, who)).status).toBe(403);
+      expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/sx/body/1-ff.json` }, who)).status).toBe(200);
+      expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/cx/body/2-ff.json`, method: "PUT" }, who)).status).toBe(200);
+      expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/sy/body/1-ff.json` }, who)).status).toBe(403);
+      expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/sn/body/1-ff.json` }, who)).status).toBe(403);
+      expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/sn/body/2-ff.json`, method: "PUT" }, who)).status).toBe(403);
       // Its footage, as anyone who writes scripts.
-      expect((await writer("convex", { kind: "mutation", path: "edit:putMedia", args: { source: "drive:a" } }, who)).status).toBe(200);
-      const listed = (await (await writer("convex", { kind: "query", path: "writer:listScripts" }, who)).json()) as { value: { scriptId: string }[] };
+      expect((await scriptCall("convex", { kind: "mutation", path: "edit:putMedia", args: { source: "drive:a" } }, who)).status).toBe(200);
+      const listed = (await (await scriptCall("convex", { kind: "query", path: "scripts:listScripts" }, who)).json()) as { value: { scriptId: string }[] };
       expect(listed.value.map((row) => row.scriptId).sort()).toEqual(["cx", "sx"]);
-      expect((await writer("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "sy" } }, who)).status).toBe(403);
+      expect((await scriptCall("convex", { kind: "query", path: "scripts:getScript", args: { scriptId: "sy" } }, who)).status).toBe(403);
       // Restoring an archived script: its own channel's, never another's.
-      expect((await writer("convex", { kind: "mutation", path: "writer:clearRestore", args: { scriptId: "sx" } }, who)).status).toBe(200);
-      expect((await writer("convex", { kind: "mutation", path: "writer:clearRestore", args: { scriptId: "sn" } }, who)).status).toBe(403);
+      expect((await scriptCall("convex", { kind: "mutation", path: "scripts:clearRestore", args: { scriptId: "sx" } }, who)).status).toBe(200);
+      expect((await scriptCall("convex", { kind: "mutation", path: "scripts:clearRestore", args: { scriptId: "sn" } }, who)).status).toBe(403);
     }
   });
 
   it("only the kind: scripts of no channel as before, none of a channel's; an admin all", async () => {
     await seedD1({ scripts });
-    expect((await commit("new1", { kind: "interrogation" }, "writer")).status).toBe(200);
-    expect((await commit("sn", { kind: "interrogation" }, "writer")).status).toBe(200);
-    expect((await commit("new2", { kind: "interrogation", channel: X }, "writer")).status).toBe(403);
-    expect((await commit("sx", { kind: "interrogation", channel: X }, "writer")).status).toBe(403);
-    expect((await writer("r2/url", { key: "writer/scripts/sn/body/1-ff.json" }, "writer")).status).toBe(200);
-    expect((await writer("r2/url", { key: "writer/scripts/sx/body/1-ff.json" }, "writer")).status).toBe(403);
-    const listed = (await (await writer("convex", { kind: "query", path: "writer:listScripts" }, "writer")).json()) as { value: { scriptId: string }[] };
+    expect((await commit("new1", { kind: "interrogation" }, "scripter")).status).toBe(200);
+    expect((await commit("sn", { kind: "interrogation" }, "scripter")).status).toBe(200);
+    expect((await commit("new2", { kind: "interrogation", channel: X }, "scripter")).status).toBe(403);
+    expect((await commit("sx", { kind: "interrogation", channel: X }, "scripter")).status).toBe(403);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/sn/body/1-ff.json` }, "scripter")).status).toBe(200);
+    expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/sx/body/1-ff.json` }, "scripter")).status).toBe(403);
+    const listed = (await (await scriptCall("convex", { kind: "query", path: "scripts:listScripts" }, "scripter")).json()) as { value: { scriptId: string }[] };
     expect(listed.value.map((row) => row.scriptId)).toEqual(["sn"]);
     // An editor of the style sees no channel's script either (Edit's list offers it only to who holds the channel).
     expect(mayReadScript(scripts.sx.summary, person(["use", "edit.interrogation"]))).toBe(false);
     expect(mayReadScript(scripts.sn.summary, person(["use", "edit.interrogation"]))).toBe(true);
-    for (const id of ["sx", "sy", "sn", "cx"]) expect((await writer("r2/url", { key: `writer/scripts/${id}/body/1-ff.json` }, "admin")).status).toBe(200);
+    for (const id of ["sx", "sy", "sn", "cx"]) expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/${id}/body/1-ff.json` }, "admin")).status).toBe(200);
     expect((await commit("sy", { kind: "interrogation", channel: Y }, "admin")).status).toBe(200);
   });
 });
@@ -287,7 +288,7 @@ describe("what comes with a channel's work, and what doesn't (Nov 21)", () => {
     vi.stubGlobal("fetch", async () => Response.json({ id: "c", name: "Case", desc: "", url: "", attachments: [] }));
     const trello = { ...envOf(), TRELLO_API_KEY: "k", TRELLO_TOKEN: "t" } as Env;
     const asked = (who: string) => relay.fetch(new Request("https://relay.test/v1/trello/card?card=AbC123x", { headers: { authorization: `Bearer ${tokens[who]}` } }), trello);
-    for (const who of ["channel", "label", "editor", "writer", "admin"]) expect((await asked(who)).status).toBe(200);
+    for (const who of ["channel", "label", "editor", "scripter", "admin"]) expect((await asked(who)).status).toBe(200);
     for (const who of ["ideas", "subtitler"]) expect((await asked(who)).status).toBe(403);
     for (const who of ["ideas", "subtitler"]) expect((await get("/v1/youtube/check?ids=dQw4w9WgXcQ", who)).status).toBe(403);
   });

@@ -228,4 +228,51 @@ mod tests {
         assert!(edit_server::config::hold_lock(home.path()).is_some());
         assert_eq!(running_port(home.path()), None, "its mark is gone");
     }
+
+    /// A request on `port` left open, once it's in flight: its first `upto` bytes read when given.
+    fn held(port: u16, request: &str, upto: usize) -> std::net::TcpStream {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::io::Write::write_all(&mut stream, request.as_bytes()).unwrap();
+        let mut first = vec![0_u8; upto];
+        std::io::Read::read_exact(&mut stream, &mut first).unwrap();
+        stream
+    }
+
+    /// Quit with the window's own long poll, the page's socket and an `edit` command's stream open stops at once: a
+    /// process left a few seconds after Quit is still Edit to macOS, which hands it an open meant for a new one.
+    #[test]
+    fn quit_stops_at_once_with_streams_open() {
+        let home = tempfile::tempdir().unwrap();
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), "<!doctype html>").unwrap();
+        let mut config = edit_server::Config::new(home.path());
+        config.port = 0;
+        config.web = Some(web.path().to_path_buf());
+        let (inside, ending) = start(config).unwrap();
+        let port = inside.port;
+        let _poll = held(
+            port,
+            "GET /api/window/next HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            0,
+        );
+        let _socket = held(
+            port,
+            "GET /api/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            12,
+        );
+        let _events = held(
+            port,
+            "GET /api/events?follow=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            12,
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let quit = Instant::now();
+        inside.stop();
+        assert_eq!(ending.recv().unwrap(), Ended::Quit);
+        assert!(
+            quit.elapsed() < Duration::from_secs(1),
+            "stopped in {:?}",
+            quit.elapsed()
+        );
+    }
 }

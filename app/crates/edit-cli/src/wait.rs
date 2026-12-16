@@ -531,7 +531,7 @@ struct Opts {
     since: Option<f64>,
 }
 
-/// The query for `edit wait <what> <ref>`: the project or Writer script resolved, or the task as given.
+/// The query for `edit wait <what> <ref>`: the project or script resolved, or the task as given.
 async fn query_of(client: &Client, what: &str, reference: Option<&str>, opts: &Opts) -> Res<Asked> {
     if what == "idle" || (what == "renders" && reference.is_none()) {
         return Ok(Asked {
@@ -561,7 +561,7 @@ async fn query_of(client: &Client, what: &str, reference: Option<&str>, opts: &O
         });
     }
     if what == "script" {
-        let found = client.resolve_writer_script(reference).await?;
+        let found = client.resolve_script(reference).await?;
         return Ok(Asked {
             query: vec![pair("what", what), pair("script", found.get("id").text())],
             name: Some(found.get("title").text().to_owned()),
@@ -580,15 +580,15 @@ async fn query_of(client: &Client, what: &str, reference: Option<&str>, opts: &O
     if let Some(since) = opts.since {
         extra.push(pair("since", &J::number_text(since.floor())));
     }
-    // For `notes` / `feedback`, both Edit video reviews and Writer script review links / script ids.
+    // For `notes` / `feedback`, both Edit video reviews and script review links / script ids.
     if what == "notes" || what == "feedback" {
-        if let Ok(writer) = client.resolve_writer_script(reference).await {
-            if crate::client::is_review_link(reference) || writer.get("editProject").is_null() {
-                let mut query = vec![pair("what", what), pair("script", writer.get("id").text())];
+        if let Ok(found) = client.resolve_script(reference).await {
+            if crate::client::is_review_link(reference) || found.get("editProject").is_null() {
+                let mut query = vec![pair("what", what), pair("script", found.get("id").text())];
                 query.extend(extra);
                 return Ok(Asked {
                     query,
-                    name: Some(writer.get("title").text().to_owned()),
+                    name: Some(found.get("title").text().to_owned()),
                 });
             }
         }

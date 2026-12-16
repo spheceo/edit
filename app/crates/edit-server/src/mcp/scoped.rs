@@ -1,6 +1,6 @@
-//! JSON-RPC for the tools attached to one Ideas, Thumbnails or Writer session (mcp/scoped.ts): a token per session,
-//! posted to `/mcp/{ideas,thumbnails,writer,writer-turn}/{token}`. Each workspace hands this registry its sessions as
-//! they start and takes them back as they end (S7's Writer, S8's Ideas and Thumbnails); a token no session holds
+//! JSON-RPC for the tools attached to one Ideas, Thumbnails or script session (mcp/scoped.ts): a token per session,
+//! posted to `/mcp/{ideas,thumbnails,script,script-turn}/{token}`. Each workspace hands this registry its sessions as
+//! they start and takes them back as they end (S7's script mode, S8's Ideas and Thumbnails); a token no session holds
 //! answers that the session has ended. During initialization the default protocol version is offered when the client
 //! leaves it out or asks for one these tools don't support.
 
@@ -28,8 +28,8 @@ pub const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", DEFAULT_PR
 pub enum Server {
     Ideas,
     Thumbnails,
-    Writer,
-    WriterTurn,
+    Script,
+    ScriptTurn,
 }
 
 impl Server {
@@ -38,7 +38,7 @@ impl Server {
         match self {
             Self::Ideas => "Ideas",
             Self::Thumbnails => "Thumbnails",
-            Self::Writer | Self::WriterTurn => "Writer",
+            Self::Script | Self::ScriptTurn => "Script",
         }
     }
 
@@ -47,8 +47,8 @@ impl Server {
         match self {
             Self::Ideas => "ideas",
             Self::Thumbnails => "thumbnails",
-            Self::Writer => "writer",
-            Self::WriterTurn => "writer-turn",
+            Self::Script => "script",
+            Self::ScriptTurn => "script-turn",
         }
     }
 
@@ -56,8 +56,8 @@ impl Server {
     pub fn ended(self) -> &'static str {
         match self {
             Self::Ideas => "This run has ended.",
-            Self::Writer => "This build has ended.",
-            Self::Thumbnails | Self::WriterTurn => "This turn has ended.",
+            Self::Script => "This build has ended.",
+            Self::Thumbnails | Self::ScriptTurn => "This turn has ended.",
         }
     }
 }
@@ -226,6 +226,6 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/mcp/ideas/{token}", route!(Server::Ideas))
         .route("/mcp/thumbnails/{token}", route!(Server::Thumbnails))
-        .route("/mcp/writer/{token}", route!(Server::Writer))
-        .route("/mcp/writer-turn/{token}", route!(Server::WriterTurn))
+        .route("/mcp/script/{token}", route!(Server::Script))
+        .route("/mcp/script-turn/{token}", route!(Server::ScriptTurn))
 }

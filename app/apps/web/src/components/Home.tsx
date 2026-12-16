@@ -3,7 +3,7 @@ import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { makesVideos, useAccount, writesScripts } from "../lib/account";
-import { api, type ProjectStatus, type WriterScriptRow } from "../lib/api";
+import { api, type ProjectStatus, type ScriptRow } from "../lib/api";
 import { shareChip } from "../lib/export-face";
 import { hasImportLinks, importPaste } from "../lib/import-input";
 import { cloudApi, type CloudList, type CloudProject, type CloudStatus } from "../lib/cloud";
@@ -30,7 +30,7 @@ import { explain } from "@edit/types/problems";
 import { ChannelAvatar } from "./Channels";
 import { ChannelsActions, ChannelsTitle, ChannelsView, useChannelsNav, type ChannelWork } from "./ChannelsHome";
 import { AREA, Aside, ChannelField, FIELD, Field, More, NewShell } from "./NewWork";
-import { loadChannels, useChannels, type Channel, type Form, type ScriptKind } from "../lib/channels";
+import { loadChannels, useChannels, type Channel, type Form } from "../lib/channels";
 import { toggleMenu, type MenuItem } from "./ContextMenu";
 import { BY, Category, CATEGORY, CHIP, COLUMNS, contextMenu, CreatorCell, DoneContext, DoneStatus, FreshMark, KindMark, LENGTH, LengthCell, layoutFor, NAME, NoteMark, PILL, ROW, RowButtons, StatusCell, TableShape, Updated, useDoneRow, useNote, withDone } from "./HomeTable";
 import { ExportsActions, ExportsView, useWatchExports } from "./ExportsView";
@@ -103,7 +103,7 @@ export function Home() {
     setCreating(true);
   };
   // Script mode's scripts: one list with the edits (the user, Oct 30: "merge the two applications as much as possible").
-  const [scripts, setScripts] = useKept<WriterScriptRow[]>("home.scripts", []);
+  const [scripts, setScripts] = useKept<ScriptRow[]>("home.scripts", []);
   // Scripts being written from videos, as Script mode's imports say.
   const [writing, setWriting] = useKept<Writing[]>("home.writing", []);
   useEffect(() => {
@@ -112,7 +112,7 @@ export function Home() {
     const look = () => {
       if (out.progress) return;
       out.progress = true;
-      void fetch("/api/writer/progress")
+      void fetch("/api/script/progress")
         .then((answer) => (answer.ok ? answer.json() : []))
         .then((rows: unknown) => setWriting(Array.isArray(rows) ? (rows as Writing[]) : []), () => {})
         .finally(() => (out.progress = false));
@@ -121,7 +121,7 @@ export function Home() {
     const stopped = () => {
       if (out.scripts) return;
       out.scripts = true;
-      void fetch("/api/writer/scripts")
+      void fetch("/api/script/scripts")
         .then((answer) => (answer.ok ? answer.json() : []))
         // Test scripts aren't listed unless brought forth (TestProjects.tsx).
         .then((rows: unknown) => setLocalScripts(Array.isArray(rows) ? (rows as ScriptIssueRow[]).filter(isListed) : []), () => {})
@@ -225,7 +225,7 @@ export function Home() {
   const readScripts = () => {
     if (!writesScripts(useAccount.getState().account)) return;
     void api
-      .writerScripts()
+      .scriptRows()
       .then(({ scripts }) => setScripts(scripts.filter(isListed)))
       // Noted by api.ts; the last list stays until the next refresh.
       .catch(() => {});
@@ -280,9 +280,9 @@ export function Home() {
   const listedIds = new Set([...(projects ?? []).map((project) => project.id), ...cloudOnly.map((project) => project.id)]);
   // A script's edit: the one made from it here, else (made on another Mac, or from its Doc) the project of the same name.
   const named = new Map([...(projects ?? []).map((project) => [project.name, project.id] as const), ...cloudOnly.map((project) => [project.name, project.id] as const)].map(([name, id]) => [name.trim().toLowerCase(), id]));
-  const editOf = (one: WriterScriptRow) => (one.project !== null && listedIds.has(one.project) ? one.project : (named.get(one.title.trim().toLowerCase()) ?? null));
+  const editOf = (one: ScriptRow) => (one.project !== null && listedIds.has(one.project) ? one.project : (named.get(one.title.trim().toLowerCase()) ?? null));
   // Whether a script is a compilation: the cloud's list says, else this Mac's copy.
-  const withKind = (one: WriterScriptRow): WriterScriptRow => {
+  const withKind = (one: ScriptRow): ScriptRow => {
     const here = localScripts.find((local) => local.id === one.id);
     // Its note: this Mac's copy's when it has one (a note just left here), else the list's.
     return { ...one, compilation: one.compilation ?? here?.compilation, runFailed: one.runFailed ?? here?.runFailed ?? null, note: here !== undefined ? here.note : one.note };
@@ -295,10 +295,10 @@ export function Home() {
   // written) isn't sent up until it's done, and was listed nowhere for its last two hours (JJ, Nov 16: "I can't seem
   // to find them anywhere").
   const cloudIds = new Set(scripts.map((one) => one.id));
-  const pending: WriterScriptRow[] = [
+  const pending: ScriptRow[] = [
     ...localScripts.filter((one) => !cloudIds.has(one.id)),
     ...writing.filter((one) => !cloudIds.has(one.id) && !localScripts.some((local) => local.id === one.id)).map((one) => ({ id: one.id, title: one.title, createdAt: one.startedAt })),
-  ].map((one): WriterScriptRow => ({
+  ].map((one): ScriptRow => ({
     id: one.id,
     title: one.title,
     rev: 0,
@@ -309,8 +309,8 @@ export function Home() {
     handoff: null,
     clips: "clipCount" in one ? (one.clipCount ?? 0) : 0,
     durationMs: "durationMs" in one ? (one.durationMs ?? 0) : 0,
-    // As the cloud's list says it (writer_handoff.ts): written once the writing exists, never for a source-range clip.
-    built: ("cutInCount" in one && typeof one.cutInCount === "number" && one.cutInCount > 0) || ("draftWords" in one && typeof one.draftWords === "number" && one.draftWords > 0) || ("builtAt" in one && typeof one.builtAt === "number"),
+    // As the cloud's list says it (script_handoff.rs): written once the writing exists, never for a source-range clip.
+    built: ("cutInCount" in one && typeof one.cutInCount === "number" && one.cutInCount > 0) || ("builtAt" in one && typeof one.builtAt === "number"),
     ...("builtAt" in one && typeof one.builtAt === "number" ? { builtAt: one.builtAt } : {}),
     style: null,
     ...("channel" in one && one.channel ? { channel: one.channel } : {}),
@@ -911,9 +911,9 @@ export type NewProjectStart = { title: string; text: string; style: Style; chann
 
 /** A row of Home's table: a project on this Mac, one only in the cloud, or a script with no edit yet; `script`: the script it's made from. */
 export type Listed =
-  | { at: number; local: ProjectSummary; cloud: null; script: WriterScriptRow | null }
-  | { at: number; local: null; cloud: CloudProject; script: WriterScriptRow | null }
-  | { at: number; local: null; cloud: null; script: WriterScriptRow; importing?: Importing; writing?: boolean; sharing?: Sharing | null; shareFailed?: ShareFailed | null; here?: boolean };
+  | { at: number; local: ProjectSummary; cloud: null; script: ScriptRow | null }
+  | { at: number; local: null; cloud: CloudProject; script: ScriptRow | null }
+  | { at: number; local: null; cloud: null; script: ScriptRow; importing?: Importing; writing?: boolean; sharing?: Sharing | null; shareFailed?: ShareFailed | null; here?: boolean };
 
 /** A script's import while it isn't done: its word for it ("Importing 40%", "Stopped"). */
 export type Importing = { word: string; stopped: boolean; percent?: number; step?: string; in?: boolean };
@@ -1256,7 +1256,7 @@ export function importShare(importing: NonNullable<ProjectStatus["importing"]>) 
 
 /** A script being written from its videos (Script mode's import): what it's on and how far. */
 /** `startedAt`: when the import began, as the server says. */
-/** A Script import as the server follows it (writer/imports.ts `progress`): `movedAt`, when it last moved; `retryAt`, when one waiting by itself goes again. */
+/** A Script import as the server follows it (script/imports.ts `progress`): `movedAt`, when it last moved; `retryAt`, when one waiting by itself goes again. */
 export type Writing = { id: string; title: string; stage: string; percent: number; detail: string; startedAt?: number; movedAt?: number; retryAt?: number; queued?: boolean };
 
 /** When each import and each of its steps was first seen here, by script: kept while Home is open, so reopening its dialog doesn't start the clock again. */
@@ -1310,8 +1310,8 @@ export const NEEDS_A_FIX = "Retrying stops here again: this needs a fix in Edit.
 
 /** Answers a stopped import; it carries on in the background and Home follows it. Whether the server took the answer. */
 async function answerIssue(issue: ScriptIssueRow, choice: Choice): Promise<boolean> {
-  const writer = await import("../script/api");
-  return writer.resumeImport(issue.id, choice).then(
+  const scriptApi = await import("../script/api");
+  return scriptApi.resumeImport(issue.id, choice).then(
     () => true,
     (cause) => {
       useEditor.getState().toastError(cause, `carry on “${issue.title}”`);
@@ -1432,7 +1432,7 @@ function IssueActions({ issue }: { issue: ScriptIssueRow }) {
       <Button variant={retries(issue) || kind === "no_speech" ? undefined : "primary"} onClick={replace}>
         Replace…
       </Button>
-      {/* Footage with no words: opened as it is, its script written without a transcript (as Writer's dialog offered until Nov 15). */}
+      {/* Footage with no words: opened as it is, its script written without a transcript (as script mode's dialog offered until Nov 15). */}
       {kind === "no_speech" && (
         <Button variant="primary" onClick={() => void answerIssue(issue, { kind: "no_transcript" })}>
           {NO_TRANSCRIPT}
@@ -1636,7 +1636,7 @@ export function ImportDialog({ id, writing, issues, onClose }: { id: string | nu
 }
 
 /** A project on this Mac: its name, what's worth a word about it, and its ⋯. */
-function TableRow({ subtitled, script = null, fresh, ...props }: CardProps & { subtitled: boolean; script?: WriterScriptRow | null; fresh: Fresh }) {
+function TableRow({ subtitled, script = null, fresh, ...props }: CardProps & { subtitled: boolean; script?: ScriptRow | null; fresh: Fresh }) {
   const { project, onChanged, remote, state } = props;
   const card = useProject(project, onChanged, props.cloudOn, props.status, remote, script?.id ?? null);
   const marked = useDoneRow(doneKey("edit", project.id), project.name);
@@ -1703,7 +1703,7 @@ function TableRow({ subtitled, script = null, fresh, ...props }: CardProps & { s
   );
 }
 
-export function ScriptTableRow({ script, importing, writing, sharing: given, shareFailed, here, fresh, onChanged, onImport }: { script: WriterScriptRow; importing?: Importing; writing: boolean; sharing: Sharing | null; shareFailed: ShareFailed | null; here: boolean; fresh: Fresh; onChanged: () => void; onImport?: () => void }) {
+export function ScriptTableRow({ script, importing, writing, sharing: given, shareFailed, here, fresh, onChanged, onImport }: { script: ScriptRow; importing?: Importing; writing: boolean; sharing: Sharing | null; shareFailed: ShareFailed | null; here: boolean; fresh: Fresh; onChanged: () => void; onImport?: () => void }) {
   const [starting, setStarting] = useState(false);
   // Shared for review from its ⋯, as an edit's row is (Sphe, Nov 22: "a very weird thing around sharing multiple
   // scripts"): each script its own share on its own link, side by side, its row saying how far. The server's answer
@@ -1728,8 +1728,8 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
     event?.stopPropagation();
     setRefused(null);
     try {
-      const writer = await import("../script/api");
-      const fresh = await writer.shareScript(script.id);
+      const scriptApi = await import("../script/api");
+      const fresh = await scriptApi.shareScript(script.id);
       if (fresh.sharing) setStarted(fresh.sharing);
       onChanged();
     } catch (error) {
@@ -1751,8 +1751,8 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
     script.title || "Untitled script",
     here
       ? async (text) => {
-          const writer = await import("../script/api");
-          await writer.setScriptNote(script.id, text);
+          const scriptApi = await import("../script/api");
+          await scriptApi.setScriptNote(script.id, text);
           changedHere();
           onChanged();
         }
@@ -1762,8 +1762,8 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
   const mayStop = here && ((importing !== undefined && !importing.stopped && importing.in !== true) || writing);
   const stop = async () => {
     try {
-      const writer = await import("../script/api");
-      await writer.stopScript(script.id);
+      const scriptApi = await import("../script/api");
+      await scriptApi.stopScript(script.id);
       changedHere();
       onChanged();
     } catch (error) {
@@ -1792,8 +1792,8 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
     setRenaming(null);
     if (title === "" || title === script.title) return;
     try {
-      const writer = await import("../script/api");
-      await writer.renameScript(script.id, title);
+      const scriptApi = await import("../script/api");
+      await scriptApi.renameScript(script.id, title);
       changedHere();
       onChanged();
     } catch (error) {
@@ -1803,8 +1803,8 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
   const remove = async () => {
     setDeleting(false);
     try {
-      const writer = await import("../script/api");
-      await writer.deleteScript(script.id);
+      const scriptApi = await import("../script/api");
+      await scriptApi.deleteScript(script.id);
       onChanged();
     } catch (error) {
       useEditor.getState().toastError(error, `delete “${script.title}”`);
@@ -1815,8 +1815,8 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
     event?.stopPropagation();
     setStarting(true);
     try {
-      const writer = await import("../script/api");
-      await writer.startBuild(script.id, "");
+      const scriptApi = await import("../script/api");
+      await scriptApi.startBuild(script.id, "");
       navigate(`/scripts/${script.id}`);
     } catch (error) {
       // A channel taught nothing waits on its page for the person to say what to write (the server's scripting.ts UNTAUGHT).
@@ -1830,7 +1830,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
     event.stopPropagation();
     setStarting(true);
     try {
-      const { project } = await api.importWriter(script.id);
+      const { project } = await api.importScript(script.id);
       onChanged();
       navigate(`/p/${project}`);
     } catch (error) {
@@ -1890,7 +1890,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
             {Math.floor(Math.max(0, Math.min(1, sharing.progress)) * 100)}%
           </span>
         ) : sharing !== null ? (
-          // A step with no bytes to count (checking, publishing, a commentary's): the step, in words.
+          // A step with no bytes to count (checking, publishing): the step, in words.
           <span className={cx(CHIP, "text-info")}>
             <Pulse size={12} />
             <span className="truncate">{nowWords(sharing)}</span>
@@ -1961,7 +1961,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
 }
 
 /** A project only in the cloud: opening it downloads it to this Mac. */
-function CloudTableRow({ project, script = null, fresh, onChanged }: { project: CloudProject; script?: WriterScriptRow | null; fresh: Fresh; onChanged: () => void }) {
+function CloudTableRow({ project, script = null, fresh, onChanged }: { project: CloudProject; script?: ScriptRow | null; fresh: Fresh; onChanged: () => void }) {
   const [deleting, setDeleting] = useState(false);
   const summary = project.summary ?? {};
   const seconds = summary.durationFrames && summary.fps ? summary.durationFrames / summary.fps : null;
@@ -2053,8 +2053,6 @@ const LINK = /https?:\/\/\S+/gi;
 /** One source of a script to write, as Script mode checked it: a video or a reused case. */
 /** The forms a channel's new edits take: long form alone unless its add-on says (its row's `forms`). */
 const formsOf = (channel: Channel | null): Form[] => channel?.forms ?? ["long"];
-/** What a channel's new scripts are: from a case's footage alone unless its add-on says (its row's `scripts`). */
-const scriptsOf = (channel: Channel | null): ScriptKind[] => channel?.scripts ?? ["footage"];
 
 type Source = { url: string; title: string; durationMs: number | null; reuse: boolean; earlier?: string; problem: string | null; warning?: string | null; again?: boolean };
 
@@ -2079,8 +2077,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const channels = useChannels((state) => state.channels);
   const [channelKey, setChannelKey] = useState<string | null>(null);
   const [compilation, setCompilation] = useState<boolean | null>(null);
-  /** A channel's script written as a commentary (an essay from sources) rather than from a case's footage, where its add-on offers both. */
-  const [essay, setEssay] = useState(false);
   /** A channel's new edit as a Short rather than long form, where its add-on offers both. */
   const [form, setForm] = useState<Form>("long");
   const [sources, setSources] = useState<Source[] | null>(null);
@@ -2109,7 +2105,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const writing = work === "script";
   // An edit: from a script written in Edit (searched), or a pasted Doc.
   const [from, setFrom] = useState<"list" | "paste">("list");
-  const [scripts, setScripts] = useState<WriterScriptRow[] | null>(null);
+  const [scripts, setScripts] = useState<ScriptRow[] | null>(null);
   const [query, setQuery] = useState("");
   const [scriptId, setScriptId] = useState<string | null>(null);
   /** The title typed by hand: then it's never filled in from the footage. */
@@ -2121,11 +2117,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const unpicked = channel === null;
   // What a channel's work can be is its channel's, from its add-ons (Sphe, Nov 21: "because of the add-on it literally
   // changes the ui and allows you two paths"): a choice shows only where the channel offers two, and the one thing it
-  // makes is made without asking. Its scripts: from a case's footage, or commentaries (`essay-script`); with no
-  // channel, the Kind says. Its edits: long form, Shorts (`short-form`), or either; the server sets the frame.
-  const scriptKinds = scriptsOf(channel);
+  // makes is made without asking. Its edits: long form, Shorts (`short-form`), or either; the server sets the frame.
   const forms = formsOf(channel);
-  const commentary = writing && (scriptKinds.length > 1 ? essay : scriptKinds[0] === "commentary");
   /** The form asked for, sent only where the channel offers both. */
   const asked = !writing && channel !== null && forms.length > 1 ? { form } : {};
 
@@ -2146,7 +2139,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     // Start with the idea's channel when turning it into a script.
     setChannelKey(start?.channel ?? null);
     setCompilation(null);
-    setEssay(start?.style === "commentary");
     setForm("long");
     setFrom("list");
     setQuery("");
@@ -2158,7 +2150,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   useEffect(() => {
     if (!open || writing) return;
     let alive = true;
-    api.writerScripts().then(
+    api.scriptRows().then(
       (answer) => alive && setScripts(answer.scripts),
       () => alive && setScripts([]),
     );
@@ -2174,7 +2166,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
 
   // Writing: the paste read into its sources (a Trello card into its videos), each checked, reuses ticked.
   useEffect(() => {
-    if (!writing || commentary || links.length === 0) {
+    if (!writing || links.length === 0) {
       setSources(null);
       return;
     }
@@ -2182,11 +2174,11 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     setReading(true);
     const timer = setTimeout(async () => {
       try {
-        const writer = await import("../script/api");
+        const scriptApi = await import("../script/api");
         const lines: string[] = [];
         for (const line of input.split(/\n+/).map((one) => one.trim()).filter(Boolean)) {
           if (TRELLO.test(line)) {
-            const card = await writer.trelloCard(line.match(LINK)?.[0] ?? line);
+            const card = await scriptApi.trelloCard(line.match(LINK)?.[0] ?? line);
             if (trelloPlace.current === null) trelloPlace.current = { board: card.board ?? null, boardName: card.boardName ?? null, list: card.list ?? null, listName: card.listName ?? null };
             if (alive && !typedTitle.current && card.name) setTitle(card.name);
             // The card's channel, when Edit can tell it and none is picked yet (#104).
@@ -2211,10 +2203,10 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         const lane = async () => {
           for (let at = next++; at < fresh.length && alive; at = next++) {
             const line = fresh[at]!;
-            let checked = await writer.checkVideos([line]);
+            let checked = await scriptApi.checkVideos([line]);
             // A link YouTube didn't answer for (slow, or a sign-in asked) is asked once more before its row says so (Nov 6,
             // Marius: four of six links showed only their URL).
-            if (checked.some((one) => one.title === "" && one.problem === null && one.warning !== null && /youtu/.test(one.url))) checked = await writer.checkVideos([line]).catch(() => checked);
+            if (checked.some((one) => one.title === "" && one.problem === null && one.warning !== null && /youtu/.test(one.url))) checked = await scriptApi.checkVideos([line]).catch(() => checked);
             known.set(line, checked.map((one) => ({ url: one.url, title: one.title, durationMs: one.durationMs, reuse: one.reuse, ...(one.earlier ? { earlier: one.earlier } : {}), problem: one.problem, warning: one.warning })));
             if (alive) {
               const now = shown();
@@ -2237,7 +2229,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       alive = false;
       clearTimeout(timer);
     };
-  }, [input, writing, commentary]);
+  }, [input, writing]);
 
   // Editing: the script's Doc read at once, its title and kind taken when none were given.
   useEffect(() => {
@@ -2265,7 +2257,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const footage = (sources ?? []).filter((one) => !one.reuse);
   const blocked = (sources ?? []).some((one) => one.problem !== null && !one.reuse);
   // Several videos make one case or a compilation (several.ts); one video alone is its case.
-  const several = writing && !commentary && sources !== null && sources.length >= 2;
+  const several = writing && sources !== null && sources.length >= 2;
   // A channel's script has no kind, whoever narrates it (the server's formats.ts `taught`); several videos are one case or a compilation as the channel makes them.
   const videos = shapeOf({
     kind: undefined,
@@ -2286,12 +2278,10 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const pickedScript = (scripts ?? []).find((one) => one.id === scriptId) ?? null;
   const existingEdit = listed && pickedScript?.project != null;
   // Whether creation runs a footage import whose agent workflow would normally start right after.
-  const canAutoStart = writing ? !commentary : listed ? !existingEdit : input !== "";
+  const canAutoStart = writing || (listed ? !existingEdit : input !== "");
   const ready = !unpicked && (listed ? pickedScript !== null : title.trim() !== "" &&
     (writing
-      ? commentary
-        ? links.length > 0
-        : sources !== null && !reading && footage.length > 0 && !blocked
+      ? sources !== null && !reading && footage.length > 0 && !blocked
       : input === "" || (preview?.result !== undefined && (editDoc || links.length > 0))));
 
   /** The project's first message, then what's left: opened, or its import said to be under way. */
@@ -2336,7 +2326,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
           navigate(`/p/${pickedScript.project}`);
           return;
         }
-        const { project } = await api.importWriter(pickedScript.id, { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked });
+        const { project } = await api.importScript(pickedScript.id, { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked });
         if (autoStart) {
           // The edit workflow starts once its footage is in, as a pasted Doc's does.
           await begin(project, `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`, "open");
@@ -2347,31 +2337,23 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         return;
       }
       if (writing) {
-        const writer = await import("../script/api");
-        if (trelloPlace.current !== null && typeof writer.rememberTrelloChannel === "function") await writer.rememberTrelloChannel({ ...trelloPlace.current, channel: channel.key }).catch(() => ({ ok: false }));
+        const scriptApi = await import("../script/api");
+        if (trelloPlace.current !== null && typeof scriptApi.rememberTrelloChannel === "function") await scriptApi.rememberTrelloChannel({ ...trelloPlace.current, channel: channel.key }).catch(() => ({ ok: false }));
         // The script workflow starts once the footage is in when `build` is given; omitted, the import stops ready to script.
         const buildNote = autoStart ? extra : undefined;
-        const work = commentary
-          ? writer.createCommentary(title.trim(), links, channel.key)
-          : footage.length === 1 && footage.length === sources!.length
+        const work =
+          footage.length === 1 && footage.length === sources!.length
             ? DRIVE.test(footage[0]!.url)
-              ? writer.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
-              : writer.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
-            : writer.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key);
+              ? scriptApi.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
+              : scriptApi.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
+            : scriptApi.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key);
         // The server answers once the script exists, or refuses (a bad link, no access, three imports running);
         // the import then runs on Home. It used to answer only when the whole import ended, so this guessed with a
         // 1.5 s timer and a busy Mac's refusal after it was lost (JJ, Nov 1: a compilation started twice, no row and
         // no error). A refusal now stays in this dialog.
         await work;
         onClose();
-        toast(
-          commentary
-            ? `“${title.trim()}”: ready to script`
-            : autoStart
-              ? `“${title.trim()}”: importing its footage, then writing the script`
-              : `“${title.trim()}”: importing its footage`,
-          "info",
-        );
+        toast(autoStart ? `“${title.trim()}”: importing its footage, then writing the script` : `“${title.trim()}”: importing its footage`, "info");
         return;
       }
       const { project } = await api.createProject({
@@ -2433,9 +2415,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     channel === null
       ? undefined
       : writing
-        ? scriptKinds.length > 1
-          ? pills([[false, "Footage", "A case's footage, written as the channel was taught"], [true, "Commentary", "A narrated essay written from sources: videos, articles, posts"]] as const, essay, setEssay)
-          : undefined
+        ? undefined
         : forms.length > 1 && !existingEdit
           ? pills([["long", "Long form", "16:9"], ["short", "Short form", "A 9:16 Short"]] as const, form, setForm)
           : undefined;
@@ -2449,14 +2429,14 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     if (chosenNow !== null && pickedScript?.channel && pickedScript.channel !== chosenNow.key) setScriptId(null);
   };
   // The script picked: its channel picked with it, when it has one and none is yet.
-  const pickScript = (row: WriterScriptRow) => {
+  const pickScript = (row: ScriptRow) => {
     setScriptId(row.id === scriptId ? null : row.id);
     if (row.id !== scriptId && channelKey === null && row.channel && (channels ?? []).some((one) => one.key === row.channel)) setChannelKey(row.channel);
   };
   // Compilation is a channel's edit's, set as the channel has it unless changed here.
   const compiles = !writing && channel !== null;
   const showCompiles = compiles && !existingEdit;
-  const showPrompt = !commentary && !existingEdit && (!canAutoStart || autoStart);
+  const showPrompt = !existingEdit && (!canAutoStart || autoStart);
   const moreNames = [
     ...(showCompiles ? ["compilation"] : []),
     ...(canAutoStart ? ["start after import"] : []),
@@ -2469,11 +2449,9 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     : made !== null
       ? "Try again"
       : writing
-        ? commentary
-          ? "Create"
-          : autoStart
-            ? "Write the script"
-            : "Import footage"
+        ? autoStart
+          ? "Write the script"
+          : "Import footage"
         : listed
           ? pickedScript?.project
             ? "Open its edit"
@@ -2486,7 +2464,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
               ? "Start the edit"
               : "Import footage";
 
-  const footageList = writing && !commentary && (reading || sources !== null) && (
+  const footageList = writing && (reading || sources !== null) && (
     <div className="mt-2 max-h-[220px] divide-y divide-line overflow-y-auto rounded-lg border border-line">
       {reading && (sources === null || sources.length === 0) ? (
         <div className="shimmer px-3 py-2 text-[12px] text-muted">Reading the footage…</div>
@@ -2526,9 +2504,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       value={text}
       placeholder={
         writing
-          ? commentary
-            ? "Paste the sources: videos, articles, posts. The first is the brief."
-            : "Paste the footage: YouTube or Drive videos, or a Trello card. A case the channel already covered goes in as a reuse."
+          ? "Paste the footage: YouTube or Drive videos, or a Trello card. A case the channel already covered goes in as a reuse."
           : "Paste the script’s Google Doc, or leave this empty to start blank and send the footage in the chat."
       }
       onChange={(event) => setText(event.target.value)}
@@ -2632,7 +2608,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         </Field>
       ) : writing ? (
         <>
-          <Field label={commentary ? "Sources" : "Footage"} hint={commentary ? "the first is the brief" : "YouTube, Drive or a Trello card"}>
+          <Field label="Footage" hint="YouTube, Drive or a Trello card">
             {pasteBox}
             {footageList}
             {several && channel === null && (

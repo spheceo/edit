@@ -1,12 +1,12 @@
 // Google Docs exports of a script, for the review page (feedback.spheceo.com:
 // its share dialog's "Export to Google Docs" and its list of earlier ones).
-// Moved here from Writer's relay (Oct 30: the Writer app is being
-// discontinued), the same team Google account, folder and markers, so the
-// Docs made before still list. The account's token never leaves the relay.
+// The same team Google account, folder and markers (script_names.ts) as when
+// scripts were first exported, so the Docs made before still list. The
+// account's token never leaves the relay.
 
 import { googleSignIn, type JobsEnv } from "./jobs";
+import { DOC_KIND_PROPERTY, DOC_SCRIPT_PROPERTY, DOCS_FOLDER } from "./script_names";
 
-const DOCS_FOLDER = "Writer scripts";
 const DOC_MIME = "application/vnd.google-apps.document";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -84,7 +84,7 @@ export async function exportDoc(request: Request, env: JobsEnv): Promise<Respons
     const metadata = {
       name: draft ? `(DRAFT) ${body.name}` : body.name,
       mimeType: DOC_MIME,
-      appProperties: { writerScript: body.scriptId, writerKind: draft ? "draft" : "script" },
+      appProperties: { [DOC_SCRIPT_PROPERTY]: body.scriptId, [DOC_KIND_PROPERTY]: draft ? "draft" : "script" },
       parents: [await docsFolder(env)],
     };
     const boundary = `edit-${crypto.randomUUID()}`;
@@ -105,7 +105,7 @@ export async function listDocs(script: string, env: JobsEnv): Promise<Response> 
   if (!scriptId(script)) return json(400, { error: "Which script?" });
   try {
     const params = new URLSearchParams({
-      q: `'${await docsFolder(env)}' in parents and mimeType = '${DOC_MIME}' and appProperties has { key='writerScript' and value='${quoted(script)}' }`,
+      q: `'${await docsFolder(env)}' in parents and mimeType = '${DOC_MIME}' and appProperties has { key='${DOC_SCRIPT_PROPERTY}' and value='${quoted(script)}' }`,
       fields: "files(id,name,createdTime,trashed,appProperties)",
       orderBy: "createdTime desc",
       pageSize: "200",
@@ -117,7 +117,7 @@ export async function listDocs(script: string, env: JobsEnv): Promise<Response> 
         id: file.id,
         url: `https://docs.google.com/document/d/${file.id}/edit`,
         name: file.name,
-        draft: file.appProperties?.writerKind === "draft",
+        draft: file.appProperties?.[DOC_KIND_PROPERTY] === "draft",
         createdAt: file.createdTime ?? null,
         state: file.trashed ? "trashed" : "live",
       })),

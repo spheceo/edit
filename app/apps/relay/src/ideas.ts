@@ -364,7 +364,7 @@ export async function youtubeCheck(given: string, env: IdeasEnv) {
 }
 
 /**
- * Script mode's footage search (writer/finder.ts, Sphe, Nov 18: "research and
+ * Script mode's footage search (Sphe, Nov 18: "research and
  * find more footage for this case … more courtroom footage, more bodycam
  * footage on YouTube"): one search of YouTube's videos, best first, with each
  * one's length, live state and age limit read in the same go (search's 100

@@ -214,8 +214,8 @@ pub async fn review_motion(call: ToolCall) -> Answer {
         return Err("the motion reviewer returned no observations".into());
     }
     let result = stable_stringify(&json!({
-        "start_seconds": crate::writer::preview::number(start),
-        "end_seconds": crate::writer::preview::number(end),
+        "start_seconds": crate::script::preview::number(start),
+        "end_seconds": crate::script::preview::number(end),
         "observations": observations,
         "source": "Observations of a rendered sample's frames (sound not checked); inspect concrete flags, not a whole-edit quality score.",
     }));

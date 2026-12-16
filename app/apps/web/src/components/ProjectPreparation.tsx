@@ -26,7 +26,7 @@ export function ProjectPreparation({ id, lane, onReady }: {
 
   useEffect(() => {
     let alive = true;
-    const root = lane === "edit" ? "/api/projects" : "/api/writer/scripts";
+    const root = lane === "edit" ? "/api/projects" : "/api/script/scripts";
     const prepare = async (channel?: string) => {
       setWorking(true);
       setError(null);

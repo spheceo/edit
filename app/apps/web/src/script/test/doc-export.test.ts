@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import "./matchers";
-import { at, blurSpans, boundary, footageContent, scriptText } from "../doc-export";
+import { at, boundary, footageContent, scriptText } from "../doc-export";
 import type { Script } from "../types";
 
 const words = [
@@ -113,11 +113,6 @@ test("a rewritten heading heads the Doc", () => {
 test("links a YouTube moment and leaves other links alone", () => {
   expect(at("https://youtu.be/abc?t=36", 84_500)).toBe("https://youtu.be/abc?t=84");
   expect(at("https://archive.org/details/x", 84_000)).toBe("https://archive.org/details/x");
-});
-
-test("censors what the channel censors, only in commentary", () => {
-  expect(blurSpans("He nearly died.")).toEqual([]);
-  expect(blurSpans("He nearly died.", true)).toEqual([[10, 14]]);
 });
 
 test("puts the producer's comments on a timestamp into the Doc there", () => {

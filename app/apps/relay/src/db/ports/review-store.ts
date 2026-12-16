@@ -2,6 +2,7 @@ import { byIndex, type Doc, type Docs } from "../docs";
 import { decode } from "../ids";
 import { PortError, tableNumber, type PortCtx } from "../port-kit";
 import { GUEST_NAME_MAX, guestName, isReviewApp, REVIEW_FILE_CLEANUP, reviewKeyAllowed, reviewPath, type ReviewApp, type SuggestionOutcome } from "./review-rules";
+import { SCRIPT_APP } from "../../script_names";
 
 /**
  * accounts' convex/reviewStore.ts on D1 (D1_REWRITE.md, step 3, reviews): what the apps' review ports (reviews.ts)
@@ -32,7 +33,7 @@ export type ReviewError = "invalid" | "missing" | "closed" | "limited" | "unconf
 export const fail = (code: ReviewError, message: string) => new PortError({ code, message });
 
 export function appOf(value: string): ReviewApp {
-  if (!isReviewApp(value)) throw fail("invalid", 'app must be "edit" or "writer".');
+  if (!isReviewApp(value)) throw fail("invalid", `app must be "edit" or "${SCRIPT_APP}".`);
   return value;
 }
 

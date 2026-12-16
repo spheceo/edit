@@ -58,7 +58,7 @@ effect_key?: string,
  * For a coded effect brought in from the library (`use_from_library`,
  * or another channel's): the library item it came from, whatever its
  * folder is called here. A channel's add-on checks know V1's house
- * graphics by it (`v1-analog-look`, horror's look on every picture).
+ * graphics by it (`v1-analog-look`).
  */
 effect_from?: string, 
 /**

@@ -9,7 +9,7 @@
 // time, each with its own switch (`SWEEP_ON`, all off: a dry run that only says what it would delete, until Sphe has
 // read one and turns a class on):
 //
-// - footage: an original, proxy, excerpt, pieced proxy or sound copy no record names (no project body, live Writer
+// - footage: an original, proxy, excerpt, pieced proxy or sound copy no record names (no project body, live
 //   script, idea, thumbnail, note or library version names its source or its key), written 30 days ago or more, with
 //   no registry row naming it written in that time (15 days since Dec 16, Sphe: "set to 15 to get twice as many gone twice as quickly"): a deleted project's footage, a deleted script's recordings, a
 //   render no project uses. A cleaned copy (`… (cleaned <stamp>).<ext>`, edit-clean's render) a week after it was
@@ -32,7 +32,7 @@
 //   `retireOthers`): its row kept, marked deleted, its meta gone, every note kept, and its files (its folder's, and
 //   any key it names under `edit/reviews/` no staying version names) queued. The review page and Edit already show
 //   such a version as deleted, with no player. Each version is retired in a batch of its own, guarded on it being live
-//   and not its review's newest still, so a share or an approval since the plan never loses its files. Writer's
+//   and not its review's newest still, so a share or an approval since the plan never loses its files. Script
 //   reviews are never touched (their files aren't under `edit/`).
 // - full: a review's full-quality file (`full.<ext>`, the export itself, named by its version's `meta.fullKey`) once
 //   its Edit project has been Done for a week (Sphe, Dec 16: "keep a review's full-quality file only on the newest
@@ -58,6 +58,7 @@
 
 import { stringify } from "./db/cjson";
 import { identities as namedIn, lastActive } from "./db/ports/footage-plan";
+import { SCRIPTS_TABLE } from "./script_names";
 
 /** Each class's switch: off, it's a dry run (the plan logged, nothing queued). On Dec 6 after the dry run against prod (footage 36.7 GB, effects 8.0, reviews 7.0, exports 1.7; Sphe: "do what you think is best"): all but bodies, which waits for Dec 20 whatever its switch. Versions on by Sphe's decision that day; full on Dec 16. */
 export const SWEEP_ON: Record<SweepClass, boolean> = { footage: true, cleaned: true, effects: true, reviews: true, versions: true, full: true, exports: true, bodies: false };
@@ -180,7 +181,7 @@ export interface SweepInput {
   objects: Obj[];
   /** Every project in the cloud, by id: what its body names (null: its body couldn't be read, so it may name anything). */
   projects: Map<string, ProjectRefs | null>;
-  /** What live Writer scripts (their rows and `edit-shared.json`), ideas, thumbnails, notes and library versions name. */
+  /** What live scripts (their rows and `edit-shared.json`), ideas, thumbnails, notes and library versions name. */
   others: Set<string>;
   registry: RegistryRow[];
   /** Every live review version. */
@@ -454,7 +455,7 @@ export async function gather(source: SweepSource, now: number): Promise<SweepInp
     source.rows('SELECT "key" FROM "_storage"'),
     source.rows('SELECT "source", "originalKey", "proxyKey", "updatedAt" FROM "editMedia"'),
     source.rows('SELECT "v"."_id", "v"."reviewId", "v"."n", "v"."key", "v"."posterKey", "v"."meta", "r"."app", "r"."sourceId" FROM "reviewVersions" AS "v" LEFT JOIN "reviews" AS "r" ON "r"."_id" = "v"."reviewId" WHERE "v"."deletedAt" IS NULL'),
-    source.rows('SELECT * FROM "writerScripts" WHERE "deletedAt" IS NULL'),
+    source.rows(`SELECT * FROM "${SCRIPTS_TABLE}" WHERE "deletedAt" IS NULL`),
   ]);
   const others = new Set<string>();
   const hold = (text: string) => {
@@ -482,7 +483,7 @@ export async function gather(source: SweepSource, now: number): Promise<SweepInp
     const text = key === null ? null : await source.text(key).catch(() => null);
     projects.set(String(row.projectId), text === null ? null : projectRefs(text, row.footageCleared ?? null));
   });
-  if (unreadShared > 0) projects.set(`(${unreadShared} Writer shared files unread)`, null);
+  if (unreadShared > 0) projects.set(`(${unreadShared} script shared files unread)`, null);
   const num = (value: unknown) => (typeof value === "number" ? value : null);
   const settled = new Set(projectRows.filter((row) => doneFor(REVIEWS_DONE_DAYS, { updatedAt: Number(row.updatedAt), openedAt: num(row.openedAt), doneAt: num(row.doneAt), lockedUntil: num(row.lockedUntil) }, now)).map((row) => String(row.projectId)));
   return {

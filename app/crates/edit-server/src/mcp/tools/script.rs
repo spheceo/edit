@@ -581,7 +581,7 @@ async fn insert_compilation_case(call: ToolCall) -> Answer {
             "source, request_id, case_number and at (timeline frames) are required.".into(),
         );
     }
-    if crate::writer::preview::source_kind(&source).is_none()
+    if crate::script::preview::source_kind(&source).is_none()
         || source.contains(char::is_whitespace)
     {
         return Err("source must be one complete Drive, YouTube, Google Doc, Trello or review (feedback.spheceo.com/r/…) URL.".into());
@@ -591,15 +591,15 @@ async fn insert_compilation_case(call: ToolCall) -> Answer {
         return Err("Wait for the project's current script import to finish.".into());
     }
     if !crate::script_layout::has_case(&project, &request) {
-        let reuse = crate::writer::preview::doc_id(&source).is_some()
+        let reuse = crate::script::preview::doc_id(&source).is_some()
             || call.flag("finished") == Some(true)
-            || crate::writer::preview::review_code(&source).is_some();
+            || crate::script::preview::review_code(&source).is_some();
         let input = if reuse {
             format!("REUSE {source}")
         } else {
             source.clone()
         };
-        let parsed = crate::writer::preview::read(&call.app, &input).await?;
+        let parsed = crate::script::preview::read(&call.app, &input).await?;
         let ask = crate::script_layout::CaseAsk {
             id: request.clone(),
             at,

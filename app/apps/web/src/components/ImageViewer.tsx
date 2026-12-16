@@ -11,8 +11,7 @@
  * - anything marked `data-view-image="<src>"` (`data-image-name` its name):
  *   a chat's sent pictures, an agent's picture, an idea's pictures;
  * - a link whose address is an image Edit serves (an /api/… image route, or a
- *   file ending .png/.jpg/…) on this server: an agent's [frame](/api/…) link,
- *   Script mode's found-clip frames;
+ *   file ending .png/.jpg/…) on this server: an agent's [frame](/api/…) link;
  * - a bare <img> with words (alt) inside a `data-image-group`, not inside a
  *   button or link (a chat's transcript).
  * Its group is the nearest `data-image-group` (a chat: every picture in it, in
@@ -46,9 +45,9 @@ export function viewImages(images: ViewedImage[], at = 0): void {
 
 export const closeImageViewer = (): void => useViewer.setState({ open: false });
 
-/** Edit's image routes (the server's: thumbnails, ideas, chat pictures, frames, research, found-clip frames). */
+/** Edit's image routes (the server's: thumbnails, ideas, chat pictures, frames, research). */
 const IMAGE_ROUTE =
-  /^\/api\/(?:thumbnails\/(?:assets\/[^/]+\/file|[^/]+\/(?:images\/[^/]+|render))|ideas\/[^/]+\/(?:chat-)?images\/[^/]+|projects\/[^/]+\/(?:chat-pictures\/[^/]+|frame\/[^/]+|research\/[^/]+\/image)|writer\/scripts\/[^/]+\/finds\/frames\/[^/]+)$/;
+  /^\/api\/(?:thumbnails\/(?:assets\/[^/]+\/file|[^/]+\/(?:images\/[^/]+|render))|ideas\/[^/]+\/(?:chat-)?images\/[^/]+|projects\/[^/]+\/(?:chat-pictures\/[^/]+|frame\/[^/]+|research\/[^/]+\/image))$/;
 const IMAGE_FILE = /\.(?:png|jpe?g|webp|gif|avif|bmp|svg)$/i;
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 

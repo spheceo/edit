@@ -7,7 +7,7 @@
 //! original is gone takes its name again. A copy with work running is left for
 //! the next start.
 //!
-//! Not here yet: scripts' conflicted copies (the writer's store comes later).
+//! Not here yet: scripts' conflicted copies (script mode's store comes later).
 
 use std::sync::Arc;
 use std::time::Duration;

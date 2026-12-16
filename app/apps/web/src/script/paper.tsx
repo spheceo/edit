@@ -28,13 +28,13 @@ export const ZOOMS: { value: Zoom; label: string }[] = [
 /** A zoom kept per view, so Script and Split each open as they were left. */
 export function useZoom(key: string) {
   const [zoom, setZoom] = useState<Zoom>(() => {
-    const saved = window.localStorage.getItem(`writer.zoom.${key}`);
+    const saved = window.localStorage.getItem(`script.zoom.${key}`);
     if (!saved) return key.endsWith("split") ? "width" : "fit";
     if (saved === "fit" || saved === "width") return saved;
     const value = Number(saved);
     return Number.isFinite(value) && value >= 0.01 && value <= 4 ? value : "fit";
   });
-  useEffect(() => window.localStorage.setItem(`writer.zoom.${key}`, String(zoom)), [key, zoom]);
+  useEffect(() => window.localStorage.setItem(`script.zoom.${key}`, String(zoom)), [key, zoom]);
   return [zoom, setZoom] as const;
 }
 

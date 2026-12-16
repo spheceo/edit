@@ -56,9 +56,9 @@ export function d1Backend(db: D1, files?: FileStore): Backend {
     async settleCleanup(id, error) {
       await orNull(() => call("mutation", "cleanup:settle", { id, error }));
     },
-    scripts: () => orNull(async () => (await call("query", "writer:listScripts", {})) as unknown[]),
-    async sweepFootage(writerShared) {
-      return (await orNull(() => call("action", "footage:sweep", { writerShared }))) ?? undefined;
+    scripts: () => orNull(async () => (await call("query", "scripts:listScripts", {})) as unknown[]),
+    async sweepFootage(scriptShared) {
+      return (await orNull(() => call("action", "footage:sweep", { scriptShared }))) ?? undefined;
     },
     async archiveScripts(known) {
       return (await orNull(() => call("action", "footage:archiveScripts", { known }, relayPortCtx(db, files), true))) ?? undefined;

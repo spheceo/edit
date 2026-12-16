@@ -75,7 +75,7 @@ export function FootageDoc({
   const [zoom, setZoom] = useZoom(zoomKey);
   // Comments are kept per view: on beside the Script view's page, off in Split, where the page is narrow.
   const [comments, setComments] = useState(() => {
-    const saved = window.localStorage.getItem(`writer.comments.${zoomKey}`);
+    const saved = window.localStorage.getItem(`script.comments.${zoomKey}`);
     return saved ? saved === "on" : !zoomKey.endsWith("split");
   });
   const scale = useScale(canvas, zoom, LETTER, comments);
@@ -138,7 +138,7 @@ export function FootageDoc({
     setWriting(null);
   };
   const clicked = useRef(false);
-  useEffect(() => window.localStorage.setItem(`writer.comments.${zoomKey}`, comments ? "on" : "off"), [zoomKey, comments]);
+  useEffect(() => window.localStorage.setItem(`script.comments.${zoomKey}`, comments ? "on" : "off"), [zoomKey, comments]);
 
   const parts = blocks(clips);
   const cases = caseStarts(script);

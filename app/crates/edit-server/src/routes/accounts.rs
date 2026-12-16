@@ -5,6 +5,8 @@
 //!   POST /api/account/device     the status with a device code to type at the accounts site (502 {error} when it
 //!                                couldn't start): for an Edit used from another device, or headless
 //!   POST /api/account/sign-out   the status, signed out
+//!   POST /api/account/check      the status once the accounts site has been looked at now (the page asks when the
+//!                                browser sees the network come back; a look under way is waited for, never doubled)
 //!   GET  /callback               the loopback redirect (RFC 8252): the accounts site sends the browser here
 
 use std::sync::Arc;
@@ -24,6 +26,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/account/sign-in", post(sign_in))
         .route("/api/account/device", post(device))
         .route("/api/account/sign-out", post(sign_out))
+        .route("/api/account/check", post(check))
         .route("/callback", get(callback))
 }
 
@@ -47,6 +50,12 @@ async fn device(State(app): State<Arc<App>>) -> Response {
 
 async fn sign_out(State(app): State<Arc<App>>) -> Response {
     app.accounts.sign_out().await;
+    Json(app.accounts.status_json()).into_response()
+}
+
+/// Any body is ignored. A home in the temporary folders looks too: someone asked.
+async fn check(State(app): State<Arc<App>>) -> Response {
+    app.accounts.check_available().await;
     Json(app.accounts.status_json()).into_response()
 }
 

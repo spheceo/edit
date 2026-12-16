@@ -31,12 +31,12 @@ USAGE
                           keeps one channel's (its name in any case, or its id)
   edit project <id|link>  One project: its footage per machine, exports, review link, jobs, and what
                           goes on: its import and questions, agent, lock holder, renders, farm tasks
-  edit scripts [--all]    Writer scripts: short id · title · channel · status · review link · full id (--all includes cloud scripts on other machines)
+  edit scripts [--all]    scripts: short id · title · channel · status · review link · full id (--all includes cloud scripts on other machines)
   edit script <id|link> [--outline]
-                          One Writer script: stage, revision, footage length, pending proposals, review version
+                          One script: stage, revision, footage length, pending proposals, review version
                           (--outline: cut-ins with role, clips with length and spoken words)
   edit script pull <id|title|link>
-                          Pull a cloud Writer script onto this machine so edit new works here
+                          Pull a cloud script onto this machine so edit new works here
   edit clips <id> [--at t | --range a-b] [--type …] [--effect …] [--json]
                           The timeline's clips: type, track, timeline frames/seconds, media@source seconds, speed
   edit media <id> [--json]  The project's media: file, local path, used source ranges, scale and speed
@@ -46,10 +46,10 @@ USAGE
   edit script proposals <id|link> [accept|reject] [<pid>…]
   edit script share <id|link> [--wait]
   edit script new <youtube|drive|trello url…> [--channel <name>] [--title <title>] [--note <note>] [--wait]
-                          Start a Writer script; it builds as it's imported
+                          Start a script; it builds as it's imported
   edit script build <id|link> [--note <note>] [--no-review] [--wait]
-                          Start or retry a Writer script's build
-  edit script versions <id|link>  A Writer script's saved versions: who made each and what changed
+                          Start or retry a script's build
+  edit script versions <id|link>  A script's saved versions: who made each and what changed
   edit script restore <id|link> <version>
                           Save that version as the script again (it's kept as a new version)
   edit script detach <project>
@@ -63,8 +63,8 @@ USAGE
   edit done <id|link> [--undo]
                           Mark a video done (hidden from Home's list), or reopen it with --undo
   edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify] [--hold-narration]
-                          A project from each script (Doc, Trello card, Drive, YouTube, Writer script
-                          or Writer review link), its import started: id · short id · name at once.
+                          A project from each script (Doc, Trello card, Drive, YouTube, script
+                          or script review link), its import started: id · short id · name at once.
                           --start: the first edit starts once it's in; --wait: until each import is in
                           or asks something; --notify: the desktop is told then
   edit answer <id> <question> <value>
@@ -73,7 +73,7 @@ USAGE
                           Upload the newest whole export again without exporting again, or download the exact
                           file the reviewer sees
   edit feedback <id|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>']]
-                          Its review's notes (video or Writer script), read only; --wait blocks until
+                          Its review's notes (video or script), read only; --wait blocks until
                           feedback arrives and stays quiet for --idle (default 30m)
   edit feedback done|unfixed|answer <note> "<words>" [--project <id>] [--replace]
                           Mark a note fixed (what changed), left open (why), or a question answered;

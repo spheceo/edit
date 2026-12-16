@@ -22,7 +22,7 @@ const MAKE_TIME: Duration = Duration::from_secs(600);
 
 /// A song from a YouTube link as an audio media of the project: its id, name and seconds.
 async fn import_song(call: &ToolCall, url: &str) -> Result<(String, String, f64), String> {
-    let Some(id) = crate::writer::sources::video_id(url) else {
+    let Some(id) = crate::script::sources::video_id(url) else {
         return Err("give the song as a YouTube link".to_owned());
     };
     let link = crate::links::Link::YouTube {

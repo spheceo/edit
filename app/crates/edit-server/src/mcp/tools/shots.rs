@@ -13,19 +13,12 @@ use super::common::{blocking, fixed, live};
 use super::look::{caption_with, draw, picture, sheet_args};
 use crate::mcp::registry::{Answer, ToolCall};
 
-/// Horror's looks and words over the picture beneath, and commentary's (house_effects.ts `HORROR_OVER`,
-/// `COMMENTARY_OVER`): drawn over a shot, never a shot of their own.
-const OVER: [&str; 20] = [
+/// Looks and words over the picture beneath (house_effects.ts `HORROR_OVER`, `COMMENTARY_OVER`, less those styles'
+/// own): drawn over a shot, never a shot of their own.
+const OVER: [&str; 11] = [
     "analog-look",
     "cc-lens",
     "dip",
-    "horror-title",
-    "horror-chapter",
-    "horror-date",
-    "horror-place",
-    "horror-name-tag",
-    "horror-quote",
-    "horror-words",
     "narration-look",
     "text",
     "chapter",
@@ -33,13 +26,11 @@ const OVER: [&str; 20] = [
     "location",
     "counter",
     "arrow",
-    "commentary-leak",
     "light-leak",
-    "dip",
 ];
 
 /// Clip names V1 laid over a picture rather than as one.
-const OVER_NAMES: &str = r"light leak|evidence marker|post highlight|Mark blur|^Dissolve|^Janitor · (YouTube|post|bumper|profile|source card|channel|icon)|^(Cut-in \d+ · )?Horror · (screenshot|picture|marker|icon)";
+const OVER_NAMES: &str = r"light leak|evidence marker|post highlight|Mark blur|^Dissolve";
 
 /// Whether a clip shows one of V1's house graphics `names` as a library effect (house_effects.ts `shows`): brought in
 /// as `v1-<name>`, or before Edit kept what from, a folder of that name or a copy of it (`v1-<name>-2`).
@@ -298,7 +289,7 @@ mod tests {
             {"id": "c1", "track": "v1", "start": 0, "duration": 90, "type": "video", "media": "m1"},
             {"id": "c2", "track": "v2", "start": 30, "duration": 30, "type": "solid"},
             {"id": "c3", "track": "v2", "start": 60, "duration": 10, "type": "video", "media": "m1", "name": "Bodycam"},
-            {"id": "c4", "track": "v2", "start": 75, "duration": 5, "type": "video", "media": "m1", "name": "Janitor · post card"}
+            {"id": "c4", "track": "v2", "start": 75, "duration": 5, "type": "video", "media": "m1", "name": "Mark blur"}
         ]);
         serde_json::from_value(value).unwrap_or_else(|_| {
             Project::new("p".into(), "t".into(), edit_core::Settings::default())

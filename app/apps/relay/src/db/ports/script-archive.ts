@@ -3,14 +3,15 @@ import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
 import { guard, setOf, v, validate } from "./rows";
 import { archivedOf, footageOf, smallOf, SCRIPT_CLEANUP_KIND, SMALL_NAMES, whyNotBack, whyNotYet, type ArchiveScript, type ArchiveSmall, type ScriptFile } from "./script-archive-plan";
+import { SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../script_names";
 
 /**
- * Idle Writer scripts archived, beside the footage sweep (index.ts FOOTAGE_SWEEP, cloud.ts `archiveScripts`): which
+ * Idle scripts archived, beside the footage sweep (index.ts FOOTAGE_SWEEP, cloud.ts `archiveScripts`): which
  * ones is script-archive-plan.ts. `footage:archiveScripts` (internal action) reads every script's row, its Done or
  * undone mark and its lease, then the small files of those the database alone lets go (R2, at most READS a run, the
  * most footage first), and archives each it can tell will come back: `archived: {at, by: "the footage sweep",
  * freedBytes}` on its row (its rev and `updatedAt` kept, `changedAt` moved so every Mac hears it) and its footage's
- * keys queued for the cleanup consumer (cloud.ts `emptyCleanups`, kind `writer-footage`), in one batch a script,
+ * keys queued for the cleanup consumer (cloud.ts `emptyCleanups`, kind `SCRIPT_CLEANUP_KIND`), in one batch a script,
  * guarded on its row, mark and lease as read just before (their change-log versions, or their absence), and taken only
  * when they're still as planned (the same rev, `changedAt` and files): nothing that changed since is archived on an old
  * plan. At most ARCHIVES a run, so a run stays well inside the invocation's subrequests beside the footage sweep's.
@@ -24,8 +25,8 @@ import { archivedOf, footageOf, smallOf, SCRIPT_CLEANUP_KIND, SMALL_NAMES, whyNo
  * (index.ts): how many and how much, by kind, the biggest, why the rest wait, and what the run cost in D1 calls and
  * statements and R2 requests (a Worker's invocation has 10,000 subrequests, the footage sweep's beside it).
  *
- * Edit (writer/archive.rs) deletes an archived script's footage on each Mac, and the Mac working on it brings it back
- * as it opens; `writer:clearRestore` takes the archive off only when that Mac says the footage is back (writer.ts).
+ * Edit (script/archive.rs) deletes an archived script's footage on each Mac, and the Mac working on it brings it back
+ * as it opens; `scripts:clearRestore` takes the archive off only when that Mac says the footage is back (scripts.ts).
  */
 
 /** On since it was written (Dec 16). */
@@ -145,7 +146,7 @@ const COLUMNS = '"_id", "scriptId", "title", "rev", "updatedAt", "changedAt", "d
 async function gather(ctx: PortCtx): Promise<ArchiveScript[]> {
   const [later, locks] = await ctx.db.batch<{ key: string; at: number }>([
     ctx.db.prepare(`SELECT "key", "at" FROM "editLater" WHERE "key" LIKE 'script:%' ORDER BY "_creationTime", rowid`),
-    ctx.db.prepare(`SELECT "projectId" AS "key", "until" AS "at" FROM "editLocks" WHERE "projectId" LIKE 'writer-%' ORDER BY "_creationTime", rowid`),
+    ctx.db.prepare(`SELECT "projectId" AS "key", "until" AS "at" FROM "editLocks" WHERE "projectId" LIKE '${SCRIPT_LOCK_PREFIX}%' ORDER BY "_creationTime", rowid`),
   ]);
   const first = (rows: { key: string; at: number }[], prefix: string) => {
     const out = new Map<string, number>();
@@ -153,10 +154,10 @@ async function gather(ctx: PortCtx): Promise<ArchiveScript[]> {
     return out;
   };
   const marks = first(later!.results, "script:");
-  const leases = first(locks!.results, "writer-");
+  const leases = first(locks!.results, SCRIPT_LOCK_PREFIX);
   const out: ArchiveScript[] = [];
   for (let after = -1; ; ) {
-    const page = (await ctx.db.prepare(`SELECT rowid AS "r", ${COLUMNS} FROM "writerScripts" WHERE rowid > ? ORDER BY rowid LIMIT ?`).bind(after, PAGE).all<ScriptRow & { r: number }>()).results;
+    const page = (await ctx.db.prepare(`SELECT rowid AS "r", ${COLUMNS} FROM "${SCRIPTS_TABLE}" WHERE rowid > ? ORDER BY rowid LIMIT ?`).bind(after, PAGE).all<ScriptRow & { r: number }>()).results;
     for (const row of page) out.push(scriptOf(row, marks.get(row.scriptId) ?? null, leases.get(row.scriptId) ?? null));
     if (page.length < PAGE) return out;
     after = page[page.length - 1]!.r;
@@ -170,9 +171,9 @@ async function archiveOne(ctx: PortCtx, planned: Planned): Promise<string | null
   const { script } = planned;
   const id = script.scriptId;
   const [rowRead, laterRead, lockRead] = await ctx.db.batch<Record<string, unknown> & { _id: string; version: number | null }>([
-    ctx.db.prepare(firstWithVersion("writerScripts", "scriptId", COLUMNS.replace('"_id", ', ""))).bind(id),
+    ctx.db.prepare(firstWithVersion(SCRIPTS_TABLE, "scriptId", COLUMNS.replace('"_id", ', ""))).bind(id),
     ctx.db.prepare(firstWithVersion("editLater", "key", '"at"')).bind(`script:${id}`),
-    ctx.db.prepare(firstWithVersion("editLocks", "projectId", '"until"')).bind(`writer-${id}`),
+    ctx.db.prepare(firstWithVersion("editLocks", "projectId", '"until"')).bind(`${SCRIPT_LOCK_PREFIX}${id}`),
   ]);
   const row = rowRead!.results[0] ?? null;
   const later = laterRead!.results[0] ?? null;
@@ -184,17 +185,17 @@ async function archiveOne(ctx: PortCtx, planned: Planned): Promise<string | null
   if (!same) return "changed since";
   const why = whyNotYet(fresh, now);
   if (why !== null) return why;
-  const { sql, values } = setOf("writerScripts", { archived: archivedOf(now, planned.bytes), changedAt: now });
-  const writes: D1Statement[] = [ctx.db.prepare(`UPDATE "writerScripts" SET ${sql} WHERE "_id" = ?`).bind(...values, row._id)];
+  const { sql, values } = setOf(SCRIPTS_TABLE, { archived: archivedOf(now, planned.bytes), changedAt: now });
+  const writes: D1Statement[] = [ctx.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET ${sql} WHERE "_id" = ?`).bind(...values, row._id)];
   for (const file of planned.footage) writes.push(await queueCleanup(ctx, SCRIPT_CLEANUP_KIND, file.key));
   try {
     await ctx.db.batch([
       guard(
         ctx.db,
-        [sameFirst("writerScripts", "scriptId"), sameFirst("editLater", "key"), sameFirst("editLocks", "projectId")].join(" AND "),
+        [sameFirst(SCRIPTS_TABLE, "scriptId"), sameFirst("editLater", "key"), sameFirst("editLocks", "projectId")].join(" AND "),
         ...[id, row._id, row._id, row.version],
         ...[`script:${id}`, later?._id ?? null, later?._id ?? null, later?.version ?? null],
-        ...[`writer-${id}`, lock?._id ?? null, lock?._id ?? null, lock?.version ?? null],
+        ...[`${SCRIPT_LOCK_PREFIX}${id}`, lock?._id ?? null, lock?._id ?? null, lock?.version ?? null],
       ),
       ...writes,
     ]);

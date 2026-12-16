@@ -51,6 +51,8 @@ ditto "$built" "$app"
 for key in NSDesktopFolderUsageDescription NSDocumentsFolderUsageDescription NSDownloadsFolderUsageDescription; do
   /usr/libexec/PlistBuddy -c "Print :$key" "$app/Contents/Info.plist" >/dev/null || { echo "Edit.app's Info.plist has no $key" >&2; exit 1; }
 done
+# Its LSUIElement too: without it, an Edit opened while one is open shows in the Dock until it hands over (single.rs).
+[[ "$(/usr/libexec/PlistBuddy -c "Print :LSUIElement" "$app/Contents/Info.plist")" == true ]] || { echo "Edit.app's Info.plist has no LSUIElement" >&2; exit 1; }
 
 identity=-
 runtime=()
@@ -84,7 +86,7 @@ echo "==> qjs starts as signed"
 echo "==> edit-firecrawl starts as signed"
 
 # The signed server must start and answer before anything ships: a program can hang
-# at start under the hardened runtime (Writer's, Oct 23), which only this signing
+# at start under the hardened runtime (script mode's, Oct 23), which only this signing
 # shows. `edit serve` as the team runs it: the command hands it to the window's
 # binary (Contents/MacOS/edit-window serve), the UI inside it.
 echo "==> The signed server starts"

@@ -1,28 +1,6 @@
 import { expect, test } from "vitest";
-import { bandsOf, pieceBands } from "../review";
-import type { Paragraph, ReviewNote } from "../types";
-
-// The same paragraph as blocks.rs's test: "He lied.\n[Stream 1:05–1:10] \"no\"\nThen this one."
-const paragraph: Paragraph = {
-  id: "p1",
-  pieces: [
-    { kind: "say", text: "He lied." },
-    { kind: "clip", source: "S1", video: "Stream", startMs: 65_400, endMs: 70_900, quote: "no" },
-    { kind: "say", text: "Then this one." },
-  ],
-};
-
-test("a band on a paragraph lands in the piece it covers, in that piece's offsets", () => {
-  // The last piece starts at 8 + 1 + 23 + 1 = 33; "this" is 5..9 in it.
-  const bands = pieceBands(paragraph, [{ start: 38, end: 42, notes: ["n1"], kind: "fix" }]);
-  expect([...bands.keys()]).toEqual([2]);
-  expect(bands.get(2)?.[0]).toMatchObject({ start: 5, end: 9 });
-});
-
-test("a band over a clip's line marks the clip", () => {
-  const bands = pieceBands(paragraph, [{ start: 12, end: 15, notes: ["n1"], kind: "fix" }]);
-  expect([...bands.keys()]).toEqual([1]);
-});
+import { bandsOf } from "../review";
+import type { ReviewNote } from "../types";
 
 test("done notes band what changed; open ones their words; replies nothing", () => {
   const note = (over: Partial<ReviewNote>): ReviewNote => ({

@@ -24,7 +24,7 @@
 // and reads come from the store it was frozen from (`backendView().reads`: Convex on the way in, D1 on the way back).
 // On D1 the calls are the `reviewPage:` ports (db/ports/review-page.ts), signed as the reviewer's token says
 // (`ctx.identity`), and the `Review` object reads its pages from D1: on subscribe, again whenever a write on this
-// relay changed the review (`tellReviews`: the site's, Edit's and Writer's), when a claim on screen lapses, and every
+// relay changed the review (`tellReviews`: the site's and Edit's), when a claim on screen lapses, and every
 // `RECONCILE_MS` for a notice lost on the way. On Convex it holds Convex's own subscription. An object follows a flip
 // on its next socket, message, notice or alarm, moving every followed value to the new store.
 
@@ -186,7 +186,7 @@ async function live(request: Request, url: URL, env: FeedbackEnv, route: string)
 }
 
 /**
- * After a write on D1 (here, cloud.ts, writer_cloud.ts): each review it changed (`ctx.notices`, "review:<link>") is
+ * After a write on D1 (here, cloud.ts, script_cloud.ts): each review it changed (`ctx.notices`, "review:<link>") is
  * told to its `Review` object, whose open pages read it again. Each tell ends when the object answers, which it does
  * at once (its reads run after); a tell that fails is logged and the pages catch up on the object's reconciliation
  * read (`RECONCILE_MS`). Never fails the write.

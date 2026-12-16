@@ -8,7 +8,7 @@
 //! offers (`list_models`), `interrupt` stops a turn mid-way (the chat's stop and steer). Nothing of the person's setup
 //! is loaded: no settings, CLAUDE.md, hooks, MCP servers or claude.ai connectors (`base`), only the MCP servers a
 //! caller names (Edit's own `/mcp?project=…&by=edit` for the agent; the scoped `/mcp/{kind}/{token}` servers for the
-//! Writer, Ideas and Thumbnails, which drive it with `run_turn`).
+//! script mode, Ideas and Thumbnails, which drive it with `run_turn`).
 //!
 //! `EDIT_CLAUDE` names the binary outright (a dev setup, the trials); tests give each server its own
 //! (`agent::Agents::use_claude`), so the whole stdin/stdout loop runs against a stand-in script.
@@ -46,7 +46,7 @@ pub const MODELS_TIME: Duration = Duration::from_secs(60);
 /// Where Edit's in-app edit agent compacts: Claude Code's 400k window for 1M models (parallel agents re-read
 /// 500k–965k sessions while iterating at 1M).
 pub const EDIT_COMPACT_WINDOW: u64 = 400_000;
-/// Where a single-shot prompt longer than 180k compacts at most (writer/claude.ts `compactAbove`).
+/// Where a single-shot prompt longer than 180k compacts at most (script/claude.ts `compactAbove`).
 pub const FULL_COMPACT_WINDOW: u64 = 1_000_000;
 
 /// What to say when Claude Code's sign-in ran out mid-turn (`auth status` can still say signed in).
@@ -866,7 +866,7 @@ pub struct Ran {
     pub session: Option<String>,
 }
 
-/// One whole run (S7's Writer and S8's Ideas and Thumbnails drive Claude Code with their own scoped MCP servers
+/// One whole run (S7's script mode and S8's Ideas and Thumbnails drive Claude Code with their own scoped MCP servers
 /// through this): started with `options`, `message` sent, every message given to `on_message` as it comes, until
 /// its result; ended after `time` at most.
 pub async fn run_turn(

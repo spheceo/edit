@@ -107,7 +107,7 @@ export function Monitor({
   const playing = usePlaying(playhead);
   const auditioning = usePlayheadValue(playhead, (p) => p.auditioning);
   const showing = usePlayheadValue(playhead, (p) => (p.auditioning ? null : (editedPosition(clips, p.ms)?.clip ?? null)));
-  const [volume, setVolume] = useState(() => Number(window.localStorage.getItem("writer.volume") ?? "1"));
+  const [volume, setVolume] = useState(() => Number(window.localStorage.getItem("script.volume") ?? "1"));
   const [rate, setRate] = useState(1);
   const before = useRef(1);
   const total = clipStarts(clips)[clips.length] ?? 0;
@@ -119,7 +119,7 @@ export function Monitor({
 
   useEffect(() => {
     player?.setVolume(volume);
-    window.localStorage.setItem("writer.volume", String(volume));
+    window.localStorage.setItem("script.volume", String(volume));
   }, [player, volume]);
   useEffect(() => player?.setRate(rate), [player, rate]);
 

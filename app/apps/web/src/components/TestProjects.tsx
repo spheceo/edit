@@ -1,4 +1,4 @@
-// Test projects and scripts on Home (dev_projects.ts, writer/store.ts
+// Test projects and scripts on Home (dev_projects.ts, script/store.ts
 // TEST_FILE): one a coding agent, a script or a trial made is hidden, on every
 // build, with no switch to show them (Sphe, Nov 14: "I shouldn't see them").
 // One brought forth when asked for (`shown`) is listed, marked Test; a

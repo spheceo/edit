@@ -115,13 +115,6 @@ const COURTROOM_TEXT: &[Setting] = &[Setting {
 
 const MUTED: &[Setting] = &[
     Setting {
-        key: "list",
-        default: || json!("commentary"),
-        words:
-            "\"commentary\" (Internet Janitor's words) or \"horror\" (those and their other forms)",
-        check: |value| matches!(value.as_str(), Some("commentary" | "horror")),
-    },
-    Setting {
         key: "words",
         default: || json!([]),
         words: "more words of the channel's own muted in the sound and starred, a list",
@@ -142,13 +135,6 @@ const SHORT_FORM: &[Setting] = &[Setting {
     check: |value| matches!(value.as_str(), Some("short" | "both")),
 }];
 
-const ESSAY_SCRIPT: &[Setting] = &[Setting {
-    key: "scripts",
-    default: || json!("commentary"),
-    words: "\"commentary\" (every script is a commentary) or \"both\" (New script offers a footage script or a commentary)",
-    check: |value| matches!(value.as_str(), Some("commentary" | "both")),
-}];
-
 const TRANSITIONS: &[Setting] = &[Setting {
     key: "kinds",
     default: || json!([]),
@@ -163,7 +149,7 @@ const TRANSITIONS: &[Setting] = &[Setting {
     },
 }];
 
-use Style::{Bodycam, Commentary, Courtroom, Horror, Interrogation, Shorts};
+use Style::{Bodycam, Courtroom, Interrogation, Shorts};
 
 /// Every add-on, in addons.ts's order.
 pub const CATALOGUE: &[BuiltIn] = &[
@@ -174,20 +160,25 @@ pub const CATALOGUE: &[BuiltIn] = &[
     BuiltIn { name: "interrogation-music", title: "Interrogation music", description: "Music beds may run up to 90 seconds over a section and the same song carry across bridges (said only from six uses, not three); says when a drone or pulsing bed plays under a bridge's narration.", lane: "edit", trigger: "change", form: "long", settings: &[], tools: &[], styles: &[Interrogation], style_settings: none },
     BuiltIn { name: "interrogation-structure", title: "Interrogation structure checks", description: "Says when the tape's start isn't felt (a riser, a hit, the music cut), the countdown is late, the video ends on a new picture after the last page, the teasers or the room are held too wide, the first hook comes in unmarked, the person questioned isn't introduced by name, or a bridge shows only the room.", lane: "edit", trigger: "change", form: "long", settings: STRUCTURE, tools: &[], styles: &[Interrogation], style_settings: none },
     BuiltIn { name: "courtroom-text", title: "Courtroom text", description: "Words on screen big enough to read on a phone, and subtitles white whoever speaks: says when they aren't, and keeps unlabelled subtitles white.", lane: "edit", trigger: "change", form: "long", settings: COURTROOM_TEXT, tools: &[], styles: &[Courtroom], style_settings: none },
-    BuiltIn { name: "essay-checks", title: "Narrated essay checks", description: "One narrator over chosen footage: the essay's checks (narration left uncovered, still sources, sameness, sounds without pictures) instead of the police edit's, and the video's chapters in the agent's overview.", lane: "edit", trigger: "change", form: "long", settings: &[], tools: &[], styles: &[Commentary, Horror], style_settings: none },
-    BuiltIn { name: "horror-look", title: "Analog horror", description: "Tall videos shown whole over a blurred copy of themselves, censors as mosaics, sound edges softened, horror's checks, and pages captured whole around the words.", lane: "edit", trigger: "change", form: "any", settings: &[], tools: &[], styles: &[Horror], style_settings: none },
-    BuiltIn { name: "no-competitor-footage", title: "No competitor footage", description: "Never another channel's coverage of the story as footage: left out of the agent's searches, and refused when it's imported.", lane: "edit", trigger: "tool", form: "any", settings: &[], tools: &[], styles: &[Horror], style_settings: none },
-    BuiltIn { name: "post-details", title: "Video and post details", description: "Brings in a YouTube video's or an X post's details (title, views, picture) for a graphic to show.", lane: "edit", trigger: "tool", form: "any", settings: &[], tools: &["youtube_reference", "tweet_reference"], styles: &[Commentary, Horror], style_settings: none },
-    BuiltIn { name: "reverb-out", title: "Reverb out", description: "A clip's last words fade out in reverb over a fade to black.", lane: "edit", trigger: "tool", form: "any", settings: &[], tools: &["commentary_reverb_out"], styles: &[Commentary, Horror], style_settings: none },
     BuiltIn { name: "case-research", title: "Research the case after import", description: "When the footage is in, the agent researches the case (articles, photos) before editing.", lane: "edit", trigger: "import", form: "long", settings: &[], tools: &[], styles: &[Bodycam, Interrogation, Courtroom], style_settings: none },
-    BuiltIn { name: "youtube-excerpts", title: "Only the parts of YouTube videos used", description: "YouTube footage comes in as the stretches the edit uses, never the whole video.", lane: "edit", trigger: "import", form: "any", settings: &[], tools: &[], styles: &[Commentary, Horror], style_settings: none },
-    BuiltIn { name: "muted-words", title: "Extra muted words", description: "More words muted in the sound and starred on screen than the house's own list.", lane: "edit", trigger: "turn-end", form: "any", settings: MUTED, tools: &[], styles: &[Commentary, Horror], style_settings: |style| match style { Commentary => Some(json!({"list": "commentary"})), Horror => Some(json!({"list": "horror"})), _ => None } },
+    BuiltIn { name: "muted-words", title: "Extra muted words", description: "More words muted in the sound and starred on screen than the house's own list.", lane: "edit", trigger: "turn-end", form: "any", settings: MUTED, tools: &[], styles: &[], style_settings: none },
     BuiltIn { name: "end-check", title: "Check when a turn ends", description: "When a turn that changed the edit ends, Edit runs the edit's checks again where it changed, in the background; if something there is still wrong, the agent is started again with what was found, to fix it and say what it changed. Nothing shows when nothing is.", lane: "edit", trigger: "turn-end", form: "any", settings: &[], tools: &[], styles: &[], style_settings: none },
     BuiltIn { name: "short-form", title: "Shorts", description: "9:16 Shorts: the whole source cut to a minute, reframed on the subject, with a Short's checks.", lane: "edit", trigger: "made", form: "short", settings: SHORT_FORM, tools: &["reframe"], styles: &[Shorts], style_settings: |style| (style == Shorts).then(|| json!({"forms": "short"})) },
     BuiltIn { name: "court-script", title: "Courtroom script", description: "A script made in this channel is a courtroom case: the Doc's running time and total clip length, and court clip names.", lane: "script", trigger: "made", form: "any", settings: &[], tools: &[], styles: &[Courtroom], style_settings: none },
-    BuiltIn { name: "essay-script", title: "Commentary script", description: "A script made in this channel is a commentary: a narrated essay written from sources (videos, articles, posts), not from a case's footage.", lane: "script", trigger: "made", form: "any", settings: ESSAY_SCRIPT, tools: &[], styles: &[Commentary], style_settings: none },
     BuiltIn { name: "transitions", title: "The channel's transitions", description: "Cut-ins go in and out only on the channel's own transitions: another kind (a glitch, a flash, a shutter) is refused when it's placed and said when it's in a graphic, and the same one every time is never asked to be varied.", lane: "edit", trigger: "change", form: "any", settings: TRANSITIONS, tools: &[], styles: &[], style_settings: none },
     BuiltIn { name: "narration-approval", title: "Narration waits for a yes", description: "Edit never pays to voice a project's narration until the person has seen the lines: the agent drafts them, ends its turn and asks, and voices them once they say yes.", lane: "edit", trigger: "tool", form: "any", settings: &[], tools: &[], styles: &[], style_settings: none },
+];
+
+/// Add-ons Edit has taken out with their styles (commentary's and horror's, Dec 2026): a channel's item for one is
+/// passed over without a word, not said as unreadable on every read of the lessons.
+pub const RETIRED: [&str; 7] = [
+    "essay-checks",
+    "horror-look",
+    "no-competitor-footage",
+    "post-details",
+    "reverb-out",
+    "youtube-excerpts",
+    "essay-script",
 ];
 
 /// The add-on called `name`.
@@ -540,6 +531,34 @@ pub fn parse(name: &str, text: &str) -> Result<(bool, Map<String, Value>), Strin
     let Some(on) = fields.get("on").and_then(Value::as_bool) else {
         return Err("on isn't true or false".to_owned());
     };
-    let settings = checked(name, fields.get("settings"))?;
+    // A setting Edit has since dropped (muted-words' `list`, Dec 2026) is left out, not the whole item with it.
+    let mut given = fields.get("settings").cloned();
+    if let (Some(Value::Object(settings)), Some(own)) = (given.as_mut(), built_in(name)) {
+        settings.retain(|key, _| {
+            own.settings
+                .iter()
+                .any(|setting| setting.key == key.as_str())
+        });
+    }
+    let settings = checked(name, given.as_ref())?;
     Ok((on, settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_item_keeping_a_dropped_setting_still_reads() {
+        // muted-words chose between commentary's and horror's lists until those styles went (Dec 2026).
+        let text = write("muted-words", true, &Map::new()).replace(
+            r#""settings":{}"#,
+            r#""settings":{"list":"horror","words":["damn"]}"#,
+        );
+        let (on, settings) = parse("muted-words", &text).unwrap();
+        assert!(on);
+        assert_eq!(Value::Object(settings), json!({ "words": ["damn"] }));
+        assert!(checked("muted-words", Some(&json!({ "list": "horror" }))).is_err());
+        assert!(RETIRED.iter().all(|name| built_in(name).is_none()));
+    }
 }

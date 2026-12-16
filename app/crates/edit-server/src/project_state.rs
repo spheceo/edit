@@ -2,7 +2,7 @@
 //! doing?" Its import and the questions it asks the person, its agent's turn (and a first message waiting for its
 //! import or a free slot), who holds its edit lock, its effects rendering, its export and its share; `edit status` the
 //! same for every project in flight. And the CLI's reads of a review (the project a review link is, its notes, read
-//! only) and of Writer scripts (listed, resolved by any name, outlined, their review notes).
+//! only) and of scripts (listed, resolved by any name, outlined, their review notes).
 //!
 //!   GET  /api/host/projects/{id}/state         this project's state (`edit project`)
 //!   POST /api/host/projects/{id}/answer        {question, value} → {done}: answers one of its questions (`edit answer`)
@@ -10,11 +10,11 @@
 //!   GET  /api/host/review-project?link=        {id, name}: the project a review link (feedback…/r/…) is
 //!   GET  /api/host/projects/{id}/feedback      {notes}: its review's notes and the team's own, read only
 //!   GET  /api/host/note-project?note=          {id, note}: the project a review note is on
-//!   GET  /api/host/writer-scripts[?all=1]      {scripts}: this machine's Writer scripts (and the cloud's with `all`)
-//!   POST /api/host/writer-scripts/pull         {ref} → the script, brought down from the cloud when it isn't here
-//!   GET  /api/host/writer-scripts/resolve?ref= the script a link, id, short id, prefix or title names
-//!   GET  /api/host/writer-scripts/{id}/outline its cut-ins (role, narration) and clips (length, words)
-//!   GET  /api/host/writer-scripts/{id}/feedback {script, notes}: its review notes, read only
+//!   GET  /api/host/scripts[?all=1]      {scripts}: this machine's scripts (and the cloud's with `all`)
+//!   POST /api/host/scripts/pull         {ref} → the script, brought down from the cloud when it isn't here
+//!   GET  /api/host/scripts/resolve?ref= the script a link, id, short id, prefix or title names
+//!   GET  /api/host/scripts/{id}/outline its cut-ins (role, narration) and clips (length, words)
+//!   GET  /api/host/scripts/{id}/feedback {script, notes}: its review notes, read only
 //!
 //! A question is something the app would ask the person and the import waits on (or, laid out already, keeps asking):
 //! footage it couldn't fetch (another link for it, or go on without it), an import that stopped (try again). Each has
@@ -42,8 +42,8 @@ use crate::http::error::{bad, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::project_script::GONE_WITHOUT_NOTE;
 use crate::routes::{blocking, short_id};
-use crate::writer::preview::review_code;
-use crate::writer::store as writer_store;
+use crate::script::preview::review_code;
+use crate::script::store as script_store;
 use crate::{diag, App};
 
 /// Beside `GONE_WITHOUT_NOTE` on a range the import laid out without by itself, the person not answered yet: why.
@@ -69,19 +69,13 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/host/note-project", get(note_project_route))
         .route("/api/host/review-project", get(review_project_route))
         .route("/api/host/projects/{id}/feedback", get(feedback_route))
-        .route("/api/host/writer-scripts", get(writer_scripts_route))
-        .route("/api/host/writer-scripts/pull", post(writer_pull_route))
+        .route("/api/host/scripts", get(scripts_route))
+        .route("/api/host/scripts/pull", post(script_pull_route))
+        .route("/api/host/scripts/resolve", get(script_resolve_route))
+        .route("/api/host/scripts/{id}/outline", get(script_outline_route))
         .route(
-            "/api/host/writer-scripts/resolve",
-            get(writer_resolve_route),
-        )
-        .route(
-            "/api/host/writer-scripts/{id}/outline",
-            get(writer_outline_route),
-        )
-        .route(
-            "/api/host/writer-scripts/{id}/feedback",
-            get(writer_feedback_route),
+            "/api/host/scripts/{id}/feedback",
+            get(script_feedback_route),
         )
 }
 
@@ -753,7 +747,7 @@ async fn note_project_route(
     Ok(Json(note_project(&app, &note)?).into_response())
 }
 
-/// The project a review link is: one shared from here, else the team's open reviews, else a Writer script's.
+/// The project a review link is: one shared from here, else the team's open reviews, else a script's.
 pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
     let link = link.trim();
     let Some(code) = review_code(link) else {
@@ -783,17 +777,17 @@ pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
             }
         }
     }
-    if let Some(writer) = resolve_writer_script(app, link).await? {
-        if let Some(project) = writer.get("editProject").filter(|one| !one.is_null()) {
+    if let Some(script) = resolve_script(app, link).await? {
+        if let Some(project) = script.get("editProject").filter(|one| !one.is_null()) {
             return Ok(json!({ "id": project.get("id"), "name": project.get("name") }));
         }
         return Err(not_found(format!(
-            "a Writer script (\"{}\"), no edit yet: edit new {link} starts one",
-            text(&writer, "title").unwrap_or("")
+            "a script (\"{}\"), no edit yet: edit new {link} starts one",
+            text(&script, "title").unwrap_or("")
         )));
     }
     Err(not_found(
-        "No project of Edit's has that review link (only a video or Writer script shared for review from Edit has one).",
+        "No project of Edit's has that review link (only a video or script shared for review from Edit has one).",
     ))
 }
 
@@ -943,18 +937,18 @@ async fn feedback_route(
     Ok(Json(json!({ "notes": feedback_of(&app, &id).await? })).into_response())
 }
 
-// ------------------------------------------------------------------------------------------------ Writer scripts
+// ------------------------------------------------------------------------------------------------ scripts
 
-/// One of this machine's Writer scripts as the CLI lists it.
+/// One of this machine's scripts as the CLI lists it.
 fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
     let id = text(script, "id")?.to_owned();
-    let dir = writer_store::script_dir(data, &id).ok()?;
+    let dir = script_store::script_dir(data, &id).ok()?;
     let title = text(script, "title").unwrap_or("").to_owned();
     let linked = script
         .get("edit")
         .and_then(|edit| text(edit, "project"))
         .map(str::to_owned)
-        .or_else(|| crate::writer_handoff::project_for(app, &id));
+        .or_else(|| crate::script_handoff::project_for(app, &id));
     let edit_project = linked.map(|project| {
         let name = app
             .store
@@ -962,9 +956,9 @@ fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
             .map_or_else(|| title.clone(), |live| live.project.name.clone());
         json!({ "id": project, "short": short_id(&project), "name": name })
     });
-    let building = app.writer.jobs.running(&id);
-    let share = app.writer.share_state(&id);
-    let failed = writer_store::run_failed(&dir).is_some();
+    let building = app.script.jobs.running(&id);
+    let share = app.script.share_state(&id);
+    let failed = script_store::run_failed(&dir).is_some();
     let review = script.get("review");
     let review_text = |key: &str| {
         review
@@ -986,7 +980,7 @@ fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
         "title": title,
         "channel": script.get("channel").cloned().unwrap_or(Value::Null),
         "trello": script.get("trello").cloned().unwrap_or(Value::Null),
-        "status": writer_store::writing_state(script, building, failed),
+        "status": script_store::writing_state(script, building, failed),
         "stage": script.get("stage").cloned().unwrap_or(Value::Null),
         "revision": script.get("revision").and_then(Value::as_u64).unwrap_or(0),
         "reviewUrl": review_text("url"),
@@ -1048,13 +1042,13 @@ fn cloud_row(raw: &Value) -> Option<Value> {
     }))
 }
 
-/// The cloud's scripts (`writer:listScripts`), not deleted: `None` when the cloud can't be asked.
+/// The cloud's scripts (`scripts:listScripts`), not deleted: `None` when the cloud can't be asked.
 async fn cloud_scripts(app: &App) -> Option<Vec<Value>> {
     if !app.relay.cloud_enabled() {
         return None;
     }
-    match crate::writer::cloud::convex(app, "query", "writer:listScripts", json!({})).await {
-        Ok(crate::writer::cloud::Answer::Ok(Value::Array(rows))) => Some(
+    match crate::script::cloud::convex(app, "query", "scripts:listScripts", json!({})).await {
+        Ok(crate::script::cloud::Answer::Ok(Value::Array(rows))) => Some(
             rows.into_iter()
                 .filter(|row| row.get("deletedAt").is_none_or(Value::is_null))
                 .collect(),
@@ -1063,17 +1057,17 @@ async fn cloud_scripts(app: &App) -> Option<Vec<Value>> {
     }
 }
 
-/// Every Writer script on this machine, newest change first; with `cloud`, the cloud's not here yet too (#196).
-pub async fn list_writer_scripts(app: &Arc<App>, cloud: bool) -> ApiResult<Vec<Value>> {
+/// Every script on this machine, newest change first; with `cloud`, the cloud's not here yet too (#196).
+pub async fn list_scripts(app: &Arc<App>, cloud: bool) -> ApiResult<Vec<Value>> {
     let worker = Arc::clone(app);
     let mut rows = blocking(move || {
-        let data = writer_store::data_dir(worker.store.home());
-        writer_store::ids(&data)
+        let data = script_store::data_dir(worker.store.home());
+        script_store::ids(&data)
             .into_iter()
             .filter_map(|id| {
-                let dir = writer_store::script_dir(&data, &id).ok()?;
+                let dir = script_store::script_dir(&data, &id).ok()?;
                 // Unreadable or being written: skipped.
-                let script = writer_store::read(&dir).ok()?;
+                let script = script_store::read(&dir).ok()?;
                 script_row(&worker, &data, &script)
             })
             .collect::<Vec<Value>>()
@@ -1127,7 +1121,7 @@ pub fn pick_script<'a>(rows: &'a [Value], query: &str) -> ApiResult<Option<&'a V
     let lowered = |row: &Value, key: &str| text(row, key).unwrap_or("").to_lowercase();
     let refuse = |found: &[&Value]| {
         bad(format!(
-            "\"{query}\" matches {} Writer scripts: {}",
+            "\"{query}\" matches {} scripts: {}",
             found.len(),
             names_of(found)
         ))
@@ -1171,10 +1165,10 @@ pub fn pick_script<'a>(rows: &'a [Value], query: &str) -> ApiResult<Option<&'a V
 }
 
 /// The id of the cloud's script `query` names (its review link, id, short id, or a title only it has).
-async fn writer_script_in_cloud(app: &App, query: &str) -> Option<String> {
+async fn script_in_cloud(app: &App, query: &str) -> Option<String> {
     if let Some(code) = review_code(query) {
-        let open = crate::writer::cloud::convex(app, "query", "reviews:open", json!({})).await;
-        let Ok(crate::writer::cloud::Answer::Ok(Value::Array(rows))) = open else {
+        let open = crate::script::cloud::convex(app, "query", "reviews:open", json!({})).await;
+        let Ok(crate::script::cloud::Answer::Ok(Value::Array(rows))) = open else {
             return None;
         };
         return rows
@@ -1224,41 +1218,41 @@ async fn writer_script_in_cloud(app: &App, query: &str) -> Option<String> {
         .flatten()
 }
 
-/// Resolves a Writer script by review link, full id, short id, unique prefix (3+) or title (#50, #54). One the cloud
+/// Resolves a script by review link, full id, short id, unique prefix (3+) or title (#50, #54). One the cloud
 /// has and this Edit doesn't yet is asked of the cloud and brought down first.
-pub async fn resolve_writer_script(app: &Arc<App>, query: &str) -> ApiResult<Option<Value>> {
-    let rows = list_writer_scripts(app, false).await?;
+pub async fn resolve_script(app: &Arc<App>, query: &str) -> ApiResult<Option<Value>> {
+    let rows = list_scripts(app, false).await?;
     if let Some(found) = pick_script(&rows, query)? {
         return Ok(Some(found.clone()));
     }
     if !app.relay.cloud_enabled() || query.trim().is_empty() {
         return Ok(None);
     }
-    let Some(id) = writer_script_in_cloud(app, query.trim()).await else {
+    let Some(id) = script_in_cloud(app, query.trim()).await else {
         return Ok(None);
     };
-    let data = writer_store::data_dir(app.store.home());
-    if !crate::writer::cloud::bring_first(app, &data, &id, Duration::from_secs(120)).await {
+    let data = script_store::data_dir(app.store.home());
+    if !crate::script::cloud::bring_first(app, &data, &id, Duration::from_secs(120)).await {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "That script is in the cloud but didn't come down to this computer within 2 minutes: try again shortly.",
         ));
     }
-    Ok(list_writer_scripts(app, false)
+    Ok(list_scripts(app, false)
         .await?
         .into_iter()
         .find(|row| text(row, "id") == Some(id.as_str())))
 }
 
-async fn writer_scripts_route(
+async fn scripts_route(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
 ) -> ApiResult<Response> {
     let all = query_param(query.as_deref().unwrap_or(""), "all").as_deref() == Some("1");
-    Ok(Json(json!({ "scripts": list_writer_scripts(&app, all).await? })).into_response())
+    Ok(Json(json!({ "scripts": list_scripts(&app, all).await? })).into_response())
 }
 
-async fn writer_pull_route(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
+async fn script_pull_route(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
     let bytes = axum::body::to_bytes(request.into_body(), crate::http::body::BODY_LIMIT)
         .await
         .unwrap_or_default();
@@ -1269,36 +1263,34 @@ async fn writer_pull_route(State(app): State<Arc<App>>, request: Request) -> Api
             "ref (a script id, short id, title, or review link) is required",
         ));
     }
-    let found = resolve_writer_script(&app, &reference).await?.ok_or_else(|| {
+    let found = resolve_script(&app, &reference).await?.ok_or_else(|| {
         not_found(format!(
-            "no Writer script matches \"{reference}\" (edit scripts --all lists scripts across machines)"
+            "no script matches \"{reference}\" (edit scripts --all lists scripts across machines)"
         ))
     })?;
     Ok(Json(found).into_response())
 }
 
-async fn writer_resolve_route(
+async fn script_resolve_route(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
 ) -> ApiResult<Response> {
     let reference = query_param(query.as_deref().unwrap_or(""), "ref").unwrap_or_default();
-    let found = resolve_writer_script(&app, &reference)
-        .await?
-        .ok_or_else(|| {
-            not_found(format!(
-                "no Writer script matches \"{reference}\" (edit scripts lists them)"
-            ))
-        })?;
+    let found = resolve_script(&app, &reference).await?.ok_or_else(|| {
+        not_found(format!(
+            "no script matches \"{reference}\" (edit scripts lists them)"
+        ))
+    })?;
     Ok(Json(found).into_response())
 }
 
 /// The roles a script's cut-ins play, in order (script/plan.ts `purposes`, its format read from the script).
 pub fn purposes(script: &Value) -> Vec<String> {
-    let clips = writer_store::clips(script);
+    let clips = script_store::clips(script);
     let mut bare: Vec<bool> = Vec::new();
     let mut footage = false;
     for clip in clips {
-        if writer_store::is_cut_in(clip) {
+        if script_store::is_cut_in(clip) {
             bare.push(!footage);
             footage = false;
         } else {
@@ -1374,7 +1366,7 @@ fn opening_of(clips: &[Value], applies: bool) -> bool {
     }
     let mut runs: Vec<Vec<&Value>> = vec![Vec::new()];
     for clip in clips {
-        if writer_store::is_cut_in(clip) {
+        if script_store::is_cut_in(clip) {
             runs.push(Vec::new());
         } else if let Some(run) = runs.last_mut() {
             run.push(clip);
@@ -1402,10 +1394,10 @@ fn opening_of(clips: &[Value], applies: bool) -> bool {
     })
 }
 
-/// A Writer script's outline: cut-ins with role and narration, and clips with length and words (#54).
-pub fn writer_outline(data: &Path, id: &str) -> ApiResult<Value> {
-    let dir = writer_store::script_dir(data, id)?;
-    let script = writer_store::read(&dir)?;
+/// A script's outline: cut-ins with role and narration, and clips with length and words (#54).
+pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
+    let dir = script_store::script_dir(data, id)?;
+    let script = script_store::read(&dir)?;
     let title = text(&script, "title").unwrap_or("");
     let notes_of = |clip: &Value| -> Vec<Value> {
         clip.get("notes")
@@ -1415,53 +1407,9 @@ pub fn writer_outline(data: &Path, id: &str) -> ApiResult<Value> {
             .filter_map(|note| note.get("text").cloned())
             .collect()
     };
-    if let Some(draft) = script
-        .get("commentary")
-        .and_then(|one| one.get("draft"))
-        .filter(|one| !one.is_null())
-    {
-        let sections: Vec<Value> = draft
-            .get("sections")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(si, section)| {
-                let paragraphs: Vec<Value> = section
-                    .get("paragraphs")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                    .map(|(pi, paragraph)| {
-                        let pieces = paragraph.get("pieces").and_then(Value::as_array).cloned().unwrap_or_default();
-                        let words = pieces
-                            .iter()
-                            .filter(|piece| text(piece, "kind") == Some("say"))
-                            .filter_map(|piece| text(piece, "text"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .trim()
-                            .to_owned();
-                        json!({
-                            "index": pi + 1,
-                            "id": paragraph.get("id").cloned().unwrap_or(Value::Null),
-                            "words": words.split_whitespace().count(),
-                            "clips": pieces.iter().filter(|piece| text(piece, "kind") == Some("clip")).count(),
-                            "text": words,
-                        })
-                    })
-                    .collect();
-                json!({ "index": si + 1, "heading": section.get("heading").cloned().unwrap_or(Value::Null), "paragraphs": paragraphs })
-            })
-            .collect();
-        return Ok(
-            json!({ "id": id, "short": short_id(id), "title": title, "commentary": true, "sections": sections }),
-        );
-    }
     let roles = purposes(&script);
-    let parts = writer_store::parts(&script);
-    let words = writer_store::words(&script);
+    let parts = script_store::parts(&script);
+    let words = script_store::words(&script);
     let corrections = script.get("corrections").and_then(Value::as_object);
     let ms = |value: &Value, key: &str| value.get(key).and_then(Value::as_f64).unwrap_or(0.0);
     let shown_word = |word: &Value| -> String {
@@ -1479,13 +1427,13 @@ pub fn writer_outline(data: &Path, id: &str) -> ApiResult<Value> {
         .cloned()
         .unwrap_or_default();
     let mut cue = 0;
-    let clips = writer_store::clips(&script);
+    let clips = script_store::clips(&script);
     let items: Vec<Value> = clips
         .iter()
         .enumerate()
         .map(|(index, clip)| {
             let id = clip.get("id").cloned().unwrap_or(Value::Null);
-            if writer_store::is_cut_in(clip) {
+            if script_store::is_cut_in(clip) {
                 let role = roles
                     .get(cue)
                     .cloned()
@@ -1555,24 +1503,24 @@ pub fn writer_outline(data: &Path, id: &str) -> ApiResult<Value> {
         .collect();
     let total: f64 = clips
         .iter()
-        .filter(|clip| !writer_store::is_cut_in(clip))
+        .filter(|clip| !script_store::is_cut_in(clip))
         .map(|clip| (ms(clip, "endMs") - ms(clip, "startMs")).max(0.0))
         .sum();
     Ok(
-        json!({ "id": id, "short": short_id(id), "title": title, "commentary": false, "durationMs": total, "items": items }),
+        json!({ "id": id, "short": short_id(id), "title": title, "durationMs": total, "items": items }),
     )
 }
 
-async fn writer_outline_route(
+async fn script_outline_route(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
-    let data = writer_store::data_dir(app.store.home());
-    let outline = blocking(move || writer_outline(&data, &id)).await??;
+    let data = script_store::data_dir(app.store.home());
+    let outline = blocking(move || script_outline(&data, &id)).await??;
     Ok(Json(outline).into_response())
 }
 
-/// The review notes Writer keeps for script `id` (`<data>/reviews/notes.json`), oldest first.
+/// The review notes script mode keeps for script `id` (`<data>/reviews/notes.json`), oldest first.
 fn script_notes(data: &Path, id: &str) -> Vec<Value> {
     let known: Value = std::fs::read_to_string(data.join("reviews").join("notes.json"))
         .ok()
@@ -1599,13 +1547,13 @@ fn script_notes(data: &Path, id: &str) -> Vec<Value> {
     notes
 }
 
-/// A Writer script's review notes in a clean CLI-friendly shape (#50).
-pub async fn writer_feedback(app: &Arc<App>, reference: &str) -> ApiResult<Value> {
-    let row = resolve_writer_script(app, reference)
+/// A script's review notes in a clean CLI-friendly shape (#50).
+pub async fn script_feedback(app: &Arc<App>, reference: &str) -> ApiResult<Value> {
+    let row = resolve_script(app, reference)
         .await?
-        .ok_or_else(|| not_found("no such Writer script"))?;
+        .ok_or_else(|| not_found("no such script"))?;
     let id = text(&row, "id").unwrap_or_default().to_owned();
-    let data = writer_store::data_dir(app.store.home());
+    let data = script_store::data_dir(app.store.home());
     let all = blocking(move || script_notes(&data, &id)).await?;
     let deleted = |note: &Value| note.get("deleted") == Some(&Value::Bool(true));
     let notes: Vec<Value> = all
@@ -1638,11 +1586,11 @@ pub async fn writer_feedback(app: &Arc<App>, reference: &str) -> ApiResult<Value
     Ok(json!({ "script": row, "notes": notes }))
 }
 
-async fn writer_feedback_route(
+async fn script_feedback_route(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
-    Ok(Json(writer_feedback(&app, &id).await?).into_response())
+    Ok(Json(script_feedback(&app, &id).await?).into_response())
 }
 
 #[cfg(test)]

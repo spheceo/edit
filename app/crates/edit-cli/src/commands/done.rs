@@ -1,6 +1,6 @@
 //! `edit done` (cli_done.ts, #130): Home's own Done state from the command line. Marking a project done sets
 //! `edit:<project>` in Later (the same row Home's Done button sets); `--undo` moves it back. When the project came
-//! from a Writer script, the script's row is marked too, so `edit scripts` says it. If the project carries the
+//! from a script, the script's row is marked too, so `edit scripts` says it. If the project carries the
 //! Trello card it started from, the server moves the card to its board's Done or Published list when there is one
 //! (#187); with neither, it stays where it is.
 
@@ -40,7 +40,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         )
         .await?;
     let scripts = client
-        .api("GET", "/api/host/writer-scripts", None)
+        .api("GET", "/api/host/scripts", None)
         .await
         .unwrap_or(J::Null);
     let script = scripts

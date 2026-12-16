@@ -1330,11 +1330,11 @@ async fn logs(app: &Arc<App>, query: &str) -> Response {
 }
 
 const HOLD_GROUPS: [(&str, &[&str]); 3] = [
-    ("agents", &["turn", "fix", "idea", "thumbnail", "writer"]),
+    ("agents", &["turn", "fix", "idea", "thumbnail"]),
     ("exports", &["export", "archive", "share", "full"]),
     ("imports", &["case", "drive", "footage", "script", "upload"]),
 ];
-const ALL_HOLD_KINDS: [&str; 18] = [
+const ALL_HOLD_KINDS: [&str; 17] = [
     "export",
     "archive",
     "drive",
@@ -1352,7 +1352,6 @@ const ALL_HOLD_KINDS: [&str; 18] = [
     "playback",
     "script",
     "footage",
-    "writer",
 ];
 
 /// The job kinds `names` asks to hold (groups, `all`, or kinds), or why one isn't work Edit can hold.
@@ -1454,7 +1453,7 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
                 hold_asked(app, body)?;
                 tell("Installing the latest Edit update.");
                 diag::info("tunnel", &format!("admin {by}: installing update"));
-                // An agent turn or a Writer build under way is waited for before Edit starts again (#195), unless
+                // An agent turn or a script's build under way is waited for before Edit starts again (#195), unless
                 // the admin said now.
                 let now = body.get("now") == Some(&Value::Bool(true));
                 let waiting = crate::update::turns_running(app);
@@ -1662,7 +1661,7 @@ mod tests {
         assert!(hold_kinds_of(&["nope".to_owned()]).is_err());
         assert_eq!(
             hold_kinds_of(&["all".to_owned()]).map(|all| all.len()),
-            Ok(18)
+            Ok(17)
         );
     }
 

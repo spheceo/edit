@@ -8,12 +8,12 @@
 //!     nearly full;
 //!   - restart: Edit started again in place, only when nothing's running;
 //!   - update-when-idle: the update installs itself once nobody has used the window for 20 minutes and nothing a
-//!     restart would cut off runs (an agent turn, a Writer build, an export: #195) (`<home>/update-when-idle.json`,
+//!     restart would cut off runs (an agent turn, a script's build, an export: #195) (`<home>/update-when-idle.json`,
 //!     kept across restarts).
 //!
 //! The latest report is kept in the cloud while Edit runs (`keep_latest`: looked at every five minutes, sent when
 //! what needs attention changed or nine minutes passed), and the log goes up on the same beat (log_ship.rs).
-//! Scripts (Writer) and agent turns join these reports with their slices (S6, S7).
+//! Scripts and agent turns join these reports with their slices (S6, S7).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -737,7 +737,7 @@ pub fn busy_with(app: &App) -> Vec<String> {
         }
     }
     // An agent turn someone may be watching as it's written (a queued message or a retry about to go counts), and a
-    // Writer script Claude works on (#195).
+    // script Claude works on (#195).
     out.extend(crate::update::turns_running(app));
     out
 }
@@ -778,7 +778,7 @@ fn idle_intent(app: &App) -> PathBuf {
 }
 
 /// Whether this computer is idle now: nobody used the window for `IDLE_MS` (or since Edit started, that long ago),
-/// and nothing runs that a restart would cut off (an agent turn, a Writer build, an export, a share: #195).
+/// and nothing runs that a restart would cut off (an agent turn, a script's build, an export, a share: #195).
 pub fn idle_now(app: &App) -> (bool, String) {
     let busy = busy_with(app);
     if !busy.is_empty() {

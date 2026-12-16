@@ -5,7 +5,7 @@
 //!   GET  /fonts/{file}               a bundled font, kept a year
 //!   GET  /api/setup                  {checks: [{fix, id, ok, title, why}]}: FFmpeg, Claude Code, Chrome
 //!   GET  /api/access                 {waiting: [{root, name, since}]}: places the system is asking about
-//!   GET  /api/window/next            the window's long poll (25 s): {focus, notices, badge?, open?, quit?, relaunch?, build}
+//!   GET  /api/window/next            the window's long poll (25 s): {focus, notices, badge?, icon?, open?, quit?, relaunch?, build}
 //!   POST /api/notifications/reopen   {reopening: false}: nothing here reopens a notification's page
 //!   POST /api/presence               {ok: true}: the window was used now
 //!   GET  /api/memory                 {low: false} or {low: true, critical, app}
@@ -130,9 +130,14 @@ async fn window_next(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> 
     let asking = Asking {
         build: query_param(&query, "build").filter(|build| !build.is_empty()),
         badge: query_param(&query, "badge").and_then(|badge| badge.parse().ok()),
+        icon: query_param(&query, "icon"),
         busy: !app.exports.running().is_empty(),
     };
-    let answer = app.platform.window.next(asking, BUILD).await;
+    // Answered at once when the server stops, so the stop doesn't wait out the poll.
+    let answer = tokio::select! {
+        answer = app.platform.window.next(asking, BUILD) => answer,
+        () = app.platform.closing() => crate::window::Answer::default(),
+    };
     let mut value = serde_json::to_value(answer).unwrap_or_else(|_| json!({}));
     if let Value::Object(map) = &mut value {
         map.insert("build".to_owned(), Value::String(BUILD.to_owned()));

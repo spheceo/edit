@@ -320,7 +320,7 @@ async fn scripted(client: &Client, name: &str) -> String {
                     { "id": "c2", "track": "a1", "start": 90, "duration": 90, "type": "audio", "media": "m2", "source_in": 0.0 },
                     { "id": "c3", "track": "a1", "start": 180, "duration": 90, "type": "audio", "media": "m3", "source_in": 0.0 }
                 ],
-                "script": { "source": "writer:6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50", "blocks": [
+                "script": { "source": "script:6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50", "blocks": [
                     { "kind": "footage", "url": "https://drive.google.com/file/d/abc", "file": "abc", "start": 0.0, "end": 3.0, "label": "00:00 - 00:03", "media": "m1", "clip": "c1" },
                     { "kind": "narration", "text": "It began at night.", "voiceover": "c2" },
                     { "kind": "narration", "text": "Then the call came.", "voiceover": "c3" },
@@ -603,11 +603,11 @@ async fn a_projects_chat_and_lessons_are_read_without_opening_it() {
 }
 
 #[tokio::test]
-async fn writer_scripts_are_listed_resolved_outlined_and_their_notes_read() {
+async fn scripts_are_listed_resolved_outlined_and_their_notes_read() {
     let (home, client) = open();
     let id = "6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50";
-    let data = edit_server::writer::store::data_dir(home.path());
-    let dir = edit_server::writer::store::scripts_root(&data).join(id);
+    let data = edit_server::script::store::data_dir(home.path());
+    let dir = edit_server::script::store::scripts_root(&data).join(id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("script.json"),
@@ -632,7 +632,7 @@ async fn writer_scripts_are_listed_resolved_outlined_and_their_notes_read() {
     )
     .unwrap();
     let short = edit_server::routes::short_id(id);
-    let listed = client.get("/api/host/writer-scripts").await;
+    let listed = client.get("/api/host/scripts").await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
     let row = &listed.json()["scripts"][0];
     assert_eq!(row["id"], id);
@@ -643,7 +643,7 @@ async fn writer_scripts_are_listed_resolved_outlined_and_their_notes_read() {
     assert_eq!(row["building"], false);
     assert_eq!(row["editProject"], Value::Null);
     assert_eq!(
-        client.get("/api/host/writer-scripts?all=1").await.json()["scripts"]
+        client.get("/api/host/scripts?all=1").await.json()["scripts"]
             .as_array()
             .unwrap()
             .len(),
@@ -653,7 +653,7 @@ async fn writer_scripts_are_listed_resolved_outlined_and_their_notes_read() {
     for reference in [short.as_str(), "six cases", "6f1c", "cases"] {
         let found = client
             .get(&format!(
-                "/api/host/writer-scripts/resolve?ref={}",
+                "/api/host/scripts/resolve?ref={}",
                 edit_server::library::encode(reference)
             ))
             .await;
@@ -666,31 +666,26 @@ async fn writer_scripts_are_listed_resolved_outlined_and_their_notes_read() {
         assert_eq!(found.json()["id"], id);
     }
     let none = client
-        .get("/api/host/writer-scripts/resolve?ref=nothing-like-it")
+        .get("/api/host/scripts/resolve?ref=nothing-like-it")
         .await;
     assert_eq!(none.status, StatusCode::NOT_FOUND);
     assert_eq!(
         none.json()["error"],
-        "no Writer script matches \"nothing-like-it\" (edit scripts lists them)"
+        "no script matches \"nothing-like-it\" (edit scripts lists them)"
     );
     let pulled = client
-        .post("/api/host/writer-scripts/pull", json!({ "ref": short }))
+        .post("/api/host/scripts/pull", json!({ "ref": short }))
         .await;
     assert_eq!(pulled.json()["id"], id);
-    let bare = client
-        .post("/api/host/writer-scripts/pull", json!({}))
-        .await;
+    let bare = client.post("/api/host/scripts/pull", json!({})).await;
     assert_eq!(
         bare.json()["error"],
         "ref (a script id, short id, title, or review link) is required"
     );
 
-    let outline = client
-        .get(&format!("/api/host/writer-scripts/{id}/outline"))
-        .await;
+    let outline = client.get(&format!("/api/host/scripts/{id}/outline")).await;
     assert_eq!(outline.status, StatusCode::OK, "{}", outline.text());
     let outline = outline.json();
-    assert_eq!(outline["commentary"], false);
     assert_eq!(outline["durationMs"], 1500.0);
     let items = outline["items"].as_array().unwrap();
     assert_eq!(items[0]["role"], "intro");
@@ -714,7 +709,7 @@ async fn writer_scripts_are_listed_resolved_outlined_and_their_notes_read() {
     )
     .unwrap();
     let feedback = client
-        .get(&format!("/api/host/writer-scripts/{short}/feedback"))
+        .get(&format!("/api/host/scripts/{short}/feedback"))
         .await;
     assert_eq!(feedback.status, StatusCode::OK, "{}", feedback.text());
     let feedback = feedback.json();
@@ -741,7 +736,7 @@ async fn a_wrong_edit_is_detached_from_its_script_with_edit_script_detach() {
     let id = scripted(&client, "Wrong Edit").await;
     let script_id = "6f1c2a9e-1d2b-4c3d-8e9f-0a1b2c3d4e50";
     std::fs::write(
-        home.path().join("writer-imports.json"),
+        home.path().join("script-imports.json"),
         json!({ script_id: id, "other": "p-else" }).to_string(),
     )
     .unwrap();
@@ -767,13 +762,13 @@ async fn a_wrong_edit_is_detached_from_its_script_with_edit_script_detach() {
     assert_eq!(after.project.media, before.project.media, "its media stays");
     assert_eq!(after.rev, before.rev + 1, "a revision of its own");
     let imports: Value = serde_json::from_str(
-        &std::fs::read_to_string(home.path().join("writer-imports.json")).unwrap(),
+        &std::fs::read_to_string(home.path().join("script-imports.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(
         imports,
         json!({ "other": "p-else" }),
-        "the Writer script no longer names it"
+        "the script no longer names it"
     );
     let changes = app.store.changes.of(&id);
     assert_eq!(changes.last().unwrap().by, "script-detach");

@@ -87,7 +87,7 @@ pub fn text_of(markup: &str) -> String {
 }
 
 fn percent_decode(text: &str) -> String {
-    crate::writer::preview::percent_decode(text)
+    crate::script::preview::percent_decode(text)
 }
 
 /// DuckDuckGo's HTML results page, read.

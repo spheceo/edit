@@ -1,8 +1,8 @@
-//! Slice 7b: Script mode's Writer Agent, the handoff to Edit and the project-side script tools. The Writer's turns
+//! Slice 7b: Script mode's script agent, the handoff to Edit and the project-side script tools. Script mode's turns
 //! run a stand-in `claude` (Python, written per test into its home) that speaks stream-json and calls the turn's
-//! scoped MCP server (`/mcp/writer/<token>`, `/mcp/writer-turn/<token>`) as the test's script says; a script built
+//! scoped MCP server (`/mcp/script/<token>`, `/mcp/script-turn/<token>`) as the test's script says; a script built
 //! with a handoff queued becomes an Edit project by itself. Handoffs make projects whose import (FFmpeg-made footage:
-//! the Writer's own copy, or a shared original from the mock R2) is fetched, cut, imported and laid out by the real
+//! script mode's own copy, or a shared original from the mock R2) is fetched, cut, imported and laid out by the real
 //! runner; the script tools and `reset_edit` are called over `/mcp` as the agent calls them. The relay, Convex, R2,
 //! web search and article pages are a mock in this process, every Edit runs on a temporary home, and no real relay or
 //! Claude is ever asked.
@@ -29,6 +29,7 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use common::{Client, Home, HOST};
 use edit_core::ScriptBlock;
+use edit_server::cloud::SCRIPT_KEYS;
 use edit_server::App;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -67,17 +68,17 @@ struct World {
 
 type Shared = Arc<StdMutex<World>>;
 
-async fn writer_convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
+async fn scripts_convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
     let mut world = world.lock().unwrap();
     let path = body["path"].as_str().unwrap_or_default().to_owned();
     world.asked.push(format!("convex {path}"));
     let id = body["args"]["scriptId"].as_str().unwrap_or_default();
     let value = match path.as_str() {
-        "writer:scriptChanges" => {
+        "scripts:scriptChanges" => {
             json!({ "full": true, "cursor": now_ms(), "scripts": world.rows, "gone": [] })
         }
-        "writer:listScripts" => json!(world.rows),
-        "writer:getScript" => world
+        "scripts:listScripts" => json!(world.rows),
+        "scripts:getScript" => world
             .rows
             .iter()
             .find(|row| row["scriptId"] == id)
@@ -88,7 +89,7 @@ async fn writer_convex(State(world): State<Shared>, Json(body): Json<Value>) -> 
     Json(json!({ "status": "success", "value": value })).into_response()
 }
 
-async fn writer_r2(
+async fn scripts_r2(
     State(world): State<Shared>,
     Path(route): Path<String>,
     Json(body): Json<Value>,
@@ -167,8 +168,8 @@ async fn elsewhere(State(world): State<Shared>, request: axum::extract::Request)
 async fn mock() -> (String, Shared) {
     let world: Shared = Arc::default();
     let router = Router::new()
-        .route("/v1/cloud/writer/convex", post(writer_convex))
-        .route("/v1/cloud/writer/r2/{*route}", post(writer_r2))
+        .route("/v1/cloud/scripts/convex", post(scripts_convex))
+        .route("/v1/cloud/scripts/r2/{*route}", post(scripts_r2))
         .route("/r2/{*key}", get(object_get))
         .route("/html/", get(search))
         .route("/news/story", get(story))
@@ -317,7 +318,7 @@ fn put_script(app: &App, script: &Value, footage: bool) -> PathBuf {
     let dir = app
         .store
         .home()
-        .join("writer/scripts")
+        .join("script/scripts")
         .join(script["id"].as_str().unwrap());
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -388,7 +389,7 @@ fn open(home: &Home, base: &str, on: bool) -> Client {
     });
     app.agent.use_claude(Some(no_claude(home.path())));
     edit_server::script_import::register(app);
-    edit_server::writer_handoff::register(app);
+    edit_server::script_handoff::register(app);
     client
 }
 
@@ -541,7 +542,7 @@ async fn a_handoff_makes_an_edit_project_and_its_import_lays_the_script_out() {
     put_script(&app, &footage_script(SCRIPT, "Jane Doe Interview"), true);
     let projects = app.store.list().len();
     let early = client
-        .post(&format!("/api/writer/handoff/{SCRIPT}/import"), json!({}))
+        .post(&format!("/api/script/handoff/{SCRIPT}/import"), json!({}))
         .await;
     assert_eq!(early.status, StatusCode::BAD_REQUEST, "{}", early.text());
     assert_eq!(
@@ -553,7 +554,7 @@ async fn a_handoff_makes_an_edit_project_and_its_import_lays_the_script_out() {
     // Written: a project of its own, its blocks the script's, laid out once its footage is cut and imported.
     put_script(&app, &written_script(SCRIPT, "Jane Doe Interview"), false);
     let made = client
-        .post(&format!("/api/writer/handoff/{SCRIPT}/import"), json!({}))
+        .post(&format!("/api/script/handoff/{SCRIPT}/import"), json!({}))
         .await;
     assert_eq!(made.status, StatusCode::OK, "{}", made.text());
     let id = made.json()["project"].as_str().unwrap().to_owned();
@@ -561,7 +562,7 @@ async fn a_handoff_makes_an_edit_project_and_its_import_lays_the_script_out() {
     assert_eq!(live.project.name, "Jane Doe Interview");
     assert_eq!(live.project.style, edit_core::Style::Interrogation);
     let source = live.project.script.as_ref().unwrap().source.clone();
-    assert_eq!(source.as_deref(), Some(format!("writer:{SCRIPT}").as_str()));
+    assert_eq!(source.as_deref(), Some(format!("script:{SCRIPT}").as_str()));
 
     let job = import_reaches(&client, &id, "done").await;
     assert_eq!(job["files"][0]["state"], "done", "{job}");
@@ -617,14 +618,14 @@ async fn a_handoff_makes_an_edit_project_and_its_import_lays_the_script_out() {
 
     // Script mode knows which project the script became, as the record says.
     let edit = client
-        .get(&format!("/api/writer/scripts/{SCRIPT}/edit"))
+        .get(&format!("/api/script/scripts/{SCRIPT}/edit"))
         .await;
     assert_eq!(edit.json()["project"], json!(id));
-    let record = read_json(&home.path().join("writer-imports.json"));
+    let record = read_json(&home.path().join("script-imports.json"));
     assert_eq!(record[SCRIPT], json!(id));
 
-    // Writer's list is the cloud's: signed out, it says so.
-    let listed = client.get("/api/writer/handoff").await;
+    // script mode's list is the cloud's: signed out, it says so.
+    let listed = client.get("/api/script/handoff").await;
     assert_eq!(listed.status, StatusCode::BAD_REQUEST);
     assert!(
         error_of(&listed).contains("Edit's cloud"),
@@ -634,7 +635,7 @@ async fn a_handoff_makes_an_edit_project_and_its_import_lays_the_script_out() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn writers_cloud_scripts_are_listed_and_a_shared_original_comes_down_for_the_import() {
+async fn cloud_scripts_are_listed_and_a_shared_original_comes_down_for_the_import() {
     let _turn = SERIAL.lock().await;
     if !media_tools() {
         return;
@@ -646,7 +647,7 @@ async fn writers_cloud_scripts_are_listed_and_a_shared_original_comes_down_for_t
     // A project only this machine has, made from script d4 before.
     let made_before = client.new_project("Made here").await;
     std::fs::write(
-        home.path().join("writer-imports.json"),
+        home.path().join("script-imports.json"),
         json!({ "d4": made_before, "gone": "p-no-such-project" }).to_string(),
     )
     .unwrap();
@@ -667,30 +668,30 @@ async fn writers_cloud_scripts_are_listed_and_a_shared_original_comes_down_for_t
             .objects
             .insert(original.clone(), std::fs::read(&video).unwrap());
         world.objects.insert(
-            "writer/bodies/e5.json".to_owned(),
+            format!("{SCRIPT_KEYS}bodies/e5.json"),
             shared.to_string().into_bytes(),
         );
         world.objects.insert(
-            "writer/bodies/b2.json".to_owned(),
+            format!("{SCRIPT_KEYS}bodies/b2.json"),
             footage_script("b2", "Newest").to_string().into_bytes(),
         );
         world.rows = vec![
             json!({ "scriptId": "a1", "title": "Older, handed over", "rev": 3, "updatedAt": 1000,
                     "summary": { "kind": "courtroom", "clipCount": 4, "durationMs": 60_000, "cutInCount": 2, "builtAt": 900 },
                     "handoff": { "at": 2000, "by": "Sam", "rev": 2 } }),
-            json!({ "scriptId": "b2", "title": "Newest", "rev": 1, "updatedAt": 5000, "bodyKey": "writer/bodies/b2.json",
+            json!({ "scriptId": "b2", "title": "Newest", "rev": 1, "updatedAt": 5000, "bodyKey": format!("{SCRIPT_KEYS}bodies/b2.json"),
                     "summary": { "kind": "foia", "clipCount": 0 } }),
             json!({ "scriptId": "c3", "title": "Deleted", "rev": 1, "updatedAt": 6000, "deletedAt": 6500, "summary": {} }),
             json!({ "scriptId": "d4", "title": "Made here", "rev": 2, "updatedAt": 3000,
                     "summary": { "sourceKind": "commentary", "draftWords": 800 },
                     "handoff": { "at": 1500, "rev": 2 } }),
-            json!({ "scriptId": "e5", "title": "Shared Interview", "rev": 1, "updatedAt": 4000, "bodyKey": "writer/bodies/e5.json",
+            json!({ "scriptId": "e5", "title": "Shared Interview", "rev": 1, "updatedAt": 4000, "bodyKey": format!("{SCRIPT_KEYS}bodies/e5.json"),
                     "summary": { "kind": "interrogation", "clipCount": 4, "cutInCount": 2, "builtAt": 3900 } }),
         ];
     }
 
     // Those handed over first (latest handoff first), then the newest; a deleted one left out.
-    let listed = client.get("/api/writer/handoff").await;
+    let listed = client.get("/api/script/handoff").await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
     let scripts = listed.json()["scripts"].as_array().unwrap().clone();
     let ids: Vec<&str> = scripts
@@ -703,7 +704,8 @@ async fn writers_cloud_scripts_are_listed_and_a_shared_original_comes_down_for_t
     assert_eq!(scripts[0]["builtAt"], 900);
     assert_eq!(scripts[0]["handoff"]["changed"], true);
     assert_eq!(scripts[0]["handoff"]["by"], "Sam");
-    assert_eq!(scripts[1]["style"], "commentary");
+    // A commentary written before Edit took them out (Dec 2026) still lists, in no style.
+    assert!(scripts[1]["style"].is_null());
     assert_eq!(scripts[1]["project"], json!(made_before));
     assert_eq!(scripts[1]["handoff"]["changed"], false);
     assert_eq!(scripts[2]["style"], "bodycam");
@@ -712,7 +714,7 @@ async fn writers_cloud_scripts_are_listed_and_a_shared_original_comes_down_for_t
 
     // The cloud's body is read when this machine has no copy: not written, refused.
     let unwritten = client
-        .post("/api/writer/handoff/b2/import", json!({}))
+        .post("/api/script/handoff/b2/import", json!({}))
         .await;
     assert_eq!(
         unwritten.status,
@@ -727,7 +729,7 @@ async fn writers_cloud_scripts_are_listed_and_a_shared_original_comes_down_for_t
 
     // A folder's recording shared through Edit's originals comes down from R2 for the import.
     let made = client
-        .post("/api/writer/handoff/e5/import", json!({}))
+        .post("/api/script/handoff/e5/import", json!({}))
         .await;
     assert_eq!(made.status, StatusCode::OK, "{}", made.text());
     let id = made.json()["project"].as_str().unwrap().to_owned();
@@ -752,7 +754,7 @@ async fn writers_cloud_scripts_are_listed_and_a_shared_original_comes_down_for_t
     let asked = world.lock().unwrap().asked.clone();
     assert!(asked.contains(&format!("GET /r2/{original}")), "{asked:?}");
     assert!(
-        asked.contains(&"GET /r2/writer/bodies/e5.json".to_owned()),
+        asked.contains(&format!("GET /r2/{SCRIPT_KEYS}bodies/e5.json")),
         "{asked:?}"
     );
 }
@@ -784,7 +786,7 @@ async fn the_script_tools_research_answer_the_import_and_reset_the_edit() {
         .push(json!({ "id": "f3", "startMs": 7000, "endMs": 9000 }));
     put_script(&app, &script, true);
     let made = client
-        .post(&format!("/api/writer/handoff/{SCRIPT}/import"), json!({}))
+        .post(&format!("/api/script/handoff/{SCRIPT}/import"), json!({}))
         .await;
     assert_eq!(made.status, StatusCode::OK, "{}", made.text());
     let id = made.json()["project"].as_str().unwrap().to_owned();
@@ -925,7 +927,7 @@ async fn the_script_tools_research_answer_the_import_and_reset_the_edit() {
     assert!(edit_server::project_script::laid_out(&live.project));
 }
 
-// ── The Writer Agent, served (its turns call back into Edit's port) ──
+// ── The script agent, served (its turns call back into Edit's port) ──
 
 /// Answers `--version` and `auth status`; for its one turn, calls the tools the script names on the turn's MCP server,
 /// sleeps if it says so, then answers with its words.
@@ -967,7 +969,7 @@ def text_of(message):
     return "".join(block.get("text", "") for block in content if block.get("type") == "text")
 
 def call(tool, arguments):
-    config = json.loads(arg("--mcp-config"))["mcpServers"]["writer"]
+    config = json.loads(arg("--mcp-config"))["mcpServers"]["script"]
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}).encode()
     request = urllib.request.Request(config["url"], data=body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, method="POST")
     with urllib.request.urlopen(request, timeout=60) as answer:
@@ -977,7 +979,7 @@ def call(tool, arguments):
 
 def turn(message):
     log({"prompt": text_of(message), "system": arg("--system-prompt") or ""})
-    emit({"type": "system", "subtype": "init", "session_id": session, "model": arg("--model"), "cwd": os.getcwd(), "tools": [], "mcp_servers": [{"name": "writer", "status": "connected"}]})
+    emit({"type": "system", "subtype": "init", "session_id": session, "model": arg("--model"), "cwd": os.getcwd(), "tools": [], "mcp_servers": [{"name": "script", "status": "connected"}]})
     script = {"calls": [], "answer": "Done."}
     if os.path.exists(SCRIPT):
         with open(SCRIPT) as f:
@@ -1044,7 +1046,7 @@ impl Edit {
             settings.desktop_notices = false;
         });
         app.relay.set_url(relay);
-        app.writer.sync.stop();
+        app.script.sync.stop();
         let log = home.path().join("fake-claude.log");
         let script = home.path().join("fake-claude.json");
         let mock = home.path().join("fake-claude");
@@ -1113,7 +1115,7 @@ impl Edit {
             let (status, job) = self
                 .send(
                     Method::GET,
-                    &format!("/api/writer/scripts/{id}/build"),
+                    &format!("/api/script/scripts/{id}/build"),
                     None,
                 )
                 .await;
@@ -1128,7 +1130,7 @@ impl Edit {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_queued_edit_follows(
+async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_queued_edit_follows(
 ) {
     let _turn = SERIAL.lock().await;
     if !python() || !media_tools() {
@@ -1144,7 +1146,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
     let (status, refused) = edit
         .send(
             Method::POST,
-            &format!("/api/writer/scripts/{SCRIPT}/revise"),
+            &format!("/api/script/scripts/{SCRIPT}/revise"),
             Some(json!({ "request": "Shorter" })),
         )
         .await;
@@ -1156,12 +1158,12 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
     let (status, queued) = edit
         .send(
             Method::POST,
-            &format!("/api/writer/scripts/{SCRIPT}/auto-edit"),
+            &format!("/api/script/scripts/{SCRIPT}/auto-edit"),
             Some(json!({ "start": false, "hold": true, "card": "https://trello.com/c/one" })),
         )
         .await;
     assert_eq!((status, queued), (200, json!({ "ok": true })));
-    assert!(edit_server::writer_auto_edit::waiting(app.store.home(), SCRIPT).is_some());
+    assert!(edit_server::script_auto_edit::waiting(app.store.home(), SCRIPT).is_some());
 
     // The build: a narration with an em dash is refused by the tool, then the plan is put together and kept.
     edit.script(
@@ -1182,7 +1184,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
     let (status, started) = edit
         .send(
             Method::POST,
-            &format!("/api/writer/scripts/{SCRIPT}/build"),
+            &format!("/api/script/scripts/{SCRIPT}/build"),
             Some(json!({ "note": "Keep it tight" })),
         )
         .await;
@@ -1215,7 +1217,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
         "{calls:?}"
     );
     let build_url = calls[0]["url"].as_str().unwrap().to_owned();
-    assert!(build_url.contains("/mcp/writer/"), "{build_url}");
+    assert!(build_url.contains("/mcp/script/"), "{build_url}");
     let prompt = edit
         .log()
         .into_iter()
@@ -1262,7 +1264,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
         "{chat}"
     );
     // Its lock was kept while it worked, and its MCP server went with the turn.
-    assert!(app.writer.locks.state(SCRIPT).is_some());
+    assert!(app.script.locks.state(SCRIPT).is_some());
     let gone = edit
         .http
         .post(&build_url)
@@ -1283,7 +1285,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
         let (_, made) = edit
             .send(
                 Method::GET,
-                &format!("/api/writer/scripts/{SCRIPT}/edit"),
+                &format!("/api/script/scripts/{SCRIPT}/edit"),
                 None,
             )
             .await;
@@ -1293,7 +1295,12 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
         assert!(began.elapsed() < PATIENCE, "the queued edit was never made");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert!(edit_server::writer_auto_edit::waiting(app.store.home(), SCRIPT).is_none());
+    // The queue lets go of it once the edit is made (the edit shows first, so it's waited for); its narration was
+    // held before its import began.
+    until("the queue lets go of the made edit", || {
+        edit_server::script_auto_edit::waiting(app.store.home(), SCRIPT).is_none()
+    })
+    .await;
     assert!(edit_server::project_script::held(
         app.store.home(),
         &project
@@ -1320,7 +1327,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
     let (status, started) = edit
         .send(
             Method::POST,
-            &format!("/api/writer/scripts/{SCRIPT}/revise"),
+            &format!("/api/script/scripts/{SCRIPT}/revise"),
             Some(json!({ "request": "Make it dawn" })),
         )
         .await;
@@ -1336,7 +1343,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
     assert!(
         turn_calls
             .iter()
-            .all(|call| call["url"].as_str().unwrap().contains("/mcp/writer-turn/")),
+            .all(|call| call["url"].as_str().unwrap().contains("/mcp/script-turn/")),
         "{turn_calls:?}"
     );
     assert!(
@@ -1357,7 +1364,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
     let (status, _) = edit
         .send(
             Method::POST,
-            &format!("/api/writer/scripts/{SCRIPT}/revise"),
+            &format!("/api/script/scripts/{SCRIPT}/revise"),
             Some(json!({ "request": "Take your time" })),
         )
         .await;
@@ -1365,7 +1372,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
     let (status, busy) = edit
         .send(
             Method::POST,
-            &format!("/api/writer/scripts/{SCRIPT}/build"),
+            &format!("/api/script/scripts/{SCRIPT}/build"),
             Some(json!({})),
         )
         .await;
@@ -1374,7 +1381,7 @@ async fn the_writer_agent_builds_and_revises_through_its_scoped_servers_and_the_
     let (status, stopped) = edit
         .send(
             Method::POST,
-            &format!("/api/writer/scripts/{SCRIPT}/build/stop"),
+            &format!("/api/script/scripts/{SCRIPT}/build/stop"),
             None,
         )
         .await;

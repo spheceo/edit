@@ -177,12 +177,12 @@ async fn initialize_batches_notifications_and_the_tool_list() {
 
     // Every tool tools.json declares, the 15 core ones loaded upfront and every other deferred.
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 133);
+    assert_eq!(tools.len(), 130);
     let names: BTreeSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 133);
+    assert_eq!(names.len(), 130);
     let upfront: BTreeSet<&str> = tools
         .iter()
         .filter(|tool| tool["_meta"]["anthropic/alwaysLoad"] != json!(false))
@@ -343,18 +343,18 @@ async fn scoped_servers_answer_by_their_token() {
     let client = Client::open(&home);
     let started = post(
         &client,
-        "/mcp/writer/abc",
+        "/mcp/script/abc",
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2099-01-01" } }),
         None,
     )
     .await;
     assert_eq!(started.status, StatusCode::OK);
-    assert_eq!(started.json()["result"]["serverInfo"]["name"], "writer");
+    assert_eq!(started.json()["result"]["serverInfo"]["name"], "script");
     assert_eq!(started.json()["result"]["protocolVersion"], "2025-06-18");
     // No session holds the token: it has ended.
     for (path, ended) in [
-        ("/mcp/writer/abc", "This build has ended."),
-        ("/mcp/writer-turn/abc", "This turn has ended."),
+        ("/mcp/script/abc", "This build has ended."),
+        ("/mcp/script-turn/abc", "This turn has ended."),
         ("/mcp/ideas/abc", "This run has ended."),
         ("/mcp/thumbnails/abc", "This turn has ended."),
     ] {

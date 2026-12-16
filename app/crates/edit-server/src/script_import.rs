@@ -1,5 +1,5 @@
 //! A script's import (script.ts `start`, `place`, `followOn`): the pipeline `project_script` runs as the project's
-//! job. Each footage file the script needs is brought to this computer (a copy the Writer script keeps here, a shared
+//! job. Each footage file the script needs is brought to this computer (a copy the script keeps here, a shared
 //! original from Edit's cloud, a Drive file through the relay, a YouTube video), only the parts the script uses are
 //! cut out (`excerpts`: whole when it uses most of it), the excerpts are imported, each range is matched to the media
 //! it plays from and cut at its first and last words as the transcript times them (`align`), and the script is laid
@@ -31,8 +31,8 @@ use crate::failure::Failure;
 use crate::files::now_ms;
 use crate::jobs::{Job, Resume, Resumers, State};
 use crate::project_script::{laid_out, missing_files, pending_case, placed};
+use crate::script::preview;
 use crate::transcribe::Word;
-use crate::writer::preview;
 use crate::{diag, App};
 
 /// The durable job kind of a script's import (Bun's `keyOf("case", id)`).
@@ -343,11 +343,11 @@ fn drive_dir(app: &App) -> PathBuf {
     app.store.home().join("media").join("drive")
 }
 
-/// A copy of `file` the Writer script the project came from keeps on this computer (its `edit-shared.json`).
-fn writer_copy(app: &App, project: &Project, file: &str) -> Option<PathBuf> {
+/// A copy of `file` the script the project came from keeps on this computer (its `edit-shared.json`).
+fn script_copy(app: &App, project: &Project, file: &str) -> Option<PathBuf> {
     let source = project.script.as_ref()?.source.as_deref()?;
-    let script = source.strip_prefix("writer:")?;
-    let dir = crate::writer::store::script_dir(&crate::writer::data_of(app), script).ok()?;
+    let script = crate::project_script::script_of_source(source)?;
+    let dir = crate::script::store::script_dir(&crate::script::data_of(app), script).ok()?;
     let kept: Vec<Value> =
         serde_json::from_str(&std::fs::read_to_string(dir.join("edit-shared.json")).ok()?).ok()?;
     kept.iter()
@@ -390,7 +390,7 @@ async fn fetch(
     project: &Project,
     file: &str,
 ) -> Result<PathBuf, String> {
-    if let Some(path) = writer_copy(app, project, file) {
+    if let Some(path) = script_copy(app, project, file) {
         return Ok(path);
     }
     if let Some(video) = file.strip_prefix("youtube:") {
@@ -399,7 +399,7 @@ async fn fetch(
             .join(video)
             .join(format!("{video}.mp4"));
         let url = format!("https://www.youtube.com/watch?v={video}");
-        crate::writer::sources::fetch_video(app, &url, &dest, None, None).await?;
+        crate::script::sources::fetch_video(app, &url, &dest, None, None).await?;
         return Ok(dest);
     }
     if let Some(hex) = file.strip_prefix("sha256:") {
@@ -446,7 +446,7 @@ async fn shared_original(
     tokio::fs::create_dir_all(dir)
         .await
         .map_err(|error| error.to_string())?;
-    let url = crate::writer::cloud::presign(app, original, "GET")
+    let url = crate::script::cloud::presign(app, original, "GET")
         .await
         .map_err(|problem| problem.message)?;
     let answer = app
@@ -641,7 +641,7 @@ async fn cut(source: &Path, start: f64, to: f64, out: &Path, copy: bool) -> Resu
         );
         return Err("Couldn't cut an excerpt from the footage.".to_owned());
     }
-    let length = crate::writer::media::streams(out)
+    let length = crate::script::media::streams(out)
         .await
         .map(|streams| streams.duration_ms / 1000.0)
         .unwrap_or(0.0);
@@ -658,7 +658,7 @@ async fn cut(source: &Path, start: f64, to: f64, out: &Path, copy: bool) -> Resu
 /// Cuts the parts of `source` that `ranges` need into excerpt files beside it (reused if already cut). Footage
 /// mostly used anyway stays whole.
 pub async fn excerpts(source: &Path, ranges: &[(f64, f64)]) -> Result<Vec<Excerpt>, String> {
-    let streams = crate::writer::media::streams(source).await?;
+    let streams = crate::script::media::streams(source).await?;
     let duration = streams.duration_ms / 1000.0;
     let needed = spans(ranges, duration);
     let used: f64 = needed.iter().map(|(from, to)| to - from).sum();
@@ -760,7 +760,7 @@ async fn cut_into(
 /// from the same keyframe when `from` is one of `source`'s (the same file: as a rule the same bytes, reused when
 /// it's still here), else encoded from that very second so it starts where the one it stands for did.
 pub async fn excerpt_again(source: &Path, from: f64, to: f64) -> Result<PathBuf, String> {
-    let streams = crate::writer::media::streams(source).await?;
+    let streams = crate::script::media::streams(source).await?;
     let start = if streams.video {
         keyframe_before(source, from).await?
     } else {

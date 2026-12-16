@@ -1392,7 +1392,7 @@ mod tests {
 
     #[test]
     fn smoothed_frames_keep_the_footages_brightness() {
-        // The horror drafts (Nov 5): every frame VideoToolbox made came out
+        // Drafts of Nov 5: every frame VideoToolbox made came out
         // far darker than the real ones either side, a flicker five times a
         // second.
         if !smooth_supported() {

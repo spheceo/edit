@@ -91,8 +91,8 @@ describe("explain", () => {
     expect(said.fix).toContain("Share https://docs.google.com/document/d/1Abc/edit so anyone");
   });
 
-  it("never tells an Edit user to sign in to Writer", () => {
-    expect(explain("Your sign-in isn't valid. Sign in to Writer again.").title).toBe("Edit can't read Trello cards right now");
+  it("says a refused Trello import as Edit's own", () => {
+    expect(explain("Trello import refused").title).toBe("Edit can't read Trello cards right now");
   });
 
   it("doesn't take another service's limit for Claude's", () => {

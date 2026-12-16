@@ -447,9 +447,20 @@ pub fn line(event: &EditEvent) -> String {
     .to_owned()
 }
 
+/// Set by the tests' servers (`quiet`): a test's "Spanish is ready" never reaches the desktop it runs on.
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// No desktop notifications from this process (the integration tests' homes, tests/common).
+pub fn quiet() {
+    QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A desktop notification, as far as this machine has one: macOS's (osascript), Linux's notify-send where it's
 /// installed; nothing elsewhere. Never waits on it, never fails.
 pub fn notify(title: &str, body: &str) {
+    if cfg!(test) || QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let clean = |text: &str| -> String {
         text.chars()
             .map(|char| {

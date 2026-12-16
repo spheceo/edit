@@ -29,6 +29,8 @@ pub struct Home {
 impl Home {
     /// A home, and a built web UI beside it (an index.html and one hashed asset).
     pub fn new() -> Self {
+        // A test's translations and waits never pop up on the desktop running it.
+        edit_server::events::quiet();
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
         let web = tempfile::tempdir().unwrap();

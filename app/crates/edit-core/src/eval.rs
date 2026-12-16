@@ -160,13 +160,10 @@ pub fn evaluate(project: &Project, frame: i64) -> Scene {
                 blend,
             } => {
                 let source_time = source_in + f64::from(local) / fps * speed;
-                // A sparse cleaned copy outside where it's clean shows its original's picture (cleaned.rs).
-                let clip_media = project.media(media);
-                let media_record = clip_media.map(|record| project.picture_at(record, source_time));
-                let stand_in = media_record.filter(|shown| shown.id != *media);
+                let media_record = project.media(media);
                 Layer::Video {
                     clip: clip.id.clone(),
-                    media: media_record.map_or_else(|| media.clone(), |shown| shown.id.clone()),
+                    media: media.clone(),
                     source_time,
                     transform: animated_transform(transform),
                     opacity: anim("opacity", *opacity) * fade,
@@ -180,13 +177,15 @@ pub fn evaluate(project: &Project, frame: i64) -> Scene {
                     blend: *blend,
                     stacked: media_record.is_some_and(|one| one.stacked_alpha),
                     media_size: media_record.map_or([0, 0], |one| [one.width, one.height]),
-                    // The original's boxes go with its picture, beside any given the copy.
-                    masks: clip_media
-                        .into_iter()
-                        .chain(stand_in)
-                        .flat_map(|one| one.masks.iter().copied())
-                        .filter(|mask| mask.active_at(source_time))
-                        .collect(),
+                    masks: media_record
+                        .map(|one| {
+                            one.masks
+                                .iter()
+                                .copied()
+                                .filter(|mask| mask.active_at(source_time))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 }
             }
             ClipContent::Text {
@@ -1350,7 +1349,6 @@ mod tests {
             cleans: None,
             cleaned_from: None,
             cleaned_ranges: None,
-            sparse: false,
             moved_clips: None,
             replaced: None,
             spoken_by: None,
@@ -2252,43 +2250,5 @@ mod tests {
         }
         .resolved();
         assert!((at(&handheld, 0.2).zoom - 1.0) * 1080.0 / 2.0 >= handheld.amount - 1e-3);
-    }
-
-    /// A clip on a sparse cleaned copy (cleaned.rs) plays the original's picture, with its boxes, wherever the copy
-    /// isn't clean: trimmed out past it, the scene never asks for the copy's filler.
-    #[test]
-    fn a_sparse_copy_plays_its_original_where_it_is_not_clean() {
-        let mut project = project();
-        let mut copy = project.media[0].clone();
-        copy.id = "m1c".into();
-        copy.cleaned_from = Some("m1".into());
-        copy.cleaned_ranges = Some(vec![[0.0, 10.0]]);
-        copy.sparse = true;
-        project.media[0].masks = vec![serde_json::from_value(
-            serde_json::json!({"x": 0.1, "y": 0.8, "width": 0.3, "height": 0.1}),
-        )
-        .unwrap()];
-        project.media.push(copy);
-        if let ClipContent::Video { media, .. } = &mut project.clips[0].content {
-            *media = "m1c".into();
-        }
-        let shown = |project: &Project, frame: i64| {
-            evaluate(project, frame)
-                .layers
-                .into_iter()
-                .find_map(|layer| match layer {
-                    Layer::Video {
-                        clip, media, masks, ..
-                    } if clip == "c1" => Some((media, masks.len())),
-                    _ => None,
-                })
-                .unwrap()
-        };
-        // Source 2 s: clean in the copy. Source 12 s: past it, the original's picture and its box.
-        assert_eq!(shown(&project, 0), ("m1c".to_owned(), 0));
-        assert_eq!(shown(&project, 150), ("m1".to_owned(), 1));
-        // A whole copy from before Dec 16 is its own picture everywhere.
-        project.media[1].sparse = false;
-        assert_eq!(shown(&project, 150), ("m1c".to_owned(), 0));
     }
 }

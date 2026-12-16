@@ -372,7 +372,6 @@ mod tests {
             cleans: None,
             cleaned_from: None,
             cleaned_ranges: None,
-            sparse: false,
             moved_clips: None,
             replaced: None,
             spoken_by: None,

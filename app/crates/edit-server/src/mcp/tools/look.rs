@@ -415,28 +415,6 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
             .clamp(1, 24),
     )
     .unwrap_or(12);
-    // A sparse cleaned copy is filler where it isn't clean: there its original's picture, said (edit-core cleaned.rs).
-    let (first, last) = match call.args.get("times").and_then(Value::as_array) {
-        Some(times) => times
-            .iter()
-            .filter_map(Value::as_f64)
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), t| {
-                (a.min(t), b.max(t))
-            }),
-        None => (start, end),
-    };
-    let shown = found
-        .project
-        .picture_through(&media, first, last.max(first));
-    let (media, label) = if shown.id == media.id {
-        (media, label)
-    } else {
-        let said = format!(
-            "{label} (the original {}'s picture: this cleaned copy is clean only where its clips play)",
-            shown.id
-        );
-        (shown.clone(), said)
-    };
     if call.arg("zoom").is_some() {
         return Err("look_at_media's zoom isn't on this Edit server yet: look at the whole frame (detail \"full\" for its own pixels)".into());
     }

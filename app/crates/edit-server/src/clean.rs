@@ -7,12 +7,8 @@
 //! (`Media::cleaned_from`) and re-renders only the chunks it touches.
 //!
 //! A project's footage is cleaned only where its clips play it (`used_ranges`, #61), the first played first; the rest
-//! of the file is black filler (since Dec 16; before, the source copied in again: a whole file each clean) so the
-//! cleaned media keeps the source's clock, costs only what was cleaned, and says where it's clean
-//! (`Media::cleaned_ranges`, read by `clean_through`; `Media::sparse`). Wherever such a copy isn't clean its picture
-//! is the original's (edit-core cleaned.rs, `Project::picture_at`): the timeline's scene and every reader of a
-//! picture go through it, so a clip trimmed past where it's clean plays the original there until `follow` cleans
-//! that stretch too. Only clips it's clean through move onto it: one cut in past it
+//! of the file is copied as it is so the cleaned media keeps the source's clock and says where it's clean
+//! (`Media::cleaned_ranges`, read by `clean_through`). Only clips it's clean through move onto it: one cut in past it
 //! while the clean ran stays where it was and the footage goes again for it (`MOST_PASSES`). The job shows chunks done
 //! of those to clean and time left (jobs.rs `chunk_progress`).
 //!
@@ -1001,27 +997,7 @@ pub fn verify_project_media(
         let detections = read_state(app, &before)
             .map(|state| dets(&state.detections))
             .unwrap_or_default();
-        // A sparse copy is filler outside where it's clean: shown where it's clean the longest.
-        let within = copy
-            .sparse
-            .then(|| {
-                copy.cleaned_ranges
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
-            })
-            .flatten();
-        let verified = verify_files(
-            app,
-            &before,
-            &after,
-            &sheet,
-            &detections,
-            true,
-            None,
-            within,
-        )?;
+        let verified = verify_files(app, &before, &after, &sheet, &detections, true, None, None)?;
         out.push(json!({
             "sheet": verified.sheet,
             "windows": verified.windows,
@@ -1372,7 +1348,14 @@ pub fn used_ranges(project: &Project, media: &str, extra: &[[f64; 2]]) -> Vec<[f
 
 /// Whether a cleaned copy is clean through source seconds [from, to]: all of it unless `cleaned_ranges` says where.
 pub fn clean_through(media: &Media, from: f64, to: f64) -> bool {
-    media.clean_through(from, to)
+    if media.cleaned_from.is_none() {
+        return false;
+    }
+    media.cleaned_ranges.as_ref().is_none_or(|ranges| {
+        ranges
+            .iter()
+            .any(|[a, b]| *a <= from + 0.05 && to <= *b + 0.05)
+    })
 }
 
 /// The clips of `original` a clean once moved onto a cleaned copy of it, on the original again: put back on purpose
@@ -2081,18 +2064,15 @@ pub struct Adopted {
 
 /// A cleaned copy of `original` into the project, as a clean ends: imported, marked where it's clean (`used` with the
 /// engine's margin; none: all of it), and only the video clips it's clean through moved onto it; earlier cleaned
-/// copies no clip plays any more are dropped. Its original's transcript (`transcript_of`'s) is kept on it. A copy whose
-/// file is filler outside what it pictures (`pictured`, the engine's whole chunks) is `sparse`, and clean only well
-/// inside those (`edit_core::clean_inside`), so nothing ever asks it for a frame of filler.
+/// copies no clip plays any more are dropped. Its original's transcript (`transcript_of`'s) is kept on it.
 pub fn adopt_cleaned(
     app: &App,
     project_id: &str,
     original: &Media,
-    cleaned: &CleanOutput,
+    cleaned_path: &Path,
     used: &[[f64; 2]],
     transcript_of: &str,
 ) -> Result<Adopted, String> {
-    let cleaned_path = cleaned.output.as_path();
     let out_dir = app.store.uploads_dir(project_id).join("cleaned");
     let cleaned_text = cleaned_path.to_string_lossy().into_owned();
     // The original's transcript is the copy's too (the clock is identical).
@@ -2118,21 +2098,12 @@ pub fn adopt_cleaned(
             .cloned()
             .unwrap_or_else(|| format!("failed to import cleaned video {cleaned_text}"))
     })?;
-    // Where it's clean: what played as it began, with the engine's margin (none given: all of it); with filler
-    // beside it, inside the chunks it pictures.
-    let sparse = cleaned.pictured.is_some();
-    let cleaned_in: Option<Vec<[f64; 2]>> = match &cleaned.pictured {
-        Some(pictured) => Some(edit_core::clean_inside(
-            pictured,
-            cleaned.fps,
-            cleaned.duration,
-        )),
-        None => (!used.is_empty()).then(|| {
-            used.iter()
-                .map(|[from, to]| [(from - USED_MARGIN).max(0.0), to + USED_MARGIN])
-                .collect()
-        }),
-    };
+    // Where it's clean: what played as it began, with the engine's margin (none given: all of it).
+    let cleaned_in: Option<Vec<[f64; 2]>> = (!used.is_empty()).then(|| {
+        used.iter()
+            .map(|[from, to]| [(from - USED_MARGIN).max(0.0), to + USED_MARGIN])
+            .collect()
+    });
     let original_id = original.id.clone();
     let new_id = imported_id.clone();
     let out_prefix = out_dir.clone();
@@ -2145,7 +2116,6 @@ pub fn adopt_cleaned(
             if let Some(copy) = project.media.iter_mut().find(|one| one.id == new_id) {
                 copy.cleaned_from = Some(original_id.clone());
                 copy.cleaned_ranges = cleaned_in.clone();
-                copy.sparse = sparse;
             }
             let rate = project.fps();
             let covers = covers_of(project);
@@ -2179,9 +2149,11 @@ pub fn adopt_cleaned(
                 }
                 let pieces = pieces_of(project, clip, &covers, rate);
                 let through = cleaned_in.as_ref().is_none_or(|ranges| {
-                    pieces
-                        .iter()
-                        .all(|piece| edit_core::clean_through(ranges, piece.from, piece.to))
+                    pieces.iter().all(|piece| {
+                        ranges
+                            .iter()
+                            .any(|[a, b]| *a <= piece.from + 0.05 && piece.to <= *b + 0.05)
+                    })
                 });
                 moves.push((at, through));
             }
@@ -2889,21 +2861,22 @@ pub fn clean_project_media(
             )?;
 
             // A copy that didn't go in is no one's: gone with the failure, not left in `cleaned/`.
-            let adopted = match adopt_cleaned(app, project_id, &original, &cleaned, &used, &src) {
-                Ok(adopted) => adopted,
-                Err(error) => {
-                    let held = app.store.get(project_id).is_some_and(|live| {
-                        live.project
-                            .media
-                            .iter()
-                            .any(|one| Path::new(&one.path) == cleaned.output)
-                    });
-                    if !held {
-                        let _ = std::fs::remove_file(&cleaned.output);
+            let adopted =
+                match adopt_cleaned(app, project_id, &original, &cleaned.output, &used, &src) {
+                    Ok(adopted) => adopted,
+                    Err(error) => {
+                        let held = app.store.get(project_id).is_some_and(|live| {
+                            live.project
+                                .media
+                                .iter()
+                                .any(|one| Path::new(&one.path) == cleaned.output)
+                        });
+                        if !held {
+                            let _ = std::fs::remove_file(&cleaned.output);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
             notes.extend(moved_notes(
                 &original.id,
                 &adopted.imported_id,

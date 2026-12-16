@@ -805,7 +805,6 @@ mod tests {
                 cleans: None,
                 cleaned_from: None,
                 cleaned_ranges: None,
-                sparse: false,
                 moved_clips: None,
                 replaced: None,
                 spoken_by: None,
@@ -925,7 +924,6 @@ mod tests {
                     cleans: None,
                     cleaned_from: None,
                     cleaned_ranges: None,
-                    sparse: false,
                     moved_clips: None,
                     replaced: None,
                     spoken_by: None,
@@ -1073,8 +1071,8 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "aea87962663e35aa";
-    const SOUND_SOURCE_SEEN: &str = "ab7a4a5aea3cf8cc";
+    const RENDER_SOURCE_SEEN: &str = "81f0381aa6eb5b6d";
+    const SOUND_SOURCE_SEEN: &str = "4588111d7a49a7c1";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

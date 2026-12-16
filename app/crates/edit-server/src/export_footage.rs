@@ -50,17 +50,10 @@ fn made_here(home: &Path, media: &Media) -> bool {
 
 /// The timeline's footage that isn't here, has no cloud copy, isn't Edit's own and wasn't gone on without.
 fn missing<'a>(home: &Path, project: &'a Project) -> Vec<&'a Media> {
-    // A clip on a sparse cleaned copy past where it's clean plays its original there (edit-core cleaned.rs).
     let used: HashSet<&str> = project
         .clips
         .iter()
         .filter_map(|clip| clip.media_id())
-        .chain(
-            project
-                .clips
-                .iter()
-                .filter_map(|clip| project.clip_picture(clip).map(|media| media.id.as_str())),
-        )
         .collect();
     let left: HashSet<String> = waived(home, &project.id).into_iter().collect();
     project

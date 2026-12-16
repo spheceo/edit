@@ -26,6 +26,8 @@ export const INACTIVE_DAYS = 7;
 export const SCRIPT_IDLE_DAYS = 15;
 /** Not Done but untouched this long counts as done (Sphe, Dec 16), for footage that can be fetched again only. */
 export const UNTOUCHED_DAYS = 15;
+/** Footage that can't be fetched again (a disk's file, an import from before media kept its origin) waits this long, Done. */
+export const UNFETCHABLE_DAYS = 30;
 /** The cleanup queue's kind for footage the sweep cleared. */
 export const CLEANUP_KIND = "edit-footage";
 
@@ -341,10 +343,17 @@ export function plan(input: PlanInput): Planned[] {
         planned.kept.push({ base, kind, bytes, why });
         continue;
       }
-      // A project that isn't Done keeps what couldn't come back: a file from someone's disk with no link to fetch it from.
-      if (project.doneAt === null && !refetchable({ kind, media })) {
-        planned.kept.push({ base, kind, bytes, why: "a file from someone's disk, in a project that isn't Done" });
-        continue;
+      // What couldn't come back (a disk's file, or an import from before media kept its origin) goes only as it did
+      // before Dec 16: Done, and untouched UNFETCHABLE_DAYS.
+      if (!refetchable({ kind, media })) {
+        if (project.doneAt === null) {
+          planned.kept.push({ base, kind, bytes, why: "a file from someone's disk, in a project that isn't Done" });
+          continue;
+        }
+        if (input.now - lastActive(project) < UNFETCHABLE_DAYS * DAY) {
+          planned.kept.push({ base, kind, bytes, why: `a file that can't be fetched again, kept ${UNFETCHABLE_DAYS} days` });
+          continue;
+        }
       }
       const sources = new Set(media.map((one) => one.source));
       if (whole !== null) sources.add(base);

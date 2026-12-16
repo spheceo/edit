@@ -65,8 +65,11 @@ describe("when footage is due (Dec 16: Done 7 days; not Done but untouched 15)",
     const [planned] = planOf(at(15, false));
     expect(planned!.units.map((unit) => unit.base)).toEqual([`sha256:${HEX}`]);
     expect(planned!.kept).toEqual([expect.objectContaining({ base: `sha256:${OTHER}`, why: "a file from someone's disk, in a project that isn't Done" })]);
-    // Done, the same disk's file goes with the rest, as before.
-    expect(planOf(at(15, true))[0]!.units.map((unit) => unit.base).sort()).toEqual([`sha256:${HEX}`, `sha256:${OTHER}`].sort());
+    // Done, the same disk's file waits 30 days, as before Dec 16; what can be fetched again goes at 7.
+    const [done] = planOf(at(15, true));
+    expect(done!.units.map((unit) => unit.base)).toEqual([`sha256:${HEX}`]);
+    expect(done!.kept).toEqual([expect.objectContaining({ base: `sha256:${OTHER}`, why: "a file that can't be fetched again, kept 30 days" })]);
+    expect(planOf(at(30, true))[0]!.units.map((unit) => unit.base).sort()).toEqual([`sha256:${HEX}`, `sha256:${OTHER}`].sort());
   });
 });
 

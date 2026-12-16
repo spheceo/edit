@@ -32,8 +32,12 @@ import { SCRIPT_KEYS } from "../../script_names";
 
 /** Who the archive says archived it (Edit's banner, and the relay keeping it until Edit says the footage is back). */
 export const ARCHIVED_BY = "the footage sweep";
-/** The cleanup queue's kind for a script's footage the archive let go. */
-export const SCRIPT_CLEANUP_KIND = "script-footage";
+/**
+ * The cleanup queue's kind for a script's footage the archive let go: the name it was first queued under (nightly-143),
+ * kept as it is, like the names in script_names.ts, so rows queued before the rename are still deleted (cloud.ts
+ * `emptyCleanups`). Only this relay reads it.
+ */
+export const SCRIPT_CLEANUP_KIND = "writer-footage";
 /** The kinds of script whose recordings can come back from where they came from. */
 export const ARCHIVE_KINDS = new Set(["youtube", "drive", "compilation"]);
 

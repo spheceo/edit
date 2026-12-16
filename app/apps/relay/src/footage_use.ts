@@ -1,7 +1,7 @@
 /**
  * When each piece of footage on R2 was last read, by any machine (Sphe, Nov 30), and what a sweep would delete once
  * nobody has read it in 14 days. Whether to delete R2 originals after two weeks idle isn't decided: this only keeps
- * the reads and REPORTS (`idleFootage`); nothing here deletes. (The project-level sweep, Done and untouched 30 days,
+ * the reads and REPORTS (`idleFootage`); nothing here deletes. (The project-level sweep, Done and untouched 7 days,
  * is mamagi's footage.ts and still a dry run too.)
  *
  * A read is a GET handed out for a footage key (`/v1/cloud/r2/url`, cloud.ts) or a range of a proxy read through the

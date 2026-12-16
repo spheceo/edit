@@ -7,7 +7,7 @@ import { docsOf, guard, retried, v, validate, type Doc } from "./rows";
 
 /**
  * The footage sweep on D1 (convex/footage.ts and footageSweep.ts, Sphe, Nov
- * 15): a project Done on Home and untouched for 30 days has the footage only
+ * 15; 7 days from Dec 16): a project Done on Home and untouched for 7 days has the footage only
  * it uses deleted from R2, to be fetched again from its sources when someone
  * brings it back. Which footage is footage-plan.ts (accounts' footagePlan.ts,
  * copied as it is). The relay runs `footage:sweep` once a day (index.ts),

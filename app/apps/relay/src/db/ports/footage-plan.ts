@@ -1,13 +1,10 @@
-// accounts' convex/footagePlan.ts, copied as it is (D1_REWRITE.md step 3): pure, so the D1 footage sweep (footage.ts
-// beside this) plans exactly as Convex's does. A test (relay-d1-notes-media.test.ts) checks it still matches accounts'
-// copy line for line below this header; change both together until Convex is gone.
-
 /**
  * Which footage the footage sweep (footage.ts) may clear, worked out from
  * what the deployment holds: pure, so the sweep and the read-only report
  * (scripts/footage-report.ts) decide alike (Sphe, Nov 15: "done projects
  * which have been inactive/not even opened for 30 days get their footage
- * deleted").
+ * deleted"; Dec 16, once cleared footage could be fetched back from Drive
+ * and YouTube: 7 days, and a script's 15).
  *
  * A project's footage is each medium Edit imported from a source and made a
  * proxy of (`cloud.proxy` isn't the file itself: a Drive or YouTube video,
@@ -24,7 +21,9 @@
 
 export const DAY = 86_400_000;
 /** Done and untouched (no commit, no open, no Done or undone) this long. */
-export const INACTIVE_DAYS = 30;
+export const INACTIVE_DAYS = 7;
+/** A script made into an edit and untouched this long lets its footage go (`holds`). */
+export const SCRIPT_IDLE_DAYS = 15;
 /** The cleanup queue's kind for footage the sweep cleared. */
 export const CLEANUP_KIND = "edit-footage";
 
@@ -258,11 +257,11 @@ export interface SweepScript {
  * then remove the footage"): it lets go once it's been made into an edit
  * (Sent to Edit, Done on Home, or an Edit project names some of the same
  * footage) and nobody has touched it (a save, its Done or undone) for
- * INACTIVE_DAYS. The edit's own footage still waits for the edit's rule.
+ * SCRIPT_IDLE_DAYS. The edit's own footage still waits for the edit's rule.
  */
 export function holds(script: SweepScript, projectRefs: Set<string>, now: number): boolean {
   const madeIntoEdit = script.handoff || script.done || [...script.refs].some((ref) => projectRefs.has(ref));
-  const idle = now - Math.max(script.updatedAt, script.laterAt ?? 0) >= INACTIVE_DAYS * DAY;
+  const idle = now - Math.max(script.updatedAt, script.laterAt ?? 0) >= SCRIPT_IDLE_DAYS * DAY;
   return !(madeIntoEdit && idle);
 }
 

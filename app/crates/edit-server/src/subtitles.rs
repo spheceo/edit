@@ -77,7 +77,7 @@ pub fn subtitled_spans(project: &Project, start: i64, end: i64) -> Vec<(i64, i64
 }
 
 /// The voice-overs heard in frames from–to: audio clips on heard tracks that play a voice-over.
-fn voiceover_sound(project: &Project, from: i64, to: i64) -> Vec<&Clip> {
+pub(crate) fn voiceover_sound(project: &Project, from: i64, to: i64) -> Vec<&Clip> {
     project
         .clips
         .iter()
@@ -1849,7 +1849,7 @@ const VOICEOVER_ONSET_MS: f64 = 120.0;
 const VOICEOVER_ONSET_SHARE: f64 = 0.4;
 
 /// The mute for a word found: a voice-over's keeps the word's first sound.
-fn mute_of(suggestion: &Suggestion, words: &[TimedWord], voice_over: bool) -> Mute {
+pub(crate) fn mute_of(suggestion: &Suggestion, words: &[TimedWord], voice_over: bool) -> Mute {
     let mut from_ms = suggestion.start_ms;
     if voice_over {
         let said = words
@@ -2047,9 +2047,27 @@ fn star_text_leaving(text: &str, neglect: bool, extra: &[String], left: &[String
     star(text, &found.iter().collect::<Vec<_>>())
 }
 
+/// Whether `text` is the video's own title (`title`, the project's name) as a title card shows it: all of it, or most
+/// of it (a card can leave a word off). Never starred: the title is what the video is called on YouTube, not something
+/// said in it. A subtitle that only shares a few words with the title is starred as ever.
+pub fn is_video_title(title: &str, text: &str) -> bool {
+    let bare = |text: &str| -> String {
+        text.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect()
+    };
+    let (whole, shown) = (bare(title), bare(text));
+    let (long, short) = (whole.chars().count(), shown.chars().count());
+    long >= 12
+        && short > 0
+        && (shown.contains(&whole) || (whole.contains(&shown) && short * 10 >= long * 7))
+}
+
 /// Stars out the house words in every text clip on screen between `from`
 /// and `to` (timeline frames): subtitles, speaker captions, callouts,
-/// quotes, charges, labels. How many changed.
+/// quotes, charges, labels; never the video's own title (`is_video_title`).
+/// How many changed.
 pub(crate) fn star_on_screen(
     project: &mut Project,
     from: i64,
@@ -2066,8 +2084,8 @@ pub(crate) fn star_on_screen(
         }
         // A word kept unmuted while this text is up stays readable here too.
         let (shown_from, shown_to) = (
-            clip.start as f64 / fps * 1000.0,
-            clip.end() as f64 / fps * 1000.0,
+            clip.start as f64 / fps * 1000.0 - 500.0,
+            clip.end() as f64 / fps * 1000.0 + 500.0,
         );
         let left: Vec<String> = kept
             .iter()
@@ -2075,6 +2093,9 @@ pub(crate) fn star_on_screen(
             .map(|one| one.term.to_lowercase())
             .collect();
         if let ClipContent::Text { text, .. } = &mut clip.content {
+            if is_video_title(&project.name, text) {
+                continue;
+            }
             let starred = if left.is_empty() {
                 star_text(text, neglect, extra)
             } else {

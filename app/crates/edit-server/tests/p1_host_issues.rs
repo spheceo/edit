@@ -1448,3 +1448,140 @@ fn remote_runs_without_the_bun_server() {
     assert!(edit_server::commands::COMMANDS.contains(&"remote"));
     assert!(edit_server::remote_cli::HELP.contains("live-logs"));
 }
+
+// ------------------------------------------------------------------------------------------------ finish_edit
+
+/// finish_edit puts one-sided speech in both ears, mutes the house words heard and stars the ones on screen, says so,
+/// and does nothing the second time.
+#[tokio::test]
+async fn finish_edit_routes_one_sided_speech_and_does_the_house_words() {
+    if common::ffmpeg().is_none() {
+        eprintln!("skipped: no ffmpeg here");
+        return;
+    }
+    let (home, client) = open();
+    let call = home.path().join("call.wav");
+    assert!(ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='0.3*sin(2*PI*440*t)|0':s=48000:d=8",
+        &call.to_string_lossy(),
+    ]));
+    let words = client.app.media.paths(&call.to_string_lossy()).transcript;
+    std::fs::create_dir_all(words.parent().unwrap()).unwrap();
+    std::fs::write(
+        &words,
+        json!({ "model": "scribe_v2", "language": "eng", "speakers": {}, "roles": {}, "colors": {}, "words": [
+            { "text": "Stop", "start": 1.0, "end": 1.3, "speaker": "speaker_0" },
+            { "text": "fucking", "start": 1.35, "end": 1.7, "speaker": "speaker_0" },
+            { "text": "moving.", "start": 1.75, "end": 2.0, "speaker": "speaker_0" }
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let id = client.new_project("Ears").await;
+    client
+        .app
+        .store
+        .update(&id, "test", |project| {
+            project.tracks =
+                serde_json::from_value(json!([{ "id": "v1", "kind": "video" }, { "id": "a1", "kind": "audio" }]))
+                    .unwrap();
+            project.media = serde_json::from_value(json!([
+                { "id": "m", "name": "call.wav", "path": call.to_string_lossy(), "kind": "audio", "duration": 8.0, "has_audio": true }
+            ]))
+            .unwrap();
+            project.clips = serde_json::from_value(json!([
+                { "id": "a", "type": "audio", "track": "a1", "start": 0, "duration": 240, "media": "m", "source_in": 0.0 },
+                { "id": "c", "type": "text", "track": "v1", "start": 0, "duration": 60, "text": "Drug deal gone wrong" }
+            ]))
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let finish = || async {
+        let asked = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "finish_edit", "arguments": {} } });
+        let answer = client
+            .post(&format!("/mcp?project={id}&by=edit"), asked)
+            .await
+            .json();
+        serde_json::from_str::<Value>(answer["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let first = finish().await;
+    assert_eq!(first["stereo_clips_fixed"], 1, "{first}");
+    assert_eq!(
+        first["house_words"]["line"],
+        "Muted 1 house word in the footage's sound, and starred 1 on screen."
+    );
+    let live = client.app.store.get(&id).unwrap();
+    assert_eq!(first["rev"], live.rev);
+    let project = serde_json::to_value(&*live.project).unwrap();
+    assert_eq!(project["clips"][0]["channel"], "left");
+    assert_eq!(project["clips"][0]["mutes"].as_array().unwrap().len(), 1);
+    assert_eq!(project["clips"][1]["text"], "D*** deal gone wrong");
+    let again = finish().await;
+    assert_eq!(
+        (
+            &again["stereo_clips_fixed"],
+            &again["house_words"],
+            &again["rev"]
+        ),
+        (&json!(0), &Value::Null, &first["rev"])
+    );
+}
+
+/// An agent's turn that changed the edit ends with the house words done and one line said of it; one that changed
+/// nothing is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_changed_the_edit_ends_with_its_house_words_starred() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let (server, client) = agent_server(&home, |_| {}).await;
+    let id = client.new_project("Turn").await;
+    let add = |text: &'static str| {
+        client
+            .app
+            .store
+            .update(&id, "agent", move |project| {
+                let track = project.tracks.first().unwrap().id.clone();
+                project.clips = vec![serde_json::from_value(
+                    json!({ "id": "c", "type": "text", "track": track, "start": 0, "duration": 60, "text": text }),
+                )
+                .unwrap()];
+                Ok(())
+            })
+            .unwrap();
+    };
+    let chat_path = format!("/api/projects/{id}/agent");
+    let ask = |text: &'static str| client.post(&chat_path, json!({ "text": text }));
+    let notes = |chat: &Value| {
+        let entries = chat["entries"].as_array().unwrap();
+        entries.iter().filter(|one| one["kind"] == "note").count()
+    };
+    // The edit already wrong, and a turn that changes nothing: not this turn's to fix.
+    add("Drug deal");
+    ask("look").await;
+    until(&client, &id, "the first turn ended", ended).await;
+    ask("write a caption [slow 1.5]").await;
+    until(&client, &id, "the turn started", |chat| {
+        chat["running"] == true
+    })
+    .await;
+    assert_eq!(notes(&chat(&client, &id).await), 0);
+    add("Drug deal gone wrong");
+    let now = until(&client, &id, "Edit's line", |chat| notes(chat) == 1).await;
+    assert!(
+        now.to_string().contains("Starred 1 house word on screen."),
+        "{now}"
+    );
+    let live = client.app.store.get(&id).unwrap();
+    let clip = serde_json::to_value(&live.project.clips[0]).unwrap();
+    assert_eq!(clip["text"], "D*** deal gone wrong");
+    tokio::time::timeout(Duration::from_secs(20), server.stop())
+        .await
+        .unwrap();
+}

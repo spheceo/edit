@@ -1514,6 +1514,7 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
     note_running(app);
     watch(app);
     let model_shown = model_name(app, key);
+    crate::turn_end::started(app, project_of(key));
     emit(
         app,
         vec![
@@ -1737,6 +1738,7 @@ async fn claude_turn(
         chat_mut(&mut state, app, key).provider = Some("claude".to_owned());
     }
     save(app, key);
+    crate::turn_end::started(app, project_of(key));
     emit(
         app,
         vec![agent_event(key, "status", json!({ "running": true }))],
@@ -2182,6 +2184,9 @@ fn finish(app: &Arc<App>, key: &str, error: Option<&str>, detail: Option<&str>) 
         app,
         vec![agent_event(key, "status", json!({ "running": false }))],
     );
+    if !quitting {
+        crate::turn_end::ended(app, project_of(key));
+    }
     settle_later(app, key);
 }
 

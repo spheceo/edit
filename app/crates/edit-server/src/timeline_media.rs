@@ -162,6 +162,11 @@ fn cloud_copy(cache: &Path, media: &Media) -> Option<PathBuf> {
     stream_key(media.cloud.as_ref(), "proxy").map(|key| cloud_local_path(cache, &key))
 }
 
+/// What a media's sound is read from here: its file, its whole cloud copy, or the stream.
+pub fn sound_input(processor: &Processor, port: u16, media: &Media) -> Option<String> {
+    here_or_streamed(processor, port, media)
+}
+
 /// What a media's pictures are read from here: its preview, its original, its whole cloud copy, or the stream.
 pub fn picture_input(processor: &Processor, port: u16, media: &Media) -> Option<String> {
     if unrendered(media) {

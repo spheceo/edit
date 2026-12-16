@@ -372,16 +372,11 @@ fn error(id: &Value, code: i64, message: impl Into<String>) -> Value {
 fn prompts() -> Value {
     json!([{
         "name": "edit_project",
-        "description": "Load the full project brief: channel edit style, active add-ons, memories, skills, open notes, effects_dir path, and operating instructions.",
+        "description": "Load the full project brief: channel edit style, active add-ons, effects_dir path, and operating instructions.",
         "arguments": [
             {
                 "name": "project_id",
                 "description": "Target project ID (defaults to the project open in the UI or the scoped ?project=).",
-                "required": false
-            },
-            {
-                "name": "include_skills",
-                "description": "Set to \"true\" to inline the full text of every channel skill instead of summaries only.",
                 "required": false
             }
         ]
@@ -446,12 +441,10 @@ pub async fn dispatch(
             }
             let arguments = given.get("arguments").cloned().unwrap_or(Value::Null);
             let asked = arguments.get("project_id").and_then(Value::as_str);
-            let include = arguments.get("include_skills") == Some(&Value::Bool(true))
-                || arguments.get("include_skills").and_then(Value::as_str) == Some("true");
             let brief = async {
                 let named = target_project(scope.as_deref(), asked, "get_project_brief")?;
                 let project = app.store.resolve(named.as_deref())?;
-                let brief = tools::brief::build(app, &project, include).await?;
+                let brief = tools::brief::build(app, &project).await?;
                 Ok::<_, String>(brief)
             }
             .await;

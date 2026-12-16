@@ -9,8 +9,7 @@
 //! cache by its key; each excerpt of it takes its stretch, so every excerpt of one case shares one set of voices. A
 //! file only on this computer is sent as small Opus audio. Each job is kept beside what it's for (`<keep>.job`), so a
 //! restart asks for the same job again rather than paying for a new one.
-//!
-//! Not here yet: the bodycams split again after new voices (cameras.ts `split`).
+//! The bodycams are split again after new voices (cameras.rs).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -604,6 +603,7 @@ pub async fn revoice(
             }
         }
     };
+    let cameras = crate::cameras::read(app, source).await;
     // Read again: nothing written meanwhile is lost.
     let Some(mut now) = Transcript::read(target) else {
         return false;
@@ -615,6 +615,9 @@ pub async fn revoice(
     now.colors.clear();
     now.looks.clear();
     now.cameras.clear();
+    if let Some(cameras) = cameras {
+        crate::cameras::apply(&mut now, &cameras);
+    }
     if let Err(error) = write_atomic(target, now.serialize().as_bytes()) {
         diag::warn("voices", &format!("{source}: keeping its voices: {error}"));
         return false;

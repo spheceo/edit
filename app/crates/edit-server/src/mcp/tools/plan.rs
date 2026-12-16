@@ -19,7 +19,7 @@ use super::common::{clip_from, clip_json, live};
 use super::edit::with_sound;
 use super::project::{
     every_overlap, free_track, merge_clip, placed_key, play_key, runs_out, separate_overlaps,
-    tidy_tracks, track_above,
+    tidy_tracks, touches_people, track_above,
 };
 use super::review::{audit, scoped_audit, with_review};
 use crate::mcp::registry::{int_of, Answer, ToolCall};
@@ -460,6 +460,16 @@ fn operation_on(project: &mut Project, args: &Map<String, Value>) -> Result<Valu
     }
 }
 
+/// Whether an operation places text or changes whose words a clip is.
+fn says_who(operation: &Value) -> bool {
+    let field = |name: &str| operation.get(name).unwrap_or(&Value::Null);
+    match field("op").as_str() {
+        Some("add") => field("clip").get("type") == Some(&json!("text")),
+        Some("update") => touches_people(field("patch")),
+        _ => false,
+    }
+}
+
 /// Applies `operations` to `project` (edit_plan.ts `applyWith`): every one or none.
 pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied, String> {
     if operations.is_empty() || operations.len() > 2000 {
@@ -495,6 +505,10 @@ pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied
             Ok(result) => results.push(result),
             Err(error) => return Err(format!("operation {}: {error}; nothing saved", index + 1)),
         }
+    }
+    // Text placed or relabelled (a quote, a caption's speaker): one colour per person, as add_subtitles leaves it.
+    if operations.iter().any(says_who) {
+        crate::people::one_colour_per_person(project);
     }
     let separated = separate_overlaps(project, &placed);
     crate::house_rules::lift_text_over_blurs(project);

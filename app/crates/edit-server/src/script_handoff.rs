@@ -447,25 +447,18 @@ fn carry_names(app: &App, script: &str, project: &str) {
     let Ok(dir) = store::script_dir(&data, script) else {
         return;
     };
-    let Some(names) = std::fs::read_to_string(dir.join("names.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|kept| kept.get("names").cloned())
-        .filter(|names| names.as_array().is_some_and(|names| !names.is_empty()))
-    else {
+    let names = crate::names::kept(&dir.join("names.json"));
+    if names.is_empty() || !crate::names::known(app, project).is_empty() {
+        return;
+    }
+    let Some(live) = app.store.get(project) else {
         return;
     };
-    let folder = crate::research::dir(app.store.home(), project);
-    let ours = folder.join("names.json");
-    if ours.exists() || std::fs::create_dir_all(&folder).is_err() {
-        return;
-    }
-    if write_atomic(&ours, json!({"names": names}).to_string().as_bytes()).is_ok() {
-        diag::info(
-            "script",
-            &format!("{project}: the script's case names came along"),
-        );
-    }
+    let said = match crate::names::keep(app, &live.project, &names) {
+        Ok(()) => format!("{project}: the script's case names came along"),
+        Err(error) => format!("{project}: keeping the script's case names: {error}"),
+    };
+    diag::info("script", &said);
 }
 
 /// Makes an Edit project from script `id` and starts its import: the project's id.

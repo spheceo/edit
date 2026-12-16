@@ -722,6 +722,11 @@ pub fn edit_context(found: &Live, args: &Value) -> Value {
                 serde_json::to_value(&project.people).unwrap_or(Value::Null),
             );
         }
+        // Each label: its lines, colour and the transcript voices it covers.
+        fields.insert(
+            "speaker_line_counts".to_owned(),
+            crate::people::summary(project),
+        );
         if !marked.is_empty() {
             fields.insert("markers".to_owned(), json!(marked));
         }

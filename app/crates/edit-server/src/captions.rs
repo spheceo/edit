@@ -11,8 +11,10 @@
 //! again whole. `missing_only` adds the lines that have none and changes nothing else. Footage with subtitles already
 //! in its picture keeps its own (burned_subtitles.rs). `look: "in_video"` is plain white words, no box or name.
 //!
-//! The intro's speaker captions are speaker_captions.rs. Not here yet: the case's names spelled as researched, and
-//! one colour per person across the video's other texts.
+//! A word that spilled into the line of whoever spoke next is put back first (turns.rs), the case's names are spelled
+//! as researched (names.rs), and each person has one colour across the whole video (people.rs).
+//!
+//! The intro's speaker captions are speaker_captions.rs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -278,7 +280,7 @@ pub(crate) async fn spoken_lines(
     to: i64,
 ) -> Result<Vec<Line>, String> {
     let fps = project.fps();
-    let mut lines: Vec<Line> = Vec::new();
+    let mut spoken = Vec::new();
     let mut transcripts: HashMap<String, crate::transcribe::Transcript> = HashMap::new();
     for clip in clips {
         let ClipContent::Audio {
@@ -303,12 +305,51 @@ pub(crate) async fn spoken_lines(
         };
         let visible_from = source_in + ((from.max(clip.start) - clip.start) as f64 / fps) * speed;
         let visible_to = source_in + ((to.min(clip.end()) - clip.start) as f64 / fps) * speed;
-        let heard: Vec<&Word> = transcript
+        let heard: Vec<Word> = transcript
             .words
             .iter()
             .filter(|word| word.start >= visible_from && word.end <= visible_to + 0.05)
+            .cloned()
             .collect();
-        let words: Vec<Word> = heard.iter().map(|word| cap(word)).collect();
+        let turns: Vec<crate::subtitles::TimedWord> = heard
+            .iter()
+            .map(|word| crate::subtitles::TimedWord {
+                text: word.text.clone(),
+                start_ms: word.start * 1000.0,
+                end_ms: cap(word).end * 1000.0,
+                speaker: word.speaker.clone(),
+            })
+            .collect();
+        spoken.push((*clip, media.id.clone(), heard, turns));
+    }
+    // Words that spilled across a change of speaker go back to who said them, every clip's at once.
+    let kept = app.store.cache_dir().join("turns");
+    let mut work = Vec::new();
+    for (_, media, _, turns) in &mut spoken {
+        if let Some(transcript) = transcripts.get(media) {
+            work.push(crate::turns::fix(
+                app,
+                turns,
+                &transcript.speakers,
+                &project.name,
+                &kept,
+            ));
+        }
+    }
+    futures_util::future::join_all(work).await;
+    let mut lines: Vec<Line> = Vec::new();
+    for (clip, media, heard, turns) in spoken {
+        let Some(transcript) = transcripts.get(&media) else {
+            continue;
+        };
+        let words: Vec<Word> = heard
+            .iter()
+            .zip(turns)
+            .map(|(word, turn)| Word {
+                speaker: turn.speaker,
+                ..cap(word)
+            })
+            .collect();
         let mut at = 0;
         for line in lines_of(&clip.id, &words, Room::of(project)) {
             let stretched = |before: usize| {
@@ -728,9 +769,10 @@ pub async fn subtitles(
     let captioned = before_captions - lines.len();
     spread_colours(&mut lines);
     let house = crate::subtitles::house_words(app, &project, from, to, neglect, &[]).await?;
+    let names = crate::names::known(app, &project.id);
     let texts: Vec<String> = lines
         .iter()
-        .map(|line| starred_text(line, &house.found))
+        .map(|line| crate::names::spelled_as_the_case(&starred_text(line, &house.found), &names))
         .collect();
     let timed: Vec<(f64, f64)> = lines
         .iter()
@@ -800,6 +842,7 @@ pub async fn subtitles(
                     })
                     .collect();
                 project.clips.retain(|clip| !old.contains(&clip.id));
+                let preserved = if missing_only { looks(project) } else { Vec::new() };
                 if !missing_only {
                     crate::subtitles::write_mutes(project, &house.mutes);
                 }
@@ -1013,6 +1056,12 @@ pub async fn subtitles(
                     });
                     done.placed += 1;
                 }
+                // One colour per person across the video (their captions and quotes too).
+                done.people = Some(crate::people::one_colour_per_person(project));
+                let now = looks(project);
+                if !preserved.iter().all(|one| now.contains(one)) {
+                    return Err("Subtitle recovery would change an existing person's styling. Existing work was preserved; inspect the speaker labels/roles before adding these lines.".into());
+                }
                 let mut locked = 0;
                 if !missing_only {
                     // Every other text on screen too (captions, callouts, charges), all of the video.
@@ -1057,9 +1106,24 @@ pub async fn subtitles(
         note(&mut summary, "pending_mutes", Some(json!(house.listed)));
         note(&mut summary, "note", Some(json!("Existing subtitles and audio mutes preserved. Run mute_house_words after the final text changes.")));
     }
+    note(&mut summary, "people", done.people.clone());
     done.say(&mut summary);
     burned_subtitles::say(&mut summary, done.left_off, done.covered, &unread);
     Ok(summary)
+}
+
+/// The text clips as they look, whose they are aside.
+fn looks(project: &Project) -> Vec<Clip> {
+    let texts = project
+        .clips
+        .iter()
+        .filter(|clip| matches!(clip.content, ClipContent::Text { .. }));
+    texts
+        .map(|clip| Clip {
+            person: None,
+            ..clip.clone()
+        })
+        .collect()
 }
 
 fn is_subtitle(clip: &Clip) -> bool {

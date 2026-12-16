@@ -684,3 +684,60 @@ async fn the_captions_and_subtitles_say_they_are_not_here_yet() {
     let said = refused(&client, &id, "watch_footage", json!({})).await;
     assert_eq!(said, "there is no footage with sound to watch");
 }
+
+#[tokio::test]
+async fn footage_heard_before_the_cases_names_is_heard_again_with_them_once() {
+    let home = Home::new();
+    let Some((client, id, media, _, world)) = heard_footage(&home).await else {
+        return;
+    };
+    let app = &client.app;
+    let words = || async {
+        let project = app.store.get(&id).unwrap().project;
+        let media = project.media(&media).unwrap().clone();
+        let heard = edit_server::captions_core::transcript_of(app, &media, Some(&project)).await;
+        heard.unwrap().keyterms
+    };
+    let hearings = || {
+        let world = world.lock().unwrap();
+        let mut asked: Vec<String> = world.asked.clone();
+        asked.retain(|one| one.starts_with("POST /v1/transcribe"));
+        asked
+    };
+    let first = hearings().len();
+    // No research: nothing asked, nothing heard again.
+    assert!(words().await.is_empty());
+    assert_eq!(hearings().len(), first);
+    let folder = home.config().home.join("research").join(&id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let article = "Stephanie Lazarus, a former LAPD detective, was convicted of killing Sherri Rasmussen, the wife of her ex-boyfriend John Ruetten, in their Van Nuys condo in 1986.";
+    std::fs::write(
+        folder.join("articles.json"),
+        json!([{"id": "a", "url": "https://x.test/a", "title": "Lazarus convicted", "outlet": "X", "summary": "", "text": article}]).to_string(),
+    )
+    .unwrap();
+    app.asks.stand_in(Arc::new(|question| {
+        if question.label == "Claude opus listing the case's names" {
+            return Ok(
+                json!({"people": ["John Ruetten", "Stephanie Lazarus"], "places": ["Van Nuys"]})
+                    .to_string(),
+            );
+        }
+        Err("not asked here".into())
+    }));
+    let names = [
+        "John Ruetten",
+        "Ruetten",
+        "Stephanie Lazarus",
+        "Lazarus",
+        "Van Nuys",
+    ];
+    assert_eq!(words().await, names);
+    let asked = hearings();
+    assert_eq!(asked.len(), first + 1);
+    assert!(asked[first].contains("keyterm=John"), "{}", asked[first]);
+    assert!(folder.join("names.json").is_file());
+    // Asked again: the names are kept and the transcript has them.
+    assert_eq!(words().await, names);
+    assert_eq!(hearings().len(), first + 1);
+}

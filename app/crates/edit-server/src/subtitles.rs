@@ -17,7 +17,8 @@
 //! or, on a moving camera (`moving`, the stretches given as `interrogation`), where they were followed to
 //! (moving_seats.rs); cutaways and people off camera stay bottom middle.
 //!
-//! Not here yet: words that spilled across a change of speaker sent back by Claude (turns.ts).
+//! A word that spilled into the line of whoever spoke next is put back first (turns.rs), and each person has one colour
+//! across the whole video (people.rs).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -1665,6 +1666,7 @@ pub async fn repack_subtitles(
     let mut spared: Vec<Kept> = Vec::new();
     // The stretches of each file heard (source seconds).
     let mut spans: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut heard = Vec::new();
     for clip in sound {
         let ClipContent::Audio {
             media,
@@ -1695,6 +1697,34 @@ pub async fn repack_subtitles(
             .or_default()
             .push((visible_from, visible_to));
         let words = timed_words(&transcript.words, visible_from, visible_to);
+        heard.push((clip, media, words, (visible_from, visible_to)));
+    }
+    // Words that spilled across a change of speaker go back to who said them, every clip's at once.
+    let kept_turns = app.store.cache_dir().join("turns");
+    let mut work = Vec::new();
+    for (_, media, words, _) in &mut heard {
+        let Some(transcript) = transcripts.get(&media.id) else {
+            continue;
+        };
+        work.push(crate::turns::fix(
+            app,
+            words,
+            &transcript.speakers,
+            &project.name,
+            &kept_turns,
+        ));
+    }
+    futures_util::future::join_all(work).await;
+    for (clip, media, words, (visible_from, visible_to)) in heard {
+        let ClipContent::Audio {
+            source_in, speed, ..
+        } = &clip.content
+        else {
+            continue;
+        };
+        let Some(transcript) = transcripts.get(&media.id) else {
+            continue;
+        };
         let on_timeline = |source_ms: f64| {
             (clip.start as f64 / fps + (source_ms / 1000.0 - source_in) / speed) * 1000.0
         };
@@ -2037,10 +2067,23 @@ pub async fn repack_subtitles(
         }
         // Every other text on screen too (captions, callouts, charges), all of the video.
         done.texts = star_on_screen(project, 0, i64::MAX, neglect, &starred_extra, &spared);
+        // One colour per person, the same rule as add_subtitles'; each person and their lines named by id.
+        crate::people::one_colour_per_person(project);
         let after = subtitle_fixes::snapshots(project, 0, i64::MAX);
         done.changed = subtitle_fixes::changed_lines(&before, &after, true);
         Ok(done)
     })?;
+    // The colours as given (a voice's person's).
+    for voice in voices.values_mut() {
+        let name = voice.name.trim().to_lowercase();
+        let person = live.project.people.iter().find(|person| {
+            let mut names = person.names.iter();
+            names.any(|own| own.trim().to_lowercase() == name)
+        });
+        if let Some(person) = person {
+            voice.color.clone_from(&person.color);
+        }
+    }
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for line in &shown {
         *counts.entry(line.speaker.as_str()).or_default() += 1;
@@ -2095,6 +2138,8 @@ pub(crate) struct Done {
     pub corrected: usize,
     /// The lines whose words it changed.
     pub changed: Option<Value>,
+    /// Everyone heard, each with their one colour.
+    pub people: Option<Value>,
     /// Per voice, its lines in footage whose faces are known: under their face, and bottom middle.
     pub under: HashMap<String, (usize, usize)>,
 }

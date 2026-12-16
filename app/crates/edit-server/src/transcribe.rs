@@ -15,8 +15,10 @@
 //! 422 with names) is asked once without them. What's heard is kept as it comes in (`.heard.json`, `saved`), so a run
 //! cut short never pays for it again; a paid request counts in `paid` from the moment it's sent until it's kept.
 //!
-//! Not here yet: splitting a voice heard on two bodycams (cameras.ts reads each camera's burned-in ID through Claude;
-//! the voices stay as Scribe heard them), and reading a pieced cloud proxy from its original (S5's `analysisInput`).
+//! Then a voice heard on two bodycams (two officers Scribe took for one) is split by the camera's burned-in ID
+//! (cameras.rs), which never fails the transcript.
+//!
+//! Not here yet: reading a pieced cloud proxy from its original (S5's `analysisInput`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1852,6 +1854,7 @@ pub async fn transcribe_file(
     if !keyterms.is_empty() {
         transcript.keyterms = keyterms.to_vec();
     }
+    crate::cameras::split(app, source, &mut transcript).await;
     crate::files::write_atomic(target, transcript.serialize().as_bytes())
         .map_err(|error| AskError::Unwritable(error.to_string()))?;
     forget_heard(target);

@@ -4,8 +4,7 @@
 //! (`read_transcript`), where phrases are said across all of a project's footage (`find_in_footage`), and what's
 //! heard over a stretch of a file from its loudness and transcript (`listen`).
 //!
-//! Not here yet: the uploader's own text on screen marked on a `find_in_footage` hit (onscreen.ts's screen text),
-//! and a case's names asked of the model when its sources change (names.ts: the names kept for it are used).
+//! Not here yet: the uploader's own text on screen marked on a `find_in_footage` hit (onscreen.ts's screen text).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,29 +36,6 @@ fn media_arg<'a>(project: &'a Project, call: &ToolCall) -> Result<&'a Media, Str
         return Err("media_id is required".to_owned());
     };
     project.media(id).ok_or_else(|| format!("no media {id}"))
-}
-
-/// The case's names kept for `project` (names.ts `known`): Scribe listens for them.
-pub fn case_names(app: &App, project: &str) -> Vec<String> {
-    let path = app
-        .store
-        .home()
-        .join("research")
-        .join(project)
-        .join("names.json");
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| {
-            value.get("names").and_then(Value::as_array).map(|names| {
-                names
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-        })
-        .unwrap_or_default()
 }
 
 /// The agent asking to transcribe has Scribe hear the file: what's asked (`start`–`end`, else all of it) is heard
@@ -121,7 +97,7 @@ pub async fn transcribe(call: ToolCall) -> Answer {
         )));
     }
     let rough = kept.rough.clone().unwrap_or_else(|| kept.model.clone());
-    let names = case_names(&call.app, &call.project);
+    let names = crate::names::case_names(&call.app, &project).await;
     if !hearing::refine(&call.app, &media.path, &[asked], &names, again).await? {
         return Ok(text(format!(
             "transcript for {}: \"ready\", nothing of {place} left for Scribe to hear",

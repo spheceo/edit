@@ -1195,6 +1195,8 @@ pub async fn caption_speakers(
                 .collect();
             project.clips.retain(|clip| !doubled.contains(&clip.id));
             crate::subtitles::star_on_screen(project, from, to, false, &starred_extra, &house.kept);
+            // The same colour as their subtitles and quotes.
+            crate::people::one_colour_per_person(project);
             crate::house_rules::lift_text_over_blurs(project);
             Ok((placed, under_faces, doubled.len()))
         })?;

@@ -638,6 +638,8 @@ async fn one_line_relabelled_on_its_own_keeps_its_label_and_a_run_from_mid_line_
                 let label = style.label.as_mut().unwrap();
                 label.text = "Female Sergeant:".into();
                 label.color = edit_core::Rgba([1.0, 0.4, 0.8, 1.0]);
+                // Someone else's now: a person's own lines are always in their colour.
+                clip.person = None;
             }
         }
     });
@@ -680,6 +682,9 @@ fn interview() -> Transcript {
         &[OFFICER, ("speaker_1", "Perez", "suspect", "#e57e00")],
     )
 }
+
+/// The question that comes before the faces', answered here with nothing to move.
+const SPILLED: &str = "Claude opus putting spilled words back";
 
 impl Edit {
     /// Real footage in place of the empty file.
@@ -735,6 +740,9 @@ async fn an_interrogations_lines_sit_under_their_speakers_faces_and_the_seats_ar
         .app
         .asks
         .stand_in(std::sync::Arc::new(|question| {
+            if question.label == SPILLED {
+                return Ok(json!({"cuts": []}).to_string());
+            }
             assert_eq!(question.label, "Claude opus placing the speakers");
             // Contact sheets of the stretch, then the still.
             assert!(question.images.len() >= 3);
@@ -758,7 +766,11 @@ async fn an_interrogations_lines_sit_under_their_speakers_faces_and_the_seats_ar
     );
     // Known from then on.
     edit.run("repack_subtitles", json!({"overlap": true})).await;
-    assert_eq!(edit.client.app.asks.asked().len(), 1);
+    let asked = edit.client.app.asks.asked();
+    assert_eq!(
+        asked.iter().filter(|asked| asked.label != SPILLED).count(),
+        1
+    );
     // With faces off, bottom middle.
     edit.run("repack_subtitles", json!({"overlap": true, "faces": false}))
         .await;
@@ -792,6 +804,9 @@ async fn a_stretch_questioned_on_a_moving_camera_goes_under_the_face_and_the_res
         .app
         .asks
         .stand_in(std::sync::Arc::new(|question| {
+            if question.label == SPILLED {
+                return Ok(json!({"cuts": []}).to_string());
+            }
             assert_eq!(question.label, "Claude opus following the speakers");
             let people = json!([{"name": "Perez", "face": [190, 690, 410, 810]}]);
             let stills: Vec<Value> = (0..question.images.len())
@@ -853,4 +868,220 @@ async fn place_subtitles_moves_a_subtitled_videos_lines_off_faces_and_locks_an_e
     let said = edit.ok("place_subtitles", json!({})).await;
     assert!(said.contains("moved_back_to_bottom_middle"), "{said}");
     assert!(edit.places().iter().all(|(_, _, x, _)| *x == 0.0));
+}
+
+/// Words a quarter second each from `from`, said by `voice`.
+fn run_on(text: &str, from: f64, voice: &str) -> Vec<Word> {
+    text.split(' ')
+        .enumerate()
+        .map(|(index, text)| {
+            let start = from + index as f64 * 0.2;
+            Word {
+                speaker: Some(voice.to_owned()),
+                ..Word::new(text, start, start + 0.18)
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_word_that_spilled_across_speakers_is_put_back_and_asked_about_once() {
+    let mut said = run_on(
+        "That's the voice of the sergeant when investigators questioned",
+        0.1,
+        "reporter",
+    );
+    said.extend(run_on("him.", 1.95, "sergeant"));
+    said.extend(run_on("I'm yelling the whole time.", 2.6, "sergeant"));
+    let edit = footage(transcript(
+        said,
+        &[
+            ("reporter", "Narrator", "narrator", "#ffffff"),
+            ("sergeant", "Sergeant", "leader", "#3b82f6"),
+        ],
+    ))
+    .await;
+    edit.client.app.asks.stand_in(std::sync::Arc::new(|question| {
+        if question.label != "Claude opus putting spilled words back" {
+            return Err("not asked here".into());
+        }
+        assert!(question.prompt.contains("0 [0:00] Narrator: That's the voice"), "{}", question.prompt);
+        Ok(json!({"cuts": [{"line": 0, "first": "That's the voice of the sergeant when investigators questioned him.", "second": "I'm yelling the whole time."}]}).to_string())
+    }));
+    let named = |edit: &Edit| {
+        let project = edit.project();
+        let mut out: Vec<(i64, String)> = project
+            .clips
+            .iter()
+            .filter_map(|clip| match &clip.content {
+                ClipContent::Text { text, .. } => Some((
+                    clip.start,
+                    format!("{}: {text}", clip.name.as_deref().unwrap_or_default()),
+                )),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out.into_iter().map(|(_, text)| text).collect::<Vec<_>>()
+    };
+    // A subtitled video leaves the narrator out; "him." isn't the sergeant's.
+    edit.ok("repack_subtitles", json!({"faces": false})).await;
+    assert_eq!(
+        named(&edit),
+        ["Subtitle · Sergeant: I'm yelling the whole time."]
+    );
+    edit.ok("add_subtitles", json!({})).await;
+    assert_eq!(
+        named(&edit),
+        ["Subtitle · Sergeant: I'm yelling the whole time."]
+    );
+    // A full edit (a voice-over of its own) shows the narrator's, with the word that's theirs.
+    edit.client
+        .app
+        .store
+        .update(&edit.id, "test", |project| {
+            if let Some(sound) = project.clips.iter_mut().find(|clip| clip.id == "a") {
+                sound.name = Some("Voice-over".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+    edit.ok("add_subtitles", json!({})).await;
+    let shown = named(&edit);
+    assert!(
+        shown.contains(&"Subtitle · Narrator: questioned him.".to_owned()),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&"Subtitle · Sergeant: I'm yelling the whole time.".to_owned()),
+        "{shown:?}"
+    );
+    let asked = edit.client.app.asks.asked();
+    let spills = asked
+        .iter()
+        .filter(|question| question.label.contains("spilled"));
+    assert_eq!(spills.count(), 1, "the answer is kept");
+}
+
+#[tokio::test]
+async fn one_colour_per_person_and_a_relabel_never_merges_two_people_unasked() {
+    let mut said = words(&[SAID[0], SAID[2]], "speaker_0");
+    said.extend(words(&[SAID[1]], "speaker_1"));
+    said.extend(words(&[SAID[3]], "speaker_2"));
+    said.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let edit = footage(transcript(
+        said,
+        &[
+            ("speaker_0", "Perez (Suspect)", "suspect", "#ffff00"),
+            ("speaker_1", "Hale (Officer)", "officer", "#00e5c7"),
+            ("speaker_2", "Voss (Officer)", "officer", "#00e5c7"),
+        ],
+    ))
+    .await;
+    let summary = edit.run("add_subtitles", json!({})).await;
+    let people = summary["people"].as_array().unwrap();
+    assert_eq!(people.len(), 3, "{summary}");
+    let colours = |edit: &Edit| {
+        let project = edit.project();
+        let cast = project.people.iter();
+        cast.map(|one| (one.label.clone(), one.color.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let cast = colours(&edit);
+    assert_eq!(cast["Perez:"], "#ffff00");
+    assert_ne!(
+        cast["Hale:"], cast["Voss:"],
+        "two officers talking together are told apart"
+    );
+    let context = edit.run("get_edit_context", json!({})).await;
+    assert_eq!(
+        context["speaker_line_counts"]["Perez:"],
+        "2 lines #ffff00 (from Perez (Suspect))"
+    );
+    // One officer's label on the other's lines: refused, unless they're said to be one.
+    let relabel = |merge: bool| json!({"label": "Voss:", "patch": {"style": {"label": {"text": "Hale:"}}}, "merge": merge});
+    let (failed, said) = edit.tool("update_clips", relabel(false)).await;
+    assert!(
+        failed && said.contains("relabel would merge Voss: into Hale:; nothing changed."),
+        "{said}"
+    );
+    let said = edit.ok("update_clips", relabel(true)).await;
+    assert!(
+        said.contains("people (each in their role's colour everywhere; two share one only when their lines are never within 2 minutes of each other"),
+        "{said}"
+    );
+    assert_eq!(colours(&edit).len(), 2);
+    // A role given recolours all of theirs; a colour by hand goes back to the role's.
+    edit.ok(
+        "update_clips",
+        json!({"person": "Perez", "role": "witness"}),
+    )
+    .await;
+    assert_eq!(colours(&edit)["Perez:"], "#e57e00");
+    let said = edit
+        .ok(
+            "update_clips",
+            json!({"person": "Perez", "patch": {"style": {"label": {"color": [1, 1, 1, 1]}}}}),
+        )
+        .await;
+    assert!(
+        said.contains("A colour set by hand that isn't the person's role's goes back to it"),
+        "{said}"
+    );
+    assert_eq!(colours(&edit)["Perez:"], "#e57e00");
+    // A quote an edit plan lays takes its person's colour.
+    let revision = edit.client.app.store.get(&edit.id).unwrap().rev;
+    let track = edit.project().tracks[0].id.clone();
+    edit.ok(
+        "apply_edit_plan",
+        json!({"base_rev": revision, "operations": [{"op": "add", "clip": {"type": "text", "track": track, "start": 1200, "duration": 60, "name": "Quote · Perez", "text": "I did not", "style": {"size": 60, "weight": 700, "color": [1, 1, 1, 1]}}}]}),
+    )
+    .await;
+    let project = edit.project();
+    let quote = project
+        .clips
+        .iter()
+        .find(|clip| clip.name.as_deref() == Some("Quote · Perez"));
+    let Some(ClipContent::Text { style, .. }) = quote.map(|clip| &clip.content) else {
+        panic!("no quote");
+    };
+    assert_eq!(edit_server::captions_core::hex_of(style.color), "#e57e00");
+}
+
+#[tokio::test]
+async fn a_files_bodycams_are_read_off_its_keyframes_every_sheet_in_its_place() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let edit = footage(transcript(Vec::new(), &[])).await;
+    let long = edit.path.with_file_name("two-sheets.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=160x120:rate=2:duration=700")
+        .args(["-c:v", "libx264", "-g", "8", "-preset", "ultrafast"])
+        .arg(&long)
+        .status();
+    assert!(made.unwrap().success());
+    edit.client
+        .app
+        .asks
+        .stand_in(std::sync::Arc::new(|question| {
+            assert_eq!(question.label, "Claude opus reading the bodycams' IDs");
+            assert_eq!(question.images.len(), 1);
+            // The first sheet shows one camera, the second another.
+            let whole = question.prompt.contains("has 120 tiles");
+            let (count, id) = if whole {
+                (120, "D01A45518")
+            } else {
+                (21, "D01A2379M")
+            };
+            let tiles: Vec<Value> = (0..count).map(|n| json!({"n": n, "id": id})).collect();
+            Ok(json!({ "tiles": tiles }).to_string())
+        }));
+    let reading = edit_server::cameras::read(&edit.client.app, &long.to_string_lossy()).await;
+    let reading = reading.unwrap();
+    assert_eq!((reading.step, reading.ids.len()), (5.0, 141));
+    assert_eq!(reading.ids[119], "D01A45518");
+    assert_eq!(reading.ids[120], "D01A2379M");
+    assert_eq!(reading.ids[140], "D01A2379M");
 }

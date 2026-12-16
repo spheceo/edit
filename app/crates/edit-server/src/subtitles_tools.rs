@@ -18,6 +18,7 @@ use axum::Router;
 use edit_core::{ClipContent, Project, Segment, SegmentKind};
 use serde_json::{json, Value};
 
+use crate::burned_subtitles::BurnedIn;
 use crate::http::body::{bad_shape, kind_of, Body};
 use crate::http::error::{bad, ApiResult};
 use crate::mcp::registry::{text, Answer, ToolCall};
@@ -38,18 +39,6 @@ fn span(call: &ToolCall, fps: f64, from: i64, to: i64) -> (i64, i64) {
         call.number("start").map_or(from, |at| frame_of(at, fps)),
         call.number("end").map_or(to, |at| frame_of(at, fps)),
     )
-}
-
-/// `burned_in`: "leave_off" (the default) or "cover".
-fn burned_in(call: &ToolCall) -> Result<(), String> {
-    match call.arg("burned_in") {
-        None => Ok(()),
-        Some(given) if given == "leave_off" || given == "cover" => Ok(()),
-        Some(_) => Err(
-            "burned_in is \"leave_off\" or \"cover\" (prefer clean_footage to remove burned-in subtitles)"
-                .into(),
-        ),
-    }
 }
 
 /// `hold_ms` when it's a number from 0 to 3000, else the default.
@@ -96,7 +85,7 @@ pub async fn repack_subtitles(call: ToolCall) -> Answer {
     let project = live(&call.app, &call.project)?.project;
     let fps = project.fps();
     let (from, to) = span(&call, fps, 0, project.duration());
-    burned_in(&call)?;
+    let burned_in = BurnedIn::of(call.arg("burned_in"))?;
     let overlap = call.flag("overlap") == Some(true);
     let options = Options {
         from,
@@ -105,6 +94,7 @@ pub async fn repack_subtitles(call: ToolCall) -> Answer {
         hold_ms: hold_ms(call.number("hold_ms")),
         overlap,
         faces: call.flag("faces").unwrap_or(overlap),
+        burned_in,
     };
     questioning(call.arg("interrogation"), fps, from, to)?;
     let summary = subtitles::repack_subtitles(&call.app, &call.project, options).await?;
@@ -323,6 +313,7 @@ async fn repack_route(
         hold_ms: hold_ms(hold),
         overlap,
         faces: overlap,
+        burned_in: BurnedIn::LeaveOff,
     };
     let summary = subtitles::repack_subtitles(&app, &id, options)
         .await

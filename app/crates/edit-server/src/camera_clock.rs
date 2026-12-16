@@ -117,7 +117,7 @@ pub fn stand_in(reads: Option<Arc<dyn Reads>>) {
     KNOWN.lock().clear();
 }
 
-fn reads() -> Arc<dyn Reads> {
+pub(crate) fn reads() -> Arc<dyn Reads> {
     Arc::clone(&READS.read())
 }
 

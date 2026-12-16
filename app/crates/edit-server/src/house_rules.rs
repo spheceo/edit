@@ -33,13 +33,14 @@ use serde_json::Value;
 /// Who saves as the agent (store.ts `AGENT_ORIGIN`).
 pub const AGENT_ORIGIN: &str = "agent";
 
-/// Why the agent's save may not stand (a name kept for the cleaned strips),
+/// Why the agent's save may not stand (a name kept for the cleaned strips, a subtitle of ours over the footage's own),
 /// for saves made as the agent; read before the rules lay their own.
 pub fn reserved_refusal(before: Option<&Project>, after: &Project, origin: &str) -> Option<String> {
     if origin != AGENT_ORIGIN {
         return None;
     }
     reserved_name_refusal(before, after)
+        .or_else(|| crate::burned_subtitles::refusal(before?, after))
 }
 
 /// Every rule, in store.ts's order, on `after` (in place). `cache`: the
@@ -93,7 +94,7 @@ fn new_track(id: String) -> Track {
     }
 }
 
-fn hidden(project: &Project, track: &str) -> bool {
+pub(crate) fn hidden(project: &Project, track: &str) -> bool {
     project.track(track).is_some_and(|track| track.hidden)
 }
 
@@ -454,7 +455,7 @@ pub fn is_pointer(clip: &Clip) -> bool {
 }
 
 /// A picture clip's framing (x, y, scale) at a frame of it, its keyframes applied.
-fn framing_at(clip: &Clip, transform: &Transform, frame: f32) -> (f64, f64, f64) {
+pub(crate) fn framing_at(clip: &Clip, transform: &Transform, frame: f32) -> (f64, f64, f64) {
     let at = |param: &str, base: f32| {
         clip.keyframes
             .get(param)
@@ -872,7 +873,7 @@ pub const WATERMARK_NAME: &str = "Watermark removed";
 /// The old removal's tracked blurs over their text.
 pub const TRACKED: &str = "Text blur";
 /// burned_subtitles.ts's covers.
-const COVER: &str = "Burned-in cover";
+pub(crate) const COVER: &str = "Burned-in cover";
 /// A still blur over their band that stood in while removal ran.
 const STAND_IN: &str = "Burned-in cover · until removed";
 
@@ -935,7 +936,7 @@ fn trimmed(keys: &[Keyframe], cut: i64, length: i64) -> Vec<Keyframe> {
 }
 
 /// Frames [a, b) less `holes`.
-fn minus(spans: &[(i64, i64)], holes: &[(i64, i64)]) -> Vec<(i64, i64)> {
+pub(crate) fn minus(spans: &[(i64, i64)], holes: &[(i64, i64)]) -> Vec<(i64, i64)> {
     let mut out = spans.to_vec();
     for &(a, b) in holes {
         out = out
@@ -1350,6 +1351,30 @@ fn tracked_frames(project: &Project) -> HashMap<String, Vec<(i64, i64)>> {
     out
 }
 
+/// Adds the frames `strips` take their text out of, by the clip they cover.
+fn add_stripped(frames: &mut HashMap<String, Vec<(i64, i64)>>, strips: &[Clip]) {
+    let prefix = text_prefix();
+    for one in strips {
+        if let Some(parent) = one
+            .parent
+            .as_ref()
+            .filter(|_| name_of(one).starts_with(&prefix))
+        {
+            frames
+                .entry(parent.clone())
+                .or_default()
+                .push((one.start, one.end()));
+        }
+    }
+}
+
+/// The frames of each footage clip whose burned-in text is taken out (strips) or blurred (tracked), by clip id.
+pub(crate) fn stripped_frames(project: &Project) -> HashMap<String, Vec<(i64, i64)>> {
+    let mut out = tracked_frames(project);
+    add_stripped(&mut out, &wanted(project));
+    out
+}
+
 /// Blurs over the band (burned_subtitles' covers) cut where a strip now covers their clip.
 fn trim_covers(project: &mut Project, stripped: &HashMap<String, Vec<(i64, i64)>>) {
     if stripped.is_empty() {
@@ -1538,18 +1563,7 @@ pub fn enforce_clean_strips(project: &mut Project) {
         }
     }
     // Only their text's strips (and tracked blurs) end the blur over their subtitles.
-    let prefix = text_prefix();
-    for one in &want {
-        if !name_of(one).starts_with(&prefix) {
-            continue;
-        }
-        if let Some(parent) = &one.parent {
-            tracked
-                .entry(parent.clone())
-                .or_default()
-                .push((one.start, one.end()));
-        }
-    }
+    add_stripped(&mut tracked, &want);
     if !tracked.is_empty() {
         trim_covers(project, &tracked);
     }

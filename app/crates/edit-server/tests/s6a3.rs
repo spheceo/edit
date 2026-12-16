@@ -418,7 +418,7 @@ async fn footage_is_subtitled_and_its_house_words_muted_and_starred() {
     )
     .await;
     assert!(
-        said.contains("burned_in is \"leave_off\" or \"cover\""),
+        said.contains("burned_in is \"leave_off\"") && said.contains("\"cover\""),
         "{said}"
     );
     let said = refused(

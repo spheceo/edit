@@ -6,11 +6,13 @@
 //! when it could have been said, crammed lines get time to be read, lines start on a cut just before them and leave
 //! no hairline gaps, and crosstalk gets room. The house words (and the channel's) are muted in the footage's sound
 //! and starred out on screen. A re-run replaces the subtitles in its span, keeping who's who (a relabel and its
-//! colour) and any subtitle moved, resized or keyframed by hand; a subtitle across either edge is made again whole.
+//! colour, a line relabelled on its own) and any subtitle moved, resized, restyled or keyframed by hand, with the
+//! person's own fixes (subtitle_fixes.rs: lines deleted, held longer, reworded); a subtitle across either edge is made
+//! again whole. `missing_only` adds the lines that have none and changes nothing else. Footage with subtitles already
+//! in its picture keeps its own (burned_subtitles.rs). `look: "in_video"` is plain white words, no box or name.
 //!
-//! The intro's speaker captions are speaker_captions.rs. Not here yet: the person's own fixes kept across a
-//! re-run (deleted lines, longer holds, corrected words), the case's names spelled as researched, the in-video look,
-//! and one colour per person across the video's other texts.
+//! The intro's speaker captions are speaker_captions.rs. Not here yet: the case's names spelled as researched, and
+//! one colour per person across the video's other texts.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -21,8 +23,11 @@ use edit_core::{
 };
 use serde_json::{json, Value};
 
+use crate::burned_subtitles::{self, BurnedIn};
 use crate::captions_core::{hex, subtitle_name};
 use crate::mcp::registry::{text, Answer, ToolCall};
+use crate::subtitle_fixes::{self, HandFixes};
+use crate::subtitles::{note, some_of, Done};
 use crate::transcribe::Word;
 use crate::{diag, App};
 
@@ -59,6 +64,8 @@ pub(crate) struct Line {
     pub color: Option<String>,
     /// Their role (officer, narrator, dispatch…; "other" when unknown).
     pub role: String,
+    /// The word before it was stretched over the silence, so its own times are doubtful (`subtitles::uncram`).
+    pub doubtful: bool,
 }
 
 impl Line {
@@ -94,9 +101,42 @@ pub(crate) fn throwaway(line: &Line) -> bool {
     })
 }
 
+/// The longest a line gets: nine words, or on a vertical video three and 16 characters.
+#[derive(Clone, Copy)]
+struct Room {
+    words: usize,
+    chars: usize,
+}
+
+impl Room {
+    fn of(project: &Project) -> Self {
+        if project.settings.height > project.settings.width {
+            Self {
+                words: 3,
+                chars: 16,
+            }
+        } else {
+            Self {
+                words: 9,
+                chars: usize::MAX,
+            }
+        }
+    }
+
+    fn holds(self, line: &[Word], word: &Word) -> bool {
+        let chars: usize = line
+            .iter()
+            .chain([word])
+            .map(|one| one.text.trim().chars().count() + 1)
+            .sum();
+        chars - 1 <= self.chars
+    }
+}
+
 /// A clip's words as lines: split at a pause, a change of voice, the end of a sentence (once a line has a few
-/// words), or nine words.
-fn lines_of(clip: &str, words: &[Word]) -> Vec<Line> {
+/// words), or when there's no more room. A one-word line said straight after its speaker's line before it joins it: on
+/// its own, squeezed by the next speaker's, it would be left out.
+fn lines_of(clip: &str, words: &[Word], room: Room) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     for word in words {
         let split = lines.last().is_none_or(|line| {
@@ -105,7 +145,8 @@ fn lines_of(clip: &str, words: &[Word]) -> Vec<Line> {
             };
             word.start - last.end >= 0.45
                 || word.speaker != line.voice
-                || line.words.len() >= 9
+                || line.words.len() >= room.words
+                || !room.holds(&line.words, word)
                 || (line.words.len() >= 4 && last.text.trim_end().ends_with(['.', '?', '!']))
         });
         match lines.last_mut() {
@@ -117,10 +158,27 @@ fn lines_of(clip: &str, words: &[Word]) -> Vec<Line> {
                 name: None,
                 color: None,
                 role: "other".into(),
+                doubtful: false,
             }),
         }
     }
-    lines
+    let mut out: Vec<Line> = Vec::new();
+    for line in lines {
+        let joins = out.last().is_some_and(|before| {
+            let (Some(last), [only]) = (before.words.last(), line.words.as_slice()) else {
+                return false;
+            };
+            before.voice == line.voice
+                && before.words.len() <= room.words
+                && only.start - last.end < 0.75
+                && room.holds(&before.words, only)
+        });
+        match out.last_mut() {
+            Some(before) if joins => before.words.extend(line.words),
+            _ => out.push(line),
+        }
+    }
+    out
 }
 
 /// A line with its speaker's name, colour and role from the transcript.
@@ -245,17 +303,24 @@ pub(crate) async fn spoken_lines(
         };
         let visible_from = source_in + ((from.max(clip.start) - clip.start) as f64 / fps) * speed;
         let visible_to = source_in + ((to.min(clip.end()) - clip.start) as f64 / fps) * speed;
-        let words: Vec<Word> = transcript
+        let heard: Vec<&Word> = transcript
             .words
             .iter()
             .filter(|word| word.start >= visible_from && word.end <= visible_to + 0.05)
-            .map(cap)
             .collect();
-        lines.extend(
-            lines_of(&clip.id, &words)
-                .into_iter()
-                .map(|line| named(line, transcript)),
-        );
+        let words: Vec<Word> = heard.iter().map(|word| cap(word)).collect();
+        let mut at = 0;
+        for line in lines_of(&clip.id, &words, Room::of(project)) {
+            let stretched = |before: usize| {
+                heard.get(before).map(|word| word.end) > words.get(before).map(|word| word.end)
+            };
+            let doubtful = at > 0 && stretched(at - 1);
+            at += line.words.len();
+            lines.push(Line {
+                doubtful,
+                ..named(line, transcript)
+            });
+        }
     }
     Ok(lines)
 }
@@ -295,8 +360,71 @@ fn spread_colours(lines: &mut [Line]) {
     }
 }
 
-/// The intro's speaker-caption look at this project's size (captions.ts `captionStyle`).
-pub fn caption_style(width: u32, height: u32) -> TextStyle {
+/// A project's look for its subtitles and intro captions (`Project::subtitle_look`): white Gabarito, no box or label.
+pub const IN_VIDEO: &str = "in_video";
+
+/// The in-video look at this project's size, white: Gabarito Bold (56 at 1080p), no box, label or glow, a thin dark
+/// edge and a dense soft shadow falling down, as wide as 80% of the frame. The intro's captions take each speaker's
+/// colour; the subtitles after it stay white.
+fn in_video_style(width: u32, height: u32) -> TextStyle {
+    let k = height as f32 / 1080.0;
+    TextStyle {
+        font: "Gabarito".into(),
+        weight: 700,
+        size: (56.0 * k).round(),
+        color: Rgba::WHITE,
+        tracking: 0.0,
+        line_height: 1.15,
+        glow: Glow {
+            enabled: false,
+            color: None,
+            radius: 0.0,
+            strength: 0.0,
+        },
+        max_width: Some((width as f32 * 0.8).round()),
+        background: None,
+        shadow: Some(TextShadow {
+            color: Rgba::BLACK,
+            opacity: 0.85,
+            distance: 5.0 * k,
+            angle: 180.0,
+            size: 2.0 * k,
+            blur: 9.0 * k,
+        }),
+        label: None,
+        leader: None,
+        align: TextAlign::Center,
+        uppercase: false,
+    }
+}
+
+/// Keeps the look a tool's `look` asks for on the project, when given: what its later subtitle and caption runs
+/// follow.
+pub(crate) fn keep_look(call: &ToolCall) -> Result<(), String> {
+    let Some(given) = call.arg("look") else {
+        return Ok(());
+    };
+    let look = match given.as_str() {
+        Some("house") => None,
+        Some(IN_VIDEO) => Some(IN_VIDEO.to_owned()),
+        _ => return Err(format!("look is \"house\" (words in a box, the speaker's label above) or \"{IN_VIDEO}\" (white Gabarito, no box or label; the intro's captions in each speaker's colour), as the channel's teaching says")),
+    };
+    let now = crate::mcp::tools::common::live(&call.app, &call.project)?.project;
+    if now.subtitle_look != look {
+        crate::mcp::tools::common::save(call, |project| {
+            project.subtitle_look = look;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The intro's speaker-caption look at this project's size (captions.ts `captionStyle`), the project's own (`look`)
+/// when it has one.
+pub fn caption_style(width: u32, height: u32, look: Option<&str>) -> TextStyle {
+    if look == Some(IN_VIDEO) {
+        return in_video_style(width, height);
+    }
     let k = height as f32 / 1080.0;
     TextStyle {
         font: "Montserrat".into(),
@@ -339,9 +467,12 @@ pub fn caption_style(width: u32, height: u32) -> TextStyle {
 
 /// The subtitle look after the intro at this project's size: white words in a pure black box, no glow, as wide as
 /// 80% of the frame; the speaker's name rides above in their colour (set per line).
-pub fn subtitle_style(width: u32, height: u32) -> TextStyle {
+pub fn subtitle_style(width: u32, height: u32, look: Option<&str>) -> TextStyle {
+    let style = caption_style(width, height, look);
+    if look == Some(IN_VIDEO) {
+        return style;
+    }
     let k = height as f32 / 1080.0;
-    let style = caption_style(width, height);
     let pad = style.background.map_or(0.0, |background| background.pad_x);
     TextStyle {
         size: (48.0 * k).round(),
@@ -361,19 +492,19 @@ pub fn subtitle_style(width: u32, height: u32) -> TextStyle {
     }
 }
 
-/// A subtitle moved, resized or keyframed by hand: what a re-run keeps for the new subtitles over the same moment.
+/// A subtitle moved, resized, restyled or keyframed by hand: what a re-run keeps for the new subtitles over the same
+/// moment.
 #[derive(Clone, Debug, PartialEq)]
 struct Adjusted {
     start: i64,
     end: i64,
     transform: Transform,
-    max_width: Option<f32>,
-    size: f32,
+    style: TextStyle,
     keyframes: BTreeMap<String, Vec<Keyframe>>,
 }
 
-/// `clip`'s hand adjustments, when it's a subtitle whose transform, width or size isn't what add_subtitles gives, or
-/// that has keyframes.
+/// `clip`'s hand adjustments, when it's a subtitle whose transform, width, size or look (a font asked for, a box)
+/// isn't what add_subtitles gives, or that has keyframes.
 fn adjusted(clip: &Clip, style: &TextStyle, transform: &Transform) -> Option<Adjusted> {
     let ClipContent::Text {
         style: own,
@@ -390,13 +521,13 @@ fn adjusted(clip: &Clip, style: &TextStyle, transform: &Transform) -> Option<Adj
     let changed = moved
         || own.max_width != style.max_width
         || own.size != style.size
+        || crate::subtitles::with_look(style.clone(), own) != *style
         || !clip.keyframes.is_empty();
     changed.then(|| Adjusted {
         start: clip.start,
         end: clip.end(),
         transform: *placed,
-        max_width: own.max_width,
-        size: own.size,
+        style: own.clone(),
         keyframes: clip.keyframes.clone(),
     })
 }
@@ -412,7 +543,7 @@ fn carried(old: &[Adjusted], start: i64, end: i64) -> Option<&Adjusted> {
 
 /// Each line's words on the timeline (ms, in order of the lines), lines crammed faster than anyone talks given time
 /// to be read from the gap before them (`subtitles::uncram`).
-fn uncrammed(spans: &[(f64, f64)], texts: &[String]) -> Vec<(f64, f64)> {
+fn uncrammed(spans: &[(f64, f64)], texts: &[String], doubtful: &[bool]) -> Vec<(f64, f64)> {
     let mut timed: Vec<crate::subtitles::Line> = spans
         .iter()
         .zip(texts)
@@ -423,6 +554,8 @@ fn uncrammed(spans: &[(f64, f64)], texts: &[String]) -> Vec<(f64, f64)> {
                 end_ms,
                 text: text.clone(),
                 speaker: index.to_string(),
+                said: None,
+                doubtful: doubtful.get(index) == Some(&true),
             },
         )
         .collect();
@@ -496,21 +629,19 @@ fn relabels(project: &Project) -> HashMap<String, (String, Rgba)> {
         .collect()
 }
 
-/// A full edit (a narrated script, or a voice-over on the timeline): its footage's narrator is subtitled.
-fn full_edit(project: &Project) -> bool {
-    project.script.as_ref().is_some_and(|script| {
-        script
-            .blocks
-            .iter()
-            .any(|block| matches!(block, edit_core::ScriptBlock::Narration { .. }))
-    }) || project
-        .clips
-        .iter()
-        .any(|clip| clip.name.as_deref() == Some("Voice-over"))
+/// A line slotted on the timeline (frames).
+struct Slot<'a> {
+    line: &'a Line,
+    /// The file it's said in (its sound's own, uncleaned).
+    media: String,
+    /// Where its footage starts.
+    clip_start: i64,
+    start: i64,
+    end: i64,
+    /// Where it would end on its own.
+    natural: i64,
+    text: String,
 }
-
-/// A line slotted on the timeline: its index, start, end, and where it would end on its own (frames).
-type Slot = (usize, i64, i64, i64);
 
 /// Plain subtitles for everything said in the footage between `from` and `to` (timeline frames). `missing_only`:
 /// only lines no subtitle shows yet, every subtitle there kept as it is.
@@ -521,8 +652,10 @@ pub async fn subtitles(
     to: i64,
     neglect: bool,
     missing_only: bool,
+    burned_in: BurnedIn,
 ) -> Result<Value, String> {
     let project = app.store.get(project_id).ok_or("no such project")?.project;
+    let run = crate::subtitles::begin_run(project_id);
     let fps = project.fps();
     let (mut from, mut to) = (from, to);
     // A subtitle across either edge of the span is made again whole.
@@ -549,7 +682,7 @@ pub async fn subtitles(
     let said = lines.len();
     lines.retain(|line| !throwaway(line));
     let before = lines.len();
-    let edited = full_edit(&project);
+    let edited = crate::subtitles::full_edit(&project);
     lines.retain(|line| {
         !crate::subtitles::hidden_role(&line.role) || (edited && line.role == "narrator")
     });
@@ -607,46 +740,72 @@ pub async fn subtitles(
             (at(line.start()), at(line.end()))
         })
         .collect();
-    let spans: Vec<(f64, f64)> = uncrammed(&timed, &texts)
+    let doubtful: Vec<bool> = lines.iter().map(|line| line.doubtful).collect();
+    let spans: Vec<(f64, f64)> = uncrammed(&timed, &texts, &doubtful)
         .into_iter()
         .map(|(start, end)| (start / 1000.0 * fps, end / 1000.0 * fps))
         .collect();
     let (width, height) = (project.settings.width, project.settings.height);
-    let style = subtitle_style(width, height);
+    let look = project.subtitle_look.as_deref();
+    let in_video = look == Some(IN_VIDEO);
+    let style = subtitle_style(width, height, look);
     let transform = Transform {
         x: 0.0,
         y: crate::captions_core::subtitle_row((width as f32, height as f32)).round(),
         ..Transform::default()
     };
     let starred_extra = crate::subtitles::starred_words(&project);
-    let (live, (placed, kept, starred)) =
+    // Footage with its own subtitles burned in is read first (a minute at most): ours stay off theirs.
+    let unread = burned_subtitles::prepare(app, &project, from, to, burned_subtitles::WAIT).await;
+    if !crate::subtitles::latest_run(project_id, run) {
+        return Ok(crate::subtitles::superseded());
+    }
+    let (live, (done, kept, locked)) =
         app.store
             .update(project_id, crate::mcp::ORIGIN, |project| {
+                let mut done = Done::default();
+                let before = subtitle_fixes::snapshots(project, 0, i64::MAX);
+                let fixes = HandFixes::of(&app.store.changes, project_id, project);
                 let relabelled = relabels(project);
                 let old: HashSet<String> = project
                     .clips
                     .iter()
                     .filter(|clip| {
-                        clip.name
-                            .as_deref()
-                            .is_some_and(|name| name.starts_with(SUBTITLE))
-                            && clip.start < to
-                            && clip.end() > from
+                        !missing_only && is_subtitle(clip) && clip.start < to && clip.end() > from
                     })
                     .map(|clip| clip.id.clone())
                     .collect();
-                let moved: Vec<Adjusted> = project
+                let replaced: Vec<Clip> = project
                     .clips
                     .iter()
                     .filter(|clip| old.contains(&clip.id))
+                    .cloned()
+                    .collect();
+                let moved: Vec<Adjusted> = replaced
+                    .iter()
                     .filter_map(|clip| adjusted(clip, &style, &transform))
                     .collect();
+                // Lines relabelled one by one (two lines of the officer's voice that are a second officer's): a
+                // re-run over them keeps them.
+                let one_offs: Vec<(&Clip, &TextLabel)> = replaced
+                    .iter()
+                    .filter_map(|clip| match &clip.content {
+                        ClipContent::Text { style, .. } => Some((clip, style.label.as_ref()?)),
+                        _ => None,
+                    })
+                    .filter(|(clip, label)| {
+                        voice_of(clip)
+                            .and_then(|who| relabelled.get(who))
+                            .is_none_or(|(most, _)| *most != label.text)
+                    })
+                    .collect();
+                project.clips.retain(|clip| !old.contains(&clip.id));
                 if !missing_only {
-                    project.clips.retain(|clip| !old.contains(&clip.id));
+                    crate::subtitles::write_mutes(project, &house.mutes);
                 }
-                crate::subtitles::write_mutes(project, &house.mutes);
                 let snap = (SNAP * fps).round() as i64;
                 let least = (MIN_SUBTITLE * fps).round() as i64;
+                let lead = (crate::subtitles::LEAD_MS / 1000.0 * fps).floor() as i64;
                 // Last line first, so each knows where the next one it must give way to starts.
                 let mut slots: Vec<Slot> = Vec::new();
                 let mut next_start: HashMap<String, i64> = HashMap::new();
@@ -654,7 +813,7 @@ pub async fn subtitles(
                     let Some(clip) = project.clip(&line.clip).cloned() else {
                         continue;
                     };
-                    let ClipContent::Audio { speed, .. } = clip.content else {
+                    let ClipContent::Audio { speed, media, .. } = &clip.content else {
                         continue;
                     };
                     let Some(&(said_from, said_to)) = spans.get(index) else {
@@ -675,42 +834,106 @@ pub async fn subtitles(
                     if until - end <= snap {
                         end = until.max(start);
                     }
-                    // Someone's "okay" over the next line: no room to read it, so it's left out.
+                    // A short line squeezed by the next starts a little before its words when there's quiet there;
+                    // someone's "okay" over the next line, with no room to read it, is left out.
                     if end - start < least && line.words.len() <= 2 {
-                        continue;
+                        let quiet = index
+                            .checked_sub(1)
+                            .and_then(|before| spans.get(before))
+                            .map_or(0, |before| before.1.ceil() as i64);
+                        let earliest = (start - lead).max(clip.start).max(from).max(quiet);
+                        if end - earliest < least {
+                            continue;
+                        }
+                        start = earliest;
                     }
                     next_start.insert(line.clip.clone(), start);
-                    slots.push((index, start, end, natural));
+                    let text = texts.get(index).cloned().unwrap_or_else(|| line.text());
+                    slots.push(Slot {
+                        line,
+                        media: crate::captions_core::sound_source_id(project, media),
+                        clip_start: clip.start,
+                        start,
+                        end,
+                        natural,
+                        text,
+                    });
                 }
                 slots.reverse();
-                // Crosstalk: a line squeezed by the next one gets time to be read, and the next starts a moment later.
-                let read = (READ_SUBTITLE * fps).round() as i64;
-                for index in 0..slots.len().saturating_sub(1) {
-                    let Some([current, next, ..]) = slots.get_mut(index..) else {
-                        continue;
-                    };
-                    let (line_index, start, end, natural) = *current;
-                    let need = (start + read).min(natural.max(start + least));
-                    let (next_index, next_start, next_end, _) = *next;
-                    let same_clip = match (lines.get(line_index), lines.get(next_index)) {
-                        (Some(line), Some(next_line)) => line.clip == next_line.clip,
-                        _ => false,
-                    };
-                    if end < need && same_clip && next_start < need && need <= next_end - least {
-                        current.2 = need;
-                        next.1 = need;
+                // The person's corrected words win over the transcript's.
+                for slot in &mut slots {
+                    let seconds = (slot.line.start(), slot.line.end());
+                    let frames = (slot.start, slot.end);
+                    if let Some(corrected) =
+                        fixes.corrected(&slot.text, frames, &slot.media, seconds)
+                    {
+                        slot.text = corrected.to_owned();
+                        done.corrected += 1;
                     }
                 }
-                slots.retain(|(_, start, end, _)| end > start);
-                let (mut placed, mut kept) = (0, 0);
+                // Crosstalk: a line squeezed by the next one gets time to be read from before its first word, never
+                // across the cut or into the line before, and never by starting the next one late: a subtitle after
+                // its words reads as out of sync.
+                let read = (READ_SUBTITLE * fps).round() as i64;
+                let mut before_ends = i64::MIN;
+                for index in 0..slots.len() {
+                    let next = slots
+                        .get(index + 1)
+                        .map(|next| (next.line.clip.as_str(), next.start));
+                    let Some((next_clip, next_start)) = next else {
+                        break;
+                    };
+                    let next_clip = next_clip.to_owned();
+                    let Some(slot) = slots.get_mut(index) else {
+                        break;
+                    };
+                    let need = (slot.start + read).min(slot.natural.max(slot.start + least));
+                    if slot.end < need && next_clip == slot.line.clip && next_start < need {
+                        let earliest = (slot.start - lead)
+                            .max(before_ends)
+                            .max(from)
+                            .max(slot.clip_start);
+                        slot.start = slot.start.min(slot.start - (need - slot.end)).max(earliest);
+                    }
+                    before_ends = slot.end;
+                }
+                slots.retain(|slot| slot.end > slot.start);
+                let all = slots.len();
+                slots.retain(|slot| !fixes.deleted(&slot.text, slot.start, slot.end));
+                done.deleted = all - slots.len();
+                let shown: Vec<(i64, i64)> =
+                    slots.iter().map(|slot| (slot.start, slot.end)).collect();
+                let (theirs, covered) = burned_subtitles::make_way(project, &shown, burned_in);
+                done.covered = covered;
                 // Every subtitle on the subtitles' own track, one after another.
                 let track = crate::subtitles::subtitles_track(project);
+                let footage = crate::subtitles::subtitled_spans(project, from, to);
+                let mut kept = 0;
                 let mut free_from = 0;
-                for (index, start, end, _) in slots {
-                    let Some(line) = lines.get(index) else {
+                let mut slots = slots.into_iter().peekable();
+                while let Some(slot) = slots.next() {
+                    let start = slot.start.max(free_from);
+                    let mut end = slot.end;
+                    if burned_subtitles::over(&theirs, start, end) {
+                        done.left_off += 1;
                         continue;
-                    };
-                    let start = start.max(free_from);
+                    }
+                    if missing_only {
+                        // Recovery never replaces, trims, shifts or talks over text already there, even on another
+                        // or a hidden subtitle track.
+                        let inside = footage.iter().any(|(a, b)| *a <= start && end <= *b);
+                        let talks_over = project.clips.iter().any(|clip| {
+                            clip.start < end && start < clip.end() && is_spoken_text(project, clip)
+                        });
+                        if !inside || talks_over {
+                            continue;
+                        }
+                    } else {
+                        // Held as long as the person made it, never into the next line shown.
+                        let limit = slots.peek().map_or(to, |next| next.start.min(to));
+                        end = fixes.held_to(&slot.text, start, end, limit);
+                        done.held += usize::from(end > slot.end);
+                    }
                     let busy = project
                         .clips
                         .iter()
@@ -719,23 +942,30 @@ pub async fn subtitles(
                         })
                         .map(Clip::end)
                         .max();
-                    if missing_only && busy.is_some() {
-                        continue;
-                    }
                     let start = busy.map_or(start, |taken| start.max(taken));
                     if end <= start {
                         continue;
                     }
                     free_from = end;
-                    let who = line.who();
-                    let (label, color) = relabelled.get(&who).cloned().unwrap_or_else(|| {
-                        (
-                            format!("{}:", subtitle_name(&who)),
-                            line.color.as_deref().and_then(hex).unwrap_or(Rgba::WHITE),
-                        )
+                    let who = slot.line.who();
+                    let one_off = one_offs.iter().find(|(clip, _)| {
+                        voice_of(clip) == Some(who.as_str())
+                            && 2 * (clip.end().min(end) - clip.start.max(start))
+                                >= clip.duration.min(end - start)
                     });
+                    let (label, color) = one_off
+                        .map(|(_, label)| (label.text.clone(), label.color))
+                        .or_else(|| relabelled.get(&who).cloned())
+                        .unwrap_or_else(|| {
+                            let color = slot.line.color.as_deref().and_then(hex);
+                            (
+                                format!("{}:", subtitle_name(&who)),
+                                color.unwrap_or(Rgba::WHITE),
+                            )
+                        });
+                    // The in-video look has no label: who said it stays in the clip's name.
                     let mut line_style = TextStyle {
-                        label: Some(TextLabel {
+                        label: (!in_video).then(|| TextLabel {
                             text: label,
                             color,
                             size: (LABEL_SIZE * height as f32 / 1080.0).round(),
@@ -746,8 +976,9 @@ pub async fn subtitles(
                     let mut keyframes = BTreeMap::new();
                     if let Some(old) = carried(&moved, start, end) {
                         line_transform = old.transform;
-                        line_style.max_width = old.max_width;
-                        line_style.size = old.size;
+                        line_style.max_width = old.style.max_width;
+                        line_style.size = old.style.size;
+                        line_style = crate::subtitles::with_look(line_style, &old.style);
                         // Keyframes are frames into the clip: shifted to the new start.
                         let shift = (old.start - start) as f32;
                         keyframes = old.keyframes.clone();
@@ -772,7 +1003,7 @@ pub async fn subtitles(
                         parent: None,
                         track_lost: None,
                         content: ClipContent::Text {
-                            text: texts.get(index).cloned().unwrap_or_else(|| line.text()),
+                            text: slot.text,
                             style: line_style,
                             transform: line_transform,
                             animation: TextAnimation::default(),
@@ -780,29 +1011,82 @@ pub async fn subtitles(
                             word_times: Vec::new(),
                         },
                     });
-                    placed += 1;
+                    done.placed += 1;
                 }
-                // Every other text on screen too (captions, callouts, charges), all of the video.
-                let starred = crate::subtitles::star_on_screen(
-                    project,
-                    0,
-                    i64::MAX,
-                    neglect,
-                    &starred_extra,
-                    &house.kept,
-                );
-                Ok((placed, kept, starred))
+                let mut locked = 0;
+                if !missing_only {
+                    // Every other text on screen too (captions, callouts, charges), all of the video.
+                    done.texts = crate::subtitles::star_on_screen(
+                        project,
+                        0,
+                        i64::MAX,
+                        neglect,
+                        &starred_extra,
+                        &house.kept,
+                    );
+                    crate::house_rules::lift_text_over_blurs(project);
+                    // All at the bottom middle, none moved to a face or a corner, a hand-moved one put back too.
+                    locked = crate::subtitles_tools::lock_subtitles(project, from, to);
+                }
+                let after = subtitle_fixes::snapshots(project, 0, i64::MAX);
+                done.changed = subtitle_fixes::changed_lines(&before, &after, true);
+                Ok((done, kept, locked))
             })?;
-    Ok(json!({
+    let off_faces = if missing_only {
+        json!({"existing_placement_preserved": true})
+    } else {
+        json!({"kept_bottom_middle": true, "moved_back": locked})
+    };
+    let mut summary = json!({
         "rev": live.rev,
+        "off_faces": off_faces,
         "lines": said,
         "hidden": hidden,
-        "shown_by_captions": captioned,
-        "placed": placed,
+        "placed": done.placed,
         "kept_hand_adjustments": kept,
-        "texts_starred": starred,
-        "mutes": house.listed,
-    }))
+        "texts_starred": done.texts,
+        "mutes": if missing_only { &[][..] } else { house.listed.as_slice() },
+    });
+    note(
+        &mut summary,
+        "left_to_the_intro_captions",
+        some_of(captioned),
+    );
+    if missing_only {
+        note(&mut summary, "missing_only", Some(json!(true)));
+        note(&mut summary, "pending_mutes", Some(json!(house.listed)));
+        note(&mut summary, "note", Some(json!("Existing subtitles and audio mutes preserved. Run mute_house_words after the final text changes.")));
+    }
+    done.say(&mut summary);
+    burned_subtitles::say(&mut summary, done.left_off, done.covered, &unread);
+    Ok(summary)
+}
+
+fn is_subtitle(clip: &Clip) -> bool {
+    clip.name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(SUBTITLE))
+}
+
+/// The transcript voice a subtitle is of ("Subtitle · Mother" → "Mother").
+fn voice_of(clip: &Clip) -> Option<&str> {
+    clip.name
+        .as_deref()?
+        .strip_prefix(SUBTITLE)?
+        .strip_prefix(" · ")
+}
+
+/// A subtitle or a caption, or any text on the subtitles' track.
+fn is_spoken_text(project: &Project, clip: &Clip) -> bool {
+    let named = clip
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(SUBTITLE) || name.starts_with("Caption"));
+    matches!(clip.content, ClipContent::Text { .. })
+        && (named
+            || project
+                .track(&clip.track)
+                .is_some_and(|track| track.subtitles))
 }
 
 /// Seconds on the timeline as a frame.
@@ -821,16 +1105,20 @@ pub async fn add_subtitles(call: ToolCall) -> Answer {
     let to = call
         .number("end")
         .map_or(project.duration(), |at| frame_of(at, fps));
-    let burned = call.arg("burned_in");
-    if burned.is_some_and(|given| given != "leave_off" && given != "cover") {
-        return Err(
-            "burned_in is \"leave_off\" or \"cover\" (prefer clean_footage to remove burned-in subtitles)"
-                .into(),
-        );
-    }
+    let burned_in = BurnedIn::of(call.arg("burned_in"))?;
+    keep_look(&call)?;
     let neglect = call.flag("neglect") == Some(true);
     let missing_only = call.flag("missing_only") == Some(true);
-    let summary = subtitles(&call.app, &call.project, from, to, neglect, missing_only).await?;
+    let summary = subtitles(
+        &call.app,
+        &call.project,
+        from,
+        to,
+        neglect,
+        missing_only,
+        burned_in,
+    )
+    .await?;
     Ok(text(format!(
         "subtitled {:.2}–{:.2}s: {}",
         from as f64 / fps,
@@ -896,4 +1184,108 @@ pub async fn redo_speakers(call: ToolCall) -> Answer {
         done.len(),
         footage.len()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDE: Room = Room {
+        words: 9,
+        chars: usize::MAX,
+    };
+    const TALL: Room = Room {
+        words: 3,
+        chars: 16,
+    };
+
+    fn word(text: &str, start: f64, end: f64, voice: &str) -> Word {
+        Word {
+            speaker: Some(voice.into()),
+            ..Word::new(text, start, end)
+        }
+    }
+
+    fn said(words: &[Word], room: Room) -> Vec<String> {
+        lines_of("c1", words, room).iter().map(Line::text).collect()
+    }
+
+    #[test]
+    fn splits_lines_at_pauses_voices_sentences_and_a_vertical_videos_width() {
+        let words = [
+            word("A", 1.0, 1.1, "s0"),
+            word("little", 1.15, 1.4, "s0"),
+            word("accident,", 1.45, 1.9, "s0"),
+            word("perhaps?", 2.0, 2.5, "s0"),
+            word("I", 3.2, 3.3, "s1"),
+            word("have", 3.35, 3.5, "s1"),
+            word("no", 3.55, 3.7, "s1"),
+            word("idea.", 3.75, 4.1, "s1"),
+        ];
+        assert_eq!(
+            said(&words, WIDE),
+            ["A little accident, perhaps?", "I have no idea."]
+        );
+        for line in said(&words, TALL) {
+            assert!(line.chars().count() <= 16, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_lone_word_said_straight_after_its_speakers_line_joins_it() {
+        // Nine words then "down", then the reporter: on its own, squeezed by her line, "down" was left out.
+        let mut words: Vec<Word> = ["I", "can", "see", "is", "his", "arm", "coming", "up", "and"]
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let at = 8.0 + i as f64 * 0.2;
+                word(text, at, at + 0.15, "s1")
+            })
+            .collect();
+        let later = word("down", 10.6, 10.8, "s1");
+        assert_eq!(said(&[words.clone(), vec![later]].concat(), WIDE).len(), 2);
+        words.push(word("down", 9.8, 9.95, "s1"));
+        words.push(word("that's", 10.1, 10.3, "s0"));
+        words.push(word("it", 10.3, 10.4, "s0"));
+        assert_eq!(
+            said(&words, WIDE),
+            ["I can see is his arm coming up and down", "that's it"]
+        );
+    }
+
+    #[test]
+    fn the_in_video_look_is_white_gabarito_with_a_soft_shadow_and_no_box_label_or_glow() {
+        let style = subtitle_style(1920, 1080, Some(IN_VIDEO));
+        assert_eq!(
+            (style.font.as_str(), style.weight, style.size),
+            ("Gabarito", 700, 56.0)
+        );
+        assert_eq!(style.max_width, Some(1536.0));
+        assert!(style.background.is_none() && style.label.is_none() && !style.glow.enabled);
+        let shadow = style.shadow.as_ref().unwrap();
+        assert_eq!(
+            (shadow.angle, shadow.distance, shadow.blur),
+            (180.0, 5.0, 9.0)
+        );
+        assert_eq!(subtitle_style(3840, 2160, Some(IN_VIDEO)).size, 112.0);
+        assert_eq!(
+            subtitle_style(1920, 1080, Some("house")),
+            subtitle_style(1920, 1080, None)
+        );
+    }
+
+    #[test]
+    fn crammed_lines_get_time_to_be_read() {
+        let spans = [(234_750.0, 236_000.0), (244_380.0, 244_790.0)];
+        let texts = [
+            "All right.".to_owned(),
+            "Anything in your pocket?".to_owned(),
+        ];
+        // After a word stretched over the gap it takes its time from the gap; else it's up a moment early.
+        let out = uncrammed(&spans, &texts, &[false, true]);
+        assert_eq!((out[0], out[1].1), (spans[0], 244_790.0));
+        assert!((out[1].0 - (244_790.0 - 21.0 * 60.0)).abs() < 1e-6);
+        let out = uncrammed(&spans, &texts, &[]);
+        assert_eq!(out[1].0, 244_380.0 - crate::subtitles::LEAD_MS);
+    }
 }

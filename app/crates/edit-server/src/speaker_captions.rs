@@ -14,8 +14,7 @@
 //! callout's leader, a vignette, a label) to follow a box in the footage, through its cuts, with each lost stretch
 //! kept on the clip so the audit checks it.
 //!
-//! Not kept off yet: subtitles burned into the footage that the clean step detected (the TS server keeps captions off
-//! them too).
+//! Subtitles burned into the footage (burned_subtitles.rs) are one more thing a caption keeps off, as it keeps off faces.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -732,6 +731,37 @@ fn glimpses(
         .collect()
 }
 
+/// Subtitles burned into the footage while a caption is up (`span`, source seconds): their band is one more thing on
+/// the picture it keeps off.
+fn keep_off_burned(
+    seen: &mut Vec<Glimpse>,
+    media: &Media,
+    fit: FramingAt,
+    frame: (f64, f64),
+    span: (f64, f64),
+) {
+    let Some(band) = crate::burned_subtitles::obstacle(media, span.0, span.1) else {
+        return;
+    };
+    let transform = fit((span.0 + span.1) / 2.0);
+    let band = in_frame(
+        (media.width, media.height),
+        &transform,
+        frame,
+        &band.map(|share| share as f32),
+    );
+    if seen.is_empty() {
+        seen.push(Glimpse {
+            frame: 0.0,
+            faces: Vec::new(),
+            speaker: None,
+        });
+    }
+    for glimpse in seen {
+        glimpse.faces.push(band);
+    }
+}
+
 /// The glimpses of a caption whose speaker is followed frame by frame: ten a second of the path.
 #[allow(clippy::too_many_arguments)]
 fn followed_glimpses(
@@ -1233,7 +1263,11 @@ pub async fn caption_speakers(
             speakers.push(plan.who.clone());
         }
     }
-    let style = captions::caption_style(project.settings.width, project.settings.height);
+    let style = captions::caption_style(
+        project.settings.width,
+        project.settings.height,
+        project.subtitle_look.as_deref(),
+    );
     let k = (height / 1080.0) as f32;
     let snap = (SNAP * fps).round() as i64;
     let frame = (width, height);
@@ -1284,7 +1318,7 @@ pub async fn caption_speakers(
             .collect();
         let size = (one.media.width, one.media.height);
         let found = seen.get(&one.media.path);
-        let here = if plan.followed.is_empty() {
+        let mut here = if plan.followed.is_empty() {
             glimpses(found, &indexes, &plan.track, size, &framing, frame, &local)
         } else {
             followed_glimpses(
@@ -1298,6 +1332,8 @@ pub async fn caption_speakers(
                 one.media.fps,
             )
         };
+        let said = (one.line.start(), one.line.end());
+        keep_off_burned(&mut here, &one.media, &framing, frame, said);
         let laid = lay_out(&shown_text, &style, frame, &here, plan.clear, false);
         let mut keyframes = BTreeMap::new();
         if let Some((xs, ys)) = laid.keys.clone() {
@@ -1755,6 +1791,7 @@ pub async fn place_captions(
                     media.fps,
                 );
             }
+            keep_off_burned(&mut glimpsed, media, &framing, frame, span);
         }
         if let Some(point) = pointed {
             if glimpsed.is_empty() {
@@ -2295,6 +2332,7 @@ pub async fn caption_speakers_tool(call: ToolCall) -> Answer {
     let to = call
         .number("end")
         .map_or(intro_to, |end| frame_of(end, fps));
+    captions::keep_look(&call)?;
     let summary = caption_speakers(&call.app, &call.project, from, to).await?;
     Ok(text(format!(
         "captioned {}–{}s: {}",
@@ -2488,7 +2526,7 @@ mod tests {
 
     #[test]
     fn one_person_on_screen_keeps_the_caption_bottom_middle() {
-        let style = captions::caption_style(1920, 1080);
+        let style = captions::caption_style(1920, 1080, None);
         let speaker: Face = [-100.0, -300.0, 100.0, -60.0];
         let alone = vec![Glimpse {
             frame: 0.0,

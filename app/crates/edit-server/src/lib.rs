@@ -29,6 +29,7 @@ pub mod channel_tools;
 pub mod channel_uses;
 pub mod channels;
 pub mod chat_sync;
+pub mod checks;
 pub mod claude;
 pub mod clean;
 pub mod clean_view;

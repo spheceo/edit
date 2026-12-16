@@ -21,7 +21,7 @@ use super::project::{
     every_overlap, free_track, merge_clip, placed_key, play_key, runs_out, separate_overlaps,
     tidy_tracks, track_above,
 };
-use super::review::{audit, scoped_audit, with_review};
+use super::review::{scoped_audit, with_review};
 use crate::mcp::registry::{int_of, Answer, ToolCall};
 use crate::store::UpdateError;
 
@@ -659,7 +659,7 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
     }
     let fps = project.fps();
     let scoped = scoped_audit(
-        &audit(&project),
+        &crate::checks::of_copy(&call.app, project.clone()).await?,
         changed_span(&spans, &clip_spans(&project)),
         fps,
     );

@@ -296,9 +296,9 @@ dev-server *args:
     source scripts/dev-env.sh
     exec bun scripts/dev-server.ts "$@"
 
-# Copy a prod cloud project into dev (scripts/copy_to_dev.py): `just copy-to-dev --list`, then `just copy-to-dev <id or name>`
+# Copy a prod cloud project into dev (scripts/copy_to_dev.py; its footage is read from prod, not copied): `just copy-to-dev --list`, then `just copy-to-dev <id or name>`
 copy-to-dev *args:
-    @uv run -q --python 3.12 --with boto3==1.40.31 --with httpx python scripts/copy_to_dev.py {{args}}
+    @uv run -q --python 3.12 --with httpx python scripts/copy_to_dev.py {{args}}
 
 # Format, lint and test
 # oxlint with type-aware rules (.oxlintrc.json): the kinds of bug the

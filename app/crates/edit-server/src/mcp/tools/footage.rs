@@ -69,7 +69,7 @@ fn clip_media(clip: &Clip) -> Option<&str> {
 
 /// The loudness of a stretch of a file and its sample peak (library.ts `levels`): integrated over more than 3 s,
 /// else the loudest moment; "silent" when neither is above -70.
-fn levels(path: &Path, from: f64, seconds: f64) -> Result<(f64, f64), String> {
+pub(crate) fn levels(path: &Path, from: f64, seconds: f64) -> Result<(f64, f64), String> {
     let length = seconds.max(0.05);
     let blocks = edit_engine::loudness::blocks(path)?;
     let span = blocks.span(from.max(0.0), length);
@@ -121,7 +121,7 @@ fn gain_to(project: &Project, clip: &Clip, target: f64) -> Result<f64, String> {
 /// How loud the footage's own sound is across the timeline (library.ts `footageLoudness`): its clips (sound from
 /// video, not effects or voice-overs, a second or longer) averaged by energy over their length as heard; an edit with
 /// none answers with its voice-overs.
-fn footage_loudness(project: &Project) -> Result<f64, String> {
+pub(crate) fn footage_loudness(project: &Project) -> Result<f64, String> {
     let fps = project.fps();
     // (file, from, seconds of source, seconds on the timeline, gain)
     let mut spans: Vec<(PathBuf, f64, f64, f64, f64)> = Vec::new();

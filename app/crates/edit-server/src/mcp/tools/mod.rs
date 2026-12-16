@@ -9,7 +9,8 @@
 //! (`feedback`), and watching the footage (`watch`, `camera_clock`).
 //!
 //! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
-//! the person and goes on: `cover_cut_in` and the B-roll, references, links and uploads tools.
+//! the person and goes on: `cover_cut_in`, `build_edit_stage` and the uploads, shot and motion checks, reverb-out and
+//! music tools.
 
 pub mod batch;
 pub mod common;
@@ -63,9 +64,8 @@ async fn effect(call: ToolCall) -> Answer {
 /// What a tool that is another slice's work says.
 fn waits_on(tool: &str) -> &'static str {
     match tool {
-        "build_edit_stage" | "search_broll" | "read_broll_source" | "import_broll" | "record_broll_observations"
-        | "import_link" | "read_upload" | "youtube_reference" | "tweet_reference" | "capture_evidence"
-        | "check_shots" | "review_motion" | "commentary_reverb_out" | "import_music" => {
+        "build_edit_stage" | "read_upload" | "check_shots" | "review_motion" | "commentary_reverb_out"
+        | "import_music" => {
             "B-roll, links, uploads and references come with a later slice"
         }
         "cover_cut_in" => {
@@ -245,6 +245,37 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add(
         "find_camera_time",
         handler!(crate::camera_clock::find_camera_time_tool),
+    );
+    // links.ts: a pasted link brought in whole
+    add("import_link", handler!(crate::links::import_link));
+    // commentary_sources.ts: B-roll research and the details a commentary graphic shows
+    add(
+        "search_broll",
+        handler!(crate::commentary_sources::search_broll),
+    );
+    add(
+        "read_broll_source",
+        handler!(crate::commentary_sources::read_broll_source),
+    );
+    add(
+        "import_broll",
+        handler!(crate::commentary_sources::import_broll),
+    );
+    add(
+        "record_broll_observations",
+        handler!(crate::commentary_sources::record_broll_observations),
+    );
+    add(
+        "youtube_reference",
+        handler!(crate::commentary_sources::youtube_reference),
+    );
+    add(
+        "tweet_reference",
+        handler!(crate::commentary_sources::tweet_reference),
+    );
+    add(
+        "capture_evidence",
+        handler!(crate::commentary_sources::capture_evidence),
     );
     // effect_tools.ts (S6c)
     for (name, _) in crate::effect_tools::TOOLS {

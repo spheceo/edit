@@ -210,6 +210,18 @@ pub async fn fetch_with_ytdlp(
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
+    fetch_through(app, url, dest, on_percent, stop, None).await
+}
+
+/// `fetch_with_ytdlp` through `proxy` (a credential: never said) when given.
+pub async fn fetch_through(
+    app: &App,
+    url: &str,
+    dest: &Path,
+    on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    stop: Option<Arc<AtomicBool>>,
+    proxy: Option<&str>,
+) -> Result<(), String> {
     if tokio::fs::metadata(dest)
         .await
         .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
@@ -225,6 +237,9 @@ pub async fn fetch_with_ytdlp(
     let _ = tokio::fs::remove_file(&partial).await;
     let mut argv = vec![binary(app)?.to_string_lossy().into_owned()];
     argv.extend(base_args());
+    if let Some(proxy) = proxy {
+        argv.extend(["--proxy".to_owned(), proxy.to_owned()]);
+    }
     argv.extend([
         "--newline".to_owned(),
         "-f".to_owned(),

@@ -1295,7 +1295,12 @@ async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_
         assert!(began.elapsed() < PATIENCE, "the queued edit was never made");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert!(edit_server::script_auto_edit::waiting(app.store.home(), SCRIPT).is_none());
+    // The queue lets go of it once the edit is made (the edit shows first, so it's waited for); its narration was
+    // held before its import began.
+    until("the queue lets go of the made edit", || {
+        edit_server::script_auto_edit::waiting(app.store.home(), SCRIPT).is_none()
+    })
+    .await;
     assert!(edit_server::project_script::held(
         app.store.home(),
         &project

@@ -120,16 +120,9 @@ async fn settle_one(app: &Arc<App>, id: &str) {
         return;
     }
     let title = store::text(&script, "title").to_owned();
-    match crate::script_handoff::import_script(app, id, &json!({})).await {
+    let hold = queued.get("hold") == Some(&Value::Bool(true));
+    match crate::script_handoff::import_script(app, id, &json!({ "hold": hold })).await {
         Ok(project) => {
-            if queued.get("hold") == Some(&Value::Bool(true)) {
-                if let Err(error) = crate::project_script::hold(&home, &project) {
-                    diag::warn(
-                        "script",
-                        &format!("{title}: holding its narration: {error}"),
-                    );
-                }
-            }
             forget(&home, id);
             diag::info(
                 "script",

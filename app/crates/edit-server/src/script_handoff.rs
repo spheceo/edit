@@ -569,6 +569,15 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     })
     .await
     .map_err(|error| error.message)??;
+    // `hold` (a queued edit's, script_auto_edit.rs): the narration is held before the import starts on it, never after.
+    if asked.get("hold") == Some(&Value::Bool(true)) {
+        if let Err(error) = crate::project_script::hold(app.store.home(), &project) {
+            diag::warn(
+                "script",
+                &format!("{project}: holding its narration: {error}"),
+            );
+        }
+    }
     crate::project_script::start(app, &project, false);
     let mut made = imports(app.store.home());
     made.insert(id.to_owned(), json!(project));

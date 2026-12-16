@@ -1275,6 +1275,10 @@ impl Cloud {
             progress.add(up);
         }
         let shared = Arc::new(Mutex::new(state.clone()));
+        // The journal is written one part at a time, each write taking the newest state when its turn comes: parts
+        // finish side by side, and a snapshot taken earlier but written later would drop a part already up (it was
+        // then sent again on the next try).
+        let journaling = tokio::sync::Mutex::new(());
         let failed = AtomicBool::new(false);
         let results: Vec<Result<(), CloudError>> = futures_util::stream::iter(missing)
             .map(|n| {
@@ -1284,6 +1288,7 @@ impl Cloud {
                     (state.key.clone(), state.upload_id.clone(), state.part);
                 let journal = journal.map(Path::to_path_buf);
                 let failed = &failed;
+                let journaling = &journaling;
                 async move {
                     if failed.load(Ordering::Acquire) {
                         return Ok(());
@@ -1306,12 +1311,11 @@ impl Cloud {
                         .put_part(&key, &upload_id, n, Arc::new(data), progress)
                         .await
                         .inspect_err(|_| failed.store(true, Ordering::Release))?;
-                    let saved = {
-                        let mut held = shared.lock();
-                        held.parts.insert(n.to_string(), etag);
-                        held.clone()
-                    };
+                    shared.lock().parts.insert(n.to_string(), etag);
                     if let Some(journal) = journal {
+                        // Ends when the write before it is on disk (each is one small file).
+                        let _turn = journaling.lock().await;
+                        let saved = shared.lock().clone();
                         blocking(move || write_journal(&journal, &saved)).await??;
                     }
                     let _ = source;

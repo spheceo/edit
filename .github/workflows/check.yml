@@ -40,10 +40,10 @@ jobs:
   check:
     # The Mac's parts and the TypeScript that's the same anywhere, side by
     # side (Sphe, Nov 11: Check took ~15 minutes): Edit's server's tests in
-    # two halves (`just check-server 1/2`, `2/2`), the acceptance run, and the
+    # two halves and its unit tests (`just check-server 1/2`, `2/2`, `unit`), the acceptance run, and the
     # web app (`ts`: the generated types, its typecheck, tests and lint) on a
     # Linux runner. The Mac's other Rust (`just check-rust`) is the `rust` job
-    # below. Linux's own parts (its Rust and its halves of the server's tests)
+    # below. Linux's own parts (its Rust and its parts of the server's tests)
     # run only for a stable release (`parts: linux`, release.yml; Sphe, Nov
     # 11). Nightlies build Linux too since Nov 30 but aren't held on these:
     # the build's smoke test starts the Linux server, and Check's time stays the Mac's.
@@ -53,9 +53,11 @@ jobs:
         include: ${{ fromJSON(inputs.parts == 'linux' && '[
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"rust"},
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server-1","shard":"1/2"},
-          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server-2","shard":"2/2"}]' || '[
+          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server-2","shard":"2/2"},
+          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server-unit","shard":"unit"}]' || '[
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server-1","shard":"1/2"},
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server-2","shard":"2/2"},
+          {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server-unit","shard":"unit"},
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"acceptance"},
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts"}]') }}
     name: check (${{ matrix.os }}, ${{ matrix.part }})

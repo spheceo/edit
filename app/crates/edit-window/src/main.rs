@@ -53,9 +53,14 @@
 //! a UI element (`LSUIElement` in Info.plist: no tile, no menu bar), and tao
 //! makes this one an ordinary app (activation policy regular, then activated,
 //! the window made after and ordered front) as it finishes launching, in
-//! `run`, which a home's window reaches only after `single::claim`. Nothing
-//! else here sets the policy: not before `claim` (AppKit isn't touched until
-//! `run`), and the closed window in host mode leaves the Dock by quitting.
+//! `run`, which a home's window reaches only after `single::claim`, the
+//! first thing `main` does (before the login shell's environment), so a
+//! second Edit is gone in milliseconds. Nothing else here sets the policy:
+//! not before `claim` (AppKit isn't touched until `run`), and the closed
+//! window in host mode leaves the Dock by quitting. The picked icon is put
+//! in the Dock as the app starts (`dock_icon`), not at the server's answer.
+//! Not `LSMultipleInstancesProhibited`: that's one instance across the Mac's
+//! user sessions, not within one, and a hand-over needs two for a moment.
 //! `edit-window serve` and the helpers in Resources never become apps
 //! (edit-webkit sets itself prohibited).
 
@@ -104,10 +109,8 @@ fn main() -> ExitCode {
             .cloned()
     };
     if let Some(url) = flag("--url") {
-        run(&url, None, true, None, false, None);
+        run(&url, None, true, None, false, None, "none");
     }
-    // Opened from Finder: the login shell's PATH and keys for the server inside, before any thread starts.
-    edit_server::config::adopt_shell_env();
     let port = flag("--port")
         .map(|port| {
             port.parse()
@@ -124,10 +127,14 @@ fn main() -> ExitCode {
     // One window per home: one open already is brought forward instead, and this program goes before it's a window.
     let replacing = args.iter().any(|arg| arg == "--replacing") || flag("--relaunched").is_some();
     let asked_page = flag("--page").and_then(|page| single::page_path(&page));
+    // First, before anything slow (the login shell below): a second Edit is gone at once.
     let Some(held) = single::claim(&home, asked_page.as_deref(), replacing) else {
         eprintln!("edit: Edit is already open for {}", home.display());
         return ExitCode::SUCCESS;
     };
+    // Opened from Finder: the login shell's PATH and keys for the server inside, before any thread starts (it takes
+    // none of the home's: `home` above stands).
+    edit_server::config::adopt_shell_env();
     // Host mode (the installed home's login service) serves, started now if it isn't; the window is only its window.
     let host = home == edit_server::files::user_home().join(".edit") && host_mode();
     let (server, port) = if host && start_service(port) {
@@ -147,6 +154,7 @@ fn main() -> ExitCode {
         flag("--relaunched"),
         host,
         Some(held),
+        edit_server::app_icon::read(&home),
     );
 }
 
@@ -194,7 +202,8 @@ fn same_origin(page: &str, home: &str) -> bool {
 /// `watch_stdin`, until stdin closes). `relaunched`: the server's build this
 /// window was opened again for. `host`: the server is the login service's, and
 /// Quit (not closing the window) stops it. `held`: the home this window is
-/// the one window of (none for a `--url` window).
+/// the one window of (none for a `--url` window). `icon`: the Dock's style
+/// picked for the home, shown as the app starts ("none": the server says).
 fn run(
     url: &str,
     server: Option<(Server, u16)>,
@@ -202,6 +211,7 @@ fn run(
     relaunched: Option<String>,
     host: bool,
     held: Option<single::Held>,
+    icon: &'static str,
 ) -> ! {
     let url: Url = url.parse().unwrap_or_else(|_| fail("bad URL"));
     #[cfg(target_os = "macos")]
@@ -293,6 +303,9 @@ fn run(
                     true
                 });
             }
+            // The picked icon as the tile appears, not once the server first answers.
+            #[cfg(target_os = "macos")]
+            dock_icon::show(app.handle(), icon);
             #[cfg(target_os = "macos")]
             notices::init(app.handle());
             // The decoders' start-up (85–150 ms, once a process) paid while the page loads, not by the first frame.
@@ -303,7 +316,7 @@ fn run(
                 let handle = app.handle().clone();
                 let host = host.to_owned();
                 std::thread::spawn(move || {
-                    follow_focus(&handle, &host, port, build, ours.as_ref(), &told);
+                    follow_focus(&handle, &host, port, build, ours.as_ref(), &told, icon);
                 });
             }
             let stays_inside = local.clone();
@@ -645,10 +658,11 @@ fn follow_focus(
     mut build: Build,
     ours: Option<&Ours>,
     leaving: &AtomicBool,
+    shown: &str,
 ) {
     let mut badge = 0;
-    // None shown yet: the first answer says the style picked.
-    let mut icon = String::from("none");
+    // The style shown as the app started ("none": none yet, and the first answer says the one picked).
+    let mut icon = shown.to_owned();
     loop {
         let asking = build.to_send(quiet(handle)).map(str::to_owned);
         match ask_focus(host, port, asking.as_deref(), badge, &icon) {

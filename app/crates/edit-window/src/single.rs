@@ -80,7 +80,9 @@ pub fn claim(home: &Path, page: Option<&str>, replacing: bool) -> Option<Held> {
     let mut asked = false;
     loop {
         if let Some((held, before)) = hold(home) {
-            if replacing {
+            // Replacing the window before, or opened as it quit (`asked`, told it's closing): it may still be in
+            // the Dock.
+            if replacing || asked {
                 gone(before, Instant::now() + HANDOVER);
             }
             return Some(held);

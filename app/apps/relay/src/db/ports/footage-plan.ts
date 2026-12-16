@@ -24,6 +24,8 @@ export const DAY = 86_400_000;
 export const INACTIVE_DAYS = 7;
 /** A script made into an edit and untouched this long lets its footage go (`holds`). */
 export const SCRIPT_IDLE_DAYS = 15;
+/** Not Done but untouched this long counts as done (Sphe, Dec 16), for footage that can be fetched again only. */
+export const UNTOUCHED_DAYS = 15;
 /** The cleanup queue's kind for footage the sweep cleared. */
 export const CLEANUP_KIND = "edit-footage";
 
@@ -108,15 +110,13 @@ export function lastActive(project: Pick<SweepProject, "updatedAt" | "openedAt" 
   return Math.max(project.updatedAt, project.openedAt ?? 0, project.doneAt ?? 0);
 }
 
-/** Done, untouched for INACTIVE_DAYS, nobody holding it, and not cleared or archived already. */
+/**
+ * Done and untouched for INACTIVE_DAYS, or not Done and untouched for UNTOUCHED_DAYS (then only what can be fetched
+ * again goes: `plan`); nobody holding it, and not cleared or archived already.
+ */
 export function due(project: SweepProject, now: number): boolean {
-  return (
-    project.doneAt !== null &&
-    !project.archived &&
-    !project.cleared &&
-    !(project.lockedUntil !== null && project.lockedUntil > now) &&
-    now - lastActive(project) >= INACTIVE_DAYS * DAY
-  );
+  if (project.archived || project.cleared || (project.lockedUntil !== null && project.lockedUntil > now)) return false;
+  return now - lastActive(project) >= (project.doneAt !== null ? INACTIVE_DAYS : UNTOUCHED_DAYS) * DAY;
 }
 
 export const baseOf = (source: string): string => source.split("#")[0]!;
@@ -339,6 +339,11 @@ export function plan(input: PlanInput): Planned[] {
       }
       if (why !== null) {
         planned.kept.push({ base, kind, bytes, why });
+        continue;
+      }
+      // A project that isn't Done keeps what couldn't come back: a file from someone's disk with no link to fetch it from.
+      if (project.doneAt === null && !refetchable({ kind, media })) {
+        planned.kept.push({ base, kind, bytes, why: "a file from someone's disk, in a project that isn't Done" });
         continue;
       }
       const sources = new Set(media.map((one) => one.source));

@@ -11,7 +11,7 @@ import { encode } from "../../../relay/src/db/ids";
 import { local } from "../../../relay/src/db/local";
 import type { PortCtx } from "../../../relay/src/db/port-kit";
 import { answerOf } from "../../../relay/src/db/ports";
-import { clearedMedia, footageOf, plan, refetchable, type SweepProject } from "../../../relay/src/db/ports/footage-plan";
+import { clearedMedia, due, footageOf, plan, refetchable, type SweepProject } from "../../../relay/src/db/ports/footage-plan";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 
 const NOW = 1_800_000_000_000;
@@ -48,6 +48,26 @@ const project = (footage = footageOf(body)): SweepProject => ({
   cleared: false,
   lockedUntil: null,
   footage,
+});
+
+describe("when footage is due (Dec 16: Done 7 days; not Done but untouched 15)", () => {
+  const at = (days: number, done: boolean): SweepProject => ({ ...project(), updatedAt: NOW - days * DAY, doneAt: done ? NOW - days * DAY : null });
+  const planOf = (one: SweepProject) => plan({ now: NOW, projects: [one], scripts: [], held: new Map(), registry: new Map() });
+
+  it("clears a Done project's footage after 7 days, not 6", () => {
+    expect(due(at(6, true), NOW)).toBe(false);
+    expect(due(at(7, true), NOW)).toBe(true);
+  });
+
+  it("clears an untouched project that isn't Done after 15 days, but only footage that can be fetched again", () => {
+    expect(due(at(14, false), NOW)).toBe(false);
+    expect(due(at(15, false), NOW)).toBe(true);
+    const [planned] = planOf(at(15, false));
+    expect(planned!.units.map((unit) => unit.base)).toEqual([`sha256:${HEX}`]);
+    expect(planned!.kept).toEqual([expect.objectContaining({ base: `sha256:${OTHER}`, why: "a file from someone's disk, in a project that isn't Done" })]);
+    // Done, the same disk's file goes with the rest, as before.
+    expect(planOf(at(15, true))[0]!.units.map((unit) => unit.base).sort()).toEqual([`sha256:${HEX}`, `sha256:${OTHER}`].sort());
+  });
 });
 
 describe("the footage sweep keeps where footage came from", () => {

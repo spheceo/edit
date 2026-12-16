@@ -14,11 +14,10 @@
 //! callout's leader, a vignette, a label) to follow a box in the footage, through its cuts, with each lost stretch
 //! kept on the clip so the audit checks it.
 //!
-//! Not kept off yet: subtitles burned into the footage that the clean step detected (the TS server keeps captions off
-//! them too).
+//! Subtitles burned into the footage (burned_subtitles.rs) are one more thing a caption keeps off, as it keeps off faces.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Request, State};
@@ -34,15 +33,15 @@ use serde_json::{json, Value};
 
 use crate::captions::{self, Line};
 use crate::captions_core::{caption_size, hex};
+use crate::faces::{box_shares, picture_at, still};
+pub use crate::faces::{
+    clearly_visible, faces_in, follow, grown, in_frame, indexes_between, overlap, pick, place_from,
+    smooth, Face, Found, RATE,
+};
 use crate::http::body::{bad_shape, kind_of, Body};
 use crate::http::error::{bad, ApiResult};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::{diag, App};
-
-/// A box: [x0, y0, x1, y1] (shares of the picture, or project pixels from the frame's centre).
-pub type Face = [f32; 4];
-/// The faces found at each sample index of a file.
-pub type Found = BTreeMap<i64, Vec<Face>>;
 
 /// Captions are named "Caption · <who>".
 pub const NAME: &str = "Caption";
@@ -60,10 +59,6 @@ const HOLD: f64 = 0.35;
 const SHAKE: f32 = 3.0;
 /// A line this close to a cut starts on it (seconds).
 const SNAP: f64 = 0.2;
-/// Samples a second of the face detector.
-pub const RATE: f64 = edit_engine::faces::RATE;
-/// A face at least this tall (share of the picture) is clearly visible.
-const CLEAR: f32 = 0.07;
 /// Caption widths tried, as shares of the frame.
 const WIDTHS: [f32; 4] = [0.42, 0.32, 0.24, 0.18];
 /// Bottom middle: this far below the frame's centre (share of its height).
@@ -109,203 +104,6 @@ fn schema() -> Value {
             },
         },
     })
-}
-
-// ── Faces' geometry (faces.ts) ──
-
-pub fn overlap(a: &Face, b: &Face) -> f32 {
-    let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
-    let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
-    w * h
-}
-
-/// A face grown to take in the hair, chin and a margin around it.
-pub fn grown(face: &Face) -> Face {
-    let w = face[2] - face[0];
-    let h = face[3] - face[1];
-    [
-        face[0] - 0.25 * w,
-        face[1] - 0.35 * h,
-        face[2] + 0.25 * w,
-        face[3] + 0.2 * h,
-    ]
-}
-
-fn centre(face: &Face) -> (f32, f32) {
-    ((face[0] + face[2]) / 2.0, (face[1] + face[3]) / 2.0)
-}
-
-fn iou(a: &Face, b: &Face) -> f32 {
-    let both = overlap(a, b);
-    let area = |r: &Face| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
-    both / (area(a) + area(b) - both).max(1e-9)
-}
-
-fn distance(a: (f32, f32), b: (f32, f32)) -> f32 {
-    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
-}
-
-/// The sample indexes seen between source seconds `a` and `b`.
-pub fn indexes_between(a: f64, b: f64) -> Vec<i64> {
-    let (low, high) = (a.min(b), a.max(b));
-    ((low * RATE).floor() as i64..(high * RATE).ceil() as i64).collect()
-}
-
-/// A face (shares of the picture) in project pixels from the frame's centre, through the clip's fit and transform.
-pub fn in_frame(media: (u32, u32), transform: &Transform, frame: (f64, f64), face: &Face) -> Face {
-    let (mw, mh) = (f64::from(media.0.max(1)), f64::from(media.1.max(1)));
-    let fit = (frame.0 / mw).min(frame.1 / mh) * f64::from(transform.scale);
-    let x = |share: f32| ((f64::from(share) - 0.5) * mw * fit + f64::from(transform.x)) as f32;
-    let y = |share: f32| ((f64::from(share) - 0.5) * mh * fit + f64::from(transform.y)) as f32;
-    [x(face[0]), y(face[1]), x(face[2]), y(face[3])]
-}
-
-/// The face in `faces` that `target` means: the one it overlaps most, else the nearest within a face's size.
-pub fn pick(faces: &[Face], target: &Face) -> Option<Face> {
-    let mut overlapping: Option<(f32, Face)> = None;
-    for face in faces {
-        let share = iou(face, target);
-        if share > 0.0 && overlapping.is_none_or(|(best, _)| share >= best) {
-            overlapping = Some((share, *face));
-        }
-    }
-    if let Some((_, face)) = overlapping {
-        return Some(face);
-    }
-    let aim = centre(target);
-    let mut nearest: Option<(f32, Face)> = None;
-    for face in faces {
-        let away = distance(centre(face), aim);
-        let size = (face[2] - face[0]).max(face[3] - face[1]);
-        if away <= size && nearest.is_none_or(|(best, _)| away < best) {
-            nearest = Some((away, *face));
-        }
-    }
-    nearest.map(|(_, face)| face)
-}
-
-/// One face followed through `indexes` (sorted) from sample `at`, where it is `start`.
-pub fn follow(found: &Found, indexes: &[i64], at: i64, start: Face) -> Vec<(i64, Face)> {
-    let step = |from: &Face, index: i64| -> Option<Face> {
-        let here = centre(from);
-        let size = (from[3] - from[1]).max(1e-3);
-        let mut best: Option<(f32, Face)> = None;
-        for face in found.get(&index).into_iter().flatten() {
-            let ratio = (face[3] - face[1]) / size;
-            if !(0.6..=1.6).contains(&ratio) {
-                continue;
-            }
-            let away = distance(centre(face), here);
-            if away > 0.9 * size {
-                continue;
-            }
-            if best.is_none_or(|(least, _)| away < least) {
-                best = Some((away, *face));
-            }
-        }
-        best.map(|(_, face)| face)
-    };
-    let walk = |order: &mut dyn Iterator<Item = i64>| {
-        let mut last = start;
-        let mut misses = 0;
-        let mut got = Vec::new();
-        for index in order {
-            match step(&last, index) {
-                Some(face) => {
-                    last = face;
-                    misses = 0;
-                    got.push((index, face));
-                }
-                None => {
-                    misses += 1;
-                    if misses > 2 {
-                        break;
-                    }
-                }
-            }
-        }
-        got
-    };
-    let split = indexes.iter().take_while(|index| **index < at).count();
-    let (before, after) = indexes.split_at(split);
-    let mut out = walk(&mut before.iter().rev().copied());
-    out.extend(walk(&mut after.iter().copied()));
-    out.sort_by_key(|(index, _)| *index);
-    out
-}
-
-/// Whether a followed face is clearly visible through `samples` samples: found in three in four, and big enough.
-pub fn clearly_visible(track: &[(i64, Face)], samples: usize) -> bool {
-    if track.is_empty() || samples == 0 {
-        return false;
-    }
-    let mut heights: Vec<f32> = track.iter().map(|(_, face)| face[3] - face[1]).collect();
-    heights.sort_by(f32::total_cmp);
-    let middle = heights.get(heights.len() / 2).copied();
-    track.len() * 4 >= samples * 3 && middle.is_some_and(|middle| middle >= CLEAR)
-}
-
-/// Points smoothed (twice 1-2-1), so text pinned to a face glides rather than jitters.
-pub fn smooth(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let mut out = points.to_vec();
-    for _ in 0..2 {
-        let was = out.clone();
-        out = was
-            .iter()
-            .enumerate()
-            .map(|(index, here)| {
-                let before = index
-                    .checked_sub(1)
-                    .and_then(|at| was.get(at))
-                    .unwrap_or(here);
-                let after = was.get(index + 1).unwrap_or(here);
-                (
-                    (before.0 + 2.0 * here.0 + after.0) / 4.0,
-                    (before.1 + 2.0 * here.1 + after.1) / 4.0,
-                )
-            })
-            .collect();
-    }
-    out
-}
-
-/// Where a caption of `size` goes with no line before it: bottom middle at `bottom`, else the first spot clear of
-/// every face (bottom left and right, then top middle, left and right), else the least covered.
-pub fn place_from(size: (f32, f32), frame: (f64, f64), faces: &[Face], bottom: f32) -> (f32, f32) {
-    let (w, h) = size;
-    let (fw, fh) = (frame.0 as f32, frame.1 as f32);
-    let margin = 0.04 * fh;
-    let side = ((fw / 2.0 - margin) - w / 2.0).max(0.0);
-    let top = -fh / 2.0 + 0.12 * fh + h / 2.0;
-    let spots = [
-        (0.0, bottom),
-        (-side, bottom),
-        (side, bottom),
-        (0.0, top),
-        (-side, top),
-        (side, top),
-    ];
-    let grown_faces: Vec<Face> = faces.iter().map(grown).collect();
-    let covered = |(x, y): (f32, f32)| {
-        let area = [x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0];
-        grown_faces
-            .iter()
-            .map(|face| overlap(&area, face))
-            .sum::<f32>()
-    };
-    if let Some(clear) = spots.iter().find(|spot| covered(**spot) <= 0.0) {
-        return *clear;
-    }
-    let mut best = spots[0];
-    let mut least = f32::INFINITY;
-    for spot in spots {
-        let amount = covered(spot);
-        if amount < least {
-            least = amount;
-            best = spot;
-        }
-    }
-    best
 }
 
 /// Where a caption sits by a face `[top, left, bottom, right]` (project pixels from the centre), kept on screen.
@@ -557,29 +355,6 @@ pub fn to_source(
     )
 }
 
-/// The faces at `wanted` (per file: its picture size and sample indexes), one file at a time; a file that can't be
-/// read is logged and left out (its captions go bottom middle).
-pub async fn faces_in(
-    wanted: BTreeMap<String, ((u32, u32), BTreeSet<i64>)>,
-) -> HashMap<String, Found> {
-    let mut seen = HashMap::new();
-    for (path, (size, indexes)) in wanted {
-        let source = PathBuf::from(&path);
-        let found = tokio::task::spawn_blocking(move || {
-            edit_engine::faces::detect(&source, size, &indexes)
-        })
-        .await;
-        match found {
-            Ok(Ok(found)) => {
-                seen.insert(path, found);
-            }
-            Ok(Err(error)) => diag::warn("captions", &format!("faces in {path}: {error}")),
-            Err(error) => diag::warn("captions", &format!("faces in {path}: {error}")),
-        }
-    }
-    seen
-}
-
 /// The speaker followed frame by frame through `from`–`to` (source seconds) by the tracker, told where they are at
 /// `anchors` (shares of the picture): their face's box at every frame it's sure of. Empty when it can't be followed.
 pub async fn follow_speaker(
@@ -732,6 +507,37 @@ fn glimpses(
         .collect()
 }
 
+/// Subtitles burned into the footage while a caption is up (`span`, source seconds): their band is one more thing on
+/// the picture it keeps off.
+fn keep_off_burned(
+    seen: &mut Vec<Glimpse>,
+    media: &Media,
+    fit: FramingAt,
+    frame: (f64, f64),
+    span: (f64, f64),
+) {
+    let Some(band) = crate::burned_subtitles::obstacle(media, span.0, span.1) else {
+        return;
+    };
+    let transform = fit((span.0 + span.1) / 2.0);
+    let band = in_frame(
+        (media.width, media.height),
+        &transform,
+        frame,
+        &band.map(|share| share as f32),
+    );
+    if seen.is_empty() {
+        seen.push(Glimpse {
+            frame: 0.0,
+            faces: Vec::new(),
+            speaker: None,
+        });
+    }
+    for glimpse in seen {
+        glimpse.faces.push(band);
+    }
+}
+
 /// The glimpses of a caption whose speaker is followed frame by frame: ten a second of the path.
 #[allow(clippy::too_many_arguments)]
 fn followed_glimpses(
@@ -771,32 +577,6 @@ fn followed_glimpses(
             })
         })
         .collect()
-}
-
-/// A still of `media` at `time` seconds into `out`, 768 wide.
-async fn still(media: &str, time: f64, out: &Path) -> Result<(), String> {
-    let mut command = tokio::process::Command::new(crate::config::tool("ffmpeg"));
-    command.args(["-hide_banner", "-loglevel", "error", "-y"]);
-    if time > 0.0 {
-        command.args(["-ss", &format!("{time:.3}")]);
-    }
-    let status = command
-        .arg("-i")
-        .arg(media)
-        .args(["-frames:v", "1", "-vf", "scale=768:-2", "-q:v", "4"])
-        .arg(out)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await
-        .map_err(|error| format!("ffmpeg: {error}"))?;
-    if status.success() && out.is_file() {
-        Ok(())
-    } else {
-        Err("couldn't take a still".to_owned())
-    }
 }
 
 // ── Who's who in the stills ──
@@ -867,21 +647,6 @@ pub fn same_speaker(seen: &str, label: &str) -> bool {
     };
     let (mine, theirs) = (parts(seen), parts(label));
     mine.iter().any(|part| theirs.contains(part))
-}
-
-/// A box the model drew, [ymin, xmin, ymax, xmax] in 0–1000, as shares [x0, y0, x1, y1]; None unless it has size.
-fn box_shares(b: &[f64]) -> Option<Face> {
-    let [ymin, xmin, ymax, xmax] = b else {
-        return None;
-    };
-    (ymax > ymin && xmax > xmin).then(|| {
-        [
-            (xmin / 1000.0) as f32,
-            (ymin / 1000.0) as f32,
-            (xmax / 1000.0) as f32,
-            (ymax / 1000.0) as f32,
-        ]
-    })
 }
 
 fn voice_label(line: &Line) -> String {
@@ -1078,7 +843,7 @@ pub async fn caption_speakers(
         for at in moments {
             let number = stills.len();
             let path = dir.join(format!("still-{number}.jpg"));
-            still(&one.media.path, one.in_picture(at, fps), &path).await?;
+            still(&one.media.path, one.in_picture(at, fps), 768, &path).await?;
             stills.push((n, at));
             images.push(path);
             numbers.push(format!(
@@ -1233,7 +998,11 @@ pub async fn caption_speakers(
             speakers.push(plan.who.clone());
         }
     }
-    let style = captions::caption_style(project.settings.width, project.settings.height);
+    let style = captions::caption_style(
+        project.settings.width,
+        project.settings.height,
+        project.subtitle_look.as_deref(),
+    );
     let k = (height / 1080.0) as f32;
     let snap = (SNAP * fps).round() as i64;
     let frame = (width, height);
@@ -1284,7 +1053,7 @@ pub async fn caption_speakers(
             .collect();
         let size = (one.media.width, one.media.height);
         let found = seen.get(&one.media.path);
-        let here = if plan.followed.is_empty() {
+        let mut here = if plan.followed.is_empty() {
             glimpses(found, &indexes, &plan.track, size, &framing, frame, &local)
         } else {
             followed_glimpses(
@@ -1298,6 +1067,8 @@ pub async fn caption_speakers(
                 one.media.fps,
             )
         };
+        let said = (one.line.start(), one.line.end());
+        keep_off_burned(&mut here, &one.media, &framing, frame, said);
         let laid = lay_out(&shown_text, &style, frame, &here, plan.clear, false);
         let mut keyframes = BTreeMap::new();
         if let Some((xs, ys)) = laid.keys.clone() {
@@ -1424,6 +1195,8 @@ pub async fn caption_speakers(
                 .collect();
             project.clips.retain(|clip| !doubled.contains(&clip.id));
             crate::subtitles::star_on_screen(project, from, to, false, &starred_extra, &house.kept);
+            // The same colour as their subtitles and quotes.
+            crate::people::one_colour_per_person(project);
             crate::house_rules::lift_text_over_blurs(project);
             Ok((placed, under_faces, doubled.len()))
         })?;
@@ -1452,33 +1225,6 @@ pub enum Under {
     Bottom,
     Side(bool),
     At(f64, f64),
-}
-
-/// The footage at a timeline frame: the topmost visible video clip of footage (not a graphic) playing there.
-fn picture_at(project: &Project, at: i64) -> Option<&Clip> {
-    let order: Vec<&str> = project
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Video && !track.hidden && !track.subtitles)
-        .map(|track| track.id.as_str())
-        .collect();
-    project
-        .clips
-        .iter()
-        .filter(|clip| clip.contains(at))
-        .filter(|clip| {
-            video_media(clip)
-                .and_then(|media| project.media(media))
-                .is_some_and(|media| media.kind == MediaKind::Video && media.effect.is_none())
-        })
-        .filter_map(|clip| {
-            order
-                .iter()
-                .position(|track| *track == clip.track)
-                .map(|rank| (rank, clip))
-        })
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, clip)| clip)
 }
 
 /// Lays the intro captions between frames `from` and `to` out again (captions.ts `placeCaptions`).
@@ -1755,6 +1501,7 @@ pub async fn place_captions(
                     media.fps,
                 );
             }
+            keep_off_burned(&mut glimpsed, media, &framing, frame, span);
         }
         if let Some(point) = pointed {
             if glimpsed.is_empty() {
@@ -2295,6 +2042,7 @@ pub async fn caption_speakers_tool(call: ToolCall) -> Answer {
     let to = call
         .number("end")
         .map_or(intro_to, |end| frame_of(end, fps));
+    captions::keep_look(&call)?;
     let summary = caption_speakers(&call.app, &call.project, from, to).await?;
     Ok(text(format!(
         "captioned {}–{}s: {}",
@@ -2483,12 +2231,12 @@ mod tests {
             Some([0.2, 0.1, 0.4, 0.3])
         );
         assert_eq!(box_shares(&[100.0, 200.0, 50.0, 400.0]), None);
-        assert_eq!(indexes_between(1.0, 2.0), vec![2, 3]);
+        assert_eq!(indexes_between(1.0, 2.0), vec![2, 3, 4]);
     }
 
     #[test]
     fn one_person_on_screen_keeps_the_caption_bottom_middle() {
-        let style = captions::caption_style(1920, 1080);
+        let style = captions::caption_style(1920, 1080, None);
         let speaker: Face = [-100.0, -300.0, 100.0, -60.0];
         let alone = vec![Glimpse {
             frame: 0.0,

@@ -418,7 +418,7 @@ async fn footage_is_subtitled_and_its_house_words_muted_and_starred() {
     )
     .await;
     assert!(
-        said.contains("burned_in is \"leave_off\" or \"cover\""),
+        said.contains("burned_in is \"leave_off\"") && said.contains("\"cover\""),
         "{said}"
     );
     let said = refused(
@@ -527,7 +527,16 @@ async fn the_subtitle_tools_check_what_they_are_given() {
         ])
     );
 
-    // A subtitle moved by hand goes back to the bottom middle.
+    // An edit's (it has a script) subtitle moved by hand goes back to the bottom middle.
+    client
+        .app
+        .store
+        .update(&id, "test", |project| {
+            project.script =
+                Some(serde_json::from_value(json!({ "title": "T", "blocks": [] })).unwrap());
+            Ok(())
+        })
+        .unwrap();
     let said = ok(&client, &id, "place_subtitles", json!({})).await;
     assert_eq!(said, r#"{"moved_back_to_bottom_middle":1}"#);
     let after = project(&client, &id).await;

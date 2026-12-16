@@ -1608,7 +1608,7 @@ pub fn completed_key(
 
 /// How many of the case's names the transcriber listened for; none, the research to do first.
 fn names(app: &App, project: &Project) -> Map<String, Value> {
-    let known = crate::mcp::tools::hearing::case_names(app, &project.id);
+    let known = crate::names::known(app, &project.id);
     let mut out = Map::new();
     out.insert("names_heard".to_owned(), json!(known.len()));
     if known.is_empty() {

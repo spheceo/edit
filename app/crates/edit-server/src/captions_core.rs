@@ -6,6 +6,7 @@
 //! Sound with its music taken out is its source's: the words are the source's. Heard before pyannote's voices were on,
 //! a transcript is given them now, once (voices.rs), and its voices named again (speakers.rs).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,13 +49,14 @@ pub async fn transcript_of(
     });
     let names = match project {
         Some(project) if media.has_audio && !voiceover => {
-            crate::mcp::tools::hearing::case_names(app, &project.id)
+            crate::names::case_names(app, project).await
         }
         _ => Vec::new(),
     };
     hearing::transcribe(app, &path, media.has_audio, &names, false, false);
     let started = Instant::now();
     let mut revoiced = false;
+    let mut reheard = false;
     loop {
         let status = app.media.status(&path);
         match status.transcript {
@@ -78,6 +80,30 @@ pub async fn transcript_of(
                         }
                         continue;
                     }
+                }
+                // Its new voices named before the subtitles read them (unnamed, they'd show as "speaker_0", white).
+                if reheard && crate::speakers::unnamed(&transcript) {
+                    reheard = false;
+                    if let Err(error) = crate::speakers::name_now(app, &path).await {
+                        let said = format!("{}: naming its voices: {error}", media.name);
+                        diag::warn("speakers", &said);
+                    }
+                    continue;
+                }
+                // Heard without the case's names: heard again with them (and those it had), once a run.
+                if !voiceover && reheard_for(&path, &transcript, &names) {
+                    (reheard, revoiced) = (true, false);
+                    diag::info(
+                        "media",
+                        &format!(
+                            "{}: heard again with the case's names ({})",
+                            media.name,
+                            names.len()
+                        ),
+                    );
+                    let names = crate::names::joined(&names, &transcript.keyterms);
+                    hearing::transcribe(app, &path, true, &names, true, false);
+                    continue;
                 }
                 return Ok(transcript);
             }
@@ -104,6 +130,20 @@ pub async fn transcript_of(
             }
         }
     }
+}
+
+/// Files heard again for a set of names in this run: a failed one isn't asked again and again.
+static REHEARD: parking_lot::Mutex<BTreeSet<(String, Vec<String>)>> =
+    parking_lot::Mutex::new(BTreeSet::new());
+
+/// Whether `path`, heard whole without most of `names`, is to be heard again for them now (said once a run).
+fn reheard_for(path: &str, transcript: &Transcript, names: &[String]) -> bool {
+    if transcript.heard.is_some() || crate::names::covers(&transcript.keyterms, names) {
+        return false;
+    }
+    let mut asked: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
+    asked.sort();
+    REHEARD.lock().insert((path.to_owned(), asked))
 }
 
 /// A media's transcript if it's already made (None when not, or unreadable): never heard or refined.

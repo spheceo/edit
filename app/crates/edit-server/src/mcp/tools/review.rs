@@ -647,12 +647,13 @@ pub fn edit_context(found: &Live, args: &Value) -> Value {
         .iter()
         .map(|own| {
             format!(
-                "{} {} {}s{} \"{}\"",
+                "{} {} {}s{} \"{}\"{}",
                 own.id,
                 media_kind(own),
                 fixed(own.duration, 1),
                 if own.has_audio { " sound" } else { "" },
-                own.name.chars().take(60).collect::<String>()
+                own.name.chars().take(60).collect::<String>(),
+                crate::burned_subtitles::row(own)
             )
         })
         .collect();
@@ -721,8 +722,18 @@ pub fn edit_context(found: &Live, args: &Value) -> Value {
                 serde_json::to_value(&project.people).unwrap_or(Value::Null),
             );
         }
+        // Each label: its lines, colour and the transcript voices it covers.
+        fields.insert(
+            "speaker_line_counts".to_owned(),
+            crate::people::summary(project),
+        );
         if !marked.is_empty() {
             fields.insert("markers".to_owned(), json!(marked));
+        }
+        if let Some(burned) =
+            crate::burned_subtitles::context(project, from.unwrap_or(0), to.unwrap_or(i64::MAX))
+        {
+            fields.insert("burned_subtitles".to_owned(), burned);
         }
     }
     // Clips last, cut to what fits.
@@ -758,6 +769,15 @@ pub fn edit_context(found: &Live, args: &Value) -> Value {
 pub async fn get_edit_context(call: ToolCall) -> Answer {
     let found = live(&call.app, &call.project)?;
     call.app.mcp.show_agent(&found, true);
+    // The first time, the timeline's footage is looked at for subtitles of its own.
+    crate::burned_subtitles::prepare(
+        &call.app,
+        &found.project,
+        0,
+        i64::MAX,
+        crate::burned_subtitles::CONTEXT_WAIT,
+    )
+    .await;
     let args = call.args.clone();
     let context =
         super::common::blocking(move || Ok(stable_stringify(&edit_context(&found, &args)))).await?;

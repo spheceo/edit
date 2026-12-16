@@ -108,14 +108,9 @@ fn texts(value: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// A kept JSON file; `None` when there's none or it can't be read.
-pub fn read(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-}
-
 /// The names kept in `path`, whatever sources they came from.
 pub fn kept(path: &Path) -> Vec<String> {
-    read(path).map_or_else(Vec::new, |value| texts(&value, "names"))
+    crate::seats::read(path).map_or_else(Vec::new, |value| texts(&value, "names"))
 }
 
 /// The names kept for project `id` (none asked for).
@@ -175,7 +170,7 @@ pub async fn names_for(
     }
     let hash = digest(title, given);
     let listed = || {
-        read(path)
+        crate::seats::read(path)
             .filter(|value| {
                 value.get("hash").and_then(Value::as_str) == Some(hash.as_str())
                     && value.get("names").is_some_and(Value::is_array)

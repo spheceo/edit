@@ -75,7 +75,26 @@ pub fn as_call<T>(tool: &str, client: &str, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// A clip the person changed by hand, as it was before and after (None: not there).
+#[derive(Clone, Debug)]
+pub struct HandEdit {
+    pub before: Option<edit_core::Clip>,
+    pub after: Option<edit_core::Clip>,
+    /// By an undo or a redo in the editor, whoever made the change it took back.
+    pub undone: bool,
+}
+
+/// Whose change `by` names, when it's the person's: Some(false) their own edit, Some(true) an undo or a redo.
+fn persons(by: &str) -> Option<bool> {
+    match by {
+        "person" => Some(false),
+        UNDO_ORIGIN | REDO_ORIGIN | UNDO_CHOSEN_ORIGIN => Some(true),
+        _ => None,
+    }
+}
+
 pub struct Changes {
+    pub(crate) home: PathBuf,
     dir: PathBuf,
     kept: Mutex<HashMap<String, Vec<Change>>>,
 }
@@ -83,6 +102,7 @@ pub struct Changes {
 impl Changes {
     pub fn new(home: &Path) -> Self {
         Self {
+            home: home.to_owned(),
             dir: home.join("projects").join("changes"),
             kept: Mutex::new(HashMap::new()),
         }
@@ -116,6 +136,73 @@ impl Changes {
             list.drain(..extra);
             list
         })
+    }
+
+    /// The person's own changes after revision `since` to the clips `pick` takes, oldest first, and the newest
+    /// revision looked at: each seen as the project was either side of it, by taking every change after it back from
+    /// `now`, so a clip they deleted, moved or lengthened is told from one an agent's re-run replaced since.
+    pub fn by_hand(
+        &self,
+        id: &str,
+        now: &edit_core::Project,
+        since: u64,
+        pick: impl Fn(&edit_core::Clip) -> bool,
+    ) -> (u64, Vec<HandEdit>) {
+        let mut kept = self.kept.lock();
+        let list = self.loaded(&mut kept, id);
+        let newest = list.last().map_or(0, |one| one.rev);
+        if !list
+            .iter()
+            .any(|one| one.rev > since && persons(&one.by).is_some())
+        {
+            return (newest, Vec::new());
+        }
+        let mut clips: HashMap<String, edit_core::Clip> = now
+            .clips
+            .iter()
+            .map(|clip| (clip.id.clone(), clip.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for change in list.iter().rev().take_while(|one| one.rev > since) {
+            let Some(undo) = change.undo.pointer("/lists/clips") else {
+                continue;
+            };
+            let listed = |name: &str| {
+                undo.get(name)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            };
+            let mut touched: std::collections::BTreeMap<String, Option<edit_core::Clip>> =
+                std::collections::BTreeMap::new();
+            for gone in listed("remove").filter_map(Value::as_str) {
+                touched.insert(gone.to_owned(), clips.remove(gone));
+            }
+            for put in listed("put") {
+                let Ok(clip) = edit_core::Clip::deserialize(put) else {
+                    continue;
+                };
+                let after = clips.insert(clip.id.clone(), clip.clone());
+                touched.entry(clip.id).or_insert(after);
+            }
+            let Some(undone) = persons(&change.by) else {
+                continue;
+            };
+            let mut edits: Vec<HandEdit> = touched
+                .into_iter()
+                .map(|(one, after)| HandEdit {
+                    before: clips.get(&one).cloned(),
+                    after,
+                    undone,
+                })
+                .filter(|edit| edit.before.iter().chain(&edit.after).any(&pick))
+                .collect();
+            // Within a change, a line put back comes after the ones taken away (so last here means first below).
+            edits.sort_by_key(|edit| edit.before.is_some());
+            out.extend(edits);
+        }
+        out.reverse();
+        (newest, out)
     }
 
     /// Notes the save from `before` to `after` by `origin` (nothing when nothing changed).
@@ -157,6 +244,10 @@ impl Changes {
             spans: change.clips.as_ref().map(|_| spans),
             ..change
         };
+        if let Some(undone) = persons(&change.by) {
+            let saved = (&*before.project, &*after.project);
+            crate::subtitle_fixes::note(self, id, after.rev, saved, undone);
+        }
         let mut kept = self.kept.lock();
         let list = self.loaded(&mut kept, id);
         list.push(change.clone());

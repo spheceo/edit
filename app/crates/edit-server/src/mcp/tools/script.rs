@@ -206,7 +206,7 @@ async fn case_articles(call: ToolCall) -> Answer {
 
 /// The words that name this case's people: its names and the edit's cast.
 fn case_words_of(app: &App, project: &str) -> Vec<String> {
-    let mut names = crate::mcp::tools::hearing::case_names(app, project);
+    let mut names = crate::names::known(app, project);
     if let Some(live) = app.store.get(project) {
         names.extend(live.project.people.iter().map(|person| person.name.clone()));
     }

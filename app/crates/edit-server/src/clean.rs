@@ -1097,7 +1097,7 @@ pub fn preview_project_clean(
 // The project's footage
 
 /// The media a script plays as one of our finished videos (project.ts `reusedMedia`).
-fn reused_media(project: &Project) -> HashSet<String> {
+pub(crate) fn reused_media(project: &Project) -> HashSet<String> {
     let mut out = HashSet::new();
     for block in project.script.iter().flat_map(|script| &script.blocks) {
         if let ScriptBlock::Footage {

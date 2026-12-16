@@ -4,9 +4,8 @@
 //! /api/host/channels/{channel}/words`, the word list a channel's captions and subtitles are held to as `edit words`
 //! reads it.
 //!
-//! Not here yet: the questioning stretches done the interrogation way (`interrogation` is checked, then they're
-//! subtitled with the rest), and a subtitled video's lines put under their speakers' faces by `place_subtitles` (every
-//! line goes back to the bottom middle).
+//! `repack_subtitles` with `interrogation` subtitles the whole span the plain way, then each stretch again the
+//! interrogation way: people talking over each other stacked, each speaker's lines under their face on a moving camera.
 
 use std::sync::Arc;
 
@@ -18,13 +17,14 @@ use axum::Router;
 use edit_core::{ClipContent, Project, Segment, SegmentKind};
 use serde_json::{json, Value};
 
+use crate::burned_subtitles::BurnedIn;
 use crate::http::body::{bad_shape, kind_of, Body};
 use crate::http::error::{bad, ApiResult};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::mcp::tools::common::{live, save};
 use crate::routes::{live_or_404, raw_json};
-use crate::subtitles::{self, Options, DEFAULT_HOLD_MS};
+use crate::subtitles::{self, Options, UnderFaces, DEFAULT_HOLD_MS};
 use crate::App;
 
 /// Seconds on the timeline as a frame.
@@ -38,18 +38,6 @@ fn span(call: &ToolCall, fps: f64, from: i64, to: i64) -> (i64, i64) {
         call.number("start").map_or(from, |at| frame_of(at, fps)),
         call.number("end").map_or(to, |at| frame_of(at, fps)),
     )
-}
-
-/// `burned_in`: "leave_off" (the default) or "cover".
-fn burned_in(call: &ToolCall) -> Result<(), String> {
-    match call.arg("burned_in") {
-        None => Ok(()),
-        Some(given) if given == "leave_off" || given == "cover" => Ok(()),
-        Some(_) => Err(
-            "burned_in is \"leave_off\" or \"cover\" (prefer clean_footage to remove burned-in subtitles)"
-                .into(),
-        ),
-    }
 }
 
 /// `hold_ms` when it's a number from 0 to 3000, else the default.
@@ -96,7 +84,7 @@ pub async fn repack_subtitles(call: ToolCall) -> Answer {
     let project = live(&call.app, &call.project)?.project;
     let fps = project.fps();
     let (from, to) = span(&call, fps, 0, project.duration());
-    burned_in(&call)?;
+    let burned_in = BurnedIn::of(call.arg("burned_in"))?;
     let overlap = call.flag("overlap") == Some(true);
     let options = Options {
         from,
@@ -104,10 +92,31 @@ pub async fn repack_subtitles(call: ToolCall) -> Answer {
         neglect: call.flag("neglect") == Some(true),
         hold_ms: hold_ms(call.number("hold_ms")),
         overlap,
-        faces: call.flag("faces").unwrap_or(overlap),
+        faces: UnderFaces::when(call.flag("faces").unwrap_or(overlap)),
+        burned_in,
     };
-    questioning(call.arg("interrogation"), fps, from, to)?;
-    let summary = subtitles::repack_subtitles(&call.app, &call.project, options).await?;
+    let stretches = questioning(call.arg("interrogation"), fps, from, to)?;
+    let mut summary =
+        subtitles::repack_subtitles(&call.app, &call.project, options.clone()).await?;
+    // Then each questioning stretch again, the interrogation way (each run replaces only its own span).
+    let mut questioned: Vec<Value> = Vec::new();
+    for (start, end) in stretches {
+        let stretch = Options {
+            from: start,
+            to: end,
+            overlap: true,
+            faces: UnderFaces::Moving,
+            ..options.clone()
+        };
+        let mut again = subtitles::repack_subtitles(&call.app, &call.project, stretch).await?;
+        let seconds = |frame: i64| Some(json!(format!("{:.2}", frame as f64 / fps)));
+        subtitles::note(&mut again, "start", seconds(start));
+        subtitles::note(&mut again, "end", seconds(end));
+        questioned.push(again);
+    }
+    if !questioned.is_empty() {
+        subtitles::note(&mut summary, "interrogation", Some(json!(questioned)));
+    }
     Ok(text(format!(
         "subtitled {:.2}–{:.2}s: {}",
         from as f64 / fps,
@@ -154,10 +163,15 @@ pub fn lock_subtitles(project: &mut Project, from: i64, to: i64) -> usize {
     moved
 }
 
-/// The agent's `place_subtitles`: an edit's subtitles back at the bottom middle.
+/// The agent's `place_subtitles`: an edit's (it has a script) subtitles back at the bottom middle; a subtitled video's
+/// off the faces under them (`faces::place_subtitles`).
 pub async fn place_subtitles(call: ToolCall) -> Answer {
     let project = live(&call.app, &call.project)?.project;
     let (from, to) = span(&call, project.fps(), 0, project.duration());
+    if project.script.is_none() {
+        let report = crate::faces::place_subtitles(&call.app, &call.project, from, to).await?;
+        return Ok(text(stable_stringify(&report)));
+    }
     let (_, moved) = save(&call, |project| Ok(lock_subtitles(project, from, to)))?;
     Ok(text(stable_stringify(
         &json!({ "moved_back_to_bottom_middle": moved }),
@@ -322,7 +336,8 @@ async fn repack_route(
         neglect,
         hold_ms: hold_ms(hold),
         overlap,
-        faces: overlap,
+        faces: UnderFaces::when(overlap),
+        burned_in: BurnedIn::LeaveOff,
     };
     let summary = subtitles::repack_subtitles(&app, &id, options)
         .await

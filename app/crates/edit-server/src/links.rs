@@ -341,7 +341,7 @@ async fn hear(
     coming: &coming::Coming,
 ) -> String {
     coming.say(format!("being transcribed (“{name}”)"));
-    let names = crate::mcp::tools::hearing::case_names(app, project);
+    let names = crate::names::known(app, project);
     let mut status = crate::hearing::transcribe(app, path, true, &names, false, true);
     let started = std::time::Instant::now();
     while status.transcript == Stage::Working && started.elapsed() < WORDS_MOST {

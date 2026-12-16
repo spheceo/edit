@@ -3,8 +3,8 @@
 //! closed, time removed, tracks tidied, media taken out, a still grabbed, and marked moments (markers.ts).
 //!
 //! Not here yet (the Bun server's refinements of these that rest on modules not ported): zoom capped at what a
-//! source's resolution holds (framing.ts), a blur bound to the moving picture it covers (blur_track.ts), one colour per
-//! person after a relabel (people.ts), "it's silent there" notes (silent.ts) and a project's background line.
+//! source's resolution holds (framing.ts), a blur bound to the moving picture it covers (blur_track.ts), "it's silent
+//! there" notes (silent.ts) and a project's background line.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,6 +22,7 @@ use super::project::{
 };
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
+use crate::people;
 
 /// How much of a project get_project sends at once (characters).
 const BUDGET: usize = 36_000;
@@ -303,6 +304,9 @@ pub async fn update_clip(call: ToolCall) -> Answer {
         if let Some(short) = runs_out(&alone, &before) {
             return Err(short);
         }
+        if touches_people(&patch) {
+            people::one_colour_per_person(project);
+        }
         Ok(())
     })?;
     let clip = after.project.clip(&clip_id).map_or(Value::Null, clip_json);
@@ -349,6 +353,73 @@ fn label_text(clip: &Clip) -> Option<&str> {
     }
 }
 
+/// Who a text clip's words are (its label, or a subtitle's or quote's name), as people are keyed.
+fn words_key(clip: &Clip) -> Option<String> {
+    if !matches!(clip.content, ClipContent::Text { .. }) {
+        return None;
+    }
+    relabel_key(label_text(clip), clip.name.as_deref())
+}
+
+fn relabel_key(label: Option<&str>, name: Option<&str>) -> Option<String> {
+    let said = label.filter(|label| !label.trim().is_empty()).or_else(|| {
+        let name = name?;
+        name.strip_prefix(people::SUBTITLE_PREFIX)
+            .or_else(|| name.strip_prefix(people::QUOTE_PREFIX))
+    });
+    said.map(people::person_key).filter(|key| !key.is_empty())
+}
+
+/// A relabel that would put one person's `picked` lines under another of the cast, refused in words.
+fn merges(project: &Project, picked: &HashSet<String>, patch: &Value) -> Option<String> {
+    let field = |path: &str| patch.pointer(path).and_then(Value::as_str);
+    let key = relabel_key(field("/style/label/text"), field("/name"))?;
+    let answers_to = |person: &edit_core::Person, key: &str| {
+        [&person.id, &person.name, &person.label]
+            .into_iter()
+            .chain(&person.names)
+            .any(|one| people::person_key(one) == key)
+    };
+    let shown = |person: &edit_core::Person| {
+        if person.label.is_empty() {
+            person.name.clone()
+        } else {
+            person.label.clone()
+        }
+    };
+    let target = project.people.iter().find(|one| answers_to(one, &key))?;
+    let mut merging: Vec<(String, String)> = Vec::new();
+    for clip in project
+        .clips
+        .iter()
+        .filter(|clip| picked.contains(&clip.id))
+    {
+        let Some(from) = words_key(clip).filter(|from| *from != key) else {
+            continue;
+        };
+        let own = project
+            .people
+            .iter()
+            .find(|one| Some(&one.id) == clip.person.as_ref());
+        if own.is_some_and(|own| own.id == target.id)
+            || answers_to(target, &from)
+            || merging.iter().any(|(one, _)| *one == from)
+        {
+            continue;
+        }
+        let who = own.map_or_else(|| from.clone(), shown);
+        merging.push((from, who));
+    }
+    let who: Vec<String> = merging.into_iter().take(4).map(|(_, who)| who).collect();
+    (!who.is_empty()).then(|| {
+        format!(
+            "relabel would merge {} into {}; nothing changed. If they are the same person, call update_clips again with merge: true",
+            who.join(", "),
+            shown(target)
+        )
+    })
+}
+
 /// Clips picked by ids, label, person, track or a span, patched alike (updateClips).
 pub async fn update_clips(call: ToolCall) -> Answer {
     let role = call.string("role").map(str::to_owned);
@@ -376,7 +447,8 @@ pub async fn update_clips(call: ToolCall) -> Answer {
         return Err("pick the clips: clip_ids, label, person or track".into());
     }
     let (from_given, to_given) = (call.number("start"), call.number("end"));
-    let (_, changed) = save(&call, |project| {
+    let merge = call.flag("merge") == Some(true);
+    let (_, (changed, cast)) = save(&call, |project| {
         let before: HashMap<String, Option<String>> = project
             .clips
             .iter()
@@ -443,6 +515,11 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             })
             .map(|clip| clip.id.clone())
             .collect();
+        if !merge {
+            if let Some(refused) = merges(project, &picked, &patch) {
+                return Err(refused);
+            }
+        }
         let mut changed = Vec::new();
         let order: Vec<String> = project.clips.iter().map(|clip| clip.id.clone()).collect();
         for id in order {
@@ -471,14 +548,37 @@ pub async fn update_clips(call: ToolCall) -> Answer {
         if let Some(short) = runs_out(project, &before) {
             return Err(short);
         }
-        Ok(changed)
+        // A relabel, recolour or role: one colour per person, everywhere.
+        let cast = ((touches_people(&patch) || role.is_some()) && !changed.is_empty())
+            .then(|| people::one_colour_per_person(project));
+        Ok((changed, cast))
     })?;
     if changed.is_empty() {
         return Ok(text("no clips matched; nothing changed"));
     }
-    let _ = touches_people(&patch);
+    // The colour code said as it is: "one colour each, kept apart" had the agent recolouring people who share a role's
+    // colour minutes apart, each try put back.
+    let mut said = String::new();
+    if let Some(cast) = cast {
+        said = format!(
+            "\npeople (each in their role's colour everywhere; two share one only when their lines are never within {} minutes of each other, so never on screen near each other): {}",
+            people::APART_IN_TIME / 60.0,
+            stable_stringify(&cast)
+        );
+        let colour = ["/style/color", "/style/label/color"]
+            .iter()
+            .any(|path| patch.pointer(path).is_some());
+        let recoloured = cast.as_array().into_iter().flatten();
+        if colour
+            && recoloured
+                .into_iter()
+                .any(|one| one["recoloured"] != json!(0))
+        {
+            said.push_str("\nA colour set by hand that isn't the person's role's goes back to it: that's the team's colour code, not a fault. For another colour, give the person another role (person + role).");
+        }
+    }
     Ok(text(format!(
-        "updated {} clip(s): {}",
+        "updated {} clip(s): {}{said}",
         changed.len(),
         changed.join(", ")
     )))

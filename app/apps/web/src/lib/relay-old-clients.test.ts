@@ -1,6 +1,7 @@
 // Older builds against today's relay (TODO "No release check runs an old client against the new relay"): the live
 // relay is deployed with each nightly, and every older build still on the team's Macs then talks to the new one; twice
-// a relay change broke them. For each of the last five nightlies, its server's source (read from its tag) is combed
+// a relay change broke them. For each of the last five nightlies, its server's source (read from its tag: the Bun
+// server's `.ts` before nightly-138, the Rust server's `.rs` from then on) is combed
 // for (a) the relay routes it calls, (b) the cloud functions it calls through the relay, and (c) the `edit/<prefix>/`
 // keys it writes, and today's relay must still route (a) (asked of it as its Worker, with a stand-in for everything
 // behind it), still allow (b), and still let a teammate write (c). Check's TS leg runs this, and a nightly ships only
@@ -29,7 +30,11 @@ import fixtures from "./relay-old-clients.fixtures.json";
 
 /** How many nightlies back are checked. */
 const BACK = 5;
-const SERVER = "app/apps/server/src/";
+/** Where a build's server lives: the Bun server's TypeScript, then (nightly-138 on) the Rust server. */
+const SERVERS = [
+  { dir: "app/apps/server/src/", ext: ".ts" },
+  { dir: "app/crates/edit-server/src/", ext: ".rs" },
+];
 
 const git = (args: string[], input?: string): string => execFileSync("git", args, { cwd: top(), encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"], ...(input === undefined ? {} : { input }) });
 let root: string | null = null;
@@ -67,9 +72,13 @@ function nightlies(): { tags: string[] } | { why: string } {
   }
 }
 
-/** Each `.ts` file of the server's source at `tag`, read in one go. */
+/** Each source file of the server at `tag` (`SERVERS`), read in one go. */
 function sources(tag: string): { path: string; text: string }[] {
-  const paths = git(["ls-tree", "-r", "--name-only", tag, SERVER]).split("\n").filter((one) => one.endsWith(".ts") && !one.endsWith(".d.ts"));
+  const paths = SERVERS.flatMap(({ dir, ext }) =>
+    git(["ls-tree", "-r", "--name-only", tag, dir])
+      .split("\n")
+      .filter((one) => one.endsWith(ext) && !one.endsWith(".d.ts")),
+  );
   // Each object as "<sha> blob <bytes>\n<content>\n", its size in bytes: read as bytes, not text.
   const out = execFileSync("git", ["cat-file", "--batch"], { cwd: top(), input: paths.map((path) => `${tag}:${path}`).join("\n") + "\n", maxBuffer: 256 * 1024 * 1024 });
   const files: { path: string; text: string }[] = [];
@@ -77,11 +86,21 @@ function sources(tag: string): { path: string; text: string }[] {
   for (const path of paths) {
     const end = out.indexOf(10, at);
     const size = Number(out.subarray(at, end).toString("utf8").split(" ")[2]);
-    files.push({ path, text: out.subarray(end + 1, end + 1 + size).toString("utf8") });
+    const text = out.subarray(end + 1, end + 1 + size).toString("utf8");
+    files.push({ path, text: path.endsWith(".rs") ? rustCode(text) : text });
     at = end + 1 + size + 1;
   }
   return files;
 }
+
+/** A Rust file without what never runs against the relay: its `#[cfg(test)]` module (kept last) and its comments. */
+function rustCode(text: string): string {
+  const tests = text.search(/^#\[cfg\(test\)\]\s*\nmod /mu);
+  return (tests === -1 ? text : text.slice(0, tests)).replace(/^\s*\/\/.*$/gmu, "");
+}
+
+/** `edit/` prefixes a build names without writing there: cloud.rs shapes a `writer/scripts/` key as `edit/scripts/` only to check it. */
+const NOT_WRITTEN = new Set(["edit/scripts/"]);
 
 export type Route = { method: string | null; path: string };
 export type Call = { kind: string | null; name: string };
@@ -92,8 +111,8 @@ export function asks(files: { path: string; text: string }[]): { routes: Route[]
   const calls = new Map<string, Call>();
   const prefixes = new Set<string>();
   const route = (method: string | null, raw: string) => {
-    // A path built on (`/v1/cloud/${path}`, `/v1/remover/jobs/${id}`): its static part, any one segment after it.
-    let path = raw.split(/[?$]/u)[0]!;
+    // A path built on (`/v1/cloud/${path}`, `/v1/remover/jobs/${id}`, Rust's "/v1/cloud/r2/{key}"): its static part, any one segment after it.
+    let path = raw.split(/[?${]/u)[0]!;
     if (path === "/v1/" || path === "/v1/cloud/" || path === "/v1/cloud/writer/") return;
     if (path.endsWith("/")) path += "x";
     const key = `${method ?? "*"} ${path}`;
@@ -102,13 +121,14 @@ export function asks(files: { path: string; text: string }[]): { routes: Route[]
   for (const { path, text } of files) {
     for (const found of text.matchAll(/"(GET|POST|PUT|DELETE)"\s*,\s*[`"'](\/v1\/[^`"']*)/gu)) route(found[1]!, found[2]!);
     for (const found of text.matchAll(/[`"'](\/v1\/[A-Za-z0-9/_.${}-]*)/gu)) route(null, found[1]!);
-    // cloud.ts `relayJson(path)`: POST /v1/cloud/<path>; Script mode's writer/cloud.ts `call(route)`: POST /v1/cloud/writer/<route>.
-    for (const found of text.matchAll(/relayJson\(\s*"([a-z0-9/_-]+)"/gu)) route("POST", `/v1/cloud/${found[1]}`);
-    if (path.endsWith("writer/cloud.ts")) for (const found of text.matchAll(/\bcall\(\s*"([a-z0-9/_-]+)"/gu)) route("POST", `/v1/cloud/writer/${found[1]}`);
+    // cloud.ts `relayJson(path)` (cloud.rs `relay_json`): POST /v1/cloud/<path>; Script mode's writer/cloud.ts `call(route)`
+    // (writer/cloud.rs `call(app, route, …)`): POST /v1/cloud/writer/<route>.
+    for (const found of text.matchAll(/(?:relayJson|relay_json)\(\s*"([a-z0-9/_-]+)"/gu)) route("POST", `/v1/cloud/${found[1]}`);
+    if (/writer\/cloud\.(ts|rs)$/u.test(path)) for (const found of text.matchAll(/\bcall\(\s*(?:app\s*,\s*)?"([a-z0-9/_-]+)"/gu)) route("POST", `/v1/cloud/writer/${found[1]}`);
     for (const found of text.matchAll(/"((?:edit|reviews|writer|channels|groups|ideas|thumbnails):[A-Za-z_]+)"/gu)) {
       const before = text.slice(Math.max(0, found.index - 80), found.index);
       // Its kind only where the call says it: `cloud.query("…"`, `convexCall("query", "…"`, `kind: "query", path: "…"`.
-      const said = /(?:\b(query|mutation|action)(?:<[^>]*>)?\(\s*|"(query|mutation|action)"\s*,\s*|kind:\s*"(query|mutation|action)"\s*,\s*path:\s*)$/u.exec(before);
+      const said = /(?:\b(query|mutation|action)(?:(?:::)?<[^>]*>)?\(\s*|"(query|mutation|action)"\s*,\s*|kind:\s*"(query|mutation|action)"\s*,\s*path:\s*)$/u.exec(before);
       const kind = said === null ? null : (said[1] ?? said[2] ?? said[3] ?? null);
       const key = `${kind ?? "*"} ${found[1]}`;
       if (!calls.has(key)) calls.set(key, { kind, name: found[1]! });
@@ -208,7 +228,7 @@ describe("the last nightlies against today's relay", () => {
       const { routes: wanted, calls, prefixes } = asks(sources(tag));
       for (const route of wanted) if (!(await routes(route, bearer))) problems.push(`${tag} calls ${route.method ?? "GET/POST"} ${route.path}: today's relay doesn't route it`);
       for (const call of calls) if (!allowed(call)) problems.push(`${tag} calls ${call.kind ?? "the function"} ${call.name}: today's relay doesn't allow it`);
-      for (const prefix of prefixes) if (!READ_ONLY.includes(prefix) && !WRITABLE.some((one) => prefix.startsWith(one))) problems.push(`${tag} names ${prefix}: today's relay doesn't let a teammate write there`);
+      for (const prefix of prefixes) if (!NOT_WRITTEN.has(prefix) && !READ_ONLY.includes(prefix) && !WRITABLE.some((one) => prefix.startsWith(one))) problems.push(`${tag} names ${prefix}: today's relay doesn't let a teammate write there`);
       // The comb found something: an empty build would pass everything.
       expect(wanted.length, `${tag}'s relay routes`).toBeGreaterThan(10);
       expect(calls.length, `${tag}'s cloud functions`).toBeGreaterThan(20);
@@ -262,8 +282,8 @@ it("tells older clients to fall back to local removal", async () => {
 describe("the comb", () => {
   it("finds routes with their methods, built paths, cloud functions with their kinds, and edit/ prefixes", () => {
     const found = asks([
-      { path: `${SERVER}a.ts`, text: 'relay.json("GET", `/v1/ideas/lanes?${on}`); relay.call("POST", "/v1/speech", body); fetch(`/v1/remover/jobs/${id}`); relayJson("r2/presign", {}); cloud.mutation("edit:commitProject", {}); const key = `edit/exports/${id}`; const x = "https://api.elevenlabs.io/v1/speech-to-text";' },
-      { path: `${SERVER}writer/cloud.ts`, text: 'call("convex", { kind: "query", path: "writer:getScript" })' },
+      { path: `${SERVERS[0]!.dir}a.ts`, text: 'relay.json("GET", `/v1/ideas/lanes?${on}`); relay.call("POST", "/v1/speech", body); fetch(`/v1/remover/jobs/${id}`); relayJson("r2/presign", {}); cloud.mutation("edit:commitProject", {}); const key = `edit/exports/${id}`; const x = "https://api.elevenlabs.io/v1/speech-to-text";' },
+      { path: `${SERVERS[0]!.dir}writer/cloud.ts`, text: 'call("convex", { kind: "query", path: "writer:getScript" })' },
     ]);
     expect(found.routes).toEqual(
       expect.arrayContaining([
@@ -280,5 +300,24 @@ describe("the comb", () => {
     expect(allowed({ kind: "mutation", name: "edit:commitProject" })).toBe(true);
     expect(allowed({ kind: "query", name: "edit:commitProject" })).toBe(false);
     expect(allowed({ kind: "mutation", name: "edit:noSuchThing" })).toBe(false);
+  });
+
+  it("reads the Rust server too, without its comments or its tests", () => {
+    const rust = SERVERS[1]!.dir;
+    const text = (code: string) => rustCode(code);
+    const found = asks([
+      { path: `${rust}cloud.rs`, text: text('//! the relay (`/v1/cloud/nope/*`)\nlet a = self.relay_json("r2/url", &body).await?;\nrelay.get(&format!("/v1/cloud/r2/{key}"));\ncloud.query::<Value>("edit:getMedia", &json!({}));\nlet k = format!("edit/exports/{id}");\n#[cfg(test)]\nmod tests {\n  assert!(valid_key("edit/other/x"));\n}\n') },
+      { path: `${rust}writer/cloud.rs`, text: text('let answer = call(app, "r2/head", &json!({"key": key})).await?;') },
+    ]);
+    expect(found.routes).toEqual(
+      expect.arrayContaining([
+        { method: "POST", path: "/v1/cloud/r2/url" },
+        { method: null, path: "/v1/cloud/r2/x" },
+        { method: "POST", path: "/v1/cloud/writer/r2/head" },
+      ]),
+    );
+    expect(found.routes.some((one) => one.path.includes("nope"))).toBe(false);
+    expect(found.calls).toEqual([{ kind: "query", name: "edit:getMedia" }]);
+    expect(found.prefixes).toEqual(["edit/exports/"]);
   });
 });

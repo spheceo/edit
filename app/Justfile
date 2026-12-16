@@ -333,19 +333,24 @@ check-rust:
     cargo clippy -p edit-wasm --target wasm32-unknown-unknown -- -D warnings
 
 # Edit's server's tests (crates/edit-server), `shard` of them: its test files dealt out in turn (1/2 and 2/2 are
-# CI's halves, side by side), its own unit tests with the first. Its codegen split finer than the dev profile's, so a
-# test build recompiles less of it after a change.
+# CI's halves, side by side) and its own unit tests (`unit`, a CI job of their own), or all of it (1/1). The unit
+# tests compile the whole server a second time: with the first half, the two compiles ran at once on CI's Mac and took
+# 41 of its 45 minutes (Dec 16), where the second half, which compiles it once, took 14. Its codegen split finer than
+# the dev profile's, so a test build recompiles less of it after a change.
 check-server shard="1/1":
     #!/usr/bin/env bash
     set -euo pipefail
-    IFS=/ read -r part of <<<"{{shard}}"
     args=()
-    if [ "$part" = 1 ]; then args+=(--lib --bins); fi
-    at=0
-    for file in $(ls crates/edit-server/tests/*.rs | sort); do
-        if [ $((at % of + 1)) = "$part" ]; then args+=(--test "$(basename "$file" .rs)"); fi
-        at=$((at + 1))
-    done
+    case "{{shard}}" in unit | 1/1) args+=(--lib) ;; esac
+    if [ "{{shard}}" != unit ]; then
+        IFS=/ read -r part of <<<"{{shard}}"
+        if [ "$part" = 1 ]; then args+=(--bins); fi
+        at=0
+        for file in $(ls crates/edit-server/tests/*.rs | sort); do
+            if [ $((at % of + 1)) = "$part" ]; then args+=(--test "$(basename "$file" .rs)"); fi
+            at=$((at + 1))
+        done
+    fi
     cargo test --config 'profile.dev.package.edit-server.codegen-units=255' -p edit-server "${args[@]}"
 
 # The generated TS types are committed: they must match the Rust.

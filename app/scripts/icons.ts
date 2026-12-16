@@ -9,8 +9,10 @@
 // - The relay (assets/brand/edit-icon.svg, apps/relay/src/manifest.ts ICON_SVG): Default, for accounts.spheceo.com.
 // - The Mac (crates/edit-window/icons): Edit.app's icon.icns for macOS before 26 and Tauri's PNGs, made from Default's
 //   glass (assets/brand/glass/default.png) once the Mac has rendered it, else from the flat tile. The glass of each
-//   style (assets/brand/glass/<style>.png, the Dock's while Edit runs: src/dock_icon.rs) and Assets.car (Default's
-//   live glass on macOS 26) come from Xcode's Icon Composer tools on a Mac: `bun scripts/icons.ts --mac`.
+//   style (assets/brand/glass/<style>.png, on Apple's grid: the Dock's while Edit runs, src/dock_icon.rs) and
+//   Assets.car (Default's live glass on macOS 26, its icon named AppIcon) come from Xcode's Icon Composer tools on a
+//   Mac: `bun scripts/icons.ts --mac`. Tauri bundles Assets.car from tauri.conf.json's icons and sets
+//   CFBundleIconName from it; icon.icns stays CFBundleIconFile, what macOS 13–15 show.
 //
 // Needs rsvg-convert (librsvg) and ImageMagick's magick; --mac needs Xcode 26.
 
@@ -184,12 +186,16 @@ async function mac(): Promise<void> {
   const ictool = join(xcode, "Contents/Applications/Icon Composer.app/Contents/Executables/ictool");
   if (!existsSync(ictool)) throw new Error(`no ictool at ${ictool}: Xcode 26 or later is needed`);
   mkdirSync(GLASS, { recursive: true });
-  for (const name of STYLES) {
-    const to = join(GLASS, `${name}.png`);
-    await $`${ictool} ${join(SOURCE, `${name}.icon`)} --export-image --output-file ${to} --platform macOS --rendition Default --width 1024 --height 1024 --scale 1`.quiet();
-  }
   const work = mkdtempSync(join(tmpdir(), "edit-car-"));
   try {
+    // ictool draws the tile edge to edge: it goes on Apple's grid with the flat icon's shadow, as an .icns's
+    // picture sits, or the Dock would show it larger than every other app's.
+    for (const name of STYLES) {
+      const glass = join(work, `${name}.png`);
+      await $`${ictool} ${join(SOURCE, `${name}.icon`)} --export-image --output-file ${glass} --platform macOS --rendition Default --width ${GRID_TILE} --height ${GRID_TILE} --scale 1`.quiet();
+      const shadow = ["(", glass, "-background", "black", "-shadow", "30x12+0+0", ")"];
+      await $`magick -size 1024x1024 xc:none ${shadow} -gravity center -geometry +0+10 -composite ${glass} -geometry +0+0 -composite -strip ${`PNG32:${join(GLASS, `${name}.png`)}`}`.quiet();
+    }
     await $`cp -R ${join(SOURCE, "default.icon")} ${join(work, "AppIcon.icon")}`;
     const out = join(work, "out");
     mkdirSync(out);

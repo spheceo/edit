@@ -1,7 +1,8 @@
-// Footage the footage sweep cleared (the relay's footage.ts: the project was Done and left untouched), said once
-// as the project opens, with one answer: bring it back. The server fetches each source again from where it came
-// from (refetch.rs); one it can't is named first with why, and a place for a link to the same video, or it's left
-// out. The fetching shows over the picture as an import's does (Viewer, `job.back`).
+// Footage the footage sweep cleared (the relay's footage.ts: the project was Done, or untouched, and left), brought
+// back as the project opens with nothing asked: the server fetches each source again from where it came from
+// (refetch.rs), and the fetching shows over the picture as an import's does (Viewer, `job.back`). Only a source it
+// can't fetch is asked about, named with why and a place for a link to the same video, or it's left out; and a
+// bring-back that failed says so, with the one answer: try again.
 
 import { useEffect, useState } from "react";
 
@@ -24,25 +25,38 @@ export function FootageBack() {
   const [failed, setFailed] = useState<unknown>(null);
 
   useEffect(() => {
-    if (id === "") return;
+    if (id === "" || blocked) return;
     let live = true;
     setOpen(false);
     setMissing(null);
     setLinks({});
     setFailed(null);
-    api
-      .footageCleared(id)
-      .then(({ cleared, job }) => {
-        if (!live) return;
-        if (job !== null && job.state !== "failed") useEditor.setState({ scriptJob: job });
-        setOpen(cleared !== null && (job === null || job.state === "failed"));
-      })
+    void (async () => {
+      const { cleared, job } = await api.footageCleared(id);
+      if (!live) return;
+      if (job !== null && job.state !== "failed") useEditor.setState({ scriptJob: job });
+      if (cleared === null || (job !== null && job.state !== "failed")) return;
+      if (job?.state === "failed") {
+        setFailed(job.error ?? "The footage didn't all come back.");
+        setOpen(true);
+        return;
+      }
+      // Brought back at once; only what can't be fetched is asked about.
+      const { missing: found } = await api.unfetchableFootage(id);
+      if (!live) return;
+      if (found.length > 0) {
+        setMissing(found);
+        setOpen(true);
+        return;
+      }
+      await api.bringFootageBack(id, {}, []);
+    })()
       // Offline, or a server from before: nothing to say.
       .catch(() => {});
     return () => {
       live = false;
     };
-  }, [id]);
+  }, [id, blocked]);
 
   // A source that didn't come back: asked again, with why, instead of a failure over the picture.
   useEffect(() => {

@@ -23,7 +23,21 @@ const settle = () => act(async () => { for (let n = 0; n < 5; n++) await Promise
 const button = (words: string) => [...document.querySelectorAll("button")].find((one) => one.textContent === words);
 
 describe("FootageBack", () => {
-  it("says the footage was cleared, names what can't be fetched, and brings the rest back with the links given", async () => {
+  it("brings cleared footage back as the project opens, asking nothing when every file can be fetched", async () => {
+    useEditor.setState({ project: { id: "p0" } as never, cloud: null, scriptJob: null });
+    vi.spyOn(api, "footageCleared").mockResolvedValue({ cleared: { at: 1, media: [] }, job: null });
+    vi.spyOn(api, "unfetchableFootage").mockResolvedValue({ missing: [] });
+    const back = vi.spyOn(api, "bringFootageBack").mockResolvedValue({ started: true });
+    const container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root!.render(<FootageBack />));
+    await settle();
+    expect(back).toHaveBeenCalledWith("p0", {}, []);
+    expect(document.body.textContent).toBe("");
+  });
+
+  it("asks only about what can't be fetched, and brings the rest back with the links given", async () => {
     useEditor.setState({ project: { id: "p1" } as never, cloud: null, scriptJob: null });
     vi.spyOn(api, "footageCleared").mockResolvedValue({ cleared: { at: 1, media: [] }, job: null });
     vi.spyOn(api, "unfetchableFootage").mockResolvedValue({ missing: [
@@ -36,9 +50,7 @@ describe("FootageBack", () => {
     root = createRoot(container);
     act(() => root!.render(<FootageBack />));
     await settle();
-    expect(document.body.textContent).toContain("This project’s footage was cleared to save space.");
-    await act(async () => button("Bring the footage back")!.click());
-    await settle();
+    expect(back).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("2 files can’t be fetched");
     expect(document.body.textContent).toContain("Interview.mov");
     // A link for one; the other goes without.

@@ -442,6 +442,9 @@ export const fileStore = (r2: R2): FileStore => ({
     await Promise.all(keys.map((key) => r2Fetch(r2, "DELETE", key, {}, { allow404: true })));
   },
   url: (key) => objectUrl(r2, "GET", key, {}, HOUR),
+  async exists(key) {
+    return (await r2Fetch(r2, "HEAD", key, {}, { allow404: true })).status !== 404;
+  },
 });
 
 /**
@@ -833,17 +836,33 @@ export async function sweepFootage(env: CloudEnv): Promise<unknown> {
   return answer;
 }
 
+/** Where the script archive keeps, between runs, why each script it read waits (db/ports/script-archive.ts `known`). */
+const ARCHIVE_KNOWN = "writer/archive/known.json";
+
 /**
  * Idle scripts' footage archived, once a day beside the footage sweep (db/ports/script-archive.ts): its report, or
- * null when there's no D1 or R2 here.
+ * null when there's no D1 or R2 here. What it learned of the scripts that wait is kept on R2 for the next run.
  */
 export async function archiveScripts(env: CloudEnv): Promise<unknown> {
   const r2 = r2Config(env);
   const backend = r2 === null ? null : await backendNow(env, fileStore(r2));
   if (!r2 || backend === null) return null;
-  const answer = await backend.archiveScripts();
+  let known: unknown = [];
+  try {
+    const kept = await r2Fetch(r2, "GET", ARCHIVE_KNOWN, {}, { allow404: true });
+    if (kept.status !== 404) known = JSON.parse(await kept.text()) as unknown;
+  } catch {
+    known = [];
+  }
+  const fits = (one: unknown) => {
+    const entry = one as Record<string, unknown> | null;
+    return typeof entry === "object" && entry !== null && typeof entry.scriptId === "string" && typeof entry.changedAt === "number" && typeof entry.why === "string" && Object.keys(entry).length === 3;
+  };
+  const answer = await backend.archiveScripts(Array.isArray(known) ? known.filter(fits) : []);
   if (answer === undefined) throw new Error("footage:archiveScripts didn't answer");
-  return answer;
+  const { known: next, ...report } = (answer ?? {}) as Record<string, unknown>;
+  if (Array.isArray(next)) await r2Fetch(r2, "PUT", ARCHIVE_KNOWN, {}, { body: JSON.stringify(next), headers: { "content-type": "application/json" } });
+  return report;
 }
 
 /**

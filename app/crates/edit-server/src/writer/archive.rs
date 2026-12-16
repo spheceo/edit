@@ -1,8 +1,10 @@
 //! Archived scripts (script/archive.ts). A script's footage goes from the cloud to free space: the footage sweep's
 //! archive (the relay's script-archive.ts: untouched 15 days, every recording told to come back), or Repack's page
 //! before it. Its row says `archived: {at, by, freedBytes}`; when the cloud says so, this Mac deletes the script's
-//! footage too. The script, its transcripts, versions, chat and every other small file stay, so it still lists and
-//! reads, read-only. A file from the Mac's disk outside the script's folder is never touched.
+//! footage too: after the sweep's, only what the cloud named at the script's own keys (what the sweep took), so a
+//! recording only this Mac has stays for the restore. The script, its transcripts, versions, chat and every other small
+//! file stay, so it still lists and reads, read-only. A file from the Mac's disk outside the script's folder is never
+//! touched.
 //!
 //! It comes back as it's opened, with nothing asked (`on_open` as the page says it has it open, and each `react`
 //! round): only on the Mac working on it (its page open here and its lease ours, or the cloud keeping none), as
@@ -10,13 +12,17 @@
 //! anything. The restore (storage.rs `bring_back`) fetches the recordings from where they came from and makes the
 //! preview again, and the archive comes off (`writer:clearRestore` with `back`) only once the preview is here. When it
 //! can't come back the page says why (`failure`), with Try again and Go on without it (`go_on`: the script back without
-//! its footage); a try that failed isn't made again by itself for AGAIN_MS. `restore` set on Repack's page starts one
-//! on any Mac.
+//! its footage); a try that failed isn't made again by itself for AGAIN_MS, nor at all when it can't change
+//! (`settled`). `restore` set on Repack's page starts one on any Mac.
 //!
 //! `<data>/cloud/archive.json`: `{id: {archived, restore}}` as the pull heard it; `archive-local.json`: `{id:
-//! {purgedFor, restoredFor, back, told, restoring, missing, failure, failedAt}}`, this Mac's side. `back`: restored by
-//! a build that makes the preview again. A `restoredFor` without it (nightly-139 or before, whose restore couldn't make
-//! a compilation's preview) doesn't end the footage sweep's archive here, and the relay keeps that archive too.
+//! {purgedFor, restoredFor, back, told, missing, failure, failedAt, settled, gone}}`, this Mac's side. `back`: restored
+//! by a build that makes the preview again. Whether it's coming back is its job here (never kept on disk, so an Edit
+//! that quits partway leaves nothing stuck). `settled`: the last try failed in a way trying again by itself won't
+//! change (storage.rs `settled`), so it's tried again only when asked. `gone`: what the archive deleted from the cloud
+//! that didn't come back, by its dead key, which no push names again. A `restoredFor` without `back` (nightly-139 or
+//! before, whose restore couldn't make a compilation's preview) doesn't end the footage sweep's archive here, and the
+//! relay keeps that archive too.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,6 +123,12 @@ fn restored(state: Option<&Value>, local: Option<&Value>) -> bool {
     restored_for(local) == Some(at) && (flag(local, "back") || archived_by(state) != SWEEP)
 }
 
+/// Whether it may be tried by itself now: not after a failure a retry won't change (`settled`: what came back wasn't the
+/// video, or it can't be fetched), nor within AGAIN_MS of one that may.
+fn may_try(local: Option<&Value>, now: u64) -> bool {
+    !flag(local, "settled") && !failed_lately(local, now)
+}
+
 /// Whether a try that failed is recent enough that it isn't made again by itself.
 fn failed_lately(local: Option<&Value>, now: u64) -> bool {
     local
@@ -148,7 +160,8 @@ pub fn state(app: &App, data: &Path, id: &str) -> Option<Value> {
         return None;
     }
     let archived = found.and_then(|one| one.get("archived"));
-    let restoring = flag(local, "restoring") || app.writer.jobs.running(id);
+    // Its job here, never a mark kept on disk: one left by an Edit that quit partway would hold it forever.
+    let restoring = app.writer.jobs.running(id);
     let failure = local
         .and_then(|one| one.get("failure"))
         .filter(|_| !restoring)
@@ -201,8 +214,7 @@ pub fn react(app: &Arc<App>, data: &Path) {
             }
             continue;
         }
-        let restoring = flag(local, "restoring");
-        if found.get("restore").is_some_and(Value::is_object) && !restoring {
+        if found.get("restore").is_some_and(Value::is_object) && may_try(local, now) {
             if let Err(error) = start_restore(app, data, &id) {
                 diag::warn(
                     "writer",
@@ -221,7 +233,13 @@ pub fn react(app: &Arc<App>, data: &Path) {
         if let Some(at) =
             at.filter(|at| purged_for != Some(*at) && restored_for(local) != Some(*at))
         {
-            let freed = storage::purge(&dir);
+            // The sweep took only the footage the cloud named at the script's own keys: only that goes here. A
+            // recording only this Mac has (a joined case's, a compilation's copy) stays, for the restore to use.
+            let freed = if archived_by(Some(&found)) == SWEEP {
+                storage::purge_named(&dir, &own_footage(app, data, &id))
+            } else {
+                storage::purge(&dir)
+            };
             diag::info(
                 "writer",
                 &format!(
@@ -238,7 +256,7 @@ pub fn react(app: &Arc<App>, data: &Path) {
                 one.insert("purgedFor".to_owned(), json!(at));
             });
         }
-        if at.is_some() && !restoring && !failed_lately(local, now) && works_here(app, &id) {
+        if at.is_some() && may_try(local, now) && works_here(app, &id) {
             if let Err(error) = start_restore(app, data, &id) {
                 diag::warn(
                     "writer",
@@ -264,8 +282,7 @@ pub async fn on_open(app: Arc<App>, id: String) {
             store::id_ok(&id)
                 && archived(&data, &id)
                 && !app.writer.working(&id)
-                && !flag(local, "restoring")
-                && !failed_lately(local, now_ms())
+                && may_try(local, now_ms())
         })
         .await
         .unwrap_or(false)
@@ -298,24 +315,63 @@ pub fn start_restore(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Str
     let title = store::read(&dir)
         .map(|script| store::text(&script, "title").to_owned())
         .map_err(|error| error.message)?;
-    change_local(data, id, |local| {
-        local.insert("restoring".to_owned(), json!(true));
-        local.insert("failure".to_owned(), Value::Null);
-    });
     let (working, data_owned, id_owned) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
-    let started = app.writer.jobs.start(
+    // Nothing is written unless it starts: one that loses to a running job leaves the page as that job has it.
+    app.writer.jobs.start(
         data,
         id,
         &title,
         jobs::Work::restore(),
         move |job| async move { restore(&working, &data_owned, &id_owned, &job).await },
-    );
-    if started.is_err() {
-        change_local(data, id, |local| {
-            local.insert("restoring".to_owned(), json!(false));
-        });
-    }
-    started
+    )
+}
+
+/// The footage the cloud names for the script at its own keys (`writer/scripts/<id>/`), as this Mac last synced it:
+/// what the footage sweep's archive takes from R2.
+fn own_footage(app: &App, data: &Path, id: &str) -> Vec<String> {
+    let prefix = format!("writer/scripts/{id}/");
+    app.writer
+        .sync
+        .file_names(data, id)
+        .into_iter()
+        .filter(|name| storage::is_footage(name))
+        .filter(|name| {
+            app.writer
+                .sync
+                .file_key(data, id, name)
+                .is_some_and(|kept| kept.key.starts_with(&prefix))
+        })
+        .collect()
+}
+
+/// The script's footage the archive deleted from the cloud that isn't back here: each name and its dead key, which no
+/// push names again (cloud.rs `carry_cloud_files`), so the row stops naming bytes that are gone.
+fn gone_now(app: &App, data: &Path, id: &str) -> Map<String, Value> {
+    let Ok(dir) = store::script_dir(data, id) else {
+        return Map::new();
+    };
+    own_footage(app, data, id)
+        .into_iter()
+        .filter(|name| !dir.join(name).is_file())
+        .filter_map(|name| {
+            let key = app.writer.sync.file_key(data, id, &name)?.key;
+            Some((name, json!(key)))
+        })
+        .collect()
+}
+
+/// Names a push leaves out of the script's files when the cloud still has them at the key the archive deleted.
+pub fn gone(data: &Path, id: &str) -> std::collections::HashMap<String, String> {
+    read(&local_path(data))
+        .get(id)
+        .and_then(|one| one.get("gone"))
+        .and_then(Value::as_object)
+        .map(|all| {
+            all.iter()
+                .filter_map(|(name, key)| Some((name.clone(), key.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether the preview is back, or the script never had one in the cloud.
@@ -327,6 +383,17 @@ fn preview_back(app: &App, data: &Path, id: &str) -> bool {
 /// Brings an archived script's footage back, as a job. One that can't come back is said on the page (`failure`), and
 /// the archive stays.
 async fn restore(app: &Arc<App>, data: &Path, id: &str, job: &jobs::Job) -> jobs::Outcome {
+    {
+        let (data, id) = (data.to_path_buf(), id.to_owned());
+        let _ = tokio::task::spawn_blocking(move || {
+            change_local(&data, &id, |local| {
+                local.remove("restoring");
+                local.insert("failure".to_owned(), Value::Null);
+                local.insert("settled".to_owned(), Value::Null);
+            });
+        })
+        .await;
+    }
     let result = storage::bring_back(app, data, id, Some(job), false).await;
     let back = {
         let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
@@ -357,7 +424,7 @@ async fn restore(app: &Arc<App>, data: &Path, id: &str, job: &jobs::Job) -> jobs
             let (data, id, why) = (data.to_path_buf(), id.to_owned(), why.clone());
             tokio::task::spawn_blocking(move || {
                 change_local(&data, &id, |local| {
-                    local.insert("restoring".to_owned(), json!(false));
+                    local.insert("settled".to_owned(), json!(storage::settled(&why)));
                     local.insert("failure".to_owned(), json!(why));
                     local.insert("failedAt".to_owned(), json!(now_ms()));
                 });
@@ -380,8 +447,13 @@ async fn restore(app: &Arc<App>, data: &Path, id: &str, job: &jobs::Job) -> jobs
     }
     let missing = result.unwrap_or_default();
     let done = {
-        let (data, id, missing) = (data.to_path_buf(), id.to_owned(), missing.clone());
-        tokio::task::spawn_blocking(move || mark_back(&data, &id, &missing))
+        let (app, data, id, missing) = (
+            Arc::clone(app),
+            data.to_path_buf(),
+            id.to_owned(),
+            missing.clone(),
+        );
+        tokio::task::spawn_blocking(move || mark_back(&app, &data, &id, &missing))
     };
     let _ = done.await;
     clear_restore(app, data, id).await;
@@ -397,16 +469,21 @@ async fn restore(app: &Arc<App>, data: &Path, id: &str, job: &jobs::Job) -> jobs
 }
 
 /// This Mac's side of an archive it's done with: the footage back (`missing` aside), or the person going on without it.
-fn mark_back(data: &Path, id: &str, missing: &[String]) {
+/// What the archive deleted that isn't back is `gone`: the next push leaves it out, so the row names no dead key (a
+/// share would wait on it, and the sweep would take the script again as if it had footage in the cloud).
+fn mark_back(app: &App, data: &Path, id: &str, missing: &[String]) {
     let at = archived_at(read(&states_path(data)).get(id));
+    let gone = gone_now(app, data, id);
     change_local(data, id, |local| {
         local.insert("restoredFor".to_owned(), json!(at));
         local.insert("back".to_owned(), json!(true));
         local.insert("purgedFor".to_owned(), Value::Null);
-        local.insert("restoring".to_owned(), json!(false));
+        local.remove("restoring");
         local.insert("missing".to_owned(), json!(missing));
         local.insert("failure".to_owned(), Value::Null);
         local.insert("failedAt".to_owned(), Value::Null);
+        local.insert("settled".to_owned(), Value::Null);
+        local.insert("gone".to_owned(), Value::Object(gone));
     });
 }
 
@@ -427,7 +504,7 @@ pub fn go_on(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, String> {
         .into_iter()
         .filter(|name| storage::is_footage(name) && !dir.join(name).is_file())
         .collect();
-    mark_back(data, id, &missing);
+    mark_back(app, data, id, &missing);
     let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
     tokio::spawn(async move {
         clear_restore(&app, &data, &id).await;
@@ -490,6 +567,17 @@ mod tests {
         // A later archive of the same script isn't the one restored.
         let again = json!({"archived": {"at": 9.0, "by": SWEEP}});
         assert!(!restored(Some(&again), Some(&back)));
+        // A mark left on disk by an Edit that quit mid-restore never holds it; a failure a retry can't change does.
+        assert!(may_try(Some(&json!({"restoring": true})), 1_000));
+        assert!(!may_try(Some(&json!({"settled": true})), u64::MAX));
+        assert!(!may_try(
+            Some(&json!({"failedAt": 1_000.0})),
+            1_000 + AGAIN_MS - 1
+        ));
+        assert!(may_try(
+            Some(&json!({"failedAt": 1_000.0, "settled": null})),
+            1_000 + AGAIN_MS
+        ));
         assert!(failed_lately(
             Some(&json!({"failedAt": 1_000.0})),
             1_000 + AGAIN_MS - 1

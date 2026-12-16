@@ -2417,6 +2417,17 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
         into[held] = entry(held);
         std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
     }
+    // An Edit that quit mid-restore left its mark: it holds nothing.
+    std::fs::write(
+        data.join("cloud").join("archive-local.json"),
+        serde_json::to_vec(&json!({ id: { "restoring": true } })).unwrap(),
+    )
+    .unwrap();
+    let shown = client
+        .get(&format!("/api/writer/scripts/{id}"))
+        .await
+        .json();
+    assert_eq!(shown["archive"]["restoring"], json!(false), "{shown}");
     world.lock().unwrap().locks.insert(
         format!("writer-{held}"),
         Lock {
@@ -2476,4 +2487,127 @@ async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
         .any(|(path, args)| path == "writer:clearRestore" && args["scriptId"] == json!(held)));
     let script = client.get(&format!("/api/writer/scripts/{id}")).await;
     assert!(script.json()["archive"].is_null(), "{}", script.json());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_comes_back_from_its_link(
+) {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let made = tempfile::tempdir().unwrap();
+    let one = video(made.path(), "one.mp4", 2, 30);
+    let one_ms = edit_engine::media::probe(&one).unwrap().duration * 1000.0;
+    let data = edit_server::writer::data_of(&app);
+    let (id, left) = (
+        "0123abcd-0000-4000-8000-00000000c0b1",
+        "0123abcd-0000-4000-8000-00000000c0b2",
+    );
+    let drive = "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view";
+    world.lock().unwrap().drive.insert(
+        "1AbCdEfGhIjKlMnOp".into(),
+        ("one.mp4".into(), std::fs::read(&one).unwrap()),
+    );
+    // A compilation of one Drive video (its preview made from `compilation/00.mp4`, which the sync put in the cloud),
+    // and a recording of a second that failed, only ever on this Mac.
+    let mut ledger = json!({ "scripts": {} });
+    let mut states = json!({});
+    for script in [id, left] {
+        let dir = data.join("scripts").join(script);
+        std::fs::create_dir_all(dir.join("compilation")).unwrap();
+        std::fs::write(
+            dir.join("script.json"),
+            serde_json::to_vec(&json!({
+                "id": script, "title": "One video", "sourceKind": "compilation", "status": "ready",
+                "originalPath": dir.join("compilation").join("00.mp4"), "durationMs": one_ms,
+                "missing": [{ "id": "1", "title": "Failed" }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("compilation").join("videos.json"),
+            serde_json::to_vec(&json!({
+                "videos": [{ "url": drive, "title": "One" }, { "url": "https://example.com/x.mp4", "title": "Failed" }],
+                "skipped": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::copy(&one, dir.join("compilation").join("00.mp4")).unwrap();
+        std::fs::copy(&one, dir.join("proxy.mp4")).unwrap();
+        std::fs::write(dir.join("compilation").join("01.mp4"), b"only here").unwrap();
+        let key = |name: &str| format!("writer/scripts/{script}/files/u-1/{name}");
+        ledger["scripts"][script] = json!({ "rev": 1, "body": "b", "files": {
+            "proxy.mp4": { "key": key("proxy.mp4"), "size": 1, "mtime": 1 },
+            "compilation/00.mp4": { "key": key("compilation/00.mp4"), "size": 1, "mtime": 1 },
+        } });
+        states[script] = json!({ "archived": { "at": 5.0, "by": "the footage sweep", "freedBytes": 2 }, "restore": null });
+    }
+    std::fs::create_dir_all(data.join("cloud")).unwrap();
+    std::fs::write(
+        data.join("cloud").join("ledger.json"),
+        serde_json::to_vec(&ledger).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("cloud").join("archive.json"),
+        serde_json::to_vec(&states).unwrap(),
+    )
+    .unwrap();
+
+    // The archive heard: what the sweep took from the cloud goes here too; what only this Mac had stays.
+    edit_server::writer::archive::react(&app, &data);
+    let dir = data.join("scripts").join(id);
+    assert!(!dir.join("proxy.mp4").exists());
+    assert!(!dir.join("compilation").join("00.mp4").exists());
+    assert_eq!(
+        std::fs::read(dir.join("compilation").join("01.mp4")).unwrap(),
+        b"only here"
+    );
+
+    // The one video comes back from its link, and the preview is made from it.
+    let missing = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
+        .await
+        .unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+    assert_eq!(
+        std::fs::read(dir.join("compilation").join("00.mp4")).unwrap(),
+        std::fs::read(&one).unwrap()
+    );
+    let preview = edit_engine::media::probe(&dir.join("proxy.mp4")).unwrap();
+    assert!(
+        (preview.duration * 1000.0 - one_ms).abs() < 300.0,
+        "{}",
+        preview.duration
+    );
+
+    // Going on without it: the cloud hears it's back, and what the archive deleted is gone, by its dead key, so the
+    // next push names it no more.
+    let answer = client
+        .post(
+            &format!("/api/writer/scripts/{left}/restore"),
+            json!({ "leave": true }),
+        )
+        .await;
+    assert!(answer.status.is_success(), "{}", answer.text());
+    let gone = edit_server::writer::archive::gone(&data, left);
+    assert_eq!(
+        gone.get("proxy.mp4").map(String::as_str),
+        Some(format!("writer/scripts/{left}/files/u-1/proxy.mp4").as_str())
+    );
+    assert!(gone.contains_key("compilation/00.mp4"));
+    until("the cloud told it's back", || {
+        world.lock().unwrap().calls.iter().any(|(path, args)| {
+            path == "writer:clearRestore"
+                && args["scriptId"] == json!(left)
+                && args["back"] == json!(true)
+        })
+    })
+    .await;
 }

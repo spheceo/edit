@@ -10,14 +10,21 @@
  * to free; and every recording its preview is made from told apart from any other, so Edit fetches the same again:
  *
  * - youtube: its `edit-shared.json` names its video (`youtube:<id>`);
- * - drive: every recording its `drive/manifest.json` lists (the person's skips aside) has its size listed, or its hash
- *   in Edit's originals (`edit-shared.json`), or its size as the script's own sync kept it (its row's files);
- * - compilation: every video its `compilation/videos.json` lists (skips aside) is a YouTube video, or a Drive file or
- *   folder; Edit takes one back only when the piece it makes from it is as long as the part the words were heard on.
+ * - drive: every recording its `drive/manifest.json` lists (the person's skips, what failed, and what wasn't chosen
+ *   aside) has its size listed, or its hash in Edit's originals (`edit-shared.json`), or its size as the script's own
+ *   sync kept it (its row's files);
+ * - compilation: every video its `compilation/videos.json` lists (skips and what failed aside: the list's `missing` and
+ *   the script's) is a YouTube video, or a Drive file or folder; Edit takes one back only when the piece it makes from
+ *   it is as long as the part the words were heard on;
+ * - and it has a length (its summary's `durationMs`), and every footage file its row names is one Edit fetches again
+ *   or makes again (`whyNotFetched`): its preview, a compilation's kept video (`compilation/NN.ext`, by its link), a
+ *   Drive case's recording (`drive/NN.ext`, told as above), or what's made from the preview (a transcription's sound, a
+ *   stretch's exact cut, pieces, a download left partway).
  *
  * A reused case is a YouTube or Drive link by how it's added. What goes is only what storage.rs `is_footage` names
- * (video and sound) under the script's own `writer/scripts/<id>/files/`: its body, transcripts, `edit-shared.json` and
- * every other small file stay. When it can't tell, it doesn't archive.
+ * (video and sound) under the script's own `writer/scripts/<id>/files/`, and only what R2 still holds (a key a Mac's
+ * "Go on without it" left named but the last archive deleted isn't counted): its body, transcripts,
+ * `edit-shared.json` and every other small file stay. When it can't tell, it doesn't archive.
  */
 
 import { DAY, SCRIPT_IDLE_DAYS } from "./footage-plan";
@@ -55,6 +62,10 @@ export interface ArchiveScript {
   /** Its summary's `sourceKind` and `status`. */
   kind: string;
   status: string;
+  /** Its summary's `durationMs` (0: none). */
+  durationMs: number;
+  /** Its summary's `missing`: the ids of what failed (a compilation's place, a Drive recording's id). */
+  missing: string[];
   files: ScriptFile[];
 }
 
@@ -102,6 +113,7 @@ export function whyNotYet(script: ArchiveScript, now: number): string | null {
   if (script.archived) return "archived already";
   if (!ARCHIVE_KINDS.has(script.kind)) return script.kind === "file" ? "a file from someone's disk" : `a ${script.kind || "script with no footage kind"}`;
   if (script.status !== "ready") return "not ready";
+  if (!(script.durationMs > 0)) return "no length to check it by";
   if (now - lastTouched(script) < SCRIPT_IDLE_DAYS * DAY) return `touched in the last ${SCRIPT_IDLE_DAYS} days`;
   if (script.lockedUntil !== null && script.lockedUntil > now) return "someone has it open";
   if (footageOf(script).length === 0) return "no footage in the cloud";
@@ -167,7 +179,13 @@ const extensionOf = (name: string): string => {
   return ext !== "" && ext.length <= 5 && /^[a-z0-9]+$/.test(ext) ? ext : "mp4";
 };
 
-const skippedOf = (kept: Record<string, unknown>): Set<string> => new Set(Array.isArray(kept.skipped) ? kept.skipped.filter((one): one is string => typeof one === "string") : []);
+const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((one): one is string => typeof one === "string") : []);
+
+/** What isn't in the preview (storage.rs `left_out`): the person's skips, and what failed, the list's and the script's. */
+const leftOut = (kept: Record<string, unknown>, script: Pick<ArchiveScript, "missing">): Set<string> => new Set([...strings(kept.skipped), ...strings(kept.missing), ...script.missing]);
+
+/** Footage made from the preview (storage.rs `made_from_preview`): made again when it's needed, never fetched. */
+export const madeFromPreview = (name: string): boolean => ["exact/", "pieces/", "transcript/"].some((folder) => name.startsWith(folder)) || name.endsWith(".part") || name.includes(".partial.");
 
 /** The `edit-shared.json` entries: each source in Edit's originals, its key, and its file in the folder. */
 function sharedOf(text: string | null): { source: string; key: string; file: string | null }[] | null {
@@ -181,7 +199,30 @@ function sharedOf(text: string | null): { source: string; key: string; file: str
 }
 
 /** Why its recordings can't all be told to come back the same (null: they can). */
-export function whyNotBack(script: Pick<ArchiveScript, "kind" | "files">, small: ArchiveSmall): string | null {
+export function whyNotBack(script: Pick<ArchiveScript, "scriptId" | "kind" | "files" | "missing">, small: ArchiveSmall): string | null {
+  return whyNotTold(script, small) ?? whyNotFetched(script, small);
+}
+
+/** Why a footage file its row names isn't one Edit fetches again or makes again (null: every one is). */
+export function whyNotFetched(script: Pick<ArchiveScript, "scriptId" | "kind" | "files" | "missing">, small: ArchiveSmall): string | null {
+  const videos = record(parsed(small.videos));
+  const manifest = record(parsed(small.manifest));
+  for (const file of footageOf(script)) {
+    const name = file.name;
+    if (name === "proxy.mp4" || madeFromPreview(name)) continue;
+    const kept = /^(compilation|drive)\/(\d{2})\.[A-Za-z0-9]{1,5}$/.exec(name);
+    if (kept?.[1] === "compilation" && script.kind === "compilation") {
+      const entry = record((Array.isArray(videos?.videos) ? (videos.videos as unknown[]) : [])[Number(kept[2])]);
+      const url = typeof entry?.url === "string" ? entry.url : "";
+      if (youtubeId(url) !== null || driveOf(url) !== null) continue;
+    }
+    if (kept?.[1] === "drive" && script.kind === "drive" && Array.isArray(manifest?.recordings) && Number(kept[2]) < manifest.recordings.length) continue;
+    return `${name} isn't a file Edit fetches again`;
+  }
+  return null;
+}
+
+function whyNotTold(script: Pick<ArchiveScript, "kind" | "files" | "missing">, small: ArchiveSmall): string | null {
   const shared = sharedOf(small.shared);
   if (script.kind === "youtube") {
     if (shared === null) return "its edit-shared.json couldn't be read";
@@ -191,7 +232,8 @@ export function whyNotBack(script: Pick<ArchiveScript, "kind" | "files">, small:
     const manifest = record(parsed(small.manifest));
     const recordings = Array.isArray(manifest?.recordings) ? (manifest.recordings as unknown[]) : null;
     if (manifest === null || recordings === null || recordings.length === 0) return "its drive/manifest.json couldn't be read";
-    const skipped = skippedOf(manifest);
+    const skipped = leftOut(manifest, script);
+    const chosen = Array.isArray(manifest.chosen) ? new Set(strings(manifest.chosen)) : null;
     const hashed = new Set((shared ?? []).filter((one) => /^edit\/originals\/sha256\/[0-9a-fA-F]{64}\//.test(one.key) && one.file !== null).map((one) => one.file!));
     const kept = new Map(script.files.map((file) => [file.name, file.size]));
     let left = 0;
@@ -199,7 +241,7 @@ export function whyNotBack(script: Pick<ArchiveScript, "kind" | "files">, small:
       const one = record(entry);
       const id = typeof one?.id === "string" ? one.id : "";
       if (id === "") return "a recording its manifest lists has no Drive id";
-      if (skipped.has(id)) continue;
+      if (skipped.has(id) || (chosen !== null && !chosen.has(id))) continue;
       left += 1;
       const name = `drive/${String(index).padStart(2, "0")}.${extensionOf(typeof one!.name === "string" ? one!.name : "")}`;
       const size = typeof one!.size === "number" ? one!.size : 0;
@@ -212,7 +254,7 @@ export function whyNotBack(script: Pick<ArchiveScript, "kind" | "files">, small:
     const videos = record(parsed(small.videos));
     const listed = Array.isArray(videos?.videos) ? (videos.videos as unknown[]) : null;
     if (videos === null || listed === null || listed.length === 0) return "its compilation/videos.json couldn't be read";
-    const skipped = skippedOf(videos);
+    const skipped = leftOut(videos, script);
     let left = 0;
     for (const [index, entry] of listed.entries()) {
       if (skipped.has(String(index))) continue;

@@ -76,6 +76,33 @@ pub fn footage_files(dir: &Path, all: bool) -> Vec<String> {
     out
 }
 
+/// Footage made from the preview itself (a transcription's sound, a stretch's exact cut, a joined preview's pieces, a
+/// download left partway): made again when it's needed, never fetched back.
+pub fn made_from_preview(name: &str) -> bool {
+    ["exact/", "pieces/", "transcript/"]
+        .iter()
+        .any(|folder| name.starts_with(folder))
+        || name.ends_with(".part")
+        || name.contains(".partial.")
+}
+
+/// Deletes the footage the cloud named at the script's own keys (`names`, the footage sweep's archive took those from
+/// R2), and nothing else: a recording only this Mac has stays, as the sweep didn't take it. The bytes freed.
+pub fn purge_named(dir: &Path, names: &[String]) -> u64 {
+    let mut freed = 0;
+    for name in names {
+        let Some(path) = cloud::inside(dir, name) else {
+            continue;
+        };
+        if !is_footage(name) || !path.is_file() {
+            continue;
+        }
+        freed += std::fs::metadata(&path).map_or(0, |meta| meta.len());
+        let _ = std::fs::remove_file(&path);
+    }
+    freed
+}
+
 /// Deletes the footage in a script's folder (an archive), keeping everything else: the bytes freed.
 pub fn purge(dir: &Path) -> u64 {
     let mut freed = 0;
@@ -350,7 +377,7 @@ pub async fn bring_back(
         .file_names(data, id)
         .into_iter()
         .chain(shared(&dir).into_keys())
-        .filter(|name| is_footage(name) && name != "proxy.mp4")
+        .filter(|name| is_footage(name) && name != "proxy.mp4" && !made_from_preview(name))
         .collect();
     wanted.sort();
     wanted.dedup();
@@ -364,6 +391,7 @@ pub async fn bring_back(
         }
         if !from_cloud(app, data, id, &dir, &name).await
             && !again_from_drive(app, data, id, &dir, &name, job).await
+            && !again_from_link(app, data, id, &dir, &name, job).await
         {
             missing.push(name);
         }
@@ -390,6 +418,7 @@ pub async fn bring_back(
             if original.is_file()
                 || from_cloud(app, data, id, &dir, &name).await
                 || again_from_drive(app, data, id, &dir, &name, job).await
+                || again_from_link(app, data, id, &dir, &name, job).await
             {
                 recording = Some(original);
             } else if let Some(link) = youtube_link(&script) {
@@ -483,6 +512,23 @@ fn differs(got_ms: f64, want_ms: f64) -> bool {
         > (crate::refetch::LENGTH_SLACK * 1000.0).max(want_ms * crate::refetch::LENGTH_SHARE)
 }
 
+/// What a restore that failed says when trying again by itself won't change it: what came back isn't the video, or
+/// Edit has no way to fetch it again (`settled`). A download that failed partway isn't one of these.
+const SETTLED: [&str; 7] = [
+    "isn't the video the words were heard on",
+    "which Edit can't fetch again",
+    "has no link to fetch it again from",
+    "has no length to check it by",
+    "can't be told from another",
+    "it was when the script was made",
+    "isn't the one the script was made from",
+];
+
+/// Whether a restore's failure is one a retry by itself won't change (archive.rs doesn't try it again unasked).
+pub fn settled(why: &str) -> bool {
+    SETTLED.iter().any(|said| why.contains(said))
+}
+
 fn not_the_same(title: &str, got_ms: f64, want_ms: f64) -> String {
     format!(
         "{title} came back {:.1} s long, not {:.1} s: it isn't the video the words were heard on",
@@ -530,6 +576,30 @@ fn skips(kept: Option<&Value>) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// What isn't in a joined preview: the person's skips, and the items that failed (the kept list's `missing`, and the
+/// script's own: `{id}`, a compilation's place or a Drive recording's id).
+fn left_out(kept: Option<&Value>, script: &Value) -> HashSet<String> {
+    let mut out = skips(kept);
+    out.extend(
+        listed(kept, "missing")
+            .iter()
+            .filter_map(|one| one.as_str().map(str::to_owned)),
+    );
+    out.extend(
+        script
+            .get("missing")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|one| match one {
+                Value::String(id) => id.clone(),
+                _ => store::text(one, "id").to_owned(),
+            })
+            .filter(|id| !id.is_empty()),
+    );
+    out
+}
+
 fn listed<'a>(kept: Option<&'a Value>, field: &str) -> &'a [Value] {
     kept.and_then(|kept| kept.get(field))
         .and_then(Value::as_array)
@@ -549,11 +619,11 @@ pub fn stretches(script: &Value, dir: &Path) -> Result<Vec<Stretch>, String> {
         match kind {
             "youtube" => Some(store::text(script, "sourceUrl").to_owned()),
             "compilation" => {
-                let skipped = skips(videos.as_ref());
+                let out = left_out(videos.as_ref(), script);
                 let left: Vec<&Value> = listed(videos.as_ref(), "videos")
                     .iter()
                     .enumerate()
-                    .filter(|(at, _)| !skipped.contains(&at.to_string()))
+                    .filter(|(at, _)| !out.contains(&at.to_string()))
                     .map(|(_, one)| one)
                     .collect();
                 match left.as_slice() {
@@ -562,10 +632,23 @@ pub fn stretches(script: &Value, dir: &Path) -> Result<Vec<Stretch>, String> {
                 }
             }
             "drive" => {
-                let skipped = skips(manifest.as_ref());
+                let out = left_out(manifest.as_ref(), script);
+                let chosen: Option<HashSet<String>> = manifest
+                    .as_ref()
+                    .and_then(|kept| kept.get("chosen"))
+                    .and_then(Value::as_array)
+                    .map(|all| {
+                        all.iter()
+                            .filter_map(|one| one.as_str().map(str::to_owned))
+                            .collect()
+                    });
                 let left: Vec<&Value> = listed(manifest.as_ref(), "recordings")
                     .iter()
-                    .filter(|one| !skipped.contains(store::text(one, "id")))
+                    .filter(|one| {
+                        let id = store::text(one, "id");
+                        !out.contains(id)
+                            && chosen.as_ref().is_none_or(|chosen| chosen.contains(id))
+                    })
                     .collect();
                 match left.as_slice() {
                     [one] => Some(format!(
@@ -895,6 +978,92 @@ async fn again_from_drive(
     }
 }
 
+/// A compilation's video as its import kept it (`compilation/NN.mp4`), fetched again from its link
+/// (`compilation/videos.json`'s NN): the copy Edit's originals keep, else YouTube or Drive. `None`: `name` isn't one, or
+/// its link isn't one Edit fetches. Its length is checked where the preview is made from it.
+async fn from_link(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    dir: &Path,
+    name: &str,
+    job: Option<&jobs::Job>,
+) -> Option<Result<(), String>> {
+    let (number, _) = name.strip_prefix("compilation/")?.split_once('.')?;
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let at: usize = number.parse().ok()?;
+    let videos = {
+        let path = dir.join("compilation").join("videos.json");
+        tokio::task::spawn_blocking(move || read_json(&path))
+            .await
+            .ok()??
+    };
+    let url = listed(Some(&videos), "videos")
+        .get(at)
+        .map(|one| store::text(one, "url").trim().to_owned())
+        .filter(|url| !url.is_empty())?;
+    let origin = match origin_of("compilation", &url, None, Some(&videos))? {
+        // The copy it names is this very file, which isn't here.
+        Origin::Drive { id, .. } => Origin::Drive { id, here: None },
+        Origin::Folder { id, .. } => Origin::Folder { id, here: None },
+        other => other,
+    };
+    let stretch = Stretch {
+        title: name.to_owned(),
+        url,
+        origin,
+        start_ms: 0.0,
+        duration_ms: 0.0,
+    };
+    let again = dir.join(".again");
+    let place = dir.join(name);
+    let fetched = async {
+        let got = fetch_stretch(app, data, id, dir, &again, at, &stretch, job).await?;
+        if got != place {
+            if let Some(parent) = place.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            tokio::fs::rename(&got, &place)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+    .await;
+    // Left only when it holds a Drive download to carry on from.
+    let _ = tokio::fs::remove_dir(&again).await;
+    Some(fetched)
+}
+
+/// `from_link`, said when it fails: whether `name` came back.
+async fn again_from_link(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    dir: &Path,
+    name: &str,
+    job: Option<&jobs::Job>,
+) -> bool {
+    match from_link(app, data, id, dir, name, job).await {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            diag::warn(
+                "writer",
+                &format!(
+                    "{}: {name} didn't come back from its link: {error}",
+                    cloud::named(id, "")
+                ),
+            );
+            false
+        }
+        None => false,
+    }
+}
+
 /// The YouTube link a script's recording came from.
 fn youtube_link(script: &Value) -> Option<String> {
     let url = store::text(script, "sourceUrl");
@@ -1191,6 +1360,76 @@ mod tests {
             None
         );
         assert_eq!(in_folder(dir, "abc123", ""), None);
+    }
+
+    #[test]
+    fn a_failure_a_retry_cant_change_is_settled() {
+        assert!(settled(&not_the_same("Two", 5_000.0, 3_000.0)));
+        assert!(settled(
+            "Two came from https://vimeo.com/1, which Edit can't fetch again"
+        ));
+        assert!(settled(
+            "Drive's file is 9 bytes now, not the 10 it was when the script was made"
+        ));
+        assert!(!settled(
+            "One didn't come back from YouTube: HTTP Error 503"
+        ));
+        assert!(!settled(
+            "One didn't come back from Drive: connection reset"
+        ));
+    }
+
+    #[test]
+    fn an_archive_takes_here_only_the_footage_the_cloud_named() {
+        let dir = folder("purge");
+        for name in [
+            "proxy.mp4",
+            "compilation/00.mp4",
+            "compilation/01.mp4",
+            "transcript.json",
+        ] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"bytes").unwrap();
+        }
+        let named = vec![
+            "proxy.mp4".to_owned(),
+            "compilation/00.mp4".to_owned(),
+            "transcript.json".to_owned(),
+            "../x.mp4".to_owned(),
+        ];
+        assert_eq!(purge_named(&dir, &named), 10);
+        assert!(!dir.join("proxy.mp4").exists());
+        assert!(!dir.join("compilation/00.mp4").exists());
+        assert!(dir.join("compilation/01.mp4").exists());
+        assert!(dir.join("transcript.json").exists());
+        assert!(made_from_preview("exact/0-1/stretch.m4a"));
+        assert!(made_from_preview("pieces/abc.partial.mp4"));
+        assert!(!made_from_preview("compilation/00.mp4"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_compilations_one_video_leaves_out_what_failed() {
+        let dir = folder("one");
+        write(
+            &dir,
+            "compilation/videos.json",
+            &json!({
+                "videos": [
+                    {"url": "https://example.com/failed.mp4", "title": "Failed"},
+                    {"url": "https://youtu.be/dQw4w9WgXcQ", "title": "One"},
+                    {"url": "https://example.com/gone.mp4", "title": "Gone"}
+                ],
+                "skipped": [],
+                "missing": ["2"]
+            }),
+        );
+        let script = json!({"title": "T", "sourceKind": "compilation", "durationMs": 1000, "missing": [{"id": "0", "title": "Failed"}]});
+        let found = stretches(&script, &dir).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].origin, Origin::YouTube("dQw4w9WgXcQ".to_owned()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

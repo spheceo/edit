@@ -33,6 +33,8 @@ const script = (over: Partial<ArchiveScript> = {}): ArchiveScript => ({
   archived: false,
   kind: "compilation",
   status: "ready",
+  durationMs: 60_000,
+  missing: [],
   files: [
     { name: "proxy.mp4", key: key("abc1", "proxy.mp4"), size: 5_000 },
     { name: "edit-shared.json", key: key("abc1", "edit-shared.json"), size: 10 },
@@ -81,26 +83,50 @@ describe("which scripts the archive takes (Dec 16: untouched 15 days, nobody on 
   it("archives only what it can tell will come back the same", () => {
     const none = { shared: null, manifest: null, videos: null };
     const shared = JSON.stringify([{ source: "youtube:dQw4w9WgXcQ", key: "edit/originals/youtube/dQw4w9WgXcQ/v.mp4", file: null }]);
-    expect(whyNotBack({ kind: "youtube", files: [] }, { ...none, shared })).toBeNull();
-    expect(whyNotBack({ kind: "youtube", files: [] }, { ...none, shared: "[]" })).toBe("it names no YouTube video");
-    expect(whyNotBack({ kind: "youtube", files: [] }, none)).toBe("its edit-shared.json couldn't be read");
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "youtube", files: [] }, { ...none, shared })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "youtube", files: [] }, { ...none, shared: "[]" })).toBe("it names no YouTube video");
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "youtube", files: [] }, none)).toBe("its edit-shared.json couldn't be read");
 
     const videos = (urls: string[], skipped: string[] = []) => JSON.stringify({ videos: urls.map((url) => ({ url, title: "v" })), skipped });
-    expect(whyNotBack({ kind: "compilation", files: [] }, { ...none, videos: videos([YT, DRIVE, "https://drive.google.com/drive/folders/1FoLdErIdAbCdEfGh"]) })).toBeNull();
-    expect(whyNotBack({ kind: "compilation", files: [] }, { ...none, videos: videos([YT, "https://vimeo.com/1"]) })).toBe("a video isn't a YouTube or Drive link");
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, { ...none, videos: videos([YT, DRIVE, "https://drive.google.com/drive/folders/1FoLdErIdAbCdEfGh"]) })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, { ...none, videos: videos([YT, "https://vimeo.com/1"]) })).toBe("a video isn't a YouTube or Drive link");
     // A skipped video was never in the preview.
-    expect(whyNotBack({ kind: "compilation", files: [] }, { ...none, videos: videos([YT, "https://vimeo.com/1"], ["1"]) })).toBeNull();
-    expect(whyNotBack({ kind: "compilation", files: [] }, none)).toBe("its compilation/videos.json couldn't be read");
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, { ...none, videos: videos([YT, "https://vimeo.com/1"], ["1"]) })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, none)).toBe("its compilation/videos.json couldn't be read");
 
     const manifest = (recordings: unknown[], skipped: string[] = []) => JSON.stringify({ recordings, skipped });
-    expect(whyNotBack({ kind: "drive", files: [] }, { ...none, manifest: manifest([{ id: "1RecOnE", name: "a.mov", size: 10 }]) })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "drive", files: [] }, { ...none, manifest: manifest([{ id: "1RecOnE", name: "a.mov", size: 10 }]) })).toBeNull();
     const unsized = manifest([{ id: "1RecOnE", name: "a.mov" }]);
-    expect(whyNotBack({ kind: "drive", files: [] }, { ...none, manifest: unsized })).toBe("a recording is listed with no size or hash, so Drive's file can't be told from another");
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "drive", files: [] }, { ...none, manifest: unsized })).toBe("a recording is listed with no size or hash, so Drive's file can't be told from another");
     // Its hash in Edit's originals, or its size as the script's sync kept it, tells it as well.
     const hashed = JSON.stringify([{ source: "sha256:x", key: `edit/originals/sha256/${"a".repeat(64)}/a.mov`, file: "drive/00.mov" }]);
-    expect(whyNotBack({ kind: "drive", files: [] }, { ...none, manifest: unsized, shared: hashed })).toBeNull();
-    expect(whyNotBack({ kind: "drive", files: [{ name: "drive/00.mov", key: "k", size: 9 }] }, { ...none, manifest: unsized })).toBeNull();
-    expect(whyNotBack({ kind: "drive", files: [] }, { ...none, manifest: manifest([{ id: "1RecOnE", name: "a.mov" }], ["1RecOnE"]) })).toBe("every recording was skipped");
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "drive", files: [] }, { ...none, manifest: unsized, shared: hashed })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "drive", files: [{ name: "drive/00.mov", key: "k", size: 9 }] }, { ...none, manifest: unsized })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "drive", files: [] }, { ...none, manifest: manifest([{ id: "1RecOnE", name: "a.mov" }], ["1RecOnE"]) })).toBe("every recording was skipped");
+  });
+
+  it("leaves out what failed, as Edit's preview does, and needs a length", () => {
+    const none = { shared: null, manifest: null, videos: null };
+    const videos = JSON.stringify({ videos: [{ url: "https://vimeo.com/1" }, { url: YT }, { url: "https://vimeo.com/2" }], skipped: [], missing: ["2"] });
+    // The first failed (the script's `missing`), the third failed too (the list's): neither is in the preview.
+    expect(whyNotBack({ scriptId: "abc1", missing: ["0"], kind: "compilation", files: [] }, { ...none, videos })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: [] }, { ...none, videos })).toBe("a video isn't a YouTube or Drive link");
+    const manifest = JSON.stringify({ recordings: [{ id: "1RecOnE", name: "a.mov", size: 10 }, { id: "1RecTwO", name: "b.mov" }], chosen: ["1RecOnE"] });
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "drive", files: [] }, { ...none, manifest })).toBeNull();
+    expect(whyNotYet(script({ durationMs: 0 }), NOW)).toBe("no length to check it by");
+  });
+
+  it("refuses footage Edit wouldn't fetch again, and takes what it makes from the preview", () => {
+    const none = { shared: null, manifest: null, videos: null };
+    const files = (...names: string[]) => names.map((name) => ({ name, key: key("abc1", name), size: 1 }));
+    const videos = JSON.stringify({ videos: [{ url: DRIVE }, { url: "https://vimeo.com/1" }], skipped: ["1"] });
+    const made = files("proxy.mp4", "exact/0-1/stretch.m4a", "exact/joined-ab/transcript.ogg", "pieces/x.partial.mp4", "transcript/part-1/audio.ogg", "original.f1.mp4.part");
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: made }, { ...none, videos })).toBeNull();
+    // A single video's kept copy comes back by its link; one whose link Edit can't fetch, or a file it doesn't know, doesn't.
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: files("compilation/00.mp4") }, { ...none, videos })).toBeNull();
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "compilation", files: files("compilation/01.mp4") }, { ...none, videos })).toBe("compilation/01.mp4 isn't a file Edit fetches again");
+    const shared = JSON.stringify([{ source: "youtube:dQw4w9WgXcQ", key: "k", file: null }]);
+    expect(whyNotBack({ scriptId: "abc1", missing: [], kind: "youtube", files: files("video.mp4") }, { ...none, shared })).toBe("video.mp4 isn't a file Edit fetches again");
   });
 });
 
@@ -131,23 +157,29 @@ describe("footage:archiveScripts on D1", () => {
         bodyKey: `writer/scripts/${scriptId}/body-4.json`,
         bodySize: 100,
         files,
-        summary: { sourceKind: kind, status: "ready" },
+        summary: { sourceKind: kind, status: "ready", durationMs: 60_000 },
         updatedAt: NOW - 20 * DAY,
         updatedBy: "Sphe's Mac",
         changedAt: NOW - 20 * DAY,
         ...over,
       });
     };
+    const gone = new Set<string>();
+    const read: string[] = [];
     const files: FileStore = {
-      text: async (k) => texts.get(k) ?? null,
+      text: async (k) => {
+        read.push(k);
+        return texts.get(k) ?? null;
+      },
       delete: async () => {},
       url: async (k) => `https://r2.test/${k}`,
+      exists: async (k) => !gone.has(k),
     };
     const ctx: PortCtx = { db: d1.db, now: () => NOW, random: (n) => crypto.getRandomValues(new Uint8Array(n)), origin: "https://relay.test", files };
     const row = async (scriptId: string) =>
       d1.db.prepare('SELECT "rev", "updatedAt", "changedAt", "archived" FROM "writerScripts" WHERE "scriptId" = ?').bind(scriptId).first<{ rev: number; updatedAt: number; changedAt: number; archived: string | null }>();
     const queued = async () => (await d1.db.prepare('SELECT "kind", "target" FROM "cleanup" ORDER BY "target"').all<{ kind: string; target: string }>()).results;
-    return { d1, put, putScript, ctx, row, queued, texts };
+    return { d1, put, putScript, ctx, row, queued, texts, gone, read };
   }
 
   const videos = JSON.stringify({ videos: [{ url: YT, title: "One" }, { url: DRIVE, title: "Two" }], skipped: [] });
@@ -195,6 +227,41 @@ describe("footage:archiveScripts on D1", () => {
       // A second run finds nothing more to take.
       expect(await archiveScripts(ctx, true)).toMatchObject({ archived: 0 });
       expect((await queued()).length).toBe(2);
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
+
+  it("doesn't free footage R2 no longer holds, and doesn't read a script again until it changes", async () => {
+    const { d1, putScript, ctx, row, queued, gone, read } = await setUp();
+    try {
+      // A Mac went on without its footage; its push dropping the dead key hasn't landed.
+      await putScript("dd01", "youtube", { "edit-shared.json": shared });
+      gone.add(key("dd01", "proxy.mp4"));
+      await putScript("dd02", "drive", { "drive/manifest.json": JSON.stringify({ recordings: [{ id: "1RecOnE", name: "a.mov" }] }), "edit-shared.json": "[]" });
+      const first = await archiveScripts(ctx, true);
+      expect(first).toMatchObject({
+        archived: 0,
+        waiting: {
+          "its footage is gone from the cloud already": 1,
+          "can't tell it would come back: a recording is listed with no size or hash, so Drive's file can't be told from another": 1,
+        },
+      });
+      expect((first.cost as { d1: number; r2: number; statements: number }).r2).toBe(read.length + 1);
+      expect((first.cost as { d1: number }).d1).toBeGreaterThan(0);
+      expect((await row("dd01"))!.archived).toBeNull();
+      expect(await queued()).toEqual([]);
+      expect(first.known.map((one) => one.scriptId).sort()).toEqual(["dd01", "dd02"]);
+
+      // The next night: nothing read again, the same reasons said.
+      const reads = read.length;
+      const second = await archiveScripts(ctx, true, first.known);
+      expect(read.length).toBe(reads);
+      expect(second).toMatchObject({ archived: 0, notReadAgain: 2, waiting: first.waiting });
+      // Once it changes (its push landed, or a save), it's read again.
+      await d1.db.prepare('UPDATE "writerScripts" SET "changedAt" = ? WHERE "scriptId" = ?').bind(NOW - 16 * DAY, "dd02").run();
+      await archiveScripts(ctx, true, second.known);
+      expect(read.length).toBeGreaterThan(reads);
     } finally {
       await d1.dispose();
     }

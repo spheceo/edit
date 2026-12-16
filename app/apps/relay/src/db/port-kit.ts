@@ -74,11 +74,12 @@ export const livePortCtx = (db: D1, origin: string, identity?: PortIdentity, iss
   ...(issuer === undefined ? {} : { issuer }),
 });
 
-/** What a port uses of R2 for `_storage`'s files: a file's text (null: not there), deleting keys (a missing one is no error), a link to read one. */
+/** What a port uses of R2 for `_storage`'s files: a file's text (null: not there), deleting keys (a missing one is no error), a link to read one, and whether one is there (a HEAD; absent: it can't tell, and takes it as there). */
 export interface FileStore {
   text(key: string): Promise<string | null>;
   delete(keys: string[]): Promise<void>;
   url(key: string): Promise<string>;
+  exists?(key: string): Promise<boolean>;
 }
 
 /** Work a write sets off, as Convex schedules it: the function and its arguments. */

@@ -667,3 +667,190 @@ async fn one_line_relabelled_on_its_own_keeps_its_label_and_a_run_from_mid_line_
         ]
     );
 }
+
+/// Two people questioned in a room, a line each every four seconds.
+fn interview() -> Transcript {
+    let mut said = Vec::new();
+    for (n, (at, line)) in SAID.iter().enumerate() {
+        let voice = if n % 2 == 0 { "speaker_0" } else { "speaker_1" };
+        said.extend(words(&[(*at, line)], voice));
+    }
+    transcript(
+        said,
+        &[OFFICER, ("speaker_1", "Perez", "suspect", "#e57e00")],
+    )
+}
+
+impl Edit {
+    /// Real footage in place of the empty file.
+    fn filmed(&self) -> bool {
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=gray:size=640x360:rate=10:duration=40")
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&self.path)
+            .status();
+        // Its transcript is kept under the file as it is now.
+        let heard = interview().serialize();
+        let file = self
+            .client
+            .app
+            .media
+            .paths(&self.path.to_string_lossy())
+            .transcript;
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, heard).unwrap();
+        made.is_ok_and(|status| status.success())
+    }
+
+    /// Each subtitle's speaker, second and centre, in order.
+    fn places(&self) -> Vec<(String, f64, f32, f32)> {
+        let project = self.project();
+        let mut clips: Vec<_> = project
+            .clips
+            .iter()
+            .filter_map(|clip| match &clip.content {
+                ClipContent::Text { transform, .. } => Some((
+                    clip.name.clone()?,
+                    clip.start as f64 / 30.0,
+                    transform.x,
+                    transform.y,
+                )),
+                _ => None,
+            })
+            .collect();
+        clips.sort_by(|a, b| a.1.total_cmp(&b.1));
+        clips
+    }
+}
+
+#[tokio::test]
+async fn an_interrogations_lines_sit_under_their_speakers_faces_and_the_seats_are_kept() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let edit = footage(interview()).await;
+    assert!(edit.filmed());
+    edit.client
+        .app
+        .asks
+        .stand_in(std::sync::Arc::new(|question| {
+            assert_eq!(question.label, "Claude opus placing the speakers");
+            // Contact sheets of the stretch, then the still.
+            assert!(question.images.len() >= 3);
+            assert!(question.prompt.contains("- Officer\n- Perez"));
+            Ok(json!({"people": [
+                {"name": "Officer", "face": [200, 150, 400, 250]},
+                {"name": "Perez", "face": [200, 700, 400, 800]},
+            ]})
+            .to_string())
+        }));
+    let summary = edit.run("repack_subtitles", json!({"overlap": true})).await;
+    let places = edit.places();
+    assert!(places.len() >= SAID.len(), "{places:?}");
+    for (who, _, x, y) in &places {
+        assert_eq!(*x > 0.0, who.ends_with("Perez"), "{places:?}");
+        assert!(*y < 200.0, "{places:?}");
+    }
+    assert!(
+        summary["speakers"][0].get("not_under_face").is_none(),
+        "{summary}"
+    );
+    // Known from then on.
+    edit.run("repack_subtitles", json!({"overlap": true})).await;
+    assert_eq!(edit.client.app.asks.asked().len(), 1);
+    // With faces off, bottom middle.
+    edit.run("repack_subtitles", json!({"overlap": true, "faces": false}))
+        .await;
+    assert!(edit
+        .places()
+        .iter()
+        .all(|(_, _, x, y)| *x == 0.0 && (*y - 432.0).abs() < 1.0));
+}
+
+/// The faces "found" in the footage: the same ones at every half second.
+fn faces_found(edit: &Edit, faces: &[[f32; 4]]) {
+    let samples: std::collections::BTreeMap<String, Vec<[f32; 4]>> = (0..=90)
+        .map(|index| (index.to_string(), faces.to_vec()))
+        .collect();
+    let dir = edit_engine::util::media_cache(&edit.path).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("faces-v1.json");
+    std::fs::write(file, json!({"samples": samples}).to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_stretch_questioned_on_a_moving_camera_goes_under_the_face_and_the_rest_stays_bottom_middle(
+) {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let edit = footage(interview()).await;
+    assert!(edit.filmed());
+    faces_found(&edit, &[[0.70, 0.2, 0.80, 0.4]]);
+    edit.client
+        .app
+        .asks
+        .stand_in(std::sync::Arc::new(|question| {
+            assert_eq!(question.label, "Claude opus following the speakers");
+            let people = json!([{"name": "Perez", "face": [190, 690, 410, 810]}]);
+            let stills: Vec<Value> = (0..question.images.len())
+                .map(|still| json!({"still": still, "people": people}))
+                .collect();
+            Ok(json!({ "stills": stills }).to_string())
+        }));
+    let summary = edit
+        .run(
+            "repack_subtitles",
+            json!({"interrogation": [[20, 40]], "burned_in": "leave_off"}),
+        )
+        .await;
+    let stretch = &summary["interrogation"][0];
+    assert_eq!(
+        (&stretch["start"], &stretch["end"]),
+        (&json!("20.00"), &json!("40.00"))
+    );
+    for (who, at, x, _) in edit.places() {
+        let under = at >= 20.0 && who.ends_with("Perez");
+        assert_eq!(x > 0.0, under, "{who} at {at}: {x}");
+    }
+    // The camera's wearer is named as the one whose lines aren't under a face.
+    assert_eq!(stretch["speakers"][0]["name"], json!("Officer"));
+    assert!(stretch["speakers"][0]["not_under_face"].is_number());
+}
+
+#[tokio::test]
+async fn place_subtitles_moves_a_subtitled_videos_lines_off_faces_and_locks_an_edits() {
+    let edit = footage(interview()).await;
+    edit.run("add_subtitles", json!({"start": 0})).await;
+    // A face low in the middle of the picture throughout; one line moved by hand.
+    faces_found(&edit, &[[0.45, 0.75, 0.55, 0.95]]);
+    edit.by_hand(|project| {
+        let first = project
+            .clips
+            .iter_mut()
+            .find(|clip| matches!(clip.content, ClipContent::Text { .. }));
+        if let Some(ClipContent::Text { transform, .. }) = first.map(|clip| &mut clip.content) {
+            transform.y = -300.0;
+        }
+    });
+    let report: Value = serde_json::from_str(&edit.ok("place_subtitles", json!({})).await).unwrap();
+    assert_eq!(report["moved_by_hand_left_alone"], json!(1), "{report}");
+    assert_eq!(report["moved"], report["subtitles"], "{report}");
+    assert_eq!(report["footage_not_analysed"], json!([]));
+    let places = edit.places();
+    assert!(
+        places
+            .iter()
+            .skip(1)
+            .all(|(_, _, x, y)| *x != 0.0 || *y < 0.0),
+        "{places:?}"
+    );
+    // An edit's (with a script) are locked to the bottom middle, whatever is under them.
+    edit.by_hand(|project| {
+        project.script = Some(serde_json::from_value(json!({"title": "T", "blocks": []})).unwrap());
+    });
+    let said = edit.ok("place_subtitles", json!({})).await;
+    assert!(said.contains("moved_back_to_bottom_middle"), "{said}");
+    assert!(edit.places().iter().all(|(_, _, x, _)| *x == 0.0));
+}

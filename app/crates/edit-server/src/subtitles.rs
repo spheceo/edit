@@ -13,9 +13,11 @@
 //! kept unmuted, names the lines it reworded or deleted (`lines_changed`), and is dropped when a newer run of the
 //! project has started. Footage with subtitles already in its picture keeps its own (burned_subtitles.rs).
 //!
-//! Not here yet: lines under the speakers' faces (seats.ts and faces.ts: `faces`/`overlap` lines sit at the bottom
-//! middle, stacked when they overlap), words that spilled across a change of speaker sent back by Claude (turns.ts),
-//! and the questioning stretches done the interrogation way (they're subtitled with the rest).
+//! An interrogation (`faces`): each speaker's lines sit under their face, where they sit in that camera angle (seats.rs)
+//! or, on a moving camera (`moving`, the stretches given as `interrogation`), where they were followed to
+//! (moving_seats.rs); cutaways and people off camera stay bottom middle.
+//!
+//! Not here yet: words that spilled across a change of speaker sent back by Claude (turns.ts).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -27,16 +29,10 @@ use edit_core::{
 use serde_json::{json, Value};
 
 use crate::burned_subtitles::{self, BurnedIn};
+use crate::moving_seats::MovingSeats;
+use crate::seats::{self, Dot, Seats};
 use crate::subtitle_fixes::{self, HandFixes};
 use crate::App;
-
-/// Where a speaker's face sits in their footage (seats.ts `Dot`: its centre and height, in the file's pixels).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Dot {
-    pub x: f64,
-    pub y: f64,
-    pub h: f64,
-}
 
 /// The subtitles' track, made (on top of every video track) if there isn't one (project.ts `subtitlesTrack`).
 pub fn subtitles_track(project: &mut Project) -> String {
@@ -1065,6 +1061,27 @@ pub fn house_style(width: u32, height: u32, color: Rgba) -> TextStyle {
     }
 }
 
+/// Whether each speaker's lines sit under their face (else every line is bottom middle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnderFaces {
+    No,
+    /// A fixed camera: where each sits in its angles (seats.rs).
+    Seated,
+    /// A moving camera: where each is, frame by frame (moving_seats.rs).
+    Moving,
+}
+
+impl UnderFaces {
+    pub fn when(wanted: bool) -> Self {
+        if wanted {
+            Self::Seated
+        } else {
+            Self::No
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Options {
     /// Timeline frames.
     pub from: i64,
@@ -1073,8 +1090,7 @@ pub struct Options {
     pub hold_ms: f64,
     /// People talking over each other shown together, stacked (interrogations).
     pub overlap: bool,
-    /// Each speaker's lines under their face (seats.rs), else bottom middle.
-    pub faces: bool,
+    pub faces: UnderFaces,
     /// Where the footage has subtitles burned in: ours left off, or theirs covered.
     pub burned_in: BurnedIn,
 }
@@ -1272,6 +1288,146 @@ fn under_face(
     }
     .clamp(w / 2.0, (fw - w / 2.0).max(w / 2.0));
     Some((cx - fw / 2.0, cy - fh / 2.0, text_width, w, h))
+}
+
+/// Where a face in a footage clip is on the project's frame (both in %), through the clip's fit and `transform`.
+fn on_project(dot: Dot, media: (u32, u32), transform: &Transform, frame: (u32, u32)) -> Dot {
+    let size = |(w, h): (u32, u32)| (f64::from(w.max(1)), f64::from(h.max(1)));
+    let ((mw, mh), (fw, fh)) = (size(media), size(frame));
+    let fit = (fw / mw).min(fh / mh) * f64::from(transform.scale);
+    let x = fw / 2.0 + f64::from(transform.x) + (dot.x / 100.0 - 0.5) * mw * fit;
+    let y = fh / 2.0 + f64::from(transform.y) + (dot.y / 100.0 - 0.5) * mh * fit;
+    Dot {
+        x: x / fw * 100.0,
+        y: y / fh * 100.0,
+        h: dot.h * mh * fit / fh,
+    }
+}
+
+/// Where the speakers are in one file.
+enum Seated {
+    Fixed(Seats),
+    Moving(MovingSeats),
+}
+
+impl Seated {
+    /// Where `name` is at `at` seconds into the file; someone named twice ("Sergeant", "Mike (Sergeant)") by either.
+    fn dot(&self, name: &str, at: f64) -> Option<Dot> {
+        let (dot, names): (_, Vec<&String>) = match self {
+            Self::Fixed(seats) => (
+                seats.dot(name, at),
+                seats.angles.iter().flat_map(BTreeMap::keys).collect(),
+            ),
+            Self::Moving(seats) => (seats.dot(name, at), seats.names().collect()),
+        };
+        dot.or_else(|| {
+            let same = names
+                .into_iter()
+                .filter(|own| *own != name && same_person(own, name));
+            same.filter_map(|own| match self {
+                Self::Fixed(seats) => seats.dot(own, at),
+                Self::Moving(seats) => seats.dot(own, at),
+            })
+            .next()
+        })
+    }
+}
+
+/// Files whose seats are found at once: each is a frame scan and questions to Claude (one after another, an
+/// interrogation compilation's 70 excerpts took 40 minutes).
+const SEAT_FILES_AT_ONCE: usize = 3;
+
+/// Where the speakers are in each file heard (`spans`, source seconds), by media id; a file whose faces can't be found
+/// is logged and left out (its lines go bottom middle).
+async fn seated_in(
+    app: &Arc<App>,
+    project: &Project,
+    faces: UnderFaces,
+    spans: &BTreeMap<String, Vec<(f64, f64)>>,
+    transcripts: &HashMap<String, crate::transcribe::Transcript>,
+) -> HashMap<String, Seated> {
+    if faces == UnderFaces::No {
+        return HashMap::new();
+    }
+    let mut work = Vec::new();
+    for (id, spans) in spans {
+        let (Some(media), Some(transcript)) = (project.media(id), transcripts.get(id)) else {
+            continue;
+        };
+        work.push(async move {
+            // Lines go by faces only where two or more speakers are on camera: with one (the person questioned facing
+            // it, the detectives behind it) their lines jumped up beside the face while everyone else's sat at the
+            // bottom. A moving camera's wearer is never seen: there, one is enough.
+            let found = if faces == UnderFaces::Moving {
+                crate::moving_seats::find(app, media, transcript, spans)
+                    .await
+                    .map(|found| (found.seen() >= 1).then_some(Seated::Moving(found)))
+            } else {
+                seats::seats(app, &media.path, transcript)
+                    .await
+                    .map(|found| (found.seen() >= 2).then_some(Seated::Fixed(found)))
+            };
+            if let Err(error) = &found {
+                let said = format!(
+                    "no face positions for {}: {error}; bottom middle",
+                    media.name
+                );
+                crate::diag::warn("subtitles", &said);
+            }
+            Some((id.clone(), found.ok()??))
+        });
+    }
+    let found = seats::at_once(work, SEAT_FILES_AT_ONCE).await;
+    found.into_iter().flatten().collect()
+}
+
+/// The footage on the timeline whose speakers' places are known, to find where someone is when a line starts.
+struct OnCamera<'a> {
+    footage: Vec<(Clip, (u32, u32), &'a Seated)>,
+    frame: (u32, u32),
+    fps: f64,
+}
+
+impl<'a> OnCamera<'a> {
+    fn of(project: &Project, seated: &'a HashMap<String, Seated>) -> Self {
+        let footage = project.clips.iter().filter_map(|clip| {
+            let ClipContent::Video { media, .. } = &clip.content else {
+                return None;
+            };
+            let file = project.media(media)?;
+            Some((clip.clone(), (file.width, file.height), seated.get(media)?))
+        });
+        Self {
+            footage: footage.collect(),
+            frame: (project.settings.width, project.settings.height),
+            fps: project.fps(),
+        }
+    }
+
+    /// Where `name`'s face is (% of the project's frame) at `frame`: None where the footage has no places known,
+    /// Some(None) where it has but they aren't seen.
+    fn at(&self, name: &str, frame: i64) -> Option<Option<Dot>> {
+        let (clip, size, seated) = self
+            .footage
+            .iter()
+            .find(|(clip, ..)| clip.contains(frame))?;
+        let ClipContent::Video {
+            source_in,
+            speed,
+            transform,
+            ..
+        } = &clip.content
+        else {
+            return None;
+        };
+        let at = source_in + (frame - clip.start) as f64 / self.fps * speed;
+        let framing = crate::speaker_captions::footage_framing(clip, transform, frame);
+        Some(
+            seated
+                .dot(name, at)
+                .map(|dot| on_project(dot, *size, &framing, self.frame)),
+        )
+    }
 }
 
 /// One voice in the footage, for the summary and the subtitles' colour.
@@ -1507,6 +1663,8 @@ pub async fn repack_subtitles(
     let mut muted: Vec<Value> = Vec::new();
     // Words kept unmuted (mute_house_words' keep): left heard, and left readable on screen.
     let mut spared: Vec<Kept> = Vec::new();
+    // The stretches of each file heard (source seconds).
+    let mut spans: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
     for clip in sound {
         let ClipContent::Audio {
             media,
@@ -1520,7 +1678,7 @@ pub async fn repack_subtitles(
         let Some(played) = project.media(media) else {
             continue;
         };
-        // Cleaned sound is its footage's: its words and speakers are the video's.
+        // Cleaned sound is its footage's: its words, faces and speakers are the video's.
         let media = crate::captions_core::sound_source(project_ref, played);
         if !transcripts.contains_key(&media.id) {
             let transcript =
@@ -1532,6 +1690,10 @@ pub async fn repack_subtitles(
         };
         let visible_from = source_in + ((from.max(clip.start) - clip.start) as f64 / fps) * speed;
         let visible_to = source_in + ((to.min(clip.end()) - clip.start) as f64 / fps) * speed;
+        spans
+            .entry(media.id.clone())
+            .or_default()
+            .push((visible_from, visible_to));
         let words = timed_words(&transcript.words, visible_from, visible_to);
         let on_timeline = |source_ms: f64| {
             (clip.start as f64 / fps + (source_ms / 1000.0 - source_in) / speed) * 1000.0
@@ -1641,8 +1803,7 @@ pub async fn repack_subtitles(
     );
     let (width, height) = (project.settings.width, project.settings.height);
     let frame = |ms: f64| (ms / 1000.0 * fps).round() as i64;
-    // Lines under the speakers' faces aren't on this server yet (seats.ts): every line is bottom middle.
-    let _ = faces;
+    let seated = seated_in(app, project_ref, faces, &spans, &transcripts).await;
     // Footage with its own subtitles burned in is read first (a minute at most): ours stay off theirs.
     let unread =
         burned_subtitles::prepare(app, project_ref, from, to, burned_subtitles::WAIT).await;
@@ -1707,6 +1868,7 @@ pub async fn repack_subtitles(
         #[allow(clippy::cast_possible_truncation)]
         let base_y = crate::captions_core::subtitle_row((width as f32, height as f32)).round();
         let k = height as f32 / 1080.0;
+        let on_camera = OnCamera::of(project, &seated);
         // Lines up now: when each ends (frames), its centre (x, y) and box size.
         let mut open: Vec<(i64, f32, f32, f32, f32)> = Vec::new();
         // Only inside footage segments: a line across a segment's edge shows
@@ -1785,7 +1947,16 @@ pub async fn repack_subtitles(
                 }
             };
             let voice = voices.get(&line.speaker);
-            let face: Option<Dot> = None;
+            let seat = voice.and_then(|voice| on_camera.at(&voice.name, start));
+            if let Some(face) = seat {
+                let tally = done.under.entry(line.speaker.clone()).or_default();
+                if face.is_some() {
+                    tally.0 += 1;
+                } else {
+                    tally.1 += 1;
+                }
+            }
+            let face: Option<Dot> = seat.flatten();
             let (x, mut y, text_width, box_width, box_height) =
                 match face.and_then(|dot| under_face(dot, &line.text, width, height, k)) {
                     Some(placed) => placed,
@@ -1877,14 +2048,21 @@ pub async fn repack_subtitles(
     let speakers: Vec<Value> = voices
         .iter()
         .map(|(key, voice)| {
-            json!({
+            let mut said = json!({
                 "voice": key,
                 "name": voice.name,
                 "role": voice.role,
                 "color": voice.color,
                 "lines": counts.get(key.as_str()).copied().unwrap_or(0),
                 "shown": !hides(&voice.role),
-            })
+            });
+            // On camera with others placed under their faces, this one's lines sat bottom middle: no seat under this
+            // name, or off camera.
+            let (under, bottom) = done.under.get(key).copied().unwrap_or_default();
+            if bottom > 0 && bottom >= under {
+                note(&mut said, "not_under_face", some_of(bottom));
+            }
+            said
         })
         .collect();
     let mut summary = json!({
@@ -1917,6 +2095,8 @@ pub(crate) struct Done {
     pub corrected: usize,
     /// The lines whose words it changed.
     pub changed: Option<Value>,
+    /// Per voice, its lines in footage whose faces are known: under their face, and bottom middle.
+    pub under: HashMap<String, (usize, usize)>,
 }
 
 impl Done {

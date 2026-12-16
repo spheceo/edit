@@ -9,8 +9,8 @@ export interface Account {
   signed_in: boolean;
   /** The server is still restoring the sign-in it kept (at its start): signed in or not isn't known yet. */
   restoring?: boolean;
-  /** The accounts site answers: signing in is offered. */
-  available: boolean;
+  /** The accounts site answers: `false` only once a look found it can't be reached (the server looks again by itself every few seconds then), `null` until a look has answered (nothing is claimed). */
+  available: boolean | null;
   /** `sub`: their stable id from the sign-in (what a project's `created_by.sub` names). */
   person: { sub?: string; email: string; name: string; image: string | null } | null;
   perms: string[];
@@ -79,6 +79,16 @@ export async function loadAccount(): Promise<Account | null> {
     return account;
   } catch {
     return null;
+  }
+}
+
+/** Asks the server to look at the accounts site now (the browser saw the network come back), then shows what it found. */
+export async function checkAccountsSite(): Promise<void> {
+  try {
+    const response = await fetch("/api/account/check", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    if (response.ok) useAccount.setState({ account: (await response.json()) as Account });
+  } catch {
+    // The server didn't answer: the gate's own asks show that.
   }
 }
 

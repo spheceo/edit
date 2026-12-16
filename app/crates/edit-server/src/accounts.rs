@@ -32,6 +32,14 @@
 //! was no good token, "renewed" for a routine renewal, "signed-out". Only
 //! "signed-in" wakes the jobs that wait on a sign-in.
 //!
+//! Whether the accounts site answers (its JWKS) is looked at by itself: at start, every few seconds while it
+//! can't be reached (3 s, doubling to 30 s), then every ten minutes once it answers, and at once when the page
+//! asks (`POST /api/account/check`: the browser saw the network come back). Until a look has answered it's
+//! unknown, and the sign-in screen claims nothing (a Mac that opened Edit offline kept "Can't reach
+//! accounts.spheceo.com" for up to ten minutes after it was back, Dec 16). One look runs at a time; a look
+//! asked while one is under way takes its answer. A change is told to the page (an `account` event). A home in
+//! the temporary folders (tests, smoke runs, the M4's test copies) never looks on its own, only when asked.
+//!
 //! Nothing here ever logs or prints a token.
 
 use std::collections::HashSet;
@@ -67,8 +75,6 @@ pub const RENEW_BEFORE_MS: u64 = 30_000;
 /// At a wake, the sign-in is renewed only with less than this left.
 pub const WAKE_RENEW_UNDER_MS: u64 = 5 * 60_000;
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
-/// How often the accounts site's keys are looked at (whether signing in is offered).
-const AVAILABLE_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// Who's signed in.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -141,6 +147,11 @@ pub struct Timing {
     pub first: Duration,
     pub first_tries: u32,
     pub then: Duration,
+    /// While the accounts site can't be reached it's looked at again after `unreachable_first`, each wait doubled up
+    /// to `unreachable_most`; once it answers, every `reachable_every`.
+    pub unreachable_first: Duration,
+    pub unreachable_most: Duration,
+    pub reachable_every: Duration,
 }
 
 impl Default for Timing {
@@ -155,6 +166,9 @@ impl Default for Timing {
             first: Duration::from_secs(15),
             first_tries: 3,
             then: Duration::from_secs(60),
+            unreachable_first: Duration::from_secs(3),
+            unreachable_most: Duration::from_secs(30),
+            reachable_every: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -195,8 +209,8 @@ struct State {
     problem: Option<String>,
     /// Until the kept sign-in is restored at start, this Edit doesn't know whether it's signed in.
     restoring: bool,
-    /// Whether the accounts site answers (its JWKS): signing in is offered only then.
-    available: bool,
+    /// Whether the accounts site answers (its JWKS): `None` until a look has answered.
+    available: Option<bool>,
     renewing: bool,
     /// The last renewal failed for a reason that passes and none has worked since.
     lapsed: bool,
@@ -294,7 +308,8 @@ struct DeviceShown {
 pub struct Status {
     signed_in: bool,
     restoring: bool,
-    available: bool,
+    /// Whether the accounts site answers: `null` until a look has answered (nothing is claimed then).
+    available: Option<bool>,
     person: Option<Person>,
     perms: Vec<String>,
     admin: bool,
@@ -328,6 +343,9 @@ pub struct Accounts {
     renew_gate: tokio::sync::Mutex<()>,
     attempts: AtomicU64,
     attempted: Notify,
+    /// One look at the accounts site at a time; `looks` counts those answered.
+    look_gate: tokio::sync::Mutex<()>,
+    looks: AtomicU64,
     /// Wakes the renewer: a new token, or when it's due changed.
     wake: Arc<Notify>,
     renewer: AtomicBool,
@@ -631,6 +649,8 @@ impl Accounts {
             renew_gate: tokio::sync::Mutex::new(()),
             attempts: AtomicU64::new(0),
             attempted: Notify::new(),
+            look_gate: tokio::sync::Mutex::new(()),
+            looks: AtomicU64::new(0),
             wake: Arc::new(Notify::new()),
             renewer: AtomicBool::new(false),
             restored: watch::channel(true).0,
@@ -757,7 +777,11 @@ impl Accounts {
         Status {
             signed_in: (state.person.is_some() && state.access.is_some()) || state.kept,
             restoring: state.restoring,
-            available: state.available || state.person.is_some(),
+            available: if state.person.is_some() {
+                Some(true)
+            } else {
+                state.available
+            },
             person: state.person.clone(),
             perms: state.perms.clone(),
             admin: state.admin,
@@ -1433,7 +1457,8 @@ impl Accounts {
     pub async fn start(self: &Arc<Self>) {
         self.state.lock().restoring = true;
         self.restored.send_replace(false);
-        // A home in the temporary folders is a test's or a smoke run's: it never asks the accounts site on its own.
+        // A home in the temporary folders is a test's or a smoke run's: it never asks the accounts site on its own
+        // (a look the page asks for, `check_available`, still goes).
         if !keychain::temporary(&self.home) {
             self.keep_checking_available();
         }
@@ -1455,23 +1480,62 @@ impl Accounts {
         }
     }
 
-    /// Whether the accounts site answers (its JWKS), now and every ten minutes.
-    fn keep_checking_available(self: &Arc<Self>) {
+    /// Whether the accounts site answers (its JWKS): now, every few seconds while it can't be reached, every ten
+    /// minutes once it answers. Ends when this sign-in is let go (the server stopping).
+    pub fn keep_checking_available(self: &Arc<Self>) {
         let me: Weak<Self> = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut unreachable_wait: Option<Duration> = None;
             loop {
                 let Some(this) = me.upgrade() else {
                     return;
                 };
-                this.check_available().await;
+                let reachable = this.check_available().await;
+                let timing = this.timing();
                 drop(this);
-                tokio::time::sleep(AVAILABLE_EVERY).await;
+                let pause = if reachable {
+                    unreachable_wait = None;
+                    timing.reachable_every
+                } else {
+                    let wait = unreachable_wait.map_or(timing.unreachable_first, |last| {
+                        (last * 2).min(timing.unreachable_most)
+                    });
+                    unreachable_wait = Some(wait);
+                    wait
+                };
+                // Ends after `pause`: the next look.
+                tokio::time::sleep(pause).await;
             }
         });
     }
 
-    /// Looks at the accounts site's keys once: signing in is offered only while it answers.
-    pub async fn check_available(&self) {
+    /// Looks at the accounts site's keys now (a look under way is waited for and its answer taken): whether it
+    /// answers. A change is told to the page.
+    pub async fn check_available(&self) -> bool {
+        let seen = self.looks.load(Ordering::Acquire);
+        // Ends when the look under way is answered (its request gives up after 10 s).
+        let _gate = self.look_gate.lock().await;
+        if self.looks.load(Ordering::Acquire) == seen {
+            let reachable = self.look_at_keys().await;
+            let was = self.state.lock().available.replace(reachable);
+            self.looks.fetch_add(1, Ordering::AcqRel);
+            if was != Some(reachable) {
+                if was.is_some() || !reachable {
+                    let said = if reachable {
+                        "the accounts site answers again"
+                    } else {
+                        "the accounts site can't be reached; looking again every few seconds"
+                    };
+                    diag::info("accounts", said);
+                }
+                self.announce();
+            }
+        }
+        self.state.lock().available == Some(true)
+    }
+
+    /// One GET of the accounts site's keys: whether it answered 2xx.
+    async fn look_at_keys(&self) -> bool {
         let url = format!("{}/.well-known/jwks.json", self.url());
         let answered = service::request(
             &self.http,
@@ -1483,8 +1547,7 @@ impl Accounts {
             Duration::from_secs(10),
         )
         .await;
-        self.state.lock().available =
-            answered.is_ok_and(|answer| (200..300).contains(&answer.status));
+        answered.is_ok_and(|answer| (200..300).contains(&answer.status))
     }
 
     /// Headless `edit serve` (no window, no browser): it signs in with a code printed on the terminal.
@@ -2000,6 +2063,149 @@ mod tests {
         assert!(page.contains("&lt;b&gt;no&lt;/b&gt;"));
         assert!(!page.contains("window.close"));
         assert!(callback_page(true, "Signed in", "ok", true).contains("window.close"));
+    }
+
+    /// A mock accounts site's keys: whether it answers (else 503), how long it takes, and the looks it got.
+    #[derive(Clone, Default)]
+    struct Keys {
+        answers: Arc<AtomicBool>,
+        slow_ms: Arc<AtomicU64>,
+        looks: Arc<AtomicU64>,
+    }
+
+    async fn keys_site() -> (String, Keys) {
+        let keys = Keys::default();
+        let seen = keys.clone();
+        let router = axum::Router::new().route(
+            "/.well-known/jwks.json",
+            axum::routing::get(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.looks.fetch_add(1, Ordering::AcqRel);
+                    let slow = seen.slow_ms.load(Ordering::Acquire);
+                    if slow > 0 {
+                        tokio::time::sleep(Duration::from_millis(slow)).await;
+                    }
+                    if seen.answers.load(Ordering::Acquire) {
+                        (axum::http::StatusCode::OK, r#"{"keys":[]}"#)
+                    } else {
+                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "down")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (base, keys)
+    }
+
+    /// An Edit's sign-in on a temporary home asking `base`, with looks seconds made milliseconds.
+    fn accounts_at(home: &Path, base: &str) -> Arc<Accounts> {
+        let accounts = Arc::new(Accounts::new(home, Events::default(), Signed::default()));
+        accounts.configure(|settings| {
+            settings.url = base.to_owned();
+            settings.relay_token = None;
+            settings.open_browser = false;
+            settings.desktop_notices = false;
+        });
+        accounts.set_timing(|timing| {
+            timing.unreachable_first = Duration::from_millis(20);
+            timing.unreachable_most = Duration::from_millis(60);
+            timing.reachable_every = Duration::from_secs(3_600);
+        });
+        accounts
+    }
+
+    /// Until `available` is `want` (at most 5 s).
+    async fn until_available(accounts: &Accounts, want: Option<bool>) {
+        let started = std::time::Instant::now();
+        while accounts.status().available != want {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "available stayed {:?}",
+                accounts.status().available
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_claimed_about_the_accounts_site_until_a_look_answers() {
+        let (base, keys) = keys_site().await;
+        let home = tempfile::tempdir().unwrap();
+        let accounts = accounts_at(home.path(), &base);
+        assert_eq!(accounts.status_json()["available"], Value::Null);
+        assert!(!accounts.check_available().await);
+        assert_eq!(accounts.status_json()["available"], false);
+        keys.answers.store(true, Ordering::Release);
+        assert!(accounts.check_available().await);
+        assert_eq!(accounts.status_json()["available"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreachable_site_is_found_back_by_the_quick_looks_and_the_page_is_told() {
+        let (base, keys) = keys_site().await;
+        let home = tempfile::tempdir().unwrap();
+        let accounts = accounts_at(home.path(), &base);
+        let mut events = accounts.events.subscribe();
+        accounts.keep_checking_available();
+        until_available(&accounts, Some(false)).await;
+        // Looked at again every few (here milli)seconds while it can't be reached.
+        let looks = keys.looks.load(Ordering::Acquire);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(keys.looks.load(Ordering::Acquire) > looks);
+        keys.answers.store(true, Ordering::Release);
+        until_available(&accounts, Some(true)).await;
+        // Then only every ten minutes (an hour here).
+        let looks = keys.looks.load(Ordering::Acquire);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(keys.looks.load(Ordering::Acquire), looks);
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let value: Value = serde_json::from_str(&event.text).unwrap();
+            if value["type"] == "account" {
+                told.push(value["account"]["available"].clone());
+            }
+        }
+        assert_eq!(told, vec![Value::Bool(false), Value::Bool(true)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_look_asked_while_one_is_under_way_takes_its_answer() {
+        let (base, keys) = keys_site().await;
+        keys.answers.store(true, Ordering::Release);
+        keys.slow_ms.store(200, Ordering::Release);
+        let home = tempfile::tempdir().unwrap();
+        let accounts = accounts_at(home.path(), &base);
+        let first = tokio::spawn({
+            let accounts = Arc::clone(&accounts);
+            async move { accounts.check_available().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(accounts.check_available().await);
+        assert!(first.await.unwrap());
+        assert_eq!(keys.looks.load(Ordering::Acquire), 1);
+        // A look asked after that one answered goes on its own.
+        assert!(accounts.check_available().await);
+        assert_eq!(keys.looks.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_temporary_home_never_looks_on_its_own_but_does_when_asked() {
+        let (base, keys) = keys_site().await;
+        keys.answers.store(true, Ordering::Release);
+        let home = tempfile::tempdir().unwrap();
+        assert!(keychain::temporary(home.path()));
+        let accounts = accounts_at(home.path(), &base);
+        accounts.start().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(keys.looks.load(Ordering::Acquire), 0);
+        assert_eq!(accounts.status_json()["available"], Value::Null);
+        assert!(accounts.check_available().await);
+        assert_eq!(keys.looks.load(Ordering::Acquire), 1);
     }
 
     #[test]

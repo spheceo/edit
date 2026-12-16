@@ -40,7 +40,7 @@ export function AppMenu({ row = false }: { row?: boolean } = {}) {
     { separator: true },
     person !== null
       ? { label: "Sign out", icon: <LogOut size={14} />, onSelect: () => void signOut() }
-      : { label: "Sign in…", icon: <LogIn size={14} />, disabled: account === null || !account.available, onSelect: () => void signIn() },
+      : { label: "Sign in…", icon: <LogIn size={14} />, disabled: account === null || account.available === false, onSelect: () => void signIn() },
   ];
   const open = (event: React.MouseEvent<HTMLElement>) => toggleMenu(event.currentTarget, items, { width: 260, ...(row ? { at: { x: event.currentTarget.getBoundingClientRect().left, y: event.currentTarget.getBoundingClientRect().bottom + 4 } } : {}) });
   if (row && person !== null) {

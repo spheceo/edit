@@ -54,6 +54,7 @@ struct Row {
     updated_by: String,
     archived: Value,
     restore: Value,
+    footage_cleared: Value,
 }
 
 #[derive(Default)]
@@ -71,6 +72,8 @@ struct World {
     tokens: u32,
     media: BTreeMap<String, Value>,
     calls: Vec<(String, Value)>,
+    /// Google Drive's files, by id: name and bytes.
+    drive: HashMap<String, (String, Vec<u8>)>,
 }
 
 type Shared = Arc<StdMutex<World>>;
@@ -283,6 +286,7 @@ fn row_json(world: &World, id: &str, row: &Row) -> Value {
         "updatedAt": now_ms(),
         "archived": row.archived,
         "restore": row.restore,
+        "footageCleared": row.footage_cleared,
     })
 }
 
@@ -418,12 +422,47 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
             if let Some(row) = world.projects.get_mut(&id) {
                 row.archived = Value::Null;
                 row.restore = Value::Null;
+                row.footage_cleared = Value::Null;
             }
             Value::Null
         }
         _ => Value::Null,
     };
     Json(json!({ "status": "success", "value": value })).into_response()
+}
+
+/// Google Drive's files through the relay's gateway (`/v1/google/www.googleapis.com/drive/v3/files/<id>`): a file's
+/// name, or its bytes (`alt=media`, from a range when asked).
+async fn google(
+    State(world): State<Shared>,
+    Path(rest): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let world = world.lock().unwrap();
+    let Some(id) = rest.strip_prefix("www.googleapis.com/drive/v3/files/") else {
+        return refused(StatusCode::NOT_FOUND, "not found");
+    };
+    let Some((name, bytes)) = world.drive.get(id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "message": "File not found" } })),
+        )
+            .into_response();
+    };
+    if !query.unwrap_or_default().contains("alt=media") {
+        return Json(json!({ "name": name })).into_response();
+    }
+    let from = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|range| range.strip_prefix("bytes="))
+        .and_then(|range| range.strip_suffix('-'))
+        .and_then(|from| from.parse::<usize>().ok());
+    match from {
+        Some(from) => (StatusCode::PARTIAL_CONTENT, bytes[from..].to_vec()).into_response(),
+        None => bytes.clone().into_response(),
+    }
 }
 
 /// The mock, listening on loopback: its base URL and its world.
@@ -436,6 +475,7 @@ async fn mock() -> (String, Shared) {
         .route("/part/{id}/{n}", put(part_put))
         .route("/upload", post(storage_post))
         .route("/storage/{id}", get(storage_get))
+        .route("/v1/google/{*rest}", get(google))
         .with_state(Arc::clone(&world));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1310,6 +1350,270 @@ async fn an_archived_project_is_freed_here_and_restored() {
         .await
         .json();
     assert_eq!(check, json!({ "missing": [] }));
+}
+
+/// A test pattern with a tone, `seconds` long, 320×240 at 30 fps, a keyframe a second; `crf` makes another file of
+/// the same footage.
+fn video(dir: &std::path::Path, name: &str, seconds: u32, crf: u32) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let out = dir.join(name);
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("testsrc=size=320x240:rate=30:duration={seconds}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("sine=frequency=440:duration={seconds}"))
+        .args(["-c:v", "libx264", "-g", "30", "-crf", &crf.to_string()])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"])
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    out
+}
+
+/// A cleared medium of `path` in the cloud (as another machine sees it: streamed), with where it came from.
+fn cleared_media(
+    world: &Shared,
+    port: u16,
+    id: &str,
+    path: &std::path::Path,
+    origin: Option<String>,
+) -> (Media, String) {
+    let bytes = std::fs::read(path).unwrap();
+    let hex = hex_of(&bytes);
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let original = format!("edit/originals/sha256/{hex}/{name}");
+    let proxy = format!("edit/proxies/sha256/{hex}.mp4");
+    let probe = edit_engine::media::probe(path).unwrap();
+    let source = format!("sha256:{hex}");
+    world.lock().unwrap().media.insert(
+        source.clone(),
+        json!({
+            "source": source, "name": name, "originalKey": original, "originalReady": false,
+            "proxyKey": proxy, "proxyReady": false, "size": bytes.len(), "updatedAt": now_ms(),
+        }),
+    );
+    let one = media(json!({
+        "id": id, "name": name, "path": cloud_media::playback_path(&proxy, port), "kind": "video",
+        "duration": probe.duration, "width": probe.width, "height": probe.height, "fps": probe.fps,
+        "has_audio": probe.has_audio, "origin": origin,
+        "cloud": { "source": source, "original": original, "proxy": proxy, "size": bytes.len() },
+    }));
+    (one, source)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let port = app.port();
+    let id = client.new_project("Cleared").await;
+    let made = tempfile::tempdir().unwrap();
+
+    // A Drive file imported whole; an excerpt a script's import cut from another; a file from someone's disk.
+    let whole = video(made.path(), "whole.mp4", 3, 23);
+    let long = video(made.path(), "long.mp4", 40, 23);
+    let cut = edit_server::script_import::excerpts(&long, &[(30.0, 32.0)])
+        .await
+        .unwrap();
+    assert_eq!(cut.len(), 1);
+    let excerpt = cut[0].clone();
+    assert_ne!(excerpt.path, long, "an excerpt, not the whole file");
+    let disk = video(made.path(), "disk.mp4", 3, 30);
+    // The same footage as the disk's file, another file; and a longer video.
+    let like = video(made.path(), "like.mp4", 3, 20);
+    let longer = video(made.path(), "longer.mp4", 5, 23);
+    {
+        let mut world = world.lock().unwrap();
+        for (file, path) in [
+            ("WHOLEfile0000001", &whole),
+            ("LONGfile00000001", &long),
+            ("LIKEfile00000001", &like),
+            ("LONGERfile000001", &longer),
+        ] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            world
+                .drive
+                .insert(file.to_owned(), (name, std::fs::read(path).unwrap()));
+        }
+    }
+    let (m1, s1) = cleared_media(
+        &world,
+        port,
+        "m1",
+        &whole,
+        Some("drive:WHOLEfile0000001".into()),
+    );
+    let (m2, s2) = cleared_media(
+        &world,
+        port,
+        "m2",
+        &excerpt.path,
+        Some(format!(
+            "drive:LONGfile00000001#{}-{}",
+            excerpt.from, excerpt.to
+        )),
+    );
+    let (m3, s3) = cleared_media(&world, port, "m3", &disk, None);
+    let all = vec![m1.clone(), m2.clone(), m3.clone()];
+    change(&client, &id, move |project| project.media.extend(all)).await;
+    world.lock().unwrap().projects.insert(
+        id.clone(),
+        Row {
+            rev: 1,
+            name: "Cleared".into(),
+            footage_cleared: json!({ "at": 1, "media": [] }),
+            ..Row::default()
+        },
+    );
+
+    // Opened: cleared, and only the disk's file can't be fetched again as it was.
+    let footage = client
+        .get(&format!("/api/projects/{id}/footage"))
+        .await
+        .json();
+    assert_eq!(footage["cleared"]["at"], 1, "{footage}");
+    let check = client
+        .post(&format!("/api/projects/{id}/footage/check"), json!({}))
+        .await
+        .json();
+    assert_eq!(
+        check,
+        json!({ "missing": [{
+            "source": s3, "name": "disk.mp4",
+            "why": "It came from someone's disk, so it can't be downloaded again.",
+        }] })
+    );
+
+    // A link that names nothing Edit fetches from is refused at once.
+    let odd = client
+        .post(
+            &format!("/api/projects/{id}/footage/back"),
+            json!({ "replacements": { s3.clone(): "https://example.com/a.mp4" }, "leave": [] }),
+        )
+        .await;
+    assert_eq!(odd.status, StatusCode::BAD_REQUEST, "{}", odd.text());
+
+    // A link to another video (longer): it doesn't stand in, it's said, and the cloud's mark stays.
+    let started = client
+        .post(
+            &format!("/api/projects/{id}/footage/back"),
+            json!({ "replacements": { s3.clone(): "https://drive.google.com/file/d/LONGERfile000001/view" }, "leave": [] }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let job = {
+        let mut job = Value::Null;
+        until_async("the first bring-back ends", || {
+            let (app, id) = (Arc::clone(&app), id.clone());
+            let found = archive::back_job(&app, &id);
+            let ended = found
+                .as_ref()
+                .is_some_and(|job| job["state"] == "failed" || job["state"] == "done");
+            if ended {
+                job = found.unwrap_or_default();
+            }
+            async move { ended }
+        })
+        .await;
+        job
+    };
+    assert_eq!(job["state"], "failed", "{job}");
+    let row = job["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["file"] == s3.as_str())
+        .unwrap()
+        .clone();
+    assert!(
+        row["error"]
+            .as_str()
+            .unwrap()
+            .contains("came back as a different file")
+            && row["error"].as_str().unwrap().contains("5.0 s long"),
+        "{row}"
+    );
+    assert_eq!(called(&world, "edit:clearRestore"), 0);
+    assert_eq!(project_of(&client, &id).unwrap().media(&m3.id), Some(&m3));
+
+    // With a link to the same footage: every source comes back and the mark goes.
+    let started = client
+        .post(
+            &format!("/api/projects/{id}/footage/back"),
+            json!({ "replacements": { s3.clone(): "https://drive.google.com/file/d/LIKEfile00000001/view" }, "leave": [] }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    until("the footage back", || {
+        called(&world, "edit:clearRestore") == 1
+    })
+    .await;
+    let job = archive::back_job(&app, &id).unwrap();
+    assert_eq!(job["state"], "done", "{job}");
+    {
+        let world = world.lock().unwrap();
+        // The Drive file and the excerpt cut from it again: byte for byte, at their own keys, proxies made again.
+        for (one, path) in [(&m1, &whole), (&m2, &excerpt.path)] {
+            let cloud = one.cloud.as_ref().unwrap();
+            assert_eq!(
+                world.objects.get(&cloud.original),
+                Some(&std::fs::read(path).unwrap()),
+                "{}",
+                one.name
+            );
+            assert!(world.objects.contains_key(cloud.proxy.as_deref().unwrap()));
+            let record = &world.media[&cloud.source];
+            assert_eq!(record["originalReady"], true, "{record}");
+            assert_eq!(record["proxyReady"], true, "{record}");
+        }
+        // The disk's file never went up again under its own keys.
+        assert!(!world
+            .objects
+            .contains_key(&m3.cloud.as_ref().unwrap().original));
+        assert!(world.projects[&id].footage_cleared.is_null());
+    }
+    // The disk's file stands in as a new copy: the media points at it, says where it came from, and the job says so.
+    let now = project_of(&client, &id).unwrap();
+    let m3_now = now.media(&m3.id).unwrap();
+    let like_hex = hex_of(&std::fs::read(&like).unwrap());
+    let cloud = m3_now.cloud.clone().unwrap();
+    assert_eq!(cloud.source, format!("sha256:{like_hex}"));
+    assert_eq!(m3_now.origin.as_deref(), Some("drive:LIKEfile00000001"));
+    assert_eq!(
+        m3_now.path,
+        cloud_media::playback_path(cloud.proxy.as_deref().unwrap(), port)
+    );
+    assert_eq!(
+        world.lock().unwrap().objects.get(&cloud.original),
+        Some(&std::fs::read(&like).unwrap())
+    );
+    let row = job["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["file"] == s3.as_str())
+        .unwrap()
+        .clone();
+    assert!(row["note"].as_str().unwrap().contains("new copy"), "{row}");
+    // The two others are as they were.
+    assert_eq!(now.media(&m1.id), Some(&m1));
+    assert_eq!(now.media(&m2.id), Some(&m2));
+    assert!(s1 != s2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

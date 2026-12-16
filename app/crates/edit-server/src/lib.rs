@@ -101,6 +101,7 @@ pub mod process;
 pub mod project_script;
 pub mod project_state;
 pub mod ranges;
+pub mod refetch;
 pub mod reframe;
 pub mod relay;
 pub mod remote_actions;
@@ -410,6 +411,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(reviews::resumers(&app));
             resumers.extend(feedback::resumers(&app));
             resumers.extend(drive_import::resumers(&app));
+            resumers.extend(archive::resumers(&app));
             resumers.extend(agent::resumers(&app));
             resumers.extend(ideas::resumers(&app));
             resumers.extend(thumbnails::resumers(&app));

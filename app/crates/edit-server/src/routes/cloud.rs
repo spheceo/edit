@@ -24,7 +24,7 @@
 //!   POST /api/projects/{id}/footage/pull[?force=1]   its originals brought here
 //!   POST /api/projects/{id}/footage/evict     its footage here let go
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, Request, State};
@@ -335,15 +335,23 @@ async fn footage_back(
             .map_err(|why| ApiError::new(StatusCode::LOCKED, why))?;
     }
     let body = Body::optional(request).await?;
-    let replacements = body.value("replacements")?.unwrap_or(Value::Null);
-    let given = replacements
+    let replacements: BTreeMap<String, String> = body
+        .value("replacements")?
+        .unwrap_or(Value::Null)
         .as_object()
         .into_iter()
         .flatten()
-        .filter_map(|(_, url)| url.as_str())
-        .any(|url| !url.trim().is_empty());
-    if given {
-        return Err(bad(cloud_media::NOT_FETCHED_AGAIN));
+        .filter_map(|(source, url)| Some((source.clone(), url.as_str()?.trim().to_owned())))
+        .filter(|(_, url)| !url.is_empty())
+        .collect();
+    // A link for footage that can't be fetched again: one Edit fetches from (Drive, YouTube, a post), checked there.
+    if let Some((_, url)) = replacements
+        .iter()
+        .find(|(_, url)| crate::refetch::of_link(url).is_none())
+    {
+        return Err(bad(format!(
+            "{url} isn't a Google Drive file, a YouTube video or a post."
+        )));
     }
     let leave: HashSet<String> = body
         .value("leave")?
@@ -353,7 +361,7 @@ async fn footage_back(
         .filter_map(|one| one.as_str().map(str::to_owned))
         .collect();
     tokio::spawn(async move {
-        if let Err(why) = archive::bring_back(&app, &id, &leave).await {
+        if let Err(why) = archive::bring_back(&app, &id, &leave, &replacements).await {
             crate::diag::warn("cloud", &format!("{id}: bringing its footage back: {why}"));
         }
     });

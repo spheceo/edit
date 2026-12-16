@@ -36,7 +36,7 @@ describe("FootageBack", () => {
     root = createRoot(container);
     act(() => root!.render(<FootageBack />));
     await settle();
-    expect(document.body.textContent).toContain("This project’s footage was cleared to save space after it was done and untouched for 30 days.");
+    expect(document.body.textContent).toContain("This project’s footage was cleared to save space.");
     await act(async () => button("Bring the footage back")!.click());
     await settle();
     expect(document.body.textContent).toContain("2 files can’t be fetched");

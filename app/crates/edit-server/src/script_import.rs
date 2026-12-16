@@ -669,13 +669,32 @@ pub async fn excerpts(source: &Path, ranges: &[(f64, f64)]) -> Result<Vec<Excerp
             to: duration,
         }]);
     }
+    let mut out = Vec::new();
+    for (from, to) in needed {
+        let start = if streams.video {
+            keyframe_before(source, from).await?
+        } else {
+            from
+        };
+        let path = excerpt_path(source, start, to);
+        if !path.is_file() {
+            cut_into(source, start, to, &path, streams.video, true).await?;
+        }
+        out.push(Excerpt {
+            path,
+            from: start,
+            to,
+        });
+    }
+    Ok(out)
+}
+
+/// Where the excerpt of `source` from `start` to `to` seconds is kept: beside it, in `excerpts/`.
+fn excerpt_path(source: &Path, start: f64, to: f64) -> PathBuf {
     let dir = source.parent().map_or_else(
         || PathBuf::from("excerpts"),
         |parent| parent.join("excerpts"),
     );
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|error| error.to_string())?;
     let stem: String = source
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -689,44 +708,74 @@ pub async fn excerpts(source: &Path, ranges: &[(f64, f64)]) -> Result<Vec<Excerp
             .map(|ext| ext.to_string_lossy().into_owned())
             .unwrap_or_else(|| "mp4".to_owned()),
     );
-    let mut out = Vec::new();
-    for (index, (from, to)) in needed.into_iter().enumerate() {
-        let start = if streams.video {
-            keyframe_before(source, from).await?
-        } else {
-            from
-        };
-        let path = dir.join(format!(
-            "{stem} {}-{}-{:016x}-{:016x}.{ext}",
-            crate::script_layout::clock(start),
-            crate::script_layout::clock(to),
-            start.to_bits(),
-            to.to_bits()
-        ));
-        if !path.is_file() {
-            let partial = dir.join(format!(
-                ".cutting-{}-{}-{index}.{ext}",
-                std::process::id(),
-                now_ms()
-            ));
-            let made = match cut(source, start, to, &partial, true).await {
-                Ok(()) => Ok(()),
-                Err(_) if streams.video => cut(source, start, to, &partial, false).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = made {
-                let _ = std::fs::remove_file(&partial);
-                return Err(error);
-            }
-            std::fs::rename(&partial, &path).map_err(|error| error.to_string())?;
-        }
-        out.push(Excerpt {
-            path,
-            from: start,
-            to,
-        });
+    dir.join(format!(
+        "{stem} {}-{}-{:016x}-{:016x}.{ext}",
+        crate::script_layout::clock(start),
+        crate::script_layout::clock(to),
+        start.to_bits(),
+        to.to_bits()
+    ))
+}
+
+/// Cuts `start..to` of `source` into `path` through a partial beside it: the picture copied from the keyframe at
+/// `start` when `copy` (encoded when that fails), else encoded from that very second.
+async fn cut_into(
+    source: &Path,
+    start: f64,
+    to: f64,
+    path: &Path,
+    video: bool,
+    copy: bool,
+) -> Result<(), String> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    let ext = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mp4".to_owned());
+    let partial = dir.join(format!(
+        ".cutting-{}-{}-{}.{ext}",
+        std::process::id(),
+        now_ms(),
+        crate::transcribe::uuid()
+            .chars()
+            .take(8)
+            .collect::<String>()
+    ));
+    let made = match cut(source, start, to, &partial, copy).await {
+        Ok(()) => Ok(()),
+        Err(_) if video && copy => cut(source, start, to, &partial, false).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = made {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
     }
-    Ok(out)
+    std::fs::rename(&partial, path).map_err(|error| error.to_string())
+}
+
+/// The excerpt of `source` from `from` to `to` seconds cut again (refetch.rs), as `excerpts` cut it for the import:
+/// from the same keyframe when `from` is one of `source`'s (the same file: as a rule the same bytes, reused when
+/// it's still here), else encoded from that very second so it starts where the one it stands for did.
+pub async fn excerpt_again(source: &Path, from: f64, to: f64) -> Result<PathBuf, String> {
+    let streams = crate::writer::media::streams(source).await?;
+    let start = if streams.video {
+        keyframe_before(source, from).await?
+    } else {
+        from
+    };
+    let same = (start - from).abs() < 1e-6;
+    let path = if same {
+        excerpt_path(source, from, to)
+    } else {
+        excerpt_path(source, from, to).with_extension("encoded.mp4")
+    };
+    if !path.is_file() {
+        cut_into(source, from, to, &path, streams.video, same).await?;
+    }
+    Ok(path)
 }
 
 // ------------------------------------------------------------------------------------------------- precise cuts

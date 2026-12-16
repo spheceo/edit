@@ -6,14 +6,16 @@
 //! card's button) brings the footage back and tells the cloud it's back.
 //!
 //! Cleared footage: the footage sweep marks a project's row `footageCleared`
-//! once it's been done and untouched for 30 days. Opening it offers to bring
+//! once it's been done and untouched for a while. Opening it offers to bring
 //! the footage back (`/api/projects/{id}/footage`, `…/footage/check`,
-//! `…/footage/back`): each source checked, then fetched again as its import
-//! did, the progress said as an import's (`{type: "script", id, job}`).
-//!
-//! Not here yet: fetching footage again from Drive, YouTube and posts (later
-//! slices) — each such source fails with that said, so the cloud's mark stays
-//! and opening the project offers it again.
+//! `…/footage/back`): each source checked, then fetched again from where it
+//! came from (refetch.rs), or from a link the person gave for one Edit can't
+//! fetch, the progress said as an import's (`{type: "script", id, job}`, a row
+//! a source, a copy that stands in for its file said on its row as `note`).
+//! It runs as a durable job (kind `back`, jobs.rs): a restart carries it on
+//! while the cloud still says the footage is cleared. A source that doesn't
+//! come back fails with why, so the cloud's mark stays and opening the project
+//! offers it again; once every one is back or left out, the mark goes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,12 +25,16 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::cloud_media;
 use crate::diag;
 use crate::files::{now_ms, write_atomic};
+use crate::jobs::{Job, Resume, Resumers};
 use crate::App;
+
+/// The durable job footage is brought back in, one a project.
+pub const BACK: &str = "back";
 
 /// How often the cloud's list is read for archives and restores.
 pub const POLL_MS: u64 = 300_000;
@@ -325,46 +331,112 @@ fn said(app: &App, id: &str, job: &Value) {
         .emit_value(&json!({ "type": "script", "id": id, "job": job }));
 }
 
-/// Brings `id`'s cleared footage back (one at a time a project): each source fetched again from where it came from,
-/// those in `leave` left out. Once every one is back or left out, the cloud's mark goes.
-pub async fn bring_back(app: &Arc<App>, id: &str, leave: &HashSet<String>) -> Result<(), String> {
+/// Brings `id`'s cleared footage back (one at a time a project): each source fetched again from where it came from, or
+/// from the link in `replacements` given for it, those in `leave` left out. Once every one is back or left out, the
+/// cloud's mark goes.
+pub async fn bring_back(
+    app: &Arc<App>,
+    id: &str,
+    leave: &HashSet<String>,
+    replacements: &BTreeMap<String, String>,
+) -> Result<(), String> {
     if !app.archive.bringing.lock().insert(id.to_owned()) {
         return Err("Its footage is already coming back.".to_owned());
     }
-    let result = bring_back_now(app, id, leave).await;
+    let mut args = Map::new();
+    let mut left: Vec<&String> = leave.iter().collect();
+    left.sort();
+    args.insert("leave".to_owned(), json!(left));
+    args.insert("replacements".to_owned(), json!(replacements));
+    let key = app.jobs.begin(BACK, id, args, "", Some("fetching again"));
+    let result = bring_back_now(app, id, leave, replacements, &key).await;
+    // Ended either way: a source that didn't come back is the person's to answer, asked again as the project opens.
+    app.jobs.end(&key);
     app.archive.bringing.lock().remove(id);
     result
 }
 
-async fn bring_back_now(app: &Arc<App>, id: &str, leave: &HashSet<String>) -> Result<(), String> {
-    let project = app
-        .store
-        .get(id)
-        .map(|live| live.project)
-        .ok_or_else(|| "no such project".to_owned())?;
-    let groups = cloud_media::footage_by_source(&project);
-    let mut files = Vec::new();
-    for (source, media) in &groups {
-        if leave.contains(source) || cloud_media::file_of_source(source).is_none() {
-            continue;
-        }
-        let name = media
-            .first()
-            .map(|one| one.name.clone())
-            .unwrap_or_default();
-        files.push(json!({ "file": source, "name": name, "bytes": 0, "state": "queued" }));
+/// The link given for `source`, as where to fetch it from; an error when it names nothing Edit fetches.
+fn link_for(
+    replacements: &BTreeMap<String, String>,
+    source: &str,
+) -> Result<Option<String>, String> {
+    match replacements
+        .get(source)
+        .map(|url| url.trim())
+        .filter(|url| !url.is_empty())
+    {
+        None => Ok(None),
+        Some(url) => crate::refetch::of_link(url).map(Some).ok_or_else(|| {
+            "That link isn't a Google Drive file, a YouTube video or a post.".to_owned()
+        }),
     }
+}
+
+async fn bring_back_now(
+    app: &Arc<App>,
+    id: &str,
+    leave: &HashSet<String>,
+    replacements: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<(), String> {
+    let project = {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        tokio::task::spawn_blocking(move || app.store.get(&id).map(|live| live.project))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    .ok_or_else(|| "no such project".to_owned())?;
+    let groups: Vec<(String, Vec<edit_core::Media>)> = cloud_media::footage_by_source(&project)
+        .into_iter()
+        .filter(|(source, _)| !leave.contains(source))
+        .collect();
+    let files: Vec<Value> = groups
+        .iter()
+        .map(|(source, media)| {
+            let name = media
+                .first()
+                .map(|one| one.name.clone())
+                .unwrap_or_default();
+            json!({ "file": source, "name": name, "bytes": 0, "state": "queued" })
+        })
+        .collect();
     let mut job = json!({ "state": "downloading", "back": true, "files": files });
     said(app, id, &job);
-    let count = files_of(&job).len();
-    for at in 0..count {
-        if let Some(file) = job
-            .get_mut("files")
-            .and_then(Value::as_array_mut)
-            .and_then(|files| files.get_mut(at))
-        {
-            set(file, "state", json!("failed"));
-            set(file, "error", json!(cloud_media::NOT_FETCHED_AGAIN));
+    let count = groups.len();
+    for (at, (source, media)) in groups.iter().enumerate() {
+        file_at(&mut job, at, "state", json!("downloading"));
+        said(app, id, &job);
+        let mut notes = Vec::new();
+        let mut error = None;
+        match link_for(replacements, source) {
+            Err(why) => error = Some(why),
+            Ok(link) => {
+                for one in media {
+                    match crate::refetch::bring(app, id, one, link.as_deref(), key, true).await {
+                        Ok(crate::refetch::Back::Same) => {}
+                        Ok(crate::refetch::Back::New(note)) => notes.push(note),
+                        Err(why) => {
+                            error = Some(why);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        app.jobs.progressed(key);
+        match error {
+            Some(why) => {
+                diag::warn("cloud", &format!("{id}: {source} didn't come back: {why}"));
+                file_at(&mut job, at, "state", json!("failed"));
+                file_at(&mut job, at, "error", json!(why));
+            }
+            None => {
+                file_at(&mut job, at, "state", json!("done"));
+                if let Some(note) = notes.first() {
+                    file_at(&mut job, at, "note", json!(note));
+                }
+            }
         }
         said(app, id, &job);
     }
@@ -425,6 +497,66 @@ fn set(value: &mut Value, key: &str, to: Value) {
     if let Some(map) = value.as_object_mut() {
         map.insert(key.to_owned(), to);
     }
+}
+
+fn file_at(job: &mut Value, at: usize, key: &str, to: Value) {
+    if let Some(file) = job
+        .get_mut("files")
+        .and_then(Value::as_array_mut)
+        .and_then(|files| files.get_mut(at))
+    {
+        set(file, key, to);
+    }
+}
+
+/// A bring-back a restart cut short, carried on while the cloud still says the footage is cleared.
+pub fn resumers(app: &Arc<App>) -> Resumers {
+    let mut out: Resumers = HashMap::new();
+    let weak = Arc::downgrade(app);
+    out.insert(
+        BACK.to_owned(),
+        Arc::new(move |job: Job| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let Some(app) = weak.upgrade() else {
+                    return Err(Resume::Gone("Edit is stopping".to_owned()));
+                };
+                let id = job.project.clone();
+                if app.store.get(&id).is_none() {
+                    return Err(Resume::Gone("the project is gone".to_owned()));
+                }
+                if look_up(&app, &id).await.is_none() {
+                    return Err(Resume::Gone("its footage isn't cleared now".to_owned()));
+                }
+                let leave: HashSet<String> = job
+                    .args
+                    .get("leave")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|one| one.as_str().map(str::to_owned))
+                    .collect();
+                let replacements: BTreeMap<String, String> = job
+                    .args
+                    .get("replacements")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(source, url)| Some((source.clone(), url.as_str()?.to_owned())))
+                    .collect();
+                tokio::spawn(async move {
+                    if let Err(why) = bring_back(&app, &id, &leave, &replacements).await {
+                        diag::warn(
+                            "cloud",
+                            &format!("{id}: bringing its footage back after a restart: {why}"),
+                        );
+                    }
+                });
+                Ok(())
+            })
+        }),
+    );
+    out
 }
 
 fn files_of(job: &Value) -> Vec<Value> {

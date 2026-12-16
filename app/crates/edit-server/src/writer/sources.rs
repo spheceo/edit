@@ -199,6 +199,20 @@ pub async fn fetch_video(
     if video_id(url).is_none() {
         return Err(format!("{url} isn't a YouTube video link."));
     }
+    fetch_with_ytdlp(app, url, dest, on_percent, stop).await
+}
+
+/// `fetch_video` for any link yt-dlp reads (a post's video: the caller checks it's one), unchecked.
+pub async fn fetch_with_ytdlp(
+    app: &App,
+    url: &str,
+    dest: &Path,
+    on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    stop: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    if dest.is_file() && std::fs::metadata(dest).is_ok_and(|meta| meta.len() > 0) {
+        return Ok(());
+    }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }

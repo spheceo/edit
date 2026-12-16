@@ -22,13 +22,13 @@
 //!   ranged reads an export's FFmpeg cuts a cloud original through, answered in
 //!   pieces that grow from 256 KiB to 8 MiB.
 //! - Archive: an archived project's footage and previews freed here, its paid
-//!   analysis kept; a restore checks what's still in the cloud.
+//!   analysis kept; a restore checks what's still in the cloud and fetches what
+//!   it lost again from where it came from (refetch.rs, `put_back`).
 //!
 //! Not here yet (later slices): imports going to the cloud as they come in
 //! (masters, local-first working copies: imports stay on this machine and the
 //! backfill after the push puts them up), proxies and excerpts cut from Drive,
-//! YouTube and posts (and so bringing those back after an archive or a footage
-//! sweep), review copies' keys, and the reader's index-aware windows.
+//! YouTube and posts, review copies' keys, and the reader's index-aware windows.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -415,6 +415,8 @@ pub struct Record {
     pub proxy_ready: bool,
     pub size: f64,
     pub duration: Option<f64>,
+    /// When it last changed (ms): an upload still under way touches it as it lands.
+    pub updated_at: f64,
 }
 
 impl Record {
@@ -468,7 +470,7 @@ pub async fn list_records(app: &App, sources: &[String]) -> Result<Vec<Record>, 
 }
 
 /// Upserts a record by `fields.source` (a new one needs name, originalKey, size).
-async fn put_record(app: &App, fields: Value) -> Result<(), String> {
+pub(crate) async fn put_record(app: &App, fields: Value) -> Result<(), String> {
     app.cloud
         .mutation("edit:putMedia", &fields)
         .await
@@ -1013,7 +1015,7 @@ pub async fn upload_made(
     put_hashed(app, path, probe, name, own).await
 }
 
-async fn put_hashed(
+pub(crate) async fn put_hashed(
     app: &Arc<App>,
     path: &Path,
     probe: &Probe,
@@ -1148,6 +1150,133 @@ async fn put_hashed(
     })
 }
 
+/// Puts `path` back in the cloud at `cloud`'s own keys (refetch.rs: the very file it was made from, the caller
+/// checked): its original, unless R2 holds it at its size already, then its proxy made again (or this machine's whole
+/// copy of it), each marked ready in the registry and asked of R2 after. A key holding another file is never written
+/// over. Marking a file ready drops the footage sweep's deletions still waiting for it, so one that ran meanwhile is
+/// put back once more.
+pub(crate) async fn put_back(
+    app: &Arc<App>,
+    path: &Path,
+    probe: &Probe,
+    cloud: &CloudCopy,
+    name: &str,
+) -> Result<(), String> {
+    let cache = app.store.cache_dir();
+    let size = size_of(path);
+    if get_record(app, &cloud.source).await?.is_none() {
+        put_record(
+            app,
+            json!({ "source": cloud.source, "name": name, "originalKey": cloud.original, "size": size }),
+        )
+        .await?;
+    }
+    let proxy = cloud
+        .proxy
+        .clone()
+        .filter(|proxy| *proxy != cloud.original && valid_key(proxy));
+    let local = proxy.as_deref().map(|proxy| local_path(&cache, proxy));
+    let mut made_here = false;
+    if let (Some(local), true) = (&local, probe.kind == MediaKind::Video) {
+        if !has_bytes(local) {
+            made_here = true;
+            let (from, to, probe) = (path.to_path_buf(), local.clone(), probe.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Some(dir) = to.parent() {
+                    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+                }
+                edit_engine::media::make_cloud_proxy(&from, &probe, &to).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&to);
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        }
+    }
+    let sent = async {
+        for round in 0..2 {
+            let original_there = send_unless_there(app, path, &cloud.original, size).await?;
+            put_record(
+                app,
+                json!({ "source": cloud.source, "originalReady": true, "size": size, "duration": probe.duration }),
+            )
+            .await?;
+            let mut proxy_there = true;
+            if let (Some(proxy), Some(local)) = (&proxy, &local) {
+                if !has_bytes(local) {
+                    return Err(format!("{name} is no footage to make a proxy of"));
+                }
+                proxy_there = send_unless_there(app, local, proxy, size_of(local)).await?;
+                put_record(
+                    app,
+                    json!({ "source": cloud.source, "proxyKey": proxy, "proxyReady": true }),
+                )
+                .await?;
+            }
+            // Asked again once marked: a sweep's deletion that ran before the mark dropped it is sent over again.
+            let landed = landed(app, &cloud.original, size).await?
+                && match (&proxy, &local) {
+                    (Some(proxy), Some(local)) => landed(app, proxy, size_of(local)).await?,
+                    _ => true,
+                };
+            if landed {
+                return Ok(());
+            }
+            diag::warn(
+                "cloud",
+                &format!(
+                    "{name}: gone from R2 again as it was put back (sent {}{}), sent again",
+                    if original_there { "before" } else { "now" },
+                    if proxy_there { "" } else { ", its proxy now" }
+                ),
+            );
+            if round == 1 {
+                break;
+            }
+        }
+        Err(format!("{name} didn't stay in the cloud as it was put back"))
+    }
+    .await;
+    if sent.is_err() && made_here {
+        if let Some(local) = &local {
+            let _ = std::fs::remove_file(local);
+        }
+    }
+    sent?;
+    remember_local_original(&cache, &cloud.original, path);
+    forget_key(app, &cloud.original);
+    if let Some(proxy) = &proxy {
+        forget_key(app, proxy);
+    }
+    Ok(())
+}
+
+/// Sends `path` to `key` unless R2 holds it at `size` (whether it did); another file there is refused, never replaced.
+async fn send_unless_there(app: &App, path: &Path, key: &str, size: u64) -> Result<bool, String> {
+    let there = app
+        .cloud
+        .head(key)
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    match there {
+        Some(there) if there.size == size => Ok(true),
+        Some(there) => Err(format!(
+            "{key} holds another file ({} bytes, not {size}): it's left as it is",
+            there.size
+        )),
+        None => upload_now(app, path, key).await.map(|()| false),
+    }
+}
+
+/// Whether R2 holds `key` at `size`.
+async fn landed(app: &App, key: &str, size: u64) -> Result<bool, String> {
+    app.cloud
+        .head(key)
+        .await
+        .map(|there| there.is_some_and(|there| there.size == size))
+        .map_err(|error| error.message().to_owned())
+}
+
 /// Puts project `project`'s effect render at `path` in the cloud as the project's own file: its own preview
 /// whatever its size, this computer's copy of it the render itself, linked into the cache.
 pub async fn upload_render(
@@ -1224,6 +1353,12 @@ fn forget_streams(app: &App, key: &str) {
     let mut signed = state(app).signed.lock();
     signed.remove(&format!("edge {key}"));
     signed.remove(&format!("r2 {key}"));
+}
+
+/// Forgets what this server noted of `key` in the cloud (its signed URLs, its size): it was put back.
+pub(crate) fn forget_key(app: &App, key: &str) {
+    forget_streams(app, key);
+    state(app).sizes.lock().remove(key);
 }
 
 /// What `key`'s blocks are read from: the relay's edge, else R2.
@@ -2800,23 +2935,9 @@ pub fn archive_here(app: &App, id: &str, archived: &HashSet<String>) -> u64 {
     freed
 }
 
-/// Where a source can be fetched again from: a Drive file's id, a YouTube video or a post; `None` for a disk's file.
-pub fn file_of_source(base: &str) -> Option<String> {
-    if let Some(id) = base.strip_prefix("drive:") {
-        return drive_id_ok(id).then(|| id.to_owned());
-    }
-    let ok = base.strip_prefix("youtube:").is_some_and(youtube_id_ok)
-        || base.strip_prefix("post:").is_some_and(post_id_ok);
-    ok.then(|| base.to_owned())
-}
-
-/// What fetching footage again from Drive, YouTube or a post says on this build.
-pub const NOT_FETCHED_AGAIN: &str =
-    "Fetching footage again from Drive, YouTube or a post isn't in this build of Edit yet.";
-
-/// Brings an archived project's footage back here: what the cloud still has needs nothing (it streams); a disk's file
-/// the cloud lost can't come back (named, returned); footage from Drive, YouTube or a post waits for the build that
-/// fetches it again (refused, so the archive's mark stays).
+/// Brings an archived project's footage back here: what the cloud still has needs nothing (it streams); what it lost
+/// is fetched again from where it came from (refetch.rs, failing the restore while it can't, so its mark stays and the
+/// next look tries again); a disk's file the cloud lost that isn't on this machine can't come back (named, returned).
 pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, String> {
     let live = {
         let (app, id) = (Arc::clone(app), id.to_owned());
@@ -2841,7 +2962,7 @@ pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, Strin
         list_records(app, &sources).await?
     };
     let mut lost = Vec::new();
-    let mut waiting = Vec::new();
+    let mut failed = Vec::new();
     for media in away {
         let Some(cloud) = &media.cloud else {
             continue;
@@ -2849,15 +2970,19 @@ pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, Strin
         if ready_proxy(records.iter().find(|record| record.source == cloud.source)).is_some() {
             continue;
         }
-        let base = cloud.source.split('#').next().unwrap_or_default();
-        if file_of_source(base).is_some() {
-            waiting.push(media.name.clone());
-        } else {
-            lost.push(media.name.clone());
+        match crate::refetch::bring(app, id, media, None, "", true).await {
+            Ok(_) => {}
+            Err(why) if crate::refetch::fetchable(media) => {
+                failed.push(format!("{}: {why}", media.name));
+            }
+            Err(_) => lost.push(media.name.clone()),
         }
     }
-    if !waiting.is_empty() {
-        return Err(format!("{} ({})", NOT_FETCHED_AGAIN, waiting.join(", ")));
+    if !failed.is_empty() {
+        return Err(format!(
+            "some footage didn't come back: {}",
+            failed.join("; ")
+        ));
     }
     set_no_footage(app.store.home(), id, false);
     Ok(lost)
@@ -2920,7 +3045,7 @@ pub async fn unfetchable(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String>
                 .as_ref()
                 .is_some_and(|cloud| ready_original(records.get(&cloud.source)).is_some())
         });
-        if ready || file_of_source(base).is_some() {
+        if ready || media.iter().all(crate::refetch::fetchable) {
             continue;
         }
         let name = records
@@ -2989,8 +3114,6 @@ mod tests {
         assert_eq!(read_range("bytes=5-"), Some((5, None)));
         assert_eq!(read_range("bytes=5-9"), Some((5, Some(9))));
         assert_eq!(read_range("bytes=-9"), None);
-        assert_eq!(file_of_source("drive:abc").as_deref(), Some("abc"));
-        assert_eq!(file_of_source(&format!("sha256:{hex}")), None);
     }
 
     #[test]

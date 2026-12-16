@@ -1,7 +1,7 @@
-// Footage the footage sweep cleared (mamagi's footage.ts: the project was Done and untouched for 30 days),
-// said once as the project opens, with one answer: bring it back. Each source is checked first; one that
-// can't be fetched again is named with why, and a place for a link to the same video, or it's left out.
-// The fetching shows over the picture as an import's does (Viewer, `job.back`).
+// Footage the footage sweep cleared (the relay's footage.ts: the project was Done and left untouched), said once
+// as the project opens, with one answer: bring it back. The server fetches each source again from where it came
+// from (refetch.rs); one it can't is named first with why, and a place for a link to the same video, or it's left
+// out. The fetching shows over the picture as an import's does (Viewer, `job.back`).
 
 import { useEffect, useState } from "react";
 
@@ -81,7 +81,7 @@ export function FootageBack() {
     <Modal open={open && !blocked} onClose={() => setOpen(false)} width={missing === null ? 400 : 460}>
       <div className="p-6">
         {missing === null ? (
-          <DialogTitle title="Footage cleared" detail="This project’s footage was cleared to save space after it was done and untouched for 30 days." />
+          <DialogTitle title="Footage cleared" detail="This project’s footage was cleared to save space." />
         ) : (
           <>
             <DialogTitle

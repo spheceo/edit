@@ -18,7 +18,7 @@ use crate::App;
 const AROUND: f64 = 15.0;
 
 /// What the agent is told with each message while a project's footage is cleared.
-pub const CLEARED_NOTE: &str = "This project's footage was cleared to save space after it was done and untouched for 30 days: its clips have no picture or sound until it's brought back, so looking at frames, rendering and exporting won't work. Don't work around it or import anything again. Tell the person so in a line and ask them to bring the footage back: reopening the project shows Bring the footage back.";
+pub const CLEARED_NOTE: &str = "This project's footage was cleared to save space after it was done and left untouched: its clips have no picture or sound until it's brought back, so looking at frames, rendering and exporting won't work. Don't work around it or import anything again. Tell the person so in a line and ask them to bring the footage back: reopening the project shows Bring the footage back.";
 
 /// "1:02.5".
 fn clock(seconds: f64) -> String {

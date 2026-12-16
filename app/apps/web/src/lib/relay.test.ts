@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
@@ -936,6 +938,26 @@ describe("relay: the team's Google Drive, its token kept here (Nov 4)", () => {
     expect((await list(`'docsFolder01' in parents and mimeType = 'application/vnd.google-apps.document' and appProperties has { key='${DOC_SCRIPT_PROPERTY}' and value='abcdef12' }`)).status).toBe(200);
     // An admin may search.
     expect((await list("name contains 'contract'", ADMIN)).status).toBe(200);
+  });
+
+  it("lets the Rust server's Docs folder through as it asks for it: searched for by a teammate, made when missing", async () => {
+    // Read from the server's source (script/docs.rs), so a rename there that the gateway would refuse fails here.
+    const docs = fs.readFileSync(new URL("../../../../crates/edit-server/src/script/docs.rs", import.meta.url), "utf8");
+    const constant = (name: string) => new RegExp(`const ${name}: &str = "([^"]*)";`).exec(docs)?.[1];
+    const folder = constant("FOLDER");
+    const mime = constant("FOLDER_MIME");
+    const template = /let query = format!\("(name = '\{FOLDER\}'[^"]*)"\);/.exec(docs)?.[1];
+    expect([folder, mime, template].every((one) => one !== undefined)).toBe(true);
+    const q = template!.replace("{FOLDER}", folder!).replace("{FOLDER_MIME}", mime!);
+    const upstream = stand();
+    const found = await ask("GET", `www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1`, { token: SUBS });
+    expect(found.status).toBe(200);
+    expect(await found.json()).toEqual({ files: [{ id: "docsFolder01" }] });
+    for (const token of [PERSON, ADMIN]) {
+      const made = await ask("POST", "www.googleapis.com/drive/v3/files?fields=id", { token, body: JSON.stringify({ name: folder, mimeType: mime }) });
+      expect(made.status).toBe(200);
+    }
+    expect(upstream.mock.calls.filter(([input]) => !String(input).includes("oauth2")).length).toBeGreaterThanOrEqual(3);
   });
 
   it("gives the YouTube proxy only to someone with a kind of work", async () => {

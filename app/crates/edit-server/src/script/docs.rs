@@ -1,5 +1,5 @@
 //! A script exported to a new Google Doc, as Repack exports one (script/docs.ts): the page lays it out as a Word file
-//! with a comment on each timestamp, and the Doc is made from it in the "scripts" folder of the team's Google
+//! with a comment on each timestamp, and the Doc is made from it in the "Writer scripts" folder of the team's Google
 //! account, open to anyone with its link. Every call goes through the relay's Google gateway (`/v1/google/<url>`)
 //! with the person's Edit sign-in. A full export is remembered as the script's Doc (`docExport`); a draft
 //! ("(DRAFT) …") is not.
@@ -18,9 +18,9 @@ use crate::files::now_ms;
 use crate::{diag, App};
 
 /// The Drive folder and the Doc properties every Mac finds a script's Docs by. They keep the names Docs were first
-/// exported under: Macs on older builds and the relay's Google gateway (google.ts) look for exactly these, so they
-/// change together with those (TODO.md).
-const FOLDER: &str = "scripts";
+/// exported under: Macs on older builds and the relay's Google gateway (google.ts `DOCS_FOLDER`, which lets only this
+/// folder be searched for or made) look for exactly these, so they change together with those (TODO.md).
+const FOLDER: &str = "Writer scripts";
 pub const SCRIPT_PROPERTY: &str = "writerScript";
 pub const KIND_PROPERTY: &str = "writerKind";
 const DOC_MIME: &str = "application/vnd.google-apps.document";

@@ -2444,14 +2444,20 @@ fn unqueue(app: &Arc<App>, key: &str, id: &str) -> Option<Queued> {
 
 /// A turn that ended as it should: the queue's first message goes as the next turn. False when nothing's queued.
 fn send_queued(app: &Arc<App>, key: &str) -> bool {
+    // Taken out and counted as running until it starts, under one lock: no restart lands in the gap, and a wait
+    // reading between the two never finds its message neither queued nor starting (and ends, saying it was taken out).
     let next = {
         let mut state = app.agent.state.lock();
-        chat_mut(&mut state, app, key).queue.first().cloned()
+        let queue = &mut chat_mut(&mut state, app, key).queue;
+        let next = (!queue.is_empty()).then(|| queue.remove(0));
+        if next.is_some() {
+            state.queued.insert(key.to_owned());
+        }
+        next
     };
     let Some(next) = next else { return false };
-    unqueue(app, key, &next.id);
-    // Counted as running until it starts: no restart lands in the gap.
-    app.agent.state.lock().queued.insert(key.to_owned());
+    save(app, key);
+    emit_queue(app, key);
     let (app, key) = (Arc::clone(app), key.to_owned());
     tokio::spawn(async move {
         if let Err(error) = send_queued_now(&app, &key, next).await {

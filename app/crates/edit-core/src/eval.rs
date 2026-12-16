@@ -1340,6 +1340,7 @@ mod tests {
             markers: Vec::new(),
             masks: Vec::new(),
             cloud: None,
+            origin: None,
             library: None,
             effect: None,
             effect_key: None,

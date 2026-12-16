@@ -6,6 +6,9 @@
 //! downloads resume, and footage already added isn't placed twice. Trouble that passes (a dropped line, Drive busy)
 //! leaves it waiting, tried again by itself; only the person's (not shared, deleted) ends it.
 //!
+//! Each file's media keeps where it came from (`origin`: `drive:<file id>`), so footage the cloud has cleared can be
+//! fetched again.
+//!
 //! Every request goes through the relay's Google gateway with the person's Edit sign-in. A public link's
 //! virus-scan page (a file too big for Drive to scan, reached without a sign-in) is S7's (script.ts `download`).
 
@@ -384,9 +387,14 @@ async fn import_now(
     }
     let root = app.store.uploads_dir(id).join("drive");
     let mut paths = Vec::new();
+    let mut fetched = Vec::new();
     for one in &files {
         let path = download(app, &root.join(&one.id), &one.id, &one.name, key).await?;
         paths.push(path.to_string_lossy().into_owned());
+        fetched.push((
+            path.to_string_lossy().into_owned(),
+            Some(format!("drive:{}", one.id)),
+        ));
     }
     app.jobs.step(key, "importing", {
         let mut args = Map::new();
@@ -400,11 +408,11 @@ async fn import_now(
             || live
                 .as_ref()
                 .is_none_or(|live| live.project.clips.is_empty()));
-    let (importing, given, from) = (Arc::clone(app), paths.clone(), origin.to_owned());
+    let (importing, from) = (Arc::clone(app), origin.to_owned());
     let imported = {
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
-            crate::import::import_paths(&importing, &id, &given, place_all, &from)
+            crate::import::import_from(&importing, &id, &fetched, place_all, &from)
         })
         .await
         .map_err(|error| error.to_string())??

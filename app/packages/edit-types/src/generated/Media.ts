@@ -26,6 +26,15 @@ masks?: Array<MediaMask>,
  */
 cloud?: CloudMedia, 
 /**
+ * Where the footage was fetched from, so it can be fetched again once the
+ * cloud's copy is cleared (`cloud.source` of an import is the file's
+ * `sha256:`, which names no place): `drive:<file id>`, `youtube:<video
+ * id>` or `post:<base64url link>`, and for an excerpt cut from it
+ * `#<from>-<to>`, the seconds of that file it holds (f64s as Rust writes
+ * them, so they read back exactly). None: a file from a disk, or Edit's own.
+ */
+origin?: string, 
+/**
  * From the team's sound library: music or a sound effect, heard and never
  * transcribed. Kept here because a cloud copy's `path` (the cache's
  * `originals/sha256/…`) no longer says it came from `library/`.

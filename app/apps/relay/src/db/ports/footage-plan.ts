@@ -39,6 +39,8 @@ export interface FootageMedia {
   original: string;
   proxy: string;
   size: number;
+  /** Where Edit fetched it from (the media's `origin`: `drive:<id>`, `youtube:<id>`, `post:<…>`, an excerpt's `#…`), when it knows: a `sha256:` source names no place. */
+  origin?: string;
 }
 
 /** A body's footage, and everything it names (`identities`). */
@@ -228,6 +230,7 @@ export function footageOf(text: string): Footage | null {
       original: cloud.original,
       proxy: cloud.proxy,
       size: typeof cloud.size === "number" && cloud.size > 0 ? cloud.size : 0,
+      ...(typeof one.origin === "string" && one.origin !== "" ? { origin: one.origin } : {}),
     });
   }
   return { media: out, refs: identities(text) };
@@ -348,17 +351,22 @@ export function plan(input: PlanInput): Planned[] {
   return out;
 }
 
-/** What a project's row keeps of its cleared footage: each medium, where its original was, and its source. */
+/** Whether a unit's footage can be fetched again: from its source, or (a `sha256:` one) from where each medium came from. */
+export function refetchable(unit: Pick<Unit, "kind" | "media">): boolean {
+  return unit.kind !== "local" || (unit.media.length > 0 && unit.media.every((media) => media.origin !== undefined && linkOf(media.origin) !== undefined));
+}
+
+/** What a project's row keeps of its cleared footage: each medium, where its original was, its source, and where it came from. */
 export function clearedMedia(planned: Planned) {
   return planned.units.flatMap((unit) =>
     unit.media.map((media) => {
-      const url = linkOf(media.source);
+      const url = linkOf(media.source) ?? (media.origin !== undefined ? linkOf(media.origin) : undefined);
       return {
         id: media.id,
         name: media.name,
         key: media.original,
         size: media.size,
-        source: { kind: unit.kind as string, id: media.source, ...(url !== undefined ? { url } : {}) },
+        source: { kind: unit.kind as string, id: media.source, ...(url !== undefined ? { url } : {}), ...(media.origin !== undefined ? { origin: media.origin } : {}) },
       };
     }),
   );

@@ -1315,6 +1315,15 @@ async fn drive_uploads_exports_checks_links_and_imports_a_folders_videos() {
     assert_eq!(imported["added"].as_array().unwrap().len(), 1, "{imported}");
     assert_eq!(imported["errors"], json!([]));
     assert!(!imported["project"]["clips"].as_array().unwrap().is_empty());
+    // Its media keeps where it came from, so it can be fetched again once the cloud's copy is cleared.
+    let added = imported["added"][0].as_str().unwrap();
+    let media = imported["project"]["media"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|media| media["id"] == added)
+        .unwrap();
+    assert_eq!(media["origin"], "drive:vidfile0000001", "{media}");
     let landed = client
         .app
         .store

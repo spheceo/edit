@@ -2,7 +2,7 @@ import type { D1Statement } from "../d1";
 import { stringify } from "../cjson";
 import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
-import { CLEANUP_KIND, clearedMedia, due, footageOf, identities, lastActive, plan, registrySources, type RegistryRow, type SweepProject, type SweepScript } from "./footage-plan";
+import { CLEANUP_KIND, clearedMedia, due, footageOf, identities, lastActive, plan, refetchable, registrySources, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
 import { docsOf, guard, retried, v, validate, type Doc } from "./rows";
 
 /**
@@ -23,7 +23,9 @@ import { docsOf, guard, retried, v, validate, type Doc } from "./rows";
  *   versions, or their absence), so nothing that changed meanwhile is cleared
  *   on an old plan (the retry plans on what's there now), while a lease
  *   renewed on another project, every few seconds across the team, doesn't
- *   make it plan again.
+ *   make it plan again. Each medium recorded keeps where Edit fetched it
+ *   from (`source.origin`, its link as `source.url`): an import's
+ *   `sha256:` source names no place, and Edit fetches it again from there.
  * - `footageSweep:run` (internal action) and `footage:sweep` (the action the
  *   relay calls): every project's body read from R2 one at a time (only
  *   what's planned on kept of each), the plan made, and cleared when the
@@ -158,7 +160,7 @@ async function registry(ctx: PortCtx, sources: string[]): Promise<RegistryRow[]>
 
 type Planned = { projectId: string; rev: number; lastActive: number; media: unknown[]; targets: string[]; sources: string[]; freedBytes: number };
 
-const clearedMediaArg = v.object({ id: v.string(), name: v.string(), key: v.string(), size: v.number(), source: v.object({ kind: v.string(), id: v.string(), url: v.optional(v.string()) }) });
+const clearedMediaArg = v.object({ id: v.string(), name: v.string(), key: v.string(), size: v.number(), source: v.object({ kind: v.string(), id: v.string(), url: v.optional(v.string()), origin: v.optional(v.string()) }) });
 const plannedArg = v.object({ projectId: v.string(), rev: v.number(), lastActive: v.number(), media: v.array(clearedMediaArg), targets: v.array(v.string()), sources: v.array(v.string()), freedBytes: v.number() });
 
 /** The first row of `table` where `field` is the value, with its change-log version (null: never written since the log began). */
@@ -269,9 +271,9 @@ async function run(ctx: PortCtx, writerShared: { scriptId: string; text: string 
   const planned = plan({ now: found.now, projects, scripts, held: new Map(found.held), registry: new Map(rows.map((row) => [row.source, row])) });
   const clearing = SWEEP.clear && unseen.length === 0;
   // A source shared by projects cleared together counts once.
-  const sum = (kinds: (kind: string) => boolean) => {
+  const sum = (which: (unit: Unit) => boolean) => {
     const counted = new Map<string, number>();
-    for (const one of planned) for (const unit of one.units) if (kinds(unit.kind)) counted.set(unit.base, unit.bytes);
+    for (const one of planned) for (const unit of one.units) if (which(unit)) counted.set(unit.base, unit.bytes);
     return [...counted.values()].reduce((total, bytes) => total + bytes, 0);
   };
   const clearingNow = planned.filter((one) => one.units.length > 0);
@@ -297,8 +299,8 @@ async function run(ctx: PortCtx, writerShared: { scriptId: string; text: string 
     projects: planned.filter((one) => one.units.length > 0).length,
     cleared: done.cleared,
     bytes: sum(() => true),
-    refetchableBytes: sum((kind) => kind !== "local"),
-    localBytes: sum((kind) => kind === "local"),
+    refetchableBytes: sum(refetchable),
+    localBytes: sum((unit) => !refetchable(unit)),
     biggest: planned
       .map((one) => ({ name: one.name, bytes: one.units.reduce((bytes, unit) => bytes + unit.bytes, 0) }))
       .filter((one) => one.bytes > 0)

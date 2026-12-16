@@ -218,7 +218,7 @@ fn state(app: &App) -> &CloudMedia {
 // Keys.
 
 /// A YouTube video's id in a source (`youtube:<11 chars>`).
-fn youtube_id_ok(id: &str) -> bool {
+pub fn youtube_id_ok(id: &str) -> bool {
     id.len() == 11
         && id
             .bytes()
@@ -226,7 +226,7 @@ fn youtube_id_ok(id: &str) -> bool {
 }
 
 /// A post's link in a source, base64url (posts.ts `urlOf`).
-fn post_id_ok(id: &str) -> bool {
+pub fn post_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()

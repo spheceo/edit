@@ -7,6 +7,9 @@
 //! on the cut-ins it reads, or the cut-ins voiced in the project's voice, then the case's research asked of the
 //! agent when the project has the `case-research` add-on. None of them fails the import: the edit is laid out.
 //!
+//! Each excerpt's media keeps where its file came from and which seconds of it it holds (`origin`), so it can be
+//! fetched and cut again once the cloud's copy is cleared.
+//!
 //! The import is a durable job (kind `case`, `jobs.rs`): a restart carries it on, and a file that couldn't come in
 //! waits there by what its failure is (the person gives another link or goes on without it: `replace_footage`,
 //! `skip_footage`) and is tried again by itself. The first prompt waits for it (`agent/first_prompt.rs`).
@@ -245,6 +248,7 @@ async fn import(
     let project = Arc::clone(&live.project);
     let files = missing_files(&project);
     let mut done: Vec<(String, Vec<Excerpt>)> = Vec::new();
+    let mut origins: HashMap<PathBuf, String> = HashMap::new();
     let mut failed: Vec<(String, String)> = Vec::new();
     for file in &files {
         file_row(app, id, file, |row| {
@@ -271,6 +275,14 @@ async fn import(
                         file_row(app, id, file, |row| {
                             row.insert("state".to_owned(), json!("done"));
                         });
+                        if let Some(from) = origin_of(file) {
+                            for excerpt in &cut {
+                                origins.insert(
+                                    excerpt.path.clone(),
+                                    excerpt_origin(&from, excerpt, &path),
+                                );
+                            }
+                        }
                         done.push((file.clone(), cut));
                     }
                     Err(error) => failed.push((file.clone(), error)),
@@ -303,8 +315,26 @@ async fn import(
         });
         return Ok(Some(Failure::new(first.clone())));
     }
-    place(app, id, &done, recut).await?;
+    place(app, id, &done, &origins, recut).await?;
     Ok(None)
+}
+
+/// Where a script's footage file is fetched from, as a media's `origin`: a YouTube video or a Drive file. None for a
+/// shared original (it's Edit's cloud's own) and anything else.
+pub fn origin_of(file: &str) -> Option<String> {
+    if let Some(video) = file.strip_prefix("youtube:") {
+        return crate::cloud_media::youtube_id_ok(video).then(|| file.to_owned());
+    }
+    (!file.contains(':') && crate::cloud_media::drive_id_ok(file)).then(|| format!("drive:{file}"))
+}
+
+/// An excerpt's `origin`: its file's, with the seconds of it the excerpt holds unless it's the whole file.
+pub fn excerpt_origin(from: &str, excerpt: &Excerpt, whole: &Path) -> String {
+    if excerpt.path == whole {
+        from.to_owned()
+    } else {
+        format!("{from}#{}-{}", excerpt.from, excerpt.to)
+    }
 }
 
 // ------------------------------------------------------------------------------------------------- fetching
@@ -891,19 +921,25 @@ async fn place(
     app: &Arc<App>,
     id: &str,
     done: &[(String, Vec<Excerpt>)],
+    origins: &HashMap<PathBuf, String>,
     recut: bool,
 ) -> Result<(), String> {
     set_state(app, id, "placing");
-    let paths: Vec<String> = done
+    let paths: Vec<(String, Option<String>)> = done
         .iter()
         .flat_map(|(_, cut)| cut)
-        .map(|excerpt| excerpt.path.to_string_lossy().into_owned())
+        .map(|excerpt| {
+            (
+                excerpt.path.to_string_lossy().into_owned(),
+                origins.get(&excerpt.path).cloned(),
+            )
+        })
         .collect();
     if !paths.is_empty() {
         let imported = {
             let (app, id) = (Arc::clone(app), id.to_owned());
             tokio::task::spawn_blocking(move || {
-                crate::import::import_paths(&app, &id, &paths, false, "script")
+                crate::import::import_from(&app, &id, &paths, false, "script")
             })
             .await
             .map_err(|error| error.to_string())??
@@ -1279,6 +1315,38 @@ mod tests {
             speaker: None,
             confidence: None,
         }
+    }
+
+    #[test]
+    fn excerpts_keep_where_their_file_came_from() {
+        assert_eq!(
+            origin_of("youtube:dQw4w9WgXcQ").as_deref(),
+            Some("youtube:dQw4w9WgXcQ")
+        );
+        assert_eq!(origin_of("youtube:short"), None);
+        assert_eq!(
+            origin_of("1AbCdEfGhIjKlMn").as_deref(),
+            Some("drive:1AbCdEfGhIjKlMn")
+        );
+        assert_eq!(origin_of(&format!("sha256:{}", "a".repeat(64))), None);
+        let whole = Path::new("/d/a.mp4");
+        let all = Excerpt {
+            path: whole.to_path_buf(),
+            from: 0.0,
+            to: 12.5,
+        };
+        assert_eq!(excerpt_origin("drive:abc", &all, whole), "drive:abc");
+        let part = Excerpt {
+            path: PathBuf::from("/d/excerpts/a 1.mp4"),
+            from: 61.061_333,
+            to: 0.1 + 0.2,
+        };
+        let said = excerpt_origin("drive:abc", &part, whole);
+        assert_eq!(said, "drive:abc#61.061333-0.30000000000000004");
+        // Read back exactly.
+        let (from, to) = said.split_once('#').unwrap().1.split_once('-').unwrap();
+        assert_eq!(from.parse::<f64>().unwrap(), part.from);
+        assert_eq!(to.parse::<f64>().unwrap(), part.to);
     }
 
     #[test]

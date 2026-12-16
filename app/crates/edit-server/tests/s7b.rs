@@ -595,6 +595,15 @@ async fn a_handoff_makes_an_edit_project_and_its_import_lays_the_script_out() {
             assert_eq!(file, FOOTAGE);
             assert!((start - 1.88).abs() < 1e-6 && (end - 5.3).abs() < 1e-6);
             assert!(media.is_some() && clip.is_some(), "the range is laid out");
+            // Its media keeps the Drive file it came from, and which seconds of it the excerpt holds.
+            let live = app.store.get(&id).unwrap();
+            let used = live.project.media(media.as_deref().unwrap()).unwrap();
+            let origin = used.origin.clone().unwrap_or_default();
+            assert!(
+                origin == format!("drive:{FOOTAGE}")
+                    || origin.starts_with(&format!("drive:{FOOTAGE}#")),
+                "{origin}"
+            );
         }
         other => panic!("not footage: {other:?}"),
     }

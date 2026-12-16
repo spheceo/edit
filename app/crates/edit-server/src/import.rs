@@ -49,11 +49,27 @@ pub fn import_paths(
     place: bool,
     origin: &str,
 ) -> Result<Imported, String> {
+    let given: Vec<(String, Option<String>)> =
+        paths.iter().map(|path| (path.clone(), None)).collect();
+    import_from(app, id, &given, place, origin)
+}
+
+/// `import_paths`, each file with where it was fetched from (a Drive file, a YouTube video: `Media::origin`), kept on
+/// its media so it can be fetched again once the cloud's copy is cleared.
+pub fn import_from(
+    app: &App,
+    id: &str,
+    paths: &[(String, Option<String>)],
+    place: bool,
+    origin: &str,
+) -> Result<Imported, String> {
     let mut errors = Vec::new();
     let mut probed: Vec<(PathBuf, Probe)> = Vec::new();
     // Named as each came (a converted file's media folder says what it became).
     let mut names: HashMap<PathBuf, String> = HashMap::new();
-    for given in paths {
+    // Where each came from, by the file it became.
+    let mut fetched: HashMap<String, String> = HashMap::new();
+    for (given, from) in paths {
         let Ok(mut path) = std::fs::canonicalize(given) else {
             errors.push(format!("{given} is not a supported local media file"));
             continue;
@@ -91,7 +107,12 @@ pub fn import_paths(
             continue;
         }
         match edit_engine::media::probe(&path) {
-            Ok(probe) => probed.push((path, probe)),
+            Ok(probe) => {
+                if let Some(from) = from {
+                    fetched.insert(path.to_string_lossy().into_owned(), from.clone());
+                }
+                probed.push((path, probe));
+            }
             Err(error) => errors.push(error),
         }
     }
@@ -103,7 +124,7 @@ pub fn import_paths(
             probe,
         })
         .collect();
-    let (rev, added) = add_media(app, id, &items, place, origin)?;
+    let (rev, added) = add_media(app, id, &items, place, origin, &fetched)?;
     Ok(Imported { rev, added, errors })
 }
 
@@ -123,14 +144,16 @@ pub fn media_from(id: &str, item: &Made) -> Result<edit_core::Media, String> {
     .map_err(|error| format!("{}: {error}", item.name))
 }
 
-/// Adds already-made media to project `id` (each path once), laid at the end when `place`; then their previews and
-/// loudness analysis start. The rev after, and each one's media id.
+/// Adds already-made media to project `id` (each path once, with where it was fetched from in `fetched`, by path),
+/// laid at the end when `place`; then their previews and loudness analysis start. The rev after, and each one's media
+/// id.
 pub fn add_media(
     app: &App,
     id: &str,
     items: &[Made],
     place: bool,
     origin: &str,
+    fetched: &HashMap<String, String>,
 ) -> Result<(u64, Vec<String>), String> {
     let (live, added) = app.store.update(id, origin, |project| {
         let mut added = Vec::new();
@@ -152,11 +175,23 @@ pub fn add_media(
             }
         }
         for item in items {
-            let media_id = match project.media.iter().find(|other| other.path == item.path) {
-                Some(existing) => existing.id.clone(),
+            let from = fetched.get(&item.path);
+            let media_id = match project
+                .media
+                .iter_mut()
+                .find(|other| other.path == item.path)
+            {
+                Some(existing) => {
+                    if existing.origin.is_none() {
+                        existing.origin = from.cloned();
+                    }
+                    existing.id.clone()
+                }
                 None => {
                     let media_id = project.fresh_id("m");
-                    project.media.push(media_from(&media_id, item)?);
+                    let mut media = media_from(&media_id, item)?;
+                    media.origin = from.cloned();
+                    project.media.push(media);
                     media_id
                 }
             };

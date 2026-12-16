@@ -104,6 +104,16 @@ fn kinds_of(view: &View, clip: &Clip, code: &mut impl FnMut(&str) -> String) -> 
     kinds
 }
 
+pattern!(
+    IS_HOUSE,
+    r"(?i)^(opening dip|dip|flash|red flash|light leak|bridge flash|drop|vertical drop|dissolve)\b"
+);
+
+/// Whether a clip is a transition at all: its frames are black, flashed or moving on purpose.
+pub fn is_one(view: &View, clip: &Clip) -> bool {
+    IS_HOUSE.is(name(clip).trim()) || !kinds_of(view, clip, &mut |_| String::new()).is_empty()
+}
+
 /// One issue a kind the channel doesn't use, its clips listed. `code`: an effect's scene.html.
 pub fn off_lesson(view: &View, code: impl Fn(&str) -> String) -> Vec<Value> {
     let allowed = allowed(view.project);

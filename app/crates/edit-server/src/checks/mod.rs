@@ -16,6 +16,8 @@ pub mod levels;
 pub mod onscreen;
 pub mod picture;
 pub mod reading;
+pub mod scan;
+pub mod shorts;
 pub mod sounds;
 pub mod speech;
 #[cfg(test)]
@@ -109,6 +111,7 @@ pub fn of_project(project: &Project, heard: &Heard) -> Vec<Value> {
     issues.extend(sounds::risers(&view));
     issues.extend(sounds::typing_off(&view));
     issues.extend(blurs::off_shot(&view));
+    issues.extend(scan::under_footage(&view));
     issues.extend(words::issues(&view, &teasers, sections.outro));
     issues.extend(speech::issues(&view, heard, &teasers, has("bodycam-intro")));
     issues
@@ -116,14 +119,18 @@ pub fn of_project(project: &Project, heard: &Heard) -> Vec<Value> {
 
 /// The checks that read what's been found in the footage's picture.
 pub fn of_files(view: &View, files: &onscreen::Files) -> Vec<Value> {
-    let held = crate::addons::has(view.project, "held-broll");
-    let mut issues = onscreen::issues(view, files, held);
+    let has = |name: &str| crate::addons::has(view.project, name);
+    let mut issues = onscreen::issues(view, files, has("held-broll"));
+    if has("short-form") {
+        issues.extend(shorts::issues(view, files));
+    }
     issues.extend(blurs::issues(view, files));
     issues
 }
 
 /// Every check, with what only the app knows (files measured, sounds' waves).
-fn run(app: &Arc<App>, project: &Project, heard: &Heard) -> Value {
+/// `live`: the revision this is, None for a copy never saved.
+fn run(app: &Arc<App>, project: &Project, heard: &Heard, live: Option<&Live>) -> Value {
     let has = |name: &str| crate::addons::has(project, name);
     let view = View::new(project);
     let borders = framing::pending(&view, |path| app.media.media_dir(path));
@@ -135,6 +142,9 @@ fn run(app: &Arc<App>, project: &Project, heard: &Heard) -> Value {
     let (files, reading) = onscreen::files(&view);
     found.pictures.extend(reading);
     found.issues.extend(of_files(&view, &files));
+    let (scanned, scanning) = scan::issues(app, &view, live);
+    found.issues.extend(scanned);
+    found.pictures.extend(scanning);
     found.issues.extend(sounds::silent(app, &view, None));
     found.issues.extend(words::fonts_missing(app, &view));
     let said = crate::mcp::tools::footage::footage(app, project);
@@ -435,7 +445,7 @@ pub async fn of_copy(app: &Arc<App>, project: Project) -> Result<Value, String> 
     let app = Arc::clone(app);
     crate::mcp::tools::common::blocking(move || {
         let words = heard(&app, &project);
-        Ok(run(&app, &project, &words))
+        Ok(run(&app, &project, &words, None))
     })
     .await
 }
@@ -454,9 +464,11 @@ pub async fn audited(app: &Arc<App>, live: &Live) -> Result<Value, String> {
     }) {
         return Ok(kept.audit.clone());
     }
-    let (own, project, own_words) = (Arc::clone(app), Arc::clone(&live.project), words.clone());
-    let audit =
-        crate::mcp::tools::common::blocking(move || Ok(run(&own, &project, &own_words))).await?;
+    let (own, now, own_words) = (Arc::clone(app), live.clone(), words.clone());
+    let audit = crate::mcp::tools::common::blocking(move || {
+        Ok(run(&own, &now.project, &own_words, Some(&now)))
+    })
+    .await?;
     let long = if is_pending(&audit) {
         KEPT_PENDING
     } else {

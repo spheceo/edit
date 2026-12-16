@@ -28,6 +28,7 @@ use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use common::{Client, Home, HOST};
 use edit_server::cloud::SCRIPT_KEYS;
+use edit_server::script::imports::FirstBuild;
 use serde_json::{json, Value};
 
 /// What a test waits for at most.
@@ -941,10 +942,10 @@ async fn a_ready_import_starts_its_first_build_once_and_a_stopped_one_never() {
     let client = restart(&home, &base).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     for id in [asked, plain, stopped, written] {
-        assert!(!edit_server::script::imports::start_first_build(
-            &client.app,
-            id
-        ));
+        assert_eq!(
+            edit_server::script::imports::start_first_build(&client.app, id),
+            FirstBuild::No
+        );
         assert!(!client.app.script.jobs.running(id), "{id}");
     }
     assert_eq!(asked_in_chat(&client, asked).len(), 1);
@@ -952,6 +953,186 @@ async fn a_ready_import_starts_its_first_build_once_and_a_stopped_one_never() {
         client.app.script.jobs.status(&data, asked).unwrap()["startedAt"],
         began
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_build_stays_on_its_script_until_it_has_started_so_a_restart_between_starts_it() {
+    let (base, _world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    no_claude(&client, &home);
+    let data = data_of(&client);
+    let started = "f1757b00-0000-4000-8000-000000000011";
+    let cut = "f1757b00-0000-4000-8000-000000000012";
+    let twice = "f1757b00-0000-4000-8000-000000000013";
+    for id in [started, cut, twice] {
+        put_script(&client, id, json!({ "firstBuild": { "note": "Write it" } }));
+    }
+
+    // Taken off the script only once its start is written (`build.json`): Edit closing at any point in between
+    // leaves it kept for the restart.
+    let seen: Arc<StdMutex<Vec<bool>>> = Arc::default();
+    {
+        let (seen, dir) = (Arc::clone(&seen), script_dir(&client, started));
+        client.app.script.on_saved(move |id, script| {
+            if id == started && script.get("firstBuild").is_none() {
+                let admitted = std::fs::read_to_string(dir.join("build.json"))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .is_some_and(|job| job["running"] == true);
+                seen.lock().unwrap().push(admitted);
+            }
+        });
+    }
+    assert_eq!(
+        edit_server::script::imports::start_first_build(&client.app, started),
+        FirstBuild::Started
+    );
+    assert_eq!(seen.lock().unwrap().first(), Some(&true), "{seen:?}");
+    assert!(on_disk(&client, started).get("firstBuild").is_none());
+    built(&client, started).await;
+
+    // Two at once (the import ending and its missing footage's tries): one starts it, the other finds it gone.
+    let (one, other) = (Arc::clone(&client.app), Arc::clone(&client.app));
+    let (a, b) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            edit_server::script::imports::start_first_build(&one, twice)
+        }),
+        tokio::task::spawn_blocking(move || {
+            edit_server::script::imports::start_first_build(&other, twice)
+        })
+    );
+    let both = [a.unwrap(), b.unwrap()];
+    assert_eq!(
+        both.iter()
+            .filter(|first| **first == FirstBuild::Started)
+            .count(),
+        1,
+        "{both:?}"
+    );
+    built(&client, twice).await;
+    assert_eq!(asked_in_chat(&client, twice), vec!["Write it".to_owned()]);
+
+    // Edit closed after the build's start was written and before it was taken off: the build was cut off with Edit,
+    // the import's row is still live, and the restart starts it again, once.
+    std::fs::write(
+        script_dir(&client, cut).join("build.json"),
+        json!({ "running": true, "stage": "Starting", "startedAt": 1_700_000_200_000_u64, "finishedAt": null, "report": null, "costUsd": null, "error": null }).to_string(),
+    )
+    .unwrap();
+    client
+        .app
+        .jobs
+        .begin("script", cut, serde_json::Map::new(), "", Some("importing"));
+    drop(client);
+    let client = restart(&home, &base).await;
+    until("the cut-off build has run again", || {
+        client
+            .app
+            .script
+            .jobs
+            .status(&data, cut)
+            .is_some_and(|job| job["running"] == false && job["startedAt"] != 1_700_000_200_000_u64)
+    })
+    .await;
+    assert!(on_disk(&client, cut).get("firstBuild").is_none());
+    until("its row is crossed off", || {
+        client.app.jobs.get(&format!("script:{cut}")).is_none()
+    })
+    .await;
+    let began = client.app.script.jobs.status(&data, cut).unwrap()["startedAt"].clone();
+    drop(client);
+    let client = restart(&home, &base).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!client.app.script.jobs.running(cut));
+    assert_eq!(
+        client.app.script.jobs.status(&data, cut).unwrap()["startedAt"],
+        began
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_note_builds_with_lessons_unread_and_a_first_build_without_one_waits_for_them() {
+    use edit_server::script_agent::UNREAD;
+    use edit_server::skills::{use_for_tests, Skill};
+    let (base, _world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    // Signed out: what's taught is as the test says, never read from the cloud.
+    client
+        .app
+        .accounts
+        .configure(|settings| settings.relay_token = None);
+    no_claude(&client, &home);
+    client
+        .app
+        .jobs
+        .resume(edit_server::script::imports::resumers(&client.app))
+        .await;
+    let app = Arc::clone(&client.app);
+    let noted = "a7a0b000-0000-4000-8000-000000000011";
+    let first = "a7a0b000-0000-4000-8000-000000000012";
+    put_script(&client, noted, json!({ "channel": "bodycam", "clips": [] }));
+    put_script(
+        &client,
+        first,
+        json!({ "channel": "bodycam", "clips": [], "firstBuild": { "note": "" } }),
+    );
+    use_for_tests(&app, Vec::new(), Vec::new(), false);
+
+    // A note says what to write: it builds though the lessons can't be read.
+    let answer = client
+        .post(
+            &format!("/api/script/scripts/{noted}/build"),
+            json!({ "note": "Open on the arrest" }),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    built(&client, noted).await;
+    assert!(on_disk(&client, noted).get("buildWaits").is_none());
+
+    // No note: the import's first build waits, kept on the script, its row waiting to try again by itself, and the
+    // script isn't shown as importing.
+    app.jobs.begin(
+        "script",
+        first,
+        serde_json::Map::new(),
+        "",
+        Some("importing"),
+    );
+    assert_eq!(
+        edit_server::script::imports::start_first_build(&app, first),
+        FirstBuild::WaitsForLessons
+    );
+    let script = on_disk(&client, first);
+    assert_eq!(script["buildWaits"], UNREAD, "{script}");
+    assert_eq!(script["firstBuild"], json!({ "note": "" }), "{script}");
+    assert!(app.script.jobs.status(&data_of(&client), first).is_none());
+    let row = job_row(&client, &format!("script:{first}")).await.unwrap();
+    assert_eq!(row["state"], "waiting", "{row}");
+    let progress = client.get("/api/script/progress").await.json();
+    assert!(
+        !progress
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|one| one["id"] == first),
+        "{progress}"
+    );
+
+    // Once the lessons are read (the channel taught), its row's next try builds it, and the row is crossed off.
+    let mut lesson = Skill::new("openings", "Open on the most shocking moment.");
+    lesson.key = Some("skill:@bodycam--script/openings".to_owned());
+    use_for_tests(&app, vec![lesson], Vec::new(), true);
+    app.jobs.wake_passing("signed in");
+    built(&client, first).await;
+    let script = on_disk(&client, first);
+    assert!(script.get("firstBuild").is_none(), "{script}");
+    assert!(script.get("buildWaits").is_none(), "{script}");
+    until("its row is crossed off", || {
+        client.app.jobs.get(&format!("script:{first}")).is_none()
+    })
+    .await;
 }
 
 // ── What holds a script's build: footage still on its way, a channel taught nothing ──
@@ -1171,7 +1352,10 @@ async fn an_untaught_channels_script_waits_for_a_note_or_its_teaching() {
     // Taught nothing, told nothing: the import's first build waits, why kept on the script, nothing said in the chat.
     use_for_tests(&app, Vec::new(), Vec::new(), true);
     for id in [noted, taught] {
-        assert!(!edit_server::script::imports::start_first_build(&app, id));
+        assert_eq!(
+            edit_server::script::imports::start_first_build(&app, id),
+            FirstBuild::No
+        );
         let script = on_disk(&client, id);
         assert_eq!(script["buildWaits"], UNTAUGHT, "{script}");
         assert!(script.get("firstBuild").is_none(), "{script}");

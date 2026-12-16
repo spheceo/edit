@@ -25,12 +25,13 @@
 //! which were dropped (`duplicatesDropped`).
 //!
 //! A script made with a first build (`firstBuild`: New project's first message, or "" to start the script workflow)
-//! is built once its import is ready, the Build button's way (`start_first_build`). It's taken off the script as it
-//! starts, so it starts once. It starts before the import's row is crossed off, so a restart in between finds the row
-//! and starts it (`resumers`), and only on the computer that imported it: another Mac has no row for it. A stopped
-//! import has none (`mark_stopped`). What holds a build holds this one too (script_agent.rs `start_build`): footage
-//! still on its way keeps it on the script until it comes or is gone without (missing.rs), and a channel's script
-//! taught nothing and told nothing keeps why (`buildWaits`).
+//! is built once its import is ready, the Build button's way (`start_first_build`). It's taken off the script once
+//! the build has started, so it starts once, and Edit closing before then starts it after the restart. It starts
+//! before the import's row is crossed off, so a restart in between finds the row and starts it (`resumers`), and only
+//! on the computer that imported it: another Mac has no row for it. A stopped import has none (`mark_stopped`). What
+//! holds a build holds this one too (script_agent.rs `start_build`): footage still on its way keeps it on the script
+//! until it comes or is gone without (missing.rs), a channel's script taught nothing and told nothing keeps why
+//! (`buildWaits`) and lets it go, and one whose lessons can't be read yet keeps it, its row waiting to try again.
 //!
 //! Not here (yet): the producer's article read as the case's research, a Drive case folder's PDFs, who says each line
 //! read by Claude (caption turns), and a recording cut short noted at its playable length.
@@ -204,8 +205,10 @@ pub fn progress(app: &App) -> Vec<Value> {
     let mut out = app.script.progress();
     let now = now_ms();
     for job in app.jobs.list_kind(KIND) {
+        // A ready script's first build waiting for the channel's lessons isn't an import (`wait_for_lessons`).
         if job.state != State::Waiting
             || out.iter().any(|one| store::text(one, "id") == job.project)
+            || job.why.as_deref() == Some(crate::script_agent::UNREAD)
         {
             continue;
         }
@@ -841,7 +844,7 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
                 // teaching read fresh for it.
                 crate::skills::refresh(&app).await;
                 let (starting, which) = (Arc::clone(&app), id.clone());
-                let _ = tokio::task::spawn_blocking(move || {
+                let first = tokio::task::spawn_blocking(move || {
                     if let Some(script) = store::script_dir(&super::data_of(&starting), &which)
                         .ok()
                         .and_then(|dir| store::read(&dir).ok())
@@ -851,7 +854,10 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
                     start_first_build(&starting, &which)
                 })
                 .await;
-                app.jobs.end(&key_of(&id));
+                // A build waiting for the channel's lessons keeps the row, waiting (`wait_for_lessons`).
+                if !matches!(first, Ok(FirstBuild::WaitsForLessons)) {
+                    app.jobs.end(&key_of(&id));
+                }
             }
             Ok(Ok(Outcome::Paused)) => app.jobs.end(&key_of(&id)),
             Ok(Err(failure)) => failed(&app, &id, &failure),
@@ -1023,16 +1029,18 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 // Ready before the restart, its first build not started yet: started now, and its row crossed off.
                 crate::skills::refresh(&app).await;
                 let (starting, which) = (Arc::clone(&app), job.project.clone());
-                let started =
+                let first =
                     tokio::task::spawn_blocking(move || start_first_build(&starting, &which))
                         .await
-                        .unwrap_or(false);
-                if started {
-                    return Err(Resume::Gone(
+                        .unwrap_or(FirstBuild::No);
+                match first {
+                    FirstBuild::Started => Err(Resume::Gone(
                         "its import was ready: its first build started".to_owned(),
-                    ));
+                    )),
+                    // Its row waits again (`wait_for_lessons`).
+                    FirstBuild::WaitsForLessons => Ok(()),
+                    FirstBuild::No => carry_on(&app, &job.project).map_err(Resume::Gone),
                 }
-                carry_on(&app, &job.project).map_err(Resume::Gone)
             })
         }),
     );
@@ -1056,32 +1064,46 @@ pub fn carry_on(app: &Arc<App>, id: &str) -> Result<(), String> {
     admit(app, id).map(|_| ()).map_err(|error| error.message)
 }
 
+/// What became of a script's first build (`start_first_build`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstBuild {
+    /// It started (or the footage search it asked for, which builds after).
+    Started,
+    /// It waits for the channel's lessons to be read: kept on the script, its import's row waiting to try again.
+    WaitsForLessons,
+    /// Nothing started: there was none, it waits on footage still coming, or it was let go (said why).
+    No,
+}
+
+/// First builds start one at a time here, so two callers (the import ending, its missing footage's tries, a restart)
+/// never both start one.
+static STARTING: Mutex<()> = Mutex::new(());
+
 /// Starts the first build script `id` was made with (imports.ts `buildWhenReady`), as the Build button starts one
-/// (script_agent.rs `start_build`): its note the producer's request. Taken off the script before it starts, so it
-/// never starts twice; one not ready or stopped starts nothing and keeps it, one already written or with Claude
-/// already on it lets it go. A build that won't start says why in the chat. True when it started. Reads and writes
-/// the script's JSON: its callers run it off the server's thread.
-pub fn start_first_build(app: &Arc<App>, id: &str) -> bool {
+/// (script_agent.rs `start_build`): its note the producer's request. It stays on the script until the build has
+/// started (`start_build` takes it off then), so Edit closing in between starts it after the restart (`resumers`),
+/// and never twice. One not ready, stopped, or on a script another computer holds starts nothing and keeps it; one
+/// already written or with Claude already on it lets it go. With no note, a channel's script whose lessons can't be
+/// read yet keeps it, and its import's row waits and tries again by itself (`wait_for_lessons`) until they're read;
+/// one taught nothing lets it go (`buildWaits` says why). A build that won't start says why in the chat. Reads and
+/// writes the script's JSON: its callers run it off the server's thread.
+pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
+    let _one = STARTING.lock();
     let data = super::data_of(app);
     let Ok(dir) = store::script_dir(&data, id) else {
-        return false;
+        return FirstBuild::No;
     };
     let Ok(script) = store::read(&dir) else {
-        return false;
+        return FirstBuild::No;
     };
-    if script.get("firstBuild").is_none_or(Value::is_null)
-        || store::text(&script, "status") != "ready"
-        || store::truthy(script.get("stoppedAt"))
-    {
-        return false;
+    let Some(kept) = script.get("firstBuild").filter(|kept| !kept.is_null()) else {
+        return FirstBuild::No;
+    };
+    if store::text(&script, "status") != "ready" || store::truthy(script.get("stoppedAt")) {
+        return FirstBuild::No;
     }
     let name = super::cloud::named(id, store::text(&script, "title"));
-    let mut taken = None;
-    if let Err(error) = app.script.update(
-        &dir,
-        |script| taken = store::object(script).remove("firstBuild"),
-        true,
-    ) {
+    if let Err(error) = app.script.locks.may_write(id, &app.script.timing()) {
         diag::warn(
             "script",
             &format!(
@@ -1089,25 +1111,38 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> bool {
                 error.message
             ),
         );
-        return false;
+        return FirstBuild::No;
     }
-    let Some(taken) = taken else {
-        return false;
+    let note = store::text(kept, "note").to_owned();
+    let let_go = || {
+        let _ = app.script.update(
+            &dir,
+            |script| {
+                store::object(script).remove("firstBuild");
+            },
+            true,
+        );
     };
-    let note = store::text(&taken, "note").to_owned();
     if store::written(&script) {
+        let_go();
         diag::info(
             "script",
             &format!("{name}: its import is ready; it's written already, so no first build"),
         );
-        return false;
+        return FirstBuild::No;
     }
-    if app.script.jobs.running(id) {
+    // Claude on it, or the footage search a first build asked for carrying on after a restart (`hunt:<id>`).
+    let hunting = app
+        .jobs
+        .get(&crate::jobs::key_of(super::finder::KIND, id, ""))
+        .is_some_and(|job| job.live());
+    if app.script.jobs.running(id) || hunting {
+        let_go();
         diag::info(
             "script",
             &format!("{name}: its import is ready; Claude is on it already, so no first build"),
         );
-        return false;
+        return FirstBuild::No;
     }
     let missing: Vec<String> = script
         .get("missing")
@@ -1138,18 +1173,31 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> bool {
                     }
                 ),
             );
-            true
+            FirstBuild::Started
         }
-        // Footage on its way keeps it on the script, and an untaught channel's script with no note keeps why
-        // (`buildWaits`): neither is a failure to say in the chat.
-        Err(crate::script_agent::NotStarted::Waits(why)) => {
+        // Lessons not read yet: kept, and tried again by itself.
+        Err(crate::script_agent::NotStarted::Waits(why)) if why == crate::script_agent::UNREAD => {
+            wait_for_lessons(app, id, store::text(&script, "title"));
             diag::info(
                 "script",
                 &format!("{name}: its import is ready; its build waits: {why}"),
             );
-            false
+            FirstBuild::WaitsForLessons
+        }
+        // Footage on its way keeps it on the script (`start_build` kept it again), and an untaught channel's script
+        // with no note keeps why (`buildWaits`) and lets it go: neither is a failure to say in the chat.
+        Err(crate::script_agent::NotStarted::Waits(why)) => {
+            if why == crate::script_agent::UNTAUGHT {
+                let_go();
+            }
+            diag::info(
+                "script",
+                &format!("{name}: its import is ready; its build waits: {why}"),
+            );
+            FirstBuild::No
         }
         Err(crate::script_agent::NotStarted::Refused(error)) => {
+            let_go();
             diag::warn(
                 "script",
                 &format!("{name}: starting its build after the import: {error}"),
@@ -1167,9 +1215,26 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> bool {
                     &[],
                 ),
             );
-            false
+            FirstBuild::No
         }
     }
+}
+
+/// A first build waiting for the channel's lessons: script `id`'s import row (begun again when it was crossed off)
+/// waits as a passing failure does, so it's tried again by itself (`resumers`), sooner once Edit is signed in again,
+/// and a restart keeps it. Only the computer that imported the script has the row. Not shown as an import (`progress`).
+fn wait_for_lessons(app: &App, id: &str, title: &str) {
+    let key = key_of(id);
+    if !app.jobs.get(&key).is_some_and(|job| job.live()) {
+        let mut args = Map::new();
+        args.insert("title".to_owned(), json!(title));
+        app.jobs.begin(KIND, id, args, "", None);
+    }
+    app.jobs.wait(
+        &key,
+        &Failure::of(Kind::Passing, crate::script_agent::UNREAD),
+        None,
+    );
 }
 
 /// Imports a restart cut off before they had rows of their own: given one, so the runner carries them on.

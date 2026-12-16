@@ -157,9 +157,11 @@ pub fn schedule(app: &App, id: &str, script: &Value) {
 pub async fn build_if_waiting(app: &Arc<App>, id: &str) -> bool {
     crate::skills::refresh(app).await;
     let (app, id) = (Arc::clone(app), id.to_owned());
-    tokio::task::spawn_blocking(move || super::imports::start_first_build(&app, &id))
-        .await
-        .unwrap_or(false)
+    tokio::task::spawn_blocking(move || {
+        super::imports::start_first_build(&app, &id) == super::imports::FirstBuild::Started
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Tries script `id`'s recordings that are due (the row's wait is over, or a restart). Each that comes has the

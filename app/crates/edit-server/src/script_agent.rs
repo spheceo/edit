@@ -24,7 +24,10 @@
 //! - a channel's script with nothing taught and no note (scripting.ts `needsTeaching`; Sphe, Nov 18: "if you haven't
 //!   taught the scripting agents lessons and skills… it should just be empty"): it waits, why kept on the script
 //!   (`buildWaits`, which the phone's script page shows) until a build with a note, or one after the channel is
-//!   taught, starts; the web page says "Not taught yet" from the channel itself;
+//!   taught, starts; the web page says "Not taught yet" from the channel itself. A note always builds: it says what
+//!   to write, and this server's builds don't read the channel's lessons yet. With no note and the lessons not read
+//!   yet (signed out, the cloud out of reach since Edit started), the build waits too, never taken for untaught: an
+//!   import's first build stays on the script and is tried again by itself (imports.rs `start_first_build`);
 //! - a note (or a revision's message) that may ask for more of the case's footage on YouTube goes to the footage
 //!   search first (script/finder.rs), which builds or revises after; both prompts say the search is Edit's, never
 //!   Claude's.
@@ -595,18 +598,19 @@ pub const UNREAD: &str = "This channel's lessons couldn't be read just now. Try 
 
 /// Why a channel's script can't build now, or None (scripting.ts `needsTeaching`, routes.ts `waitsForTeaching`): a
 /// channel's script (a commentary too) is written only from what it was taught, so with nothing taught and no note it
-/// waits for the person to say what to write; lessons that can't be read now are never taken for untaught. Reads
-/// what's taught as last read (`skills::refresh` before it, by the caller).
+/// waits for the person to say what to write. A note always builds, before anything is asked of the lessons (Bun
+/// asked first, so a note waited on lessons it never read either); with none, lessons that can't be read now are
+/// never taken for untaught. Reads what's taught as last read (`skills::refresh` before it, by the caller).
 pub fn needs_teaching(app: &App, script: &Value, note: &str) -> Option<&'static str> {
     let channel = store::text(script, "channel");
-    if channel.is_empty() {
+    if channel.is_empty() || !note.trim().is_empty() {
         return None;
     }
     if !crate::skills::known(app) {
         return Some(UNREAD);
     }
     let taught = crate::skills::taught_anything(app, &crate::skills::places_of(channel, "script"));
-    (!taught && note.trim().is_empty()).then_some(UNTAUGHT)
+    (!taught).then_some(UNTAUGHT)
 }
 
 /// Why a build didn't start.
@@ -695,7 +699,10 @@ pub fn start_build(
     // A note that may ask for more of the case's footage found on YouTube is read for that first.
     if !store::truthy(script.get("commentary")) && crate::script::finder::may_ask(note) {
         chat::add(&dir, chat::turn("user", note, None, false, &[]));
-        return crate::script::finder::start(app, id, note, true).map_err(NotStarted::Refused);
+        let started =
+            crate::script::finder::start(app, id, note, true).map_err(NotStarted::Refused)?;
+        first_build_taken(app, &dir, &script);
+        return Ok(started);
     }
     let title = store::text(&script, "title").to_owned();
     let work = Work {
@@ -711,12 +718,41 @@ pub fn start_build(
     if !note.trim().is_empty() {
         chat::add(&dir, chat::turn("user", &note, None, false, &[]));
     }
-    app.script
+    let dir_run = dir.clone();
+    let started = app
+        .script
         .jobs
         .start(&data, id, &title, work, move |job| async move {
-            build(&app_run, job, &id_run, &dir, &note, kind.as_deref()).await
+            build(&app_run, job, &id_run, &dir_run, &note, kind.as_deref()).await
         })
-        .map_err(NotStarted::Refused)
+        .map_err(NotStarted::Refused)?;
+    first_build_taken(app, &dir, &script);
+    Ok(started)
+}
+
+/// A build kept on the script (`firstBuild`) goes once a build has started, never before: its start is written
+/// (the job's `build.json`) first, so Edit closing in between finds it still kept and starts it again after the
+/// restart (imports.rs `start_first_build`), the build cut off with Edit. Nothing is started twice.
+fn first_build_taken(app: &App, dir: &Path, script: &Value) {
+    if script.get("firstBuild").is_none() {
+        return;
+    }
+    if let Err(error) = app.script.update(
+        dir,
+        |script| {
+            store::object(script).remove("firstBuild");
+        },
+        true,
+    ) {
+        diag::warn(
+            "script",
+            &format!(
+                "{}: its build started, but it couldn't be taken off the script: {}",
+                store::text(script, "title"),
+                error.message
+            ),
+        );
+    }
 }
 
 pub(crate) async fn build(

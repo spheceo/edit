@@ -22,7 +22,7 @@ use crate::store::Live;
 use crate::App;
 
 /// A picture for the model, and its caption.
-fn picture(found: &RgbaImage, caption: String) -> Result<Vec<Content>, String> {
+pub(crate) fn picture(found: &RgbaImage, caption: String) -> Result<Vec<Content>, String> {
     let (data, mime) = render::encode_for_agent(found)?;
     Ok(image(data, caption, mime))
 }
@@ -57,7 +57,7 @@ pub async fn draw(
     Ok((images, crate::effects::live::note(&shown)))
 }
 
-fn caption_with(caption: String, said: Option<String>) -> String {
+pub(crate) fn caption_with(caption: String, said: Option<String>) -> String {
     match said {
         Some(said) => format!("{caption}\n{said}"),
         None => caption,
@@ -95,7 +95,7 @@ pub async fn render_frame(call: ToolCall) -> Answer {
 }
 
 /// The sheet's budget and columns as the tool's arguments ask (edit_tools.ts `sheetSpec`).
-fn sheet_args(call: &ToolCall, count: usize) -> (u32, Option<u32>) {
+pub(crate) fn sheet_args(call: &ToolCall, count: usize) -> (u32, Option<u32>) {
     let fine = call.string("detail") == Some("fine");
     let columns = call
         .int("columns")

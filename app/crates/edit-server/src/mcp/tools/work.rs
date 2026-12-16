@@ -3,8 +3,10 @@
 //! its removal of burned-in text, its slowed clips smoothing) for as long as it says it has left, at most 240 s (below
 //! the model's prompt-cache TTL), instead of the agent reading the project again and again.
 //!
-//! Not here yet: waiting on map shots, the watcher and links coming in (S7's B-roll and links), and an export's wait
-//! for smoothing or map shots first.
+//! A pasted link coming in and a B-roll import (`link`, `import`: coming.rs) are waited on too, a link a minute at a
+//! time so the person hears how far it is between waits.
+//!
+//! Not here yet: waiting on map shots and the watcher, and an export's wait for smoothing or map shots first.
 
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::App;
 
 /// The kinds of work `wait` knows (`for`): what this server runs.
-const WORK: [&str; 4] = ["smooth", "export", "clean", "render"];
+const WORK: [&str; 6] = ["smooth", "export", "clean", "render", "link", "import"];
 /// The longest one wait (below the prompt cache's five minutes).
 const MOST_S: u64 = 240;
 
@@ -212,6 +214,11 @@ pub async fn wait(call: ToolCall) -> Answer {
         if kinds.contains(&"clean") {
             said.extend(cleaning(app, project).map(|(line, _)| line));
         }
+        let coming: Vec<crate::coming::Kind> = kinds
+            .iter()
+            .filter_map(|kind| crate::coming::Kind::of(kind))
+            .collect();
+        said.extend(crate::coming::lines(app, project, &coming));
         (!said.is_empty()).then(|| said.join("; "))
     };
     let Some(before) = running() else {
@@ -226,6 +233,18 @@ pub async fn wait(call: ToolCall) -> Answer {
         || estimate.map_or(MOST_S, |eta| eta + 5),
         |most| u64::try_from(most).unwrap_or(MOST_S),
     );
+    // A link coming in is waited on a minute at most, so the person hears how far it is in between.
+    let linking = kinds.contains(&"link") && crate::coming::linking(app, project);
+    let asked = if linking {
+        let given = call.int("at_most").filter(|most| *most >= 0);
+        given
+            .map_or(crate::coming::LINK_WAIT_S, |most| {
+                u64::try_from(most).unwrap_or(MOST_S)
+            })
+            .min(crate::coming::LINK_WAIT_S)
+    } else {
+        asked
+    };
     let most = Duration::from_secs(asked.clamp(1, MOST_S));
     let started = Instant::now();
     let mut last = Some(before.clone());
@@ -239,6 +258,10 @@ pub async fn wait(call: ToolCall) -> Answer {
     let waited = format!("{} s", started.elapsed().as_secs_f64().round());
     match last {
         None => Ok(text(format!("done (waited {waited}; it was {before})"))),
+        Some(still) if kinds.contains(&"link") && crate::coming::linking(app, project) => Ok(text(format!(
+            "still running after {waited}: {still}. {}",
+            crate::coming::LINK_WAIT
+        ))),
         Some(still) => Ok(text(format!(
             "still running after {waited}: {still}. Go on with other work, or wait once more for that long."
         ))),

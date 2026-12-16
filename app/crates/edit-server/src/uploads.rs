@@ -20,11 +20,11 @@ pub const PICTURES: &[&str] = &[
     "arw", "orf", "rw2", "raf", "srw", "pef",
 ];
 /// Text a file's words are read from as they are.
-const PLAIN: &[&str] = &[
+pub(crate) const PLAIN: &[&str] = &[
     "txt", "md", "markdown", "csv", "tsv", "json", "srt", "vtt", "xml", "yaml", "yml", "log",
 ];
 /// Documents macOS's `textutil` reads.
-const DOCUMENTS: &[&str] = &[
+pub(crate) const DOCUMENTS: &[&str] = &[
     "doc",
     "docx",
     "rtf",

@@ -184,7 +184,7 @@ fn error_line(stderr: &str) -> String {
 }
 
 /// Whether a failed try ends it: the video itself can't be had, or needs a signed-in YouTube.
-fn gone(stderr: &str) -> bool {
+pub(crate) fn gone(stderr: &str) -> bool {
     crate::team_docs::matches(
         re!(
             r"(?i)Video unavailable|has been removed|no longer available|copyright|Private video|This video is private|does not exist|terminated|confirm your age|age.restricted|members.only|Join this channel"

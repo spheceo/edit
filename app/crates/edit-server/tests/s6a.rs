@@ -885,10 +885,16 @@ async fn effect_tools_and_pending_tools_answer_through_mcp() {
     )
     .await
     .contains("signed in"));
+    // B-roll answers for itself now (#nightly-141); only a cut-in's cover still waits.
     let search = refused(&client, &id, "search_broll", json!({ "query": "x" })).await;
     assert_eq!(
         search,
-        "search_broll isn't on this Edit server yet (B-roll, links, uploads and references come with a later slice): say so to the person and go on without it."
+        "queries must contain 0–8 specific visual searches (empty lists saved sources and observations)"
+    );
+    let cover = refused(&client, &id, "cover_cut_in", json!({})).await;
+    assert!(
+        cover.starts_with("cover_cut_in isn't on this Edit server yet"),
+        "{cover}"
     );
     // The review's feedback is S6a-5's now: it answers for itself, and needs Edit's cloud.
     let feedback = refused(&client, &id, "pull_feedback", json!({})).await;

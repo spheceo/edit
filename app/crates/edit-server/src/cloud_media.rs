@@ -1425,7 +1425,12 @@ pub async fn stream_key_from_cloud(
         return Some(served);
     }
     app.blocks.note_viewer_miss();
-    Some(straight(app, key, range.as_deref(), true).await)
+    let answer = straight(app, key, range.as_deref(), true).await;
+    // R2 hasn't it: the footage of open projects that uses it, fetched back (refetch.rs).
+    if answer.status() == StatusCode::NOT_FOUND {
+        crate::refetch::lost(app, key);
+    }
+    Some(answer)
 }
 
 /// `key` read from R2 itself (signed again once when R2 refuses a lapsed URL), its answer passed through.
@@ -1568,7 +1573,10 @@ pub async fn answer_read(app: &Arc<App>, id: &str, headers: &HeaderMap) -> Respo
     }
     let size = match size_in_cloud(app, &key).await {
         Ok(Some(size)) => size,
-        Ok(None) => return plain(StatusCode::NOT_FOUND, "it isn't in the cloud"),
+        Ok(None) => {
+            crate::refetch::lost(app, &key);
+            return plain(StatusCode::NOT_FOUND, "it isn't in the cloud");
+        }
         Err(why) => return plain(StatusCode::BAD_GATEWAY, &diag::scrub(&why)),
     };
     let asked = headers
@@ -1786,6 +1794,11 @@ pub async fn ensure_local(app: &Arc<App>, id: &str) -> Result<(), String> {
     let _held = gate.lock().await;
     let fetched = prepare_playback(app, id).await.err();
     fetch_analysis(app, id).await;
+    // Footage whose upload never landed, or that the cloud lost, fetched back in the background (refetch.rs).
+    {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        tokio::spawn(async move { crate::refetch::look(&app, &id).await });
+    }
     let left = {
         let (app, id) = (Arc::clone(app), id.to_owned());
         tokio::task::spawn_blocking(move || {

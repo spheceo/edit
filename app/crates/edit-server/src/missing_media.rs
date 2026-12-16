@@ -7,8 +7,8 @@
 //!   POST /api/projects/{id}/missing/retry            the same, after trying again
 //!   POST /api/projects/{id}/missing/{media}/without  the same, `media` gone on without
 //!
-//! Not here yet: footage streamed from the cloud whose proxy the cloud lost, and fetching footage again from where it
-//! came from (S5's cloud media); a script's files laid out without (the script's import, S6).
+//! Footage streamed from the cloud whose files the cloud lost is fetched again from where it came from by refetch.rs
+//! (`heal`), not here. Not here yet: a script's files laid out without (the script's import, S6).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

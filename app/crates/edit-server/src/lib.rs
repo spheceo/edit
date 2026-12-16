@@ -412,6 +412,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(feedback::resumers(&app));
             resumers.extend(drive_import::resumers(&app));
             resumers.extend(archive::resumers(&app));
+            resumers.extend(refetch::resumers(&app));
             resumers.extend(agent::resumers(&app));
             resumers.extend(ideas::resumers(&app));
             resumers.extend(thumbnails::resumers(&app));

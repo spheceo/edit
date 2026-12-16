@@ -26,7 +26,7 @@ use axum::{Json, Router};
 use common::{bare, Client, Home, HOST};
 use edit_core::{Clip, Media, Project, Track};
 use edit_server::cloud_blocks::Priority;
-use edit_server::{archive, cloud_media, cloud_projects, research_cloud};
+use edit_server::{archive, cloud_media, cloud_projects, refetch, research_cloud};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -1614,6 +1614,141 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
     assert_eq!(now.media(&m1.id), Some(&m1));
     assert_eq!(now.media(&m2.id), Some(&m2));
     assert!(s1 != s2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let port = app.port();
+    let id = client.new_project("Live").await;
+    app.cloud_projects.adopt(&id);
+    assert!(cloud_media::cloud_project(&app, &id));
+    let made = tempfile::tempdir().unwrap();
+    let lost = video(made.path(), "lost.mp4", 3, 23);
+    let never = video(made.path(), "never.mp4", 3, 26);
+    let late = video(made.path(), "late.mp4", 3, 29);
+    let disk = video(made.path(), "disk.mp4", 3, 31);
+    {
+        let mut world = world.lock().unwrap();
+        for (file, path) in [("LOSTfile00000001", &lost), ("NEVERfile0000001", &never)] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            world
+                .drive
+                .insert(file.to_owned(), (name, std::fs::read(path).unwrap()));
+        }
+    }
+    // m1 was up (marked ready) and the cloud lost it; m2's upload never landed, hours ago; m3's is under way; m4 came
+    // from someone's disk and the cloud lost it.
+    let (m1, s1) = cleared_media(
+        &world,
+        port,
+        "m1",
+        &lost,
+        Some("drive:LOSTfile00000001".into()),
+    );
+    let (m2, s2) = cleared_media(
+        &world,
+        port,
+        "m2",
+        &never,
+        Some("drive:NEVERfile0000001".into()),
+    );
+    let (m3, s3) = cleared_media(
+        &world,
+        port,
+        "m3",
+        &late,
+        Some("drive:LATEfile00000001".into()),
+    );
+    let (m4, s4) = cleared_media(&world, port, "m4", &disk, None);
+    {
+        let mut world = world.lock().unwrap();
+        for source in [&s1, &s4] {
+            let record = world.media.get_mut(source).unwrap();
+            record["originalReady"] = json!(true);
+            record["proxyReady"] = json!(true);
+        }
+        world.media.get_mut(&s2).unwrap()["updatedAt"] = json!(now_ms() - 7 * 3_600_000);
+    }
+    let all = vec![m1.clone(), m2.clone(), m3.clone(), m4.clone()];
+    change(&client, &id, move |project| project.media.extend(all)).await;
+    let heals = |app: &Arc<edit_server::App>| -> Vec<edit_server::jobs::Job> {
+        app.jobs
+            .list()
+            .into_iter()
+            .filter(|job| job.kind == refetch::HEAL)
+            .collect()
+    };
+
+    // Playing m1 finds R2 hasn't it: it's fetched back from Drive, at its own keys, and plays.
+    let preview = |key: &str| {
+        format!(
+            "/api/cloud/preview?key={}",
+            cloud_media::encode_component(key)
+        )
+    };
+    let proxy = m1.cloud.as_ref().unwrap().proxy.clone().unwrap();
+    let first = ranged(&client, &preview(&proxy), "bytes=0-99").await;
+    assert_eq!(first.status, StatusCode::NOT_FOUND);
+    until("m1 back in the cloud", || {
+        let world = world.lock().unwrap();
+        world
+            .objects
+            .contains_key(&m1.cloud.as_ref().unwrap().original)
+            && world.objects.contains_key(&proxy)
+    })
+    .await;
+    until("its fetch ended", || heals(&app).is_empty()).await;
+    assert_eq!(
+        world.lock().unwrap().objects[&m1.cloud.as_ref().unwrap().original],
+        std::fs::read(&lost).unwrap()
+    );
+    let again = ranged(&client, &preview(&proxy), "bytes=0-99").await;
+    assert_eq!(
+        again.status,
+        StatusCode::PARTIAL_CONTENT,
+        "{}",
+        again.text()
+    );
+
+    // m4's loss is noted but nothing can fetch it: no job is started for it.
+    let proxy4 = m4.cloud.as_ref().unwrap().proxy.clone().unwrap();
+    let gone = ranged(&client, &preview(&proxy4), "bytes=0-99").await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(heals(&app).is_empty(), "{:?}", heals(&app));
+
+    // Opening the project looks over the registry: m2's upload that never landed is fetched back, m3's isn't touched.
+    refetch::look(&app, &id).await;
+    until("m2 back in the cloud", || {
+        world.lock().unwrap().media[&s2]["proxyReady"] == true
+    })
+    .await;
+    until("its fetch ended", || heals(&app).is_empty()).await;
+    {
+        let world = world.lock().unwrap();
+        assert_eq!(
+            world.objects.get(&m2.cloud.as_ref().unwrap().original),
+            Some(&std::fs::read(&never).unwrap())
+        );
+        assert_eq!(world.media[&s2]["originalReady"], true);
+        assert_eq!(world.media[&s3]["originalReady"], false);
+        assert!(!world
+            .objects
+            .contains_key(&m3.cloud.as_ref().unwrap().original));
+    }
+    // Nothing in the project changed.
+    let now = project_of(&client, &id).unwrap();
+    for one in [&m1, &m2, &m3, &m4] {
+        assert_eq!(now.media(&one.id), Some(one));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

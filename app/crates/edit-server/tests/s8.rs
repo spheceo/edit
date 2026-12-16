@@ -1,5 +1,6 @@
 //! Slice 8: Ideas and Thumbnails. Every test runs on a temporary home against an in-process mock relay: the team's
-//! Convex (ideas and thumbnails, with revisions and conflicts), R2 (presigned PUT/GET), YouTube's details, the board's
+//! Convex (ideas and thumbnails, with revisions and conflicts, and the team's overlays: the REC overlay is one, as in the
+//! real cloud), R2 (presigned PUT/GET), YouTube's details, the board's
 //! approved titles, and OpenArt's MCP on both accounts (sessions, models, forms, uploads, a picture queued then made).
 //! Claude is a stand-in `claude` (Python, written per test into its home) that speaks stream-json and calls the
 //! turn's scoped MCP server (`/mcp/ideas/<token>`, `/mcp/thumbnails/<token>`) as the test's script says, logging what
@@ -53,6 +54,8 @@ struct World {
     asked: Vec<String>,
     /// The team's documents, by (table, id).
     docs: BTreeMap<(String, String), Row>,
+    /// The team's overlays and pictures (`thumbnails:listAssets`), by id: their bodies.
+    assets: BTreeMap<String, Value>,
     objects: HashMap<String, Vec<u8>>,
     /// OpenArt's tools as called: (route, tool, arguments).
     openart: Vec<(String, String, Value)>,
@@ -101,7 +104,18 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
                 })
                 .collect(),
         ),
-        "listAssets" => json!([]),
+        "listAssets" => Value::Array(
+            world
+                .assets
+                .iter()
+                .map(|(id, body)| json!({ "assetId": id, "body": body }))
+                .collect(),
+        ),
+        "putAsset" => {
+            let id = args["assetId"].as_str().unwrap_or_default().to_owned();
+            world.assets.insert(id, args["body"].clone());
+            json!({ "ok": true })
+        }
         "commit" => {
             let current = world.docs.get(&key).map_or(0, |row| row.rev);
             if args["baseRev"].as_i64().unwrap_or(-1) != current {
@@ -315,7 +329,18 @@ async fn mock() -> (String, Shared) {
         .with_state(Arc::clone(&world));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    world.lock().unwrap().base = base.clone();
+    {
+        let mut world = world.lock().unwrap();
+        world.base = base.clone();
+        // The team's REC overlay, as the cloud has it.
+        let key = "edit/thumbnails/assets/rec.png";
+        world.objects.insert(key.to_owned(), png(1832, 1015));
+        world.assets.insert(
+            "bodycam-rec".to_owned(),
+            json!({ "key": key, "name": "Bodycam REC", "note": "A body camera's viewfinder over the whole picture.",
+                    "kind": "overlay", "width": 1832, "height": 1015 }),
+        );
+    }
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -1288,7 +1313,7 @@ async fn a_turns_mcp_server_is_its_own_and_ends_with_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_renderer_page_its_fonts_and_a_real_drawing() {
     let home = Home::new();
-    let (relay, _world) = mock().await;
+    let (relay, world) = mock().await;
     let edit = Edit::start(&home, &relay).await;
     let (status, headers, page) = edit.bytes("/api/thumbnails/renderer", true).await;
     assert_eq!(status, 200);
@@ -1317,7 +1342,60 @@ async fn the_renderer_page_its_fonts_and_a_real_drawing() {
         ),
         (200, "image/png")
     );
-    assert!(overlay.starts_with(&[0x89, b'P', b'N', b'G']));
+    assert_eq!(overlay, png(1832, 1015));
+    // One of the team's overlays added from Edit: up to R2 under the assets' folder, listed, its bytes served.
+    let arrow = png(400, 300);
+    let added: Value = edit
+        .http
+        .post(format!(
+            "{}/api/thumbnails/assets?name=Red%20Arrow&note=Points%20at%20the%20evidence.",
+            edit.base
+        ))
+        .header("x-edit-token", &edit.token)
+        .header("content-type", "image/png")
+        .body(arrow.clone())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
+        .unwrap();
+    let asset = &added["asset"];
+    assert_eq!(
+        (
+            &asset["id"],
+            &asset["name"],
+            &asset["kind"],
+            &asset["width"]
+        ),
+        (
+            &json!("red-arrow"),
+            &json!("Red Arrow"),
+            &json!("overlay"),
+            &json!(400)
+        ),
+        "{added}"
+    );
+    let key = asset["key"].as_str().unwrap().to_owned();
+    assert!(key.starts_with("edit/thumbnails/assets/"), "{key}");
+    {
+        let world = world.lock().unwrap();
+        assert_eq!(world.objects[&key], arrow);
+        assert_eq!(world.assets["red-arrow"]["note"], "Points at the evidence.");
+    }
+    let (status, _, served) = edit
+        .bytes("/api/thumbnails/assets/red-arrow/file", true)
+        .await;
+    assert_eq!((status, served), (200, arrow));
+    let (status, _) = edit
+        .send(
+            reqwest::Method::POST,
+            "/api/thumbnails/assets?name=x",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, 400);
     // Chrome itself, when this machine has it: the page's own drawing of a caption, as a PNG the canvas's size.
     if !edit.app.effects.browsers.has_chrome() {
         eprintln!("skipped the real drawing: no Chrome here");

@@ -1,6 +1,10 @@
-//! The overlays and pictures a thumbnail can put on (thumbnails/assets.ts): Edit's own (in the binary, from
-//! assets/thumbnails/) and the team's (on R2 under edit/thumbnails/assets/, listed in mamagi). Pictures read from R2
-//! are kept on this computer (`<cache>/thumbnails/`) after the first time.
+//! The overlays and pictures a thumbnail can put on (thumbnails/assets.ts): the team's, on R2 under
+//! edit/thumbnails/assets/ and listed in mamagi (`thumbnails:listAssets`), the REC overlay (`bodycam-rec`) among them
+//! since Dec 16 (it was built into the binary before; saved thumbnails still name it `asset:bodycam-rec`). One is
+//! added or changed with `add` (POST /api/thumbnails/assets). Pictures read from R2 are kept on this computer
+//! (`<cache>/thumbnails/`) after the first time, so one used before still draws offline; the list itself needs the
+//! cloud, and without it the library is empty: a layer already on a design keeps its overlay (run.rs `sources_of`)
+//! and a drawing that can't fetch one says it's missing rather than failing.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -10,10 +14,6 @@ use serde_json::{json, Value};
 use super::cloud;
 use crate::team_docs::Failure;
 use crate::App;
-
-/// Edit's own overlay: the team's usual.
-pub const REC_OVERLAY: &[u8] =
-    include_bytes!("../../../../assets/thumbnails/overlays/bodycam-rec-axon.png");
 
 /// The house's fonts, by the name the page asks for.
 pub const FONT_FILES: [(&str, &[u8]); 3] = [
@@ -31,44 +31,69 @@ pub const FONT_FILES: [(&str, &[u8]); 3] = [
     ),
 ];
 
-/// Edit's own assets as the list shows them, with their bytes.
-pub fn built_in() -> Vec<(Value, &'static [u8])> {
-    vec![(
-        json!({
-            "id": "bodycam-rec",
-            "name": "Bodycam REC",
-            "note": "The team's usual overlay (most thumbnails have it): a body camera's viewfinder over the whole picture: corner brackets, a red REC dot top left, “AXON 1” top right, a battery bottom left, “cam 01” bottom right. Put it over the whole canvas (0, 0, 1280×720, stretch), above the picture and below any caption.",
-            "kind": "overlay",
-            "width": 1832,
-            "height": 1015,
-            "builtIn": true,
-        }),
-        REC_OVERLAY,
-    )]
-}
-
-/// Every asset: Edit's, then the team's (read again a minute after).
+/// Every asset (read again a minute after).
 pub async fn all(app: &App, fresh: bool) -> Result<Vec<Value>, Failure> {
     let kept = app.thumbnails.team_assets.lock().clone();
-    let team = match kept {
-        Some((at, list)) if !fresh && at.elapsed() < Duration::from_secs(60) => list,
+    match kept {
+        Some((at, list)) if !fresh && at.elapsed() < Duration::from_secs(60) => Ok(list),
         _ => {
             let list = cloud::team_assets(app).await?;
             *app.thumbnails.team_assets.lock() = Some((Instant::now(), list.clone()));
-            list
+            Ok(list)
         }
-    };
-    let mut out: Vec<Value> = built_in().into_iter().map(|(asset, _)| asset).collect();
-    out.extend(team);
-    Ok(out)
+    }
 }
 
-/// Every asset, Edit's own alone when the team's can't be read.
-pub async fn all_or_built_in(app: &App) -> Vec<Value> {
-    match all(app, false).await {
-        Ok(list) => list,
-        Err(_) => built_in().into_iter().map(|(asset, _)| asset).collect(),
+/// Every asset, none when the cloud can't be read (the log says why).
+pub async fn all_or_none(app: &App) -> Vec<Value> {
+    all(app, false).await.unwrap_or_else(|error| {
+        crate::diag::warn(
+            "thumbnails",
+            &format!("the library (no overlays this time): {}", error.message()),
+        );
+        Vec::new()
+    })
+}
+
+/// The longest note an asset keeps (the relay refuses a body past 16 KB).
+const NOTE_MOST: usize = 2000;
+
+/// One of the team's overlays or pictures as it's added: its id, name, what it is and where it goes, for Claude
+/// (the note), and its kind ("overlay" | "sticker").
+pub struct NewAsset<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub note: &'a str,
+    pub kind: &'a str,
+}
+
+/// Adds one of the team's overlays or pictures, or changes one (`id` the same: its picture and words replaced): the
+/// picture to R2 under edit/thumbnails/assets/ (named by its hash), then its row. The asset as the list shows it.
+pub async fn add(
+    app: &App,
+    new: &NewAsset<'_>,
+    bytes: Vec<u8>,
+    content_type: &str,
+    extension: &str,
+) -> Result<Value, Failure> {
+    let Some((width, height)) = super::size::size_of(&bytes) else {
+        return Err(Failure::Said("That picture can't be read.".to_owned()));
+    };
+    let key = cloud::put(app, "assets", bytes.clone(), content_type, extension)
+        .await
+        .map_err(Failure::Said)?;
+    if let Err(error) = keep(&app.store.cache_dir(), &key, &bytes) {
+        crate::diag::warn("thumbnails", &format!("keeping {key} here: {error}"));
     }
+    let note: String = new.note.trim().chars().take(NOTE_MOST).collect();
+    let body = json!({ "key": key, "name": new.name, "note": note, "kind": new.kind, "width": width, "height": height });
+    cloud::put_asset(app, new.id, &body, &crate::ideas::by(app)).await?;
+    *app.thumbnails.team_assets.lock() = None;
+    let mut asset = body;
+    if let Some(object) = asset.as_object_mut() {
+        object.insert("id".to_owned(), json!(new.id));
+    }
+    Ok(asset)
 }
 
 /// Where a picture of `key` is kept on this computer.
@@ -115,9 +140,6 @@ pub fn type_of(key: &str) -> &'static str {
 
 /// An asset's bytes and type.
 pub async fn bytes_of(app: &App, id: &str) -> Result<(Vec<u8>, &'static str), Failure> {
-    if let Some((_, bytes)) = built_in().into_iter().find(|(asset, _)| asset["id"] == id) {
-        return Ok((bytes.to_vec(), "image/png"));
-    }
     let key_in = |list: &[Value]| {
         list.iter()
             .find(|one| one["id"] == id)

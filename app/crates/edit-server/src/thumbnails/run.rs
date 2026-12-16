@@ -772,9 +772,10 @@ fn taken<T>(slot: &Arc<Mutex<Option<T>>>) -> Result<T, String> {
         .ok_or_else(|| "The change didn't land.".to_owned())
 }
 
-/// The pictures a layer may show: the thumbnail's images and the library's.
+/// The pictures a layer may show: the thumbnail's images, the library's, and any already on it (an overlay stays
+/// when the library can't be read, or was taken out of it).
 async fn sources_of(app: &Arc<App>, thumb: &Thumbnail) -> HashSet<String> {
-    let library = assets::all_or_built_in(app).await;
+    let library = assets::all_or_none(app).await;
     thumb
         .images
         .iter()
@@ -784,6 +785,15 @@ async fn sources_of(app: &Arc<App>, thumb: &Thumbnail) -> HashSet<String> {
                 .iter()
                 .filter_map(|one| one.get("id").and_then(Value::as_str))
                 .map(asset_ref),
+        )
+        .chain(
+            thumb
+                .design
+                .layers
+                .iter()
+                .filter_map(|layer| layer.get("source").and_then(Value::as_str))
+                .filter(|source| asset_of(source).is_some())
+                .map(str::to_owned),
         )
         .collect()
 }
@@ -2034,7 +2044,7 @@ async fn prompt(
     given: &[String],
     carried: bool,
 ) -> String {
-    let library = assets::all_or_built_in(app).await;
+    let library = assets::all_or_none(app).await;
     let mut images = Vec::new();
     let start = thumb.images.len().saturating_sub(24);
     for image in thumb.images.iter().skip(start) {
@@ -2194,7 +2204,7 @@ async fn prompt(
         .map(|one| {
             let text = |key: &str| one.get(key).and_then(Value::as_str).unwrap_or("");
             format!(
-                "- asset:{} “{}” ({}, {}×{}{}): {}",
+                "- asset:{} “{}” ({}, {}×{}): {}",
                 text("id"),
                 text("name"),
                 text("kind"),
@@ -2204,18 +2214,18 @@ async fn prompt(
                 one.get("height")
                     .map(ToString::to_string)
                     .unwrap_or_default(),
-                if one.get("builtIn").and_then(Value::as_bool) == Some(true) {
-                    ""
-                } else {
-                    ", the team's"
-                },
                 text("note")
             )
         })
         .collect();
     parts.push(format!(
         "# The library (asset:<id> as a layer's source or a reference)\n{}",
-        listed.join("\n")
+        if listed.is_empty() {
+            "(None this time: the cloud didn't answer. Overlays already on the thumbnail stay.)"
+                .to_owned()
+        } else {
+            listed.join("\n")
+        }
     ));
     let fonts: Vec<String> = FONTS
         .iter()

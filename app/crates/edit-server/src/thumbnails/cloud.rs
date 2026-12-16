@@ -235,6 +235,18 @@ pub async fn bytes_of(app: &App, key: &str) -> Result<Vec<u8>, Failure> {
         .map_err(|error| Failure::Said(error.to_string()))
 }
 
+/// Adds or changes one of the team's overlays and pictures (its body: key, name, note, kind, width, height).
+pub async fn put_asset(app: &App, id: &str, body: &Value, by: &str) -> Result<(), Failure> {
+    call(
+        app,
+        "mutation",
+        "thumbnails:putAsset",
+        json!({ "assetId": id, "body": body, "by": by }),
+    )
+    .await
+    .map(|_| ())
+}
+
 /// The team's own overlays and pictures.
 pub async fn team_assets(app: &App) -> Result<Vec<Value>, Failure> {
     let rows = call(app, "query", "thumbnails:listAssets", json!({})).await?;
@@ -246,7 +258,6 @@ pub async fn team_assets(app: &App) -> Result<Vec<Value>, Failure> {
         .filter_map(|row| {
             let mut body = row.get("body")?.as_object()?.clone();
             body.insert("id".to_owned(), row.get("assetId")?.clone());
-            body.insert("builtIn".to_owned(), json!(false));
             Some(Value::Object(body))
         })
         .collect())

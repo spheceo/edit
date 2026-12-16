@@ -7,6 +7,9 @@
 //!   GET    /api/thumbnails/renderer                 the page Chrome draws on (thumbnails/render.rs)
 //!   GET    /api/thumbnails/fonts/{name}             a house font
 //!   GET    /api/thumbnails/openart                  {credits, picture}: the team's OpenArt credits
+//!   POST   /api/thumbnails/assets                   a picture (its bytes; ?name=&note=&kind=&id=) → {asset}: one of
+//!                                                   the team's overlays added, or changed (the same id; the REC
+//!                                                   overlay is `bodycam-rec`)
 //!   GET    /api/thumbnails/assets/{asset}/file      an overlay's bytes
 //!   GET    /api/thumbnails/{id}                     {thumb, rev, undone?}, its turn as it goes on this Mac
 //!   PUT    /api/thumbnails/{id}                     {title?, brief?}: the layout is Claude's
@@ -52,6 +55,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/thumbnails/renderer", get(renderer))
         .route("/api/thumbnails/fonts/{name}", get(font))
         .route("/api/thumbnails/openart", get(openart_state))
+        .route("/api/thumbnails/assets", post(add_asset))
         .route("/api/thumbnails/assets/{asset}/file", get(asset_file))
         .route("/api/thumbnails/{id}", get(page).put(patch).delete(remove))
         .route("/api/thumbnails/{id}/chat", post(chat))
@@ -320,6 +324,47 @@ async fn openart_state(State(app): State<Arc<App>>) -> ApiResult<Response> {
     Ok(Json(json!({ "credits": credits, "picture": picture })).into_response())
 }
 
+async fn add_asset(
+    State(app): State<Arc<App>>,
+    RawQuery(query): RawQuery,
+    request: Request,
+) -> ApiResult<Response> {
+    guard(&app)?;
+    let query = query.unwrap_or_default();
+    let name = clean_name(&query_param(&query, "name").unwrap_or_default(), "");
+    if name.is_empty() {
+        return Err(bad("Name the overlay."));
+    }
+    let id = query_param(&query, "id").unwrap_or_else(|| {
+        crate::team_docs::replaced(crate::re!(r"[^a-z0-9]+"), &name.to_lowercase(), "-")
+            .trim_matches('-')
+            .to_owned()
+    });
+    let fair = |one: char| one.is_ascii_alphanumeric() || one == '-' || one == '_';
+    if !(4..=80).contains(&id.len()) || !id.chars().all(fair) {
+        return Err(bad("An asset's id is 4 to 80 letters, digits, - or _."));
+    }
+    let kind = query_param(&query, "kind").unwrap_or_else(|| "overlay".to_owned());
+    if kind != "overlay" && kind != "sticker" {
+        return Err(bad("An asset is an overlay or a sticker."));
+    }
+    let note = query_param(&query, "note").unwrap_or_default();
+    let (bytes, content_type, extension) = picture_body(request).await?;
+    if size::size_of(&bytes).is_none() {
+        return Err(bad("That picture can't be read."));
+    }
+    let new = assets::NewAsset {
+        id: &id,
+        name: &name,
+        note: &note,
+        kind: &kind,
+    };
+    let asset = assets::add(&app, &new, bytes, &content_type, extension)
+        .await
+        .map_err(failed)?;
+    Ok(Json(json!({ "asset": asset })).into_response())
+}
+
 async fn asset_file(State(app): State<Arc<App>>, Path(asset): Path<String>) -> ApiResult<Response> {
     let (bytes, kind) = assets::bytes_of(&app, &asset).await.map_err(failed)?;
     Ok(picture(bytes, kind, KEPT))
@@ -547,13 +592,8 @@ fn clean_name(name: &str, fallback: &str) -> String {
     }
 }
 
-async fn add_image(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> ApiResult<Response> {
-    guard(&app)?;
+/// A picture sent as the request's body: its bytes, type and extension.
+async fn picture_body(request: Request) -> ApiResult<(Vec<u8>, String, &'static str)> {
     let kind = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -588,6 +628,17 @@ async fn add_image(
         .await
         .map_err(|_| too_big())?
         .to_vec();
+    Ok((bytes, kind, extension))
+}
+
+async fn add_image(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+    request: Request,
+) -> ApiResult<Response> {
+    guard(&app)?;
+    let (bytes, kind, extension) = picture_body(request).await?;
     let Some((width, height)) = size::size_of(&bytes) else {
         return Err(bad("That picture can't be read."));
     };

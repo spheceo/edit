@@ -306,7 +306,7 @@ export type ThumbRow = {
   createdBy: { sub: string; name: string; picture?: string } | null;
 };
 
-/** An overlay or picture in the team's library: Edit's own, or one the team uploaded. */
+/** An overlay or picture in the team's library (R2 `key`; the REC overlay is `bodycam-rec`). */
 export type Asset = {
   id: string;
   name: string;
@@ -315,9 +315,7 @@ export type Asset = {
   kind: "overlay" | "sticker";
   width: number;
   height: number;
-  /** Edit's own (shipped with it), or the team's (R2 `key`). */
-  builtIn: boolean;
-  key?: string;
+  key: string;
   by?: string;
   at?: number;
 };

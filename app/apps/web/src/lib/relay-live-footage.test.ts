@@ -178,7 +178,8 @@ describe("the dev relay reads footage it hasn't got from prod", () => {
     expect(await answer(env, "r2/copy", { from: "edit/exports/p1/a.mp4", to: "edit/exports/p1/b.mp4" }, ADMIN)).toMatchObject({ ok: true });
     expect(await answer(env, "r2/delete", { keys: [PROD_ONLY, PROD_PROXY, DEV_HAS] }, ADMIN)).toEqual({ ok: true, deleted: 3 });
     expect(asked).toEqual([]);
-    expect(calls.filter((one) => one.startsWith("DELETE"))).toEqual([`DELETE ${PROD_PROXY}?uploadId`, `DELETE ${PROD_ONLY}`, `DELETE ${PROD_PROXY}`, `DELETE ${DEV_HAS}`]);
+    // r2/delete deletes its keys side by side: in any order.
+    expect(calls.filter((one) => one.startsWith("DELETE")).sort()).toEqual([`DELETE ${PROD_PROXY}?uploadId`, `DELETE ${PROD_ONLY}`, `DELETE ${PROD_PROXY}`, `DELETE ${DEV_HAS}`].sort());
     // Written on dev since: dev is asked first again.
     await answer(env, "r2/url", { key: PROD_ONLY, method: "GET" });
     expect(calls.at(-1)).toBe(`HEAD ${PROD_ONLY}`);

@@ -1392,7 +1392,9 @@ async fn a_soft_upscaled_source_is_capped_near_fill_and_the_audit_says_so() {
             Ok(())
         })
         .unwrap();
-    let audit = edit_server::mcp::tools::review::audit(&client.app.store.get(&id).unwrap().project);
+    let audit = edit_server::checks::audited(&client.app, &client.app.store.get(&id).unwrap())
+        .await
+        .unwrap();
     let flagged: Vec<&Value> = audit["issues"]
         .as_array()
         .unwrap()

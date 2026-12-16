@@ -3,12 +3,8 @@
 //! media, script blocks and clip rows within a budget, narrowed by span, section or clips), the mechanical audit
 //! (`review_edit`, with a sheet of review frames when asked) and `finish_edit`.
 //!
-//! The audit here is edit_plan.ts's core: picture gaps, footage played past its end, the same picture shown in more
-//! than one place, clips overlapping on a track, and footage zoomed past what its source holds (sharpness.rs: a soft,
-//! upscaled re-upload by its real resolution). The Bun server's further checks (transcripts heard against the
-//! edit, captions, faces, sound-effect timing, picture scans, levels, censoring, the channels' lessons, a Short's
-//! own) rest on modules this server doesn't have yet. The brief's skills and memories come with the channels'
-//! teaching (agent_library.ts), and its instructions are the MCP server's own (agent.ts's are S6b's).
+//! The audit is checks/'s, the same one a plan's result and the end-of-turn check read. The brief's skills and
+//! memories come with the channels' teaching (agent_library.ts), and its instructions are the MCP server's own.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -27,163 +23,6 @@ use crate::App;
 pub const BUDGET: usize = 36_000;
 
 // ------------------------------------------------------------------ the audit
-
-/// Issues in the order the agent reads them: by where they are, then kind.
-fn sort_issues(issues: &mut [Value]) {
-    let at = |issue: &Value| {
-        ["at", "start", "frame"]
-            .iter()
-            .find_map(|key| issue.get(*key).and_then(Value::as_i64))
-            .unwrap_or(i64::MAX)
-    };
-    issues.sort_by(|a, b| {
-        at(a).cmp(&at(b)).then_with(|| {
-            a.get("kind")
-                .and_then(Value::as_str)
-                .cmp(&b.get("kind").and_then(Value::as_str))
-        })
-    });
-}
-
-/// The edit's mechanical audit (edit_plan.ts `audit`'s core): `{issues, frames, clips}`.
-pub fn audit(project: &Project) -> Value {
-    let fps = project.fps();
-    let total = project.duration();
-    let visible = |track: &str| project.track(track).is_some_and(|own| !own.hidden);
-    let mut issues: Vec<Value> = Vec::new();
-    let mut picture: Vec<(i64, i64)> = project
-        .clips
-        .iter()
-        .filter(|clip| {
-            visible(&clip.track)
-                && matches!(
-                    clip.content,
-                    ClipContent::Video { .. } | ClipContent::Solid { .. }
-                )
-        })
-        .map(|clip| (clip.start, clip.end()))
-        .collect();
-    picture.sort_unstable();
-    let mut end = 0;
-    for (start, to) in picture {
-        if start > end {
-            issues.push(json!({ "kind": "picture_gap", "start": end, "end": start, "fix": "no picture covers the frame here: extend the neighbouring shot, place one over the gap, or close the gap" }));
-        }
-        end = end.max(to);
-    }
-    if end < total {
-        issues.push(json!({ "kind": "picture_gap", "start": end, "end": total, "fix": "no picture covers the frame at the end: extend the last shot or end the edit where its picture ends" }));
-    }
-    for clip in &project.clips {
-        let (media, source_in, speed) = match &clip.content {
-            ClipContent::Video {
-                media,
-                source_in,
-                speed,
-                ..
-            }
-            | ClipContent::Audio {
-                media,
-                source_in,
-                speed,
-                ..
-            } => (media, *source_in, *speed),
-            _ => continue,
-        };
-        let Some(media) = project.media(media) else {
-            issues.push(json!({ "kind": "missing_media", "clip": clip.id, "start": clip.start, "fix": "its media isn't in the project: delete the clip or import the file again" }));
-            continue;
-        };
-        if media.kind == MediaKind::Image {
-            continue;
-        }
-        #[allow(clippy::cast_precision_loss)]
-        if source_in + (clip.duration as f64 / fps) * speed > media.duration + 1.0 / fps {
-            issues
-                .push(json!({ "kind": "source_exhausted", "clip": clip.id, "start": clip.start }));
-        }
-    }
-    // The same picture in more than one place (house pictures and a person's own photo don't count).
-    let faces: HashSet<&str> = project
-        .clips
-        .iter()
-        .filter(|clip| {
-            clip.name.as_deref().is_some_and(|name| {
-                name.starts_with("File Viewer") || name.starts_with("Photo inset")
-            })
-        })
-        .filter_map(Clip::media_id)
-        .collect();
-    let mut shown: BTreeMap<String, (String, Vec<(i64, i64)>)> = BTreeMap::new();
-    for clip in &project.clips {
-        let ClipContent::Video { media, .. } = &clip.content else {
-            continue;
-        };
-        if !visible(&clip.track) {
-            continue;
-        }
-        let Some(media) = project.media(media) else {
-            continue;
-        };
-        if media.kind != MediaKind::Image
-            || media.path.contains("/graphics/")
-            || media.path.contains("\\graphics\\")
-            || faces.contains(media.id.as_str())
-        {
-            continue;
-        }
-        let same = format!("{}|{}x{}", media.name, media.width, media.height);
-        shown
-            .entry(same)
-            .or_insert_with(|| (media.id.clone(), Vec::new()))
-            .1
-            .push((clip.start, clip.end()));
-    }
-    for (media, mut spans) in shown.into_values() {
-        spans.sort_unstable();
-        let mut places: Vec<(i64, i64)> = Vec::new();
-        for (start, end) in spans {
-            match places.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => places.push((start, end)),
-            }
-        }
-        if let Some((second, _)) = places.get(1) {
-            issues.push(json!({
-                "kind": "repeated_picture",
-                "media": media,
-                "start": second,
-                "at": places.iter().map(|(start, _)| *start).collect::<Vec<_>>(),
-                "fix": "the same picture shows in more than one place: use another picture for all but one",
-            }));
-        }
-    }
-    for track in &project.tracks {
-        let mut on: Vec<&Clip> = project
-            .clips
-            .iter()
-            .filter(|clip| clip.track == track.id)
-            .collect();
-        on.sort_by_key(|clip| clip.start);
-        for pair in on.windows(2) {
-            let [a, b] = pair else {
-                continue;
-            };
-            if b.start < a.end() {
-                issues.push(json!({
-                    "kind": "overlap",
-                    "clips": [a.id, b.id],
-                    "start": b.start,
-                    "end": a.end().min(b.end()),
-                }));
-            }
-        }
-    }
-    // Footage closer than its source holds, by its declared size or (a soft re-upload) its real one (#161).
-    issues.extend(crate::sharpness::zoom_past_source_issues(project));
-    sort_issues(&mut issues);
-    json!({ "issues": issues, "frames": total, "clips": project.clips.len() })
-}
 
 /// An audit narrowed to what a plan changed (`span`): the issues there, the rest counted by kind
 /// (edit_tools.ts `scopedAudit`).
@@ -465,7 +304,7 @@ fn media_kind(media: &edit_core::Media) -> &'static str {
 }
 
 /// The edit's context (edit_tools.ts `editContext`).
-pub fn edit_context(found: &Live, args: &Value) -> Value {
+pub fn edit_context(found: &Live, args: &Value, mut full_audit: Value) -> Value {
     let project = &found.project;
     let fps = project.fps();
     let total = project.duration();
@@ -503,7 +342,10 @@ pub fn edit_context(found: &Live, args: &Value) -> Value {
     let inside = |start: i64, end: i64| {
         !(from.is_some_and(|from| end <= from) || to.is_some_and(|to| start >= to))
     };
-    let full_audit = audit(project);
+    if let Some(issues) = full_audit.get_mut("issues") {
+        let rows = crate::checks::group_alike(issues.as_array().map_or(&[], Vec::as_slice));
+        *issues = Value::Array(rows);
+    }
     let mut clips: Vec<Value> = Vec::new();
     let mut subtitles = 0;
     for clip in &project.clips {
@@ -779,8 +621,10 @@ pub async fn get_edit_context(call: ToolCall) -> Answer {
     )
     .await;
     let args = call.args.clone();
+    let audit = crate::checks::audited(&call.app, &found).await?;
     let context =
-        super::common::blocking(move || Ok(stable_stringify(&edit_context(&found, &args)))).await?;
+        super::common::blocking(move || Ok(stable_stringify(&edit_context(&found, &args, audit))))
+            .await?;
     Ok(text(context))
 }
 
@@ -875,7 +719,7 @@ pub async fn review_edit(call: ToolCall) -> Answer {
     call.app.mcp.show_agent(&found, true);
     let report = json!({
         "rev": found.rev,
-        "audit": audit(&found.project),
+        "audit": crate::checks::audited(&call.app, &found).await?,
         "smoothing": [],
     });
     with_review(&call.app, &found, frames, report).await
@@ -889,6 +733,6 @@ pub async fn finish_edit(call: ToolCall) -> Answer {
         "rev": latest.rev,
         "stereo_clips_fixed": 0,
         "house_words": null,
-        "audit": audit(&latest.project),
+        "audit": crate::checks::audited(&call.app, &latest).await?,
     }))))
 }

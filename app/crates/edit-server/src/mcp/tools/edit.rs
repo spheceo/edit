@@ -2,9 +2,11 @@
 //! batch of them patched by a pick, clips deleted (their gap closed), keyframes set, the in and out points, gaps
 //! closed, time removed, tracks tidied, media taken out, a still grabbed, and marked moments (markers.ts).
 //!
-//! Not here yet (the Bun server's refinements of these that rest on modules not ported): zoom capped at what a
-//! source's resolution holds (framing.ts), a blur bound to the moving picture it covers (blur_track.ts), "it's silent
-//! there" notes (silent.ts) and a project's background line.
+//! A clip added or changed is held to what Edit sets by itself, and the answer says so: a zoom capped at what its
+//! source's resolution holds (sharpness.rs), a box blur over a moving picture moving with it (checks/blurs.rs), and a
+//! sound that plays only a silent stretch of its file named (checks/sounds.rs).
+//!
+//! Not here yet: a project's background line.
 
 use std::collections::{HashMap, HashSet};
 
@@ -145,7 +147,7 @@ pub async fn add_clip(call: ToolCall) -> Answer {
     let Some(given) = call.args.get("clip").and_then(Value::as_object).cloned() else {
         return Err("clip must be an object".into());
     };
-    let (_, (id, sound)) = save(&call, |project| {
+    let (after, (id, sound, bound, capped)) = save(&call, |project| {
         let mut fields = given;
         let id = project.fresh_id("c");
         fields.insert("id".to_owned(), Value::String(id.clone()));
@@ -203,23 +205,45 @@ pub async fn add_clip(call: ToolCall) -> Answer {
             }
         }
         let asked = fields.remove("sound") == Some(Value::Bool(true));
+        // The sound a picture already carries is that one, not a second copy.
+        if kind == TrackKind::Audio {
+            if let Some(carried) = super::plan::sound_of(project, &fields) {
+                return Ok((carried, None, None, None));
+            }
+        }
         let adding = clip_from(Value::Object(fields), "clip: ")?;
         if let Some(compounded) = crate::slowed::compounded_slowdown(project, &adding, None) {
             return Err(compounded);
         }
         project.clips.push(adding);
+        let capped = crate::sharpness::cap_zoom(project, &id);
         let sound = if asked {
             with_sound(project, &id)
         } else {
             None
         };
-        Ok((id, sound))
+        let bound = !crate::checks::blurs::bind(project, std::slice::from_ref(&id)).is_empty();
+        Ok((id, sound, Some(bound), capped))
     })?;
+    let Some(bound) = bound else {
+        return Ok(text(format!(
+            "clip {id} is already that picture's sound (it came with it), so nothing was added"
+        )));
+    };
+    let mut placed = vec![id.clone()];
+    placed.extend(sound.iter().map(|(sound, _)| sound.clone()));
+    let silent = silent_note(&call, &after.project, placed).await;
     Ok(text(format!(
-        "added clip {id}{}",
+        "added clip {id}{}{}{}{silent}",
         sound.map_or_else(String::new, |(sound, track)| format!(
             " with its sound, clip {sound} on {track}, linked to it"
-        ))
+        )),
+        if bound {
+            " (it blurs part of a picture that moves, so it moves with it and stops at its edges)"
+        } else {
+            ""
+        },
+        capped_note(capped.as_ref()),
     )))
 }
 
@@ -264,6 +288,31 @@ pub fn with_sound(project: &mut Project, id: &str) -> Option<(String, String)> {
     Some((sound_id, track))
 }
 
+/// What placing or moving `ids` should be told of sounds that play only silence there ("" for none).
+async fn silent_note(
+    call: &ToolCall,
+    project: &std::sync::Arc<Project>,
+    ids: Vec<String>,
+) -> String {
+    let (app, project) = (
+        std::sync::Arc::clone(&call.app),
+        std::sync::Arc::clone(project),
+    );
+    blocking(move || Ok(crate::checks::sounds::silent_note(&app, &project, &ids)))
+        .await
+        .unwrap_or_default()
+}
+
+/// " (zoom capped …)" when a clip's was.
+fn capped_note(capped: Option<&crate::sharpness::ZoomCap>) -> String {
+    capped.map_or_else(String::new, |capped| {
+        format!(
+            " (zoom capped at ×{}, what its source's resolution holds)",
+            capped.to
+        )
+    })
+}
+
 /// One clip patched (a JSON merge patch; `{"track": "new"}` gives it a track of its own).
 pub async fn update_clip(call: ToolCall) -> Answer {
     let Some(clip_id) = call.string("clip_id").map(str::to_owned) else {
@@ -271,7 +320,7 @@ pub async fn update_clip(call: ToolCall) -> Answer {
     };
     let patch = call.args.get("patch").cloned().unwrap_or(Value::Null);
     let id = clip_id.clone();
-    let (after, ()) = save(&call, |project| {
+    let (after, capped) = save(&call, |project| {
         let current = project
             .clip(&id)
             .cloned()
@@ -299,6 +348,7 @@ pub async fn update_clip(call: ToolCall) -> Answer {
         if let Some(slot) = project.clips.iter_mut().find(|clip| clip.id == id) {
             *slot = next.clone();
         }
+        let capped = crate::sharpness::cap_zoom(project, &id);
         let mut alone = project.clone();
         alone.clips = vec![next];
         if let Some(short) = runs_out(&alone, &before) {
@@ -307,7 +357,8 @@ pub async fn update_clip(call: ToolCall) -> Answer {
         if touches_people(&patch) {
             people::one_colour_per_person(project);
         }
-        Ok(())
+        crate::checks::blurs::bind(project, std::slice::from_ref(&id));
+        Ok(capped)
     })?;
     let clip = after.project.clip(&clip_id).map_or(Value::Null, clip_json);
     let patched = object_of(Some(&patch));
@@ -329,9 +380,11 @@ pub async fn update_clip(call: ToolCall) -> Answer {
             timing.join(", ")
         )
     };
+    let silent = silent_note(&call, &after.project, vec![clip_id.clone()]).await;
     Ok(text(format!(
-        "updated {clip_id}: {}{note}",
-        serde_json::to_string(&clip).unwrap_or_default()
+        "updated {clip_id}: {}{note}{}{silent}",
+        serde_json::to_string(&clip).unwrap_or_default(),
+        capped_note(capped.as_ref())
     )))
 }
 
@@ -448,7 +501,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
     }
     let (from_given, to_given) = (call.number("start"), call.number("end"));
     let merge = call.flag("merge") == Some(true);
-    let (_, (changed, cast)) = save(&call, |project| {
+    let (after, (changed, cast, capped)) = save(&call, |project| {
         let before: HashMap<String, Option<String>> = project
             .clips
             .iter()
@@ -521,6 +574,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             }
         }
         let mut changed = Vec::new();
+        let mut capped = Vec::new();
         let order: Vec<String> = project.clips.iter().map(|clip| clip.id.clone()).collect();
         for id in order {
             if !picked.contains(&id) {
@@ -543,6 +597,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             if let Some(slot) = project.clips.iter_mut().find(|clip| clip.id == id) {
                 *slot = next;
             }
+            capped.extend(crate::sharpness::cap_zoom(project, &id));
             changed.push(id);
         }
         if let Some(short) = runs_out(project, &before) {
@@ -551,7 +606,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
         // A relabel, recolour or role: one colour per person, everywhere.
         let cast = ((touches_people(&patch) || role.is_some()) && !changed.is_empty())
             .then(|| people::one_colour_per_person(project));
-        Ok((changed, cast))
+        Ok((changed, cast, capped))
     })?;
     if changed.is_empty() {
         return Ok(text("no clips matched; nothing changed"));
@@ -577,8 +632,21 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             said.push_str("\nA colour set by hand that isn't the person's role's goes back to it: that's the team's colour code, not a fault. For another colour, give the person another role (person + role).");
         }
     }
+    let zoom = if capped.is_empty() {
+        String::new()
+    } else {
+        let each: Vec<String> = capped
+            .iter()
+            .map(|one| format!("{} at ×{}", one.clip, one.to))
+            .collect();
+        format!(
+            " (zoom capped on {}, what each source's resolution holds)",
+            each.join(", ")
+        )
+    };
+    let silent = silent_note(&call, &after.project, changed.clone()).await;
     Ok(text(format!(
-        "updated {} clip(s): {}{said}",
+        "updated {} clip(s): {}{zoom}{silent}{said}",
         changed.len(),
         changed.join(", ")
     )))
@@ -728,7 +796,7 @@ pub async fn set_keyframes(call: ToolCall) -> Answer {
             .partial_cmp(&b.frame)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    save(&call, |project| {
+    let (_, capped) = save(&call, |project| {
         let clip = project
             .clips
             .iter_mut()
@@ -746,12 +814,11 @@ pub async fn set_keyframes(call: ToolCall) -> Answer {
         } else {
             clip.keyframes.insert(param.clone(), keys);
         }
-        Ok(())
+        Ok(crate::sharpness::cap_zoom(project, &clip_id))
     })?;
     Ok(text(format!(
-        "set {} keyframes on {}",
-        call.string("param").unwrap_or_default(),
-        call.string("clip_id").unwrap_or_default()
+        "set {param} keyframes on {clip_id}{}",
+        capped_note(capped.as_ref())
     )))
 }
 

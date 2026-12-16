@@ -6,9 +6,13 @@
 //! changed nothing it changes still saves (`seen`), up to `PLAN_SAVE_TRIES` saves landing meanwhile.
 //!
 //! The operations here: `add`, `update` (a linked pair moved together), `delete`, `keyframes`, `markers`,
-//! `tidy_tracks`. The graphics and sound operations (`cover_cut_in`, `transition`, `evidence_board`, `film_look`,
-//! `fill_frame`, `blur_bars`, `ease_vignettes`, `red_quote`, `annotate`, `call`, `both_ears`) rest on modules not
-//! ported yet and refuse the plan saying so; V1's hardcoded graphics are refused as retired, as the Bun server does.
+//! `tidy_tracks`, and the picture's own (`checks/framing.rs`, `checks/vignettes.rs`): `fill_frame`, `blur_bars`,
+//! `ease_vignettes`. The graphics and sound operations (`cover_cut_in`, `transition`, `evidence_board`, `film_look`,
+//! `red_quote`, `annotate`, `call`, `both_ears`) rest on modules not ported yet and refuse the plan saying so; V1's
+//! hardcoded graphics are refused as retired, as the Bun server does.
+//!
+//! Every plan is also held to what Edit sets by itself: zooms inside what their source holds, the vignettes it laid
+//! fading in and out, typing sounds exactly as long as their lines type.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -21,7 +25,8 @@ use super::project::{
     every_overlap, free_track, merge_clip, placed_key, play_key, runs_out, separate_overlaps,
     tidy_tracks, touches_people, track_above,
 };
-use super::review::{audit, scoped_audit, with_review};
+use super::review::{scoped_audit, with_review};
+use crate::checks::{framing, sounds, vignettes};
 use crate::mcp::registry::{int_of, Answer, ToolCall};
 use crate::store::UpdateError;
 
@@ -50,14 +55,11 @@ const RETIRED: [&str; 17] = [
 ];
 
 /// Operations the Bun server has that rest on modules this server doesn't yet.
-const NOT_HERE: [&str; 11] = [
+const NOT_HERE: [&str; 8] = [
     "cover_cut_in",
     "transition",
     "evidence_board",
     "film_look",
-    "fill_frame",
-    "blur_bars",
-    "ease_vignettes",
     "red_quote",
     "annotate",
     "call",
@@ -68,6 +70,9 @@ const NOT_HERE: [&str; 11] = [
 pub struct Applied {
     pub results: Vec<Value>,
     pub separated: Vec<String>,
+    pub zoom_capped: Vec<crate::sharpness::ZoomCap>,
+    /// Box blurs now moving with the picture they cover.
+    pub bound: Vec<String>,
 }
 
 /// serde_json's `Value::pointer` (RFC 6901).
@@ -227,7 +232,7 @@ pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>
 }
 
 /// The sound already linked to the picture an audio clip asks to be linked to (edit_plan.ts `soundOf`).
-fn sound_of(project: &Project, fields: &Map<String, Value>) -> Option<String> {
+pub(super) fn sound_of(project: &Project, fields: &Map<String, Value>) -> Option<String> {
     let link = fields.get("link")?.as_str()?;
     let picture = project.clips.iter().find(|clip| {
         matches!(clip.content, ClipContent::Video { .. })
@@ -253,6 +258,24 @@ fn sound_of(project: &Project, fields: &Map<String, Value>) -> Option<String> {
                 && clip.start == start
         })
         .map(|clip| clip.id.clone())
+}
+
+/// An operation's `clips`: the ids it's kept to, `None` for all of them.
+fn clips_of(args: &Map<String, Value>) -> Option<Vec<String>> {
+    let given = args.get("clips")?.as_array()?;
+    Some(
+        given
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// An operation's `start` and `end` frames, either left out for no bound.
+fn span_of(args: &Map<String, Value>) -> (Option<i64>, Option<i64>) {
+    let frame = |key: &str| args.get(key).and_then(int_of);
+    (frame("start"), frame("end"))
 }
 
 fn operation_on(project: &mut Project, args: &Map<String, Value>) -> Result<Value, String> {
@@ -444,6 +467,12 @@ fn operation_on(project: &mut Project, args: &Map<String, Value>) -> Result<Valu
             Ok(json!({ "moved": moved, "removed_tracks": removed }))
         }
         "markers" => super::edit::edit_markers(project, &Value::Object(args.clone())),
+        "fill_frame" => Ok(framing::fill_frame(project, clips_of(args).as_deref(), span_of(args))),
+        "blur_bars" => Ok(framing::blur_bars(project, clips_of(args).as_deref())),
+        "ease_vignettes" => {
+            let (from, to) = span_of(args);
+            Ok(vignettes::ease(project, from, to))
+        }
         "blur_marks" => Err("blur_marks was retired. For recurring source marks use the separate media_masks tool with measured source boxes and times. Keep wanted masks when replacing the list.".to_owned()),
         op if RETIRED.contains(&op) => Err(format!(
             "{op} is retired: V1 hardcoded graphics were removed in favor of V2 coded effects (use make_effect)"
@@ -487,6 +516,15 @@ pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied
         .iter()
         .map(|clip| (clip.id.clone(), play_key(clip)))
         .collect();
+    let looks: HashMap<String, Clip> = project
+        .clips
+        .iter()
+        .filter(|clip| matches!(clip.content, ClipContent::Adjustment { .. }))
+        .map(|clip| (clip.id.clone(), clip.clone()))
+        .collect();
+    // Clips already over their source's resolution come back inside it before the plan's own fitting: a fill placed
+    // from here works with the scale that will really play, not one undone after its x/y were clamped.
+    let mut zoom_capped = crate::sharpness::cap_zooms(project);
     for (index, original) in operations.iter().enumerate() {
         let applied = (|| -> Result<Value, String> {
             let operation = resolve(original.clone(), &refs)?;
@@ -511,7 +549,22 @@ pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied
         crate::people::one_colour_per_person(project);
     }
     let separated = separate_overlaps(project, &placed);
+    // A box blur the plan placed over a card sliding in moves with the card.
+    let blurs: Vec<String> = project
+        .clips
+        .iter()
+        .filter(|clip| {
+            matches!(clip.content, ClipContent::Adjustment { .. })
+                && looks.get(&clip.id) != Some(clip)
+        })
+        .map(|clip| clip.id.clone())
+        .collect();
+    let bound = crate::checks::blurs::bind(project, &blurs);
+    vignettes::ease_changed(project, |clip| looks.get(&clip.id) != Some(clip));
     crate::house_rules::lift_text_over_blurs(project);
+    sounds::fit_typing(project);
+    // No zoom the plan set resolves a source pixel over more frame pixels than it holds (#161).
+    zoom_capped.extend(crate::sharpness::cap_zooms(project));
     let moved = |clip: &Clip| placed.get(&clip.id) != Some(&placed_key(clip));
     tidy_tracks(project, Some(&moved), None);
     if let Err(invalid) = project.validate() {
@@ -527,7 +580,12 @@ pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied
     if let Some(short) = runs_out(project, &played) {
         return Err(format!("final plan is invalid: {short}; nothing saved"));
     }
-    Ok(Applied { results, separated })
+    Ok(Applied {
+        results,
+        separated,
+        zoom_capped,
+        bound,
+    })
 }
 
 /// Each clip's place and contents, to see what a plan changed.
@@ -647,9 +705,7 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
     let mut project = (*current.project).clone();
     let spans = clip_spans(&project);
     let applied = apply_with(&mut project, &operations)?;
-    // No zoom past what its source holds, a soft re-upload's by its real resolution (#161); the files not measured
-    // yet are measured in the background for the next plan and the audit.
-    let zoom_capped = crate::sharpness::cap_zooms(&mut project);
+    // The files whose real resolution isn't measured yet are, in the background, for the next plan and the audit.
     {
         let (app, measured) = (std::sync::Arc::clone(&call.app), (*current.project).clone());
         tokio::spawn(async move { crate::sharpness::ensure(&app, &measured).await });
@@ -673,7 +729,7 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
     }
     let fps = project.fps();
     let scoped = scoped_audit(
-        &audit(&project),
+        &crate::checks::of_copy(&call.app, project.clone()).await?,
         changed_span(&spans, &clip_spans(&project)),
         fps,
     );
@@ -696,14 +752,26 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
         "audit": scoped,
         "smoothing_started": [],
     });
-    if !zoom_capped.is_empty() {
+    if !applied.zoom_capped.is_empty() {
         if let Some(fields) = report.as_object_mut() {
             fields.insert(
                 "zoom_capped".to_owned(),
-                json!(zoom_capped
+                json!(applied
+                    .zoom_capped
                     .iter()
                     .map(crate::sharpness::ZoomCap::said)
                     .collect::<Vec<_>>()),
+            );
+        }
+    }
+    if !applied.bound.is_empty() {
+        if let Some(fields) = report.as_object_mut() {
+            fields.insert(
+                "moving_with_picture".to_owned(),
+                json!(format!(
+                    "{} blur part of a picture that moves, so each now moves with it (parent) and stops at its edges",
+                    applied.bound.join(", ")
+                )),
             );
         }
     }

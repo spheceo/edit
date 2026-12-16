@@ -74,6 +74,7 @@ pub mod in_language;
 pub mod jobs;
 pub mod keychain;
 pub mod kinds;
+pub mod lanes;
 pub mod languages;
 pub mod launcher;
 pub mod ledger;
@@ -140,7 +141,7 @@ pub mod teaching;
 pub mod teaching_read;
 pub mod team_docs;
 pub mod team_feed;
-pub mod team_lanes;
+
 pub mod team_turn;
 pub mod thumbnails;
 pub mod timeline_media;

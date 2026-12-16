@@ -795,9 +795,9 @@ fn relative(url: &reqwest::Url) -> String {
     }
 }
 
-/// A channel's most viewed or newest videos, read at most every six hours (YouTube's quota is a day's).
-pub async fn videos_of(app: &App, link: &str, order: &str) -> ApiResult<Value> {
-    let key = format!("{order} 25 {}", link.trim());
+/// A channel's most viewed or newest videos (`count` of them, 50 at most), read at most every six hours (YouTube's quota is a day's).
+pub async fn videos_of(app: &App, link: &str, order: &str, count: usize) -> ApiResult<Value> {
+    let key = format!("{order} {count} {}", link.trim());
     if let Some((at, found)) = app.channels.kept.lock().videos.get(&key).cloned() {
         if now_ms().saturating_sub(at) < VIDEOS_FRESH_MS {
             return Ok(found);
@@ -809,7 +809,7 @@ pub async fn videos_of(app: &App, link: &str, order: &str) -> ApiResult<Value> {
         .query_pairs_mut()
         .append_pair("url", link.trim())
         .append_pair("order", order)
-        .append_pair("count", "25");
+        .append_pair("count", &count.to_string());
     let found = relay_get(app, &relative(&route), "YouTube's channels").await?;
     app.channels
         .kept

@@ -29,10 +29,10 @@ use super::types::{
 use super::{board, cloud, frames, sources};
 use crate::agent::pictures::{inline_pictures, picture_file};
 use crate::jobs::{self, Job};
+use crate::lanes::{self, Teaching};
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
 use crate::run_lease;
 use crate::team_docs::{now, Failure};
-use crate::team_lanes::{self, Teaching};
 use crate::team_turn::{self, Live, Question, Stop};
 use crate::{diag, App};
 
@@ -114,9 +114,9 @@ pub const UNTAUGHT: &str =
     "This channel's ideas aren't taught yet. Tell the agent in the chat how its ideas should be written.";
 
 /// Why a channel's idea can't repackage now, or None: taught nothing, it waits for the person to say how.
-pub async fn needs_teaching(app: &App, channel: Option<&str>, steer: &str) -> Option<String> {
+pub async fn needs_teaching(app: &Arc<App>, channel: Option<&str>, steer: &str) -> Option<String> {
     let channel = channel.filter(|channel| !channel.is_empty())?;
-    match team_lanes::teaching_of(app, channel, "ideas").await {
+    match lanes::teaching_of(app, channel, "ideas").await {
         Teaching::Unknown => Some(
             "This channel's lessons couldn't be read just now. Try again in a moment.".to_owned(),
         ),
@@ -141,6 +141,8 @@ struct Working {
     mode: String,
     /// A channel's idea: held only to what the channel was taught, none of the house's checks.
     taught: bool,
+    /// The channel whose Ideas lane it's taught from, with the lane's own tools.
+    place: Option<lanes::Place>,
     by: String,
     style: Option<LengthStyle>,
     /// The approved thumbnails Claude may take as the base, by card link: (title, picture).
@@ -165,7 +167,11 @@ struct Tools {
 
 impl scoped::Session for Tools {
     fn tools(&self) -> Vec<Value> {
-        tools()
+        let mut all = tools();
+        if self.working.place.is_some() {
+            all.extend(lanes::tools_for("ideas"));
+        }
+        all
     }
 
     fn call(&self, name: &str, args: Value) -> ToolFuture {
@@ -176,7 +182,13 @@ impl scoped::Session for Tools {
             let Some(app) = app else {
                 return ToolResult::text(Server::Ideas.ended(), true);
             };
-            match call(&app, &working, &name, &args).await {
+            let answered = match &working.place {
+                Some(place) if lanes::TOOL_NAMES.contains(&name.as_str()) => {
+                    lanes::call(&app, place, &name, &args).await
+                }
+                _ => call(&app, &working, &name, &args).await,
+            };
+            match answered {
                 Ok(text) => ToolResult::text(text, false),
                 Err(error) => ToolResult::text(error, true),
             }
@@ -1484,10 +1496,10 @@ fn idea_text(idea: &Idea) -> String {
 }
 
 /// Tool mechanics, followed by the channel's Ideas lane.
-pub async fn system(app: &App, channel: Option<&str>) -> String {
+pub fn system(app: &App, channel: Option<&str>) -> String {
     format!(
         "{SYSTEM}{}",
-        team_lanes::section(app, channel, "ideas", "ideas").await
+        lanes::section(app, channel, "ideas", lanes::Teach::Tools, None)
     )
 }
 
@@ -2299,7 +2311,7 @@ async fn turn(
     cx.step(working_step).await?;
     let taught = is_taught(idea.channel.as_deref());
     if taught {
-        crate::channels::refresh(app).await;
+        lanes::refresh(app).await;
     }
     let attached_text = if attached.is_empty() {
         String::new()
@@ -2322,6 +2334,7 @@ async fn turn(
         id: id.to_owned(),
         mode: what.to_owned(),
         taught,
+        place: lanes::Place::of(idea.channel.as_deref(), "ideas", &hex_token(8)),
         by: cx.by.to_owned(),
         style: prepared.style.clone(),
         bases: prepared.bases.clone(),
@@ -2425,7 +2438,7 @@ async fn turn(
         } else {
             choice.revision.clone()
         },
-        system: system(app, idea.channel.as_deref()).await,
+        system: system(app, idea.channel.as_deref()),
         prompt,
         tools: format!("http://127.0.0.1:{}/mcp/ideas/{token}", app.port()),
         read: Some(prepared.folder.clone()),

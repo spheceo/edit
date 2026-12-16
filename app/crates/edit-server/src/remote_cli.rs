@@ -109,7 +109,7 @@ fn ago(ms: f64) -> String {
 }
 
 /// An ISO time (`2026-12-15T10:04:00.000Z`, UTC) in ms; 0 when it isn't one.
-fn iso_ms(text: &str) -> f64 {
+pub(crate) fn iso_ms(text: &str) -> f64 {
     let number =
         |from: usize, to: usize| text.get(from..to).and_then(|part| part.parse::<i64>().ok());
     let (Some(year), Some(month), Some(day)) = (number(0, 4), number(5, 7), number(8, 10)) else {

@@ -45,8 +45,8 @@ use crate::ideas::types::{
 use crate::ideas::{
     board, by, cloud, frames, may_idea, may_ideas, may_workspace, sources, workspaces_of, youtube,
 };
+use crate::lanes::{self, Teaching};
 use crate::team_docs::{now, Failure};
-use crate::team_lanes::{self, Teaching};
 use crate::{channels, diag, kinds, App};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -757,7 +757,7 @@ async fn page_of(app: &Arc<App>, id: &str) -> ApiResult<(Idea, Value)> {
             .unwrap_or(Value::Null),
     };
     let untaught = match idea.channel.as_deref().filter(|_| taught) {
-        Some(channel) => team_lanes::teaching_of(app, channel, "ideas").await == Teaching::Untaught,
+        Some(channel) => lanes::teaching_of(app, channel, "ideas").await == Teaching::Untaught,
         None => false,
     };
     // The board its card goes to, as the page names it.

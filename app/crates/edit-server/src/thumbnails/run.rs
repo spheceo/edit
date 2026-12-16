@@ -33,6 +33,7 @@ use crate::ideas::frames;
 use crate::ideas::sources::clock;
 use crate::ideas::types::{hex_token, short_id};
 use crate::jobs::{self, Job};
+use crate::lanes;
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
 use crate::run_lease;
 use crate::team_docs::{now, Failure};
@@ -125,6 +126,8 @@ struct Working {
     /// The person's words this turn, kept with each picture made.
     asked: String,
     channel: Option<String>,
+    /// That channel's Thumbnails lane, with the lane's own tools.
+    place: Option<lanes::Place>,
     /// YouTube videos looked up this turn, by id.
     videos: tokio::sync::Mutex<HashMap<String, frames::Video>>,
 }
@@ -138,6 +141,9 @@ impl scoped::Session for Tools {
     fn tools(&self) -> Vec<Value> {
         let mut all = tools();
         all.extend(graphics::tools());
+        if self.working.place.is_some() {
+            all.extend(lanes::tools_for("thumbnails"));
+        }
         all
     }
 
@@ -163,7 +169,12 @@ impl scoped::Session for Tools {
                     Err(error) => Err(error),
                 }
             } else {
-                call(&app, &working, &name, &args).await
+                match &working.place {
+                    Some(place) if lanes::TOOL_NAMES.contains(&name.as_str()) => {
+                        lanes::call(&app, place, &name, &args).await
+                    }
+                    _ => call(&app, &working, &name, &args).await,
+                }
             };
             match answered {
                 Ok(text) => ToolResult::text(text, false),
@@ -2940,7 +2951,7 @@ async fn turn(
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     let channel = thumb.channel.clone().filter(|one| !one.is_empty());
     if channel.is_some() {
-        crate::channels::refresh(app).await;
+        lanes::refresh(app).await;
     }
     let working = Arc::new(Working {
         id: id.to_owned(),
@@ -2951,13 +2962,14 @@ async fn turn(
         made: AtomicUsize::new(0),
         asked: asked.to_owned(),
         channel: channel.clone(),
+        place: lanes::Place::of(channel.as_deref(), "thumbnails", &hex_token(8)),
         videos: tokio::sync::Mutex::new(HashMap::new()),
     });
     let token = hex_token(16);
     let ask = prompt(app, &working, &thumb, asked, given, carried).await;
     let question = Question {
         model: crate::agent::models::OPUS.id.to_owned(),
-        system: system(app, channel.as_deref()).await,
+        system: system(app, channel.as_deref()),
         prompt: ask,
         tools: format!("http://127.0.0.1:{}/mcp/thumbnails/{token}", app.port()),
         read: Some(folder.to_path_buf()),
@@ -2999,10 +3011,10 @@ async fn turn(
 }
 
 /// How a thumbnail turn works and what its tools do; how a channel's thumbnails look is its Thumbnails lane alone.
-pub async fn system(app: &App, channel: Option<&str>) -> String {
+pub fn system(app: &App, channel: Option<&str>) -> String {
     format!(
         "{SYSTEM}{}",
-        crate::team_lanes::section(app, channel, "thumbnails", "tools").await
+        lanes::section(app, channel, "thumbnails", lanes::Teach::Tools, None)
     )
 }
 

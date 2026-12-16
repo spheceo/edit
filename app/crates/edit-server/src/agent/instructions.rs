@@ -44,7 +44,7 @@ fn joined(names: &[String]) -> String {
 }
 
 /// How a channel is named to its agent.
-fn channel_name(channel: &Value) -> String {
+pub(crate) fn channel_name(channel: &Value) -> String {
     let title = text(channel, "title");
     if channel.get("masked").and_then(Value::as_bool) == Some(true) {
         return format!("{title}, on YouTube");

@@ -269,7 +269,7 @@ async fn videos(
     } else {
         "top"
     };
-    Ok(ok(channels::videos_of(&app, youtube, order).await?))
+    Ok(ok(channels::videos_of(&app, youtube, order, 25).await?))
 }
 
 async fn move_project(

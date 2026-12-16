@@ -36,6 +36,7 @@ pub mod speech;
 pub mod storage;
 pub mod store;
 pub mod streamed;
+pub mod styles;
 pub mod trello;
 pub mod versions;
 pub mod window;

@@ -214,6 +214,10 @@ fn run(
     icon: &'static str,
 ) -> ! {
     let url: Url = url.parse().unwrap_or_else(|_| fail("bad URL"));
+    // Never two Edits in the Dock: the one before (just quit, or replaced) has to be out of it first (single.rs).
+    if let Some(held) = &held {
+        held.out_of_the_dock();
+    }
     #[cfg(target_os = "macos")]
     events::guard();
     let closing = Arc::new(AtomicBool::new(false));
@@ -377,6 +381,8 @@ fn run(
                     ask_stop(port);
                 }
             }
+            // Last, as close to the end as it gets: the next window waits for this one's tile to fade from then.
+            single::leaving();
         }
         _ => {}
     });

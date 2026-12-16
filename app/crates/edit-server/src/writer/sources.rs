@@ -210,14 +210,19 @@ pub async fn fetch_with_ytdlp(
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    if dest.is_file() && std::fs::metadata(dest).is_ok_and(|meta| meta.len() > 0) {
+    if tokio::fs::metadata(dest)
+        .await
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
         return Ok(());
     }
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| error.to_string())?;
     }
     let partial = dest.with_extension("downloading.mp4");
-    let _ = std::fs::remove_file(&partial);
+    let _ = tokio::fs::remove_file(&partial).await;
     let mut argv = vec![binary(app)?.to_string_lossy().into_owned()];
     argv.extend(base_args());
     argv.extend([
@@ -234,13 +239,18 @@ pub async fn fetch_with_ytdlp(
     let mut command =
         crate::process::Group::command(&argv).map_err(|error| format!("yt-dlp: {error}"))?;
     let log = partial.with_extension("log");
-    let file = std::fs::File::create(&log).map_err(|error| error.to_string())?;
+    let file = tokio::fs::File::create(&log)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_std()
+        .await;
     let errors = file.try_clone().map_err(|error| error.to_string())?;
     command.stdout(file).stderr(errors);
     let mut child =
         crate::process::Group::spawn(command).map_err(|error| format!("yt-dlp: {error}"))?;
     let began = std::time::Instant::now();
     let mut shown = 0;
+    // Looked at every 250 ms until yt-dlp exits, `stop` is set, or three hours pass.
     let ended = loop {
         if stop
             .as_ref()
@@ -257,7 +267,7 @@ pub async fn fetch_with_ytdlp(
             }
             Ok(None) => {
                 if let Some(report) = &on_percent {
-                    let said = std::fs::read_to_string(&log).unwrap_or_default();
+                    let said = tokio::fs::read_to_string(&log).await.unwrap_or_default();
                     let percent = said
                         .lines()
                         .rev()
@@ -276,12 +286,12 @@ pub async fn fetch_with_ytdlp(
             Err(error) => break Err(format!("yt-dlp: {error}")),
         }
     };
-    let said = std::fs::read_to_string(&log).unwrap_or_default();
-    let _ = std::fs::remove_file(&log);
+    let said = tokio::fs::read_to_string(&log).await.unwrap_or_default();
+    let _ = tokio::fs::remove_file(&log).await;
     let landed = match ended {
-        Ok(status) if status.success() && partial.is_file() => {
-            std::fs::rename(&partial, dest).map_err(|error| error.to_string())
-        }
+        Ok(status) if status.success() && partial.is_file() => tokio::fs::rename(&partial, dest)
+            .await
+            .map_err(|error| error.to_string()),
         Ok(_) => Err(crate::process::last_line(
             &said,
             "yt-dlp couldn't download the video",
@@ -289,7 +299,7 @@ pub async fn fetch_with_ytdlp(
         Err(error) => Err(error),
     };
     if landed.is_err() {
-        let _ = std::fs::remove_file(&partial);
+        let _ = tokio::fs::remove_file(&partial).await;
     }
     landed
 }

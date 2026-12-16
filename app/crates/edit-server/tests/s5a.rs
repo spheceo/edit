@@ -1551,6 +1551,15 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
     assert_eq!(called(&world, "edit:clearRestore"), 0);
     assert_eq!(project_of(&client, &id).unwrap().media(&m3.id), Some(&m3));
 
+    // Another Mac's proxy of the copy that will stand in is up already: it's used, never sent over.
+    let like_hex = hex_of(&std::fs::read(&like).unwrap());
+    let theirs = format!("edit/proxies/sha256/{like_hex}.mp4");
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(theirs.clone(), b"another Mac's proxy".to_vec());
+
     // With a link to the same footage: every source comes back and the mark goes.
     let started = client
         .post(
@@ -1565,9 +1574,12 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
     .await;
     let job = archive::back_job(&app, &id).unwrap();
     assert_eq!(job["state"], "done", "{job}");
+    let now = project_of(&client, &id).unwrap();
     {
         let world = world.lock().unwrap();
-        // The Drive file and the excerpt cut from it again: byte for byte, at their own keys, proxies made again.
+        // The Drive file and the excerpt cut from it again: byte for byte, at their own keys. Their proxies are made
+        // again at keys of their own beside the old (never at the old: Macs keep its blocks by the key), and the
+        // registry and the media point at them.
         for (one, path) in [(&m1, &whole), (&m2, &excerpt.path)] {
             let cloud = one.cloud.as_ref().unwrap();
             assert_eq!(
@@ -1576,22 +1588,34 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
                 "{}",
                 one.name
             );
-            assert!(world.objects.contains_key(cloud.proxy.as_deref().unwrap()));
+            let old = cloud.proxy.as_deref().unwrap();
+            assert!(!world.objects.contains_key(old), "{old}");
+            let back = now.media(&one.id).unwrap();
+            let new = back.cloud.as_ref().unwrap().proxy.clone().unwrap();
+            assert!(cloud_media::is_proxy_again(old, &new), "{new}");
+            assert!(world.objects.contains_key(&new), "{new}");
+            assert_eq!(back.path, cloud_media::playback_path(&new, port));
+            assert_eq!(back.cloud.as_ref().unwrap().original, cloud.original);
             let record = &world.media[&cloud.source];
             assert_eq!(record["originalReady"], true, "{record}");
             assert_eq!(record["proxyReady"], true, "{record}");
+            assert_eq!(record["proxyKey"], new.as_str(), "{record}");
         }
+        assert_eq!(
+            world.objects.get(&theirs),
+            Some(&b"another Mac's proxy".to_vec())
+        );
         // The disk's file never went up again under its own keys.
         assert!(!world
             .objects
             .contains_key(&m3.cloud.as_ref().unwrap().original));
         assert!(world.projects[&id].footage_cleared.is_null());
     }
-    // The disk's file stands in as a new copy: the media points at it, says where it came from, and the job says so.
-    let now = project_of(&client, &id).unwrap();
+    // The disk's file stands in as a new copy: the media points at it (and the proxy already up), says where it came
+    // from, and the job says so.
     let m3_now = now.media(&m3.id).unwrap();
-    let like_hex = hex_of(&std::fs::read(&like).unwrap());
     let cloud = m3_now.cloud.clone().unwrap();
+    assert_eq!(cloud.proxy.as_deref(), Some(theirs.as_str()));
     assert_eq!(cloud.source, format!("sha256:{like_hex}"));
     assert_eq!(m3_now.origin.as_deref(), Some("drive:LIKEfile00000001"));
     assert_eq!(
@@ -1610,9 +1634,6 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
         .unwrap()
         .clone();
     assert!(row["note"].as_str().unwrap().contains("new copy"), "{row}");
-    // The two others are as they were.
-    assert_eq!(now.media(&m1.id), Some(&m1));
-    assert_eq!(now.media(&m2.id), Some(&m2));
     assert!(s1 != s2);
 }
 
@@ -1626,18 +1647,34 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
     let home = Home::new();
     let client = open(&home, &base, false);
     let app = Arc::clone(&client.app);
+    refetch::attach(&app);
     let port = app.port();
     let id = client.new_project("Live").await;
     app.cloud_projects.adopt(&id);
     assert!(cloud_media::cloud_project(&app, &id));
+    assert!(app.cloud_projects.holds_here(&id));
     let made = tempfile::tempdir().unwrap();
-    let lost = video(made.path(), "lost.mp4", 3, 23);
-    let never = video(made.path(), "never.mp4", 3, 26);
-    let late = video(made.path(), "late.mp4", 3, 29);
-    let disk = video(made.path(), "disk.mp4", 3, 31);
+    let file = |name: &str, crf: u32| video(made.path(), name, 3, crf);
+    let (lost, never, late, disk) = (
+        file("lost.mp4", 23),
+        file("never.mp4", 26),
+        file("late.mp4", 29),
+        file("disk.mp4", 31),
+    );
+    let (kept, tube, elsewhere, swept) = (
+        file("kept.mp4", 33),
+        file("tube.mp4", 35),
+        file("elsewhere.mp4", 37),
+        file("swept.mp4", 39),
+    );
     {
         let mut world = world.lock().unwrap();
-        for (file, path) in [("LOSTfile00000001", &lost), ("NEVERfile0000001", &never)] {
+        for (file, path) in [
+            ("LOSTfile00000001", &lost),
+            ("NEVERfile0000001", &never),
+            ("ELSEfile00000001", &elsewhere),
+            ("SWEPTfile0000001", &swept),
+        ] {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             world
                 .drive
@@ -1645,39 +1682,46 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
         }
     }
     // m1 was up (marked ready) and the cloud lost it; m2's upload never landed, hours ago; m3's is under way; m4 came
-    // from someone's disk and the cloud lost it.
-    let (m1, s1) = cleared_media(
-        &world,
-        port,
-        "m1",
-        &lost,
-        Some("drive:LOSTfile00000001".into()),
-    );
-    let (m2, s2) = cleared_media(
-        &world,
-        port,
-        "m2",
-        &never,
-        Some("drive:NEVERfile0000001".into()),
-    );
-    let (m3, s3) = cleared_media(
-        &world,
-        port,
-        "m3",
-        &late,
-        Some("drive:LATEfile00000001".into()),
-    );
+    // from someone's disk and the cloud lost it; m5 from someone's disk too, only its proxy lost; m6 from YouTube, lost;
+    // m7 lost while another Mac edits the project; m8 lost as the sweep cleared the project.
+    let drive = |id: &str| Some(format!("drive:{id}"));
+    let (m1, s1) = cleared_media(&world, port, "m1", &lost, drive("LOSTfile00000001"));
+    let (m2, s2) = cleared_media(&world, port, "m2", &never, drive("NEVERfile0000001"));
+    let (m3, s3) = cleared_media(&world, port, "m3", &late, drive("LATEfile00000001"));
     let (m4, s4) = cleared_media(&world, port, "m4", &disk, None);
+    let (m5, s5) = cleared_media(&world, port, "m5", &kept, None);
+    let (m6, s6) = cleared_media(
+        &world,
+        port,
+        "m6",
+        &tube,
+        Some("youtube:dQw4w9WgXcQ".into()),
+    );
+    let (m7, s7) = cleared_media(&world, port, "m7", &elsewhere, drive("ELSEfile00000001"));
+    let (m8, s8) = cleared_media(&world, port, "m8", &swept, drive("SWEPTfile0000001"));
     {
         let mut world = world.lock().unwrap();
-        for source in [&s1, &s4] {
+        for source in [&s1, &s4, &s5, &s6, &s7, &s8] {
             let record = world.media.get_mut(source).unwrap();
             record["originalReady"] = json!(true);
             record["proxyReady"] = json!(true);
         }
         world.media.get_mut(&s2).unwrap()["updatedAt"] = json!(now_ms() - 7 * 3_600_000);
+        world.objects.insert(
+            m5.cloud.as_ref().unwrap().original.clone(),
+            std::fs::read(&kept).unwrap(),
+        );
     }
-    let all = vec![m1.clone(), m2.clone(), m3.clone(), m4.clone()];
+    let all = vec![
+        m1.clone(),
+        m2.clone(),
+        m3.clone(),
+        m4.clone(),
+        m5.clone(),
+        m6.clone(),
+        m7.clone(),
+        m8.clone(),
+    ];
     change(&client, &id, move |project| project.media.extend(all)).await;
     let heals = |app: &Arc<edit_server::App>| -> Vec<edit_server::jobs::Job> {
         app.jobs
@@ -1686,31 +1730,49 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
             .filter(|job| job.kind == refetch::HEAL)
             .collect()
     };
-
-    // Playing m1 finds R2 hasn't it: it's fetched back from Drive, at its own keys, and plays.
     let preview = |key: &str| {
         format!(
             "/api/cloud/preview?key={}",
             cloud_media::encode_component(key)
         )
     };
-    let proxy = m1.cloud.as_ref().unwrap().proxy.clone().unwrap();
-    let first = ranged(&client, &preview(&proxy), "bytes=0-99").await;
+    let proxy_of = |one: &Media| one.cloud.as_ref().unwrap().proxy.clone().unwrap();
+    let original_of = |one: &Media| one.cloud.as_ref().unwrap().original.clone();
+    let now_of = |one: &Media| {
+        project_of(&client, &id)
+            .unwrap()
+            .media(&one.id)
+            .cloned()
+            .unwrap()
+    };
+
+    // Playing m1 finds R2 hasn't it: it's fetched back from Drive, its original at its own key, its proxy made again
+    // at a key of its own (the old one is never written: Macs keep its blocks by the key), the media pointed at it.
+    let first = ranged(&client, &preview(&proxy_of(&m1)), "bytes=0-99").await;
     assert_eq!(first.status, StatusCode::NOT_FOUND);
     until("m1 back in the cloud", || {
-        let world = world.lock().unwrap();
         world
+            .lock()
+            .unwrap()
             .objects
-            .contains_key(&m1.cloud.as_ref().unwrap().original)
-            && world.objects.contains_key(&proxy)
+            .contains_key(&original_of(&m1))
     })
     .await;
     until("its fetch ended", || heals(&app).is_empty()).await;
-    assert_eq!(
-        world.lock().unwrap().objects[&m1.cloud.as_ref().unwrap().original],
-        std::fs::read(&lost).unwrap()
-    );
-    let again = ranged(&client, &preview(&proxy), "bytes=0-99").await;
+    let m1_now = now_of(&m1);
+    let new = proxy_of(&m1_now);
+    assert!(cloud_media::is_proxy_again(&proxy_of(&m1), &new), "{new}");
+    assert_eq!(m1_now.path, cloud_media::playback_path(&new, port));
+    {
+        let world = world.lock().unwrap();
+        assert_eq!(
+            world.objects[&original_of(&m1)],
+            std::fs::read(&lost).unwrap()
+        );
+        assert!(!world.objects.contains_key(&proxy_of(&m1)));
+        assert_eq!(world.media[&s1]["proxyKey"], new.as_str());
+    }
+    let again = ranged(&client, &preview(&new), "bytes=0-99").await;
     assert_eq!(
         again.status,
         StatusCode::PARTIAL_CONTENT,
@@ -1718,12 +1780,43 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
         again.text()
     );
 
-    // m4's loss is noted but nothing can fetch it: no job is started for it.
-    let proxy4 = m4.cloud.as_ref().unwrap().proxy.clone().unwrap();
-    let gone = ranged(&client, &preview(&proxy4), "bytes=0-99").await;
+    // m5's original is still in R2, only its proxy is gone: read from R2 (it came from a disk: nothing else has it).
+    let gone5 = ranged(&client, &preview(&proxy_of(&m5)), "bytes=0-99").await;
+    assert_eq!(gone5.status, StatusCode::NOT_FOUND);
+    until("m5's proxy made again", || {
+        proxy_of(&now_of(&m5)) != proxy_of(&m5)
+    })
+    .await;
+    until("its fetch ended", || heals(&app).is_empty()).await;
+    assert!(world
+        .lock()
+        .unwrap()
+        .objects
+        .contains_key(&proxy_of(&now_of(&m5))));
+
+    // m4 (nothing has it), m6 (YouTube never comes back the same) and m7 (another Mac edits the project): their losses
+    // are noted, and no job starts.
+    for one in [&m4, &m6] {
+        let gone = ranged(&client, &preview(&proxy_of(one)), "bytes=0-99").await;
+        assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    }
+    app.cloud_projects.with(&id, |entry| {
+        entry.lock = edit_server::cloud_projects::Lock::Elsewhere("Studio Mac".into());
+    });
+    assert!(!app.cloud_projects.holds_here(&id));
+    let gone = ranged(&client, &preview(&proxy_of(&m7)), "bytes=0-99").await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    refetch::look(&app, &id).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(heals(&app).is_empty(), "{:?}", heals(&app));
+    assert!(!world
+        .lock()
+        .unwrap()
+        .objects
+        .contains_key(&original_of(&m7)));
+    app.cloud_projects.with(&id, |entry| {
+        entry.lock = edit_server::cloud_projects::Lock::Provisional
+    });
 
     // Opening the project looks over the registry: m2's upload that never landed is fetched back, m3's isn't touched.
     refetch::look(&app, &id).await;
@@ -1735,20 +1828,162 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
     {
         let world = world.lock().unwrap();
         assert_eq!(
-            world.objects.get(&m2.cloud.as_ref().unwrap().original),
+            world.objects.get(&original_of(&m2)),
             Some(&std::fs::read(&never).unwrap())
         );
         assert_eq!(world.media[&s2]["originalReady"], true);
         assert_eq!(world.media[&s3]["originalReady"], false);
+        assert!(!world.objects.contains_key(&original_of(&m3)));
+    }
+
+    // A fetch waiting to be tried again isn't started over, and a person's cancel of it holds.
+    let key = refetch::heal_key(&id, &s7);
+    app.jobs.begin(
+        refetch::HEAL,
+        &id,
+        serde_json::Map::new(),
+        key.rsplit(':').next().unwrap(),
+        Some("fetching again"),
+    );
+    app.jobs.wait(
+        &key,
+        &edit_server::failure::Failure::new("network is unreachable"),
+        None,
+    );
+    let waiting = app.jobs.get(&key).unwrap();
+    assert!(
+        waiting.live() && waiting.state != edit_server::jobs::State::Running,
+        "{waiting:?}"
+    );
+    refetch::heal(&app, &id, &m7.id, &s7);
+    assert_eq!(app.jobs.get(&key), Some(waiting));
+    let cancelled = client
+        .post("/api/host/jobs/cancel", json!({ "key": key }))
+        .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text());
+    assert!(app.jobs.get(&key).is_none());
+    refetch::heal(&app, &id, &m7.id, &s7);
+    assert!(app.jobs.get(&key).is_none());
+    assert!(
+        std::fs::read_to_string(home.path().join("cloud").join("heal-stopped.json"))
+            .unwrap()
+            .contains(&key)
+    );
+
+    // The sweep cleared the project (this Mac hasn't heard yet): asked afresh as it starts, nothing is fetched or
+    // marked ready.
+    world.lock().unwrap().projects.insert(
+        id.clone(),
+        Row {
+            rev: 1,
+            name: "Live".into(),
+            footage_cleared: json!({ "at": 1, "media": [] }),
+            ..Row::default()
+        },
+    );
+    let gone = ranged(&client, &preview(&proxy_of(&m8)), "bytes=0-99").await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    until("a fetch started and stopped", || {
+        archive::cleared_of(&app, &id).is_some() && heals(&app).is_empty()
+    })
+    .await;
+    {
+        let world = world.lock().unwrap();
+        assert!(!world.objects.contains_key(&original_of(&m8)));
         assert!(!world
             .objects
-            .contains_key(&m3.cloud.as_ref().unwrap().original));
+            .keys()
+            .any(|key| key.starts_with(&proxy_of(&m8).replace(".mp4", ""))));
     }
-    // Nothing in the project changed.
-    let now = project_of(&client, &id).unwrap();
-    for one in [&m1, &m2, &m3, &m4] {
-        assert_eq!(now.media(&one.id), Some(one));
+    // What nothing could fetch is as it was.
+    for one in [&m3, &m4, &m6, &m7, &m8] {
+        assert_eq!(now_of(one), *one);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_mac_editing_a_project_fetches_its_footage_back() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let (home_a, home_b) = (Home::new(), Home::new());
+    let a = open(&home_a, &base, true);
+    let b = open(&home_b, &base, true);
+    let holder_a = a.app.cloud_projects.holder().to_owned();
+    let port = a.app.port();
+    let made = tempfile::tempdir().unwrap();
+    let shot = video(made.path(), "shot.mp4", 3, 23);
+    world.lock().unwrap().drive.insert(
+        "SHOTfile00000001".into(),
+        ("shot.mp4".into(), std::fs::read(&shot).unwrap()),
+    );
+    let (m1, s1) = cleared_media(
+        &world,
+        port,
+        "m1",
+        &shot,
+        Some("drive:SHOTfile00000001".into()),
+    );
+    let original = m1.cloud.as_ref().unwrap().original.clone();
+
+    // A makes and edits the project; B opens it to look.
+    let id = a.new_project("Two Macs").await;
+    let _page_a = view(&a, &id, "page-a");
+    change(&a, &id, move |project| project.media.push(m1)).await;
+    until("A holds the lock", || {
+        world
+            .lock()
+            .unwrap()
+            .locks
+            .get(&id)
+            .is_some_and(|lock| lock.holder == holder_a)
+    })
+    .await;
+    until("A's push", || {
+        world
+            .lock()
+            .unwrap()
+            .projects
+            .get(&id)
+            .is_some_and(|row| row.rev >= 1)
+    })
+    .await;
+    let opened = b
+        .post(
+            &format!("/api/projects/{id}/cloud/open"),
+            json!({ "client": "page-b" }),
+        )
+        .await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.text());
+    let _page_b = view(&b, &id, "page-b");
+    until("B has the project", || {
+        project_of(&b, &id).is_some_and(|project| project.media("m1").is_some())
+    })
+    .await;
+    assert!(!b.app.cloud_projects.holds_here(&id));
+
+    // B fetches nothing by itself, and an archive's restore it hears waits for A.
+    refetch::look(&b.app, &id).await;
+    let refused = cloud_media::restore_here(&b.app, &id).await.unwrap_err();
+    assert!(
+        refused.contains("another Mac brings its footage back"),
+        "{refused}"
+    );
+    assert!(b.app.jobs.list_kind(refetch::HEAL).is_empty());
+    assert!(!world.lock().unwrap().objects.contains_key(&original));
+
+    // A brings it back; then B's restore finds it there.
+    assert_eq!(cloud_media::restore_here(&a.app, &id).await, Ok(Vec::new()));
+    assert_eq!(
+        world.lock().unwrap().objects.get(&original),
+        Some(&std::fs::read(&shot).unwrap())
+    );
+    assert_eq!(world.lock().unwrap().media[&s1]["proxyReady"], true);
+    assert_eq!(cloud_media::restore_here(&b.app, &id).await, Ok(Vec::new()));
+    cloud_projects::shutdown(&a.app).await;
+    cloud_projects::shutdown(&b.app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1759,17 +1994,23 @@ async fn a_drive_cases_recordings_come_back_from_drive() {
     let client = open(&home, &base, false);
     let app = Arc::clone(&client.app);
     let (first, second) = (noise(300_000, 4), noise(200_000, 5));
+    let (third, fourth) = (noise(100_000, 6), noise(50_000, 7));
     {
         let mut world = world.lock().unwrap();
-        world
-            .drive
-            .insert("RECfile000000001".into(), ("a.mp4".into(), first.clone()));
-        world
-            .drive
-            .insert("RECfile000000002".into(), ("b.mp4".into(), second.clone()));
+        for (file, name, bytes) in [
+            ("RECfile000000001", "a.mp4", &first),
+            ("RECfile000000002", "b.mp4", &second),
+            ("RECfile000000003", "c.mp4", &third),
+            ("RECfile000000004", "d.mp4", &fourth),
+        ] {
+            world
+                .drive
+                .insert(file.into(), (name.into(), bytes.clone()));
+        }
     }
-    // A Drive case of two recordings, their files gone from this Mac and from the cloud; the second changed on Drive
-    // since (another size than its import listed).
+    // A Drive case of four recordings, their files gone from this Mac and from the cloud: the second changed on Drive
+    // since (another size than its import listed); the third and fourth were listed with no size, the third's hash
+    // known from Edit's originals, nothing known of the fourth.
     let data = edit_server::writer::data_of(&app);
     let id = "0123abcd-0000-4000-8000-00000000d5ab";
     let dir = data.join("scripts").join(id);
@@ -1791,6 +2032,8 @@ async fn a_drive_cases_recordings_come_back_from_drive() {
             "recordings": [
                 { "id": "RECfile000000001", "name": "a.mp4", "size": first.len() },
                 { "id": "RECfile000000002", "name": "b.mp4", "size": 999 },
+                { "id": "RECfile000000003", "name": "c.mp4" },
+                { "id": "RECfile000000004", "name": "d.mp4" },
             ],
             "skipped": [],
         }))
@@ -1801,6 +2044,8 @@ async fn a_drive_cases_recordings_come_back_from_drive() {
         dir.join("edit-shared.json"),
         serde_json::to_vec(&json!([
             { "file": "drive/01.mp4", "key": "edit/originals/sha256/0000/b.mp4" },
+            { "file": "drive/02.mp4", "key": format!("edit/originals/sha256/{}/c.mp4", hex_of(&third)) },
+            { "file": "drive/03.mp4", "key": "edit/originals/drive/RECfile000000004/d.mp4" },
         ]))
         .unwrap(),
     )
@@ -1810,12 +2055,23 @@ async fn a_drive_cases_recordings_come_back_from_drive() {
     let missing = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
         .await
         .unwrap();
-    // The first is back, byte for byte; the second isn't put in its place.
+    // The first is back, byte for byte, and the third by its hash; the second isn't put in its place, and the fourth
+    // isn't even downloaded.
     assert_eq!(std::fs::read(&recording).unwrap(), first);
-    assert_eq!(missing, vec!["drive/01.mp4".to_owned()]);
+    assert_eq!(
+        std::fs::read(dir.join("drive").join("02.mp4")).unwrap(),
+        third
+    );
+    assert_eq!(
+        missing,
+        vec!["drive/01.mp4".to_owned(), "drive/03.mp4".to_owned()]
+    );
+    let again = dir.join("drive").join(".again");
+    for name in ["00.mp4", "01.mp4", "02.mp4", "03.mp4", "03.mp4.partial"] {
+        assert!(!again.join(name).exists(), "{name}");
+    }
     assert!(!dir.join("drive").join("01.mp4").exists());
-    assert!(!dir.join("drive").join(".again").join("01.mp4").exists());
-    assert!(!dir.join("drive").join(".again").join("00.mp4").exists());
+    assert!(!dir.join("drive").join("03.mp4").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

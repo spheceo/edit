@@ -1717,6 +1717,7 @@ async fn fetch_item(
             file,
             &format!("{:02}.{}", item.index, item.ext),
             &key_of(id),
+            None,
         )
         .await?
     } else {

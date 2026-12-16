@@ -426,7 +426,7 @@ async fn fetch(
     }
     let _ = id;
     let name = crate::drive_import::name_of(app, file).await?;
-    crate::drive_import::download(app, &drive_dir(app).join(file), file, &name, key).await
+    crate::drive_import::download(app, &drive_dir(app).join(file), file, &name, key, None).await
 }
 
 /// A shared original from Edit's cloud (R2, presigned through the relay), kept at `dir/name`.

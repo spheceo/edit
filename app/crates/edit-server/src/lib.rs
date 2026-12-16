@@ -401,6 +401,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     accounts::attach(&app);
     exports::attach(&app);
     playback::attach(&app);
+    refetch::attach(&app);
     tokio::spawn({
         let app = Arc::clone(&app);
         async move {

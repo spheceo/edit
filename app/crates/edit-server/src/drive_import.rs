@@ -250,6 +250,7 @@ pub(crate) async fn download(
     id: &str,
     name: &str,
     key: &str,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<PathBuf, String> {
     let dest = dir.join(safe(name));
     if dest.is_file() {
@@ -298,6 +299,10 @@ pub(crate) async fn download(
     let mut pieces = answer.bytes_stream();
     let mut last_beat = std::time::Instant::now();
     while let Some(piece) = pieces.next().await {
+        // Told to stop: what it kept carries on next time.
+        if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("stopped".to_owned());
+        }
         let piece = piece
             .map_err(|error| format!("Download stopped: {}", crate::service::words(&error)))?;
         file.write_all(&piece)
@@ -389,7 +394,7 @@ async fn import_now(
     let mut paths = Vec::new();
     let mut fetched = Vec::new();
     for one in &files {
-        let path = download(app, &root.join(&one.id), &one.id, &one.name, key).await?;
+        let path = download(app, &root.join(&one.id), &one.id, &one.name, key, None).await?;
         paths.push(path.to_string_lossy().into_owned());
         fetched.push((
             path.to_string_lossy().into_owned(),

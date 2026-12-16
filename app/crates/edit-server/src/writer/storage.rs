@@ -5,7 +5,8 @@
 //! in Edit's originals (`edit-shared.json`). The preview then plays from the cloud (cloud.rs `stream`); work that
 //! needs a file brings it back first (`bring_back`), from the cloud, else from where it came from: its YouTube link, or
 //! for a Drive case's recording (`drive/NN.ext`) the Drive file its import listed (`drive/manifest.json`), taken only
-//! at the size listed then. What only this Mac has stays.
+//! when it's the file the script was made from (the size listed then or the sync kept, or the hash Edit's originals
+//! name; with none of them it isn't fetched), stopped with the job. What only this Mac has stays.
 //!
 //! The rounds run a couple of minutes after Edit starts, then every ten. Folders in the scripts' root with no
 //! script.json aren't scripts: one is cleared once nothing can need it (untouched a day, not a script the cloud has,
@@ -13,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -208,10 +210,25 @@ async fn from_cloud(app: &Arc<App>, data: &Path, id: &str, dir: &Path, name: &st
     }
 }
 
+/// What a Drive case's recording must be to be the one the script was made from: its size as Drive listed it at import,
+/// else as the script's sync last kept it, or its hash as Edit's originals name it.
+enum Known {
+    Size(u64),
+    Hash(String),
+}
+
 /// A Drive case's recording `name` (`drive/NN.ext`, NN its place in the import's `drive/manifest.json`) downloaded
-/// again from Drive. `None`: it isn't one. It's downloaded beside (`drive/.again/`) and put in place only at the size
-/// Drive listed at import, when it listed one: a file changed since isn't the one the script's words were timed on.
-async fn from_drive(app: &Arc<App>, dir: &Path, name: &str) -> Option<Result<(), String>> {
+/// again from Drive. `None`: it isn't one. It's downloaded beside (`drive/.again/`) and put in place only when it's
+/// the file the script was made from (`Known`); with nothing to tell it by, it isn't downloaded at all: a file changed
+/// since isn't the one the script's words were timed on. `stop` (the job's) ends the download at its next piece.
+async fn from_drive(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    dir: &Path,
+    name: &str,
+    stop: Option<Arc<AtomicBool>>,
+) -> Option<Result<(), String>> {
     let file = name.strip_prefix("drive/")?;
     let (stem, _) = file.rsplit_once('.')?;
     let index: usize = stem.parse().ok()?;
@@ -224,22 +241,64 @@ async fn from_drive(app: &Arc<App>, dir: &Path, name: &str) -> Option<Result<(),
     if drive_id.is_empty() {
         return None;
     }
-    let size = one.get("size").and_then(Value::as_u64);
+    let hashed = {
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || shared(&dir))
+            .await
+            .unwrap_or_default()
+            .get(name)
+            .and_then(|key| crate::cloud_media::hash_folder_of_key(key))
+    };
+    let known = one
+        .get("size")
+        .and_then(Value::as_u64)
+        .filter(|size| *size > 0)
+        .or_else(|| {
+            app.writer
+                .sync
+                .file_key(data, id, name)
+                .map(|kept| kept.size)
+                .filter(|size| *size > 0)
+        })
+        .map(Known::Size)
+        .or(hashed.map(Known::Hash));
+    let Some(known) = known else {
+        return Some(Err(
+            "Edit kept neither its size nor its hash, so Drive's file can't be told from another and isn't fetched"
+                .to_owned(),
+        ));
+    };
     let beside = dir.join("drive").join(".again");
     let fetched = async {
-        let got = crate::drive_import::download(app, &beside, &drive_id, file, "").await?;
-        let got_size = tokio::fs::metadata(&got)
-            .await
-            .map_err(|error| error.to_string())?
-            .len();
-        if let Some(size) = size.filter(|size| *size != got_size) {
+        let got = crate::drive_import::download(app, &beside, &drive_id, file, "", stop.as_deref())
+            .await?;
+        let differs = match &known {
+            Known::Size(size) => {
+                let got_size = tokio::fs::metadata(&got)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .len();
+                (got_size != *size).then(|| {
+                    format!("Drive's file is {got_size} bytes now, not the {size} it was when the script was made")
+                })
+            }
+            Known::Hash(hex) => {
+                let (worker, path) = (Arc::clone(app), got.clone());
+                let got_hex = tokio::task::spawn_blocking(move || {
+                    crate::cloud_media::sha256_file(&worker, &path)
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+                (got_hex != *hex)
+                    .then(|| "Drive's file isn't the one the script was made from now".to_owned())
+            }
+        };
+        if let Some(why) = differs {
             let _ = tokio::fs::remove_file(&got).await;
-            return Err(format!(
-                "Drive's file is {got_size} bytes now, not the {size} it was when the script was made"
-            ));
+            return Err(why);
         }
         let place = dir.join(name);
-        if place.is_file() {
+        if tokio::fs::try_exists(&place).await.unwrap_or(false) {
             let _ = tokio::fs::remove_file(&got).await;
             return Ok(());
         }
@@ -289,7 +348,7 @@ pub async fn bring_back(
             job.stage(&format!("Bringing back {name}"));
         }
         if !from_cloud(app, data, id, &dir, &name).await
-            && !again_from_drive(app, id, &dir, &name).await
+            && !again_from_drive(app, data, id, &dir, &name, job).await
         {
             missing.push(name);
         }
@@ -308,7 +367,7 @@ pub async fn bring_back(
                 job.stage(&format!("Bringing back {title}"));
             }
             if from_cloud(app, data, id, &dir, &name).await
-                || again_from_drive(app, id, &dir, &name).await
+                || again_from_drive(app, data, id, &dir, &name, job).await
             {
                 recording = Some(original.clone());
             } else if let Some(link) = youtube_link(&script) {
@@ -359,8 +418,15 @@ pub async fn bring_back(
 }
 
 /// `from_drive`, said when it fails: whether `name` came back.
-async fn again_from_drive(app: &Arc<App>, id: &str, dir: &Path, name: &str) -> bool {
-    match from_drive(app, dir, name).await {
+async fn again_from_drive(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    dir: &Path,
+    name: &str,
+    job: Option<&jobs::Job>,
+) -> bool {
+    match from_drive(app, data, id, dir, name, job.map(jobs::Job::flag)).await {
         Some(Ok(())) => true,
         Some(Err(error)) => {
             diag::warn(

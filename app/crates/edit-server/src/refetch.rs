@@ -7,8 +7,11 @@
 //! the person gave for one Edit can't fetch. First, though, what's still there: R2 (a sweep's deletion not run yet:
 //! marked ready, which drops it) and this machine's own copy (the file it was imported from, a whole copy).
 //!
-//! Checked before it goes up: a `sha256:` source must hash to the same value. Then it's put back at its own keys
-//! (`cloud_media::put_back`) and nothing in the project changes. A Drive file comes back byte for byte, and an excerpt
+//! Checked before it goes up: a `sha256:` source must hash to the same value. Then it's put back at its own original
+//! key (`cloud_media::put_back`); a proxy made again goes to a key of its own (`proxy_again`: blocks of the old one are
+//! kept on Macs and at the relay's edge by its key), and the project's media are pointed at it. When R2 still has the
+//! original and only its proxy is gone, the original is read from R2, never fetched from where it came from. A Drive
+//! file comes back byte for byte, and an excerpt
 //! cut again from it as its import cut it (the same keyframe, the same FFmpeg) does too; a YouTube video or a post
 //! downloaded again, or a link the person gave, is a new file. One like it (the same kind and sound, the same length
 //! within a quarter second, the same shape of picture) is taken only when someone is bringing the footage back: it
@@ -16,18 +19,24 @@
 //! job says so on its row (`note`). Anything else is refused with why. Edit's own work (not `asked`) takes only the
 //! same file: a different one waits for someone to bring it back.
 //!
-//! `heal`: a 404 from R2 on a stream or an export's read (`lost`), or a registry row not ready long after its upload
-//! should have landed (`look`, as a cloud project opens), starts a durable job (kind `heal`, one per project and
-//! source; jobs.rs) for footage that can come back (an origin, or this machine's own copy): one fetch per source at a
-//! time across the server, a passing failure tried again by failure.rs's schedule, cancellable as any job is, carried
-//! on after a restart. A project whose footage the sweep cleared is the person's to bring back (FootageBack), and an
-//! archived one's its restore's: neither is fetched by itself.
+//! `heal`: a 404 from R2 on a stream or an export's read (`lost`), a registry row not ready long after its upload
+//! should have landed (uploads keep theirs fresh while they run), or a proxy made again elsewhere (`look`, as a cloud
+//! project opens), starts a durable job (kind `heal`, one per project and source; jobs.rs). Only on the Mac editing
+//! the project (its lease held, worked on here: `holds_here`), so one Mac does it and a teammate who only looks at
+//! the project never downloads anything; and only for footage that can come back the same: its original still in R2,
+//! this Mac's own copy, or a Drive file (a YouTube video or a post is never downloaded again byte for byte, so it waits
+//! for someone to bring it back). One fetch per source at a time across the server, a passing failure tried again by
+//! failure.rs's schedule (a row still to do is never started over), a failure for good not tried for a day, a
+//! person's cancel kept for 30 days (`<home>/cloud/heal-stopped.json`), carried on after a restart. Whether the
+//! project's footage was cleared or archived is asked of the cloud as each fetch starts and again just before it marks
+//! anything ready: a project the sweep cleared is the person's to bring back (FootageBack), an archived one its
+//! restore's.
 //!
 //! Downloads go where a script's import keeps them (`<home>/media/drive/`: `<file id>/`, `youtube/<id>/`,
 //! `posts/<hash>/`), so a file already here is used as it is and a Drive download carries on from what it kept.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -39,7 +48,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cloud_media::{self, Record};
 use crate::failure::{self, Failure};
-use crate::files::{is_file, now_ms};
+use crate::files::{is_file, now_ms, write_atomic};
 use crate::jobs::{self, Job, Resume, Resumers, State};
 use crate::{diag, App};
 
@@ -51,6 +60,8 @@ pub const STALE_MS: u64 = 6 * 3_600_000;
 const LOST_AGAIN_MS: u64 = 10 * 60_000;
 /// A fetch back that failed for good (not a passing failure) isn't started by itself again for this long.
 const HEAL_AGAIN_MS: u64 = 24 * 3_600_000;
+/// A fetch back a person cancelled isn't started by itself again for this long.
+const STOPPED_MS: u64 = 30 * 24 * 3_600_000;
 
 /// How far a copy's length may be from the one it stands for: a quarter second, or half a percent of a long one.
 const LENGTH_SLACK: f64 = 0.25;
@@ -60,6 +71,10 @@ const SHAPE_SHARE: f64 = 0.02;
 
 /// Fetches under way, by cloud source: one at a time a source.
 static GOING: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// Fetches back people cancelled, by Edit's home: each job's key and when.
+static STOPPED: std::sync::LazyLock<Mutex<HashMap<PathBuf, HashMap<String, u64>>>> =
     std::sync::LazyLock::new(Mutex::default);
 
 /// Keys R2 said it hasn't, and when that was looked into.
@@ -163,15 +178,16 @@ async fn download(app: &Arc<App>, place: &Place, job: &str) -> Result<PathBuf, S
     tokio::select! {
         got = &mut fetch => got,
         () = cancelled(app, job, &stop) => match place {
-            // Its stream let go; what it kept carries on next time.
+            // Its stream let go at once; what it kept carries on next time.
             Place::Drive(_) => Err("stopped".to_owned()),
-            // yt-dlp's told to stop, and ends.
+            // yt-dlp's told to stop, and ends as it kills it.
             _ => fetch.await,
         },
     }
 }
 
-/// Resolves once `job` isn't under way any more (cancelled, or ended elsewhere), `stop` set; never for no job.
+/// Resolves once `job` isn't under way any more (cancelled, or ended elsewhere), `stop` set; never for no job. Looked
+/// at every 2 s; the download it races ending drops it.
 async fn cancelled(app: &App, job: &str, stop: &AtomicBool) {
     if job.is_empty() {
         return std::future::pending().await;
@@ -199,7 +215,8 @@ async fn fetch_from(
     match place {
         Place::Drive(file) => {
             let name = crate::drive_import::name_of(app, file).await?;
-            crate::drive_import::download(app, &root.join(file), file, &name, job).await
+            crate::drive_import::download(app, &root.join(file), file, &name, job, Some(&stop))
+                .await
         }
         Place::YouTube(video) => {
             let dest = root
@@ -300,10 +317,12 @@ fn kind_word(kind: MediaKind) -> &'static str {
     }
 }
 
-/// Fetches `media` of project `id` back into the cloud (one fetch a source at a time): what's still in R2 marked
-/// ready, else this machine's own copy, else fetched from `link` (an `origin` the person gave) or where it came from,
-/// checked, and put back. `asked`: someone is bringing it back (a copy like it may stand in, the project written as
-/// theirs); else Edit's own work, which takes only the same file. `job` is beaten while a download runs.
+/// Fetches `media` of project `id` back into the cloud (one fetch a source at a time): what's still in R2 (its proxy,
+/// or one made again elsewhere) marked ready, else its original read from R2 or this machine's own copy, else fetched
+/// from `link` (an `origin` the person gave) or where it came from, checked, and put back. `asked`: someone is
+/// bringing it back (a copy like it may stand in, the project written as theirs); else Edit's own work, which takes
+/// only the same file, fetches only from Drive, and asks the cloud before it marks anything ready. `job` is beaten
+/// while a download runs.
 pub async fn bring(
     app: &Arc<App>,
     id: &str,
@@ -316,11 +335,21 @@ pub async fn bring(
         .cloud
         .clone()
         .ok_or_else(|| "it isn't in the cloud".to_owned())?;
-    let gate = Arc::clone(GOING.lock().entry(cloud.source.clone()).or_default());
-    let held = gate.lock().await;
-    let result = bring_now(app, id, media, link, job, asked).await;
-    drop(held);
-    GOING.lock().remove(&cloud.source);
+    one_at_a_time(&cloud.source, bring_now(app, id, media, link, job, asked)).await
+}
+
+/// `work` for `source`, once every other for it here has ended.
+async fn one_at_a_time<T>(source: &str, work: impl std::future::Future<Output = T>) -> T {
+    let gate = Arc::clone(GOING.lock().entry(source.to_owned()).or_default());
+    let result = {
+        let _held = gate.lock().await;
+        work.await
+    };
+    let mut going = GOING.lock();
+    // Held only by the table and this one: nobody else waits on it (each takes its clone under the table's lock).
+    if Arc::strong_count(&gate) == 2 {
+        going.remove(source);
+    }
     result
 }
 
@@ -337,54 +366,111 @@ async fn bring_now(
         .clone()
         .ok_or_else(|| "it isn't in the cloud".to_owned())?;
     let record = cloud_media::get_record(app, &cloud.source).await?;
-    // Still in R2 (its deletion not run yet, or never cleared): marked ready, which drops a deletion still waiting.
-    if link.is_none() && still_there(app, &cloud, record.as_ref()).await? {
-        mark_ready(app, &cloud).await?;
-        if still_there(app, &cloud, record.as_ref()).await? {
-            return Ok(Back::Same);
+    let size = if cloud.size > 0 {
+        cloud.size
+    } else {
+        record.as_ref().map_or(0, Record::bytes)
+    };
+    let original_there = link.is_none() && head_at(app, &cloud.original, size).await?;
+    let wants_proxy = cloud
+        .proxy
+        .as_ref()
+        .is_some_and(|proxy| *proxy != cloud.original);
+    if original_there {
+        // Still in R2 (its deletion not run yet, or its proxy made again elsewhere): marked ready, which drops a
+        // deletion still waiting, and the media pointed at the proxy there.
+        let proxy = if wants_proxy {
+            proxy_in_r2(app, &cloud, record.as_ref()).await?
+        } else {
+            cloud.proxy.clone()
+        };
+        if !wants_proxy || proxy.is_some() {
+            confirm(app, id, asked).await?;
+            let now = edit_core::CloudMedia {
+                proxy: proxy.or_else(|| cloud.proxy.clone()),
+                ..cloud.clone()
+            };
+            mark_ready(app, &now).await?;
+            if still_there(app, &now, record.as_ref()).await? {
+                repoint_proxy(app, id, &cloud, &now, asked).await?;
+                return Ok(Back::Same);
+            }
         }
     }
     let want = cloud.source.strip_prefix("sha256:").map(str::to_owned);
-    // This machine's own copy: the file it was imported from, or a whole copy of its original.
-    let here = if link.is_none() {
-        own_copy(app, &cloud.original, want.as_deref()).await
-    } else {
-        None
-    };
-    let file = match here {
-        Some(file) => file,
-        None => {
-            let origin = origin_of(media, link).ok_or_else(|| {
-                if cloud.source.starts_with("sha256:") {
-                    "It came from someone's disk, so it can't be downloaded again.".to_owned()
-                } else {
-                    "Edit doesn't know where it came from.".to_owned()
-                }
-            })?;
-            if !asked && !app.jobs.get(job).is_some_and(|row| row.live()) {
-                return Err("stopped".to_owned());
+    // The original itself (R2's, or a copy here checked by its hash): no need to look at what it holds.
+    let (file, own) = if original_there {
+        // Only its proxy is gone: the original read from R2, never fetched again from where it came from.
+        match own_copy(app, &cloud.original, want.as_deref()).await {
+            Some(file) => (file, true),
+            None => {
+                let local = cloud_media::local_path(&app.store.cache_dir(), &cloud.original);
+                cloud_media::fetch_key(app, &cloud.original, &local).await?;
+                (local, true)
             }
-            let whole = download(app, &origin.place, job).await?;
-            match origin.cut {
-                Some((from, to)) => crate::script_import::excerpt_again(&whole, from, to).await?,
-                None => whole,
+        }
+    } else {
+        // This machine's own copy: the file it was imported from, or a whole copy of its original.
+        let here = if link.is_none() {
+            own_copy(app, &cloud.original, want.as_deref()).await
+        } else {
+            None
+        };
+        match here {
+            Some(file) => (file, true),
+            None => {
+                let origin = origin_of(media, link).ok_or_else(|| {
+                    if cloud.source.starts_with("sha256:") {
+                        "It came from someone's disk, so it can't be downloaded again.".to_owned()
+                    } else {
+                        "Edit doesn't know where it came from.".to_owned()
+                    }
+                })?;
+                if !asked && !matches!(origin.place, Place::Drive(_)) {
+                    return Err(
+                        "A YouTube video or a post downloaded again is never the same file, so it waits for someone to bring it back."
+                            .to_owned(),
+                    );
+                }
+                if !asked && !app.jobs.get(job).is_some_and(|row| row.live()) {
+                    return Err("stopped".to_owned());
+                }
+                let whole = download(app, &origin.place, job).await?;
+                let file = match origin.cut {
+                    Some((from, to)) => {
+                        crate::script_import::excerpt_again(&whole, from, to).await?
+                    }
+                    None => whole,
+                };
+                (file, false)
             }
         }
     };
     let (probe, hex, size) = {
         let (worker, path) = (Arc::clone(app), file.clone());
+        let known = want.clone().filter(|_| own);
         tokio::task::spawn_blocking(move || -> Result<(Probe, String, u64), String> {
             let probe = edit_engine::media::probe(&path)?;
-            let hex = cloud_media::sha256_file(&worker, &path)?;
+            let hex = match known {
+                Some(hex) => hex,
+                None => cloud_media::sha256_file(&worker, &path)?,
+            };
             let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
             Ok((probe, hex, size))
         })
         .await
         .map_err(|error| error.to_string())??
     };
-    match verdict(media, &hex, size, &probe, record.as_ref()) {
+    let verdict = if own {
+        Verdict::Same
+    } else {
+        verdict(media, &hex, size, &probe, record.as_ref())
+    };
+    match verdict {
         Verdict::Same => {
-            cloud_media::put_back(app, &file, &probe, &cloud, &media.name).await?;
+            confirm(app, id, asked).await?;
+            let now = cloud_media::put_back(app, &file, &probe, &cloud, &media.name).await?;
+            repoint_proxy(app, id, &cloud, &now, asked).await?;
             diag::info(
                 "cloud",
                 &format!("{id}: {} is back in the cloud", media.name),
@@ -399,6 +485,9 @@ async fn bring_now(
                 .to_owned(),
         ),
         Verdict::Like => {
+            // Only the Mac that may write the project sends a copy up: one that couldn't point the media at it would
+            // leave it in R2 for nothing.
+            claim(app, id, true).await?;
             let made = cloud_media::put_hashed(app, &file, &probe, &media.name, false).await?;
             let origin = link.map(str::to_owned);
             repoint(app, id, media, made, origin).await?;
@@ -415,6 +504,37 @@ async fn bring_now(
     }
 }
 
+/// Whether R2 holds `key` (at `size`, when known).
+async fn head_at(app: &App, key: &str, size: u64) -> Result<bool, String> {
+    Ok(app
+        .cloud
+        .head(key)
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .is_some_and(|there| size == 0 || there.size == size))
+}
+
+/// The medium's proxy R2 has: its own, else one made again for it elsewhere (the registry's, beside the old key).
+async fn proxy_in_r2(
+    app: &App,
+    cloud: &edit_core::CloudMedia,
+    record: Option<&Record>,
+) -> Result<Option<String>, String> {
+    let Some(own) = cloud.proxy.clone() else {
+        return Ok(None);
+    };
+    if head_at(app, &own, 0).await? {
+        return Ok(Some(own));
+    }
+    let again = record
+        .and_then(|record| record.proxy_key.clone())
+        .filter(|key| cloud_media::is_proxy_again(&own, key));
+    match again {
+        Some(key) if head_at(app, &key, 0).await? => Ok(Some(key)),
+        _ => Ok(None),
+    }
+}
+
 /// Whether R2 still holds the medium's original (at its size, when known) and its proxy.
 async fn still_there(
     app: &App,
@@ -426,18 +546,11 @@ async fn still_there(
     } else {
         record.map_or(0, Record::bytes)
     };
-    let head = |key: String| async move {
-        app.cloud
-            .head(&key)
-            .await
-            .map_err(|error| error.message().to_owned())
-    };
-    let original = head(cloud.original.clone()).await?;
-    if !original.is_some_and(|there| size == 0 || there.size == size) {
+    if !head_at(app, &cloud.original, size).await? {
         return Ok(false);
     }
     match cloud.proxy.clone().filter(|proxy| *proxy != cloud.original) {
-        Some(proxy) => Ok(head(proxy).await?.is_some()),
+        Some(proxy) => head_at(app, &proxy, 0).await,
         None => Ok(true),
     }
 }
@@ -473,6 +586,82 @@ async fn own_copy(app: &Arc<App>, original: &str, want: Option<&str>) -> Option<
     .await
     .ok()
     .flatten()
+}
+
+/// Whether this Mac may write project `id` now: a person's work claims it (`asked`), Edit's own only while it's the
+/// one editing it. Blocking work kept off the thread.
+async fn claim(app: &Arc<App>, id: &str, asked: bool) -> Result<(), String> {
+    let (worker, id) = (Arc::clone(app), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        if worker.cloud_projects.is_cloud(&id) {
+            worker
+                .cloud_projects
+                .may_write_blocking(&id, !asked, false)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Points every medium of `id` on `was`'s proxy at `now`'s, when it's another key (made again); nothing otherwise.
+async fn repoint_proxy(
+    app: &Arc<App>,
+    id: &str,
+    was: &edit_core::CloudMedia,
+    now: &edit_core::CloudMedia,
+    asked: bool,
+) -> Result<(), String> {
+    let Some(new) = now
+        .proxy
+        .clone()
+        .filter(|new| Some(new) != was.proxy.as_ref())
+    else {
+        return Ok(());
+    };
+    claim(app, id, asked).await?;
+    let (worker, id, source, old) = (
+        Arc::clone(app),
+        id.to_owned(),
+        was.source.clone(),
+        was.proxy.clone(),
+    );
+    let (cache, port) = (app.store.cache_dir(), app.port());
+    let changed = tokio::task::spawn_blocking(move || -> Result<Vec<Media>, String> {
+        let (_, changed) = worker.store.update(&id, "cloud", move |project| {
+            let mut changed = Vec::new();
+            let old_path = old
+                .as_deref()
+                .map(|old| cloud_media::playback_path(old, port));
+            for one in &mut project.media {
+                let Some(cloud) = one.cloud.as_mut() else {
+                    continue;
+                };
+                if cloud.source != source || cloud.proxy != old {
+                    continue;
+                }
+                cloud.proxy = Some(new.clone());
+                if old_path.as_deref() == Some(one.path.as_str()) {
+                    let path = cloud_media::playback_path(&new, port);
+                    cloud_media::carry_analysis(&cache, &one.path, &path);
+                    one.path = path;
+                }
+                changed.push(one.clone());
+            }
+            Ok(changed)
+        })?;
+        if !changed.is_empty() {
+            worker.cloud_projects.wrote(&id, asked);
+        }
+        Ok(changed)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    for media in changed {
+        app.media
+            .ensure(&media.path, &crate::media::probe_of(&media), false);
+    }
+    Ok(())
 }
 
 /// Points `media` of `id` at the copy that came back in its place (as the person's work), its analysis carried over.
@@ -527,38 +716,129 @@ async fn repoint(
 // ---------------------------------------------------------------------------
 // A live project's footage missing in the cloud, fetched back by itself.
 
-fn heal_key(id: &str, source: &str) -> String {
-    jobs::key_of(HEAL, id, &short_hash(source))
-}
-
-/// Whether `id`'s footage may be fetched back by itself: a cloud project, cloud on, neither cleared nor archived.
-fn may_heal(app: &App, id: &str) -> bool {
+/// Whether `id`'s footage may be fetched back by itself here, as far as this Mac knows without asking: a cloud project
+/// this Mac is editing (`holds_here`), not cleared as last heard.
+fn may_heal_here(app: &App, id: &str) -> bool {
     cloud_media::cloud_project(app, id)
+        && app.cloud_projects.holds_here(id)
         && crate::archive::cleared_of(app, id).is_none()
-        && !cloud_media::no_footage(app.store.home()).contains(id)
 }
 
-/// Whether `media` can come back by itself: from where it came from, or this machine's own copy (blocking: it looks
-/// for the file).
-fn may_come_back(app: &App, media: &Media) -> bool {
-    let Some(cloud) = &media.cloud else {
+/// Why `id`'s footage may not be fetched back by itself now (`None`: it may), the cloud asked afresh; `Err` when it
+/// can't be asked (then nothing is fetched).
+async fn may_heal_now(app: &Arc<App>, id: &str) -> Result<Option<String>, String> {
+    if !cloud_media::cloud_project(app, id) {
+        return Ok(Some("it isn't a cloud project".to_owned()));
+    }
+    if let Some(why) = app.cloud_projects.background_refusal(id, false) {
+        return Ok(Some(why));
+    }
+    let archived_here = {
+        let (worker, id) = (Arc::clone(app), id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            cloud_media::no_footage(worker.store.home()).contains(&id)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+    if archived_here {
+        return Ok(Some("it's archived here".to_owned()));
+    }
+    crate::archive::footage_state(app, id).await
+}
+
+/// Edit's own work (not `asked`) goes on only while the cloud, asked now, says the footage is still the project's.
+async fn confirm(app: &Arc<App>, id: &str, asked: bool) -> Result<(), String> {
+    if asked {
+        return Ok(());
+    }
+    match may_heal_now(app, id).await? {
+        None => Ok(()),
+        Some(why) => Err(format!("Not fetched back by itself: {why}.")),
+    }
+}
+
+/// Whether `media` can come back the same by itself: its original still in R2, this machine's own copy, or a Drive
+/// file to download again.
+async fn may_come_back(app: &Arc<App>, media: &Media) -> bool {
+    let Some(cloud) = media.cloud.clone() else {
         return false;
     };
-    let cache = app.store.cache_dir();
-    fetchable(media)
-        || cloud_media::local_original(&cache, &cloud.original, false).is_some()
-        || is_file(&cloud_media::local_path(&cache, &cloud.original))
+    let here = {
+        let (cache, media, original) =
+            (app.store.cache_dir(), media.clone(), cloud.original.clone());
+        tokio::task::spawn_blocking(move || {
+            origin_of(&media, None).is_some_and(|origin| matches!(origin.place, Place::Drive(_)))
+                || cloud_media::local_original(&cache, &original, false).is_some()
+                || is_file(&cloud_media::local_path(&cache, &original))
+        })
+        .await
+        .unwrap_or(false)
+    };
+    here || head_at(app, &cloud.original, cloud.size)
+        .await
+        .unwrap_or(false)
+}
+
+fn stopped_file(home: &Path) -> PathBuf {
+    home.join("cloud").join("heal-stopped.json")
+}
+
+/// The fetches people cancelled here lately, read once as Edit starts.
+fn load_stopped(home: &Path) {
+    let now = now_ms();
+    let kept: HashMap<String, u64> = std::fs::read_to_string(stopped_file(home))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let kept = kept
+        .into_iter()
+        .filter(|(_, at)| now.saturating_sub(*at) < STOPPED_MS)
+        .collect();
+    STOPPED.lock().insert(home.to_path_buf(), kept);
+}
+
+/// A person cancelled `key`: kept, and written down (blocking: the cancel's own work, off the thread).
+fn note_stopped(home: &Path, key: &str) {
+    let now = now_ms();
+    let kept = {
+        let mut all = STOPPED.lock();
+        let kept = all.entry(home.to_path_buf()).or_default();
+        kept.retain(|_, at| now.saturating_sub(*at) < STOPPED_MS);
+        kept.insert(key.to_owned(), now);
+        kept.clone()
+    };
+    let path = stopped_file(home);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(why) = write_atomic(&path, json!(kept).to_string().as_bytes()) {
+        diag::warn("cloud", &format!("keeping {key}'s cancel: {why}"));
+    }
+}
+
+fn stopped_lately(home: &Path, key: &str) -> bool {
+    let now = now_ms();
+    STOPPED
+        .lock()
+        .get(home)
+        .and_then(|kept| kept.get(key))
+        .is_some_and(|at| now.saturating_sub(*at) < STOPPED_MS)
 }
 
 /// Fetches `media_id` of project `id` back into the cloud in the background (a job of its own, once a source): not
-/// while one is under way, nor for a day after one failed for good.
+/// while one is still to do (running, or waiting to be tried again), for a day after one failed for good, or for 30
+/// days after a person cancelled one.
 pub fn heal(app: &Arc<App>, id: &str, media_id: &str, source: &str) {
-    if !may_heal(app, id) {
+    if !may_heal_here(app, id) {
         return;
     }
     let key = heal_key(id, source);
+    if stopped_lately(app.store.home(), &key) {
+        return;
+    }
     if let Some(job) = app.jobs.get(&key) {
-        if job.live() && app.jobs.owned(&key) {
+        if job.live() {
             return;
         }
         if job.state == State::Failed && now_ms().saturating_sub(job.updated_ms) < HEAL_AGAIN_MS {
@@ -596,9 +876,21 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
         app.jobs.end(key);
         return;
     };
-    if !may_heal(app, id) {
-        app.jobs.end(key);
-        return;
+    match may_heal_now(app, id).await {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            diag::info(
+                "cloud",
+                &format!("{id}: {} isn't fetched back by itself: {why}", media.name),
+            );
+            app.jobs.end(key);
+            return;
+        }
+        Err(why) => {
+            app.jobs
+                .wait(key, &Failure::new(why), Some("fetching again"));
+            return;
+        }
     }
     match bring(app, id, &media, None, key, false).await {
         Ok(_) => app.jobs.end(key),
@@ -609,6 +901,15 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
             );
         }
         Err(why) => {
+            // The project changed meanwhile (cleared, archived, opened elsewhere): nothing to try again.
+            if let Ok(Some(now)) = may_heal_now(app, id).await {
+                diag::info(
+                    "cloud",
+                    &format!("{id}: fetching {} again stopped: {now}", media.name),
+                );
+                app.jobs.end(key);
+                return;
+            }
             let failure = Failure::new(why.clone());
             if failure::waits_by_itself(failure::kind_of(&failure)) {
                 app.jobs.wait(key, &failure, Some("fetching again"));
@@ -626,8 +927,8 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
     }
 }
 
-/// R2 has no `key` (a stream's or an export's read answered 404): the footage of open projects that uses it, fetched
-/// back once it's sure it's gone (looked into once in a while a key).
+/// R2 has no `key` (a stream's or an export's read answered 404): the footage that uses it in the projects this Mac
+/// is editing, fetched back once it's sure it's gone (looked into once in a while a key).
 pub fn lost(app: &Arc<App>, key: &str) {
     if !key.starts_with("edit/originals/") && !key.starts_with("edit/proxies/") {
         return;
@@ -648,6 +949,9 @@ pub fn lost(app: &Arc<App>, key: &str) {
             tokio::task::spawn_blocking(move || {
                 let mut out = Vec::new();
                 for summary in app.store.list() {
+                    if !may_heal_here(&app, &summary.id) {
+                        continue;
+                    }
                     let Some(live) = app.store.cached(&summary.id) else {
                         continue;
                     };
@@ -655,9 +959,7 @@ pub fn lost(app: &Arc<App>, key: &str) {
                         let Some(cloud) = &media.cloud else {
                             continue;
                         };
-                        let uses =
-                            cloud.original == key || cloud.proxy.as_deref() == Some(key.as_str());
-                        if uses && may_come_back(&app, media) {
+                        if cloud.original == key || cloud.proxy.as_deref() == Some(key.as_str()) {
                             out.push((summary.id.clone(), media.clone()));
                         }
                     }
@@ -668,9 +970,6 @@ pub fn lost(app: &Arc<App>, key: &str) {
             .unwrap_or_default()
         };
         for (id, media) in users {
-            if !may_heal(&app, &id) {
-                continue;
-            }
             let Some(cloud) = media.cloud.clone() else {
                 continue;
             };
@@ -686,6 +985,7 @@ pub fn lost(app: &Arc<App>, key: &str) {
                 && !still_there(&app, &cloud, record.as_ref())
                     .await
                     .unwrap_or(true)
+                && may_come_back(&app, &media).await
             {
                 heal(&app, &id, &media.id, &cloud.source);
             }
@@ -697,10 +997,11 @@ fn stale(record: &Record) -> bool {
     record.updated_at > 0.0 && (now_ms() as f64 - record.updated_at) > STALE_MS as f64
 }
 
-/// As cloud project `id` opens: footage whose registry row isn't ready long after it last changed, and that R2
-/// hasn't, fetched back (an upload that never landed, a file the cloud lost).
+/// As cloud project `id` opens on the Mac editing it: footage whose registry row isn't ready long after it last
+/// changed (uploads keep theirs fresh) and that R2 hasn't, and footage whose proxy was made again elsewhere, fetched
+/// back or pointed at it.
 pub async fn look(app: &Arc<App>, id: &str) {
-    if !may_heal(app, id) {
+    if !may_heal_here(app, id) {
         return;
     }
     let project = {
@@ -727,17 +1028,6 @@ pub async fn look(app: &Arc<App>, id: &str) {
     let Ok(records) = cloud_media::list_records(app, &sources).await else {
         return;
     };
-    let footage = {
-        let worker = Arc::clone(app);
-        tokio::task::spawn_blocking(move || {
-            footage
-                .into_iter()
-                .filter(|media| may_come_back(&worker, media))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default()
-    };
     for media in footage {
         let Some(cloud) = media.cloud.clone() else {
             continue;
@@ -745,13 +1035,39 @@ pub async fn look(app: &Arc<App>, id: &str) {
         let Some(record) = records.iter().find(|record| record.source == cloud.source) else {
             continue;
         };
-        if (record.original_ready && record.proxy_ready) || !stale(record) {
+        let moved = record.proxy_ready
+            && cloud.proxy.as_deref().is_some_and(|own| {
+                record
+                    .proxy_key
+                    .as_deref()
+                    .is_some_and(|key| cloud_media::is_proxy_again(own, key))
+            });
+        let stuck = !(record.original_ready && record.proxy_ready) && stale(record);
+        if !moved && !stuck {
             continue;
         }
-        if !still_there(app, &cloud, Some(record)).await.unwrap_or(true) {
+        if (moved || !still_there(app, &cloud, Some(record)).await.unwrap_or(true))
+            && may_come_back(app, &media).await
+        {
             heal(app, id, &media.id, &cloud.source);
         }
     }
+}
+
+/// Keeps a person's cancel of a fetch back (as Edit starts: the ones kept read once).
+pub fn attach(app: &Arc<App>) {
+    let home = app.store.home().to_path_buf();
+    load_stopped(&home);
+    app.jobs.on_ended(move |ended| {
+        if ended.cancelled && ended.key.starts_with(&format!("{HEAL}:")) {
+            note_stopped(&home, &ended.key);
+        }
+    });
+}
+
+/// The job a fetch back of `source` in project `id` runs as.
+pub fn heal_key(id: &str, source: &str) -> String {
+    jobs::key_of(HEAL, id, &short_hash(source))
 }
 
 /// A live project's fetch a restart cut short (or one waiting to be tried again), carried on.
@@ -774,9 +1090,9 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 else {
                     return Err(Resume::Gone("no media kept".to_owned()));
                 };
-                if !may_heal(&app, &job.project) {
+                if !may_heal_here(&app, &job.project) {
                     return Err(Resume::Gone(
-                        "its footage isn't Edit's to fetch by itself now".to_owned(),
+                        "its footage isn't Edit's to fetch by itself here now".to_owned(),
                     ));
                 }
                 app.jobs.step(&job.key, "fetching again", Map::new());
@@ -793,6 +1109,33 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_is_fetched_once_at_a_time_however_many_wait() {
+        use std::sync::atomic::AtomicUsize;
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        // Each comes a while after the last, so one arrives just as an earlier one ends while another still waits.
+        let tasks: Vec<_> = (0..5u64)
+            .map(|nth| {
+                let (now, most) = (Arc::clone(&now), Arc::clone(&most));
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(nth * 12)).await;
+                    one_at_a_time("sha256:once", async {
+                        let at = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(at, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        now.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .await;
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+        assert!(!GOING.lock().contains_key("sha256:once"));
+    }
 
     fn media(value: Value) -> Media {
         serde_json::from_value(value).unwrap()

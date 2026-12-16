@@ -314,6 +314,7 @@ async fn reuses_now(
                     &file,
                     &format!("{step:02}.mp4"),
                     &format!("script:{id}"),
+                    None,
                 )
                 .await;
                 got.map_err(|error| format!("{} couldn't be downloaded: {error}", title_of(url)))?;

@@ -302,6 +302,29 @@ pub async fn look_up(app: &App, id: &str) -> Option<Value> {
     cleared_of(app, id)
 }
 
+/// Why `id`'s footage isn't the project's to keep in the cloud now (cleared, archived, a restore asked), asked of the
+/// cloud afresh (what's heard is kept too); `None` when it is. `Err` when the cloud can't be asked: nothing assumed.
+pub async fn footage_state(app: &App, id: &str) -> Result<Option<String>, String> {
+    if !app.cloud.enabled() {
+        return Err("the cloud is off".to_owned());
+    }
+    let row = app
+        .cloud
+        .query("edit:getProject", &json!({ "projectId": id }))
+        .await
+        .map_err(|failure| failure.message())?;
+    know(app, id, row.get("footageCleared"));
+    Ok(if present(row.get("footageCleared")) {
+        Some("its footage was cleared".to_owned())
+    } else if present(row.get("archived")) {
+        Some("it's archived".to_owned())
+    } else if present(row.get("restore")) {
+        Some("its restore is under way".to_owned())
+    } else {
+        None
+    })
+}
+
 /// Whether `id`'s footage is coming back here now.
 pub fn back_running(app: &App, id: &str) -> bool {
     app.archive.back_jobs.lock().get(id).is_some_and(|job| {

@@ -4,14 +4,17 @@
 //! what each source's original and proxy are and whether they're up.
 //!
 //! - Keys: a source's proxy `edit/proxies/<drive|youtube|post>/<id>[/<range>].mp4`
-//!   or `edit/proxies/sha256/<hex>.mp4`; an original from a disk
+//!   or `edit/proxies/sha256/<hex>.mp4`, and one made again once that was lost
+//!   `<that key without .mp4>.again-<its hash>.mp4` (a key never takes other
+//!   bytes: Macs keep its blocks, the relay's edge its ranges); an original from a disk
 //!   `edit/originals/sha256/<hex>/<name>`; this machine's copy of a key under
 //!   `<cache>/cloud/<key without edit/>`. A cloud medium's `path` here is this
 //!   server's loopback stream of its proxy (`/api/cloud/preview?key=…`), which
 //!   reads a whole copy here, else R2 in 2 MiB blocks (cloud_blocks.rs), else
 //!   R2 straight.
 //! - Uploads: an import's original and proxy go up as "upload" jobs, two at a
-//!   time, started again after a restart (`resumers`); a backfill after every
+//!   time, started again after a restart (`resumers`), their registry row
+//!   touched every 30 minutes while they run (`keeping_fresh`); a backfill after every
 //!   push puts up whatever a cloud project uses that has no cloud copy yet (a
 //!   file added while cloud was off, a smoothed shot), deduplicated by content.
 //! - Opening a cloud project from another machine (`ensure_local`): each
@@ -23,7 +26,8 @@
 //!   pieces that grow from 256 KiB to 8 MiB.
 //! - Archive: an archived project's footage and previews freed here, its paid
 //!   analysis kept; a restore checks what's still in the cloud and fetches what
-//!   it lost again from where it came from (refetch.rs, `put_back`).
+//!   it lost again from where it came from (refetch.rs, `put_back`), on the one
+//!   Mac that may write the project (the others wait for it).
 //!
 //! Not here yet (later slices): imports going to the cloud as they come in
 //! (masters, local-first working copies: imports stay on this machine and the
@@ -838,6 +842,50 @@ pub fn upload_later(app: &Arc<App>, upload: Upload) {
     });
 }
 
+/// How often a registry row is touched while its file goes up: a row not ready that hasn't changed for longer than
+/// refetch.rs's `STALE_MS` is then no upload under way, only one that stopped (a Mac asleep, Edit closed).
+pub const FRESH_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// `work` (a file going up for `source`), its registry row touched every `every` while it runs. The touches end when
+/// `work` does; each is sent on its own, so the work never waits on one.
+pub async fn keeping_fresh<T>(
+    app: &Arc<App>,
+    source: &str,
+    every: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let app = Arc::clone(app);
+    let source = source.to_owned();
+    touching(every, work, move || {
+        let (app, source) = (Arc::clone(&app), source.clone());
+        tokio::spawn(async move {
+            if let Err(why) = put_record(&app, json!({ "source": source })).await {
+                diag::warn(
+                    "cloud",
+                    &format!("{source}: noting its upload is under way: {why}"),
+                );
+            }
+        });
+    })
+    .await
+}
+
+/// `work`, `touch` called every `every` until it ends (the first `every` after it starts).
+pub async fn touching<T>(
+    every: Duration,
+    work: impl std::future::Future<Output = T>,
+    touch: impl Fn(),
+) -> T {
+    tokio::pin!(work);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            _ = ticks.tick() => touch(),
+        }
+    }
+}
+
 async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), String> {
     if upload.upload_original {
         let there = match app.cloud.head(&upload.original_key).await {
@@ -859,13 +907,13 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
         } else {
             let (jobs, key) = (app.jobs.shared(), job.to_owned());
             let report: crate::cloud::Report = Arc::new(move |_, _| jobs.progressed(&key));
-            app.cloud
-                .upload_file(
-                    Path::new(&upload.file),
-                    &upload.original_key,
-                    Some(report),
-                    None,
-                )
+            let sent = app.cloud.upload_file(
+                Path::new(&upload.file),
+                &upload.original_key,
+                Some(report),
+                None,
+            );
+            keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
                 .await
                 .map_err(|error| error.message().to_owned())?;
         }
@@ -907,8 +955,8 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
         app.cloud.up_ended(&upload.original_key, true);
     }
     if let (Some(proxy), Some(local)) = (&upload.proxy, &upload.local) {
-        app.cloud
-            .upload_file(Path::new(local), proxy, None, None)
+        let sent = app.cloud.upload_file(Path::new(local), proxy, None, None);
+        keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
             .await
             .map_err(|error| error.message().to_owned())?;
         put_record(
@@ -1080,7 +1128,13 @@ pub(crate) async fn put_hashed(
             }),
         });
     }
-    remember_local_original(&cache, &original, path);
+    {
+        let (cache, original, path) = (cache.clone(), original.clone(), path.to_path_buf());
+        let _ = tokio::task::spawn_blocking(move || {
+            remember_local_original(&cache, &original, &path);
+        })
+        .await;
+    }
     let ready = ready_proxy(record.as_ref());
     let proxy = ready
         .clone()
@@ -1120,17 +1174,28 @@ pub(crate) async fn put_hashed(
                 )
                 .await?;
             }
-            upload_now(app, &local, &proxy).await?;
+            // Another Mac's proxy there already (its row not marked yet) is used, never sent over: blocks of it are
+            // kept on Macs and at the relay's edge by its key alone.
+            let there = app
+                .cloud
+                .head(&proxy)
+                .await
+                .map_err(|error| error.message().to_owned())?;
+            if there.is_none() {
+                upload_now(app, &local, &proxy).await?;
+            } else if made_here {
+                let _ = tokio::fs::remove_file(&local).await;
+            }
             put_record(
                 app,
                 json!({ "source": source, "proxyKey": proxy, "proxyReady": true }),
             )
             .await
-        }
-        .await;
+        };
+        let sent = keeping_fresh(app, &source, FRESH_EVERY, sent).await;
         if let Err(why) = sent {
             if made_here {
-                let _ = std::fs::remove_file(&local);
+                let _ = tokio::fs::remove_file(&local).await;
             }
             return Err(why);
         }
@@ -1150,18 +1215,53 @@ pub(crate) async fn put_hashed(
     })
 }
 
-/// Puts `path` back in the cloud at `cloud`'s own keys (refetch.rs: the very file it was made from, the caller
-/// checked): its original, unless R2 holds it at its size already, then its proxy made again (or this machine's whole
-/// copy of it), each marked ready in the registry and asked of R2 after. A key holding another file is never written
-/// over. Marking a file ready drops the footage sweep's deletions still waiting for it, so one that ran meanwhile is
-/// put back once more.
+/// The hash an original's key names (`edit/originals/sha256/<hex>/<name>`), when it names one.
+pub fn hash_folder_of_key(key: &str) -> Option<String> {
+    let hex = key
+        .strip_prefix("edit/originals/sha256/")?
+        .split('/')
+        .next()?;
+    (hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| hex.to_lowercase())
+}
+
+/// The key a proxy made again goes to, beside `old`'s: `<old>.again-<tag>.mp4` (`tag`: the start of its hash). Its
+/// owner reads as the old one's (the relay's sweep and the cache's cleaner stop a source's id at the dot).
+pub fn proxy_again(old: &str, tag: &str) -> String {
+    format!("{}.again-{tag}.mp4", proxy_stem(old))
+}
+
+/// `old` without `.mp4` and any `.again-…` it had: what every proxy made again of a source starts with.
+fn proxy_stem(old: &str) -> &str {
+    let stem = old.strip_suffix(".mp4").unwrap_or(old);
+    match stem.rfind(".again-") {
+        Some(at) => stem.get(..at).unwrap_or(stem),
+        None => stem,
+    }
+}
+
+/// Whether `key` is a proxy made again for the source whose proxy was `old`.
+pub fn is_proxy_again(old: &str, key: &str) -> bool {
+    key != old
+        && key
+            .strip_prefix(proxy_stem(old))
+            .and_then(|rest| rest.strip_prefix(".again-"))
+            .is_some_and(|rest| rest.ends_with(".mp4"))
+}
+
+/// Puts `path` (checked to be the source's own file) back at its own original key, with its proxy: R2's still there,
+/// else one sent to a key of its own beside the old (`proxy_again`: this Mac's copy of the old one, or one made now).
+/// The old key is never written again: Macs keep its blocks, and the relay's edge its ranges, by the key alone, and a
+/// proxy made again is other bytes. Marks the registry ready, asked again after (a sweep's deletion that ran before
+/// the mark is sent again). The copy as the cloud now has it (its proxy may be the new key). Its row is kept fresh
+/// while it goes up.
 pub(crate) async fn put_back(
     app: &Arc<App>,
     path: &Path,
     probe: &Probe,
     cloud: &CloudCopy,
     name: &str,
-) -> Result<(), String> {
+) -> Result<CloudCopy, String> {
     let cache = app.store.cache_dir();
     let size = size_of(path);
     if get_record(app, &cloud.source).await?.is_none() {
@@ -1171,27 +1271,71 @@ pub(crate) async fn put_back(
         )
         .await?;
     }
-    let proxy = cloud
+    let old = cloud
         .proxy
         .clone()
         .filter(|proxy| *proxy != cloud.original && valid_key(proxy));
-    let local = proxy.as_deref().map(|proxy| local_path(&cache, proxy));
-    let mut made_here = false;
-    if let (Some(local), true) = (&local, probe.kind == MediaKind::Video) {
-        if !has_bytes(local) {
-            made_here = true;
-            let (from, to, probe) = (path.to_path_buf(), local.clone(), probe.clone());
-            tokio::task::spawn_blocking(move || {
-                if let Some(dir) = to.parent() {
+    // The proxy: (its key, the file here sent to it, whether that file was made now).
+    let mut proxy: Option<(String, Option<PathBuf>, bool)> = None;
+    if let Some(old) = old {
+        let there = app
+            .cloud
+            .head(&old)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        proxy = Some(if there.is_some() {
+            (old, None, false)
+        } else {
+            let (worker, from, kept, probe) = (
+                Arc::clone(app),
+                path.to_path_buf(),
+                local_path(&cache, &old),
+                probe.clone(),
+            );
+            let making = cache
+                .join("cloud")
+                .join("making")
+                .join(format!("{}.mp4", crate::transcribe::uuid()));
+            tokio::task::spawn_blocking(move || -> Result<(String, PathBuf, bool), String> {
+                let made = !has_bytes(&kept);
+                let file = if made {
+                    if probe.kind != MediaKind::Video {
+                        return Err(format!(
+                            "{name} is no footage to make a proxy of",
+                            name = from.display()
+                        ));
+                    }
+                    if let Some(dir) = making.parent() {
+                        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+                    }
+                    edit_engine::media::make_cloud_proxy(&from, &probe, &making).inspect_err(
+                        |_| {
+                            let _ = std::fs::remove_file(&making);
+                        },
+                    )?;
+                    making.clone()
+                } else {
+                    kept
+                };
+                let hex = sha256_file(&worker, &file)?;
+                let key = proxy_again(&old, hex.get(..12).unwrap_or(&hex));
+                if !made {
+                    return Ok((key, file, false));
+                }
+                let local = local_path(&worker.store.cache_dir(), &key);
+                if let Some(dir) = local.parent() {
                     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
                 }
-                edit_engine::media::make_cloud_proxy(&from, &probe, &to).inspect_err(|_| {
-                    let _ = std::fs::remove_file(&to);
-                })
+                std::fs::rename(&making, &local).map_err(|error| {
+                    let _ = std::fs::remove_file(&making);
+                    error.to_string()
+                })?;
+                Ok((key, local, true))
             })
             .await
-            .map_err(|error| error.to_string())??;
-        }
+            .map_err(|error| error.to_string())?
+            .map(|(key, file, made)| (key, Some(file), made))?
+        });
     }
     let sent = async {
         for round in 0..2 {
@@ -1202,22 +1346,27 @@ pub(crate) async fn put_back(
             )
             .await?;
             let mut proxy_there = true;
-            if let (Some(proxy), Some(local)) = (&proxy, &local) {
-                if !has_bytes(local) {
-                    return Err(format!("{name} is no footage to make a proxy of"));
+            if let Some((key, file, _)) = &proxy {
+                if let Some(file) = file {
+                    proxy_there = send_unless_there(app, file, key, size_of(file)).await?;
                 }
-                proxy_there = send_unless_there(app, local, proxy, size_of(local)).await?;
                 put_record(
                     app,
-                    json!({ "source": cloud.source, "proxyKey": proxy, "proxyReady": true }),
+                    json!({ "source": cloud.source, "proxyKey": key, "proxyReady": true }),
                 )
                 .await?;
             }
             // Asked again once marked: a sweep's deletion that ran before the mark dropped it is sent over again.
             let landed = landed(app, &cloud.original, size).await?
-                && match (&proxy, &local) {
-                    (Some(proxy), Some(local)) => landed(app, proxy, size_of(local)).await?,
-                    _ => true,
+                && match &proxy {
+                    Some((key, Some(file), _)) => landed(app, key, size_of(file)).await?,
+                    Some((key, None, _)) => app
+                        .cloud
+                        .head(key)
+                        .await
+                        .map_err(|error| error.message().to_owned())?
+                        .is_some(),
+                    None => true,
                 };
             if landed {
                 return Ok(());
@@ -1234,21 +1383,32 @@ pub(crate) async fn put_back(
                 break;
             }
         }
-        Err(format!("{name} didn't stay in the cloud as it was put back"))
-    }
-    .await;
-    if sent.is_err() && made_here {
-        if let Some(local) = &local {
-            let _ = std::fs::remove_file(local);
+        Err(format!(
+            "{name} didn't stay in the cloud as it was put back"
+        ))
+    };
+    let sent = keeping_fresh(app, &cloud.source, FRESH_EVERY, sent).await;
+    if sent.is_err() {
+        if let Some((_, Some(file), true)) = &proxy {
+            let _ = tokio::fs::remove_file(file).await;
         }
     }
     sent?;
-    remember_local_original(&cache, &cloud.original, path);
-    forget_key(app, &cloud.original);
-    if let Some(proxy) = &proxy {
-        forget_key(app, proxy);
+    {
+        let (cache, original, path) = (cache.clone(), cloud.original.clone(), path.to_path_buf());
+        let _ = tokio::task::spawn_blocking(move || {
+            remember_local_original(&cache, &original, &path);
+        })
+        .await;
     }
-    Ok(())
+    forget_key(app, &cloud.original);
+    if let Some((key, ..)) = &proxy {
+        forget_key(app, key);
+    }
+    Ok(CloudCopy {
+        proxy: proxy.map(|(key, ..)| key).or_else(|| cloud.proxy.clone()),
+        ..cloud.clone()
+    })
 }
 
 /// Sends `path` to `key` unless R2 holds it at `size` (whether it did); another file there is refused, never replaced.
@@ -2976,12 +3136,27 @@ pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, Strin
     };
     let mut lost = Vec::new();
     let mut failed = Vec::new();
+    let mut claimed = false;
     for media in away {
         let Some(cloud) = &media.cloud else {
             continue;
         };
         if ready_proxy(records.iter().find(|record| record.source == cloud.source)).is_some() {
             continue;
+        }
+        // Only the Mac that may write the project fetches its footage back (each Mac archived hears the restore):
+        // the others wait for it, so nothing is fetched twice and no copy goes up that no media points at.
+        if !claimed && cloud_project(app, id) {
+            let (worker, owned) = (Arc::clone(app), id.to_owned());
+            tokio::task::spawn_blocking(move || {
+                worker
+                    .cloud_projects
+                    .may_write_blocking(&owned, false, false)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|why| format!("another Mac brings its footage back ({why})"))?;
+            claimed = true;
         }
         match crate::refetch::bring(app, id, media, None, "", true).await {
             Ok(_) => {}
@@ -3080,6 +3255,62 @@ pub async fn unfetchable(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String>
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn a_proxy_made_again_goes_beside_the_old_and_reads_as_its_source() {
+        let hex = "a".repeat(64);
+        let old = format!("edit/proxies/sha256/{hex}.mp4");
+        let again = proxy_again(&old, "0123456789ab");
+        assert_eq!(
+            again,
+            format!("edit/proxies/sha256/{hex}.again-0123456789ab.mp4")
+        );
+        assert!(is_proxy_again(&old, &again));
+        // Made again twice: beside the first old key, never growing.
+        let twice = proxy_again(&again, "ba9876543210");
+        assert_eq!(
+            twice,
+            format!("edit/proxies/sha256/{hex}.again-ba9876543210.mp4")
+        );
+        assert!(is_proxy_again(&again, &twice) && is_proxy_again(&old, &twice));
+        assert!(!is_proxy_again(&old, &old));
+        assert!(!is_proxy_again(
+            &old,
+            &format!("edit/proxies/sha256/{hex}.mp4.bak")
+        ));
+        assert!(valid_key(&again));
+        // The cache's cleaner reads its owner as the old key's.
+        assert_eq!(
+            crate::cache_cleanup::owner_token(&again),
+            crate::cache_cleanup::owner_token(&old)
+        );
+        let drive = proxy_again("edit/proxies/drive/1AbC_dEf/1000-2000.mp4", "ff");
+        assert_eq!(drive, "edit/proxies/drive/1AbC_dEf/1000-2000.again-ff.mp4");
+        assert_eq!(
+            hash_folder_of_key(&format!("edit/originals/sha256/{hex}/a.mp4")),
+            Some(hex)
+        );
+        assert_eq!(hash_folder_of_key("edit/originals/drive/x/a.mp4"), None);
+    }
+
+    #[tokio::test]
+    async fn an_upload_touches_its_row_while_it_runs_and_not_after() {
+        let touched = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&touched);
+        let every = Duration::from_millis(50);
+        touching(
+            every,
+            tokio::time::sleep(every * 3 + every / 2),
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        let while_running = touched.load(Ordering::SeqCst);
+        assert!((2..=3).contains(&while_running), "{while_running}");
+        tokio::time::sleep(every * 4).await;
+        assert_eq!(touched.load(Ordering::SeqCst), while_running);
+    }
 
     #[test]
     fn keys() {

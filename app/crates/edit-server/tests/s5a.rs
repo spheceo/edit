@@ -534,10 +534,15 @@ fn open(home: &Home, base: &str, start: bool) -> Client {
 }
 
 /// Waits until `check` holds, saying `what` when it never does.
-async fn until(what: &str, mut check: impl FnMut() -> bool) {
+async fn until(what: &str, check: impl FnMut() -> bool) {
+    until_within(what, PATIENCE, check).await;
+}
+
+/// `until`, for work that encodes footage for real (a bring-back): a busy Mac runner takes past `PATIENCE`.
+async fn until_within(what: &str, patience: Duration, mut check: impl FnMut() -> bool) {
     let began = std::time::Instant::now();
     while !check() {
-        assert!(began.elapsed() < PATIENCE, "never happened: {what}");
+        assert!(began.elapsed() < patience, "never happened: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -1568,7 +1573,8 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
         )
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
-    until("the footage back", || {
+    // Footage downloaded, cut, encoded and analysed again: ~20 s here, past 30 s on a busy Mac runner (Dec 16).
+    until_within("the footage back", Duration::from_secs(120), || {
         called(&world, "edit:clearRestore") == 1
     })
     .await;

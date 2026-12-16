@@ -90,6 +90,13 @@ cleaned_from?: string,
  */
 cleaned_ranges?: Array<[number, number]>, 
 /**
+ * For a cleaned copy made since Dec 16: outside `cleaned_ranges` its file
+ * holds black filler, not the original's picture (its sound is whole), so
+ * it costs only what was cleaned. There the original's picture is shown
+ * (`Project::picture_at`, cleaned.rs). False: the whole picture is in it.
+ */
+sparse?: boolean, 
+/**
  * For a cleaned copy: the clips a clean moved onto it, or onto an earlier
  * copy of the same original (#91). One of them on the original again was
  * put back there on purpose, and no clean moves it off it again.

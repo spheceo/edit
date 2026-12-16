@@ -16,9 +16,14 @@
 //!   node without a hardware GPU) uses pure-Rust CPU (`gemm`) + `sw-x264` chunks.
 //! - A project's footage is cleaned only where its timeline plays it (#61:
 //!   `CleanRequest::used`, the source seconds its clips play, in the order they
-//!   play): chunks outside them are copied as they are, so the cleaned file keeps
-//!   the source's clock at a fraction of the work, and the chunks played first
-//!   are cleaned first. A clip later trimmed out into footage not yet cleaned is
+//!   play), the chunks played first first. Since Dec 16 a chunk nothing plays is
+//!   black filler (`encode_filler`, one file per length, listed again for each such
+//!   chunk), not the source copied in: the cleaned file keeps the source's clock and
+//!   whole sound at a few KB a second outside what's played, where a copy used to
+//!   store the footage again (3.86 GB for one bodycam source). `CleanOutput::pictured`
+//!   says which stretches hold picture; the project shows the original's elsewhere
+//!   (edit-core cleaned.rs). A played chunk with nothing to remove is the source's
+//!   picture re-encoded. A clip later trimmed out into footage not yet cleaned is
 //!   cleaned by the next run, every chunk already made reused.
 //! - A chunk is named by what it was made from and how (#72): the source (`CleanRequest::source_id`,
 //!   what it is rather than which copy, so a cloud original fetched again keeps its chunks), its
@@ -108,7 +113,8 @@ pub struct CleanRequest {
     pub encoder: Option<EncoderProfile>,
     /// Source seconds `[from, to]` the output is played at, in the order they play. Only the
     /// chunks overlapping one (with `USED_MARGIN_SECONDS`) are cleaned, the first played first;
-    /// the rest are copied as they are. `None` cleans every chunk.
+    /// the rest are black filler (a chunk cleaned before for the same ask is kept as it is).
+    /// `None` cleans every chunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<Vec<[f64; 2]>>,
     /// What the source is, whichever copy of it is read (a cloud original's registry key,
@@ -145,6 +151,13 @@ pub struct CleanOutput {
     /// Chunks with something to remove left as they are because nothing plays them (`CleanRequest::used`).
     #[serde(default)]
     pub chunks_unused: usize,
+    /// Chunks nothing plays, made black filler (`CleanRequest::used`).
+    #[serde(default)]
+    pub chunks_filled: usize,
+    /// Source seconds `[from, to]` (whole chunks, merged) the output holds picture in; elsewhere
+    /// it's filler. `None`: picture throughout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictured: Option<Vec<[f64; 2]>>,
     /// Active compute backend used for neural inpainting (`"gpu (<adapter>)"` or `"cpu"`).
     #[serde(default)]
     pub backend: String,
@@ -889,6 +902,8 @@ fn clean_video_inner(
         cached: bool,
         /// Where in `req.used` it's first played (`usize::MAX` when it isn't, or there's no `used`).
         first_played: usize,
+        /// Nothing plays it and it wasn't cleaned before: black filler (`chunk_path` is the filler's).
+        filler: bool,
     }
     let mut chunks_unused = 0usize;
     let mut planned_chunks: Vec<PlannedChunk> = chunks
@@ -926,9 +941,18 @@ fn clean_video_inner(
             if unused {
                 chunks_unused += 1;
             }
+            // Nothing plays it (and it isn't such a kept chunk): filler, never the source again.
+            let filler = played == Some(None) && !(has_work && cleaned_path.is_file());
             let has_work = has_work && !unused;
-            let chunk_path = if unused {
-                path_for(false)
+            let chunk_path = if filler {
+                filler_path(
+                    &req.work_dir,
+                    f_end - f_start,
+                    src_w,
+                    src_h,
+                    fps,
+                    enc_profile,
+                )
             } else {
                 cleaned_path
             };
@@ -941,13 +965,14 @@ fn clean_video_inner(
                 chunk_path,
                 cached,
                 first_played: played.flatten().unwrap_or(usize::MAX),
+                filler,
             }
         })
         .collect();
     // The chunks to clean first, the first played first (#61), then the copies; each by its weight.
     planned_chunks.sort_by_key(|c| (!(c.has_work && !c.cached), c.first_played, c.ci));
     let weight_of = |c: &PlannedChunk| {
-        if c.cached {
+        if c.cached || c.filler {
             0.0
         } else if c.has_work {
             1.0
@@ -1138,6 +1163,60 @@ fn clean_video_inner(
         None
     };
 
+    // The filler, made once per length before the chunks (most are one length, the last its own).
+    let chunks_filled = planned_chunks.iter().filter(|c| c.filler).count();
+    let mut filled: Vec<&PathBuf> = Vec::new();
+    for c in planned_chunks.iter().filter(|c| c.filler && !c.cached) {
+        if filled.contains(&&c.chunk_path) {
+            continue;
+        }
+        filled.push(&c.chunk_path);
+        let frames = c.f_end - c.f_start;
+        match encode_filler(
+            &c.chunk_path,
+            frames,
+            src_w,
+            src_h,
+            fps,
+            enc_profile,
+            cancel,
+        ) {
+            Err(err) if matches!(enc_profile, ChunkEncoder::Nvenc) && err != "cancelled" => {
+                crate::log::warn(
+                    "clean",
+                    format!("filler on NVENC failed ({err}): made with libx264"),
+                );
+                encode_filler(
+                    &c.chunk_path,
+                    frames,
+                    src_w,
+                    src_h,
+                    fps,
+                    ChunkEncoder::Libx264,
+                    cancel,
+                )?;
+            }
+            done => done?,
+        }
+    }
+    let pictured = req.used.is_some().then(|| {
+        let mut spans: Vec<[f64; 2]> = Vec::new();
+        let mut real: Vec<(usize, usize)> = planned_chunks
+            .iter()
+            .filter(|c| !c.filler)
+            .map(|c| (c.f_start, c.f_end))
+            .collect();
+        real.sort_unstable();
+        for (f_start, f_end) in real {
+            let (from, to) = (f_start as f64 / fps, f_end as f64 / fps);
+            match spans.last_mut() {
+                Some(last) if (last[1] - from).abs() < 1e-9 => last[1] = to,
+                _ => spans.push([from, to]),
+            }
+        }
+        spans
+    });
+
     // Chunks start now (the model, GPU and samples ready): time left is measured from here.
     progress(CleanProgress {
         fraction: base_progress,
@@ -1178,7 +1257,9 @@ fn clean_video_inner(
             } else {
                 enc_profile
             };
-            let st = if pc.cached {
+            let st = if pc.filler {
+                PipelineStats::default()
+            } else if pc.cached {
                 reused_count.fetch_add(1, Ordering::Relaxed);
                 PipelineStats::default()
             } else if !pc.has_work {
@@ -1338,6 +1419,8 @@ fn clean_video_inner(
         chunks_cleaned: cleaned_count.load(Ordering::Relaxed),
         chunks_copied: copied_count.load(Ordering::Relaxed),
         chunks_unused,
+        chunks_filled,
+        pictured,
         backend: backend_label,
         encoder: enc_profile.profile_name().to_owned(),
     })
@@ -1966,6 +2049,80 @@ fn encode_untouched_chunk(
         }
     }
     run(false)
+}
+
+/// Where the black filler `frames` long for this source's chunks is kept (in its chunk folder, named as a chunk so
+/// it's pruned with them): one file for every chunk of that length nothing plays.
+fn filler_path(
+    work_dir: &Path,
+    frames: usize,
+    w: u32,
+    h: u32,
+    fps: f64,
+    enc: ChunkEncoder,
+) -> PathBuf {
+    let key = hash_hex(&("filler-v1", frames, w, h, format!("{fps:.6}"), enc.tag()));
+    work_dir.join(format!("{}fill-{key}.mp4", chunk_prefix()))
+}
+
+/// Encode `frames` of black as a chunk is (`build_chunk_encoder_cmd`: the same encoder, size, rate and timescale as a
+/// cleaned chunk), so it joins the others by stream copy. A still black picture is a few KB a second.
+fn encode_filler(
+    chunk_path: &Path,
+    frames: usize,
+    w: u32,
+    h: u32,
+    fps: f64,
+    enc: ChunkEncoder,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if is_cancelled(cancel) {
+        return Err("cancelled".into());
+    }
+    if let Some(dir) = chunk_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let mut tmp_guard = TempFileGuard::new(unique_tmp_path(chunk_path, "tmp.mp4"));
+    let mut cmd = build_chunk_encoder_cmd(tmp_guard.path(), w, h, fps, enc);
+    let mut child = crate::util::Watched::new(
+        cmd.spawn()
+            .map_err(|e| format!("filler encode spawn failed: {e}"))?,
+    );
+    let errors = stderr_tail(child.child.stderr.take());
+    let Some(mut stdin) = child.child.stdin.take() else {
+        child.stop();
+        return Err("filler encoder had no stdin".into());
+    };
+    // Black in limited-range NV12: luma 16, chroma 128.
+    let (y_len, uv_len) = (w as usize * h as usize, w as usize * h as usize / 2);
+    let mut black = vec![16u8; y_len];
+    black.resize(y_len + uv_len, 128);
+    let mut wrote = Ok(());
+    for _ in 0..frames.max(1) {
+        if is_cancelled(cancel) {
+            child.stop();
+            return Err("cancelled".into());
+        }
+        if let Err(err) = stdin.write_all(&black) {
+            wrote = Err(err);
+            break;
+        }
+    }
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|e| format!("filler encode failed: {e}"))?;
+    let said = errors.join().unwrap_or_default();
+    if let Err(err) = wrote {
+        return Err(format!("filler encode failed: {said} ({err})"));
+    }
+    if !status.success() {
+        return Err(format!("filler encode failed: {said}"));
+    }
+    std::fs::rename(tmp_guard.path(), chunk_path)
+        .map_err(|e| format!("rename filler {}: {e}", chunk_path.display()))?;
+    tmp_guard.disarm();
+    Ok(())
 }
 
 /// What this build's chunk names start with: `chunk-v<CHUNK_VERSION>-`.
@@ -2946,6 +3103,99 @@ mod tests {
         let unnamed =
             clean_video(&request(&input, &work, "e.mp4", 0.6, None), None, |_| {}).unwrap();
         assert_eq!(unnamed.chunks_reused, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mean luma of `path`'s frame at `t` seconds, and its frame count.
+    fn luma_at(path: &Path, t: f64) -> f64 {
+        let out = crate::util::ffmpeg_command()
+            .args(["-v", "error", "-ss", &format!("{t:.3}"), "-i"])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=16:8,format=gray",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout.len(), 128, "a frame at {t}");
+        out.stdout.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0
+    }
+
+    fn frame_count(path: &Path) -> usize {
+        let out = crate::util::ffmpeg_command()
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:v:0", "-f", "framemd5", "-"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .count()
+    }
+
+    // Dec 16: what nothing plays is black filler, not the source copied in again, and the file keeps the
+    // source's clock (every frame, so cuts and sound stay where they are). The filler is made once per length;
+    // a chunk cleaned before for the same ask stays picture, so trimming back out costs nothing.
+    #[test]
+    fn what_nothing_plays_is_filler_at_the_sources_clock() {
+        let dir = std::env::temp_dir().join(format!("edit-clean-filler-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("source.mp4");
+        small_clip(&input);
+        let work = dir.join("chunks");
+        let id = Some("sha256:filler");
+
+        let mut ask = request(&input, &work, "sparse.mp4", 0.5, id);
+        ask.used = Some(vec![[1.0, 2.0]]);
+        let sparse = clean_video(&ask, None, |_| {}).unwrap();
+        assert_eq!(
+            (sparse.chunks_cleaned, sparse.chunks_filled),
+            (1, 2),
+            "the first chunk cleaned, the other two filler"
+        );
+        assert_eq!(sparse.pictured, Some(vec![[0.0, 4.0]]));
+        assert_eq!(frame_count(&sparse.output), 120);
+        assert!(
+            luma_at(&sparse.output, 1.0) > 40.0,
+            "picture where it's played"
+        );
+        for t in [5.0, 11.5] {
+            assert!(luma_at(&sparse.output, t) < 20.0, "filler at {t}");
+        }
+        let fills: Vec<String> = chunks_in(&work)
+            .into_iter()
+            .filter(|n| n.contains("fill-"))
+            .collect();
+        assert_eq!(
+            fills.len(),
+            1,
+            "one filler for both chunks of a length: {fills:?}"
+        );
+
+        // Whole, the same ask cleans all three; the copy with filler is a fraction of it.
+        let mut whole_ask = request(&input, &work, "whole.mp4", 0.5, id);
+        whole_ask.used = None;
+        let whole = clean_video(&whole_ask, None, |_| {}).unwrap();
+        assert_eq!(whole.pictured, None);
+        let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+        assert!(
+            size(&sparse.output) * 2 < size(&whole.output),
+            "{} vs {}",
+            size(&sparse.output),
+            size(&whole.output)
+        );
+
+        // Played in the first chunk again: the other two were cleaned for this ask, so they stay picture.
+        let again = clean_video(&ask, None, |_| {}).unwrap();
+        assert_eq!((again.chunks_reused, again.chunks_filled), (3, 0));
+        assert_eq!(again.pictured, Some(vec![[0.0, 12.0]]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

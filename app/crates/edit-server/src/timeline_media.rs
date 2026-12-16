@@ -343,6 +343,40 @@ pub fn frames_of(
         .collect()
 }
 
+/// As `frames_of`, for a media whose picture at some of `times` is `original`'s: a sparse cleaned copy where it isn't
+/// clean (edit-core cleaned.rs) gives those from the original, never its filler.
+pub fn frames_shown(
+    processor: &Processor,
+    port: u16,
+    media: &Media,
+    original: Option<&Media>,
+    times: &[f64],
+    h: u32,
+) -> Vec<Option<Vec<u8>>> {
+    let Some(original) = original else {
+        return frames_of(processor, port, media, times, h);
+    };
+    type At = Vec<(usize, f64)>;
+    let (own, stood_in): (At, At) = times
+        .iter()
+        .copied()
+        .enumerate()
+        .partition(|(_, t)| media.pictured_through(*t, *t));
+    let mut out: Vec<Option<Vec<u8>>> = times.iter().map(|_| None).collect();
+    for (group, from) in [(own, media), (stood_in, original)] {
+        if group.is_empty() {
+            continue;
+        }
+        let at: Vec<f64> = group.iter().map(|(_, t)| *t).collect();
+        for ((slot, _), frame) in group.iter().zip(frames_of(processor, port, from, &at, h)) {
+            if let Some(one) = out.get_mut(*slot) {
+                *one = frame;
+            }
+        }
+    }
+    out
+}
+
 /// The frames as one body: their count (u32 LE), each one's length (u32; 0 for one not made), then the JPEGs.
 pub fn pack_frames(frames: &[Option<Vec<u8>>]) -> Vec<u8> {
     let total: usize = frames.iter().flatten().map(Vec::len).sum();

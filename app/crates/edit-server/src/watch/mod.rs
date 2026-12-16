@@ -30,7 +30,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
-use edit_core::{Clip, ClipContent, Project, Segment, SegmentKind};
+use edit_core::{Clip, ClipContent, Media, Project, Segment, SegmentKind};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -1368,6 +1368,15 @@ fn footage_of(project: &Project, clip: &Clip) -> Option<String> {
         .map(|id| crate::captions_core::sound_source_id(project, id))
 }
 
+/// The file whose picture of `media` a watch of `[from, to]` (and its context) reads: a sparse cleaned copy's original
+/// where the copy isn't clean (edit-core cleaned.rs).
+fn picture_of(project: &Project, media: &Media, from: f64, to: f64) -> String {
+    project
+        .picture_through(media, (from - CONTEXT).max(0.0), to + CONTEXT)
+        .path
+        .clone()
+}
+
 /// One watch of a project at a time.
 static WATCHING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Mutex::default);
@@ -1734,7 +1743,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         let spans: Vec<(f64, f64)> = lines.iter().map(|line| (line.start, line.end)).collect();
         parts.push(Part {
             media: media.id.clone(),
-            source: media.path.clone(),
+            source: picture_of(&project, media, from, to),
             uses: vec![one],
             windows: windows(&spans, from, to),
             lines,
@@ -1759,7 +1768,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
             let spans: Vec<(f64, f64)> = lines.iter().map(|line| (line.start, line.end)).collect();
             parts.push(Part {
                 media: media_id.clone(),
-                source: media.path.clone(),
+                source: picture_of(&project, media, from, to),
                 uses: uses.clone(),
                 windows: windows(&spans, from, to),
                 lines,

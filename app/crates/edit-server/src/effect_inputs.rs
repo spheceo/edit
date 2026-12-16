@@ -354,6 +354,9 @@ pub async fn effect_footage(call: Call) -> Answer {
             fixed(media.duration / 60.0, 1)
         ));
     }
+    // A sparse cleaned copy not clean through it: the original's picture (edit-core cleaned.rs; the next clean takes
+    // in what the effect was given).
+    let media = project.picture_through(&media, start, end).clone();
     let dir = crate::effects::folder(&app.store, &call.project, &name)?;
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let stem = stem_of(as_given.unwrap_or(&media.name));
@@ -735,12 +738,10 @@ async fn track(
             });
         }
         let source = anchors.first().map_or([0.0; 4], |anchor| anchor.region);
-        let (path, media_fps, from, to) = (
-            PathBuf::from(&media.path),
-            media.fps,
-            to_source_time(first),
-            to_source_time(last),
-        );
+        let (from, to) = (to_source_time(first), to_source_time(last));
+        // A sparse cleaned copy not clean through it: the original's picture (edit-core cleaned.rs).
+        let read = project.picture_through(&media, from.min(to), from.max(to));
+        let (path, media_fps) = (PathBuf::from(&read.path), read.fps);
         let tracked = tokio::task::spawn_blocking(move || {
             edit_engine::track::track_anchors_with_options(
                 &path,

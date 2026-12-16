@@ -260,7 +260,8 @@ pub async fn reframe(
         if centres.iter().any(|centre| in_clip(clip, centre, fps)) {
             continue;
         }
-        let Some(media) = video(clip).and_then(|(media, ..)| project.media(media)) else {
+        // Where a sparse cleaned copy isn't clean, its original holds the picture (edit-core cleaned.rs).
+        let Some(media) = project.clip_picture(clip) else {
             continue;
         };
         wanted
@@ -273,10 +274,10 @@ pub async fn reframe(
     let empty = Found::new();
     let mut plans: Vec<(String, f64, Camera, String)> = Vec::new();
     for clip in &clips {
-        let Some((media_id, source_in, speed)) = video(clip) else {
+        let Some((_, source_in, speed)) = video(clip) else {
             continue;
         };
-        let Some(media) = project.media(media_id) else {
+        let Some(media) = project.clip_picture(clip) else {
             continue;
         };
         let scale = fill_scale((media.width, media.height), (width, height));

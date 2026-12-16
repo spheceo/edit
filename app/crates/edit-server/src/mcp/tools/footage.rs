@@ -1117,8 +1117,12 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
         return Err("only video clips can be slowed smoothly".to_owned().into());
     };
     let (source_in, speed) = (*source_in, *speed);
-    let source = project
+    project
         .media(media)
+        .ok_or("the clip's media is missing".to_owned())?;
+    // Where a sparse cleaned copy isn't clean, its original holds the picture (edit-core cleaned.rs).
+    let source = project
+        .clip_picture(&clip)
         .ok_or("the clip's media is missing".to_owned())?
         .clone();
     if let Some(baked) = crate::slowed::smoothed_info(&source) {

@@ -652,6 +652,12 @@ pub struct Media {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cleaned_ranges: Option<Vec<[f64; 2]>>,
+    /// For a cleaned copy made since Dec 16: outside `cleaned_ranges` its file
+    /// holds black filler, not the original's picture (its sound is whole), so
+    /// it costs only what was cleaned. There the original's picture is shown
+    /// (`Project::picture_at`, cleaned.rs). False: the whole picture is in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sparse: bool,
     /// For a cleaned copy: the clips a clean moved onto it, or onto an earlier
     /// copy of the same original (#91). One of them on the original again was
     /// put back there on purpose, and no clean moves it off it again.

@@ -1,0 +1,150 @@
+//! What an edit goes out with is ready (effects.ts `waitForRenders`, broll.ts `waitForMaps`/`waitForSmoothing`): an
+//! export, a share or a language's copy never goes out with a clear picture where a graphic is, or a slowed shot still
+//! stuttering. The renders it waits on are started here; one drawn over another goes once that one has landed (a look
+//! every `LOOK`, which starts whatever has come to need drawing). Ends once every one is of its code, one failed, the
+//! asker's Cancel, or past `most`.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::{render, Needed};
+use crate::App;
+
+/// How long an export or a share waits for its graphics (each share's try: it goes on by itself after).
+pub const MOST: Duration = Duration::from_secs(20 * 60);
+const LOOK: Duration = Duration::from_secs(1);
+const STILL: &str = "still rendering";
+
+/// Whether `message` says the graphics weren't done in time: they finish by themselves, so a share waits and goes on.
+pub fn still_rendering(message: &str) -> bool {
+    message.contains(STILL) || message.contains("effect is waiting behind")
+}
+
+/// The graphics on `project`'s timeline not rendered from their code as it is (only those in `only` when given).
+pub async fn unready(
+    app: &Arc<App>,
+    project: &str,
+    only: Option<&HashSet<String>>,
+) -> Result<Vec<Needed>, String> {
+    let (worker, id) = (Arc::clone(app), project.to_owned());
+    let needed = tokio::task::spawn_blocking(move || worker.effects.needed(&worker.store, &id))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(needed
+        .into_iter()
+        .filter(|one| !one.fresh && only.is_none_or(|only| only.contains(&one.name)))
+        .collect())
+}
+
+/// Waits for `project`'s graphics (only those in `only` when given), starting any not under way.
+pub async fn renders(
+    app: &Arc<App>,
+    project: &str,
+    only: Option<&HashSet<String>>,
+    most: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let began = Instant::now();
+    let mut first = true;
+    loop {
+        let todo = unready(app, project, only).await?;
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let mut idle = false;
+        for one in &todo {
+            let Some(current) = &one.current else {
+                return Err(format!(
+                    "The {} effect was made on another computer and never rendered there: open the project there to render it.",
+                    one.name
+                ));
+            };
+            let state = app.effects.renders.state(project, &one.name, &current.key);
+            match state {
+                Some(said) if !first && said.starts_with("its render failed") => {
+                    return Err(format!("The {} effect: {said}", one.name));
+                }
+                Some(said) if began.elapsed() > most => {
+                    return Err(match said.strip_prefix("rendering, ") {
+                        _ if said.starts_with("waiting behind") => {
+                            format!(
+                                "The {} effect is {said}: export again once it's done.",
+                                one.name
+                            )
+                        }
+                        Some(frames) => format!(
+                            "The {} effect is {STILL} ({frames}): export again in a minute or two.",
+                            one.name
+                        ),
+                        None => format!(
+                            "The {} effect is {STILL}: export again in a minute or two.",
+                            one.name
+                        ),
+                    });
+                }
+                Some(_) => {}
+                None => idle = true,
+            }
+        }
+        if began.elapsed() > most {
+            return Err(format!(
+                "Its graphics are {STILL}: export again in a minute or two."
+            ));
+        }
+        // One that failed before is tried again once for this; one that only now needs drawing is started as it does.
+        if first || idle {
+            render::start_renders(app, project, None, first, false)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        first = false;
+        rest(stop).await?;
+    }
+}
+
+/// Whether `project` has slowed shots smoothing in the background now.
+pub fn smoothing_now(app: &App, project: &str) -> bool {
+    crate::mcp::tools::footage::smoothing_count(app, project) > 0
+}
+
+/// Waits for `project`'s slowed shots still smoothing in the background to be swapped in. Past `most` the edit goes as
+/// it is: a slowed shot plays, only less smoothly.
+pub async fn smoothing(
+    app: &Arc<App>,
+    project: &str,
+    most: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let began = Instant::now();
+    while began.elapsed() < most && smoothing_now(app, project) {
+        rest(stop).await?;
+    }
+    Ok(())
+}
+
+async fn rest(stop: Option<&AtomicBool>) -> Result<(), String> {
+    if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+        return Err("cancelled while waiting for its graphics".to_owned());
+    }
+    tokio::time::sleep(LOOK).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_graphics_still_rendering_wait() {
+        for said in [
+            "The map effect is still rendering (3 of 90 frames): export again in a minute or two.",
+            "The map effect is waiting behind another effect's render: export again once it's done.",
+            "Its graphics are still rendering: export again in a minute or two.",
+        ] {
+            assert!(super::still_rendering(said), "{said}");
+        }
+        assert!(!super::still_rendering(
+            "The map effect: its render failed: Chrome never answered"
+        ));
+    }
+}

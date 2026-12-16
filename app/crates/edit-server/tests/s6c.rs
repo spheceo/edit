@@ -577,6 +577,102 @@ async fn a_fast_effect_is_drawn_live_then_rendered_by_edits_compositor() {
     assert_eq!(effect_tools::TOOLS.len(), 19);
 }
 
+/// Project `id`'s export once it's in one of `states`.
+async fn export_in(client: &Client, id: &str, states: &[&str]) -> Value {
+    let started = Instant::now();
+    loop {
+        let now = client.get(&format!("/api/projects/{id}/export")).await;
+        let now = now.json()["export"].clone();
+        if states.iter().any(|state| now["state"] == *state) {
+            return now;
+        }
+        assert!(started.elapsed() < PATIENCE, "never {states:?}: {now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// An export never goes out with a clear picture where a graphic is: it waits for the render, saying so, and takes the
+/// edit the render landed in; one that can't be made fails in words; Cancel ends the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_waits_for_its_graphics_and_fails_in_words_when_one_cant_be_made() {
+    if !gpu() || common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let client = Client::open(&home);
+    let options = json!({ "options": { "format": "h264" } });
+    let mut made = Vec::new();
+    for name in ["Waits", "Elsewhere", "Cancelled"] {
+        let id = project(&client, name, 320, 180, false).await;
+        let dir = folder(&client, &id, "title-card");
+        std::fs::write(dir.join("scene.json"), FAST_SCENE).unwrap();
+        placed(&client, &id, "title-card", 30).await;
+        made.push((id, dir));
+    }
+    let export = |id: &str| {
+        let (path, options) = (format!("/api/projects/{id}/export"), options.clone());
+        let client = &client;
+        async move { client.post(&path, options).await }
+    };
+
+    let (id, _) = &made[0];
+    let asked = export(id).await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+    assert_eq!(asked.json()["started"], true, "{}", asked.text());
+    let done = export_in(&client, id, &["done", "failed"]).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert!(std::path::Path::new(done["path"].as_str().unwrap()).is_file());
+    assert!(media_of(&client, id, "title-card").effect_key.is_some());
+
+    // Whoever starts one: the edit itself is refused while a graphic was never rendered.
+    let (id, dir) = &made[1];
+    let edit = (*client.app.store.get(id).unwrap().project).clone();
+    let parsed = edit_server::exports::options_of(None).unwrap();
+    let refused = edit_server::exports::start(
+        &client.app,
+        edit,
+        parsed,
+        &home.path().join("x.mp4"),
+        edit_server::exports::Extra::default(),
+        None,
+    );
+    let refused = refused.unwrap_err();
+    assert!(refused.contains("title-card"), "{refused}");
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(export(id).await.status, StatusCode::OK);
+    let failed = export_in(&client, id, &["done", "failed"]).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("made on another computer and never rendered there"),
+        "{failed}"
+    );
+
+    // Nothing renders any more: it waits until its Cancel, and a second one is refused meanwhile.
+    client.app.effects.renders.stop();
+    let (id, _) = &made[2];
+    assert_eq!(export(id).await.status, StatusCode::OK);
+    let waits = export_in(&client, id, &["queued"]).await;
+    assert_eq!(
+        waits["waiting"],
+        "waiting for a graphic to render: title-card"
+    );
+    let second = export(id).await;
+    assert_eq!(second.status, StatusCode::BAD_REQUEST);
+    assert!(
+        second.text().contains("waiting for its graphics"),
+        "{}",
+        second.text()
+    );
+    let cancelled = client
+        .post(&format!("/api/projects/{id}/export/cancel"), json!({}))
+        .await;
+    assert_eq!(cancelled.json(), json!({ "cancelled": true }));
+    export_in(&client, id, &["cancelled"]).await;
+}
+
 /// A mock edit-webkit: the helper's protocol (JSON lines) with every frame a solid colour, and each op it was asked
 /// noted in `ops.log` beside it.
 const MOCK_WEBKIT: &str = r#"#!/usr/bin/env python3

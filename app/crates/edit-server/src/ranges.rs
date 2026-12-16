@@ -25,6 +25,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::effects::ready;
 use crate::exports::{self, ExportRecord, Extra, Mark};
 use crate::files::{is_file, now_ms, write_atomic};
 use crate::jobs::{key_of, Job, Resume};
@@ -539,6 +540,26 @@ fn run_batch(
     let parts = folder(app).join(safe(id));
     let result = (|| -> Result<(), String> {
         let options = exports::options_of(Some(&kept.options))?;
+        // Its graphics and slowed shots made first: the edit asked of it then plays what was there before, so it's
+        // taken again.
+        let mut given = given;
+        if let Some(runtime) = app.effects.runtime() {
+            let waits = runtime.block_on(ready::unready(app, id, None))?;
+            if !waits.is_empty() || ready::smoothing_now(app, id) {
+                app.jobs
+                    .step(&key, "waiting for its graphics to render", Map::new());
+                let stop = Some(&held.stop);
+                let made = runtime.block_on(async {
+                    ready::renders(app, id, None, ready::MOST, stop).await?;
+                    ready::smoothing(app, id, ready::MOST, stop).await
+                });
+                if held.stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                made?;
+                given = None;
+            }
+        }
         let now = app.store.get(id).map(|live| (*live.project).clone());
         let mut project = given.or_else(|| now.clone()).ok_or("the project is gone")?;
         if let Some(now) = now.filter(|now| !marked(now).is_empty()) {

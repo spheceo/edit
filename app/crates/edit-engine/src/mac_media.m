@@ -1489,13 +1489,26 @@ int edit_smooth(const char *path, double start, double length, double speed, dou
 }
 
 
-// The Keychain, for the sign-in's refresh token (apps/server/src/keychain.ts).
-// An item added here trusts only this program (the default access of an item
-// an app adds), so another process asking for its secret gets a prompt,
-// never the secret (the audit, Oct 23: an item made by /usr/bin/security was
-// readable by anything running as the user, through that tool). Nothing here
-// ever prompts: an item this program isn't trusted for answers
-// errSecInteractionNotAllowed. Answers are OSStatus codes (0: done).
+// The Keychain, for the sign-in's refresh token (edit-server's keychain.rs,
+// which picks the account). The login keychain's classic items, through the
+// SecItem calls, never prompting: an item this program isn't trusted for
+// answers errSecAuthFailed (-25293) or errSecInteractionNotAllowed (-25308),
+// and keychain.rs moves on to another account. Answers are OSStatus codes (0:
+// done).
+//
+// A new item trusts the programs it's given (SecAccessCreate), not only the
+// one that adds it, the default. Edit.app has two (the window, which serves
+// in itself, and Contents/Resources/edit), and each is trusted by its
+// designated requirement (its identifier and Edit's team), so every later
+// nightly of either reads it, wherever the app is. The default trust is what
+// broke sign-in on nightly-138/139 (Dec 16): the Bun server, running as
+// Resources/edit, had made `native-home-…`, and the window that serves now
+// couldn't read it (-25293), nor delete it (-25244). Never trusted is
+// anything outside Edit.app: an item /usr/bin/security makes is readable by
+// anything running as the user, through that tool (the audit, Oct 23). The
+// data-protection keychain would need keychain-access-groups, an entitlement
+// only a provisioning profile grants, which Resources/edit (a bare program)
+// can't carry.
 static NSDictionary *keychain_item(const char *service, const char *account) {
     return @{
         (id)kSecClass: (id)kSecClassGenericPassword,
@@ -1504,25 +1517,57 @@ static NSDictionary *keychain_item(const char *service, const char *account) {
     };
 }
 
-int edit_keychain_get(const char *service, const char *account, char *out, size_t capacity, size_t *length) {
+// `modified`: when the item last changed, in seconds since 1970.
+int edit_keychain_get(const char *service, const char *account, char *out, size_t capacity, size_t *length,
+                      double *modified) {
     @autoreleasepool {
         SecKeychainSetUserInteractionAllowed(false);
         NSMutableDictionary *query = [keychain_item(service, account) mutableCopy];
         query[(id)kSecReturnData] = @YES;
+        query[(id)kSecReturnAttributes] = @YES;
         query[(id)kSecMatchLimit] = (id)kSecMatchLimitOne;
         CFTypeRef found = NULL;
         OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &found);
         if (status != errSecSuccess) return (int)status;
-        NSData *data = (__bridge_transfer NSData *)found;
+        NSDictionary *answer = (__bridge_transfer NSDictionary *)found;
+        NSData *data = answer[(id)kSecValueData];
+        if (![data isKindOfClass:[NSData class]]) return (int)errSecDecode;
         if (data.length + 1 > capacity) return (int)errSecBufferTooSmall;
         memcpy(out, data.bytes, data.length);
         out[data.length] = 0;
         *length = data.length;
+        NSDate *changed = answer[(id)kSecAttrModificationDate];
+        *modified = [changed isKindOfClass:[NSDate class]] ? changed.timeIntervalSince1970 : 0;
         return 0;
     }
 }
 
-int edit_keychain_set(const char *service, const char *account, const char *value) {
+// Who a new item trusts: this program and each of `trusted` (paths) that is a
+// signed program. Only what can be trusted is: NULL leaves the default (this
+// program alone).
+static SecAccessRef keychain_access(const char *service, const char *const *trusted, size_t count) {
+    NSMutableArray *programs = [NSMutableArray array];
+    SecTrustedApplicationRef program = NULL;
+    if (SecTrustedApplicationCreateFromPath(NULL, &program) == errSecSuccess) {
+        [programs addObject:(__bridge_transfer id)program];
+    }
+    for (size_t index = 0; index < count; index++) {
+        program = NULL;
+        if (SecTrustedApplicationCreateFromPath(trusted[index], &program) == errSecSuccess) {
+            [programs addObject:(__bridge_transfer id)program];
+        }
+    }
+    if (programs.count < 2) return NULL;
+    SecAccessRef access = NULL;
+    NSString *name = [NSString stringWithUTF8String:service];
+    if (SecAccessCreate((__bridge CFStringRef)name, (__bridge CFArrayRef)programs, &access) != errSecSuccess) {
+        return NULL;
+    }
+    return access;
+}
+
+int edit_keychain_set(const char *service, const char *account, const char *value, const char *const *trusted,
+                      size_t count) {
     @autoreleasepool {
         SecKeychainSetUserInteractionAllowed(false);
         NSDictionary *item = keychain_item(service, account);
@@ -1531,6 +1576,8 @@ int edit_keychain_set(const char *service, const char *account, const char *valu
         if (status != errSecItemNotFound) return (int)status;
         NSMutableDictionary *added = [item mutableCopy];
         added[(id)kSecValueData] = data;
+        SecAccessRef access = keychain_access(service, trusted, count);
+        if (access) added[(id)kSecAttrAccess] = (__bridge_transfer id)access;
         return (int)SecItemAdd((__bridge CFDictionaryRef)added, NULL);
     }
 }

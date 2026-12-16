@@ -1,0 +1,296 @@
+//! One Edit window per home, however it's opened (Sphe, Dec 16: the team's Docks showed three or more Edits at
+//! once). Nothing stopped a second window: an update replaces Edit.app under the running one, so macOS no longer
+//! counts that one as Edit.app and opens another from the Dock, Finder or Spotlight; `edit app` runs the binary
+//! directly; and an update or a restart opens the new window with `open -n` while the old one is still going. A
+//! second window also took the first for an old server on its port (main.rs `leftover_server`) and, on Quit,
+//! killed it.
+//!
+//! The window holds `<home>/window.lock` for its life and answers on `<home>/window.sock`. A window opened while
+//! another holds the home asks that one to come to the front (onto its page, when it was given one) and goes
+//! before it's ever a window, so the Dock never shows it. A window opened to replace the one before (an update, a
+//! relaunch: `--replacing`, `--relaunched`) waits for that one to let go instead, as does one opened while the
+//! other is quitting. Each home has its own: a dev window (`--dev`) and the installed Edit run side by side.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How long a window replacing another (or opened while it quits) waits for it to go.
+pub const HANDOVER: Duration = Duration::from_secs(30);
+/// How long the window holding the home has to answer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(3);
+/// A socket path longer than this doesn't fit `sockaddr_un` on a Mac (104 bytes with its end).
+const SOCKET_PATH_MOST: usize = 100;
+
+/// The home's window lock and socket, held until this program ends or lets go (`let_go`).
+static HELD: Mutex<Option<(File, PathBuf)>> = Mutex::new(None);
+
+/// This program is the home's window.
+pub struct Held {
+    lock: File,
+    socket: PathBuf,
+    listener: Option<UnixListener>,
+}
+
+/// What the window holding the home said when asked to come forward.
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    Shown,
+    /// It's quitting: the home is free in a moment.
+    Closing,
+    /// No answer (it's starting, and will read the ask once it's up), or no socket.
+    Silent,
+}
+
+/// Where the home's window answers: in the home, or (a home whose path is too long for a socket) the temp folder.
+fn socket_path(home: &Path) -> PathBuf {
+    let inside = home.join("window.sock");
+    if inside.as_os_str().len() <= SOCKET_PATH_MOST {
+        return inside;
+    }
+    // FNV-1a: the same in every build, as the window asking may be another build than the one answering.
+    let hash = home
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    std::env::temp_dir().join(format!("edit-window-{hash:016x}.sock"))
+}
+
+/// Takes the home for this window, or asks the window holding it to come forward (onto `page`, a path of Edit's,
+/// when given). `replacing`: this window replaces the one before, which is going: wait for it. None: another window
+/// has the home, and this one should go.
+pub fn claim(home: &Path, page: Option<&str>, replacing: bool) -> Option<Held> {
+    let _ = std::fs::create_dir_all(home);
+    let mut until = Instant::now() + if replacing { HANDOVER } else { Duration::ZERO };
+    let mut asked = false;
+    loop {
+        if let Some(held) = hold(home) {
+            return Some(held);
+        }
+        if Instant::now() >= until {
+            if asked {
+                return None;
+            }
+            asked = true;
+            match ask(home, page) {
+                Reply::Closing => until = Instant::now() + HANDOVER,
+                Reply::Shown | Reply::Silent => return None,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The home's lock, when no other window holds it, with its socket bound.
+fn hold(home: &Path) -> Option<Held> {
+    let mut lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join("window.lock"))
+        .ok()?;
+    lock.try_lock().ok()?;
+    // Which program holds it, for whoever looks.
+    let _ = lock.set_len(0);
+    let _ = writeln!(lock, "{}", std::process::id());
+    let socket = socket_path(home);
+    // One left by a window that ended without letting go: the lock says it's gone.
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket)
+        .map_err(|error| eprintln!("edit: {}: {error}", socket.display()))
+        .ok();
+    Some(Held {
+        lock,
+        socket,
+        listener,
+    })
+}
+
+/// Asks the window holding the home to come forward.
+fn ask(home: &Path, page: Option<&str>) -> Reply {
+    let socket = socket_path(home);
+    // The window that holds it binds its socket just after taking the lock.
+    let mut stream = None;
+    for _ in 0..10 {
+        if let Ok(connected) = UnixStream::connect(&socket) {
+            stream = Some(connected);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Some(mut stream) = stream else {
+        return Reply::Silent;
+    };
+    let line = match page {
+        Some(page) => format!("show {page}\n"),
+        None => "show\n".to_owned(),
+    };
+    if stream.write_all(line.as_bytes()).is_err() {
+        return Reply::Silent;
+    }
+    let _ = stream.set_read_timeout(Some(ANSWER_WITHIN));
+    let mut said = String::new();
+    let _ = BufReader::new(stream).read_line(&mut said);
+    match said.trim() {
+        "shown" => Reply::Shown,
+        "closing" => Reply::Closing,
+        _ => Reply::Silent,
+    }
+}
+
+/// The page asked for in an ask's line: `show` (none) or `show <path>`.
+fn asked_page(line: &str) -> Option<Option<String>> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line == "show" {
+        return Some(None);
+    }
+    let page = line.strip_prefix("show ")?;
+    Some(page.starts_with('/').then(|| page.to_owned()))
+}
+
+/// The path (with its query) of `page`, a URL of Edit's, for the window holding the home to show.
+pub fn page_path(page: &str) -> Option<String> {
+    let url = page.parse::<tauri::Url>().ok()?;
+    let mut path = url.path().to_owned();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    (path.starts_with('/') && !path.contains(['\r', '\n'])).then_some(path)
+}
+
+impl Held {
+    /// Holds the home until this program ends or lets go, answering windows opened meanwhile: `show(page)` brings
+    /// this one forward (onto `page` when one was asked for), false when it's quitting.
+    pub fn answer(self, show: impl Fn(Option<String>) -> bool + Send + 'static) {
+        if let Ok(mut held) = HELD.lock() {
+            *held = Some((self.lock, self.socket));
+        }
+        let Some(listener) = self.listener else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("edit-window-asks".to_owned())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(ANSWER_WITHIN));
+                    let mut line = String::new();
+                    let Ok(reader) = stream.try_clone() else {
+                        continue;
+                    };
+                    let _ = BufReader::new(reader).read_line(&mut line);
+                    let Some(page) = asked_page(&line) else {
+                        continue;
+                    };
+                    let reply = if show(page) { "shown\n" } else { "closing\n" };
+                    let _ = (&stream).write_all(reply.as_bytes());
+                }
+            });
+    }
+}
+
+/// Lets go of the home at once (a new window, opened to replace this one, takes it over as this one goes).
+pub fn let_go() {
+    let held = HELD.lock().ok().and_then(|mut held| held.take());
+    if let Some((lock, socket)) = held {
+        let _ = std::fs::remove_file(socket);
+        drop(lock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    /// A second window on a home is refused and brings the first forward, onto the page it was given; a window on
+    /// another home (the dev window beside the installed Edit) is its own.
+    #[test]
+    fn a_second_window_brings_the_first_forward_and_goes() {
+        let home = tempfile::tempdir().unwrap();
+        let first = claim(home.path(), None, false).expect("the first window takes the home");
+        let (told, heard) = mpsc::channel();
+        first.answer(move |page| {
+            let _ = told.send(page);
+            true
+        });
+        assert!(claim(home.path(), None, false).is_none());
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+        assert!(claim(home.path(), Some("/p/abc?at=3"), false).is_none());
+        assert_eq!(
+            heard.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Some("/p/abc?at=3".to_owned())
+        );
+        let dev = tempfile::tempdir().unwrap();
+        assert!(
+            claim(dev.path(), None, false).is_some(),
+            "another home is another window's"
+        );
+        let_go();
+    }
+
+    /// A window replacing another (an update, a relaunch) waits for it to let go, then takes the home; one opened
+    /// while the other quits does the same.
+    #[test]
+    fn a_window_replacing_another_waits_for_it() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().to_path_buf();
+        let first = hold(&path).expect("the first window takes the home");
+        let going = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(first);
+        });
+        let started = Instant::now();
+        assert!(claim(&path, None, true).is_some());
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        going.join().unwrap();
+
+        // Quitting: it says so, and the new one waits for it.
+        let other = tempfile::tempdir().unwrap();
+        let quitting = hold(other.path()).expect("the first window takes the home");
+        let asks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asks);
+        let socket = quitting.socket.clone();
+        let listener = quitting.listener.expect("its socket");
+        let lock = quitting.lock;
+        let answering = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            counted.fetch_add(1, Ordering::SeqCst);
+            (&stream).write_all(b"closing\n").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = std::fs::remove_file(socket);
+            drop(lock);
+        });
+        assert!(claim(other.path(), None, false).is_some());
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+        answering.join().unwrap();
+    }
+
+    #[test]
+    fn asks_and_pages_are_read_strictly() {
+        assert_eq!(asked_page("show\n"), Some(None));
+        assert_eq!(asked_page("show /p/a\n"), Some(Some("/p/a".to_owned())));
+        assert_eq!(asked_page("show http://x/"), Some(None));
+        assert_eq!(asked_page("quit\n"), None);
+        assert_eq!(
+            page_path("http://127.0.0.1:7700/p/abc?t=1").as_deref(),
+            Some("/p/abc?t=1")
+        );
+        assert_eq!(page_path("not a url"), None);
+        let long = PathBuf::from(format!("/tmp/{}", "h".repeat(120)));
+        let socket = socket_path(&long);
+        assert!(socket.as_os_str().len() <= SOCKET_PATH_MOST + 40);
+        assert_eq!(socket, socket_path(&long), "the same for every window");
+    }
+}

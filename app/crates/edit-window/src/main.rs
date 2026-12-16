@@ -42,6 +42,12 @@
 //! Either way the server can say `quit` (`edit stop`): the window closes and
 //! leaves the server, which is stopping itself. `open` (`edit open`) shows a
 //! page in front, as a notice's click does.
+//!
+//! One window per home (src/single.rs): opened again while one is open, Edit
+//! brings that one forward and goes before it's a window. A window opening
+//! the new build after an update or a relaunch waits for the old one to let
+//! go, and the old one lets go as it opens it and is gone within
+//! `EXIT_WITHIN` even if its exit stalls.
 
 #[cfg(target_os = "macos")]
 mod dock_icon;
@@ -52,6 +58,7 @@ mod notices;
 #[cfg(target_os = "macos")]
 mod preview;
 mod serving;
+mod single;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -87,7 +94,7 @@ fn main() -> ExitCode {
             .cloned()
     };
     if let Some(url) = flag("--url") {
-        run(&url, None, true, None, false);
+        run(&url, None, true, None, false, None);
     }
     // Opened from Finder: the login shell's PATH and keys for the server inside, before any thread starts.
     edit_server::config::adopt_shell_env();
@@ -104,6 +111,13 @@ fn main() -> ExitCode {
     };
     // The home for everything in this process that looks for it (the server's token, below), before any thread.
     std::env::set_var("EDIT_HOME", &home);
+    // One window per home: one open already is brought forward instead, and this program goes before it's a window.
+    let replacing = args.iter().any(|arg| arg == "--replacing") || flag("--relaunched").is_some();
+    let asked_page = flag("--page").and_then(|page| single::page_path(&page));
+    let Some(held) = single::claim(&home, asked_page.as_deref(), replacing) else {
+        eprintln!("edit: Edit is already open for {}", home.display());
+        return ExitCode::SUCCESS;
+    };
     // Host mode (the installed home's login service) serves, started now if it isn't; the window is only its window.
     let host = home == edit_server::files::user_home().join(".edit") && host_mode();
     let (server, port) = if host && start_service(port) {
@@ -122,6 +136,7 @@ fn main() -> ExitCode {
         false,
         flag("--relaunched"),
         host,
+        Some(held),
     );
 }
 
@@ -168,13 +183,15 @@ fn same_origin(page: &str, home: &str) -> bool {
 /// Opens the editor at `url` and runs until the window closes (or, with
 /// `watch_stdin`, until stdin closes). `relaunched`: the server's build this
 /// window was opened again for. `host`: the server is the login service's, and
-/// Quit (not closing the window) stops it.
+/// Quit (not closing the window) stops it. `held`: the home this window is
+/// the one window of (none for a `--url` window).
 fn run(
     url: &str,
     server: Option<(Server, u16)>,
     watch_stdin: bool,
     relaunched: Option<String>,
     host: bool,
+    held: Option<single::Held>,
 ) -> ! {
     let url: Url = url.parse().unwrap_or_else(|_| fail("bad URL"));
     #[cfg(target_os = "macos")]
@@ -210,6 +227,7 @@ fn run(
     let local = url.clone();
     let told = Arc::clone(&leaving);
     let gone = Arc::clone(&leaving);
+    let quitting = [Arc::clone(&closing), Arc::clone(&leaving)];
     let builder = tauri::Builder::default();
     // The native preview: the page's viewer drawn by the engine in a layer under it.
     #[cfg(target_os = "macos")]
@@ -249,6 +267,21 @@ fn run(
             if let Some(ending) = ending {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || follow_server(&handle, &ending, &gone));
+            }
+            // Edit opened again while this window is: this one comes forward, unless it's going (closed, quit,
+            // or opening its replacement), when the new one waits for it to and opens.
+            if let Some(held) = held {
+                let handle = app.handle().clone();
+                held.answer(move |page| {
+                    if quitting.iter().any(|going| going.load(Ordering::SeqCst)) {
+                        return false;
+                    }
+                    match page {
+                        Some(page) => show_page(&handle, &page),
+                        None => bring_forward(&handle),
+                    }
+                    true
+                });
             }
             #[cfg(target_os = "macos")]
             notices::init(app.handle());
@@ -340,7 +373,9 @@ fn follow_server(
             handle.exit(0);
         }
         Ok(serving::Ended::Restart(exe)) => {
-            if !open_again(handle, &exe) {
+            if open_again(handle, &exe) {
+                hand_over();
+            } else {
                 eprintln!("edit: updated; open Edit again to run the new build");
             }
             leaving.store(true, Ordering::SeqCst);
@@ -350,23 +385,43 @@ fn follow_server(
     }
 }
 
-/// Opens this app again as `exe` (an update's new build) with this window's arguments, onto the page it shows:
-/// Edit.app through `open -n` (LaunchServices, so the Dock follows it), a bare binary as a process of its own.
-fn open_again(handle: &AppHandle, exe: &Path) -> bool {
-    let window = handle.get_webview_window("main");
-    let page = window.as_ref().and_then(|window| window.url().ok());
-    let mut args: Vec<String> = std::env::args()
-        .skip(1)
+/// How long a window that opened its replacement has to be gone: its exit stalling (a teardown that hangs) would
+/// leave two Edits in the Dock.
+const EXIT_WITHIN: Duration = Duration::from_secs(10);
+
+/// Lets the replacement just opened have the home at once, and makes sure this program is gone soon after.
+fn hand_over() {
+    single::let_go();
+    std::thread::spawn(|| {
+        std::thread::sleep(EXIT_WITHIN);
+        std::process::exit(0);
+    });
+}
+
+/// The arguments a window opened again is given: this one's, onto `page`, replacing this one (it waits for this
+/// one to let go of the home rather than bringing it forward).
+fn again_args(args: impl Iterator<Item = String>, page: Option<&str>) -> Vec<String> {
+    let mut again: Vec<String> = args
         .scan(false, |skip, arg| {
-            let keep = !*skip && arg != "--page" && arg != "--relaunched";
+            let keep = !*skip && !matches!(arg.as_str(), "--page" | "--relaunched" | "--replacing");
             *skip = arg == "--page" || arg == "--relaunched";
             Some(keep.then_some(arg))
         })
         .flatten()
         .collect();
-    if let Some(page) = &page {
-        args.extend(["--page".to_owned(), page.to_string()]);
+    if let Some(page) = page {
+        again.extend(["--page".to_owned(), page.to_owned()]);
     }
+    again.push("--replacing".to_owned());
+    again
+}
+
+/// Opens this app again as `exe` (an update's new build) with this window's arguments, onto the page it shows:
+/// Edit.app through `open -n` (LaunchServices, so the Dock follows it), a bare binary as a process of its own.
+fn open_again(handle: &AppHandle, exe: &Path) -> bool {
+    let window = handle.get_webview_window("main");
+    let page = window.as_ref().and_then(|window| window.url().ok());
+    let args = again_args(std::env::args().skip(1), page.as_ref().map(Url::as_str));
     let bundle = exe.ancestors().nth(3).filter(|bundle| {
         cfg!(target_os = "macos") && bundle.extension().is_some_and(|ext| ext == "app")
     });
@@ -554,6 +609,7 @@ fn relaunch(handle: &AppHandle, ours: &Ours, build: &str) -> bool {
     ours.leaving.store(true, Ordering::SeqCst);
     let left = ours.server.lock().ok().and_then(|mut server| server.take());
     drop(left);
+    hand_over();
     handle.exit(0);
     true
 }
@@ -614,11 +670,7 @@ fn follow_focus(
                     }
                 }
                 if answer.focus {
-                    if let Some(window) = handle.get_webview_window("main") {
-                        let _ = window.unminimize();
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
+                    bring_forward(handle);
                 }
                 #[cfg(target_os = "macos")]
                 for notice in &answer.notices {
@@ -690,14 +742,21 @@ fn open_in_browser(url: &Url) {
     }
 }
 
+/// Brings the window to the front, out of the Dock if it was minimized.
+fn bring_forward(handle: &AppHandle) {
+    if let Some(window) = handle.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 /// Brings the window forward on `path`, as a notice's click does (the page follows `edit:open`).
 fn show_page(handle: &AppHandle, path: &str) {
     let Some(window) = handle.get_webview_window("main") else {
         return;
     };
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    bring_forward(handle);
     if let Ok(detail) = serde_json::to_string(path) {
         let _ = window.eval(format!(
             "window.dispatchEvent(new CustomEvent('edit:open', {{ detail: {detail} }}))"
@@ -821,7 +880,9 @@ fn own_programs() -> Vec<PathBuf> {
 /// A server on `port` that is this app's own, left running by an earlier
 /// window (it crashed, was killed, or opened the app again after an update):
 /// taken over, so quitting stops it. Anything else on the port (`edit serve`
-/// in a terminal, a dev server) is only opened onto, never stopped.
+/// in a terminal, a dev server) is only opened onto, never stopped, and so is
+/// another window serving inside itself (another home's: the dev window's
+/// beside the installed one), which is the same program but no leftover.
 fn leftover_server(port: u16) -> Option<Server> {
     let ours = own_programs();
     let listening = Command::new("/usr/sbin/lsof")
@@ -832,8 +893,22 @@ fn leftover_server(port: u16) -> Option<Server> {
     String::from_utf8_lossy(&listening.stdout)
         .lines()
         .filter_map(|line| line.trim().parse::<u32>().ok())
-        .find(|pid| program_of(*pid).is_some_and(|program| ours.contains(&program)))
+        .find(|pid| program_of(*pid).is_some_and(|program| ours.contains(&program)) && serves(*pid))
         .map(Server::Leftover)
+}
+
+/// Whether process `pid` runs the server program's `serve` (not a window).
+fn serves(pid: u32) -> bool {
+    Command::new("/bin/ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|shown| serving_command(&String::from_utf8_lossy(&shown.stdout)))
+}
+
+/// Whether a command line (`ps`'s) is a server's: `… serve [--port N …]`.
+fn serving_command(line: &str) -> bool {
+    line.split_whitespace().any(|word| word == "serve")
 }
 
 /// The program process `pid` runs, as `ps` names it (macOS: its full path).
@@ -931,7 +1006,10 @@ fn leads_group(_pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{alive, ask_focus, same_origin, stop, Answer, Build, Notice, Server};
+    use super::{
+        again_args, alive, ask_focus, same_origin, serving_command, stop, Answer, Build, Notice,
+        Server,
+    };
     #[cfg(unix)]
     use super::{signal, Signal};
     use std::io::{BufRead, BufReader, Read, Write};
@@ -1115,6 +1193,52 @@ mod tests {
             ..Build::default()
         };
         assert_eq!(odd.to_send(true), None);
+    }
+
+    /// A window opened again after an update replaces this one: its page, no older page or build, and
+    /// `--replacing` once, so it waits for this one to go rather than bringing it forward.
+    #[test]
+    fn a_window_opened_again_replaces_this_one() {
+        let args = [
+            "--port",
+            "7710",
+            "--page",
+            "http://127.0.0.1:7710/old",
+            "--relaunched",
+            "nightly-140",
+            "--replacing",
+            "--dev",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            again_args(args.into_iter(), Some("http://127.0.0.1:7710/p/a")),
+            [
+                "--port",
+                "7710",
+                "--dev",
+                "--page",
+                "http://127.0.0.1:7710/p/a",
+                "--replacing"
+            ]
+        );
+        assert_eq!(again_args(std::iter::empty(), None), ["--replacing"]);
+    }
+
+    /// Only a server program's `serve` on the port is taken over, never another window serving inside itself.
+    #[test]
+    fn only_a_serve_is_a_leftover() {
+        assert!(serving_command(
+            "/Applications/Edit.app/Contents/MacOS/edit-window serve --port 7700"
+        ));
+        assert!(serving_command(
+            "/Users/a/Applications/Edit.app/Contents/Resources/edit serve --port 7700"
+        ));
+        assert!(!serving_command(
+            "/Applications/Edit.app/Contents/MacOS/edit-window --port 7700 --relaunched nightly-141 --page http://127.0.0.1:7700/"
+        ));
+        assert!(!serving_command(
+            "/Applications/Edit.app/Contents/MacOS/edit-window --dev"
+        ));
     }
 
     #[test]

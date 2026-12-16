@@ -235,6 +235,9 @@ async fn mock() -> (String, Shared) {
 
 /// An Edit on a temporary home signed in to the mock relay (a relay token, so a teacher), hearing without waits.
 fn open(home: &Home, base: &str) -> Client {
+    // The engine keeps one cache folder for the whole process: left to itself it's the first test's home, gone (with
+    // the faces the other tests put there) as that test ends.
+    edit_engine::util::use_cache_dir(Path::new(env!("CARGO_TARGET_TMPDIR")).join("s6a4-cache"));
     let client = Client::open(home);
     let app = &client.app;
     app.accounts.configure(|settings| {

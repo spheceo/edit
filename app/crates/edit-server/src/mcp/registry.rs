@@ -1,4 +1,4 @@
-//! The MCP tools' declarations and who answers each (mcp/registry.ts): the 133 tools as `tools.json` declares them
+//! The MCP tools' declarations and who answers each (mcp/registry.ts): the 130 tools as `tools.json` declares them
 //! (names, descriptions, schemas, the very file the Bun server reads), the 15 kept loaded upfront (`CORE_TOOLS`; every
 //! other one carries `_meta["anthropic/alwaysLoad"]: false` so Claude Code defers its schema behind ToolSearch), the
 //! tools an add-on gives (`withheld`), and the handler each tool name runs (`crate::mcp::tools`).

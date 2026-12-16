@@ -1,4 +1,4 @@
-import type { BuildStatus, ChatTurn, DocComment, DocFile, Choice, Focus, Kind, Research, ReviewApproval, ReviewBlock, ReviewNote, ImportProgress, Script, Snapshot, Summary, Version, VideoCheck, Footage, TrelloCard } from "./types";
+import type { BuildStatus, ChatTurn, DocComment, DocFile, Choice, Focus, Kind, Research, ReviewApproval, ReviewBlock, ReviewNote, ImportProgress, Script, Snapshot, Summary, Version, VideoCheck, TrelloCard } from "./types";
 import type { CutSource } from "@edit/types/script_cut";
 import { byPerson } from "../lib/api";
 import { kindOf, postFile, type Accept, type ChatFile, type Uploader } from "../lib/chatFiles";
@@ -138,7 +138,7 @@ export const replyReviewNote = (id: string, noteId: string, text: string) =>
 export const checkReviewNote = (id: string, noteId: string, verdict: "confirmed" | "notFixed", text?: string) =>
   http<void>(`/api/writer/scripts/${id}/review/notes/${noteId}/check`, json({ verdict, text }));
 
-/** What a reviewer would flag that a count can find (commentary::audit, claude::team_flags), shown before sharing. */
+/** What a reviewer would flag that a count can find (claude::team_flags), shown before sharing. */
 export const scriptAudit = (id: string) =>
   http<{ flags: string[] }>(`/api/writer/scripts/${id}/audit`);
 
@@ -191,10 +191,6 @@ export const checkVideos = (lines: string[]) =>
 
 export const buildStatus = (id: string) =>
   http<BuildStatus | null>(`/api/writer/scripts/${id}/build`);
-
-/** A commentary project, its links read in as sources (the first is the brief); `channel`: a channel's (Edit V2, Nov 21). */
-export const createCommentary = (title: string, links: string[], channel?: string) =>
-  http<Script>("/api/writer/scripts/commentary", json({ title, links, ...byPerson(), ...(channel ? { channel } : {}) }));
 
 /** A new Google Doc from the script (a Word file in base64), as Repack exports. */
 export const exportDoc = (id: string, draft: boolean, docx: string) =>
@@ -269,12 +265,6 @@ export const restoreScript = (id: string) =>
 
 /** A script starter's photo, kept on this Mac: a src for <img>, or null (show initials). */
 export const avatarSrc = async (_sub: string, picture: string): Promise<string | null> => `/api/avatar?url=${encodeURIComponent(picture)}`;
-
-/** A commentary's downloaded footage; asking starts what's missing (footage.rs). */
-export const getFootage = (id: string) => (http<Footage>(`/api/writer/scripts/${id}/footage`));
-
-/** Where a downloaded stretch of a commentary's footage plays from. */
-export const footageUrl = (id: string, file: string) => `/api/writer/scripts/${id}/footage/${encodeURIComponent(file)}`;
 
 
 /** Remembers the channel picked for a Trello card's board/list, so later cards propose it (#104). */

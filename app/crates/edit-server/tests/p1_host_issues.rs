@@ -690,7 +690,6 @@ async fn writer_scripts_are_listed_resolved_outlined_and_their_notes_read() {
         .await;
     assert_eq!(outline.status, StatusCode::OK, "{}", outline.text());
     let outline = outline.json();
-    assert_eq!(outline["commentary"], false);
     assert_eq!(outline["durationMs"], 1500.0);
     let items = outline["items"].as_array().unwrap();
     assert_eq!(items[0]["role"], "intro");

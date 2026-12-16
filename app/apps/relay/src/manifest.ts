@@ -2,7 +2,9 @@
 // "Contract v2"): kinds of work, not infrastructure (the user: "this person can
 // do subtitles, but they can't do editing"). Served at
 // `GET /.well-known/spheceo-app.json`, public. Capability ids are forever:
-// rename a label, never an id. Edit itself enforces them from the token's
+// rename a label, never an id; an id whose work Edit no longer does leaves the
+// list and is never given to other work (a token still carrying it is read
+// like any perm Edit doesn't know). Edit itself enforces them from the token's
 // `perms`; the relay needs only `use`, except voice generation, which is paid
 // and comes with editing (the user: "if someone has the permission to edit,
 // say bodycam, they should get full perms around voice generation"): any
@@ -31,8 +33,6 @@ export const CAPABILITIES = {
   bodycam: "edit.bodycam",
   interrogation: "edit.interrogation",
   courtroom: "edit.courtroom",
-  commentary: "edit.commentary",
-  horror: "edit.horror",
   shorts: "edit.shorts",
 } as const;
 
@@ -44,7 +44,6 @@ export const SCRIPT_CAPABILITIES = [
   { id: "scripts.foia-compilation", label: "Bodycam compilations", description: "2 to 20 bodycam (FOIA) cases in one compilation script, standard (\"When…\") or hidden.", group: "Scripts from footage" },
   { id: "scripts.courtroom", label: "Courtroom", description: "One case's hearing into a courtroom script, including one hearing split across several videos.", group: "Scripts from footage" },
   { id: "scripts.courtroom-compilation", label: "Courtroom compilations", description: "Several cases' hearings in one courtroom script.", group: "Scripts from footage" },
-  { id: "scripts.commentary", label: "Commentary", description: "A voiceover essay from articles, videos and Docs, with clips found and placed.", group: "Other scripts" },
   { id: "review.lessons", label: "Teach the scripts from feedback", description: "Turn reviewers' feedback into lessons and keep them. Lessons are shared by every Mac and change everyone's builds.", group: "Teaching" },
 ];
 
@@ -75,8 +74,6 @@ export function manifest() {
       { id: CAPABILITIES.bodycam, label: "Bodycam edits", description: "Full edits in the bodycam style: script import, cutting, voice-overs, the agent, research, maps, music, export and review.", group: "Kinds of video" },
       { id: CAPABILITIES.interrogation, label: "Interrogation edits", description: "Full edits in the interrogation style, voice-overs included.", group: "Kinds of video" },
       { id: CAPABILITIES.courtroom, label: "Courtroom edits", description: "Full edits in the courtroom style, voice-overs included.", group: "Kinds of video" },
-      { id: CAPABILITIES.commentary, label: "Commentary edits", description: "Narrated video essays, source clips, researched B-roll and motion graphics, voice-overs included.", group: "Kinds of video" },
-      { id: CAPABILITIES.horror, label: "Horror edits", description: "Narrated internet-mystery and disturbing-internet documentaries in the analog horror look, voice-overs included.", group: "Kinds of video" },
       { id: CAPABILITIES.shorts, label: "Shorts", description: "9:16 YouTube Shorts: a video's highlights cut to 45–60 seconds, reframed, subtitled and scored.", group: "Kinds of video" },
       ...SCRIPT_CAPABILITIES,
       ...IDEA_CAPABILITIES,
@@ -84,7 +81,7 @@ export function manifest() {
     ],
     presets: [
       { id: "subtitles", label: "Subtitles only", capabilities: [CAPABILITIES.subtitles] },
-      { id: "editor", label: "Editor", capabilities: [CAPABILITIES.bodycam, CAPABILITIES.interrogation, CAPABILITIES.courtroom, CAPABILITIES.commentary, CAPABILITIES.horror, CAPABILITIES.shorts, CAPABILITIES.subtitles] },
+      { id: "editor", label: "Editor", capabilities: [CAPABILITIES.bodycam, CAPABILITIES.interrogation, CAPABILITIES.courtroom, CAPABILITIES.shorts, CAPABILITIES.subtitles] },
       { id: "writer", label: "Script writer", capabilities: ["scripts.interrogation", "scripts.interrogation-compilation"] },
       { id: "ideas", label: "Repackager", capabilities: IDEA_CAPABILITIES.map((one) => one.id) },
       { id: "full", label: "Everything", capabilities: [...Object.values(CAPABILITIES), ...SCRIPT_CAPABILITIES.map((one) => one.id), ...IDEA_CAPABILITIES.map((one) => one.id), ...TEACH_CAPABILITIES.map((one) => one.id)] },

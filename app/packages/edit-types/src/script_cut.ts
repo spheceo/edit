@@ -67,7 +67,7 @@ const pair = (at: number, source: Media, start: number, duration: number, source
 };
 
 const shell = (id: string, used: Media[], clips: Clip[], length: number): Project => {
-  // The picture's shape is the first recording's: a script's one proxy, a commentary's first clip; the rest are fitted into it.
+  // The picture's shape is the first recording's; the rest are fitted into it.
   const first = used.find((one) => one.kind === "video");
   // Black under everything, the cut's whole length: a cut that ends on a card plays to the card's end
   // (the player stops at the last clip's), and a card is black under the monitor's words.

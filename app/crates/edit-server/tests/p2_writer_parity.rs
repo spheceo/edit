@@ -1233,19 +1233,28 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     let home = Home::new();
     let client = open(&home, &base);
     let id = "7c3d4e5f-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
-    // A commentary: no preview to wait for in the cloud.
     put_script(
         &client,
         id,
         json!({
-            "commentary": true,
-            "sourceKind": "commentary",
             "clips": [
                 {"id": "c1", "kind": "cut-in", "startMs": 0, "endMs": 3000, "narration": "In March a woman walked into the station."},
                 {"id": "c2", "kind": "cut-in", "startMs": 3000, "endMs": 6000, "narration": "In the end, he was charged.", "narrationRole": "conclusion"}
             ]
         }),
     );
+    // Its preview already in the cloud, as this computer last synced it: the review page plays it from there.
+    let proxy_key = format!("writer/scripts/{id}/proxy.mp4");
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(proxy_key.clone(), vec![0; 64]);
+    let mut ledger = json!({ "scripts": {} });
+    ledger["scripts"][id] = json!({ "rev": 0, "body": "", "files": { "proxy.mp4": { "key": proxy_key, "size": 64, "mtime": 0 } } });
+    let ledger_path = data_of(&client).join("cloud").join("ledger.json");
+    std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+    std::fs::write(&ledger_path, ledger.to_string()).unwrap();
     // Nothing to review yet.
     let none = client
         .post(
@@ -1295,7 +1304,8 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
             publish["key"],
             format!("writer/reviews/{id}/v1/script.json")
         );
-        assert_eq!(publish["meta"]["format"], "commentary");
+        assert_eq!(publish["meta"]["format"], "footage");
+        assert_eq!(publish["meta"]["preview"]["sizeBytes"], 64);
         assert_eq!(publish["meta"]["blocks"].as_array().unwrap().len(), 2);
         assert_eq!(publish["meta"]["outline"][1]["title"], "Ending");
         assert!(world
@@ -1432,11 +1442,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
 
     // One still importing isn't shared.
     let importing = "8d4e5f60-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
-    put_script(
-        &client,
-        importing,
-        json!({ "status": "processing", "commentary": true }),
-    );
+    put_script(&client, importing, json!({ "status": "processing" }));
     let refused = client
         .post(&format!("/api/writer/scripts/{importing}/share"), json!({}))
         .await;

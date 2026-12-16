@@ -977,16 +977,7 @@ fn shareable(script: &Value) -> Result<Vec<Value>, Stopped> {
 }
 
 /// The review page plays the preview from the cloud, so sharing waits until that preview is verified there.
-async fn preview_in_cloud(
-    app: &App,
-    data: &Path,
-    id: &str,
-    dir: &Path,
-    script: &Value,
-) -> Result<(), Stopped> {
-    if store::truthy(script.get("commentary")) {
-        return Ok(());
-    }
+async fn preview_in_cloud(app: &App, data: &Path, id: &str, dir: &Path) -> Result<(), Stopped> {
     match app
         .writer
         .sync
@@ -1021,7 +1012,7 @@ async fn preview_up(
     let began = now_ms();
     let mut said = String::new();
     loop {
-        match preview_in_cloud(app, data, id, dir, script).await {
+        match preview_in_cloud(app, data, id, dir).await {
             Err(Stopped::PreviewNotUp(_)) => {}
             other => return other,
         }
@@ -1076,9 +1067,8 @@ async fn meta_of(
     found: &[Value],
     track: bool,
 ) -> Result<Value, Stopped> {
-    let footage = !store::truthy(script.get("commentary"));
     let mut meta = json!({
-        "format": if footage { "footage" } else { "commentary" },
+        "format": "footage",
         "revision": script.get("revision").cloned().unwrap_or(json!(1)),
         "outline": blocks::outline(script, found),
     });
@@ -1088,44 +1078,42 @@ async fn meta_of(
         fields.insert("targetRangeMs".to_owned(), json!([low, high]));
     }
     let reviews = &app.writer.reviews;
-    if footage {
-        let dir = store::script_dir(data, id).map_err(|error| Stopped::Failed(error.message))?;
-        if track && !store::proxy_path(&dir).is_file() {
-            reviews.begin(id, "fetch");
-        }
-        let proxy = cloud::fetch_file(app, data, id, "proxy.mp4").await?;
-        let size = std::fs::metadata(&proxy).map_or(0, |meta| meta.len());
+    let dir = store::script_dir(data, id).map_err(|error| Stopped::Failed(error.message))?;
+    if track && !store::proxy_path(&dir).is_file() {
+        reviews.begin(id, "fetch");
+    }
+    let proxy = cloud::fetch_file(app, data, id, "proxy.mp4").await?;
+    let size = std::fs::metadata(&proxy).map_or(0, |meta| meta.len());
+    if track {
+        reviews.moved(id, "fetch", size, size);
+    }
+    let key = format!("writer/reviews/{id}/preview.mp4");
+    if track {
+        reviews.begin(id, "footage");
+    }
+    reviews.halt(id)?;
+    let there = cloud::head(app, &key)
+        .await
+        .map_err(|problem| Stopped::Failed(problem.message))?;
+    if there == Some(size) {
         if track {
-            reviews.moved(id, "fetch", size, size);
+            reviews.skip(id, "footage");
         }
-        let key = format!("writer/reviews/{id}/preview.mp4");
-        if track {
-            reviews.begin(id, "footage");
-        }
-        reviews.halt(id)?;
-        let there = cloud::head(app, &key)
+    } else {
+        let report: Option<crate::cloud::Report> = track.then(|| {
+            let (app, id) = (Arc::clone(app), id.to_owned());
+            Arc::new(move |done: u64, total: u64| {
+                app.writer.reviews.moved(&id, "footage", done, total);
+            }) as crate::cloud::Report
+        });
+        cloud::put_file(app, id, &key, &proxy, report)
             .await
             .map_err(|problem| Stopped::Failed(problem.message))?;
-        if there == Some(size) {
-            if track {
-                reviews.skip(id, "footage");
-            }
-        } else {
-            let report: Option<crate::cloud::Report> = track.then(|| {
-                let (app, id) = (Arc::clone(app), id.to_owned());
-                Arc::new(move |done: u64, total: u64| {
-                    app.writer.reviews.moved(&id, "footage", done, total);
-                }) as crate::cloud::Report
-            });
-            cloud::put_file(app, id, &key, &proxy, report)
-                .await
-                .map_err(|problem| Stopped::Failed(problem.message))?;
-        }
-        store::object(&mut meta).insert(
-            "preview".to_owned(),
-            json!({"key": key, "durationMs": script.get("durationMs").cloned().unwrap_or(json!(0)), "sizeBytes": size}),
-        );
     }
+    store::object(&mut meta).insert(
+        "preview".to_owned(),
+        json!({"key": key, "durationMs": script.get("durationMs").cloned().unwrap_or(json!(0)), "sizeBytes": size}),
+    );
     store::object(&mut meta).insert("blocks".to_owned(), json!(found));
     if meta.to_string().len() > META_BYTES {
         let words: Map<String, Value> = found
@@ -1197,11 +1185,8 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
         .unwrap_or(0)
         + 1;
     let snapshot = script.to_string();
-    let footage = !store::truthy(script.get("commentary"));
-    let here = footage && store::proxy_path(&dir).is_file();
-    let preview_bytes = if !footage {
-        None
-    } else if here {
+    let here = store::proxy_path(&dir).is_file();
+    let preview_bytes = if here {
         std::fs::metadata(store::proxy_path(&dir))
             .ok()
             .map(|meta| meta.len())
@@ -1211,17 +1196,12 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
             .file_key(data, id, "proxy.mp4")
             .map(|kept| kept.size)
     };
-    let mut steps: Vec<(&'static str, Option<u64>)> = Vec::new();
-    if footage {
-        steps.push(("check", None));
-    }
-    steps.push(("script", Some(snapshot.len() as u64)));
-    if footage && !here {
+    let mut steps: Vec<(&'static str, Option<u64>)> =
+        vec![("check", None), ("script", Some(snapshot.len() as u64))];
+    if !here {
         steps.push(("fetch", preview_bytes));
     }
-    if footage {
-        steps.push(("footage", preview_bytes));
-    }
+    steps.push(("footage", preview_bytes));
     steps.push(("publish", None));
     reviews.plan(id, next, steps);
     reviews.begin(id, "check");
@@ -1420,7 +1400,7 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
         .cloned()
         .ok_or("Share the script first: there's no review to make v1.")?;
     let found = shareable(&script).map_err(|stopped| stopped.message())?;
-    preview_in_cloud(app, data, id, &dir, &script)
+    preview_in_cloud(app, data, id, &dir)
         .await
         .map_err(|stopped| stopped.message())?;
     let key = format!("writer/reviews/{id}/v1/script.json");

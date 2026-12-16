@@ -703,7 +703,8 @@ async fn writers_cloud_scripts_are_listed_and_a_shared_original_comes_down_for_t
     assert_eq!(scripts[0]["builtAt"], 900);
     assert_eq!(scripts[0]["handoff"]["changed"], true);
     assert_eq!(scripts[0]["handoff"]["by"], "Sam");
-    assert_eq!(scripts[1]["style"], "commentary");
+    // A commentary written before Edit took them out (Dec 2026) still lists, in no style.
+    assert!(scripts[1]["style"].is_null());
     assert_eq!(scripts[1]["project"], json!(made_before));
     assert_eq!(scripts[1]["handoff"]["changed"], false);
     assert_eq!(scripts[2]["style"], "bodycam");

@@ -49,6 +49,8 @@ let ADMIN = "";
 /** Script mode (Writer's capabilities in Edit): an interrogation writer who shares reviews, and an Edit-only editor. */
 let WRITER = "";
 let USE_ONLY = "";
+/** A token from before commentary and horror were taken out (Dec 2026), still carrying their ids. */
+let OLD_KINDS = "";
 beforeAll(async () => {
   d1 = await local();
   await d1.db.batch([...NUMBERS].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
@@ -64,6 +66,7 @@ beforeAll(async () => {
   ADMIN = await sign({ perms: ["use"], admin: true }, "person-a");
   WRITER = await sign({ perms: ["use", "scripts.interrogation"], admin: false }, "person-w");
   USE_ONLY = await sign({ perms: ["use", "cloud", "drive"], admin: false }, "person-u");
+  OLD_KINDS = await sign({ perms: ["use", "edit.commentary", "edit.horror", "scripts.commentary"], admin: false }, "person-o");
   vi.spyOn(console, "log").mockImplementation(() => {});
 }, 60_000);
 afterAll(async () => {
@@ -375,7 +378,7 @@ describe("relay cloud endpoints", () => {
   it("publishes Script mode's capabilities with Edit's, their ids unchanged", async () => {
     const answer = await relay.fetch(new Request("https://relay.test/.well-known/spheceo-app.json"), envOf());
     const ids = ((await answer.json()) as { capabilities: { id: string }[] }).capabilities.map((one) => one.id);
-    for (const id of ["edit.bodycam", "scripts.interrogation", "scripts.commentary", "review.lessons"]) expect(ids).toContain(id);
+    for (const id of ["edit.bodycam", "scripts.interrogation", "review.lessons"]) expect(ids).toContain(id);
     expect(ids).not.toContain("review.share");
   });
 
@@ -493,6 +496,15 @@ describe("relay cloud endpoints", () => {
       expect((await call("convex", { kind, path, args: {} })).status).toBe(403);
     }
     expect((await call("convex", { kind: "query", path: "edit:listMedia", args: {} })).status).toBe(200);
+  });
+
+  it("reads a project saved in a style Edit took out as bodycam, and an old kind's id fails nothing", async () => {
+    await seedCloud([{ projectId: "p4", summary: { style: "horror" } }]);
+    expect((await call("convex", { kind: "mutation", path: "edit:acquireLock", args: { projectId: "p4", holder: "x" } }, { token: EDITOR })).status).toBe(200);
+    const listed = await call("convex", { kind: "query", path: "edit:listProjects", args: {} }, { token: OLD_KINDS });
+    expect(listed.status).toBe(200);
+    expect(((await listed.json()) as { value: unknown[] }).value).toEqual([]);
+    expect((await call("convex", { kind: "query", path: "edit:getProject", args: { projectId: "p4" } }, { token: OLD_KINDS })).status).toBe(403);
   });
 
   it("keeps a project outside the caller's kinds of video from being read or changed", async () => {

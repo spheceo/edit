@@ -229,7 +229,6 @@ async fn list(State(app): State<Arc<App>>) -> Response {
                     let building = app.writer.jobs.running(&id);
                     let written = row.get("cutInCount").and_then(Value::as_f64).unwrap_or(0.0)
                         > 0.0
-                        || row.get("draftWords").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
                         || row.get("builtAt").is_some_and(|at| !at.is_null());
                     let failed = row.get("runFailed").is_some_and(|failed| !failed.is_null());
                     let status = store::writing_status(
@@ -1151,12 +1150,8 @@ async fn upload(
     let prepared = {
         let id = id.clone();
         run(&app, move |app, data| {
-            let script = app.writer.read_for(app, data, &id)?;
-            if store::truthy(script.get("commentary")) {
-                return Err(bad(
-                    "A commentary takes its videos as sources: add them under Sources.",
-                ));
-            }
+            // Read for the person: refused when they may not see it.
+            app.writer.read_for(app, data, &id)?;
             let size = match size {
                 Some(size)
                     if !size.is_empty() && size.bytes().all(|byte| byte.is_ascii_digit()) =>

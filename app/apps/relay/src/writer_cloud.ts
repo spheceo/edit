@@ -70,7 +70,7 @@ export const WRITER_FUNCTIONS: Record<string, string> = {
 };
 
 export const REPORTS = "writer/reports/";
-/** The shared lessons every commentary build reads: only someone who may teach writes them. */
+/** The shared lessons Script mode's builds read: only someone who may teach writes them. */
 export const LESSONS_KEY = "writer/lessons.json";
 /** Edit's prefixes Script mode may read and write, for the footage and transcripts it shares with Edit mode. */
 const SHARED_PREFIXES = ["edit/originals/", "edit/analysis/"];
@@ -90,7 +90,7 @@ const writesAtAll = (grants: Grants) => anyWork(grants) || holdsAnyChannel(grant
 
 /**
  * The channel a script's summary names, when it's a channel's (Edit V2's):
- * footage or commentary, it is the channel's alone (Sphe, Nov 21: "a channel
+ * it is the channel's alone (Sphe, Nov 21: "a channel
  * I've given a person access to should be all they need"; Edit's writer/can.ts
  * `isChannelScript`, `sees`). Who was given the channel, in full or by its
  * label, sees and writes it, whatever kinds of script they write; nobody else
@@ -118,7 +118,6 @@ export function mayDoScriptWork(summary: unknown, grants: Grants): boolean {
 /** The work a script is, from its summary, as Script mode's can.ts reads it. */
 export function workOf(summary: unknown): string | null {
   if (!isObject(summary)) return null;
-  if (summary.sourceKind === "commentary") return "scripts.commentary";
   const kind = typeof summary.kind === "string" ? summary.kind : "interrogation";
   if (summary.compilation === true) return kind === "courtroom" ? "scripts.courtroom-compilation" : kind === "foia" ? "scripts.foia-compilation" : "scripts.interrogation-compilation";
   return ["interrogation", "foia", "courtroom"].includes(kind) ? `scripts.${kind}` : null;
@@ -131,7 +130,6 @@ export const SCRIPT_UNAVAILABLE = "This script isn't available to your account: 
 /** The work a script is, exactly as Script mode's can.ts reads it (no kind, or one it doesn't know: an interrogation). */
 export function scriptWork(summary: unknown): string {
   const given = isObject(summary) ? summary : {};
-  if (given.sourceKind === "commentary") return "scripts.commentary";
   const kind = typeof given.kind === "string" ? given.kind : "interrogation";
   if (given.compilation === true) return kind === "courtroom" ? "scripts.courtroom-compilation" : kind === "foia" ? "scripts.foia-compilation" : "scripts.interrogation-compilation";
   return kind === "foia" ? "scripts.foia" : kind === "courtroom" ? "scripts.courtroom" : "scripts.interrogation";
@@ -140,9 +138,8 @@ export function scriptWork(summary: unknown): string {
 /** The Edit style a script is made into, as Edit's script list reads it (writer_handoff.ts); null before Writer gives it a kind. */
 export function scriptEditStyle(summary: unknown): string | null {
   const given = isObject(summary) ? summary : {};
-  if (given.sourceKind === "commentary") return "commentary";
   if (typeof given.kind !== "string" || given.kind === "") return null;
-  return given.kind === "commentary" ? "commentary" : given.kind === "courtroom" ? "courtroom" : given.kind === "foia" ? "bodycam" : "interrogation";
+  return given.kind === "courtroom" ? "courtroom" : given.kind === "foia" ? "bodycam" : "interrogation";
 }
 
 const editsAny = (grants: Grants) => [...grants.perms].some((perm) => perm.startsWith("edit."));

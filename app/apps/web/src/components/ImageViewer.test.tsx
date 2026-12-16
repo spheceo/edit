@@ -16,7 +16,6 @@ describe("which addresses are Edit's images", () => {
     expect(editImage(`${location.origin}/api/ideas/i1/chat-images/c1`)).toBe("/api/ideas/i1/chat-images/c1");
     expect(editImage("/api/projects/p1/chat-pictures/0123.png")).toBe("/api/projects/p1/chat-pictures/0123.png");
     expect(editImage("/api/projects/p1/frame/120")).toBe("/api/projects/p1/frame/120");
-    expect(editImage("/api/writer/scripts/s1/finds/frames/f.jpg")).toBe("/api/writer/scripts/s1/finds/frames/f.jpg");
     expect(editImage("/api/thumbnails/t1/render?at=2")).toBe("/api/thumbnails/t1/render?at=2");
     expect(editImage("/api/thumbnails/assets/a1/file")).toBe("/api/thumbnails/assets/a1/file");
     expect(editImage("/some/still.PNG")).toBe("/some/still.PNG");

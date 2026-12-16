@@ -455,6 +455,9 @@ fn index_addons(app: &App) {
             .name
             .strip_prefix(addons::ADDON_PREFIX)
             .unwrap_or(&one.name);
+        if addons::RETIRED.contains(&name) {
+            continue;
+        }
         let place = library::own_place_of(&key);
         let lane = place.and_then(crate::channels::lane_of);
         let parsed = match (addons::built_in(name), place, lane) {

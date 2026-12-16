@@ -353,12 +353,9 @@ async fn words_route(
             .filter_map(|one| one.as_str().map(str::to_owned))
             .collect()
     };
-    let list = setting("list")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default();
     let own = strings("words");
     let starred_own = strings("starred");
-    let listed = subtitles::style_terms(&list);
+    let listed = subtitles::listed_terms();
     let built_in: Vec<String> = subtitles::HOUSE_TERMS
         .iter()
         .map(|one| (*one).to_owned())

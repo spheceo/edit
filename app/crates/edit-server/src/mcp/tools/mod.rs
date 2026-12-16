@@ -1,4 +1,4 @@
-//! Who answers each of the 133 MCP tools (registry.ts's `registerTool` calls, gathered in one table): the editing
+//! Who answers each of the 130 MCP tools (registry.ts's `registerTool` calls, gathered in one table): the editing
 //! tools (`edit`, `plan`, `review`, `look`, `work`, `history`, `batch`), the media and library tools (`media`), what's
 //! heard in the footage (`hearing`: `transcribe`, `media_transcript`, `read_transcript`, `find_in_footage`, `listen`),
 //! the footage's own tools (`footage`: `clean_detect`, `clean_footage`, `set_loudness`, `level_footage`,
@@ -65,7 +65,7 @@ fn waits_on(tool: &str) -> &'static str {
     match tool {
         "build_edit_stage" | "search_broll" | "read_broll_source" | "import_broll" | "record_broll_observations"
         | "import_link" | "read_upload" | "youtube_reference" | "tweet_reference" | "capture_evidence"
-        | "check_shots" | "review_motion" | "commentary_reverb_out" | "import_music" => {
+        | "check_shots" | "review_motion" | "import_music" => {
             "B-roll, links, uploads and references come with a later slice"
         }
         "cover_cut_in" => {

@@ -580,10 +580,9 @@ async fn a_channels_word_list_reads_as_edit_words_reads_it() {
         "{}",
         answer.text()
     );
-    // The style lists the add-on's `list` names.
-    let horror = edit_server::subtitles::style_terms("horror");
-    assert!(horror.contains(&"murder = m*****".to_owned()), "{horror:?}");
-    assert!(edit_server::subtitles::style_terms("plain").is_empty());
+    // The add-on's own list: the house's words and its own, starred.
+    let listed = edit_server::subtitles::listed_terms();
+    assert!(listed.contains(&"murder = m*****".to_owned()), "{listed:?}");
 }
 
 #[tokio::test]

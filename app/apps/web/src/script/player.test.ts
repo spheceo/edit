@@ -135,7 +135,7 @@ describe("the script's player, chosen where it runs", () => {
     expect(player.drawnBy).toBe("page");
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sources.ask).toHaveBeenCalledTimes(1);
-    // A commentary's clip whose footage has arrived names a new recording: asked about then.
+    // A clip whose footage has arrived names a new recording: asked about then.
     const other = "/api/writer/scripts/s/footage/yt-abc-0.mp4";
     sources.ask.mockResolvedValue({ cache: "/cache", sources: { [SRC]: proxy, [other]: { ...proxy, path: "/scripts/s/footage/yt-abc-0.mp4" } }, coming: [] });
     player.update([...clips, { id: "c", startMs: 0, endMs: 3_000, src: other } as Item]);

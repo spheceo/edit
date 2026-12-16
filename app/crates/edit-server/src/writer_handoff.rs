@@ -7,8 +7,7 @@
 //! and cut-ins holding a narration paragraph. A Drive folder's recordings are joined on that clock, `parts` saying
 //! where each starts and its link (or its shared original, `sha256:<hex>` with its key in Edit's originals); a footage
 //! clip across two recordings plays as one range of each. A clip's notes are the producer's comments for the editor:
-//! the edit's blocks keep them as `comments`, each on the words it's about. A commentary's draft comes over as its
-//! narration and excerpts in order.
+//! the edit's blocks keep them as `comments`, each on the words it's about.
 //!
 //! Which script became which project here is kept in `<home>/writer-imports.json` (`{scriptId: projectId}`), and
 //! Script mode's `GET .../edit` answers from it. The script's case names come with it (`research/<project>/
@@ -132,24 +131,9 @@ pub fn comments_of(clip: &Value) -> Vec<ScriptComment> {
 /// The house style a Writer script's kind edits in.
 pub fn style_of(kind: &str) -> Style {
     match kind {
-        "commentary" => Style::Commentary,
         "courtroom" => Style::Courtroom,
         "foia" => Style::Bodycam,
         _ => Style::Interrogation,
-    }
-}
-
-fn is_commentary(given: &Value) -> bool {
-    text(given, "sourceKind") == "commentary"
-        || given.get("commentary").is_some_and(|one| !one.is_null())
-}
-
-/// The style of the edit made from `given` (its channel's, unless it's a commentary).
-pub fn script_style(given: &Value) -> Style {
-    if is_commentary(given) {
-        Style::Commentary
-    } else {
-        style_of(text(given, "kind"))
     }
 }
 
@@ -157,133 +141,6 @@ fn mmss(seconds: f64) -> String {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let whole = seconds.round().max(0.0) as u64;
     format!("{:02}:{:02}", whole / 60, whole % 60)
-}
-
-/// A commentary's draft as the edit's blocks: its order, citations, verification asks and the producer's notes.
-pub fn commentary_parsed(given: &Value) -> Result<Parsed, String> {
-    let draft = given
-        .pointer("/commentary/draft")
-        .filter(|draft| !draft.is_null())
-        .ok_or("this commentary script has no finished draft yet")?;
-    let mut blocks = Vec::new();
-    let footage =
-        |one: &Value, notes: &[String], blocks: &mut Vec<ScriptBlock>| -> Result<(), String> {
-            let link = text(one, "link");
-            let (start, end) = (number(one, "startMs"), number(one, "endMs"));
-            let file = preview::footage_file(link)
-                .filter(|_| start >= 0.0 && end > start)
-                .ok_or_else(|| {
-                    format!(
-                        "invalid commentary excerpt: {}",
-                        Some(text(one, "video"))
-                            .filter(|video| !video.is_empty())
-                            .unwrap_or(link)
-                    )
-                })?;
-            let quote = text(one, "quote");
-            let mut notes = notes.to_vec();
-            notes.push(
-                format!(
-                    "Source: {} {} {link}",
-                    text(one, "source"),
-                    text(one, "video")
-                )
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" "),
-            );
-            if !quote.is_empty() {
-                notes.push(format!(
-                    "Expected words (verify against the recording): {quote}"
-                ));
-            }
-            if !text(one, "verify").is_empty() {
-                notes.push(format!("Verify: {}", text(one, "verify")));
-            }
-            blocks.push(ScriptBlock::Footage {
-                url: link.to_owned(),
-                file,
-                start: start / 1000.0,
-                end: end / 1000.0,
-                label: format!("{} - {}", mmss(start / 1000.0), mmss(end / 1000.0)),
-                notes,
-                comments: Vec::new(),
-                media: None,
-                media_start: None,
-                words: preview::quote_cue(quote),
-                cut: None,
-                clip: None,
-                origin: None,
-            });
-            Ok(())
-        };
-    for one in draft
-        .get("open")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        footage(one, &["Chapter: Cold open".to_owned()], &mut blocks)?;
-    }
-    for section in draft
-        .get("sections")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        for paragraph in section
-            .get("paragraphs")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let mut notes = vec![format!("Chapter: {}", text(section, "heading"))];
-            if !text(paragraph, "id").is_empty() {
-                notes.push(format!("Writer paragraph: {}", text(paragraph, "id")));
-            }
-            if !text(paragraph, "note").trim().is_empty() {
-                notes.push(text(paragraph, "note").trim().to_owned());
-            }
-            for mark in paragraph
-                .get("marks")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                notes.push(format!("At “{}”: {}", text(mark, "on"), text(mark, "line")));
-            }
-            for piece in paragraph
-                .get("pieces")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if text(piece, "kind") == "say" {
-                    let said = text(piece, "text").trim();
-                    if !said.is_empty() {
-                        blocks.push(ScriptBlock::Narration {
-                            text: said.to_owned(),
-                            notes: notes.clone(),
-                            comments: Vec::new(),
-                            clip: None,
-                            voiceover: None,
-                            origin: None,
-                        });
-                    }
-                } else {
-                    footage(piece, &notes, &mut blocks)?;
-                }
-            }
-        }
-    }
-    if blocks.is_empty() {
-        return Err("this commentary draft is empty".to_owned());
-    }
-    Ok(Parsed {
-        title: text(given, "title").to_owned(),
-        blocks,
-        ..Parsed::default()
-    })
 }
 
 /// A recording on the script's clock (ms) with its file as Edit names it.
@@ -354,9 +211,6 @@ fn recordings(given: &Value) -> Result<Vec<Recording>, String> {
 
 /// A Writer script as Edit's script blocks, or why it can't come over.
 pub fn to_parsed(given: &Value) -> Result<Parsed, String> {
-    if is_commentary(given) {
-        return commentary_parsed(given);
-    }
     let files = recordings(given)?;
     let mut blocks = Vec::new();
     let mut reused: Vec<String> = Vec::new();
@@ -477,15 +331,13 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
             let id = text(row, "scriptId");
             let summary = row.get("summary").cloned().unwrap_or_else(|| json!({}));
             let kind = text(&summary, "kind");
-            let style = if text(&summary, "sourceKind") == "commentary" {
-                json!("commentary")
-            } else if kind.is_empty() {
+            let style = if kind.is_empty() {
                 Value::Null
             } else {
                 json!(crate::kinds::style_name(style_of(kind)))
             };
             let built_at = summary.get("builtAt").filter(|at| at.is_number()).cloned();
-            let written = number(&summary, "cutInCount") > 0.0 || number(&summary, "draftWords") > 0.0 || built_at.is_some();
+            let written = number(&summary, "cutInCount") > 0.0 || built_at.is_some();
             let handoff = row.get("handoff").filter(|mark| mark.get("at").is_some_and(Value::is_number)).map(|mark| {
                 json!({
                     "at": mark.get("at"),
@@ -626,14 +478,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         .filter(|dir| dir.join("script.json").is_file())
         .is_some_and(|dir| store::run_failed(&dir).is_some());
     let given = fetch_script(app, id).await?;
-    let written = if is_commentary(&given) {
-        given
-            .pointer("/commentary/draft")
-            .is_some_and(|draft| !draft.is_null())
-    } else {
-        store::written(&given)
-    };
-    if !written {
+    if !store::written(&given) {
         return Err(if failed_here {
             "This script's build failed, so it isn't written yet. Build it again first."
         } else {
@@ -661,8 +506,8 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         None => None,
     };
     let style = match &channel {
-        Some(channel) if !is_commentary(&given) => crate::channels::style_of(channel),
-        _ => script_style(&given),
+        Some(channel) => crate::channels::style_of(channel),
+        None => style_of(text(&given, "kind")),
     };
     let granted = app.store.signed.granted();
     if channel.is_none() && !crate::kinds::may_edit(style, granted.as_deref()) {

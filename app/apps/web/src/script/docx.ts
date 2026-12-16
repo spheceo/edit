@@ -1,5 +1,4 @@
-// Repack's Word writer (apps/web/src/domain/script-docx.ts), with bold lines
-// for a commentary's section headings.
+// Repack's Word writer (apps/web/src/domain/script-docx.ts).
 
 /** A script laid out for Docs: its text, styled ranges and comments, in Docs' 1-based UTF-16 indexes. */
 export type DocContent = {

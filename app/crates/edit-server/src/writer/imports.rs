@@ -385,19 +385,6 @@ pub fn lines_for(given: &[String], one_case: bool) -> Result<Lines, String> {
 
 // ---------------------------------------------------------------- who it's for
 
-/// `addons.scriptsOf`: what a new script on a channel can be: a footage script, a commentary (`essay-script`), or
-/// either when its setting is "both".
-fn scripts_of(channel: &str) -> Vec<&'static str> {
-    let lane = crate::addons::of_channel(channel, "script");
-    match lane.iter().find(|one| one.name == "essay-script" && one.on) {
-        None => vec!["footage"],
-        Some(essay) if essay.settings.get("scripts") == Some(&json!("both")) => {
-            vec!["footage", "commentary"]
-        }
-        Some(_) => vec!["commentary"],
-    }
-}
-
 /// `addons.courtScripts`: a footage script made on the channel now is a courtroom case.
 fn court_scripts(channel: &str) -> bool {
     crate::addons::of_channel(channel, "script")
@@ -447,11 +434,6 @@ async fn made_of(app: &App, body: &Value) -> ApiResult<Made> {
             axum::http::StatusCode::FORBIDDEN,
             format!("{title} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com."),
         ));
-    }
-    if !scripts_of(&key).contains(&"footage") {
-        return Err(bad(format!(
-            "{title} writes commentaries, not scripts from a case's footage: paste the sources instead."
-        )));
     }
     Ok(Made {
         test,

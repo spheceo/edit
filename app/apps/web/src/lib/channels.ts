@@ -61,16 +61,13 @@ export interface Channel {
   at: number;
   /**
    * What New project offers on it, from its add-ons (Nov 21; the server's channels.ts `withMade`): the forms its new
-   * edits take, and what its new scripts are. Missing: long form alone, and a script from a case's footage alone.
+   * edits take. Missing: long form alone.
    */
   forms?: Form[];
-  scripts?: ScriptKind[];
 }
 
 /** A new edit's form on a channel: 16:9 long form, or a 9:16 Short. */
 export type Form = "long" | "short";
-/** A new script on a channel: from a case's footage, or a commentary (an essay from sources). */
-export type ScriptKind = "footage" | "commentary";
 
 /** A Trello board as Edit read it from a pasted link: `lanes` are the lists its ideas are sent to. */
 export interface Trello {
@@ -155,9 +152,9 @@ export function groupTitle(group: Group, channels: Channel[]): string {
 
 /** One channel changed: in the list at once. */
 function keep(given: Channel): Channel {
-  // What New project offers on it comes with the list (`forms`, `scripts`), not with a change to it: kept from there.
+  // What New project offers on it comes with the list (`forms`), not with a change to it: kept from there.
   const was = useChannels.getState().channels?.find((one) => one.key === given.key);
-  const channel: Channel = { ...given, ...(was?.forms !== undefined && given.forms === undefined ? { forms: was.forms } : {}), ...(was?.scripts !== undefined && given.scripts === undefined ? { scripts: was.scripts } : {}) };
+  const channel: Channel = { ...given, ...(was?.forms !== undefined && given.forms === undefined ? { forms: was.forms } : {}) };
   useChannels.setState((now) => ({ channels: [channel, ...(now.channels ?? []).filter((one) => one.key !== channel.key)] }));
   return channel;
 }

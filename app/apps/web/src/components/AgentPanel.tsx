@@ -62,8 +62,7 @@ export function AgentPanel() {
  * idea, a thumbnail): the panel's card, a scroll that keeps to the newest
  * entry unless you've scrolled up, and the composer or whatever sits under
  * it — so what a chat gains lands in all of them at once (AgentChat builds on
- * it). `bare` drops the card for a chat inside another panel (a commentary's
- * Claude tab draws its own).
+ * it).
  */
 export function ChatShell({
   children,
@@ -71,7 +70,6 @@ export function ChatShell({
   header,
   loading,
   resetKey,
-  bare,
   className,
   label,
 }: {
@@ -83,8 +81,6 @@ export function ChatShell({
   loading?: boolean;
   /** When this changes the scroll snaps back to the tail (a new chat opened). */
   resetKey?: unknown;
-  /** No card chrome: the chat lives inside a panel that draws its own. */
-  bare?: boolean;
   className?: string;
   label?: string;
 }) {
@@ -95,7 +91,7 @@ export function ChatShell({
       <section
         aria-label={label}
         // repack-chat: the script pages' base styles leave the chat's own alone (writer.css).
-        className={cx("repack-chat flex h-full min-h-0 flex-1 flex-col overflow-hidden", !bare && "rounded-xl border border-line bg-panel", className)}
+        className={cx("repack-chat flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel", className)}
       >
         {header}
         <div ref={scroller} onScroll={onScroll} onWheel={onWheel} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">

@@ -67,7 +67,7 @@ impl Signed {
 }
 
 /// The kinds of video and how they're named to a person: what it's called, and what an admin gives.
-const LABELS: [(&str, &str, &str); 7] = [
+const LABELS: [(&str, &str, &str); 5] = [
     ("video.subtitles", "subtitled videos", "Subtitled videos"),
     ("edit.bodycam", "bodycam edits", "Bodycam edits"),
     (
@@ -76,8 +76,6 @@ const LABELS: [(&str, &str, &str); 7] = [
         "Interrogation edits",
     ),
     ("edit.courtroom", "courtroom edits", "Courtroom edits"),
-    ("edit.commentary", "commentary edits", "Commentary edits"),
-    ("edit.horror", "horror edits", "Horror edits"),
     ("edit.shorts", "Shorts", "Shorts"),
 ];
 
@@ -246,7 +244,7 @@ mod tests {
     #[test]
     fn nobody_signed_in_may_do_everything() {
         assert!(may_work(&shape(Style::Courtroom, Some("x")), None));
-        assert!(may_start(Style::Horror, None));
+        assert!(may_start(Style::Shorts, None));
         assert!(refusal_of(&Shape::default(), &Shape::default(), None).is_none());
     }
 

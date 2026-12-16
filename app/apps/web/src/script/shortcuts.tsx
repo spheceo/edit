@@ -39,24 +39,6 @@ export const FOOTAGE_SHORTCUTS: { title: string; items: Shortcut[] }[] = [
   },
 ];
 
-export const COMMENTARY_SHORTCUTS: { title: string; items: Shortcut[] }[] = [
-  {
-    title: "Preview (Split)",
-    items: [
-      { keys: ["Space"], what: "Play or pause the script" },
-      { keys: ["Click"], what: "A timestamp or its comment plays from there" },
-    ],
-  },
-  {
-    title: "Writing",
-    items: [
-      { keys: ["Enter"], what: "Send to Claude from the composer" },
-      { keys: ["⇧", "Enter"], what: "A new line in the composer" },
-      { keys: ["Hover"], what: "A paragraph shows Note and Remove in the margin" },
-    ],
-  },
-];
-
 /** A keyboard button for the top bar, and the sheet it opens; "?" opens it too. */
 /** The shortcuts sheet, opened by ? anywhere; with `open`/`onOpenChange` it's opened from elsewhere (a menu) and has no button of its own. */
 export function Shortcuts({ groups, open: shown, onOpenChange }: { groups: { title: string; items: Shortcut[] }[]; open?: boolean; onOpenChange?: (open: boolean) => void }) {

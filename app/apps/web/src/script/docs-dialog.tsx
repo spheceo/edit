@@ -133,7 +133,7 @@ export function DocsDialog({
 
   const shown = comments ? people(comments).filter((comment) => showResolved || !comment.resolved) : [];
   const open_ = comments ? people(comments).filter((comment) => !comment.resolved) : [];
-  const exportable = script.commentary ? !!script.commentary.draft : script.clips.some((clip) => clip.kind === "cut-in");
+  const exportable = script.clips.some((clip) => clip.kind === "cut-in");
 
   return (
     <Dialog

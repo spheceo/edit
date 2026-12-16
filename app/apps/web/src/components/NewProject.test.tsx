@@ -21,7 +21,6 @@ const mocks = vi.hoisted(() => ({
   importYoutube: vi.fn(),
   importDrive: vi.fn(),
   importCompilation: vi.fn(),
-  createCommentary: vi.fn(),
   trelloCard: vi.fn(),
   rememberTrelloChannel: vi.fn(async (_place: unknown) => ({ ok: true })),
 }));
@@ -48,7 +47,6 @@ vi.mock("../script/api", () => ({
   importYoutube: (...args: unknown[]) => mocks.importYoutube(...args),
   importDrive: (...args: unknown[]) => mocks.importDrive(...args),
   importCompilation: (...args: unknown[]) => mocks.importCompilation(...args),
-  createCommentary: (...args: unknown[]) => mocks.createCommentary(...args),
   trelloCard: (...args: unknown[]) => mocks.trelloCard(...args),
   rememberTrelloChannel: (place: { channel: string }) => mocks.rememberTrelloChannel(place),
 }));
@@ -64,7 +62,7 @@ vi.mock("../lib/account", () => ({
 }));
 
 vi.mock("../script/can", () => ({
-  CAN: { commentary: "writer.commentary" },
+  CAN: {},
   useGrants: () => ({
     singleKinds: ["foia", "interrogation", "courtroom"],
     compilationKinds: ["foia", "interrogation", "courtroom"],
@@ -73,7 +71,6 @@ vi.mock("../script/can", () => ({
 }));
 
 const channel = { key: "ch-test", title: "Test Channel", avatar: null, compilation: true, lanes: {}, addons: {} } as unknown as Channel;
-const essayChannel = { ...channel, key: "ch-essay", title: "Essay Channel", scripts: ["commentary"] } as unknown as Channel;
 
 import { useChannels, type Channel } from "../lib/channels";
 vi.mock("../lib/channels", async (original) => ({
@@ -137,7 +134,7 @@ function pickChannel(name = "Test Channel") {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
-  useChannels.setState({ channels: [channel, essayChannel] });
+  useChannels.setState({ channels: [channel] });
   useEditor.setState({ toast: mocks.toast } as never);
   mocks.writerScripts.mockResolvedValue({
     scripts: [
@@ -166,7 +163,6 @@ beforeEach(() => {
   mocks.importYoutube.mockResolvedValue({ id: "yt-1" });
   mocks.importDrive.mockResolvedValue({ id: "dr-1" });
   mocks.importCompilation.mockResolvedValue({ id: "comp-1" });
-  mocks.createCommentary.mockResolvedValue({ id: "comm-1" });
 });
 
 afterEach(() => {
@@ -367,26 +363,5 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
     expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Teacher Lies to Detectives", undefined, "", "ch-test");
-  });
-
-  it("does not show the auto-start switch for commentary scripts", async () => {
-    const onClose = vi.fn();
-    await renderDialog({ work: "script", onClose });
-    pickChannel("Essay Channel");
-
-    expect(document.querySelectorAll('button[role="switch"]')).toHaveLength(0);
-    expect(Array.from(document.querySelectorAll("button")).some((b) => /^More/.test(b.textContent?.trim() ?? ""))).toBe(false);
-
-    await act(async () => {
-      setInputValue(document.querySelector("textarea")!, "https://example.com/brief");
-      setInputValue(document.querySelector('input[placeholder="What the video is called"]')!, "Essay Title");
-    });
-    await act(async () => {
-      findButton("Create").click();
-    });
-    await flush();
-
-    expect(mocks.createCommentary).toHaveBeenCalledWith("Essay Title", ["https://example.com/brief"], "ch-essay");
-    expect(mocks.toast).toHaveBeenCalledWith("“Essay Title”: ready to script", "info");
   });
 });

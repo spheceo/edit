@@ -37,8 +37,8 @@ export function grantedTo(found: Caller): Set<string> | null {
 
 export const isAdmin = (found: Caller) => found.kind === "person" && found.admin;
 
-/** Edit's styles (@edit/types `Style`). Nov 5: only interrogation and courtroom were read, so a commentary, horror or Shorts project counted as bodycam: hidden from someone given only its kind, open to a bodycam editor. */
-const STYLES = new Set<string>(["bodycam", "interrogation", "courtroom", "commentary", "horror", "shorts"] satisfies Style[]);
+/** Edit's styles (@edit/types `Style`): any other (one Edit no longer has) reads as bodycam, as Edit reads it. Nov 5: only interrogation and courtroom were read, so a Shorts project counted as bodycam: hidden from someone given only its kind, open to a bodycam editor. */
+const STYLES = new Set<string>(["bodycam", "interrogation", "courtroom", "shorts"] satisfies Style[]);
 
 /** A project's shape from its Convex summary (none: an edit in the default style), as Edit's `cloudShape`. */
 export function shapeOf(summary: unknown): Shape {

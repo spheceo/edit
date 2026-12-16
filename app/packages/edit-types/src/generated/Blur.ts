@@ -29,8 +29,7 @@ width?: number, height?: number,
 feather?: number, shape?: BlurShape, 
 /**
  * Pixelated instead of smooth: square blocks this many project px wide
- * (0 = the Gaussian). Horror censors a face this way (its guide's
- * reference: a child's face in coarse blocks beside the named man).
+ * (0 = the Gaussian): a face censored in coarse blocks.
  */
 mosaic?: number, 
 /**

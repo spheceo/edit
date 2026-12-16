@@ -30,7 +30,7 @@ import { explain } from "@edit/types/problems";
 import { ChannelAvatar } from "./Channels";
 import { ChannelsActions, ChannelsTitle, ChannelsView, useChannelsNav, type ChannelWork } from "./ChannelsHome";
 import { AREA, Aside, ChannelField, FIELD, Field, More, NewShell } from "./NewWork";
-import { loadChannels, useChannels, type Channel, type Form, type ScriptKind } from "../lib/channels";
+import { loadChannels, useChannels, type Channel, type Form } from "../lib/channels";
 import { toggleMenu, type MenuItem } from "./ContextMenu";
 import { BY, Category, CATEGORY, CHIP, COLUMNS, contextMenu, CreatorCell, DoneContext, DoneStatus, FreshMark, KindMark, LENGTH, LengthCell, layoutFor, NAME, NoteMark, PILL, ROW, RowButtons, StatusCell, TableShape, Updated, useDoneRow, useNote, withDone } from "./HomeTable";
 import { ExportsActions, ExportsView, useWatchExports } from "./ExportsView";
@@ -310,7 +310,7 @@ export function Home() {
     clips: "clipCount" in one ? (one.clipCount ?? 0) : 0,
     durationMs: "durationMs" in one ? (one.durationMs ?? 0) : 0,
     // As the cloud's list says it (writer_handoff.ts): written once the writing exists, never for a source-range clip.
-    built: ("cutInCount" in one && typeof one.cutInCount === "number" && one.cutInCount > 0) || ("draftWords" in one && typeof one.draftWords === "number" && one.draftWords > 0) || ("builtAt" in one && typeof one.builtAt === "number"),
+    built: ("cutInCount" in one && typeof one.cutInCount === "number" && one.cutInCount > 0) || ("builtAt" in one && typeof one.builtAt === "number"),
     ...("builtAt" in one && typeof one.builtAt === "number" ? { builtAt: one.builtAt } : {}),
     style: null,
     ...("channel" in one && one.channel ? { channel: one.channel } : {}),
@@ -1890,7 +1890,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
             {Math.floor(Math.max(0, Math.min(1, sharing.progress)) * 100)}%
           </span>
         ) : sharing !== null ? (
-          // A step with no bytes to count (checking, publishing, a commentary's): the step, in words.
+          // A step with no bytes to count (checking, publishing): the step, in words.
           <span className={cx(CHIP, "text-info")}>
             <Pulse size={12} />
             <span className="truncate">{nowWords(sharing)}</span>
@@ -2053,8 +2053,6 @@ const LINK = /https?:\/\/\S+/gi;
 /** One source of a script to write, as Script mode checked it: a video or a reused case. */
 /** The forms a channel's new edits take: long form alone unless its add-on says (its row's `forms`). */
 const formsOf = (channel: Channel | null): Form[] => channel?.forms ?? ["long"];
-/** What a channel's new scripts are: from a case's footage alone unless its add-on says (its row's `scripts`). */
-const scriptsOf = (channel: Channel | null): ScriptKind[] => channel?.scripts ?? ["footage"];
 
 type Source = { url: string; title: string; durationMs: number | null; reuse: boolean; earlier?: string; problem: string | null; warning?: string | null; again?: boolean };
 
@@ -2079,8 +2077,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const channels = useChannels((state) => state.channels);
   const [channelKey, setChannelKey] = useState<string | null>(null);
   const [compilation, setCompilation] = useState<boolean | null>(null);
-  /** A channel's script written as a commentary (an essay from sources) rather than from a case's footage, where its add-on offers both. */
-  const [essay, setEssay] = useState(false);
   /** A channel's new edit as a Short rather than long form, where its add-on offers both. */
   const [form, setForm] = useState<Form>("long");
   const [sources, setSources] = useState<Source[] | null>(null);
@@ -2121,11 +2117,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const unpicked = channel === null;
   // What a channel's work can be is its channel's, from its add-ons (Sphe, Nov 21: "because of the add-on it literally
   // changes the ui and allows you two paths"): a choice shows only where the channel offers two, and the one thing it
-  // makes is made without asking. Its scripts: from a case's footage, or commentaries (`essay-script`); with no
-  // channel, the Kind says. Its edits: long form, Shorts (`short-form`), or either; the server sets the frame.
-  const scriptKinds = scriptsOf(channel);
+  // makes is made without asking. Its edits: long form, Shorts (`short-form`), or either; the server sets the frame.
   const forms = formsOf(channel);
-  const commentary = writing && (scriptKinds.length > 1 ? essay : scriptKinds[0] === "commentary");
   /** The form asked for, sent only where the channel offers both. */
   const asked = !writing && channel !== null && forms.length > 1 ? { form } : {};
 
@@ -2146,7 +2139,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     // Start with the idea's channel when turning it into a script.
     setChannelKey(start?.channel ?? null);
     setCompilation(null);
-    setEssay(start?.style === "commentary");
     setForm("long");
     setFrom("list");
     setQuery("");
@@ -2174,7 +2166,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
 
   // Writing: the paste read into its sources (a Trello card into its videos), each checked, reuses ticked.
   useEffect(() => {
-    if (!writing || commentary || links.length === 0) {
+    if (!writing || links.length === 0) {
       setSources(null);
       return;
     }
@@ -2237,7 +2229,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       alive = false;
       clearTimeout(timer);
     };
-  }, [input, writing, commentary]);
+  }, [input, writing]);
 
   // Editing: the script's Doc read at once, its title and kind taken when none were given.
   useEffect(() => {
@@ -2265,7 +2257,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const footage = (sources ?? []).filter((one) => !one.reuse);
   const blocked = (sources ?? []).some((one) => one.problem !== null && !one.reuse);
   // Several videos make one case or a compilation (several.ts); one video alone is its case.
-  const several = writing && !commentary && sources !== null && sources.length >= 2;
+  const several = writing && sources !== null && sources.length >= 2;
   // A channel's script has no kind, whoever narrates it (the server's formats.ts `taught`); several videos are one case or a compilation as the channel makes them.
   const videos = shapeOf({
     kind: undefined,
@@ -2286,12 +2278,10 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const pickedScript = (scripts ?? []).find((one) => one.id === scriptId) ?? null;
   const existingEdit = listed && pickedScript?.project != null;
   // Whether creation runs a footage import whose agent workflow would normally start right after.
-  const canAutoStart = writing ? !commentary : listed ? !existingEdit : input !== "";
+  const canAutoStart = writing || (listed ? !existingEdit : input !== "");
   const ready = !unpicked && (listed ? pickedScript !== null : title.trim() !== "" &&
     (writing
-      ? commentary
-        ? links.length > 0
-        : sources !== null && !reading && footage.length > 0 && !blocked
+      ? sources !== null && !reading && footage.length > 0 && !blocked
       : input === "" || (preview?.result !== undefined && (editDoc || links.length > 0))));
 
   /** The project's first message, then what's left: opened, or its import said to be under way. */
@@ -2351,9 +2341,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         if (trelloPlace.current !== null && typeof writer.rememberTrelloChannel === "function") await writer.rememberTrelloChannel({ ...trelloPlace.current, channel: channel.key }).catch(() => ({ ok: false }));
         // The script workflow starts once the footage is in when `build` is given; omitted, the import stops ready to script.
         const buildNote = autoStart ? extra : undefined;
-        const work = commentary
-          ? writer.createCommentary(title.trim(), links, channel.key)
-          : footage.length === 1 && footage.length === sources!.length
+        const work =
+          footage.length === 1 && footage.length === sources!.length
             ? DRIVE.test(footage[0]!.url)
               ? writer.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
               : writer.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
@@ -2364,14 +2353,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         // no error). A refusal now stays in this dialog.
         await work;
         onClose();
-        toast(
-          commentary
-            ? `“${title.trim()}”: ready to script`
-            : autoStart
-              ? `“${title.trim()}”: importing its footage, then writing the script`
-              : `“${title.trim()}”: importing its footage`,
-          "info",
-        );
+        toast(autoStart ? `“${title.trim()}”: importing its footage, then writing the script` : `“${title.trim()}”: importing its footage`, "info");
         return;
       }
       const { project } = await api.createProject({
@@ -2433,9 +2415,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     channel === null
       ? undefined
       : writing
-        ? scriptKinds.length > 1
-          ? pills([[false, "Footage", "A case's footage, written as the channel was taught"], [true, "Commentary", "A narrated essay written from sources: videos, articles, posts"]] as const, essay, setEssay)
-          : undefined
+        ? undefined
         : forms.length > 1 && !existingEdit
           ? pills([["long", "Long form", "16:9"], ["short", "Short form", "A 9:16 Short"]] as const, form, setForm)
           : undefined;
@@ -2456,7 +2436,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   // Compilation is a channel's edit's, set as the channel has it unless changed here.
   const compiles = !writing && channel !== null;
   const showCompiles = compiles && !existingEdit;
-  const showPrompt = !commentary && !existingEdit && (!canAutoStart || autoStart);
+  const showPrompt = !existingEdit && (!canAutoStart || autoStart);
   const moreNames = [
     ...(showCompiles ? ["compilation"] : []),
     ...(canAutoStart ? ["start after import"] : []),
@@ -2469,11 +2449,9 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     : made !== null
       ? "Try again"
       : writing
-        ? commentary
-          ? "Create"
-          : autoStart
-            ? "Write the script"
-            : "Import footage"
+        ? autoStart
+          ? "Write the script"
+          : "Import footage"
         : listed
           ? pickedScript?.project
             ? "Open its edit"
@@ -2486,7 +2464,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
               ? "Start the edit"
               : "Import footage";
 
-  const footageList = writing && !commentary && (reading || sources !== null) && (
+  const footageList = writing && (reading || sources !== null) && (
     <div className="mt-2 max-h-[220px] divide-y divide-line overflow-y-auto rounded-lg border border-line">
       {reading && (sources === null || sources.length === 0) ? (
         <div className="shimmer px-3 py-2 text-[12px] text-muted">Reading the footage…</div>
@@ -2526,9 +2504,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       value={text}
       placeholder={
         writing
-          ? commentary
-            ? "Paste the sources: videos, articles, posts. The first is the brief."
-            : "Paste the footage: YouTube or Drive videos, or a Trello card. A case the channel already covered goes in as a reuse."
+          ? "Paste the footage: YouTube or Drive videos, or a Trello card. A case the channel already covered goes in as a reuse."
           : "Paste the script’s Google Doc, or leave this empty to start blank and send the footage in the chat."
       }
       onChange={(event) => setText(event.target.value)}
@@ -2632,7 +2608,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         </Field>
       ) : writing ? (
         <>
-          <Field label={commentary ? "Sources" : "Footage"} hint={commentary ? "the first is the brief" : "YouTube, Drive or a Trello card"}>
+          <Field label="Footage" hint="YouTube, Drive or a Trello card">
             {pasteBox}
             {footageList}
             {several && channel === null && (

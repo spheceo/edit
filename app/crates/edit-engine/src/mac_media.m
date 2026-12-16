@@ -1407,7 +1407,7 @@ static int smooth_inner(const char *path, double start, double length, double sp
                 // Rec. 709 (phone footage) it turns to linear light, and its own
                 // frames come out linear and untagged, so the encoder made them
                 // far darker than the real ones: a flicker on every made frame
-                // (the horror drafts, Nov 5: 137 in a real frame, 26 in a made
+                // (drafts of Nov 5: 137 in a real frame, 26 in a made
                 // one). Untagged while it works; then the real frames get their
                 // tags back and the made frames the same ones.
                 CFDictionaryRef beforeTags = CVBufferCopyAttachments(before, kCVAttachmentMode_ShouldPropagate);

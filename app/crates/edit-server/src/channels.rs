@@ -47,12 +47,10 @@ const ADDON_PREFIX: &str = "addon-";
 pub const MOVE_ORIGIN: &str = "ui-home";
 
 /// The styles and how they're named (model.ts `STYLES`), with their narrators (styles.ts `VOICES`).
-const STYLES: [(&str, &str, Option<&str>); 6] = [
+const STYLES: [(&str, &str, Option<&str>); 4] = [
     ("bodycam", "Bodycam", Some(HOUSE_VOICE)),
     ("interrogation", "Interrogation", None),
     ("courtroom", "Courtroom", Some("vVj9i7yXuhHiV9JHF0kj")),
-    ("commentary", "Commentary", Some("QWUeV5PUhJjaGUhu0cKp")),
-    ("horror", "Horror", None),
     ("shorts", "Shorts", None),
 ];
 

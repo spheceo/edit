@@ -36,7 +36,7 @@ impl FontBook {
 
     /// The face that draws `ch`: `primary` when it has it, else the fallback
     /// family's (Japanese: no face of ours has a kanji, and 栗山龍 came out
-    /// as blank boxes in the horror run of Nov 9), else any face that has it.
+    /// as blank boxes in a run of Nov 9), else any face that has it.
     fn face_for(&self, primary: usize, ch: char) -> usize {
         let has = |index: usize| {
             self.faces
@@ -106,12 +106,10 @@ impl FontBook {
     }
 }
 
-/// Fonts used by Edit. Geist, Montserrat, Reenie Beanie, VT323 (horror's VHS
-/// lettering), Tinos (its serif place names) and Arimo (its dates and quotes,
-/// static weights cut from the variable font) and Gabarito (Bold cut from the
-/// variable font: the in-video subtitle look) are SIL OFL 1.1.
-/// Akwe Pro is the team's commentary reference face, from https://font.download/font/akwe-pro,
-/// whose page lists personal use: its licence for a public release is unverified (TODO.md).
+/// Fonts used by Edit. Geist, Montserrat, Reenie Beanie, VT323 (VHS
+/// lettering), Tinos (a serif) and Arimo (a sans, static weights cut from the
+/// variable font) and Gabarito (Bold cut from the variable font: the in-video
+/// subtitle look) are SIL OFL 1.1.
 /// Drawn from where a text's own face has no glyph: Noto Sans JP (SIL OFL
 /// 1.1), Bold, kept to kana, full-width forms and the JIS X 0208 kanji.
 pub const FALLBACK_FAMILY: &str = "Noto Sans JP";
@@ -126,7 +124,6 @@ pub const BUNDLED_FONTS: &[(&str, u16, &str)] = &[
     ("Reenie Beanie", 400, "ReenieBeanie.ttf"),
     ("Geist Mono", 500, "GeistMono-Medium.ttf"),
     ("Geist Mono", 600, "GeistMono-SemiBold.ttf"),
-    ("Akwe Pro", 700, "AkwePro-Bold.otf"),
     ("VT323", 400, "VT323-Regular.ttf"),
     ("Tinos", 400, "Tinos-Regular.ttf"),
     ("Tinos", 700, "Tinos-Bold.ttf"),
@@ -139,7 +136,6 @@ pub const BUNDLED_FONTS: &[(&str, u16, &str)] = &[
 #[cfg(feature = "bundled-fonts")]
 pub fn bundled_font_bytes(file: &str) -> Option<&'static [u8]> {
     Some(match file {
-        "AkwePro-Bold.otf" => include_bytes!("../fonts/AkwePro-Bold.otf"),
         "Geist-Regular.ttf" => include_bytes!("../fonts/Geist-Regular.ttf"),
         "Geist-Medium.ttf" => include_bytes!("../fonts/Geist-Medium.ttf"),
         "Geist-SemiBold.ttf" => include_bytes!("../fonts/Geist-SemiBold.ttf"),
@@ -668,7 +664,7 @@ mod tests {
 
     #[test]
     fn a_letter_its_face_has_none_of_is_drawn_from_the_japanese_face() {
-        // The horror run of Nov 9: "Ryu Kuriyama" / "栗山龍" typed on, the kanji blank boxes in Geist.
+        // A run of Nov 9: "Ryu Kuriyama" / "栗山龍" typed on, the kanji blank boxes in Geist.
         let still = TextAnimation {
             preset: edit_core::TextPreset::None,
             duration: 0.0,

@@ -118,7 +118,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
 
 fn unknown_style(given: &str) -> ApiError {
     bad_shape(format!(
-        "style: unknown variant `{given}`, expected one of `bodycam`, `interrogation`, `courtroom`, `commentary`, `shorts`"
+        "style: unknown variant `{given}`, expected one of `bodycam`, `interrogation`, `courtroom`, `shorts`"
     ))
 }
 

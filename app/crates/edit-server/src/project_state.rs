@@ -1415,50 +1415,6 @@ pub fn writer_outline(data: &Path, id: &str) -> ApiResult<Value> {
             .filter_map(|note| note.get("text").cloned())
             .collect()
     };
-    if let Some(draft) = script
-        .get("commentary")
-        .and_then(|one| one.get("draft"))
-        .filter(|one| !one.is_null())
-    {
-        let sections: Vec<Value> = draft
-            .get("sections")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(si, section)| {
-                let paragraphs: Vec<Value> = section
-                    .get("paragraphs")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                    .map(|(pi, paragraph)| {
-                        let pieces = paragraph.get("pieces").and_then(Value::as_array).cloned().unwrap_or_default();
-                        let words = pieces
-                            .iter()
-                            .filter(|piece| text(piece, "kind") == Some("say"))
-                            .filter_map(|piece| text(piece, "text"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .trim()
-                            .to_owned();
-                        json!({
-                            "index": pi + 1,
-                            "id": paragraph.get("id").cloned().unwrap_or(Value::Null),
-                            "words": words.split_whitespace().count(),
-                            "clips": pieces.iter().filter(|piece| text(piece, "kind") == Some("clip")).count(),
-                            "text": words,
-                        })
-                    })
-                    .collect();
-                json!({ "index": si + 1, "heading": section.get("heading").cloned().unwrap_or(Value::Null), "paragraphs": paragraphs })
-            })
-            .collect();
-        return Ok(
-            json!({ "id": id, "short": short_id(id), "title": title, "commentary": true, "sections": sections }),
-        );
-    }
     let roles = purposes(&script);
     let parts = writer_store::parts(&script);
     let words = writer_store::words(&script);
@@ -1559,7 +1515,7 @@ pub fn writer_outline(data: &Path, id: &str) -> ApiResult<Value> {
         .map(|clip| (ms(clip, "endMs") - ms(clip, "startMs")).max(0.0))
         .sum();
     Ok(
-        json!({ "id": id, "short": short_id(id), "title": title, "commentary": false, "durationMs": total, "items": items }),
+        json!({ "id": id, "short": short_id(id), "title": title, "durationMs": total, "items": items }),
     )
 }
 

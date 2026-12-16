@@ -18,7 +18,7 @@
 //! script's lock is touched as the turn works so it stays this computer's. A turn's cost is the job's.
 //!
 //! Not here (yet): learning a channel's style from a note, footage linked in a note brought in first, a hunt for more
-//! footage, the second pass with fresh eyes, compilations' reused cases and commentary drafts.
+//! footage, the second pass with fresh eyes and compilations' reused cases.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};

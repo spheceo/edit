@@ -11,7 +11,7 @@
   // The page has no origin, so its own files come to it as a stranger's: a picture or video asked without CORS can
   // be shown but never read, and a canvas it's drawn on throws on every read (getImageData, WebGL's texImage2D, a
   // VideoFrame), Edit serving each file to a page of no origin notwithstanding. Every <img>, <video> and <audio> is
-  // asked with CORS unless the page says otherwise, so its pixels can be read the ordinary way (Nov 22, horror's
+  // asked with CORS unless the page says otherwise, so its pixels can be read the ordinary way (Nov 22,
   // v1-analog-look: its texImage2D threw inside a seeked listener, seek never settled, and the render timed out).
   // Here, not in the runtime, as no page drew a different picture for it: a read that threw before reads now.
   const anonymous = (element) => {

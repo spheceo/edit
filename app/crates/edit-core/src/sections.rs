@@ -420,7 +420,7 @@ mod tests {
 
     #[test]
     fn a_dated_closing_line_is_the_outro_not_the_story() {
-        // A horror compilation (Nov 5): an opening card, whole videos between cards, and a closing card that opens with a year.
+        // A compilation (Nov 5): an opening card, whole videos between cards, and a closing card that opens with a year.
         let project = edit(&[
             (Some("If you're not living under a rock"), 46),
             (None, 140),

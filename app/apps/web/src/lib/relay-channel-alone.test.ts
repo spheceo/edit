@@ -177,7 +177,7 @@ describe("a channel's projects: the channel alone (Nov 21)", () => {
 describe("a channel's scripts: the channel alone (Nov 21)", () => {
   const scripts = {
     sx: { scriptId: "sx", summary: { kind: "interrogation", channel: X } },
-    cx: { scriptId: "cx", summary: { sourceKind: "commentary", channel: X } },
+    cx: { scriptId: "cx", summary: { kind: "foia", channel: X } },
     sy: { scriptId: "sy", summary: { kind: "interrogation", channel: Y } },
     sn: { scriptId: "sn", summary: { kind: "interrogation" } },
   };
@@ -187,7 +187,7 @@ describe("a channel's scripts: the channel alone (Nov 21)", () => {
     await seedD1({ scripts });
     for (const who of ["channel", "label"]) {
       expect((await commit("new1", { kind: "interrogation", channel: X }, who)).status).toBe(200);
-      expect((await commit("new2", { sourceKind: "commentary", channel: X }, who)).status).toBe(200);
+      expect((await commit("new2", { kind: "foia", channel: X }, who)).status).toBe(200);
       expect((await commit("sx", { kind: "courtroom", compilation: true, channel: X }, who)).status).toBe(200);
       expect((await commit("new3", { kind: "interrogation", channel: Y }, who)).status).toBe(403);
       expect((await commit("new4", { kind: "interrogation" }, who)).status).toBe(403);

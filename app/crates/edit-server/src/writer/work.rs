@@ -82,7 +82,7 @@ async fn complete_now(
     dir: &Path,
 ) -> Result<(String, f64), String> {
     let script = store::read(dir).map_err(|error| error.message)?;
-    if store::text(&script, "status") != "ready" || store::truthy(script.get("commentary")) {
+    if store::text(&script, "status") != "ready" {
         return Err("Finish or retry the import before completing its transcription.".to_owned());
     }
     if store::truthy(script.get("noSpeech")) {

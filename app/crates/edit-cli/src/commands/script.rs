@@ -338,35 +338,6 @@ pub fn outline_text(outline: &J, room: usize) -> String {
         outline.get("title").text(),
         outline.get("short").text()
     );
-    if outline.get("commentary").is_true() {
-        let mut lines = vec![format!("{title} — commentary outline")];
-        for section in outline.get("sections").arr() {
-            lines.push(String::new());
-            lines.push(format!(
-                "## {}. {}",
-                section.get("index").cell(),
-                section.get("heading").text()
-            ));
-            for paragraph in section.get("paragraphs").arr() {
-                let clips = paragraph.get("clips").num().unwrap_or(0.0);
-                let clips = if clips > 0.0 {
-                    format!(", {} clips", J::number_text(clips))
-                } else {
-                    String::new()
-                };
-                lines.push(format!(
-                    "  p{} ({} words{clips}): {}",
-                    paragraph.get("index").cell(),
-                    paragraph.get("words").cell(),
-                    clip(
-                        &spaced(paragraph.get("text").text()),
-                        room.saturating_sub(28).max(40)
-                    )
-                ));
-            }
-        }
-        return lines.join("\n");
-    }
     let items = outline.get("items").arr();
     let mut lines = vec![format!(
         "{title} — {} · {} items",

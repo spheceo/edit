@@ -1863,7 +1863,8 @@ fn shared_files(dir: &Path) -> HashSet<String> {
 }
 
 /// Every file of a script but its body, by its path inside the folder. A joined case's recordings, and any original
-/// in Edit's originals (`edit-shared.json`), are left out, as is a build's state and a commentary's clip footage.
+/// in Edit's originals (`edit-shared.json`), are left out, as is a build's state and the clips older scripts
+/// downloaded (`footage/`).
 pub fn local_files(dir: &Path, original_path: &str) -> BTreeMap<String, Kept> {
     let shared = shared_files(dir);
     let mut found = BTreeMap::new();

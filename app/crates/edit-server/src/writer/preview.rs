@@ -797,8 +797,6 @@ pub fn header_style(heading: &str) -> Option<&'static str> {
         "COURT" | "COURTROOM" => "courtroom",
         "INTERRO" | "INTERROGATION" => "interrogation",
         "FOIA" | "BODYCAM" | "BWC" => "bodycam",
-        "COMMENTARY" => "commentary",
-        "HORROR" => "horror",
         "SHORT" | "SHORTS" => "shorts",
         _ => return None,
     })

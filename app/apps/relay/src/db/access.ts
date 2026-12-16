@@ -77,7 +77,8 @@ export const PROJECT_UNAVAILABLE = "This project isn't available to your account
 
 export type Shape = { style: string; subtitles: boolean; footageOnly: boolean; channel?: string };
 
-const STYLES = new Set(["bodycam", "interrogation", "courtroom", "commentary", "horror", "shorts"]);
+/** Edit's styles; any other (one Edit no longer has) reads as bodycam, as Edit reads it. */
+const STYLES = new Set(["bodycam", "interrogation", "courtroom", "shorts"]);
 
 /** A project's shape from its summary (none: an edit in the default style). */
 export function shapeOf(summary: unknown): Shape {
@@ -142,7 +143,6 @@ const writesAtAll = (caller: Caller) => writesScripts(caller) || holdsAnyChannel
 /** The work a script is, from its summary; null for a kind Script mode doesn't know. */
 export function workOf(summary: unknown): string | null {
   if (!isObject(summary)) return null;
-  if (summary.sourceKind === "commentary") return "scripts.commentary";
   const kind = typeof summary.kind === "string" ? summary.kind : "interrogation";
   if (summary.compilation === true) return kind === "courtroom" ? "scripts.courtroom-compilation" : kind === "foia" ? "scripts.foia-compilation" : "scripts.interrogation-compilation";
   return ["interrogation", "foia", "courtroom"].includes(kind) ? `scripts.${kind}` : null;
@@ -151,7 +151,6 @@ export function workOf(summary: unknown): string | null {
 /** The work a script is, as Script mode's can.ts reads it (no kind, or one it doesn't know: an interrogation). */
 export function scriptWork(summary: unknown): string {
   const given = isObject(summary) ? summary : {};
-  if (given.sourceKind === "commentary") return "scripts.commentary";
   const kind = typeof given.kind === "string" ? given.kind : "interrogation";
   if (given.compilation === true) return kind === "courtroom" ? "scripts.courtroom-compilation" : kind === "foia" ? "scripts.foia-compilation" : "scripts.interrogation-compilation";
   return kind === "foia" ? "scripts.foia" : kind === "courtroom" ? "scripts.courtroom" : "scripts.interrogation";
@@ -160,9 +159,8 @@ export function scriptWork(summary: unknown): string {
 /** The Edit style a script is made into (writer_handoff.ts); null before it has a kind. */
 export function scriptEditStyle(summary: unknown): string | null {
   const given = isObject(summary) ? summary : {};
-  if (given.sourceKind === "commentary") return "commentary";
   if (typeof given.kind !== "string" || given.kind === "") return null;
-  return given.kind === "commentary" ? "commentary" : given.kind === "courtroom" ? "courtroom" : given.kind === "foia" ? "bodycam" : "interrogation";
+  return given.kind === "courtroom" ? "courtroom" : given.kind === "foia" ? "bodycam" : "interrogation";
 }
 
 /** Whether the caller may see a script with this summary (`undefined`: not in the cloud, or deleted). */

@@ -141,8 +141,9 @@ pub const HOUSE_TERMS: [&str; 45] = [
     "deadly",
     "marijuana",
 ];
-/// Internet Janitor's additional terms: precise silence, first-letter stars.
-pub const COMMENTARY_TERMS: [&str; 19] = [
+/// The `muted-words` add-on's own words on top of the house list, wherever it's on: precise silence, first-letter
+/// stars.
+pub const ADDED_TERMS: [&str; 19] = [
     "robbed",
     "robbery",
     "die",
@@ -162,32 +163,6 @@ pub const COMMENTARY_TERMS: [&str; 19] = [
     "armed",
     "gun",
     "pussy",
-];
-/// Horror's ban list: Internet Janitor's words and their other forms.
-pub const HORROR_EXTRA: [&str; 23] = [
-    "died",
-    "dies",
-    "killed",
-    "killing",
-    "killer",
-    "killers",
-    "murdered",
-    "murderer",
-    "murders",
-    "shooting",
-    "shootings",
-    "shooter",
-    "tortured",
-    "guns",
-    "molest",
-    "molested",
-    "molester",
-    "molestation",
-    "raped",
-    "raping",
-    "sexually",
-    "robber",
-    "robbers",
 ];
 /// Muted and starred out too, only in a heavy neglect case.
 pub const NEGLECT_TERMS: [&str; 15] = [
@@ -232,21 +207,12 @@ fn starred_term(entry: &str) -> String {
     format!("{term} = {}", starred_in_place(term))
 }
 
-/// The style's own words on top of the house list (commentary, horror), as the `muted-words` add-on's `list` names them.
-pub fn style_terms(style: &str) -> Vec<String> {
-    let own: Vec<&str> = match style {
-        "commentary" => COMMENTARY_TERMS.to_vec(),
-        "horror" => COMMENTARY_TERMS
-            .iter()
-            .chain(HORROR_EXTRA.iter())
-            .copied()
-            .collect(),
-        _ => return Vec::new(),
-    };
+/// The `muted-words` add-on's list: the house's words and its own, each with its starred form.
+pub fn listed_terms() -> Vec<String> {
     HOUSE_TERMS
         .iter()
+        .chain(ADDED_TERMS.iter())
         .copied()
-        .chain(own)
         .map(starred_term)
         .collect()
 }
@@ -261,16 +227,13 @@ fn add_on_words(project: &Project, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// The words muted and starred on top of the house's own, from the project's `muted-words` add-on: its `list`'s
-/// (and the house list) and its own `words`. None without it.
+/// The words muted and starred on top of the house's own, from the project's `muted-words` add-on: its list (with
+/// the house list) and the channel's own `words`. None without it.
 pub fn muted_words(project: &Project) -> Vec<String> {
     if !crate::addons::has(project, "muted-words") {
         return Vec::new();
     }
-    let list = crate::addons::setting(project, "muted-words", "list")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default();
-    let mut out = style_terms(&list);
+    let mut out = listed_terms();
     out.extend(
         add_on_words(project, "words")
             .iter()

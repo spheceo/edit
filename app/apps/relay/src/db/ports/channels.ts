@@ -42,7 +42,7 @@ const fail = (message: string) => new PortError({ code: "invalid", message });
 // ---------------------------------------------------------------- channelFields.ts
 
 export const narration = v.union(v.object({ kind: v.literal("voice"), id: v.string(), name: v.string() }), v.object({ kind: v.literal("recorded") }));
-export const style = v.union(v.literal("bodycam"), v.literal("interrogation"), v.literal("courtroom"), v.literal("commentary"), v.literal("horror"), v.literal("shorts"));
+export const style = v.union(v.literal("bodycam"), v.literal("interrogation"), v.literal("courtroom"), v.literal("shorts"));
 export const youtube = v.object({
   youtubeId: v.string(),
   handle: v.optional(v.string()),

@@ -29,7 +29,7 @@ use crate::store::UpdateError;
 pub const PLAN_SAVE_TRIES: usize = 8;
 
 /// V1's hardcoded graphics operations, retired for coded effects.
-const RETIRED: [&str; 34] = [
+const RETIRED: [&str; 17] = [
     "desktop",
     "file_viewer",
     "desktop_profile",
@@ -38,23 +38,6 @@ const RETIRED: [&str; 34] = [
     "map_pin",
     "split_screen",
     "date_title",
-    "commentary_text",
-    "commentary_card",
-    "commentary_chapter",
-    "commentary_look",
-    "commentary_profile",
-    "commentary_youtube",
-    "commentary_youtube_list",
-    "commentary_player",
-    "commentary_counter",
-    "commentary_location",
-    "commentary_icon",
-    "commentary_slide",
-    "commentary_label",
-    "commentary_bumper",
-    "commentary_punch",
-    "commentary_leak",
-    "commentary_lens",
     "intro_captions",
     "countdown",
     "fast_forward",

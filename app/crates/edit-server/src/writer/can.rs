@@ -1,7 +1,7 @@
 //! What the signed-in person may do in Script mode (script/can.ts): the kinds of script an admin granted them at
 //! accounts.spheceo.com, read from the token's `perms` as kinds.rs reads Edit's. A script of a kind someone can't
-//! write is hidden from them: not listed, not opened, no agent work on it. A channel's script (Edit V2), a commentary
-//! included, is the channel's alone: the channel given is all it takes to make, see and write it.
+//! write is hidden from them: not listed, not opened, no agent work on it. A channel's script (Edit V2) is the
+//! channel's alone: the channel given is all it takes to make, see and write it.
 
 use std::collections::HashSet;
 
@@ -15,7 +15,6 @@ pub const FOIA: &str = "scripts.foia";
 pub const FOIA_COMPILATION: &str = "scripts.foia-compilation";
 pub const COURTROOM: &str = "scripts.courtroom";
 pub const COURTROOM_COMPILATION: &str = "scripts.courtroom-compilation";
-pub const COMMENTARY: &str = "scripts.commentary";
 pub const LESSONS: &str = "review.lessons";
 
 pub const NOT_AVAILABLE: &str = "This script isn't available to your account.";
@@ -31,9 +30,6 @@ fn text<'a>(script: &'a Value, field: &str) -> Option<&'a str> {
 
 /// The kind of work a script (or its row) is.
 pub fn work_of(script: &Value) -> &'static str {
-    if text(script, "sourceKind") == Some("commentary") {
-        return COMMENTARY;
-    }
     let kind = text(script, "kind").unwrap_or("interrogation");
     if script.get("compilation").and_then(Value::as_bool) == Some(true) {
         return match kind {
@@ -49,7 +45,7 @@ pub fn work_of(script: &Value) -> &'static str {
     }
 }
 
-/// A channel's script, footage or commentary: who was given the channel may see and write it.
+/// A channel's script: who was given the channel may see and write it.
 pub fn is_channel_script(script: &Value) -> bool {
     on_channel(text(script, "channel"))
 }
@@ -71,7 +67,6 @@ fn doing(id: &str) -> &'static str {
         FOIA_COMPILATION => "write bodycam compilations",
         COURTROOM => "write courtroom scripts",
         COURTROOM_COMPILATION => "write courtroom compilations",
-        COMMENTARY => "write commentary scripts",
         LESSONS => "teach Script mode from feedback",
         _ => "do that",
     }
@@ -172,7 +167,6 @@ mod tests {
             work_of(&json!({"sourceKind": "youtube", "kind": "foia", "compilation": true})),
             FOIA_COMPILATION
         );
-        assert_eq!(work_of(&json!({"sourceKind": "commentary"})), COMMENTARY);
         let given: HashSet<String> = ["channel.v2".to_owned()].into_iter().collect();
         assert!(sees(&json!({"channel": "v2"}), Some(&given)));
         assert!(!sees(&json!({"sourceKind": "youtube"}), Some(&given)));

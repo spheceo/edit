@@ -413,8 +413,8 @@ pub fn resolve_proposals(
     )
 }
 
-/// The producer's answer to Claude asking to start over: accepted, the built script goes (every clip and cut-in,
-/// or a commentary's draft); the transcript, speakers, sources and research stay, and Versions keeps the script as
+/// The producer's answer to Claude asking to start over: accepted, the built script goes (every clip and cut-in);
+/// the transcript, speakers, sources and research stay, and Versions keeps the script as
 /// it was.
 pub fn reset_script(writer: &Writer, data: &Path, id: &str, accept: bool) -> ApiResult<Value> {
     let dir = store::script_dir(data, id)?;
@@ -428,18 +428,9 @@ pub fn reset_script(writer: &Writer, data: &Path, id: &str, accept: bool) -> Api
         id,
         None,
         |script| {
-            let commentary = store::truthy(script.get("commentary"));
             let fields = fields(script);
-            if commentary {
-                if let Some(commentary) =
-                    fields.get_mut("commentary").and_then(Value::as_object_mut)
-                {
-                    commentary.remove("draft");
-                }
-            } else {
-                fields.insert("clips".to_owned(), json!([]));
-                fields.insert("proposals".to_owned(), json!([]));
-            }
+            fields.insert("clips".to_owned(), json!([]));
+            fields.insert("proposals".to_owned(), json!([]));
             Ok(())
         },
         Author::You,

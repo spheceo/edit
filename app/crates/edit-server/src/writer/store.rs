@@ -220,12 +220,9 @@ pub fn is_cut_in(clip: &Value) -> bool {
     clip.get("kind").and_then(Value::as_str) == Some("cut-in")
 }
 
-/// Whether the script itself is written: a footage script has its narration cards (or a build saved it), a
-/// commentary its draft. A compilation's source clips before its build aren't.
+/// Whether the script itself is written: it has its narration cards (or a build saved it). A compilation's source
+/// clips before its build aren't.
 pub fn written(script: &Value) -> bool {
-    if let Some(commentary) = script.get("commentary").filter(|one| truthy(Some(one))) {
-        return commentary.get("draft").is_some();
-    }
     clips(script).iter().any(is_cut_in)
         || script.get("builtAt").is_some_and(|one| !one.is_null())
         || !import_layout(clips(script), number(script, "durationMs"))
@@ -383,7 +380,6 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     if text(script, "status") == "error" && text(script, "stuckOn") == crate::config::BUILD {
         row.insert("retryHelps".to_owned(), json!(false));
     }
-    row.insert("draftWords".to_owned(), json!(0));
     row.insert(
         "compilation".to_owned(),
         json!(script
@@ -505,13 +501,11 @@ pub fn write_note(dir: &Path, note: &str) -> ApiResult<String> {
     Ok(given)
 }
 
-/// A script's row as last read, and what its commentary uses.
+/// A script's row as last read.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Listed {
     pub stamp: String,
     pub row: Value,
-    pub title: String,
-    pub sources: Vec<String>,
 }
 
 const INDEX_VERSION: u64 = 1;
@@ -604,26 +598,9 @@ impl Lists {
     }
 
     fn keep(&self, dir: &Path, stamp: String, script: &Value) -> Listed {
-        let sources = script
-            .get("commentary")
-            .and_then(|commentary| commentary.get("sources"))
-            .and_then(Value::as_array)
-            .map(|sources| {
-                sources
-                    .iter()
-                    .filter_map(|source| {
-                        text(source, "origin")
-                            .strip_prefix("writer:")
-                            .map(str::to_owned)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         let kept = Listed {
             stamp,
             row: summary(script, Some(dir)),
-            title: text(script, "title").to_owned(),
-            sources,
         };
         self.listed.lock().insert(dir.to_path_buf(), kept.clone());
         kept
@@ -652,14 +629,12 @@ impl Lists {
         (had.stamp == stamp_in(dir)).then(|| had.row.clone())
     }
 
-    /// Every script here, newest change first; footage a commentary was written from carries that commentary's
-    /// title (`inCommentary`). `archived` adds each archived script's state.
+    /// Every script here, newest change first. `archived` adds each archived script's state.
     pub fn list(&self, data: &Path, archived: &dyn Fn(&str) -> Option<Value>) -> Vec<Value> {
         self.load_index(data);
         let root = scripts_root(data);
         let _ = std::fs::create_dir_all(&root);
         let mut rows = Vec::new();
-        let mut used_by: HashMap<String, String> = HashMap::new();
         let mut names = Vec::new();
         let mut dirty = false;
         let entries = std::fs::read_dir(&root)
@@ -677,11 +652,6 @@ impl Lists {
             let Some(listed) = listed else {
                 continue;
             };
-            for id in &listed.sources {
-                used_by
-                    .entry(id.clone())
-                    .or_insert_with(|| listed.title.clone());
-            }
             let mut row = listed.row;
             if let Some(archive) = archived(text(&row, "id")) {
                 if let Some(fields) = row.as_object_mut() {
@@ -689,12 +659,6 @@ impl Lists {
                 }
             }
             rows.push(row);
-        }
-        for row in &mut rows {
-            let id = text(row, "id").to_owned();
-            if let (Some(title), Some(fields)) = (used_by.get(&id), row.as_object_mut()) {
-                fields.insert("inCommentary".to_owned(), json!(title));
-            }
         }
         if dirty || !index_path(data).exists() {
             self.save_index(data, &names);

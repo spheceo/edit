@@ -237,7 +237,6 @@ impl Writer {
                     "compilation": script.get("compilation").cloned().unwrap_or(Value::Null),
                     "kind": script.get("kind").cloned().unwrap_or(Value::Null),
                     "channel": script.get("channel").cloned().unwrap_or(Value::Null),
-                    "commentary": script.get("commentary").cloned().unwrap_or(Value::Null),
                 });
                 self.seen.lock().insert(dir, (stamp, fields.clone()));
                 fields
@@ -279,19 +278,15 @@ impl Writer {
         let proxy = store::proxy_path(&dir);
         let proxy_here = proxy.is_file();
         let archived = archive::state(app, data, &id);
-        let commentary = store::truthy(script.get("commentary"));
         let ready = import_status == json!("ready");
         let coming = !proxy_here
             && ready
-            && !commentary
             && archived.is_none()
             && self.sync.rev_of(data, &id).is_some()
             && self.sync.file_key(data, &id, "proxy.mp4").is_none();
-        let preview_up = (proxy_here
-            && !commentary
-            && archived.is_none()
-            && !self.sync.same_as_here(data, &id, "proxy.mp4"))
-        .then(|| preview_line(&self.sync.footage_state(data, &id, "proxy.mp4"), now_ms()));
+        let preview_up =
+            (proxy_here && archived.is_none() && !self.sync.same_as_here(data, &id, "proxy.mp4"))
+                .then(|| preview_line(&self.sync.footage_state(data, &id, "proxy.mp4"), now_ms()));
         let share = self.share_state(&id);
         let fields = store::object(&mut script);
         fields.insert("status".to_owned(), json!(state));

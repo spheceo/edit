@@ -177,12 +177,12 @@ async fn initialize_batches_notifications_and_the_tool_list() {
 
     // Every tool tools.json declares, the 15 core ones loaded upfront and every other deferred.
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 133);
+    assert_eq!(tools.len(), 130);
     let names: BTreeSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 133);
+    assert_eq!(names.len(), 130);
     let upfront: BTreeSet<&str> = tools
         .iter()
         .filter(|tool| tool["_meta"]["anthropic/alwaysLoad"] != json!(false))

@@ -18,7 +18,6 @@ const mocks = vi.hoisted(() => ({
   importYoutube: vi.fn(),
   importDrive: vi.fn(),
   importCompilation: vi.fn(),
-  createCommentary: vi.fn(),
   trelloCard: vi.fn(),
 }));
 
@@ -32,7 +31,6 @@ vi.mock("../script/api", () => ({
   importYoutube: (...args: unknown[]) => mocks.importYoutube(...args),
   importDrive: (...args: unknown[]) => mocks.importDrive(...args),
   importCompilation: (...args: unknown[]) => mocks.importCompilation(...args),
-  createCommentary: (...args: unknown[]) => mocks.createCommentary(...args),
   trelloCard: (...args: unknown[]) => mocks.trelloCard(...args),
 }));
 
@@ -51,7 +49,7 @@ vi.mock("../lib/account", () => ({
 }));
 
 vi.mock("../script/can", () => ({
-  CAN: { commentary: "writer.commentary" },
+  CAN: {},
   useGrants: () => ({ singleKinds: ["foia", "interrogation", "courtroom"], compilationKinds: ["foia", "interrogation", "courtroom"], has: () => true }),
 }));
 
@@ -157,52 +155,15 @@ describe("New script from an idea", () => {
   });
 });
 
-// Nov 21: commentary's home is the InternetJanitor channel. ae65d903 offered Footage or Commentary on every channel
-// picked; the owner's rule the same day: what New script offers on a channel comes from the channel's add-ons, so
-// Inspector Ted is never offered a commentary. A channel with `essay-script` makes commentaries with no choice shown;
-// one set to "both" shows the two pills.
-describe("New script on a channel: a commentary", () => {
+// Nov 21: what New script offers on a channel comes from the channel's add-ons; with nothing set, its script is
+// from a case's footage, with no choice shown.
+describe("New script on a channel", () => {
   it("a channel with nothing set offers no choice: its script is from a case's footage, as before", async () => {
     await fromIdea({ title: "Why He's Hated", text: "", style: "bodycam" });
     await act(async () => {
       findButton(/Inspector Ted/).click();
     });
-    expect(() => findButton("Commentary")).toThrow("Button not found");
     expect(() => findButton("Footage")).toThrow("Button not found");
     expect(document.querySelector("textarea")?.placeholder).toContain("Paste the footage");
-  });
-
-  it("a channel whose add-on writes commentaries makes one from its sources, with no choice shown", async () => {
-    CHANNELS.list = [channel("ch-ted", "Inspector Ted"), { ...channel("ch-janitor", "InternetJanitor"), scripts: ["commentary"] }];
-    mocks.createCommentary.mockResolvedValue({ id: "c-1" });
-    await fromIdea({ title: "Why He's Hated", text: "https://example.com/the-brief", style: "bodycam", channel: "ch-janitor" });
-    await flush();
-    expect(() => findButton("Commentary")).toThrow("Button not found");
-    expect(document.querySelector("textarea")?.placeholder).toContain("The first is the brief");
-    await act(async () => {
-      findButton("Create").click();
-    });
-    await flush();
-    expect(mocks.createCommentary).toHaveBeenCalledWith("Why He's Hated", ["https://example.com/the-brief"], "ch-janitor");
-    expect(mocks.importYoutube).not.toHaveBeenCalled();
-  });
-
-  it('a channel set to "both" shows the two, footage first, and a commentary is made on it when picked', async () => {
-    CHANNELS.list = [channel("ch-ted", "Inspector Ted"), { ...channel("ch-mixed", "Mixed"), scripts: ["footage", "commentary"] }];
-    mocks.createCommentary.mockResolvedValue({ id: "c-1" });
-    await fromIdea({ title: "Why He's Hated", text: "https://example.com/the-brief", style: "bodycam", channel: "ch-mixed" });
-    expect(findButton("Footage")).toBeDefined();
-    expect(document.querySelector("textarea")?.placeholder).toContain("Paste the footage");
-    await act(async () => {
-      findButton("Commentary").click();
-    });
-    await flush();
-    expect(document.querySelector("textarea")?.placeholder).toContain("The first is the brief");
-    await act(async () => {
-      findButton("Create").click();
-    });
-    await flush();
-    expect(mocks.createCommentary).toHaveBeenCalledWith("Why He's Hated", ["https://example.com/the-brief"], "ch-mixed");
-    expect(mocks.importYoutube).not.toHaveBeenCalled();
   });
 });

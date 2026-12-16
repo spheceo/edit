@@ -262,7 +262,7 @@ pub fn case_count(parts: &[Value]) -> usize {
 /// script runs as long as it was taught).
 pub fn target_ms(script: &Value) -> Option<[f64; 3]> {
     let minutes = |low: f64, aim: f64, high: f64| [low * 60_000.0, aim * 60_000.0, high * 60_000.0];
-    if store::truthy(script.get("commentary")) || !store::text(script, "channel").is_empty() {
+    if !store::text(script, "channel").is_empty() {
         return None;
     }
     let kind = match store::text(script, "kind") {

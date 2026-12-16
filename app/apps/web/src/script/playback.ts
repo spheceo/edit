@@ -72,7 +72,7 @@ export function editedAtSource(clips: Clip[], sourceMs: number) {
   return null;
 }
 
-/** An item of a cut. A commentary's clips each name the recording they play from. */
+/** An item of a cut: a clip, naming the recording it plays from when that isn't the script's own. */
 export type Item = Clip & { src?: string };
 
 /** What the monitor asks of the player. */

@@ -13,7 +13,7 @@ pub struct Project {
     pub id: String,
     pub name: String,
     /// The kind of video: which teaching the agent gets.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "style_or_bodycam")]
     pub style: Style,
     pub settings: Settings,
     #[serde(default)]
@@ -293,21 +293,15 @@ pub enum Style {
     Bodycam,
     Interrogation,
     Courtroom,
-    Commentary,
-    /// A narrated internet-mystery / disturbing-internet documentary: the
-    /// commentary essay's tools in an analog, slower horror look.
-    Horror,
     /// A 9:16 YouTube Short: 45–60 s of one video's highlights, reframed.
     Shorts,
 }
 
 impl Style {
-    pub const ALL: [Style; 6] = [
+    pub const ALL: [Style; 4] = [
         Style::Bodycam,
         Style::Interrogation,
         Style::Courtroom,
-        Style::Commentary,
-        Style::Horror,
         Style::Shorts,
     ];
 
@@ -316,11 +310,21 @@ impl Style {
             Style::Bodycam => "bodycam",
             Style::Interrogation => "interrogation",
             Style::Courtroom => "courtroom",
-            Style::Commentary => "commentary",
-            Style::Horror => "horror",
             Style::Shorts => "shorts",
         }
     }
+
+    /// The style called `name`, if Edit still has it.
+    pub fn named(name: &str) -> Option<Style> {
+        Style::ALL.into_iter().find(|style| style.name() == name)
+    }
+}
+
+/// A project's style as stored, where a style Edit no longer has (one retired since the project was saved) reads as
+/// bodycam, the default, so the project still opens; asking for an unknown style anywhere else is still refused.
+fn style_or_bodycam<'de, D: serde::Deserializer<'de>>(given: D) -> Result<Style, D::Error> {
+    let name = Option::<String>::deserialize(given)?;
+    Ok(name.as_deref().and_then(Style::named).unwrap_or_default())
 }
 
 /// A file on Google Drive.
@@ -621,7 +625,7 @@ pub struct Media {
     /// For a coded effect brought in from the library (`use_from_library`,
     /// or another channel's): the library item it came from, whatever its
     /// folder is called here. A channel's add-on checks know V1's house
-    /// graphics by it (`v1-analog-look`, horror's look on every picture).
+    /// graphics by it (`v1-analog-look`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub effect_from: Option<String>,
@@ -1923,15 +1927,15 @@ pub struct Grade {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fade: f32,
     /// Chromatic aberration, 0..1: red and blue pulled apart, nothing in the
-    /// middle and most at the edges, like a cheap old lens (horror's analog look).
+    /// middle and most at the edges, like a cheap old lens.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub chromatic: f32,
-    /// An unsharp mask, 0..1: edges and faces crisper (horror's look on people).
+    /// An unsharp mask, 0..1: edges and faces crisper.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub sharpen: f32,
     /// A spherical lens over the picture, -1..1: the middle bulges toward the
-    /// viewer (After Effects' CC Lens, which horror's guide uses "from time to
-    /// time"); negative pinches it. Keyframed in and out as a move.
+    /// viewer (After Effects' CC Lens); negative pinches it. Keyframed in and
+    /// out as a move.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lens: f32,
 }
@@ -2042,8 +2046,7 @@ pub struct Blur {
     #[serde(default, skip_serializing_if = "BlurShape::is_ellipse")]
     pub shape: BlurShape,
     /// Pixelated instead of smooth: square blocks this many project px wide
-    /// (0 = the Gaussian). Horror censors a face this way (its guide's
-    /// reference: a child's face in coarse blocks beside the named man).
+    /// (0 = the Gaussian): a face censored in coarse blocks.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub mosaic: f32,
     /// How the region is blurred/filled: standard `gaussian` blur (the default)
@@ -3524,5 +3527,30 @@ mod validation_tests {
         let saved = serde_json::to_string(&loaded).unwrap();
         assert!(!saved.contains("\"hq\""));
         assert!(!saved.contains("niche"));
+    }
+
+    #[test]
+    fn a_project_in_a_retired_style_still_loads_as_bodycam() {
+        // Commentary and horror were taken out of Edit (Dec 2026); projects saved in them still open.
+        for retired in ["commentary", "horror"] {
+            let mut value = serde_json::to_value(project()).unwrap();
+            value["style"] = serde_json::json!(retired);
+            let loaded: Project = serde_json::from_value(value).unwrap();
+            assert_eq!(loaded.style, Style::Bodycam);
+        }
+        let mut value = serde_json::to_value(project()).unwrap();
+        value["style"] = serde_json::Value::Null;
+        assert_eq!(
+            serde_json::from_value::<Project>(value).unwrap().style,
+            Style::Bodycam
+        );
+        let mut value = serde_json::to_value(project()).unwrap();
+        value["style"] = serde_json::json!("courtroom");
+        assert_eq!(
+            serde_json::from_value::<Project>(value).unwrap().style,
+            Style::Courtroom
+        );
+        // Anywhere a style is asked for, an unknown one is still refused.
+        assert!(serde_json::from_value::<Style>(serde_json::json!("horror")).is_err());
     }
 }

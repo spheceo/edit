@@ -1,5 +1,5 @@
 //! A script exported to a new Google Doc, as Repack exports one (script/docs.ts): the page lays it out as a Word file
-//! with a comment on each timestamp, and the Doc is made from it in the "Writer scripts" folder of the team's Google
+//! with a comment on each timestamp, and the Doc is made from it in the "scripts" folder of the team's Google
 //! account, open to anyone with its link. Every call goes through the relay's Google gateway (`/v1/google/<url>`)
 //! with the person's Edit sign-in. A full export is remembered as the script's Doc (`docExport`); a draft
 //! ("(DRAFT) …") is not.
@@ -13,11 +13,16 @@ use parking_lot::Mutex;
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use super::{cloud, encode, store, Writer};
+use super::{cloud, encode, store, ScriptMode};
 use crate::files::now_ms;
 use crate::{diag, App};
 
-const FOLDER: &str = "Writer scripts";
+/// The Drive folder and the Doc properties every Mac finds a script's Docs by. They keep the names Docs were first
+/// exported under: Macs on older builds and the relay's Google gateway (google.ts) look for exactly these, so they
+/// change together with those (TODO.md).
+const FOLDER: &str = "scripts";
+pub const SCRIPT_PROPERTY: &str = "writerScript";
+pub const KIND_PROPERTY: &str = "writerKind";
 const DOC_MIME: &str = "application/vnd.google-apps.document";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -149,7 +154,7 @@ fn doc_file(id: &str, name: &str, draft: bool, created: Option<&str>, trashed: b
 /// file.
 pub async fn export_doc(
     app: &App,
-    writer: &Writer,
+    mode: &ScriptMode,
     data: &Path,
     id: &str,
     draft: bool,
@@ -170,7 +175,7 @@ pub async fn export_doc(
         let metadata = json!({
             "name": if draft { format!("(DRAFT) {title}") } else { title.clone() },
             "mimeType": DOC_MIME,
-            "appProperties": {"writerScript": id, "writerKind": if draft { "draft" } else { "script" }},
+            "appProperties": {SCRIPT_PROPERTY: id, KIND_PROPERTY: if draft { "draft" } else { "script" }},
             "parents": [folder(app).await?],
         });
         let boundary = format!("edit-{}", crate::transcribe::uuid());
@@ -210,7 +215,7 @@ pub async fn export_doc(
     match made {
         Ok(doc) => {
             diag::info(
-                "writer",
+                "script",
                 &format!(
                     "{}: {} Google Doc made in {seconds} s: {}",
                     cloud::named(id, &title),
@@ -223,7 +228,7 @@ pub async fn export_doc(
                     store::text(&doc, "id").to_owned(),
                     store::text(&doc, "url").to_owned(),
                 );
-                writer
+                mode
                     .update(
                         &dir,
                         |now| {
@@ -241,7 +246,7 @@ pub async fn export_doc(
         }
         Err(error) => {
             diag::error(
-                "writer",
+                "script",
                 &format!(
                     "{}: Google Doc export failed after {seconds} s: {error}",
                     cloud::named(id, &title)
@@ -255,7 +260,7 @@ pub async fn export_doc(
 /// Every Doc exported from a script, newest first, as Drive has them now.
 pub async fn list_docs(app: &App, id: &str) -> Result<Value, String> {
     let query = format!(
-        "'{}' in parents and mimeType = '{DOC_MIME}' and appProperties has {{ key='writerScript' and value='{}' }}",
+        "'{}' in parents and mimeType = '{DOC_MIME}' and appProperties has {{ key='{SCRIPT_PROPERTY}' and value='{}' }}",
         folder(app).await?,
         quoted(id)
     );
@@ -279,7 +284,7 @@ pub async fn list_docs(app: &App, id: &str) -> Result<Value, String> {
         .map(|file| doc_file(
             store::text(file, "id"),
             store::text(file, "name"),
-            file.pointer("/appProperties/writerKind")
+            file.pointer(&format!("/appProperties/{KIND_PROPERTY}"))
                 .and_then(Value::as_str)
                 == Some("draft"),
             file.get("createdTime").and_then(Value::as_str),
@@ -334,7 +339,7 @@ pub async fn doc_comments(
     .await?;
     let home = folder(app).await?;
     let ours = file
-        .pointer("/appProperties/writerScript")
+        .pointer(&format!("/appProperties/{SCRIPT_PROPERTY}"))
         .and_then(Value::as_str)
         == Some(id)
         && file

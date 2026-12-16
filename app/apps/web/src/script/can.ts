@@ -3,7 +3,7 @@ import type { Kind } from "./types";
 
 /**
  * What the signed-in person may do in Script mode, from their grants at
- * accounts.spheceo.com (the same rules as the server's writer/can.ts, which
+ * accounts.spheceo.com (the same rules as the server's script/can.ts, which
  * enforces them; this only decides what's shown).
  */
 export const CAN = {

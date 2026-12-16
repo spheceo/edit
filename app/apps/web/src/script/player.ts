@@ -2,7 +2,7 @@
  * The script's player, chosen where it runs.
  * In Edit.app it's the window's own player, the one the editor uses
  * (window-player.ts), whenever every recording the cut plays is a file on
- * this Mac (the server says: writer/window_sources.ts); in a browser, on
+ * this Mac (the server says: script/window_sources.ts); in a browser, on
  * Linux, and for footage still only in the cloud, it's the page's
  * (playback.ts). One `Player` either way, so the monitor and everything that
  * drives it never know which.

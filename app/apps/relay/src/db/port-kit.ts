@@ -101,7 +101,7 @@ export type PortCaller = { sub: string; admin: boolean; perms: string[] };
 export type Refusal = { code: string; message: string } & Record<string, unknown>;
 
 export class PortError<D extends Refusal | string = Refusal> extends Error {
-  /** A string (`PortError<string>`) for a function that refuses with a bare `ConvexError("…")` (writerSupport.ts), as Convex sends it on. */
+  /** A string (`PortError<string>`) for a function that refuses with a bare `ConvexError("…")`, as Convex sends it on. */
   constructor(readonly data: D) {
     super(typeof data === "string" ? data : (data as Refusal).message);
   }

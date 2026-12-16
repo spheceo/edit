@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use crate::http::body::{bad_shape, Body};
 use crate::http::error::{bad, bad_query, not_found, ApiError, ApiResult};
 use crate::routes::live_or_404;
-use crate::writer::preview;
+use crate::script::preview;
 use crate::{project_script, research, App};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -126,7 +126,7 @@ fn project_reply(app: &App, id: &str, live: &crate::store::Live) -> Response {
 
 /// The edit let go of its script (#195: a wrong edit that would otherwise sync back over the script it came from).
 /// `project.script` is cleared, with nothing else: its clips, media, captions and voice-overs stay as they are, and the
-/// save is a revision of its own (undo brings the script back). A Writer script it was made from no longer names
+/// save is a revision of its own (undo brings the script back). A script it was made from no longer names
 /// it as its edit, and its import's job is forgotten; the script itself is never touched.
 async fn detach(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
     live_or_404(&app, &id)?;
@@ -149,7 +149,7 @@ async fn detach(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Ap
             Ok((script.source, script.blocks.len()))
         })?;
         worker.project_scripts.forget(&project);
-        let scripts = crate::writer_handoff::forget_project(worker.store.home(), &project)?;
+        let scripts = crate::script_handoff::forget_project(worker.store.home(), &project)?;
         crate::diag::info(
             "script",
             &format!(

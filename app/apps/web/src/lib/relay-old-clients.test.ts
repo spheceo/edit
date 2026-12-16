@@ -25,7 +25,8 @@ import { EDIT_CALLS, READ_ONLY, WRITABLE } from "../../../relay/src/authz";
 import { callable } from "../../../relay/src/cloud";
 import { ideaCallable } from "../../../relay/src/ideas";
 import relay, { type Env } from "../../../relay/src/index";
-import { WRITER_FUNCTIONS } from "../../../relay/src/writer_cloud";
+import { SCRIPT_FUNCTIONS } from "../../../relay/src/script_cloud";
+import { renamedCall } from "../../../relay/src/script_names";
 import fixtures from "./relay-old-clients.fixtures.json";
 
 /** How many nightlies back are checked. */
@@ -99,7 +100,7 @@ function rustCode(text: string): string {
   return (tests === -1 ? text : text.slice(0, tests)).replace(/^\s*\/\/.*$/gmu, "");
 }
 
-/** `edit/` prefixes a build names without writing there: cloud.rs shapes a `writer/scripts/` key as `edit/scripts/` only to check it. */
+/** `edit/` prefixes a build names without writing there: cloud.rs shapes a script's key as `edit/scripts/` only to check it. */
 const NOT_WRITTEN = new Set(["edit/scripts/"]);
 
 export type Route = { method: string | null; path: string };
@@ -113,7 +114,7 @@ export function asks(files: { path: string; text: string }[]): { routes: Route[]
   const route = (method: string | null, raw: string) => {
     // A path built on (`/v1/cloud/${path}`, `/v1/remover/jobs/${id}`, Rust's "/v1/cloud/r2/{key}"): its static part, any one segment after it.
     let path = raw.split(/[?${]/u)[0]!;
-    if (path === "/v1/" || path === "/v1/cloud/" || path === "/v1/cloud/writer/") return;
+    if (path === "/v1/" || path === "/v1/cloud/" || path === "/v1/cloud/writer/" || path === "/v1/cloud/scripts/") return;
     if (path.endsWith("/")) path += "x";
     const key = `${method ?? "*"} ${path}`;
     if (!routes.has(key)) routes.set(key, { method, path });
@@ -121,11 +122,13 @@ export function asks(files: { path: string; text: string }[]): { routes: Route[]
   for (const { path, text } of files) {
     for (const found of text.matchAll(/"(GET|POST|PUT|DELETE)"\s*,\s*[`"'](\/v1\/[^`"']*)/gu)) route(found[1]!, found[2]!);
     for (const found of text.matchAll(/[`"'](\/v1\/[A-Za-z0-9/_.${}-]*)/gu)) route(null, found[1]!);
-    // cloud.ts `relayJson(path)` (cloud.rs `relay_json`): POST /v1/cloud/<path>; Script mode's writer/cloud.ts `call(route)`
-    // (writer/cloud.rs `call(app, route, …)`): POST /v1/cloud/writer/<route>.
+    // cloud.ts `relayJson(path)` (cloud.rs `relay_json`): POST /v1/cloud/<path>; Script mode's cloud `call(route)`
+    // (script/cloud.rs `call(app, route, …)`): POST /v1/cloud/scripts/<route>, and in builds before the rename (their
+    // writer/cloud.ts and writer/cloud.rs) /v1/cloud/writer/<route>.
     for (const found of text.matchAll(/(?:relayJson|relay_json)\(\s*"([a-z0-9/_-]+)"/gu)) route("POST", `/v1/cloud/${found[1]}`);
-    if (/writer\/cloud\.(ts|rs)$/u.test(path)) for (const found of text.matchAll(/\bcall\(\s*(?:app\s*,\s*)?"([a-z0-9/_-]+)"/gu)) route("POST", `/v1/cloud/writer/${found[1]}`);
-    for (const found of text.matchAll(/"((?:edit|reviews|writer|channels|groups|ideas|thumbnails):[A-Za-z_]+)"/gu)) {
+    const scriptCloud = /(writer|script)\/cloud\.(ts|rs)$/u.exec(path)?.[1];
+    if (scriptCloud !== undefined) for (const found of text.matchAll(/\bcall\(\s*(?:app\s*,\s*)?"([a-z0-9/_-]+)"/gu)) route("POST", `/v1/cloud/${scriptCloud === "script" ? "scripts" : "writer"}/${found[1]}`);
+    for (const found of text.matchAll(/"((?:edit|reviews|writer|scripts|channels|groups|ideas|thumbnails):[A-Za-z_]+)"/gu)) {
       const before = text.slice(Math.max(0, found.index - 80), found.index);
       // Its kind only where the call says it: `cloud.query("…"`, `convexCall("query", "…"`, `kind: "query", path: "…"`.
       const said = /(?:\b(query|mutation|action)(?:(?:::)?<[^>]*>)?\(\s*|"(query|mutation|action)"\s*,\s*|kind:\s*"(query|mutation|action)"\s*,\s*path:\s*)$/u.exec(before);
@@ -144,7 +147,7 @@ export function asks(files: { path: string; text: string }[]): { routes: Route[]
 /** Whether today's relay lets Edit call `name` (as `kind`, or as any kind when it isn't known) through any of its doors. */
 export function allowed(call: Call): boolean {
   const kinds = call.kind === null ? ["query", "mutation", "action"] : [call.kind];
-  return kinds.some((kind) => callable(call.name, kind) || ideaCallable(call.name, kind)) || Object.hasOwn(WRITER_FUNCTIONS, call.name) || (call.kind === null && EDIT_CALLS.has(call.name));
+  return kinds.some((kind) => callable(call.name, kind) || ideaCallable(call.name, kind)) || Object.hasOwn(SCRIPT_FUNCTIONS, renamedCall(call.name)) || (call.kind === null && EDIT_CALLS.has(call.name));
 }
 
 // ---------------------------------------------------------------------------
@@ -300,6 +303,11 @@ describe("the comb", () => {
     expect(allowed({ kind: "mutation", name: "edit:commitProject" })).toBe(true);
     expect(allowed({ kind: "query", name: "edit:commitProject" })).toBe(false);
     expect(allowed({ kind: "mutation", name: "edit:noSuchThing" })).toBe(false);
+    // An older build's script calls, by the names it had then, as today's.
+    expect(allowed({ kind: "query", name: "writer:getScript" })).toBe(true);
+    expect(allowed({ kind: "mutation", name: "writer:commitScript" })).toBe(true);
+    expect(allowed({ kind: "mutation", name: "scripts:commitScript" })).toBe(true);
+    expect(allowed({ kind: "mutation", name: "writer:setHandoff" })).toBe(false);
   });
 
   it("reads the Rust server too, without its comments or its tests", () => {
@@ -308,12 +316,14 @@ describe("the comb", () => {
     const found = asks([
       { path: `${rust}cloud.rs`, text: text('//! the relay (`/v1/cloud/nope/*`)\nlet a = self.relay_json("r2/url", &body).await?;\nrelay.get(&format!("/v1/cloud/r2/{key}"));\ncloud.query::<Value>("edit:getMedia", &json!({}));\nlet k = format!("edit/exports/{id}");\n#[cfg(test)]\nmod tests {\n  assert!(valid_key("edit/other/x"));\n}\n') },
       { path: `${rust}writer/cloud.rs`, text: text('let answer = call(app, "r2/head", &json!({"key": key})).await?;') },
+      { path: `${rust}script/cloud.rs`, text: text('let answer = call(app, "r2/url", &json!({"key": key})).await?;') },
     ]);
     expect(found.routes).toEqual(
       expect.arrayContaining([
         { method: "POST", path: "/v1/cloud/r2/url" },
         { method: null, path: "/v1/cloud/r2/x" },
         { method: "POST", path: "/v1/cloud/writer/r2/head" },
+        { method: "POST", path: "/v1/cloud/scripts/r2/url" },
       ]),
     );
     expect(found.routes.some((one) => one.path.includes("nope"))).toBe(false);

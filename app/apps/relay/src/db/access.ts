@@ -25,6 +25,7 @@
 import type { D1 } from "./d1";
 import { PortError, type PortCaller } from "./port-kit";
 import { lineOf } from "./rows";
+import { SCRIPT_APP, SCRIPTS_TABLE } from "../script_names";
 
 export type { PortCaller };
 export type Caller = PortCaller;
@@ -156,7 +157,7 @@ export function scriptWork(summary: unknown): string {
   return kind === "foia" ? "scripts.foia" : kind === "courtroom" ? "scripts.courtroom" : "scripts.interrogation";
 }
 
-/** The Edit style a script is made into (writer_handoff.ts); null before it has a kind. */
+/** The Edit style a script is made into (the server's script_handoff.rs); null before it has a kind. */
 export function scriptEditStyle(summary: unknown): string | null {
   const given = isObject(summary) ? summary : {};
   if (typeof given.kind !== "string" || given.kind === "") return null;
@@ -200,7 +201,7 @@ export function mayClearRestore(caller: Caller, summary: unknown): boolean {
 }
 
 /** A script's row, deleted or not, or null. */
-export const scriptRow = (source: Source, scriptId: string) => uniqueOf(source, "writerScripts", "scriptId", scriptId);
+export const scriptRow = (source: Source, scriptId: string) => uniqueOf(source, SCRIPTS_TABLE, "scriptId", scriptId);
 
 /** A script's summary as the relay reads it for one script: `undefined` when it isn't in the cloud or was deleted. */
 export async function scriptSummary(source: Source, scriptId: string): Promise<unknown> {
@@ -248,14 +249,14 @@ export type ReviewUse = "read" | "write" | "remove";
  */
 export async function maySource(source: Source, caller: Caller, app: string, sourceId: string, use: ReviewUse): Promise<boolean> {
   if (caller.admin) return true;
-  if (app === "writer") {
+  if (app === SCRIPT_APP) {
     const summary = await scriptSummary(source, sourceId);
     return use === "read" ? mayReadScript(caller, summary) : mayWriteScript(caller, summary);
   }
   return mayOpenProject(source, caller, sourceId);
 }
 
-const SOURCE_UNAVAILABLE = (app: string) => (app === "writer" ? SCRIPT_UNAVAILABLE : PROJECT_UNAVAILABLE);
+const SOURCE_UNAVAILABLE = (app: string) => (app === SCRIPT_APP ? SCRIPT_UNAVAILABLE : PROJECT_UNAVAILABLE);
 
 /** Refuses a review whose source isn't the caller's (none: as before). */
 export async function needSource(source: Source, caller: Caller | undefined, app: string, sourceId: string, use: ReviewUse): Promise<void> {
@@ -267,7 +268,7 @@ export async function needSource(source: Source, caller: Caller | undefined, app
 export function sourceFilter(source: Source, caller: Caller, app: string) {
   const known = new Map<string, Promise<boolean>>();
   const judge = async (sourceId: string) => {
-    if (app !== "writer") return mayOpenProject(source, caller, sourceId);
+    if (app !== SCRIPT_APP) return mayOpenProject(source, caller, sourceId);
     const row = await scriptRow(source, sourceId);
     return row === null || mayReadScript(caller, row.summary ?? {});
   };
@@ -291,7 +292,7 @@ const BIND_CHUNK = 90;
 export async function theirSources(db: D1, caller: Caller, app: string, sourceIds: string[]): Promise<Set<string>> {
   const ids = [...new Set(sourceIds)];
   if (caller.admin) return new Set(ids);
-  const [table, key] = app === "writer" ? ["writerScripts", "scriptId"] : ["editProjects", "projectId"];
+  const [table, key] = app === SCRIPT_APP ? [SCRIPTS_TABLE, "scriptId"] : ["editProjects", "projectId"];
   const rows = new Map<string, { summary: unknown }>();
   for (let at = 0; at < ids.length; at += BIND_CHUNK) {
     const chunk = ids.slice(at, at + BIND_CHUNK);
@@ -304,7 +305,7 @@ export async function theirSources(db: D1, caller: Caller, app: string, sourceId
   const theirs = new Set<string>();
   for (const id of ids) {
     const row = rows.get(id);
-    if (row === undefined || (app === "writer" ? mayReadScript(caller, row.summary ?? {}) : mayWork(caller, shapeOf(row.summary)))) theirs.add(id);
+    if (row === undefined || (app === SCRIPT_APP ? mayReadScript(caller, row.summary ?? {}) : mayWork(caller, shapeOf(row.summary)))) theirs.add(id);
   }
   return theirs;
 }
@@ -355,7 +356,7 @@ export async function laterJudge(db: D1, caller: Caller, keys: string[]): Promis
   };
   const idsOf = (kind: string) => [...new Set(keys.map(split).filter((one) => one.kind === kind).map((one) => one.id))];
   const projects = await firstRows<{ id: string; summary: string }>(db, "editProjects", "projectId", '"summary"', idsOf("edit"));
-  const scripts = await firstRows<{ id: string; summary: string; deletedAt: number | null }>(db, "writerScripts", "scriptId", '"summary", "deletedAt"', idsOf("script"));
+  const scripts = await firstRows<{ id: string; summary: string; deletedAt: number | null }>(db, SCRIPTS_TABLE, "scriptId", '"summary", "deletedAt"', idsOf("script"));
   const ideas = await firstRows<{ id: string; workspace: string | null; summary: string | null; deletedAt: number | null }>(db, "ideas", "ideaId", '"workspace", "summary", "deletedAt"', idsOf("idea"));
   return (key) => {
     const { kind, id } = split(key);

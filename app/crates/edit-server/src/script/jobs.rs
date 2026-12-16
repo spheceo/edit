@@ -3,7 +3,7 @@
 //! (`build.json`: `{running, stage, startedAt, finishedAt, report, costUsd, error}`), so one that finished while no
 //! page watched still says how it went, and one the server closed on says so instead of vanishing.
 //!
-//! The Writer Agent's turns (Slice 7b) start their work here with `start`, and hear each end with `on_ended`; carrying
+//! The script agent's turns (Slice 7b) start their work here with `start`, and hear each end with `on_ended`; carrying
 //! a job on after a restart (work.ts) is theirs to add on top of `mark_interrupted`.
 
 use std::collections::HashMap;
@@ -178,7 +178,7 @@ fn stage_in(jobs: &Mutex<HashMap<String, Running>>, id: &str, text: &str) {
     store::object(&mut job.status).insert("stage".to_owned(), json!(text));
     if fresh {
         diag::info(
-            "writer",
+            "script",
             &format!("{}: {text}", super::cloud::named(id, &job.title)),
         );
     }
@@ -322,7 +322,7 @@ impl Jobs {
         }
         keep(data, id, &status);
         let name = super::cloud::named(id, title);
-        diag::info("writer", &format!("{name}: started: {}", work.what));
+        diag::info("script", &format!("{name}: started: {}", work.what));
         let job = Job {
             id: id.to_owned(),
             stop: Arc::clone(&stop),
@@ -364,7 +364,7 @@ impl Jobs {
             };
             match &outcome {
                 Ok((report, cost)) => diag::info(
-                    "writer",
+                    "script",
                     &format!(
                         "{name}: done in {seconds} s ({}; ${cost:.2} at API prices): {}",
                         work.what,
@@ -378,7 +378,7 @@ impl Jobs {
                     ),
                 ),
                 Err(error) => diag::error(
-                    "writer",
+                    "script",
                     &format!("{name}: stopped after {seconds} s ({}): {error}", work.what),
                 ),
             }

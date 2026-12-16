@@ -169,9 +169,9 @@ impl Live {
     }
 }
 
-/// A tool's name without its server (`mcp__writer__save_titles`: `save_titles`).
+/// A tool's name without its server (`mcp__script__save_titles`: `save_titles`).
 fn tool_name(name: &str) -> String {
-    name.strip_prefix("mcp__writer__")
+    name.strip_prefix("mcp__script__")
         .map_or_else(|| claude::tool_name(name), str::to_owned)
 }
 
@@ -347,7 +347,7 @@ pub async fn ask(
     let cwd = question
         .read
         .clone()
-        .unwrap_or_else(|| app.store.home().join("writer").join("claude"));
+        .unwrap_or_else(|| app.store.home().join("script").join("claude"));
     let mut options = claude::base(&binary, &cwd);
     options.model = Some(question.model.clone());
     options.system_prompt = Some(question.system.clone());
@@ -365,19 +365,19 @@ pub async fn ask(
     } else {
         Vec::new()
     });
-    let mut allowed = vec!["mcp__writer".to_owned()];
+    let mut allowed = vec!["mcp__script".to_owned()];
     if let Some(read) = &question.read {
         allowed.push(format!("Read(/{}/**)", read.display()));
     }
     options.allowed_tools = allowed;
     options.permission_mode = Some("dontAsk".to_owned());
     options.mcp_servers.insert(
-        "writer".to_owned(),
+        "script".to_owned(),
         json!({ "type": "http", "url": question.tools }),
     );
     let began = crate::team_docs::now();
     diag::info(
-        "writer",
+        "script",
         &format!(
             "{}: asked ({} KB of prompt)",
             question.label,
@@ -393,7 +393,7 @@ pub async fn ask(
     let seconds = (crate::team_docs::now() - began) / 1000;
     if let Some(error) = ran.error {
         diag::warn(
-            "writer",
+            "script",
             &format!(
                 "{}: stopped after {seconds} s: {}",
                 question.label,
@@ -406,7 +406,7 @@ pub async fn ask(
         return Err(explain(&error));
     }
     diag::info(
-        "writer",
+        "script",
         &format!("{}: answered in {seconds} s", question.label),
     );
     let result = ran.result.unwrap_or(Value::Null);
@@ -439,7 +439,7 @@ pub async fn ask_patiently(
                     return Err(trouble.message);
                 };
                 diag::warn(
-                    "writer",
+                    "script",
                     &format!(
                         "{}: {} Trying again in {} s.",
                         question.label,
@@ -473,7 +473,7 @@ mod tests {
         let mut live = Live::new();
         live.note(&json!({ "type": "assistant", "message": { "content": [
             { "type": "text", "text": "Looking." },
-            { "type": "tool_use", "id": "t1", "name": "mcp__writer__save_titles", "input": { "titles": ["a"] } },
+            { "type": "tool_use", "id": "t1", "name": "mcp__script__save_titles", "input": { "titles": ["a"] } },
         ] } }));
         live.note(&json!({ "type": "user", "message": { "content": [
             { "type": "tool_result", "tool_use_id": "t1", "content": [{ "type": "text", "text": "Saved 1 title." }] },

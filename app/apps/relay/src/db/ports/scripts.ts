@@ -2,16 +2,19 @@ import { forbidden, mayClearRestore, mayDoScriptWork, mayReadScript, mayWriteScr
 import { CREATOR, keptCreator, shownCreator, type Creator } from "../creator";
 import { AGAIN, CALLER, callerOf, changed, checkArgs, docsOf, fail, newRowId, retried, uniqueBy, v, type Doc, type Port, type PortCtx } from "../port-kit";
 import { insertUnlessOf, patchOf } from "../rows";
+import { SCRIPT_KEYS, SCRIPTS_TABLE } from "../../script_names";
 
 /**
- * Script mode's scripts on D1 (accounts' convex/writer.ts, D1_REWRITE.md step
- * 3): `writer:listScripts|scriptChanges|getScript` and
- * `writer:commitScript|deleteScript|setHandoff|clearRestore`, with Convex's
+ * Script mode's scripts on D1 (from accounts' Convex functions, D1_REWRITE.md
+ * step 3): `scripts:listScripts|scriptChanges|getScript` and
+ * `scripts:commitScript|deleteScript|setHandoff|clearRestore` (an older build's
+ * `writer:…` reaches them through script_names.ts `renamedCall`), with Convex's
  * arguments, answers and refusals in Convex's order. A script's body and files
- * are on R2 under `writer/scripts/<id>/`; its row names the rev and its keys.
+ * are on R2 under `SCRIPT_KEYS` `scripts/<id>/`; its row (in `SCRIPTS_TABLE`)
+ * names the rev and its keys.
  *
  * - `commitScript` is by base revision only and takes **no lock token**: a
- *   `writer-<id>` lock is advisory, held by the Mac that's writing, and never
+ *   script lock (the server's script/locks.rs) is advisory, held by the Mac that's writing, and never
  *   checked here (D1_REWRITE.md, "Each write's real contract"). The first
  *   commit creates the row only while none has its id (`NOT EXISTS`); a later
  *   one updates it only at the rev it read (`WHERE rev = ?`). When a guard
@@ -27,8 +30,7 @@ import { insertUnlessOf, patchOf } from "../rows";
  *   (`scriptChanges`' cursor).
  *
  * Each write is one statement; its change log entry is written by trigger in
- * the same transaction. The scenarios (scripts/d1/scenarios/writer*.ts)
- * replay each function against Convex and these ports.
+ * the same transaction.
  */
 
 const SUMMARY_LIMIT = 64 * 1024;
@@ -38,7 +40,7 @@ const LIST_LIMIT = 1_000;
 const CHANGES_LIMIT = 500;
 /** How far before `since` `scriptChanges` looks again (a write may commit after an answer read later). */
 const CHANGES_OVERLAP_MS = 60_000;
-const PREFIX = "writer/scripts/";
+const PREFIX = `${SCRIPT_KEYS}scripts/`;
 const CANT_CHANGE = "Your account can't change scripts of that kind. Ask an admin at accounts.spheceo.com.";
 
 function label(value: string, what: string): string {
@@ -46,7 +48,7 @@ function label(value: string, what: string): string {
   return value;
 }
 
-/** A key of this script's, under `writer/scripts/<id>/`. */
+/** A key of this script's, under `PREFIX<id>/`. */
 function ownKey(scriptId: string, key: unknown): string {
   if (typeof key !== "string" || !key.startsWith(`${PREFIX}${scriptId}/`) || key.length > 1024) throw fail("invalid", "Every key must sit under the script's own folder.");
   return key;
@@ -64,7 +66,7 @@ function filesOf(scriptId: string, given: unknown): File[] {
   });
 }
 
-const scriptOf = (ctx: PortCtx, scriptId: unknown) => uniqueBy(ctx, "writerScripts", "scriptId", scriptId);
+const scriptOf = (ctx: PortCtx, scriptId: unknown) => uniqueBy(ctx, SCRIPTS_TABLE, "scriptId", scriptId);
 
 /** A script's summary as the relay reads it for one script: `undefined` when it isn't in the cloud or was deleted. */
 const summaryOf = (row: Doc | null): unknown => (row === null || row.deletedAt !== undefined ? undefined : (row.summary ?? {}));
@@ -86,7 +88,7 @@ const card = (row: Doc) => ({
   createdBy: shownCreator(row.createdBy as Creator | undefined),
 });
 
-const newestFirst = (ctx: PortCtx) => docsOf(ctx, "writerScripts", 'SELECT * FROM "writerScripts" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT ?', LIST_LIMIT);
+const newestFirst = (ctx: PortCtx) => docsOf(ctx, SCRIPTS_TABLE, `SELECT * FROM "${SCRIPTS_TABLE}" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT ?`, LIST_LIMIT);
 
 /** Every script, newest first, deleted ones included so each Mac can remove them. */
 const listScripts: Port = {
@@ -108,7 +110,7 @@ const scriptChanges: Port = {
     const seen = (row: Doc) => !caller || mayReadScript(caller, row.summary ?? {});
     if (args.since !== undefined) {
       const from = (args.since as number) - CHANGES_OVERLAP_MS;
-      const rows = await docsOf(ctx, "writerScripts", 'SELECT * FROM "writerScripts" WHERE "changedAt" > ? ORDER BY "changedAt", "_creationTime", "_id" LIMIT ?', from, CHANGES_LIMIT + 1);
+      const rows = await docsOf(ctx, SCRIPTS_TABLE, `SELECT * FROM "${SCRIPTS_TABLE}" WHERE "changedAt" > ? ORDER BY "changedAt", "_creationTime", "_id" LIMIT ?`, from, CHANGES_LIMIT + 1);
       if (rows.length <= CHANGES_LIMIT) return { full: false, cursor, scripts: rows.filter(seen).map(card) };
     }
     return { full: true, cursor, scripts: (await newestFirst(ctx)).filter(seen).map(card) };
@@ -148,11 +150,11 @@ const commitScript: Port = {
       const now = ctx.now();
       const fields = { title: (args.title as string).slice(0, 500), rev: rev + 1, bodyKey, bodySize: args.bodySize, files: listed, summary: args.summary ?? null, updatedAt: now, updatedBy: holder, deletedAt: undefined, changedAt: now };
       if (row) {
-        const { set, values } = patchOf("writerScripts", fields);
-        if (!changed(await ctx.db.prepare(`UPDATE "writerScripts" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, row._id, rev).run())) return AGAIN;
+        const { set, values } = patchOf(SCRIPTS_TABLE, fields);
+        if (!changed(await ctx.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, row._id, rev).run())) return AGAIN;
       } else {
         const actor = args.actor as Creator | undefined;
-        const { sql, values } = insertUnlessOf("writerScripts", { _id: await newRowId(ctx, "writerScripts"), _creationTime: now, scriptId, ...fields, ...(actor ? { createdBy: keptCreator(actor) } : {}) }, "scriptId");
+        const { sql, values } = insertUnlessOf(SCRIPTS_TABLE, { _id: await newRowId(ctx, SCRIPTS_TABLE), _creationTime: now, scriptId, ...fields, ...(actor ? { createdBy: keptCreator(actor) } : {}) }, "scriptId");
         if (!changed(await ctx.db.prepare(sql).bind(...values).run())) return AGAIN;
       }
       const kept = new Set([bodyKey, ...listed.map((file) => file.key)]);
@@ -174,14 +176,14 @@ const deleteScript: Port = {
       if (caller && !mayDoScriptWork(caller, row ? row.summary : undefined)) throw forbidden(CANT_CHANGE);
       if (!row || row.deletedAt) return { deleted: false, keys: [] as string[] };
       const now = ctx.now();
-      const { set, values } = patchOf("writerScripts", { deletedAt: now, updatedAt: now, updatedBy: holder, rev: (row.rev as number) + 1, files: [], handoff: undefined, changedAt: now });
-      if (!changed(await ctx.db.prepare(`UPDATE "writerScripts" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, row._id, row.rev).run())) return AGAIN;
+      const { set, values } = patchOf(SCRIPTS_TABLE, { deletedAt: now, updatedAt: now, updatedBy: holder, rev: (row.rev as number) + 1, files: [], handoff: undefined, changedAt: now });
+      if (!changed(await ctx.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, row._id, row.rev).run())) return AGAIN;
       return { deleted: true, keys: [row.bodyKey as string, ...(row.files as File[]).map((file) => file.key)] };
     });
   },
 };
 
-/** "Send to Edit": marks a script ready (when, by whom, at which rev), or takes the mark back. Writer's relay only (no caller). */
+/** "Send to Edit": marks a script ready (when, by whom, at which rev), or takes the mark back. The relay itself only (no caller). */
 const setHandoff: Port = {
   kind: "mutation",
   async run(ctx, args) {
@@ -192,9 +194,9 @@ const setHandoff: Port = {
       if (!row || row.deletedAt) throw fail("missing", "That script is not in the cloud.");
       const now = ctx.now();
       const handoff = args.ready ? { at: now, by, rev: row.rev } : undefined;
-      const { set, values } = patchOf("writerScripts", { handoff, changedAt: now });
+      const { set, values } = patchOf(SCRIPTS_TABLE, { handoff, changedAt: now });
       // At the rev read: the mark names it, and a delete (which moves it) takes the mark back.
-      if (!changed(await ctx.db.prepare(`UPDATE "writerScripts" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, row._id, row.rev).run())) return AGAIN;
+      if (!changed(await ctx.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, row._id, row.rev).run())) return AGAIN;
       return { handoff: handoff ?? null };
     });
   },
@@ -210,18 +212,18 @@ const clearRestore: Port = {
     // Who writes scripts, or holds this script's channel.
     if (caller && !mayClearRestore(caller, row?.summary)) throw forbidden("Your account can't write scripts. Ask an admin at accounts.spheceo.com.");
     if (!row) return { cleared: false };
-    const { set, values } = patchOf("writerScripts", { restore: undefined, archived: undefined, changedAt: ctx.now() });
-    await ctx.db.prepare(`UPDATE "writerScripts" SET ${set} WHERE "_id" = ?`).bind(...values, row._id).run();
+    const { set, values } = patchOf(SCRIPTS_TABLE, { restore: undefined, archived: undefined, changedAt: ctx.now() });
+    await ctx.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET ${set} WHERE "_id" = ?`).bind(...values, row._id).run();
     return { cleared: true };
   },
 };
 
-export const writerPorts: [string, Port][] = [
-  ["writer:listScripts", listScripts],
-  ["writer:scriptChanges", scriptChanges],
-  ["writer:getScript", getScript],
-  ["writer:commitScript", commitScript],
-  ["writer:deleteScript", deleteScript],
-  ["writer:setHandoff", setHandoff],
-  ["writer:clearRestore", clearRestore],
+export const scriptPorts: [string, Port][] = [
+  ["scripts:listScripts", listScripts],
+  ["scripts:scriptChanges", scriptChanges],
+  ["scripts:getScript", getScript],
+  ["scripts:commitScript", commitScript],
+  ["scripts:deleteScript", deleteScript],
+  ["scripts:setHandoff", setHandoff],
+  ["scripts:clearRestore", clearRestore],
 ];

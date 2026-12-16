@@ -11,7 +11,8 @@ later = L('editLater')
 reviews = [r for r in L('reviews') if r['app'] == 'edit']
 rv = L('reviewVersions')
 locks = L('editLocks')
-writer = L('writerScripts')
+# Script mode's rows: D1 keeps the table's first name (TODO.md).
+script_rows = L('writerScripts')
 media = [json.loads(l) for l in open(f'{D}/cx/editMedia.16000.jsonl') if l.strip()]
 
 SCHEMES = ('drive', 'youtube', 'sha256', 'posts', 'post', 'review')
@@ -102,11 +103,11 @@ for pid in projects:
     proj_refs[pid] = refs_of(open(f).read()) | {'project/' + pid}
 
 other_refs = collections.defaultdict(set)  # referrer label -> identities
-# Live Writer scripts, from the local prod-share copy of their folders.
-live_scripts = {w['scriptId']: w for w in writer if not w.get('deletedAt')}
+# Live scripts, from the local prod-share copy of their folders.
+live_scripts = {w['scriptId']: w for w in script_rows if not w.get('deletedAt')}
 missing_local = []
 for sid in live_scripts:
-    folder = os.path.expanduser(f'~/.edit-prodshare/writer/scripts/{sid}')
+    folder = os.path.expanduser(f'~/.edit-prodshare/script/scripts/{sid}')
     if not os.path.isdir(folder):
         missing_local.append(sid)
         continue
@@ -118,8 +119,8 @@ for sid in live_scripts:
                     acc |= refs_of(open(os.path.join(root, name), errors='replace').read())
                 except Exception:
                     pass
-    other_refs['writer:' + sid] = acc
-other_refs['writer-rows'] = refs_of(json.dumps(list(live_scripts.values())))
+    other_refs['script:' + sid] = acc
+other_refs['script-rows'] = refs_of(json.dumps(list(live_scripts.values())))
 for t in ('ideas', 'thumbnails', 'thumbnailAssets', 'editNotes'):
     try:
         other_refs[t] = refs_of(open(f'{D}/cx/{t}.jsonl').read())
@@ -193,4 +194,4 @@ json.dump(dict(missing_local=missing_local, local_only=local_only), open(f'{D}/m
 import pickle
 pickle.dump(dict(rows=rows, projects=projects, later=later, reviews=reviews, rv=rv, locks=locks, latest_tl=latest_tl,
                  media=media, live_scripts=list(live_scripts)), open(f'{D}/state.pkl', 'wb'))
-print('objects', len(rows), 'missing local writer copies', len(missing_local), 'local-only projects', local_only)
+print('objects', len(rows), 'missing local script copies', len(missing_local), 'local-only projects', local_only)

@@ -42,10 +42,10 @@ const VIEWS: { value: View; label: string }[] = [
 /** A view kept per kind of script, as the page was last left. */
 export function useView(key: string, fallback: View) {
   const [view, setView] = useState<View>(() => {
-    const saved = window.localStorage.getItem(`writer.view.${key}`);
+    const saved = window.localStorage.getItem(`script.view.${key}`);
     return saved === "video" || saved === "script" || saved === "split" ? saved : fallback;
   });
-  useEffect(() => window.localStorage.setItem(`writer.view.${key}`, view), [key, view]);
+  useEffect(() => window.localStorage.setItem(`script.view.${key}`, view), [key, view]);
   return [view, setView] as const;
 }
 
@@ -53,12 +53,12 @@ export function useView(key: string, fallback: View) {
 export function useSplit() {
   const [split, setSplit] = useState<{ video: number | null; agent: number | null }>(() => {
     try {
-      return { video: null, agent: null, ...JSON.parse(window.localStorage.getItem("writer.split") ?? "{}") };
+      return { video: null, agent: null, ...JSON.parse(window.localStorage.getItem("script.split") ?? "{}") };
     } catch {
       return { video: null, agent: null };
     }
   });
-  useEffect(() => window.localStorage.setItem("writer.split", JSON.stringify(split)), [split]);
+  useEffect(() => window.localStorage.setItem("script.split", JSON.stringify(split)), [split]);
   const [resizing, setResizing] = useState<"video" | "agent" | null>(null);
   const resize = (which: "video" | "agent") => (event: React.PointerEvent<HTMLDivElement>) => {
     const editor = event.currentTarget.parentElement;
@@ -117,7 +117,7 @@ export function ViewTabs({ view, onChange, views = VIEWS }: { view: View; onChan
 
 /** When the last build of a script whose outcome was shown here ended; or marks one shown. */
 export function seen(id: string, finishedAt?: number | null) {
-  const key = `writer.build-seen.${id}`;
+  const key = `script.build-seen.${id}`;
   if (finishedAt) window.localStorage.setItem(key, String(finishedAt));
   return Number(window.localStorage.getItem(key) ?? 0);
 }
@@ -146,8 +146,8 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
   }, [script]);
   const [view, setView] = useView("footage", "video");
   const [expanded, setExpanded] = useState(false);
-  const [agentShown, setAgentShown] = useState(() => window.localStorage.getItem("writer.agent") !== "closed");
-  useEffect(() => window.localStorage.setItem("writer.agent", agentShown ? "open" : "closed"), [agentShown]);
+  const [agentShown, setAgentShown] = useState(() => window.localStorage.getItem("script.agent") !== "closed");
+  useEffect(() => window.localStorage.setItem("script.agent", agentShown ? "open" : "closed"), [agentShown]);
   const [tab, setTab] = useState<"transcript" | "research">("transcript");
   const [selected, setSelected] = useState<string[]>([]);
   const [picked, setPicked] = useState<Picked | null>(null);
@@ -460,7 +460,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
     void buildStatus(script.id)
       .then((job) => {
         if (job?.running) follow(job.startedAt);
-        // A build that ended while no page watched it (or that Writer closed
+        // A build that ended while no page watched it (or that Edit closed
         // on) says how it went, once: its answer is in the conversation.
         else if (job?.finishedAt && job.finishedAt > seen(script.id)) {
           seen(script.id, job.finishedAt);
@@ -475,7 +475,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [script.id]);
 
-  // A fix Writer starts by itself (review notes) is followed as a build is.
+  // A fix script mode starts by itself (review notes) is followed as a build is.
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (watching.current) return;
@@ -488,13 +488,13 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
   // Each answers whether it started: a message that didn't (the server restarting or out of reach) goes back in the
   // composer (it cleared the box on sending), so nothing typed is lost.
   // Footage attached to a message (the composer's + / paste / drop) is added to the script first, then the message
-  // is carried out with it (the server's writer/links.ts), as one job: its steps are Claude's turn.
+  // is carried out with it (the server's script/links.ts), as one job: its steps are Claude's turn.
   const build = async (request: string, files: ChatFile[] = []) => {
     const uploads = uploadsOf(files);
     setError(null);
     setStage(uploads.length > 0 ? "Adding the footage" : "Starting");
     // Shown the moment it's sent, not once the server answers: the message, and Claude at work on it.
-    // An ask for more footage is said as it was (the server reads it for that first, writer/finder.ts).
+    // An ask for more footage is said as it was (the server reads it for that first, script/finder.ts).
     setSent(request.trim() ? (uploads.length === 0 && !/https?:\/\//u.test(request) && mayAskForFootage(request) ? request.trim() : `Build the script. ${request.trim()}`) : "Build the script.");
     setSentFiles(files.map((one) => one.name));
     setAsking(true);
@@ -636,7 +636,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
   // only the script's tools and send behind them.
   const chatEntries = scriptEntries(chat, working ? liveTurn : null, working || asking ? sent : null, started ?? undefined, sentFiles);
   // A time Claude gives is a footage time ([m:ss], as the transcript and CURRENT SCRIPT show the footage: the server's
-  // writer/revise.ts): the cut plays from there when it keeps that moment, else the footage plays there as the transcript's
+  // script/revise.ts): the cut plays from there when it keeps that moment, else the footage plays there as the transcript's
   // Play does. A range plays on from its start (this player has no stop at an end).
   const chatTimes = useMemo<ChatTimes>(
     () => ({
@@ -733,7 +733,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
           className="editor-grid"
           data-view={view}
           data-expanded={expanded || undefined}
-          // The chat is the shared dock beside the grid, not one of its columns (writer.css).
+          // The chat is the shared dock beside the grid, not one of its columns (script.css).
           data-docked={agentShown || undefined}
           data-resizing={split.resizing || undefined}
           style={split.style}
@@ -769,7 +769,7 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
                 setSelected(ids);
                 setAgentShown(true);
                 // The composer, ready for what to do with them.
-                window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.writer-root [aria-label="Message the agent"]')?.focus());
+                window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.script-root [aria-label="Message the agent"]')?.focus());
               } : undefined}
             />
           )}

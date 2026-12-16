@@ -2011,7 +2011,7 @@ async fn a_drive_cases_recordings_come_back_from_drive() {
     // A Drive case of four recordings, their files gone from this Mac and from the cloud: the second changed on Drive
     // since (another size than its import listed); the third and fourth were listed with no size, the third's hash
     // known from Edit's originals, nothing known of the fourth.
-    let data = edit_server::writer::data_of(&app);
+    let data = edit_server::script::data_of(&app);
     let id = "0123abcd-0000-4000-8000-00000000d5ab";
     let dir = data.join("scripts").join(id);
     std::fs::create_dir_all(dir.join("drive")).unwrap();
@@ -2052,7 +2052,7 @@ async fn a_drive_cases_recordings_come_back_from_drive() {
     .unwrap();
     std::fs::write(dir.join("proxy.mp4"), b"preview").unwrap();
 
-    let missing = edit_server::writer::storage::bring_back(&app, &data, id, None, false)
+    let missing = edit_server::script::storage::bring_back(&app, &data, id, None, false)
         .await
         .unwrap();
     // The first is back, byte for byte, and the third by its hash; the second isn't put in its place, and the fourth

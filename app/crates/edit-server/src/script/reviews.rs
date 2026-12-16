@@ -1,10 +1,11 @@
 //! Sharing a script for review on a Repack link (feedback.spheceo.com), and the notes reviewers leave there
-//! (script/reviews.ts). Every call to Repack's `reviews:*` functions goes through Script mode's cloud (`writer:`'s
-//! Convex), which adds `app: "writer"`, so a script's review is the same one it was in Writer.
+//! (script/reviews.ts). Every call to Repack's `reviews:*` functions goes through Script mode's cloud (the relay's
+//! script_cloud.ts), which adds the review site's app id for scripts (its script_names.ts `SCRIPT_APP`), so a script's
+//! review is the same one it always was.
 //!
 //! A share runs on its own (the page can close and share other scripts meanwhile), in steps the page follows: its
 //! preview checked in the cloud (waited for while it's still going up from here), the script's snapshot put up
-//! (`writer/reviews/<id>/v<n>/script.json`), the preview brought here if it was only in the cloud and put under the
+//! (`SCRIPT_KEYS` + `reviews/<id>/v<n>/script.json`), the preview brought here if it was only in the cloud and put under the
 //! review, then published (`reviews:publish`) as the next version under the same link. Cancel stops it at its next
 //! step. `compress` makes the script as it is now the review's only version (v1); `remove_link` deletes the link for
 //! good. Notes are kept in `<data>/reviews/notes.json` (each Mac its own copy), asked for again (`reviews:changes`)
@@ -22,6 +23,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use super::{blocks, cloud, store};
+use crate::cloud::SCRIPT_KEYS;
 use crate::files::{now_ms, write_atomic};
 use crate::{diag, App};
 
@@ -586,8 +588,8 @@ fn scan_links(data: &Path) -> Map<String, Value> {
 
 /// One round of changed notes (and approvals): whether anything changed.
 pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
-    let _turn = app.writer.reviews.polling.lock().await;
-    *app.writer.reviews.polled.lock() = now_ms();
+    let _turn = app.script.reviews.polling.lock().await;
+    *app.script.reviews.polled.lock() = now_ms();
     let listed = call(app, "query", "reviews:open", json!({}))
         .await
         .ok()
@@ -703,12 +705,12 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
 
 /// The notes asked for again when they're read, at most every 15 s; a cloud that doesn't answer leaves them as kept.
 async fn poll_lately(app: &App, data: &Path) {
-    let last = *app.writer.reviews.polled.lock();
+    let last = *app.script.reviews.polled.lock();
     if now_ms().saturating_sub(last) < POLL_EVERY_MS || !app.relay.cloud_enabled() {
         return;
     }
     if let Err(error) = poll(app, data).await {
-        diag::warn("writer", &format!("review notes: {error}"));
+        diag::warn("script", &format!("review notes: {error}"));
     }
 }
 
@@ -745,7 +747,7 @@ pub async fn approve(app: &App, data: &Path, id: &str) -> Result<Value, String> 
         .and_then(approval_of)
         .ok_or("Repack approved it but didn't say which version.")?;
     diag::info(
-        "writer",
+        "script",
         &format!(
             "{}: v{} approved",
             cloud::named(id, store::text(&script, "title")),
@@ -794,7 +796,7 @@ async fn shared_text_from_cloud(app: &App, dir: &Path, id: &str, version: i64) {
     {
         return;
     }
-    let key = format!("writer/reviews/{id}/v{version}/script.json");
+    let key = format!("{SCRIPT_KEYS}reviews/{id}/v{version}/script.json");
     let Ok(Some(bytes)) = cloud::get_bytes(app, &key).await else {
         return;
     };
@@ -979,7 +981,7 @@ fn shareable(script: &Value) -> Result<Vec<Value>, Stopped> {
 /// The review page plays the preview from the cloud, so sharing waits until that preview is verified there.
 async fn preview_in_cloud(app: &App, data: &Path, id: &str, dir: &Path) -> Result<(), Stopped> {
     match app
-        .writer
+        .script
         .sync
         .file_key(data, id, "proxy.mp4")
         .filter(|kept| !kept.key.is_empty())
@@ -988,7 +990,7 @@ async fn preview_in_cloud(app: &App, data: &Path, id: &str, dir: &Path) -> Resul
             let found = cloud::head(app, &kept.key).await.map_err(|problem| {
                 Stopped::Failed(format!("Couldn't verify its preview in the cloud ({}). Check the connection, then share again.", problem.message))
             })?;
-            if found != Some(kept.size) || !app.writer.sync.same_as_here(data, id, "proxy.mp4") {
+            if found != Some(kept.size) || !app.script.sync.same_as_here(data, id, "proxy.mp4") {
                 return Err(Stopped::PreviewNotUp(PREVIEW_GOING_UP.to_owned()));
             }
             Ok(())
@@ -1018,9 +1020,9 @@ async fn preview_up(
         }
         let (every, grace, most) = *PREVIEW_WAIT.lock();
         let waited = now_ms().saturating_sub(began);
-        let going = app.writer.sync.footage_going(data, id, "proxy.mp4")
+        let going = app.script.sync.footage_going(data, id, "proxy.mp4")
             || cloud::send_now(app, data, id, "proxy.mp4");
-        let state = app.writer.sync.footage_state(data, id, "proxy.mp4");
+        let state = app.script.sync.footage_state(data, id, "proxy.mp4");
         let where_now = super::preview_line(&state, now_ms());
         if u128::from(waited) > most.as_millis()
             || (!going && u128::from(waited) >= grace.as_millis())
@@ -1031,11 +1033,11 @@ async fn preview_up(
                 "Its preview isn't in the cloud yet and isn't queued to go up from here. Share it again once it's there.".to_owned()
             }));
         }
-        app.writer.reviews.waits(id);
+        app.script.reviews.waits(id);
         if where_now != said {
             if said.is_empty() {
                 diag::info(
-                    "writer",
+                    "script",
                     &format!(
                         "{}: its preview isn't in the cloud yet ({where_now}); the share waits for it",
                         cloud::named(id, store::text(script, "title"))
@@ -1043,17 +1045,17 @@ async fn preview_up(
                 );
             }
             said.clone_from(&where_now);
-            app.writer
+            app.script
                 .reviews
                 .mark(id, &format!("waiting for its preview: {where_now}"));
         }
-        app.writer.sync.sync_soon();
+        app.script.sync.sync_soon();
         let waited_until = now_ms() + every.as_millis() as u64;
         while now_ms() < waited_until {
-            app.writer.reviews.halt(id)?;
+            app.script.reviews.halt(id)?;
             tokio::time::sleep(Duration::from_millis(100).min(every)).await;
         }
-        app.writer.reviews.halt(id)?;
+        app.script.reviews.halt(id)?;
     }
 }
 
@@ -1077,7 +1079,7 @@ async fn meta_of(
         fields.insert("targetMs".to_owned(), json!(aim));
         fields.insert("targetRangeMs".to_owned(), json!([low, high]));
     }
-    let reviews = &app.writer.reviews;
+    let reviews = &app.script.reviews;
     let dir = store::script_dir(data, id).map_err(|error| Stopped::Failed(error.message))?;
     if track && !store::proxy_path(&dir).is_file() {
         reviews.begin(id, "fetch");
@@ -1087,7 +1089,7 @@ async fn meta_of(
     if track {
         reviews.moved(id, "fetch", size, size);
     }
-    let key = format!("writer/reviews/{id}/preview.mp4");
+    let key = format!("{SCRIPT_KEYS}reviews/{id}/preview.mp4");
     if track {
         reviews.begin(id, "footage");
     }
@@ -1103,7 +1105,7 @@ async fn meta_of(
         let report: Option<crate::cloud::Report> = track.then(|| {
             let (app, id) = (Arc::clone(app), id.to_owned());
             Arc::new(move |done: u64, total: u64| {
-                app.writer.reviews.moved(&id, "footage", done, total);
+                app.script.reviews.moved(&id, "footage", done, total);
             }) as crate::cloud::Report
         });
         cloud::put_file(app, id, &key, &proxy, report)
@@ -1132,7 +1134,7 @@ async fn meta_of(
             })
             .collect();
         let key = format!(
-            "writer/reviews/{id}/{}/words.json",
+            "{SCRIPT_KEYS}reviews/{id}/{}/words.json",
             crate::transcribe::uuid()
         );
         cloud::put_bytes(
@@ -1165,7 +1167,7 @@ async fn meta_of(
 
 /// Publishes the script as it stands: its first version, or the next under the same link.
 async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stopped> {
-    let reviews = &app.writer.reviews;
+    let reviews = &app.script.reviews;
     let dir = store::script_dir(data, id).map_err(|error| Stopped::Failed(error.message))?;
     let script = store::read(&dir).map_err(|error| Stopped::Failed(error.message))?;
     if let Some(running) = reviews.sharing.lock().get_mut(id) {
@@ -1191,7 +1193,7 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
             .ok()
             .map(|meta| meta.len())
     } else {
-        app.writer
+        app.script
             .sync
             .file_key(data, id, "proxy.mp4")
             .map(|kept| kept.size)
@@ -1207,7 +1209,7 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     reviews.begin(id, "check");
     preview_up(app, data, id, &dir, &script).await?;
     reviews.halt(id)?;
-    let key = format!("writer/reviews/{id}/v{next}/script.json");
+    let key = format!("{SCRIPT_KEYS}reviews/{id}/v{next}/script.json");
     reviews.begin(id, "script");
     cloud::put_bytes(app, &key, snapshot.into_bytes(), "application/json")
         .await
@@ -1225,7 +1227,7 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     )
     .await
     .map_err(|error| {
-        diag::error("writer", &format!("{}: couldn't share: {error}", cloud::named(id, &title)));
+        diag::error("script", &format!("{}: couldn't share: {error}", cloud::named(id, &title)));
         Stopped::Failed(error)
     })?;
     let (Some(review), Some(url)) = (
@@ -1244,7 +1246,7 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
         .and_then(Value::as_f64)
         .map_or(1, |one| one.trunc() as i64);
     diag::info(
-        "writer",
+        "script",
         &format!(
             "{}: shared as v{version} ({} blocks) at {url}",
             cloud::named(id, &title),
@@ -1253,7 +1255,7 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     );
     let link = json!({"reviewId": review, "token": value.get("token").and_then(Value::as_str).unwrap_or(""), "url": url, "version": version, "revision": script.get("revision").cloned().unwrap_or(json!(1)), "sharedAt": now_ms()});
     let now = app
-        .writer
+        .script
         .update(
             &dir,
             |kept| {
@@ -1277,7 +1279,7 @@ pub fn start_share(
     data: &Path,
     id: &str,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<Value, Stopped>>, String> {
-    let reviews = &app.writer.reviews;
+    let reviews = &app.script.reviews;
     if reviews.sharing.lock().contains_key(id) {
         return Err(
             "This script is already being shared: it carries on if you close this.".to_owned(),
@@ -1289,7 +1291,7 @@ pub fn start_share(
                 .to_owned(),
         );
     }
-    if app.writer.jobs.running(id) {
+    if app.script.jobs.running(id) {
         return Err(
             "Claude is still working on this script. Share it when that's done.".to_owned(),
         );
@@ -1310,7 +1312,7 @@ pub fn start_share(
     let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
     tokio::spawn(async move {
         let mut shared = share_next(&app, &data, &id).await;
-        let reviews = &app.writer.reviews;
+        let reviews = &app.script.reviews;
         if reviews.dropped.lock().contains(&id) {
             shared = Err(Stopped::Cancelled);
         }
@@ -1374,7 +1376,7 @@ pub fn start_share(
                     store::object(&mut failed).insert("step".to_owned(), json!(step));
                 }
                 reviews.failed.lock().insert(id.clone(), failed);
-                diag::warn("writer", &format!("sharing {id}: {message}"));
+                diag::warn("script", &format!("sharing {id}: {message}"));
             }
         }
         reviews.sharing.lock().remove(&id);
@@ -1387,7 +1389,7 @@ pub fn start_share(
 /// Makes the script as it is now the review's only version, v1, on the same link: later versions go, every note moves
 /// onto v1.
 pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, String> {
-    if app.writer.jobs.running(id) {
+    if app.script.jobs.running(id) {
         return Err(
             "Claude is still working on this script. Make it v1 when that's done.".to_owned(),
         );
@@ -1403,7 +1405,7 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
     preview_in_cloud(app, data, id, &dir)
         .await
         .map_err(|stopped| stopped.message())?;
-    let key = format!("writer/reviews/{id}/v1/script.json");
+    let key = format!("{SCRIPT_KEYS}reviews/{id}/v1/script.json");
     cloud::put_bytes(
         app,
         &key,
@@ -1440,7 +1442,7 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
         })
         .unwrap_or_default();
     diag::info(
-        "writer",
+        "script",
         &format!(
             "{}: made v1 on the same link ({} blocks), removing v{} at {}",
             cloud::named(id, store::text(&script, "title")),
@@ -1451,7 +1453,7 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
     );
     let revision = script.get("revision").cloned().unwrap_or(json!(1));
     let now = app
-        .writer
+        .script
         .update(
             &dir,
             |kept| {
@@ -1473,15 +1475,15 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
 }
 
 /// Deletes the script's review link for good: Repack's review, every version, note and reply, its files under
-/// `writer/reviews/<id>/`, and what this Mac kept of it. Refused while it's being shared or Claude is on it.
+/// `SCRIPT_KEYS` + `reviews/<id>/`, and what this Mac kept of it. Refused while it's being shared or Claude is on it.
 pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, String> {
-    let reviews = &app.writer.reviews;
+    let reviews = &app.script.reviews;
     if reviews.sharing.lock().contains_key(id) {
         return Err(
             "This script is being shared now: delete the link once that's done.".to_owned(),
         );
     }
-    if app.writer.jobs.running(id) {
+    if app.script.jobs.running(id) {
         return Err(
             "Claude is still working on this script. Delete the link when that's done.".to_owned(),
         );
@@ -1515,11 +1517,11 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
                     .collect()
             })
             .unwrap_or_default();
-        let deleted = cloud::remove_under(app, &format!("writer/reviews/{id}/"), &keys)
+        let deleted = cloud::remove_under(app, &format!("{SCRIPT_KEYS}reviews/{id}/"), &keys)
             .await
             .unwrap_or(0);
         let now = app
-            .writer
+            .script
             .update(
                 &dir,
                 |kept| {
@@ -1554,7 +1556,7 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
         });
         reviews.failed.lock().remove(id);
         diag::info(
-            "writer",
+            "script",
             &format!(
                 "{}: review link deleted ({}; {deleted} files deleted)",
                 cloud::named(id, store::text(&now, "title")),

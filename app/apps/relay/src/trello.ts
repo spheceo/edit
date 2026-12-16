@@ -1,6 +1,5 @@
 // Trello for Script mode's imports: one card by its link, or the cards
-// waiting on the two lists scripts come from. Moved here from Writer's
-// relay (Oct 30: the Writer app is being discontinued). The Trello key and
+// waiting on the two lists scripts come from. The Trello key and
 // token are Repack's (`TRELLO_API_KEY`, `TRELLO_TOKEN`) and never leave the
 // relay. The only write is moving a card, asked by Edit when a video is done
 // or by `edit card --move`.

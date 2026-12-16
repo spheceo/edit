@@ -1,5 +1,5 @@
 // Add to chat over words selected on a page, as the script's own pill does
-// (writer/script-selection.tsx). A page opts in by rendering this once and
+// (script/script-selection.tsx). A page opts in by rendering this once and
 // marking what can be quoted with `data-quote` (what it's from, as Claude
 // reads it: "title 2", "the thumbnail guide"); a selection across several
 // marked pieces is from the nearest mark holding them all ("the titles").

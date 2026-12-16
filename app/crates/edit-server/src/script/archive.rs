@@ -108,7 +108,7 @@ pub fn state(app: &App, data: &Path, id: &str) -> Option<Value> {
         .and_then(|one| one.get("restore"))
         .is_some_and(Value::is_object);
     let restoring = local.and_then(|one| one.get("restoring")) == Some(&json!(true))
-        || (app.writer.jobs.running(id) && asked_back);
+        || (app.script.jobs.running(id) && asked_back);
     Some(json!({
         "at": at,
         "by": archived.and_then(|one| one.get("by")).and_then(Value::as_str).unwrap_or(""),
@@ -122,7 +122,7 @@ pub fn state(app: &App, data: &Path, id: &str) -> Option<Value> {
 /// back.
 pub fn react(app: &Arc<App>, data: &Path) {
     for (id, found) in read(&states_path(data)) {
-        if app.writer.working(&id) || !store::id_ok(&id) {
+        if app.script.working(&id) || !store::id_ok(&id) {
             continue;
         }
         let Ok(dir) = store::script_dir(data, &id) else {
@@ -141,7 +141,7 @@ pub fn react(app: &Arc<App>, data: &Path) {
         if found.get("restore").is_some_and(Value::is_object) && !restoring {
             if let Err(error) = start_restore(app, data, &id) {
                 diag::warn(
-                    "writer",
+                    "script",
                     &format!(
                         "{}: its restore didn't start: {error}",
                         cloud::named(&id, "")
@@ -156,7 +156,7 @@ pub fn react(app: &Arc<App>, data: &Path) {
         if let Some(at) = at.filter(|at| purged_for != Some(*at)) {
             let freed = storage::purge(&dir);
             diag::info(
-                "writer",
+                "script",
                 &format!(
                     "{}: archived by {}; its footage deleted here ({} MB)",
                     cloud::named(&id, ""),
@@ -188,7 +188,7 @@ pub fn start_restore(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Str
         local.insert("restoring".to_owned(), json!(true));
     });
     let (working, data_owned, id_owned) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
-    let started = app.writer.jobs.start(
+    let started = app.script.jobs.start(
         data,
         id,
         &title,
@@ -220,11 +220,11 @@ async fn restore(app: &Arc<App>, data: &Path, id: &str, job: &jobs::Job) -> jobs
     let _ = cloud::convex(
         app,
         "mutation",
-        "writer:clearRestore",
+        "scripts:clearRestore",
         json!({"scriptId": id}),
     )
     .await;
-    app.writer.sync.sync_soon();
+    app.script.sync.sync_soon();
     Ok((
         if missing.is_empty() {
             "The footage is back, and the transcripts as they were: nothing was heard again."

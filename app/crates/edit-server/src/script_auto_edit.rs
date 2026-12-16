@@ -1,7 +1,7 @@
-//! An edit queued to be made from a Writer script once its first build is written (writer_auto_edit.ts: `edit new
-//! <trello card>`): the CLI starts the script and queues its handoff here (`POST /api/writer/scripts/{id}/auto-edit`,
+//! An edit queued to be made from a script once its first build is written (script_auto_edit.ts: `edit new
+//! <trello card>`): the CLI starts the script and queues its handoff here (`POST /api/script/scripts/{id}/auto-edit`,
 //! `{start, prompt?, card?, hold?}`), and the server makes the edit when the build job ends. Kept on disk
-//! (`<home>/writer-auto-edits.json`), so a restart carries the queue on; with `start`, its first message goes once the
+//! (`<home>/script-auto-edits.json`), so a restart carries the queue on; with `start`, its first message goes once the
 //! edit's own import is in (agent/first_prompt.rs); with `hold`, its narration is held for approval first.
 
 use std::collections::HashSet;
@@ -17,11 +17,11 @@ use serde_json::{json, Map, Value};
 
 use crate::files::{now_ms, write_atomic};
 use crate::http::error::bad;
-use crate::writer::store;
+use crate::script::store;
 use crate::{diag, App};
 
 fn file_of(home: &Path) -> PathBuf {
-    home.join("writer-auto-edits.json")
+    home.join("script-auto-edits.json")
 }
 
 fn read(home: &Path) -> Map<String, Value> {
@@ -37,7 +37,7 @@ fn write(home: &Path, waiting: &Map<String, Value>) {
         &file_of(home),
         Value::Object(waiting.clone()).to_string().as_bytes(),
     ) {
-        diag::warn("writer", &format!("keeping the queued edits: {error}"));
+        diag::warn("script", &format!("keeping the queued edits: {error}"));
     }
 }
 
@@ -96,7 +96,7 @@ async fn settle_one(app: &Arc<App>, id: &str) {
     let Some(queued) = waiting(&home, id) else {
         return;
     };
-    let data = crate::writer::data_of(app);
+    let data = crate::script::data_of(app);
     let Ok(dir) = store::script_dir(&data, id) else {
         forget(&home, id);
         return;
@@ -105,13 +105,13 @@ async fn settle_one(app: &Arc<App>, id: &str) {
         forget(&home, id);
         return;
     };
-    if crate::writer_handoff::project_for(app, id).is_some()
+    if crate::script_handoff::project_for(app, id).is_some()
         || script.get("edit").is_some_and(|edit| !edit.is_null())
     {
         forget(&home, id);
         return;
     }
-    if app.writer.jobs.running(id) {
+    if app.script.jobs.running(id) {
         return;
     }
     // Not written yet (still importing, or the build failed and waits for a retry): kept queued.
@@ -120,26 +120,26 @@ async fn settle_one(app: &Arc<App>, id: &str) {
         return;
     }
     let title = store::text(&script, "title").to_owned();
-    match crate::writer_handoff::import_script(app, id, &json!({})).await {
+    match crate::script_handoff::import_script(app, id, &json!({})).await {
         Ok(project) => {
             if queued.get("hold") == Some(&Value::Bool(true)) {
                 if let Err(error) = crate::project_script::hold(&home, &project) {
                     diag::warn(
-                        "writer",
+                        "script",
                         &format!("{title}: holding its narration: {error}"),
                     );
                 }
             }
             forget(&home, id);
             diag::info(
-                "writer",
+                "script",
                 &format!("{title}: its script is written, so its edit was made ({project})"),
             );
             if queued.get("start") == Some(&Value::Bool(true)) {
                 if let Some(prompt) = queued.get("prompt").and_then(Value::as_str) {
                     if let Err(error) = crate::local::give_first_prompt(&home, &project, prompt) {
                         diag::warn(
-                            "writer",
+                            "script",
                             &format!("{title}: keeping its first message: {error}"),
                         );
                     }
@@ -148,26 +148,26 @@ async fn settle_one(app: &Arc<App>, id: &str) {
         }
         // Kept queued and tried again at the next start or job end.
         Err(error) => diag::warn(
-            "writer",
+            "script",
             &format!("{title}: making its edit after writing: {error}"),
         ),
     }
 }
 
-/// Watches Writer job endings for queued handoffs; one written while Edit was off is made now.
+/// Watches script job endings for queued handoffs; one written while Edit was off is made now.
 pub fn start(app: &Arc<App>) {
     for id in read(app.store.home()).keys() {
         settle(app, id);
     }
     let weak = Arc::downgrade(app);
-    app.writer.jobs.on_ended(move |id| {
+    app.script.jobs.on_ended(move |id| {
         if let Some(app) = weak.upgrade() {
             settle(&app, id);
         }
     });
 }
 
-/// `POST /api/writer/scripts/{id}/auto-edit`.
+/// `POST /api/script/scripts/{id}/auto-edit`.
 pub async fn route(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
@@ -181,8 +181,8 @@ pub async fn route(
             _ => return bad("The request's body isn't JSON.").into_response(),
         }
     };
-    let data = crate::writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = crate::script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return error.into_response();
     }
     queue(&app, &id, &given);

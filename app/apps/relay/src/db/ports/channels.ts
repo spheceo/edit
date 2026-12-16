@@ -2,6 +2,7 @@ import { forbidden } from "../access";
 import { PortError, type Port, type PortCaller, type PortCtx } from "../port-kit";
 import { read, transact, type Doc, type Tx } from "../tx";
 import { callerArg, creatorFields, keptCreator, parse, shownCreator, v, type Caller, type Creator } from "../validate";
+import { SCRIPTS_TABLE } from "../../script_names";
 
 /**
  * Channels on D1 (accounts' convex/channels.ts and channelFields.ts, D1_REWRITE.md step 3, "channels and groups"):
@@ -442,7 +443,7 @@ const archiveChannel: Port = {
 
 // ---------------------------------------------------------------- internal: an admin's, never Edit's
 
-/** `scriptChanged` (writer.ts): what every write to a script's row adds. */
+/** `scriptChanged` (ports/scripts.ts): what every write to a script's row adds. */
 const scriptChanged = (tx: Tx) => ({ changedAt: tx.ctx.now() });
 
 const rekey: Port = {
@@ -485,9 +486,9 @@ const rekey: Port = {
           await tx.patch("thumbnails", thumb._id, { summary: names(thumb.summary) ? renamed(thumb.summary) : thumb.summary, body: names(thumb.body) ? renamed(thumb.body) : thumb.body });
           counts.thumbnails++;
         }
-      for (const script of await tx.query("writerScripts", { take: 10_000 }))
+      for (const script of await tx.query(SCRIPTS_TABLE, { take: 10_000 }))
         if (names(script.summary)) {
-          await tx.patch("writerScripts", script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
+          await tx.patch(SCRIPTS_TABLE, script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
           counts.scripts++;
         }
       for (const person of await tx.query("accountPeople", { take: 10_000 })) {
@@ -559,9 +560,9 @@ const remapKeys: Port = {
           if (write) await tx.patch("thumbnails", thumb._id, { summary: renamed(thumb.summary), body: renamed(thumb.body) });
           counts.thumbnails++;
         }
-      for (const script of await tx.query("writerScripts", { take: 10_000 }))
+      for (const script of await tx.query(SCRIPTS_TABLE, { take: 10_000 }))
         if (moved(script.summary) !== undefined) {
-          if (write) await tx.patch("writerScripts", script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
+          if (write) await tx.patch(SCRIPTS_TABLE, script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
           counts.scripts++;
         }
       const grant = /^edit:channel\.([a-z0-9-]+)(\.label)?$/;

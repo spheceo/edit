@@ -1,4 +1,4 @@
-// The relay's R2 S3 transport. Edit and Writer authorize keys at their routes
+// The relay's R2 S3 transport. Edit and script mode authorize keys at their routes
 // before handling the same multipart protocol or listing objects here.
 import { BadRequest, isObject, json, Upstream } from "./http";
 

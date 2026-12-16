@@ -117,7 +117,7 @@ export function footageIn(text: string, newId: () => string): { footage: IdeaFoo
   return { footage, refused };
 }
 
-/** A footage line as Script mode reads it (writer/trello.ts `line`): "REUSE <link>" for a reuse. */
+/** A footage line as Script mode reads it (script/trello.ts `line`): "REUSE <link>" for a reuse. */
 export const footageLine = (one: Pick<IdeaFootage, "url" | "reuse">): string => (one.reuse ? `REUSE ${one.url}` : one.url);
 
 /** A thumbnail that already worked (an approved card's cover), the guide's starting point. */

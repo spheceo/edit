@@ -890,7 +890,7 @@ fn base_card(
 ) -> Map<String, Value> {
     let labels = strings(given.get("labels"));
     let channel =
-        app.writer
+        app.script
             .trello
             .channel_of_card(&app.channels.known(), Some(data), given, &labels);
     let mut card = Map::new();

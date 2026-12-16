@@ -170,7 +170,7 @@ pub fn may_start(style: Style, given: Option<&HashSet<String>>) -> bool {
     })
 }
 
-/// Whether they may make a full edit of `style` (a script import, a Writer script).
+/// Whether they may make a full edit of `style` (a script import, a script).
 pub fn may_edit(style: Style, given: Option<&HashSet<String>>) -> bool {
     given.is_none_or(|given| given.contains(&format!("edit.{}", style_name(style))))
 }

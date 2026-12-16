@@ -353,7 +353,7 @@ pub async fn image_search(query: &str, per_query: usize) -> Result<Vec<Hit>, Str
     let mut hits: Vec<Hit> = Vec::new();
     let mut first = 1;
     while hits.len() < per_query {
-        let encoded = crate::writer::encode(query);
+        let encoded = crate::script::encode(query);
         let url = if first == 1 {
             format!("{base}/images/search?q={encoded}&first=1")
         } else {

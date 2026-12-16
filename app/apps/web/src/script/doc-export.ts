@@ -3,14 +3,14 @@ import type { DocContent } from "./docx";
 import { noteRange } from "./notes";
 import type { Clip, Script, Word } from "./types";
 
-/** The name on the notes Writer writes on a Doc, as Repack signs its own. */
+/** The name on the notes script mode writes on a Doc, as Repack signs its own. */
 export const COMMENT_AUTHOR = "GeniusScriptwriter10";
 export const BLUR_NOTE = "Note to editor: Blur this";
 /** What a reused case's transition prints when nothing is written on it, for its link's comment to sit on. */
 export const REUSE_MARK = "REUSE";
 
 /** Writes a Doc's text while keeping its styles and comments in Docs' indexes. */
-function writer() {
+function docText() {
   const content: DocContent = { text: "", styles: [], notes: [] };
   const at = () => content.text.length + 1;
   const append = (value: string, style?: Omit<DocContent["styles"][number], "start" | "end">) => {
@@ -149,7 +149,7 @@ export function caseStarts(script: Pick<Script, "clips" | "compilation" | "title
  * for text that has no links.
  */
 export function footageContent(script: Script, copy = false): DocContent {
-  const { content, at: here, append, note } = writer();
+  const { content, at: here, append, note } = docText();
   append(`${heading(script)}\n`, { title: true });
   const assets = assetLinks(script);
   if (assets.length) {

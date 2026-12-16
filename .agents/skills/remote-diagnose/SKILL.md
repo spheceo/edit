@@ -24,7 +24,7 @@ bun scripts/remote.ts call <mac> GET /api/projects/<id>/...   # direct read-only
 bun scripts/remote.ts say <mac> <message>                     # show a notice on their screen
 bun scripts/remote.ts unstick <mac>                           # retry syncs/imports, stop stale agent turns, clean full cache
 bun scripts/remote.ts restart <mac> [--now] [--hold <kinds>]  # restart Edit (in-flight work resumes unless held)
-bun scripts/remote.ts update <mac> [--now] [--hold <kinds>]   # restarts once no agent turn or Writer build runs (--now: at once); or update-when-idle
+bun scripts/remote.ts update <mac> [--now] [--hold <kinds>]   # restarts once no agent turn or script build runs (--now: at once); or update-when-idle
 bun scripts/remote.ts hold <mac> exports,imports              # / release <mac> / open <mac> / resume <mac> <id>
 bun scripts/remote.ts call <mac> POST /api/... [json]         # direct HTTPS call to any local Edit route
 bun scripts/remote.ts sh <mac> "<cmd>" --seconds 60           # run shell command (output scrubbed)

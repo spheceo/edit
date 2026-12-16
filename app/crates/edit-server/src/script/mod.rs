@@ -1,15 +1,15 @@
-//! Script mode (Writer, apps/server/src/script): each script on disk under `<home>/writer/scripts/<id>/` in the Bun
+//! Script mode (apps/server/src/script): each script on disk under `<home>/script/scripts/<id>/` in the Bun
 //! server's JSON, its versions and chat beside it, synced to every Mac through the cloud (cloud.rs) under the same
 //! lock as an edit's (locks.rs), its footage left to the cloud as room runs short (storage.rs), archived and restored
 //! from Repack's page (archive.rs), and imported (imports.rs: a YouTube video straight to Edit's originals, a Drive
 //! file or folder, a compilation; three at a time and the rest in line, each stopped without deleting it).
 //!
-//! What Slice 7b plugs in, all on `App.writer`:
-//! - `jobs.start(...)` runs a Writer Agent turn as a script's job; `jobs.on_ended` hears each end.
+//! What Slice 7b plugs in, all on `App.script`:
+//! - `jobs.start(...)` runs a script agent turn as a script's job; `jobs.on_ended` hears each end.
 //! - `on_saved` hears every save of a script (a cut that renders again); `on_pulled` every revision another Mac
 //!   pushed.
 //! - `set_share_state` answers a script's review share (`{sharing?, shareFailed?, shared?}`; none: `{}`).
-//! - `set_shared_keys` adds Edit's original keys to a body as it's saved (writer_handoff.ts `withSharedKeys`).
+//! - `set_shared_keys` adds Edit's original keys to a body as it's saved (script_handoff.ts `withSharedKeys`).
 //! - `set_edit_project` answers which Edit project a script became (`GET .../edit`; none: `null`).
 //! - `write`, `update` and `assign_channel` save a body as the routes do (the lock checked, listeners told).
 
@@ -57,7 +57,7 @@ type SharedKeys = Arc<dyn Fn(&Path, Value) -> Value + Send + Sync>;
 type EditProject = Arc<dyn Fn(&App, &str) -> Value + Send + Sync>;
 
 /// Script mode's state on this server.
-pub struct Writer {
+pub struct ScriptMode {
     projects: Arc<CloudProjects>,
     pub lists: store::Lists,
     pub locks: locks::Locks,
@@ -75,7 +75,7 @@ pub struct Writer {
     edit_project: Mutex<Option<EditProject>>,
 }
 
-impl Writer {
+impl ScriptMode {
     pub fn new(projects: Arc<CloudProjects>) -> Self {
         Self {
             projects,
@@ -419,9 +419,9 @@ pub fn data_of(app: &App) -> PathBuf {
 pub fn start(app: &Arc<App>) {
     let data = data_of(app);
     let _ = std::fs::create_dir_all(store::scripts_root(&data));
-    app.writer.locks.start(&data);
+    app.script.locks.start(&data);
     for id in store::ids(&data) {
-        app.writer.jobs.mark_interrupted(&data, &id);
+        app.script.jobs.mark_interrupted(&data, &id);
     }
     // Imports a restart cut off before they had a row of their own carry on (a stopped one never does).
     imports::adopt_cut(app, &data);
@@ -444,13 +444,13 @@ pub fn start(app: &Arc<App>) {
 
 /// Lets go of Script mode as Edit quits: the sync stopped and every lock released.
 pub async fn shutdown(app: &Arc<App>) {
-    app.writer.sync.stop();
+    app.script.sync.stop();
     locks::release_all(app).await;
 }
 
 /// Script ids this person may see that work is running on here (the progress list).
 pub fn visible(app: &App, data: &Path, ids: HashSet<String>) -> HashSet<String> {
     ids.into_iter()
-        .filter(|id| app.writer.sees(app, data, id))
+        .filter(|id| app.script.sees(app, data, id))
         .collect()
 }

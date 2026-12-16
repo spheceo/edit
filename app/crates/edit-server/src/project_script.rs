@@ -1,5 +1,5 @@
 //! An Edit project's script (script_tools.ts's script routes, script.ts's job table and layout checks,
-//! script_pull.ts and narration_hold.ts): a Doc (or pasted script, or compilation) read by `writer::preview`,
+//! script_pull.ts and narration_hold.ts): a Doc (or pasted script, or compilation) read by `script::preview`,
 //! attached to the project as `project.script = {source, blocks}`, then imported: its footage brought in and the
 //! edit laid out. The import itself (downloads, excerpts, transcripts, the layout, the voice-over) runs as the
 //! project's job through `set_runner`; one isn't set until that pipeline is ported here, and a job started without
@@ -23,8 +23,20 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use crate::files::{now_ms, write_atomic};
-use crate::writer::preview::{self, Parsed};
+use crate::script::preview::{self, Parsed};
 use crate::{diag, App};
+
+/// A project's `script.source` when it was made from one of script mode's scripts: this, then the script's id.
+pub const SCRIPT_SOURCE: &str = "script:";
+/// The same, as projects made before script mode's rename say it: still read, never written (TODO.md).
+const LEGACY_SCRIPT_SOURCE: &str = "writer:";
+
+/// The script mode script a project's script came from, by its `source`.
+pub fn script_of_source(source: &str) -> Option<&str> {
+    source
+        .strip_prefix(SCRIPT_SOURCE)
+        .or_else(|| source.strip_prefix(LEGACY_SCRIPT_SOURCE))
+}
 
 /// The note a range gone without carries (it couldn't be downloaded): it holds its place as a black card.
 pub const GONE_WITHOUT_NOTE: &str = "Gone without (it couldn't be downloaded): ";
@@ -644,7 +656,7 @@ pub fn compare(project: &Project, now: &[ScriptBlock]) -> Value {
                 let mut range =
                     json!({"clip": clip_of(a), "was": was_label, "now": label, "words": words});
                 if let Some(past) = beyond(project, a, *start, *end) {
-                    crate::writer::store::object(&mut range)
+                    crate::script::store::object(&mut range)
                         .insert("beyond".to_owned(), json!(past));
                 }
                 ranges.push(range);
@@ -807,4 +819,19 @@ pub async fn pull(app: &App, id: &str, apply: bool) -> Result<Value, String> {
         Ok(report)
     })?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::script_of_source;
+
+    #[test]
+    fn a_script_source_is_read_by_either_name() {
+        assert_eq!(script_of_source("script:s1"), Some("s1"));
+        assert_eq!(script_of_source("writer:s1"), Some("s1"));
+        assert_eq!(
+            script_of_source("https://docs.google.com/document/d/x"),
+            None
+        );
+    }
 }

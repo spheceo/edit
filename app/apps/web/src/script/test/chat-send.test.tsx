@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// Writer's chat keeps what was typed when the message can't go (the server restarting or out of reach).
+// script mode's chat keeps what was typed when the message can't go (the server restarting or out of reach).
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -67,7 +67,7 @@ async function send(field: HTMLElement) {
   });
 }
 
-describe("Writer's chat", () => {
+describe("script mode's chat", () => {
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     localStorage.clear();
@@ -88,7 +88,7 @@ describe("Writer's chat", () => {
     await send(box(container));
     expect(startBuild).toHaveBeenCalledWith(script.id, "aim for 30 minutes");
     expect(box(container).textContent).toBe("aim for 30 minutes");
-    expect(localStorage.getItem(`writer.chat-draft.${script.id}`)).toBe("aim for 30 minutes");
+    expect(localStorage.getItem(`script.chat-draft.${script.id}`)).toBe("aim for 30 minutes");
   });
 
   it("clears them once it starts", async () => {
@@ -98,6 +98,6 @@ describe("Writer's chat", () => {
     await send(box(container));
     expect(startBuild).toHaveBeenCalledOnce();
     expect(box(container).textContent).toBe("");
-    expect(localStorage.getItem(`writer.chat-draft.${script.id}`)).toBeNull();
+    expect(localStorage.getItem(`script.chat-draft.${script.id}`)).toBeNull();
   });
 });

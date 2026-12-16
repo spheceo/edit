@@ -1,12 +1,13 @@
 import type { D1Statement } from "../d1";
 import { fail, newRowId, type Port, type PortCtx } from "../port-kit";
 import { docOf, docsOf, guard, insertDoc, retried, setOf, v, validate, versionSql, type Doc } from "./rows";
+import { SCRIPT_APP, SCRIPTS_TABLE } from "../../script_names";
 
 /**
  * Repack's Projects page on D1 (convex/projectsPage.ts): `projectsPage:list`,
  * `projectsPage:inventory`, `projectsPage:archive`, `projectsPage:restore`,
  * `projectsPage:totals`, `projectsPage:saveSizes`. Every Edit project and
- * Writer script, what it keeps on R2, archiving them, and the worked-out
+ * script, what it keeps on R2, archiving them, and the worked-out
  * sizes. Only Repack's server ever called these (no app's relay may), and
  * Repack stays on Convex (Sphe, Dec 6: a frozen Convex refuses it after the
  * switch); ported so the area is whole and the way back has every table.
@@ -21,10 +22,10 @@ import { docOf, docsOf, guard, insertDoc, retried, setOf, v, validate, versionSq
  * Scenarios: scripts/d1/scenarios/projects-page.ts.
  */
 
-type App = "edit" | "writer";
+type App = "edit" | typeof SCRIPT_APP;
 
 function appOf(value: string): App {
-  if (value !== "edit" && value !== "writer") throw fail("invalid", 'app must be "edit" or "writer".');
+  if (value !== "edit" && value !== SCRIPT_APP) throw fail("invalid", `app must be "edit" or "${SCRIPT_APP}".`);
   return value;
 }
 
@@ -40,7 +41,7 @@ async function one<T>(ctx: PortCtx, table: string, where: string, ...values: unk
 }
 
 const editRow = (ctx: PortCtx, projectId: string) => one<ProjectDoc>(ctx, "editProjects", '"projectId" = ?', projectId);
-const writerRow = (ctx: PortCtx, scriptId: string) => one<ScriptDoc>(ctx, "writerScripts", '"scriptId" = ?', scriptId);
+const scriptRow = (ctx: PortCtx, scriptId: string) => one<ScriptDoc>(ctx, SCRIPTS_TABLE, '"scriptId" = ?', scriptId);
 const lockOf = (ctx: PortCtx, projectId: string) => one<Doc & { holder: string; until: number }>(ctx, "editLocks", '"projectId" = ?', projectId);
 const reviewOf = (ctx: PortCtx, app: App, sourceId: string) => one<ReviewDoc>(ctx, "reviews", '"app" = ? AND "sourceId" = ?', app, sourceId);
 const sizeOf = (ctx: PortCtx, app: App, projectId: string) => one<SizeDoc>(ctx, "projectSizes", '"app" = ? AND "projectId" = ?', app, projectId);
@@ -62,7 +63,7 @@ const list: Port = {
   kind: "query",
   async run(ctx, args) {
     validate(args, {});
-    const [edits, scripts] = [await byUpdated<ProjectDoc>(ctx, "editProjects", "desc"), await byUpdated<ScriptDoc>(ctx, "writerScripts", "desc")];
+    const [edits, scripts] = [await byUpdated<ProjectDoc>(ctx, "editProjects", "desc"), await byUpdated<ScriptDoc>(ctx, SCRIPTS_TABLE, "desc")];
     const editItems = [];
     for (const row of edits) {
       const lock = await lockOf(ctx, row.projectId);
@@ -79,22 +80,22 @@ const list: Port = {
         size: sizeView(await sizeOf(ctx, "edit", row.projectId)),
       });
     }
-    const writerItems = [];
+    const scriptItems = [];
     for (const row of scripts.filter((one) => !one.deletedAt)) {
-      writerItems.push({
-        app: "writer" as const,
+      scriptItems.push({
+        app: SCRIPT_APP,
         id: row.scriptId,
         title: row.title,
         updatedAt: row.updatedAt,
         updatedBy: row.updatedBy,
         holder: null,
-        review: await reviewState(ctx, "writer", row.scriptId),
+        review: await reviewState(ctx, SCRIPT_APP, row.scriptId),
         archived: row.archived ?? null,
         restore: row.restore ?? null,
-        size: sizeView(await sizeOf(ctx, "writer", row.scriptId)),
+        size: sizeView(await sizeOf(ctx, SCRIPT_APP, row.scriptId)),
       });
     }
-    return [...editItems, ...writerItems].sort((a, b) => b.updatedAt - a.updatedAt);
+    return [...editItems, ...scriptItems].sort((a, b) => b.updatedAt - a.updatedAt);
   },
 };
 
@@ -102,7 +103,7 @@ const inventory: Port = {
   kind: "query",
   async run(ctx, args) {
     validate(args, {});
-    const [edits, scripts] = [await byUpdated<ProjectDoc>(ctx, "editProjects", "asc"), await byUpdated<ScriptDoc>(ctx, "writerScripts", "asc")];
+    const [edits, scripts] = [await byUpdated<ProjectDoc>(ctx, "editProjects", "asc"), await byUpdated<ScriptDoc>(ctx, SCRIPTS_TABLE, "asc")];
     const reviewKeys = async (app: App, sourceId: string) => {
       const review = await reviewOf(ctx, app, sourceId);
       if (!review) return [];
@@ -118,11 +119,12 @@ const inventory: Port = {
     };
     const edit = [];
     for (const row of edits) edit.push({ id: row.projectId, active: active(row), bodyUrl: await bodyUrl(row.body), reviewKeys: await reviewKeys("edit", row.projectId) });
-    const writer = [];
+    const scriptList = [];
     for (const row of scripts.filter((one) => !one.deletedAt)) {
-      writer.push({ id: row.scriptId, active: active(row), bodyKey: row.bodyKey, files: row.files as { name: string; key: string; size: number }[], reviewKeys: await reviewKeys("writer", row.scriptId) });
+      scriptList.push({ id: row.scriptId, active: active(row), bodyKey: row.bodyKey, files: row.files as { name: string; key: string; size: number }[], reviewKeys: await reviewKeys(SCRIPT_APP, row.scriptId) });
     }
-    return { edit, writer };
+    // Repack reads the scripts under the scripts' app id.
+    return { edit, [SCRIPT_APP]: scriptList };
   },
 };
 
@@ -153,10 +155,10 @@ const archive: Port = {
           ctx.db.prepare(`UPDATE "editProjects" SET ${set.sql} WHERE "_id" = ?`).bind(...set.values, row._id),
         ];
       } else {
-        const row = await writerRow(ctx, id);
+        const row = await scriptRow(ctx, id);
         if (!row || row.deletedAt) throw fail("missing", "That script is not in the cloud.");
-        const set = setOf("writerScripts", { archived, restore: undefined, changedAt: now });
-        write = [guard(ctx.db, 'EXISTS (SELECT 1 FROM "writerScripts" WHERE "_id" = ? AND "deletedAt" IS NULL)', row._id), ctx.db.prepare(`UPDATE "writerScripts" SET ${set.sql} WHERE "_id" = ?`).bind(...set.values, row._id)];
+        const set = setOf(SCRIPTS_TABLE, { archived, restore: undefined, changedAt: now });
+        write = [guard(ctx.db, `EXISTS (SELECT 1 FROM "${SCRIPTS_TABLE}" WHERE "_id" = ? AND "deletedAt" IS NULL)`, row._id), ctx.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET ${set.sql} WHERE "_id" = ?`).bind(...set.values, row._id)];
       }
       const results = await ctx.db.batch([...write, ...markNotReady(ctx, args.sources as string[], now)]);
       const marked = results.slice(write.length).filter((result) => result.results.length > 0).length;
@@ -172,13 +174,13 @@ const restore: Port = {
     const app = appOf(args.app as string);
     const id = args.id as string;
     return retried(async () => {
-      const table = app === "edit" ? "editProjects" : "writerScripts";
-      const row = app === "edit" ? await editRow(ctx, id) : await writerRow(ctx, id);
+      const table = app === "edit" ? "editProjects" : SCRIPTS_TABLE;
+      const row = app === "edit" ? await editRow(ctx, id) : await scriptRow(ctx, id);
       if (!row) throw fail("missing", "That project is not in the cloud.");
       if (!row.archived) throw fail("invalid", "That project is not archived.");
       const now = ctx.now();
       const restore = { at: now, by: (args.by as string).trim().slice(0, 200) || "Repack" };
-      const set = setOf(table, { restore, ...(app === "writer" ? { changedAt: now } : {}) });
+      const set = setOf(table, { restore, ...(app === SCRIPT_APP ? { changedAt: now } : {}) });
       await ctx.db.batch([guard(ctx.db, `EXISTS (SELECT 1 FROM "${table}" WHERE "_id" = ? AND "archived" IS NOT NULL)`, row._id), ctx.db.prepare(`UPDATE "${table}" SET ${set.sql} WHERE "_id" = ?`).bind(...set.values, row._id)]);
       return { restore };
     });

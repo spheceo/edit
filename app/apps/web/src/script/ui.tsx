@@ -278,7 +278,7 @@ export function Menu({ items, label = "More", trigger, head, className, align = 
   );
 }
 
-/** Writer's own dropdown: the chosen option and a chevron, opening a list like a Menu's, the chosen one ticked. */
+/** script mode's own dropdown: the chosen option and a chevron, opening a list like a Menu's, the chosen one ticked. */
 export function Select<T extends string>({
   value,
   options,
@@ -542,7 +542,7 @@ const PATHS: Record<string, ReactNode> = {
 
 /**
  * Edit's own icons, drawn as Edit draws them (lucide v1.55.0, ISC: 24-unit
- * grid, 2-unit stroke), for what Writer shares with Edit: the account menu,
+ * grid, 2-unit stroke), for what script mode shares with the rest of Edit: the account menu,
  * Update, New conversation.
  */
 const EDIT_PATHS: Record<string, ReactNode> = {

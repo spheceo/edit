@@ -755,20 +755,17 @@ impl Client {
         self.request(reqwest::Method::GET, url).send().await
     }
 
-    /// A Writer script by review link, full UUID, short id, unique prefix, or title (#50, #54).
-    pub async fn resolve_writer_script(&self, reference: &str) -> Res<J> {
+    /// A script by review link, full UUID, short id, unique prefix, or title (#50, #54).
+    pub async fn resolve_script(&self, reference: &str) -> Res<J> {
         self.api(
             "GET",
-            &format!(
-                "/api/host/writer-scripts/resolve?ref={}",
-                encode(reference.trim())
-            ),
+            &format!("/api/host/scripts/resolve?ref={}", encode(reference.trim())),
             None,
         )
         .await
     }
 
-    /// A project by its full id, short id, a unique prefix (3+), a link to it, its review link, or a Writer script
+    /// A project by its full id, short id, a unique prefix (3+), a link to it, its review link, or a script
     /// id or review link (#50).
     pub async fn resolve_project(&self, query: &str) -> Res<Project> {
         if is_review_link(query) {
@@ -804,9 +801,9 @@ impl Client {
                 name: name_of(id),
             }),
             [] => {
-                // A Writer script id (UUID, short id, prefix) stands for its Edit project (#50).
-                if let Ok(writer) = self.resolve_writer_script(query).await {
-                    let project = writer.get("editProject");
+                // A script id (UUID, short id, prefix) stands for its Edit project (#50).
+                if let Ok(found) = self.resolve_script(query).await {
+                    let project = found.get("editProject");
                     if !project.is_null() {
                         return Ok(Project {
                             id: project.get("id").text().to_owned(),
@@ -815,8 +812,8 @@ impl Client {
                         });
                     }
                     return Err(Fail::new(format!(
-                        "a Writer script (\"{}\"), no edit yet: edit new {query} starts one",
-                        writer.get("title").text()
+                        "a script (\"{}\"), no edit yet: edit new {query} starts one",
+                        found.get("title").text()
                     )));
                 }
                 Err(Fail::new(format!(

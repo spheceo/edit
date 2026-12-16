@@ -1,19 +1,22 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { askConfirm } from "./confirm";
 import { addReviewNote, checkReviewNote, deleteReviewNote, message, type NoteDetails, replyReviewNote } from "./api";
-import mark from "./assets/writer-mark.svg";
 import type { ReviewNote } from "./types";
 import { Icon, Menu, type MenuItem, Select } from "./ui";
+import { Tile } from "../components/Logo";
 import { MOD } from "../lib/platform";
 
 /*
  * The review's comments as feedback.spheceo.com shows them (the standard):
  * one set of notes, the same in both places. A note left here is the
- * review's note, shown on the page as Writer's and fixed on Ready for
+ * review's note, shown on the page as Edit's and fixed on Ready for
  * changes like a reviewer's. The cards, states, intents, replies, unread
  * dots, filters and sort follow the page's (feedback/src/client/comments.tsx,
  * src/shared/notes.ts).
  */
+
+/** The names Edit's own notes are signed with: replies left before script mode's rename carry the old app's (TODO.md). */
+const APP_AUTHORS = new Set(["Edit", "Writer"]);
 
 /** The page's intent labels (feedback/src/shared/reviews.ts INTENT_LABELS). */
 export const INTENT_LABELS: Record<string, string> = {
@@ -72,7 +75,7 @@ export function LitStyle() {
 
 // ---- Read and unread, kept on this Mac as the page keeps it in the browser ----
 
-const readKey = (review: string) => `writer-read:${review}`;
+const readKey = (review: string) => `script-read:${review}`;
 function readSet(review: string): Set<string> {
   try {
     return new Set(JSON.parse(localStorage.getItem(readKey(review)) ?? "[]") as string[]);
@@ -110,7 +113,8 @@ const initials = (name: string) => {
 };
 
 function Avatar({ note }: { note: ReviewNote }) {
-  if (note.fromApp) return <img className="cm-avatar app" src={mark} alt="" width={28} height={28} />;
+  // Edit's own notes carry its icon, in the style picked in Settings.
+  if (note.fromApp) return <span className="cm-avatar"><Tile size={28} /></span>;
   const colour = hue(note.author);
   return (
     <span className="cm-avatar" style={{ color: colour, background: `color-mix(in srgb, ${colour} 15%, transparent)` }}>
@@ -180,7 +184,7 @@ export function CommentsPanel({
 }) {
   const { hovered, active } = useLit();
   const [filter, setFilter] = useState<Filter>("all");
-  const [sort, setSort] = useState<"work" | "newest">(() => (localStorage.getItem("writer-comments-sort") === "newest" ? "newest" : "work"));
+  const [sort, setSort] = useState<"work" | "newest">(() => (localStorage.getItem("script-comments-sort") === "newest" ? "newest" : "work"));
   const [read, setRead] = useState(() => (reviewId ? readSet(reviewId) : new Set<string>()));
   useEffect(() => setRead(reviewId ? readSet(reviewId) : new Set()), [reviewId]);
   const seen = (ids: string[]) => {
@@ -283,7 +287,7 @@ export function CommentsPanel({
           ]}
           onChange={(value) => {
             setSort(value);
-            localStorage.setItem("writer-comments-sort", value);
+            localStorage.setItem("script-comments-sort", value);
           }}
         />
       </div>
@@ -440,7 +444,7 @@ function Card({
           {replies.map((reply) => (
             <li key={reply.id}>
               <span className="cm-reply-head">
-                <b>{reply.fromApp && (reply.author === "Writer" || reply.author === "Edit") ? "Edit" : reply.author}</b>
+                <b>{reply.fromApp && APP_AUTHORS.has(reply.author) ? "Edit" : reply.author}</b>
                 <span className="cm-ago">{ago(reply.createdAt)}</span>
                 {unread(reply) && <i className="cm-unread" aria-label="Unread" />}
               </span>
@@ -476,7 +480,7 @@ function Card({
   );
 }
 
-/** A reply, or (`back`) the page's "Not fixed…": what still isn't right, optional, then sent back to Writer. */
+/** A reply, or (`back`) the page's "Not fixed…": what still isn't right, optional, then sent back to the script's agent. */
 function ReplyForm({ back, onCancel, onSend }: { back?: boolean; onCancel: () => void; onSend: (text: string) => Promise<void> }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);

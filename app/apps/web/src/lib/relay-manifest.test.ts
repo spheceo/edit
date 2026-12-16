@@ -34,7 +34,7 @@ describe("Edit's manifest", () => {
     expect(SCRIPT_CAPABILITIES.map((one) => one.id).sort()).toEqual(["review.lessons", "scripts.courtroom", "scripts.courtroom-compilation", "scripts.foia", "scripts.foia-compilation", "scripts.interrogation", "scripts.interrogation-compilation"]);
     expect(IDEA_CAPABILITIES.map((one) => one.id)).toEqual(["ideas.interrogation", "ideas.bodycam"]);
     expect(TEACH_CAPABILITIES.map((one) => one.id)).toEqual(["agent.teach"]);
-    expect(manifest().presets.map((one) => [one.id, one.capabilities.length])).toEqual([["subtitles", 1], ["editor", 5], ["writer", 2], ["ideas", 2], ["full", 15]]);
+    expect(manifest().presets.map((one) => [one.id, one.capabilities.length])).toEqual([["subtitles", 1], ["editor", 5], ["scripts", 2], ["ideas", 2], ["full", 15]]);
     expect(ICON_SVG).toBe(fs.readFileSync(new URL("../../../../assets/brand/edit-icon.svg", import.meta.url), "utf8"));
   });
 

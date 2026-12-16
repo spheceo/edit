@@ -2,6 +2,8 @@
 // the rules the review ports (reviews.ts, review-page.ts) check notes and versions by. Change them there and here
 // together: the reviews scenarios (scripts/d1/scenarios/reviews-*.ts) list a difference when the two disagree.
 
+import { SCRIPT_APP } from "../../script_names";
+
 /** The longest name a guest may sign their comments with. */
 export const GUEST_NAME_MAX = 60;
 
@@ -9,33 +11,35 @@ export const GUEST_NAME_MAX = 60;
 export const guestName = (name: string) => name.replace(/\s+/g, " ").trim();
 
 /**
- * Reviews: work shared from Edit (an exported video) or Writer (a script) to
+ * Reviews: work shared from Edit (an exported video, or a script from script mode) to
  * a Repack link, where anyone holding it comments under a name they type.
  * The apps read the notes back, fix them and mark them done; sharing again
  * adds the next version under the same link. These rules are shared by the
  * Convex functions, the guest routes and the page.
  */
 
-export const REVIEW_APPS = ["edit", "writer"] as const;
+/** The apps a review is under: a script's is `SCRIPT_APP` (script_names.ts), as the review site and Repack know it. */
+export const REVIEW_APPS = ["edit", SCRIPT_APP] as const;
 export type ReviewApp = (typeof REVIEW_APPS)[number];
 export type ReviewKind = "video" | "script";
 
 export const isReviewApp = (value: unknown): value is ReviewApp =>
   (REVIEW_APPS as readonly unknown[]).includes(value);
 
-/** What each app shares: Edit its exported video, Writer its script. */
+/** What each app shares: an exported video, or a script. */
 export const REVIEW_KIND: Record<ReviewApp, ReviewKind> = {
   edit: "video",
-  writer: "script",
+  [SCRIPT_APP]: "script",
 };
+/** Who a note from the app is by when it names no one: both are Edit (a script's notes before Dec 16 say "Writer"). */
 export const REVIEW_APP_NAMES: Record<ReviewApp, string> = {
   edit: "Edit",
-  writer: "Writer",
+  [SCRIPT_APP]: "Edit",
 };
 /** Each app's mark, in `public/`. */
 export const REVIEW_APP_ICONS: Record<ReviewApp, string> = {
   edit: "/apps/edit.svg",
-  writer: "/apps/writer.svg",
+  [SCRIPT_APP]: "/apps/edit.svg",
 };
 
 /** The cleanup queue's kind for a review file to delete from R2; its target is the key. */
@@ -50,7 +54,7 @@ export const REVIEW_LIMITS = {
   text: 4000,
   /** The words a text note quotes. */
   quote: 2000,
-  /** What the app sends with a version: Edit's clip map, Writer's blocks. */
+  /** What the app sends with a version: an edit's clip map, a script's blocks. */
   metaBytes: 512 * 1024,
   /** What the app sends for the ranges a fix changed. */
   rangesBytes: 64 * 1024,
@@ -91,7 +95,7 @@ export type ReviewAnchor =
       side?: "before" | "after";
     };
 
-/** A script block as Writer shares it. */
+/** A script block as script mode shares it. */
 export type ReviewBlock = {
   id: string;
   text: string;

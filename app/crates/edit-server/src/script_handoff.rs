@@ -1,15 +1,15 @@
-//! Writer's scripts into Edit (writer_handoff.ts): `GET /api/writer/handoff` lists Writer's scripts in the cloud
+//! script mode's scripts into Edit (script_handoff.ts): `GET /api/script/handoff` lists script mode's scripts in the cloud
 //! (newest first, those sent to Edit first, each with the Edit project made from it here), and
-//! `POST /api/writer/handoff/{id}/import` makes an Edit project from one and starts its script import
+//! `POST /api/script/handoff/{id}/import` makes an Edit project from one and starts its script import
 //! (`script_import`): its footage found or fetched, cut, laid out and voiced.
 //!
-//! Writer's footage script is clips in play order on one clock: footage ranges of the source (`startMs`/`endMs`),
+//! script mode's footage script is clips in play order on one clock: footage ranges of the source (`startMs`/`endMs`),
 //! and cut-ins holding a narration paragraph. A Drive folder's recordings are joined on that clock, `parts` saying
 //! where each starts and its link (or its shared original, `sha256:<hex>` with its key in Edit's originals); a footage
 //! clip across two recordings plays as one range of each. A clip's notes are the producer's comments for the editor:
 //! the edit's blocks keep them as `comments`, each on the words it's about.
 //!
-//! Which script became which project here is kept in `<home>/writer-imports.json` (`{scriptId: projectId}`), and
+//! Which script became which project here is kept in `<home>/script-imports.json` (`{scriptId: projectId}`), and
 //! Script mode's `GET .../edit` answers from it. The script's case names come with it (`research/<project>/
 //! names.json`). Not here (yet): a reused case's Doc read in, a Drive folder's recordings sent up first, the channel
 //! token's check for a channel given since sign-in, and the script's research reports carried over.
@@ -27,24 +27,24 @@ use serde_json::{json, Map, Value};
 
 use crate::files::write_atomic;
 use crate::http::error::bad;
-use crate::writer::preview::{self, Parsed};
-use crate::writer::store;
+use crate::script::preview::{self, Parsed};
+use crate::script::store;
 use crate::{diag, App};
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
-        .route("/api/writer/handoff", get(list_route))
-        .route("/api/writer/handoff/{id}/import", post(import_route))
+        .route("/api/script/handoff", get(list_route))
+        .route("/api/script/handoff/{id}/import", post(import_route))
 }
 
 /// Script mode's "which project did this script become" answers from the handoff's record.
 pub fn register(app: &Arc<App>) {
-    app.writer
+    app.script
         .set_edit_project(|app, id| project_for(app, id).map_or(Value::Null, Value::String));
 }
 
 fn imports_file(home: &Path) -> PathBuf {
-    home.join("writer-imports.json")
+    home.join("script-imports.json")
 }
 
 fn imports(home: &Path) -> Map<String, Value> {
@@ -55,7 +55,7 @@ fn imports(home: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// Forgets that any Writer script became project `project` here (`edit script detach`, #195): Script mode no longer
+/// Forgets that any script became project `project` here (`edit script detach`, #195): Script mode no longer
 /// names it as the script's edit. The script ids it was the edit of.
 pub fn forget_project(home: &Path, project: &str) -> Result<Vec<String>, String> {
     let mut made = imports(home);
@@ -128,7 +128,7 @@ pub fn comments_of(clip: &Value) -> Vec<ScriptComment> {
         .unwrap_or_default()
 }
 
-/// The house style a Writer script's kind edits in.
+/// The house style a script's kind edits in.
 pub fn style_of(kind: &str) -> Style {
     match kind {
         "courtroom" => Style::Courtroom,
@@ -164,7 +164,7 @@ fn recordings(given: &Value) -> Result<Vec<Recording>, String> {
         let url = text(given, "sourceUrl");
         let file = preview::footage_file(url).ok_or_else(|| {
             format!(
-                "its footage ({}) is only on the computer that imported it: import it in Writer from Drive or YouTube to hand it over",
+                "its footage ({}) is only on the computer that imported it: import it in script mode from Drive or YouTube to hand it over",
                 Some(text(given, "sourceKind")).filter(|kind| !kind.is_empty()).unwrap_or("a file")
             )
         })?;
@@ -196,7 +196,7 @@ fn recordings(given: &Value) -> Result<Vec<Recording>, String> {
         let file = shared
             .map(str::to_owned)
             .or_else(|| preview::footage_file(url))
-            .ok_or_else(|| format!("\"{title}\" has no Drive or YouTube link: import it in Writer from Drive or YouTube to hand it over"))?;
+            .ok_or_else(|| format!("\"{title}\" has no Drive or YouTube link: import it in script mode from Drive or YouTube to hand it over"))?;
         let start = number(part, "startMs");
         out.push(Recording {
             start,
@@ -209,7 +209,7 @@ fn recordings(given: &Value) -> Result<Vec<Recording>, String> {
     Ok(out)
 }
 
-/// A Writer script as Edit's script blocks, or why it can't come over.
+/// A script as Edit's script blocks, or why it can't come over.
 pub fn to_parsed(given: &Value) -> Result<Parsed, String> {
     let files = recordings(given)?;
     let mut blocks = Vec::new();
@@ -296,13 +296,15 @@ pub fn to_parsed(given: &Value) -> Result<Parsed, String> {
         .flatten()
         .any(|reuse| !reused.iter().any(|url| url == text(reuse, "url")));
     if unplaced {
-        return Err("A reused case has no transition on the Writer timeline. Build the compilation in Writer before importing it.".to_owned());
+        return Err("A reused case has no transition on the script's timeline. Build the compilation in script mode before importing it.".to_owned());
     }
     if !blocks
         .iter()
         .any(|block| matches!(block, ScriptBlock::Footage { .. }))
     {
-        return Err("it has no footage ranges yet: build the script in Writer first".to_owned());
+        return Err(
+            "it has no footage ranges yet: build the script in script mode first".to_owned(),
+        );
     }
     Ok(Parsed {
         title: text(given, "title").to_owned(),
@@ -311,17 +313,17 @@ pub fn to_parsed(given: &Value) -> Result<Parsed, String> {
     })
 }
 
-/// Writer's scripts in the cloud, those sent to Edit first, newest first; deleted ones left out.
+/// script mode's scripts in the cloud, those sent to Edit first, newest first; deleted ones left out.
 pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
     if !app.relay.cloud_enabled() {
-        return Err("Writer's scripts need Edit's cloud (the relay token)".to_owned());
+        return Err("script mode's scripts need Edit's cloud (the relay token)".to_owned());
     }
-    let data = crate::writer::data_of(app);
-    let rows = crate::writer::cloud::cloud_scripts(app, &data)
+    let data = crate::script::data_of(app);
+    let rows = crate::script::cloud::cloud_scripts(app, &data)
         .await
         .map_err(|problem| problem.message)?;
     let made = imports(app.store.home());
-    let gone = crate::writer::cloud::being_deleted(&data);
+    let gone = crate::script::cloud::being_deleted(&data);
     let mut out: Vec<Value> = rows
         .iter()
         .filter(|row| row.get("deletedAt").is_none_or(Value::is_null))
@@ -391,7 +393,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
 
 /// A script's body: Script mode's own copy here, else the cloud's (its body on R2, presigned through the relay).
 pub async fn fetch_script(app: &App, id: &str) -> Result<Value, String> {
-    let data = crate::writer::data_of(app);
+    let data = crate::script::data_of(app);
     if let Ok(dir) = store::script_dir(&data, id) {
         if dir.join("script.json").is_file() {
             if let Ok(script) = store::read(&dir) {
@@ -399,36 +401,36 @@ pub async fn fetch_script(app: &App, id: &str) -> Result<Value, String> {
             }
         }
     }
-    let row = match crate::writer::cloud::convex(
+    let row = match crate::script::cloud::convex(
         app,
         "query",
-        "writer:getScript",
+        "scripts:getScript",
         json!({"scriptId": id}),
     )
     .await
     .map_err(|problem| problem.message)?
     {
-        crate::writer::cloud::Answer::Ok(row) => row,
-        crate::writer::cloud::Answer::Refused { code, .. } => {
-            return Err(format!("Writer's cloud refused the script ({code})"))
+        crate::script::cloud::Answer::Ok(row) => row,
+        crate::script::cloud::Answer::Refused { code, .. } => {
+            return Err(format!("script mode's cloud refused the script ({code})"))
         }
     };
     let key = row
         .get("bodyKey")
         .and_then(Value::as_str)
-        .ok_or("no such script in Writer's cloud")?;
-    let url = crate::writer::cloud::presign(app, key, "GET")
+        .ok_or("no such script in script mode's cloud")?;
+    let url = crate::script::cloud::presign(app, key, "GET")
         .await
         .map_err(|problem| problem.message)?;
     let answer = app.relay.http().get(url).send().await.map_err(|error| {
         format!(
-            "Writer's script didn't download: {}",
+            "The script didn't download: {}",
             crate::service::words(&error)
         )
     })?;
     if !answer.status().is_success() {
         return Err(format!(
-            "Writer's script didn't download (HTTP {})",
+            "The script didn't download (HTTP {})",
             answer.status().as_u16()
         ));
     }
@@ -436,13 +438,12 @@ pub async fn fetch_script(app: &App, id: &str) -> Result<Value, String> {
         .bytes()
         .await
         .map_err(|error| crate::service::words(&error))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| "Writer's script in the cloud isn't readable".to_owned())
+    serde_json::from_slice(&bytes).map_err(|_| "The script in the cloud isn't readable".to_owned())
 }
 
 /// The script's case names go to the edit with it, so the edit neither searches nor asks for them again.
 fn carry_names(app: &App, script: &str, project: &str) {
-    let data = crate::writer::data_of(app);
+    let data = crate::script::data_of(app);
     let Ok(dir) = store::script_dir(&data, script) else {
         return;
     };
@@ -467,12 +468,12 @@ fn carry_names(app: &App, script: &str, project: &str) {
     }
 }
 
-/// Makes an Edit project from Writer script `id` and starts its import: the project's id.
+/// Makes an Edit project from script `id` and starts its import: the project's id.
 pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<String, String> {
     if !store::id_ok(id) {
         return Err("no such script".to_owned());
     }
-    let data = crate::writer::data_of(app);
+    let data = crate::script::data_of(app);
     let failed_here = store::script_dir(&data, id)
         .ok()
         .filter(|dir| dir.join("script.json").is_file())
@@ -549,7 +550,11 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
             maker
                 .store
                 .update(&project, "script", |made| {
-                    crate::project_script::attach(made, &format!("writer:{script}"), parsed);
+                    crate::project_script::attach(
+                        made,
+                        &format!("{}{script}", crate::project_script::SCRIPT_SOURCE),
+                        parsed,
+                    );
                     Ok(())
                 })
                 .map(|_| ())
@@ -574,7 +579,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     .map_err(|error| error.to_string())?;
     diag::info(
         "script",
-        &format!("{title}: imported from Writer ({count} blocks)"),
+        &format!("{title}: imported from script mode ({count} blocks)"),
     );
     Ok(project)
 }
@@ -615,7 +620,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_writer_script_becomes_the_edits_blocks() {
+    fn a_script_becomes_the_edits_blocks() {
         let hex = "a".repeat(64);
         let given = json!({
             "id": "s1", "title": "Case", "kind": "interrogation",

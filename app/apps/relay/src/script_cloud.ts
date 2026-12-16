@@ -1,8 +1,7 @@
 /**
- * Script mode's cloud (Writer's, merged into Edit on Oct 29 2026), as Writer's
- * relay kept it: every script's body and files on R2 under `writer/`, and its
- * index in Convex (Repack's deployment, the `writer` module). The rules are
- * Writer's, read from the Edit sign-in: a script is seen only by who writes
+ * Script mode's cloud: every script's body and files on R2 under
+ * `SCRIPT_KEYS` (script_names.ts), and its index in D1 (the `scripts:` ports,
+ * db/ports/scripts.ts). The rules are read from the Edit sign-in: a script is seen only by who writes
  * its kind (`scripts.*`) or edits its style (`edit.*`, the handoff), as
  * Script mode and Edit's script list already hide the rest on the Mac (Nov 4,
  * Sphe: "if we've given someone X permissions, their account literally cannot
@@ -12,14 +11,16 @@
  * script for review is anyone's who may write it (Sphe, Nov 6: "anyone signed
  * in should be able to share for review"; it had needed `review.share`).
  *
- *   /v1/cloud/writer/r2/url | multipart/create | multipart/urls | multipart/complete | multipart/abort | head | delete | list
- *   /v1/cloud/writer/convex   {kind, path: "writer:…" | "reviews:…" | "edit:getMedia|putMedia", args?}
+ *   /v1/cloud/scripts/r2/url | multipart/create | multipart/urls | multipart/complete | multipart/abort | head | delete | list
+ *   /v1/cloud/scripts/convex   {kind, path: "scripts:…" | "reviews:…" | "edit:getMedia|putMedia", args?}
  *
- * A script's reviews stay Writer's on the review site (`app` is forced to
- * "writer"), and the footage registry is Edit's own (`edit:getMedia`,
+ * Older builds and the iPhone app call the same routes under `OLD_SCRIPT_ROUTE`
+ * and the functions as `writer:…` (script_names.ts `renamedCall`): both are
+ * answered as these. A script's reviews stay under the review site's app for
+ * scripts (`app` is forced to `SCRIPT_APP`), and the footage registry is Edit's own (`edit:getMedia`,
  * `edit:putMedia`, and keys under `edit/originals/` and `edit/analysis/`:
  * presigned URLs, multipart and head, never delete or list). Problem reports
- * under `writer/reports/` are put by anyone, read only by an admin.
+ * under `REPORTS` are put by anyone, read only by an admin.
  */
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
@@ -28,6 +29,7 @@ import { BadRequest, isObject, Upstream, json } from "./http";
 import { fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, wellFormedKey, type R2 } from "./r2";
 import { livePortCtx, portResponse, portValue } from "./db/ports";
 import { tellChanged } from "./changes";
+import { renamedCall, SCRIPT_APP, SCRIPT_KEYS } from "./script_names";
 
 const HOUR = 3600;
 const MAX_DELETE = 40;
@@ -40,14 +42,14 @@ const CONVEX_KINDS = new Set(["query", "mutation", "action"]);
  * script work, `admin`, `review` = who may write the script (its review, by
  * its sourceId), or a capability id. Nothing else is reachable.
  */
-export const WRITER_FUNCTIONS: Record<string, string> = {
-  "writer:listScripts": "read",
+export const SCRIPT_FUNCTIONS: Record<string, string> = {
+  "scripts:listScripts": "read",
   // What changed since a cursor (Dec 6): newer builds ask this, falling back to listScripts where Convex hasn't it yet.
-  "writer:scriptChanges": "read",
-  "writer:getScript": "read",
-  "writer:commitScript": "script",
-  "writer:deleteScript": "script",
-  "writer:clearRestore": "any",
+  "scripts:scriptChanges": "read",
+  "scripts:getScript": "read",
+  "scripts:commitScript": "script",
+  "scripts:deleteScript": "script",
+  "scripts:clearRestore": "any",
   "reviews:open": "read",
   "reviews:changes": "read",
   "reviews:get": "read",
@@ -69,9 +71,9 @@ export const WRITER_FUNCTIONS: Record<string, string> = {
   "edit:putMedia": "any",
 };
 
-export const REPORTS = "writer/reports/";
+export const REPORTS = `${SCRIPT_KEYS}reports/`;
 /** The shared lessons Script mode's builds read: only someone who may teach writes them. */
-export const LESSONS_KEY = "writer/lessons.json";
+export const LESSONS_KEY = `${SCRIPT_KEYS}lessons.json`;
 /** Edit's prefixes Script mode may read and write, for the footage and transcripts it shares with Edit mode. */
 const SHARED_PREFIXES = ["edit/originals/", "edit/analysis/"];
 
@@ -91,7 +93,7 @@ const writesAtAll = (grants: Grants) => anyWork(grants) || holdsAnyChannel(grant
 /**
  * The channel a script's summary names, when it's a channel's (Edit V2's):
  * it is the channel's alone (Sphe, Nov 21: "a channel
- * I've given a person access to should be all they need"; Edit's writer/can.ts
+ * I've given a person access to should be all they need"; Edit's script/can.ts
  * `isChannelScript`, `sees`). Who was given the channel, in full or by its
  * label, sees and writes it, whatever kinds of script they write; nobody else
  * does, whatever kinds they write (it had been judged by its kind alone here,
@@ -135,7 +137,7 @@ export function scriptWork(summary: unknown): string {
   return kind === "foia" ? "scripts.foia" : kind === "courtroom" ? "scripts.courtroom" : "scripts.interrogation";
 }
 
-/** The Edit style a script is made into, as Edit's script list reads it (writer_handoff.ts); null before Writer gives it a kind. */
+/** The Edit style a script is made into, as Edit's script list reads it (script_handoff.rs); null before it has a kind. */
 export function scriptEditStyle(summary: unknown): string | null {
   const given = isObject(summary) ? summary : {};
   if (typeof given.kind !== "string" || given.kind === "") return null;
@@ -172,7 +174,8 @@ export function mayWriteScript(summary: unknown, grants: Grants): boolean {
 
 /** The script a key belongs to: its body and files, or its review's. Null for Script mode's shared keys (the lessons, reports). */
 export function scriptOfKey(key: string): string | null {
-  return /^writer\/(?:scripts|reviews)\/([^/]+)\//.exec(key)?.[1] ?? null;
+  if (!key.startsWith(SCRIPT_KEYS)) return null;
+  return /^(?:scripts|reviews)\/([^/]+)\//.exec(key.slice(SCRIPT_KEYS.length))?.[1] ?? null;
 }
 
 /** Scripts' summaries as the cloud last said, briefly: Script mode presigns a script's files many times a minute. */
@@ -184,7 +187,7 @@ export async function scriptSummary(env: CloudEnv, scriptId: string): Promise<{ 
   const id = scriptId;
   const kept = scriptRows.get(id);
   if (kept !== undefined && Date.now() - kept.at < SCRIPT_ROW_MS) return { summary: kept.summary };
-  const row = await convexValue(env, "query", "writer:getScript", { scriptId });
+  const row = await convexValue(env, "query", "scripts:getScript", { scriptId });
   if (row === undefined) return null;
   const summary = row === null || (isObject(row) && row.deletedAt !== undefined && row.deletedAt !== null) ? undefined : isObject(row) ? (row.summary ?? {}) : undefined;
   if (scriptRows.size > 5000) scriptRows.clear();
@@ -209,26 +212,27 @@ export async function scriptKeyRefused(env: CloudEnv, found: Caller, key: string
   return allowed ? null : json(403, { error: SCRIPT_UNAVAILABLE });
 }
 
-/** A key Script mode may delete: under `writer/`, well formed. */
-export const writerKey = (key: unknown): key is string => typeof key === "string" && key.startsWith("writer/") && wellFormedKey(key);
+/** A key Script mode may delete: under `SCRIPT_KEYS`, well formed. */
+export const scriptKey = (key: unknown): key is string => typeof key === "string" && key.startsWith(SCRIPT_KEYS) && wellFormedKey(key);
 
 /** A key Script mode may read or write: its own, or Edit's shared footage and transcripts. */
-export const sharedKey = (key: unknown): key is string => typeof key === "string" && (key.startsWith("writer/") || SHARED_PREFIXES.some((prefix) => key.startsWith(prefix))) && wellFormedKey(key);
+export const sharedKey = (key: unknown): key is string => typeof key === "string" && (key.startsWith(SCRIPT_KEYS) || SHARED_PREFIXES.some((prefix) => key.startsWith(prefix))) && wellFormedKey(key);
 
-/** A listing prefix: `writer/` itself or a key-like prefix under it. */
-export const writerPrefix = (prefix: unknown): prefix is string => typeof prefix === "string" && (prefix === "writer/" || writerKey(prefix.endsWith("/") ? prefix.slice(0, -1) : prefix));
+/** A listing prefix: `SCRIPT_KEYS` itself or a key-like prefix under it. */
+export const scriptPrefix = (prefix: unknown): prefix is string => typeof prefix === "string" && (prefix === SCRIPT_KEYS || scriptKey(prefix.endsWith("/") ? prefix.slice(0, -1) : prefix));
 
 function needKey(key: unknown): string {
-  if (!writerKey(key)) throw new BadRequest("key must be a path under writer/ (no empty, . or .. segments).");
+  if (!scriptKey(key)) throw new BadRequest(`key must be a path under ${SCRIPT_KEYS} (no empty, . or .. segments).`);
   return key;
 }
 
 function needSharedKey(key: unknown): string {
-  if (!sharedKey(key)) throw new BadRequest("key must be a path under writer/, edit/originals/ or edit/analysis/ (no empty, . or .. segments).");
+  if (!sharedKey(key)) throw new BadRequest(`key must be a path under ${SCRIPT_KEYS}, edit/originals/ or edit/analysis/ (no empty, . or .. segments).`);
   return key;
 }
 
-export async function writerCloud(request: Request, url: URL, env: CloudEnv, found: Caller): Promise<Response> {
+/** Script mode's routes, `route` the part after `/v1/cloud/scripts/` (or an older build's `OLD_SCRIPT_ROUTE`). */
+export async function scriptCloud(request: Request, url: URL, route: string, env: CloudEnv, found: Caller): Promise<Response> {
   if (request.method !== "POST") return json(405, { error: `POST JSON to ${url.pathname}` });
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "Request too large." });
   let body: Record<string, unknown>;
@@ -240,7 +244,6 @@ export async function writerCloud(request: Request, url: URL, env: CloudEnv, fou
     return json(400, { error: "Send a JSON object." });
   }
   const grants = grantsOf(found);
-  const route = url.pathname.slice("/v1/cloud/writer/".length);
   if (route === "convex") return convex(body, env, found, grants, url.origin);
   const handler = route.startsWith("r2/") && Object.hasOwn(R2_ROUTES, route.slice(3)) ? R2_ROUTES[route.slice(3)] : undefined;
   if (!handler) return json(404, { error: "not found" });
@@ -248,7 +251,7 @@ export async function writerCloud(request: Request, url: URL, env: CloudEnv, fou
   const writes = route === "r2/delete" || route.startsWith("r2/multipart/") || (route === "r2/url" && body.method === "PUT");
   const touched = route === "r2/delete" ? (Array.isArray(body.keys) ? body.keys : []) : route === "r2/list" ? [] : [body.key];
   const reports = touched.some((key) => typeof key === "string" && key.startsWith(REPORTS));
-  const listsReports = route === "r2/list" && typeof body.prefix === "string" && (body.prefix === "writer/" || body.prefix.startsWith(REPORTS.slice(0, -1)));
+  const listsReports = route === "r2/list" && typeof body.prefix === "string" && (body.prefix === SCRIPT_KEYS || body.prefix.startsWith(REPORTS.slice(0, -1)));
   if ((reports || listsReports) && !grants.admin) {
     // A report is put in one request; reading, listing or deleting them is an admin's.
     if (!(route === "r2/url" && body.method === "PUT" && touched.length === 1)) return refuse("read the team's problem reports");
@@ -301,8 +304,8 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2) => Promi
   },
 
   async list(body, r2) {
-    if (!writerPrefix(body.prefix)) throw new BadRequest("prefix must start with writer/.");
-    return listObjects(r2, body.prefix, body.cursor, (key) => key.startsWith("writer/"));
+    if (!scriptPrefix(body.prefix)) throw new BadRequest(`prefix must start with ${SCRIPT_KEYS}.`);
+    return listObjects(r2, body.prefix, body.cursor, (key) => key.startsWith(SCRIPT_KEYS));
   },
 };
 
@@ -315,23 +318,25 @@ function actorOf(found: Caller): Record<string, string> | null {
 }
 
 /**
- * Calls a `writer:` function (or a `reviews:` one, as Writer, or Edit's footage registry) on the store the backend
+ * Calls a `scripts:` function (an older build's `writer:` one under its new name, a `reviews:` one as script mode, or
+ * Edit's footage registry) on the store the backend
  * state names (db/backend.ts): Convex with the service token added to its args, as always; while frozen, writes wait
- * (PAUSED_MESSAGE) and reads still come from Convex; on D1, the function's port (db/ports/writer.ts and the other
+ * (PAUSED_MESSAGE) and reads still come from Convex; on D1, the function's port (db/ports/scripts.ts and the other
  * areas') answers in Convex's own shape, its change log written in the same transaction, and everything after treats
  * it as Convex's answer.
  */
 async function convex(body: Record<string, unknown>, env: CloudEnv, found: Caller, grants: Grants, origin: string): Promise<Response> {
   const kind = body.kind;
   if (typeof kind !== "string" || !CONVEX_KINDS.has(kind)) return json(400, { error: "kind must be query, mutation or action." });
-  if (typeof body.path !== "string" || !Object.hasOwn(WRITER_FUNCTIONS, body.path)) return json(403, { error: "That function isn't one Script mode calls." });
+  body.path = renamedCall(body.path);
+  if (typeof body.path !== "string" || !Object.hasOwn(SCRIPT_FUNCTIONS, body.path)) return json(403, { error: "That function isn't one Script mode calls." });
   if (body.args !== undefined && !isObject(body.args)) return json(400, { error: "args must be an object." });
   if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
-  const needs = WRITER_FUNCTIONS[body.path]!;
+  const needs = SCRIPT_FUNCTIONS[body.path]!;
   const args = { ...((body.args as Record<string, unknown> | undefined) ?? {}) };
   // Footage (putMedia) is for who writes scripts at all, a channel's included (Nov 21); clearing a script's restore is
   // for who writes scripts of any kind, or that script's channel.
-  if (needs === "any" && !grants.admin && body.path === "writer:clearRestore" && !anyWork(grants)) {
+  if (needs === "any" && !grants.admin && body.path === "scripts:clearRestore" && !anyWork(grants)) {
     if (typeof args.scriptId !== "string") return json(400, { error: "args.scriptId must be a string." });
     const known = await scriptSummary(env, args.scriptId);
     if (known === null) return json(502, { error: "Convex: couldn't look the script up." });
@@ -343,16 +348,16 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   if (needs === "script" && !grants.admin) {
     // A commit says what it is; a delete is checked against what the script is in the cloud.
     let summary: unknown = args.summary;
-    if (body.path === "writer:deleteScript") {
-      const row = await convexValue(env, "query", "writer:getScript", { scriptId: args.scriptId });
+    if (body.path === "scripts:deleteScript") {
+      const row = await convexValue(env, "query", "scripts:getScript", { scriptId: args.scriptId });
       if (row === undefined) return json(502, { error: "Convex: couldn't look the script up." });
       summary = row === null ? undefined : isObject(row) ? row.summary : null;
     }
     // A delete of a script the cloud doesn't have has nothing to judge, and deletes nothing: anyone who writes scripts at all.
-    const allowed = summary === undefined && body.path === "writer:deleteScript" ? writesAtAll(grants) : mayDoScriptWork(summary, grants);
+    const allowed = summary === undefined && body.path === "scripts:deleteScript" ? writesAtAll(grants) : mayDoScriptWork(summary, grants);
     if (!allowed) return refuse(summary === undefined ? "write scripts" : "change scripts of that kind");
-    // A commit over a script already in the cloud: only one of the writer's own kind (never another kind's, retitled as theirs).
-    if (body.path === "writer:commitScript") {
+    // A commit over a script already in the cloud: only one of the committer's own kind (never another kind's, retitled as theirs).
+    if (body.path === "scripts:commitScript") {
       if (typeof args.scriptId !== "string") return json(400, { error: "args.scriptId must be a string." });
       const known = await scriptSummary(env, args.scriptId);
       if (known === null) return json(502, { error: "Convex: couldn't look the script up." });
@@ -366,11 +371,11 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     const allowed = needs === "read" ? mayReadScript(known.summary, found) : mayWriteScript(known.summary, grants);
     if (!allowed) return json(403, { error: SCRIPT_UNAVAILABLE });
   }
-  if (body.path === "writer:getScript" && typeof args.scriptId !== "string") return json(400, { error: "args.scriptId must be a string." });
-  // A script's review is always Writer's from here, whatever the caller says.
-  if (body.path.startsWith("reviews:")) args.app = "writer";
+  if (body.path === "scripts:getScript" && typeof args.scriptId !== "string") return json(400, { error: "args.scriptId must be a string." });
+  // A script's review is always under the scripts' app from here, whatever the caller says.
+  if (body.path.startsWith("reviews:")) args.app = SCRIPT_APP;
   // Who started a script comes from the verified sign-in, never from the caller (commitScript keeps it on create only).
-  if (body.path === "writer:commitScript") {
+  if (body.path === "scripts:commitScript") {
     delete args.actor;
     const actor = env.STAMP_CREATOR === "1" ? actorOf(found) : null;
     if (actor !== null) args.actor = actor;
@@ -406,8 +411,8 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
  */
 export async function readable(path: string, value: unknown, _env: CloudEnv, found: Caller): Promise<unknown> {
   if (grantsOf(found).admin) return value;
-  if (path === "writer:listScripts") return Array.isArray(value) ? value.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) : value;
-  if (path === "writer:scriptChanges") {
+  if (path === "scripts:listScripts") return Array.isArray(value) ? value.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) : value;
+  if (path === "scripts:scriptChanges") {
     if (!isObject(value) || !Array.isArray(value.scripts)) return value;
     const seen = (row: unknown) => isObject(row) && mayReadScript(row.summary ?? {}, found);
     // A changed script the caller may no longer see (moved to a channel they weren't given): its id alone, so a list
@@ -416,7 +421,7 @@ export async function readable(path: string, value: unknown, _env: CloudEnv, fou
     const gone = value.full === true ? [] : value.scripts.flatMap((row) => (!seen(row) && isObject(row) && typeof row.scriptId === "string" ? [row.scriptId] : []));
     return { ...value, scripts: value.scripts.filter(seen), ...(gone.length > 0 ? { gone } : {}) };
   }
-  if (path === "writer:getScript") return isObject(value) && !mayReadScript(value.summary ?? {}, found) ? json(403, { error: SCRIPT_UNAVAILABLE }) : value;
+  if (path === "scripts:getScript") return isObject(value) && !mayReadScript(value.summary ?? {}, found) ? json(403, { error: SCRIPT_UNAVAILABLE }) : value;
   return value;
 }
 

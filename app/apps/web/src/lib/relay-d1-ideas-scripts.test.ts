@@ -1,8 +1,7 @@
-// The move off Convex, step 3's ideas, thumbnails and Writer area (D1_REWRITE.md): every function of accounts'
-// convex/ideas.ts, thumbnails.ts, writer.ts and writerSupport.ts has a D1 port, each proved against Convex by the
-// scenarios (scripts/d1/scenarios/ideas.ts, thumbnails.ts, thumbnail-assets.ts, writer.ts, writer-changes.ts,
-// writer-changes-full.ts, writer-support.ts and the review's ideas-writer-edges.ts, writer-support-edges.ts: run here against convex-test when the accounts repo is beside this
-// checkout, as on the porter's machine; on D1 alone, without a crash, everywhere). The relay's ideas and Script
+// The move off Convex, step 3's ideas, thumbnails and scripts area (D1_REWRITE.md): every function of accounts'
+// convex/ideas.ts, thumbnails.ts and its scripts' functions has a D1 port, each proved against Convex by the
+// scenarios in the accounts repo when it is beside this checkout, as on the porter's machine; on D1 alone, without a
+// crash, everywhere). The relay's ideas and Script
 // mode routes answer from them while the backend state is d1 (and only then), each write's change log row in its
 // own transaction; two saves racing from one revision give one save and one conflict, never a lost update.
 
@@ -17,21 +16,21 @@ import { answerOf, missingPorts } from "../../../relay/src/db/ports";
 import { SCHEMA } from "../../../relay/src/db/rows";
 import { IDEA_FUNCTIONS } from "../../../relay/src/ideas";
 import relay, { type Env } from "../../../relay/src/index";
-import { forgetScripts, WRITER_FUNCTIONS } from "../../../relay/src/writer_cloud";
+import { forgetScripts, SCRIPT_FUNCTIONS } from "../../../relay/src/script_cloud";
+import { SCRIPT_KEYS, SCRIPTS_TABLE } from "../../../relay/src/script_names";
 
 /** Every exported function of the area's modules, by name. */
 const AREA = [
   ...["list", "get", "commit", "remove"].map((name) => `ideas:${name}`),
   ...["list", "get", "commit", "remove", "listAssets", "putAsset", "removeAsset"].map((name) => `thumbnails:${name}`),
-  ...["listScripts", "scriptChanges", "getScript", "commitScript", "deleteScript", "setHandoff", "clearRestore"].map((name) => `writer:${name}`),
-  ...["register", "devices", "claimed", "pending", "requestAction", "claim", "finish", "history"].map((name) => `writerSupport:${name}`),
+  ...["listScripts", "scriptChanges", "getScript", "commitScript", "deleteScript", "setHandoff", "clearRestore"].map((name) => `scripts:${name}`),
 ];
 
-describe("the ideas, thumbnails and Writer area on D1", () => {
+describe("the ideas, thumbnails and scripts area on D1", () => {
   it("has a port of every function, and every one the relay forwards here", () => {
     expect(missingPorts(AREA)).toEqual([]);
-    expect(missingPorts([...IDEA_FUNCTIONS.keys(), ...Object.keys(WRITER_FUNCTIONS).filter((path) => path.startsWith("writer:"))])).toEqual([]);
-    expect(missingPorts(forwardedFunctions().filter((path) => /^(ideas|thumbnails|writer|writerSupport):/.test(path)))).toEqual([]);
+    expect(missingPorts([...IDEA_FUNCTIONS.keys(), ...Object.keys(SCRIPT_FUNCTIONS).filter((path) => path.startsWith("scripts:"))])).toEqual([]);
+    expect(missingPorts(forwardedFunctions().filter((path) => /^(ideas|thumbnails|scripts):/.test(path)))).toEqual([]);
   });
 });
 
@@ -39,7 +38,7 @@ describe("the ideas, thumbnails and Writer area on D1", () => {
 
 let IVY = "";
 let BO = "";
-let WRITER = "";
+let SCRIPTER = "";
 let FOIA = "";
 beforeAll(async () => {
   const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
@@ -48,7 +47,7 @@ beforeAll(async () => {
   const sign = (claims: Record<string, unknown>, sub: string) => new SignJWT({ name: sub, ...claims }).setProtectedHeader({ alg: "RS256", kid: "t1" }).setIssuer("https://accounts.spheceo.com").setAudience("edit").setSubject(sub).setIssuedAt().setExpirationTime("1h").sign(privateKey);
   IVY = await sign({ perms: ["use", "ideas.interrogation"], admin: false }, "person-i");
   BO = await sign({ perms: ["use", "ideas.bodycam"], admin: false }, "person-b");
-  WRITER = await sign({ perms: ["use", "scripts.interrogation"], admin: false }, "person-w");
+  SCRIPTER = await sign({ perms: ["use", "scripts.interrogation"], admin: false }, "person-w");
   FOIA = await sign({ perms: ["use", "scripts.foia"], admin: false }, "person-f");
   vi.spyOn(console, "log").mockImplementation(() => {});
 });
@@ -59,7 +58,7 @@ afterAll(() => {
 });
 
 const BASE = {};
-const TABLES = ["ideas", "thumbnails", "thumbnailAssets", "writerScripts", "writerSupportDevices", "writerSupportCommands"];
+const TABLES = ["ideas", "thumbnails", "thumbnailAssets", SCRIPTS_TABLE];
 
 describe("the relay's ideas and Script mode routes on D1", () => {
   let d1: Local;
@@ -78,7 +77,7 @@ describe("the relay's ideas and Script mode routes on D1", () => {
   const post = (env: Env, path: string, token: string, kind: string, fn: string, args: Record<string, unknown> = {}) =>
     relay.fetch(new Request(`https://relay.test${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ kind, path: fn, args }) }), env);
   const idea = (env: Env, token: string, kind: string, fn: string, args: Record<string, unknown> = {}) => post(env, "/v1/ideas/convex", token, kind, fn, args);
-  const script = (env: Env, token: string, kind: string, fn: string, args: Record<string, unknown> = {}) => post(env, "/v1/cloud/writer/convex", token, kind, fn, args);
+  const script = (env: Env, token: string, kind: string, fn: string, args: Record<string, unknown> = {}) => post(env, "/v1/cloud/scripts/convex", token, kind, fn, args);
   const logged = async (table: string) => (await d1.db.prepare('SELECT "op", "row" FROM "_changes" WHERE "tbl" = ? ORDER BY "seq"').bind(table).all<{ op: string; row: string | null }>()).results;
 
   it("on d1, answers ideas and thumbnails from their ports, refusals as Convex's, each write in the change log, never calling Convex", async () => {
@@ -111,24 +110,24 @@ describe("the relay's ideas and Script mode routes on D1", () => {
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
     const env = await withState("d1");
-    const commit = (baseRev: number, name: string) => ({ scriptId: "s1-d1", baseRev, title: "One", bodyKey: `writer/scripts/s1-d1/${name}.json`, bodySize: 10, files: [{ name: "a.mp4", key: "writer/scripts/s1-d1/a.mp4", size: 5 }], summary: { kind: "interrogation" }, holder: "mac-w" });
-    expect(await (await script(env, WRITER, "mutation", "writer:commitScript", commit(0, "one"))).json()).toEqual({ status: "success", value: { rev: 1, stale: [] } });
-    expect(await (await script(env, WRITER, "mutation", "writer:commitScript", commit(1, "two"))).json()).toEqual({ status: "success", value: { rev: 2, stale: ["writer/scripts/s1-d1/one.json"] } });
-    expect(await (await script(env, WRITER, "mutation", "writer:commitScript", commit(1, "three"))).json()).toMatchObject({ status: "error", errorData: { code: "conflict", rev: 2 } });
-    const changes = (await (await script(env, WRITER, "query", "writer:scriptChanges", { since: Date.now() - 1000 })).json()) as { value: { full: boolean; scripts: { scriptId: string }[] } };
+    const commit = (baseRev: number, name: string) => ({ scriptId: "s1-d1", baseRev, title: "One", bodyKey: `${SCRIPT_KEYS}scripts/s1-d1/${name}.json`, bodySize: 10, files: [{ name: "a.mp4", key: `${SCRIPT_KEYS}scripts/s1-d1/a.mp4`, size: 5 }], summary: { kind: "interrogation" }, holder: "mac-w" });
+    expect(await (await script(env, SCRIPTER, "mutation", "scripts:commitScript", commit(0, "one"))).json()).toEqual({ status: "success", value: { rev: 1, stale: [] } });
+    expect(await (await script(env, SCRIPTER, "mutation", "scripts:commitScript", commit(1, "two"))).json()).toEqual({ status: "success", value: { rev: 2, stale: [`${SCRIPT_KEYS}scripts/s1-d1/one.json`] } });
+    expect(await (await script(env, SCRIPTER, "mutation", "scripts:commitScript", commit(1, "three"))).json()).toMatchObject({ status: "error", errorData: { code: "conflict", rev: 2 } });
+    const changes = (await (await script(env, SCRIPTER, "query", "scripts:scriptChanges", { since: Date.now() - 1000 })).json()) as { value: { full: boolean; scripts: { scriptId: string }[] } };
     expect(changes.value.full).toBe(false);
     expect(changes.value.scripts.map((one) => one.scriptId)).toEqual(["s1-d1"]);
     // Edit's handoff read through the generic route, on D1 too.
-    const listed = (await (await post(env, "/v1/cloud/convex", WRITER, "query", "writer:listScripts")).json()) as { value: { scriptId: string; rev: number }[] };
+    const listed = (await (await post(env, "/v1/cloud/convex", SCRIPTER, "query", "scripts:listScripts")).json()) as { value: { scriptId: string; rev: number }[] };
     expect(listed.value).toEqual([expect.objectContaining({ scriptId: "s1-d1", rev: 2 })]);
     // Another kind's writer: the relay reads the script's summary from D1 and refuses, before and through the port.
-    expect((await script(env, FOIA, "query", "writer:getScript", { scriptId: "s1-d1" })).status).toBe(403);
-    expect((await script(env, FOIA, "mutation", "writer:commitScript", { ...commit(2, "four"), summary: { kind: "foia" } })).status).toBe(403);
-    expect((await script(env, FOIA, "mutation", "writer:deleteScript", { scriptId: "s1-d1", holder: "mac-f" })).status).toBe(403);
-    expect(await (await script(env, WRITER, "mutation", "writer:deleteScript", { scriptId: "s1-d1", holder: "mac-w" })).json()).toEqual({ status: "success", value: { deleted: true, keys: ["writer/scripts/s1-d1/two.json", "writer/scripts/s1-d1/a.mp4"] } });
-    expect(await (await script(env, WRITER, "query", "writer:getScript", { scriptId: "s1-d1" })).json()).toMatchObject({ status: "success", value: { scriptId: "s1-d1", rev: 3, files: [], deletedAt: expect.any(Number) } });
+    expect((await script(env, FOIA, "query", "scripts:getScript", { scriptId: "s1-d1" })).status).toBe(403);
+    expect((await script(env, FOIA, "mutation", "scripts:commitScript", { ...commit(2, "four"), summary: { kind: "foia" } })).status).toBe(403);
+    expect((await script(env, FOIA, "mutation", "scripts:deleteScript", { scriptId: "s1-d1", holder: "mac-f" })).status).toBe(403);
+    expect(await (await script(env, SCRIPTER, "mutation", "scripts:deleteScript", { scriptId: "s1-d1", holder: "mac-w" })).json()).toEqual({ status: "success", value: { deleted: true, keys: [`${SCRIPT_KEYS}scripts/s1-d1/two.json`, `${SCRIPT_KEYS}scripts/s1-d1/a.mp4`] } });
+    expect(await (await script(env, SCRIPTER, "query", "scripts:getScript", { scriptId: "s1-d1" })).json()).toMatchObject({ status: "success", value: { scriptId: "s1-d1", rev: 3, files: [], deletedAt: expect.any(Number) } });
     expect(upstream).not.toHaveBeenCalled();
-    expect((await logged("writerScripts")).map((one) => one.op)).toEqual(["insert", "update", "update"]);
+    expect((await logged(SCRIPTS_TABLE)).map((one) => one.op)).toEqual(["insert", "update", "update"]);
   });
 
   // Dec 6 (B5): the handoff's list was the whole list every minute; now what changed, through Edit's own route.
@@ -137,12 +136,12 @@ describe("the relay's ideas and Script mode routes on D1", () => {
     vi.stubGlobal("fetch", upstream);
     const env = await withState("d1");
     const since = Date.now() - 1000;
-    const made = { scriptId: "s2-handoff", baseRev: 0, title: "Two", bodyKey: "writer/scripts/s2-handoff/one.json", bodySize: 10, files: [], summary: { kind: "interrogation" }, holder: "mac-w" };
-    expect(await (await script(env, WRITER, "mutation", "writer:commitScript", made)).json()).toEqual({ status: "success", value: { rev: 1, stale: [] } });
+    const made = { scriptId: "s2-handoff", baseRev: 0, title: "Two", bodyKey: `${SCRIPT_KEYS}scripts/s2-handoff/one.json`, bodySize: 10, files: [], summary: { kind: "interrogation" }, holder: "mac-w" };
+    expect(await (await script(env, SCRIPTER, "mutation", "scripts:commitScript", made)).json()).toEqual({ status: "success", value: { rev: 1, stale: [] } });
     type Changes = { status: string; value: { full: boolean; scripts: { scriptId: string }[]; gone?: string[] } };
-    const changes = async (token: string, args: Record<string, unknown>) => (await (await post(env, "/v1/cloud/convex", token, "query", "writer:scriptChanges", args)).json()) as Changes;
+    const changes = async (token: string, args: Record<string, unknown>) => (await (await post(env, "/v1/cloud/convex", token, "query", "scripts:scriptChanges", args)).json()) as Changes;
     // Who may read it: the change, and nothing gone.
-    const theirs = await changes(WRITER, { since });
+    const theirs = await changes(SCRIPTER, { since });
     expect(theirs.value.full).toBe(false);
     expect(theirs.value.scripts.map((one) => one.scriptId)).toContain("s2-handoff");
     expect(theirs.value.gone).toBeUndefined();
@@ -167,8 +166,8 @@ describe("the relay's ideas and Script mode routes on D1", () => {
     for (const answer of [
       await idea(env, IVY, "query", "ideas:list"),
       await idea(env, IVY, "mutation", "thumbnails:putAsset", { assetId: "a1-down", body: {} }),
-      await script(env, WRITER, "query", "writer:listScripts"),
-      await post(env, "/v1/cloud/convex", WRITER, "query", "writer:listScripts"),
+      await script(env, SCRIPTER, "query", "scripts:listScripts"),
+      await post(env, "/v1/cloud/convex", SCRIPTER, "query", "scripts:listScripts"),
     ]) {
       expect(answer.status).toBe(502);
       expect(await answer.json()).toEqual({ error: "D1: D1 is unreachable" });
@@ -191,13 +190,5 @@ describe("the relay's ideas and Script mode routes on D1", () => {
     expect(rows[0].rev).toBe(2);
     // Two changes logged: what landed, nothing that lost.
     expect((await d1.db.prepare('SELECT count(*) AS n FROM "_changes" WHERE "tbl" = \'ideas\' AND json_extract("row", \'$.ideaId\') = \'i-race\'').first<{ n: number }>())?.n).toBe(2);
-    // A command asked for twice at once is made once; claimed twice at once, claimed once.
-    const operator = { sub: "op", admin: true };
-    const owner = { sub: "owner", admin: false };
-    expect((await answerOf("writerSupport:register", "mutation", ctx, { actor: owner, deviceId: "mac-r", label: "Mac", build: "1" })).status).toBe("success");
-    const asked = await Promise.all([1, 2].map(() => answerOf("writerSupport:requestAction", "mutation", ctx, { actor: operator, deviceId: "mac-r", commandId: "cmd-r", kind: "diagnostics" })));
-    expect(asked.map((one) => one.status).sort()).toEqual(["error", "success"]);
-    const claims = await Promise.all([1, 2].map(() => answerOf("writerSupport:claim", "mutation", ctx, { actor: owner, deviceId: "mac-r", commandId: "cmd-r" })));
-    expect(claims.map((one) => one.value).sort()).toEqual([false, true]);
   });
 });

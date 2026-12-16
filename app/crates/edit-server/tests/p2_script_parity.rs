@@ -27,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use common::{Client, Home, HOST};
+use edit_server::cloud::SCRIPT_KEYS;
 use serde_json::{json, Value};
 
 /// What a test waits for at most.
@@ -52,7 +53,7 @@ struct World {
     asked: Vec<String>,
     /// Script mode's R2.
     objects: HashMap<String, Vec<u8>>,
-    /// Each `reviews:`/`writer:` call: its path and args.
+    /// Each `reviews:`/`scripts:` call: its path and args.
     calls: Vec<(String, Value)>,
     /// Notes on Repack's review, as `reviews:changes` sends them.
     notes: Vec<Value>,
@@ -213,8 +214,8 @@ fn success(value: Value) -> Response {
     Json(json!({ "status": "success", "value": value })).into_response()
 }
 
-/// Script mode's Convex: Repack's `reviews:*` (one review per test), and nothing synced (`writer:*`).
-async fn writer_convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
+/// Script mode's Convex: Repack's `reviews:*` (one review per test), and nothing synced (`scripts:*`).
+async fn scripts_convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
     let mut world = world.lock().unwrap();
     let path = body["path"].as_str().unwrap_or_default().to_owned();
     let args = body["args"].clone();
@@ -305,8 +306,8 @@ async fn mock() -> (String, Shared) {
     let router = Router::new()
         .route("/v1/google/{*rest}", any(google))
         .route("/v1/trello/card", get(trello_card))
-        .route("/v1/cloud/writer/r2/{*route}", post(r2))
-        .route("/v1/cloud/writer/convex", post(writer_convex))
+        .route("/v1/cloud/scripts/r2/{*route}", post(r2))
+        .route("/v1/cloud/scripts/convex", post(scripts_convex))
         .route("/r2/{*key}", put(object_put).get(object_get))
         .with_state(Arc::clone(&world));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -361,7 +362,7 @@ async fn until(what: &str, mut check: impl FnMut() -> bool) {
 }
 
 fn data_of(client: &Client) -> PathBuf {
-    client.app.store.home().join("writer")
+    client.app.store.home().join("script")
 }
 
 fn script_dir(client: &Client, id: &str) -> PathBuf {
@@ -446,7 +447,7 @@ async fn from_drive(client: &Client, file: &str, extra: Value) -> Value {
     for (key, value) in extra.as_object().cloned().unwrap_or_default() {
         body[key] = value;
     }
-    let made = client.post("/api/writer/scripts/drive", body).await;
+    let made = client.post("/api/script/scripts/drive", body).await;
     assert_eq!(made.status, StatusCode::OK, "{}", made.text());
     made.json()
 }
@@ -545,10 +546,10 @@ async fn a_fourth_import_waits_its_turn_and_starts_when_a_slot_frees() {
     })
     .await;
     assert!(!asked(&world, "1FileDddddddddddd4"));
-    assert_eq!(client.app.writer.imports.running_count(), 3);
+    assert_eq!(client.app.script.imports.running_count(), 3);
 
     // The page and Home follow them honestly: running ones, then those in line with their place.
-    let progress = client.get("/api/writer/progress").await.json();
+    let progress = client.get("/api/script/progress").await.json();
     let progress = progress.as_array().unwrap();
     assert_eq!(progress.len(), 5, "{progress:?}");
     let waiting: Vec<&Value> = progress
@@ -570,7 +571,7 @@ async fn a_fourth_import_waits_its_turn_and_starts_when_a_slot_frees() {
         .as_str()
         .unwrap()
         .contains("2nd in line"));
-    let rows = client.get("/api/writer/scripts").await.json();
+    let rows = client.get("/api/script/scripts").await.json();
     let row = rows
         .as_array()
         .unwrap()
@@ -592,17 +593,17 @@ async fn a_fourth_import_waits_its_turn_and_starts_when_a_slot_frees() {
     let_go(&world, "1FileAaaaaaaaaaa1");
     until("the fourth starts", || asked(&world, "1FileDddddddddddd4")).await;
     assert!(!asked(&world, "1FileEeeeeeeeeeee5"));
-    assert_eq!(client.app.writer.imports.running_count(), 3);
-    assert!(client.app.writer.imports.queued(&fifth_id));
+    assert_eq!(client.app.script.imports.running_count(), 3);
+    assert!(client.app.script.imports.queued(&fifth_id));
 
     // One is stopped: the next in line starts too.
     let second_id = second["id"].as_str().unwrap();
     let stopped = client
-        .post(&format!("/api/writer/scripts/{second_id}/stop"), json!({}))
+        .post(&format!("/api/script/scripts/{second_id}/stop"), json!({}))
         .await;
     assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.text());
     until("the fifth starts", || asked(&world, "1FileEeeeeeeeeeee5")).await;
-    assert!(!client.app.writer.imports.queued(&fifth_id));
+    assert!(!client.app.script.imports.queued(&fifth_id));
     for file in [
         "1FileBbbbbbbbbbb2",
         "1FileCcccccccccc3",
@@ -612,7 +613,7 @@ async fn a_fourth_import_waits_its_turn_and_starts_when_a_slot_frees() {
         let_go(&world, file);
     }
     until("every import has ended", || {
-        client.app.writer.imports.running_count() == 0
+        client.app.script.imports.running_count() == 0
     })
     .await;
 }
@@ -652,14 +653,14 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
 
     // Stopped from the script, while in line: off the line, marked stopped, no build, its row crossed off.
     let stopped = client
-        .post(&format!("/api/writer/scripts/{queued_id}/stop"), json!({}))
+        .post(&format!("/api/script/scripts/{queued_id}/stop"), json!({}))
         .await;
     assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.text());
     assert_eq!(
         stopped.json(),
         json!({ "stopped": true, "import": true, "claude": false })
     );
-    assert!(!client.app.writer.importing(&queued_id));
+    assert!(!client.app.script.importing(&queued_id));
     let kept = on_disk(&client, &queued_id);
     assert_eq!(kept["status"], "error", "{kept}");
     assert_eq!(kept["error"], "Stopped.");
@@ -668,7 +669,7 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
     assert!(job_row(&client, &format!("script:{queued_id}"))
         .await
         .is_none());
-    let progress = client.get("/api/writer/progress").await.json();
+    let progress = client.get("/api/script/progress").await.json();
     assert!(!progress
         .as_array()
         .unwrap()
@@ -676,7 +677,7 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
         .any(|one| one["id"] == queued_id.as_str()));
     // Still there: stopping isn't deleting.
     let read = client
-        .get(&format!("/api/writer/scripts/{queued_id}"))
+        .get(&format!("/api/script/scripts/{queued_id}"))
         .await;
     assert_eq!(read.status, StatusCode::OK);
     assert_eq!(read.json()["status"], "error");
@@ -704,7 +705,7 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
         "{cancelled}"
     );
     until("its slot is let go", || {
-        !client.app.writer.imports.running(&running_id)
+        !client.app.script.imports.running(&running_id)
     })
     .await;
     let kept = on_disk(&client, &running_id);
@@ -719,7 +720,7 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     let kept = on_disk(&client, &running_id);
     assert_eq!(kept["status"], "error");
-    assert!(!client.app.writer.jobs.running(&running_id));
+    assert!(!client.app.script.jobs.running(&running_id));
     // Cancelled again: it says it ended.
     let again = client
         .post(
@@ -742,7 +743,7 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
         let_go(&world, file);
     }
     until("every import has ended", || {
-        client.app.writer.imports.running_count() == 0
+        client.app.script.imports.running_count() == 0
     })
     .await;
     // An import a restart cut off before it had a row (an older build's): carried on, unlike the stopped ones.
@@ -760,22 +761,22 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
     drop(client);
     let restarted = open(&home, &base);
     let data = data_of(&restarted);
-    edit_server::writer::imports::adopt_cut(&restarted.app, &data);
+    edit_server::script::imports::adopt_cut(&restarted.app, &data);
     restarted
         .app
         .jobs
-        .resume(edit_server::writer::imports::resumers(&restarted.app))
+        .resume(edit_server::script::imports::resumers(&restarted.app))
         .await;
     until("the cut import carries on", || {
         asked(&world, "1CutAaaaaaaaaaaa1")
     })
     .await;
     for id in [&running_id, &queued_id] {
-        assert!(!restarted.app.writer.importing(id), "{id} came back");
+        assert!(!restarted.app.script.importing(id), "{id} came back");
         let kept = on_disk(&restarted, id);
         assert_eq!(kept["status"], "error", "{kept}");
         assert_eq!(kept["error"], "Stopped.");
-        assert!(edit_server::writer::imports::carry_on(&restarted.app, id).is_err());
+        assert!(edit_server::script::imports::carry_on(&restarted.app, id).is_err());
     }
     // Those that only failed keep their own rows, tried again when due; not stopped.
     for id in [&other_id, &third_id] {
@@ -786,7 +787,7 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
     world.lock().unwrap().asked.clear();
     let retried = restarted
         .post(
-            &format!("/api/writer/scripts/{queued_id}/resume"),
+            &format!("/api/script/scripts/{queued_id}/resume"),
             json!({ "kind": "retry" }),
         )
         .await;
@@ -799,20 +800,20 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
     .await;
     let busy = restarted
         .post(
-            &format!("/api/writer/scripts/{queued_id}/resume"),
+            &format!("/api/script/scripts/{queued_id}/resume"),
             json!({ "kind": "retry" }),
         )
         .await;
     assert_eq!(busy.status, StatusCode::BAD_REQUEST);
     assert_eq!(error_of(&busy), "This import is already running.");
     let stop = restarted
-        .post(&format!("/api/writer/scripts/{queued_id}/stop"), json!({}))
+        .post(&format!("/api/script/scripts/{queued_id}/stop"), json!({}))
         .await;
     assert_eq!(stop.json()["import"], true);
     let_go(&world, "1StopDddddddddddd4");
     let_go(&world, "1CutAaaaaaaaaaaa1");
     until("every import has ended", || {
-        restarted.app.writer.imports.running_count() == 0
+        restarted.app.script.imports.running_count() == 0
     })
     .await;
 }
@@ -845,10 +846,10 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
             }),
         );
     }
-    // `edit script new <card> <link>`: the card's lines and the link pasted beside it (cli_writer_start.ts).
+    // `edit script new <card> <link>`: the card's lines and the link pasted beside it (cli_script_start.ts).
     let made = client
         .post(
-            "/api/writer/scripts/compilation",
+            "/api/script/scripts/compilation",
             json!({
                 "title": "Two cases",
                 "urls": [
@@ -897,7 +898,7 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
     let videos = read_json(&script_dir(&client, &id).join("compilation/videos.json"));
     assert_eq!(videos["videos"].as_array().unwrap().len(), 2, "{videos}");
     let stopped = client
-        .post(&format!("/api/writer/scripts/{id}/stop"), json!({}))
+        .post(&format!("/api/script/scripts/{id}/stop"), json!({}))
         .await;
     assert_eq!(stopped.status, StatusCode::OK);
 
@@ -917,7 +918,7 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
     // Checking the lines checks each source once.
     let checked = client
         .post(
-            "/api/writer/videos/check",
+            "/api/script/videos/check",
             json!({ "lines": [format!("https://drive.google.com/drive/folders/{folder}?usp=sharing"), format!("https://drive.google.com/drive/folders/{folder}/")] }),
         )
         .await;
@@ -931,7 +932,7 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
     // A YouTube video yt-dlp can't read here says why, never stopping the others.
     let youtube = client
         .post(
-            "/api/writer/videos/check",
+            "/api/script/videos/check",
             json!({ "lines": ["https://youtu.be/dQw4w9WgXcQ"] }),
         )
         .await;
@@ -943,7 +944,7 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
     assert_eq!(youtube[0]["title"], "");
     let bad = client
         .post(
-            "/api/writer/videos/check",
+            "/api/script/videos/check",
             json!({ "lines": ["https://example.com/v"] }),
         )
         .await;
@@ -953,11 +954,11 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
         "Unsupported compilation source: https://example.com/v"
     );
     // A compilation needs two cases.
-    let one = client.post("/api/writer/scripts/compilation", json!({ "title": "One", "urls": ["https://youtu.be/dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ"] })).await;
+    let one = client.post("/api/script/scripts/compilation", json!({ "title": "One", "urls": ["https://youtu.be/dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ"] })).await;
     assert_eq!(one.status, StatusCode::BAD_REQUEST);
     assert!(error_of(&one).starts_with("A compilation takes at least two cases"));
     let untitled = client
-        .post("/api/writer/scripts/compilation", json!({ "urls": [] }))
+        .post("/api/script/scripts/compilation", json!({ "urls": [] }))
         .await;
     assert_eq!(
         error_of(&untitled),
@@ -1002,8 +1003,8 @@ async fn a_drive_import_runs_through_to_ready_with_its_recordings_joined() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    edit_server::writer::speech::use_helper(Some(helper));
-    let made = client.post("/api/writer/scripts/drive", json!({ "url": "https://drive.google.com/drive/folders/1JoinFolderAbCdEf?usp=sharing" })).await;
+    edit_server::script::speech::use_helper(Some(helper));
+    let made = client.post("/api/script/scripts/drive", json!({ "url": "https://drive.google.com/drive/folders/1JoinFolderAbCdEf?usp=sharing" })).await;
     assert_eq!(made.status, StatusCode::OK, "{}", made.text());
     let made = made.json();
     assert_eq!(made["sourceKind"], "drive");
@@ -1015,7 +1016,7 @@ async fn a_drive_import_runs_through_to_ready_with_its_recordings_joined() {
         last["status"] == "ready" || last["status"] == "error"
     })
     .await;
-    edit_server::writer::speech::use_helper(None);
+    edit_server::script::speech::use_helper(None);
     assert_eq!(last["status"], "ready", "{last}");
     assert_eq!(last["title"], "Bodycam folder");
     let parts = last["parts"].as_array().unwrap();
@@ -1040,18 +1041,18 @@ async fn a_drive_import_runs_through_to_ready_with_its_recordings_joined() {
     // A ready import has nothing to resume.
     let resumed = client
         .post(
-            &format!("/api/writer/scripts/{id}/resume"),
+            &format!("/api/script/scripts/{id}/resume"),
             json!({ "kind": "retry" }),
         )
         .await;
     assert_eq!(error_of(&resumed), "This import isn't waiting on anything.");
 
     // The window's player: the preview's file and what's in it; an address of another script, or none, left out.
-    let srcs = json!({ "srcs": [format!("/api/writer/scripts/{id}/proxy"), "/api/writer/scripts/00000000-0000-4000-8000-000000000000/proxy", "/elsewhere", 7] });
-    let sources = client.post("/api/writer/window-sources", srcs).await;
+    let srcs = json!({ "srcs": [format!("/api/script/scripts/{id}/proxy"), "/api/script/scripts/00000000-0000-4000-8000-000000000000/proxy", "/elsewhere", 7] });
+    let sources = client.post("/api/script/window-sources", srcs).await;
     assert_eq!(sources.status, StatusCode::OK, "{}", sources.text());
     let sources = sources.json();
-    let proxy = &sources["sources"][format!("/api/writer/scripts/{id}/proxy")];
+    let proxy = &sources["sources"][format!("/api/script/scripts/{id}/proxy")];
     assert_eq!(proxy["width"], 854, "{sources}");
     assert_eq!(proxy["height"], 480);
     assert_eq!(proxy["sound"], true);
@@ -1064,7 +1065,7 @@ async fn a_drive_import_runs_through_to_ready_with_its_recordings_joined() {
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "/api/writer/scripts/{id}/upload?name=clip.mp4&size={}",
+            "/api/script/scripts/{id}/upload?name=clip.mp4&size={}",
             video.len()
         ))
         .header(header::HOST, HOST)
@@ -1084,7 +1085,7 @@ async fn a_drive_import_runs_through_to_ready_with_its_recordings_joined() {
         .is_file());
     let request = Request::builder()
         .method(Method::POST)
-        .uri(format!("/api/writer/scripts/{id}/upload?name=notes.txt"))
+        .uri(format!("/api/script/scripts/{id}/upload?name=notes.txt"))
         .header(header::HOST, HOST)
         .header("x-edit-token", &client.token)
         .body(Body::from("just words"))
@@ -1098,7 +1099,7 @@ async fn a_drive_import_runs_through_to_ready_with_its_recordings_joined() {
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "/api/writer/scripts/{id}/upload?name=clip.mp4&size=lots"
+            "/api/script/scripts/{id}/upload?name=clip.mp4&size=lots"
         ))
         .header(header::HOST, HOST)
         .header("x-edit-token", &client.token)
@@ -1121,7 +1122,7 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
     // Research: none yet; one kept is shown with the case folder's documents first.
     assert_eq!(
         client
-            .get(&format!("/api/writer/scripts/{id}/research"))
+            .get(&format!("/api/script/scripts/{id}/research"))
             .await
             .json(),
         Value::Null
@@ -1129,7 +1130,7 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
     std::fs::write(dir.join("research.json"), json!({"articles": [{"title": "Brief", "outlet": "The producer's brief", "url": null, "summary": "s", "facts": []}], "queries": ["q"], "at": 5}).to_string()).unwrap();
     std::fs::write(dir.join("documents.json"), json!({"read": [{"title": "Report", "incidentReport": true, "url": "u", "summary": "r", "facts": ["f"]}]}).to_string()).unwrap();
     let shown = client
-        .get(&format!("/api/writer/scripts/{id}/research"))
+        .get(&format!("/api/script/scripts/{id}/research"))
         .await
         .json();
     assert_eq!(
@@ -1139,7 +1140,7 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
     assert_eq!(shown["articles"][1]["outlet"], "The producer's brief");
     // Looked for again: Claude can't be asked here, so it says why, and the producer's brief stays first.
     let again = client
-        .post(&format!("/api/writer/scripts/{id}/research"), json!({}))
+        .post(&format!("/api/script/scripts/{id}/research"), json!({}))
         .await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.text());
     let again = again.json();
@@ -1148,7 +1149,7 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
     let empty = "6b2f3a4b-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
     put_script(&client, empty, json!({ "words": [] }));
     let refused = client
-        .post(&format!("/api/writer/scripts/{empty}/research"), json!({}))
+        .post(&format!("/api/script/scripts/{empty}/research"), json!({}))
         .await;
     assert_eq!(
         error_of(&refused),
@@ -1156,20 +1157,20 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
     );
 
     // The audit: its pages and what the team would flag.
-    let audit = client.get(&format!("/api/writer/scripts/{id}/audit")).await;
+    let audit = client.get(&format!("/api/script/scripts/{id}/audit")).await;
     assert_eq!(audit.status, StatusCode::OK, "{}", audit.text());
     let audit = audit.json();
     assert_eq!(audit["measures"], Value::Null);
     assert_eq!(audit["pages"], 1);
     assert!(audit["flags"].is_array());
     let missing = client
-        .get("/api/writer/scripts/00000000-0000-4000-8000-000000000000/audit")
+        .get("/api/script/scripts/00000000-0000-4000-8000-000000000000/audit")
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 
     // Reused cases: none to bring in.
     let reuses = client
-        .post(&format!("/api/writer/scripts/{id}/reuses"), json!({}))
+        .post(&format!("/api/script/scripts/{id}/reuses"), json!({}))
         .await;
     assert_eq!(reuses.status, StatusCode::BAD_REQUEST);
     assert_eq!(error_of(&reuses), "Every reused case is already imported.");
@@ -1188,7 +1189,7 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
         }));
     let started = client
         .post(
-            &format!("/api/writer/scripts/{id}/speakers/retry"),
+            &format!("/api/script/scripts/{id}/speakers/retry"),
             json!({}),
         )
         .await;
@@ -1204,20 +1205,20 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
         .as_str()
         .unwrap()
         .contains("Jane Doe"));
-    until("the job ends", || !client.app.writer.jobs.running(id)).await;
+    until("the job ends", || !client.app.script.jobs.running(id)).await;
 
     // Completing the transcription needs the footage: it says so when there's none here or in the cloud.
     let started = client
         .post(
-            &format!("/api/writer/scripts/{id}/complete-transcription"),
+            &format!("/api/script/scripts/{id}/complete-transcription"),
             json!({}),
         )
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
     assert_eq!(started.json()["stage"], "Completing transcription");
-    until("the job ends", || !client.app.writer.jobs.running(id)).await;
+    until("the job ends", || !client.app.script.jobs.running(id)).await;
     let status = client
-        .get(&format!("/api/writer/scripts/{id}/build"))
+        .get(&format!("/api/script/scripts/{id}/build"))
         .await
         .json();
     assert!(
@@ -1244,7 +1245,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         }),
     );
     // Its preview already in the cloud, as this computer last synced it: the review page plays it from there.
-    let proxy_key = format!("writer/scripts/{id}/proxy.mp4");
+    let proxy_key = format!("{SCRIPT_KEYS}scripts/{id}/proxy.mp4");
     world
         .lock()
         .unwrap()
@@ -1258,7 +1259,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     // Nothing to review yet.
     let none = client
         .post(
-            &format!("/api/writer/scripts/{id}/review/notes"),
+            &format!("/api/script/scripts/{id}/review/notes"),
             json!({ "text": "Hi" }),
         )
         .await;
@@ -1268,14 +1269,14 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     );
     assert_eq!(
         client
-            .post(&format!("/api/writer/scripts/{id}/share/cancel"), json!({}))
+            .post(&format!("/api/script/scripts/{id}/share/cancel"), json!({}))
             .await
             .json(),
         json!({ "cancelled": false })
     );
 
     let shared = client
-        .post(&format!("/api/writer/scripts/{id}/share"), json!({}))
+        .post(&format!("/api/script/scripts/{id}/share"), json!({}))
         .await;
     assert_eq!(shared.status, StatusCode::OK, "{}", shared.text());
     until("the share lands", || {
@@ -1283,7 +1284,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     })
     .await;
     let detail = client
-        .get(&format!("/api/writer/scripts/{id}"))
+        .get(&format!("/api/script/scripts/{id}"))
         .await
         .json();
     assert_eq!(detail["review"]["version"], 1, "{detail}");
@@ -1302,7 +1303,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         assert_eq!(publish["kind"], "script");
         assert_eq!(
             publish["key"],
-            format!("writer/reviews/{id}/v1/script.json")
+            format!("{SCRIPT_KEYS}reviews/{id}/v1/script.json")
         );
         assert_eq!(publish["meta"]["format"], "footage");
         assert_eq!(publish["meta"]["preview"]["sizeBytes"], 64);
@@ -1310,19 +1311,19 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         assert_eq!(publish["meta"]["outline"][1]["title"], "Ending");
         assert!(world
             .objects
-            .contains_key(&format!("writer/reviews/{id}/v1/script.json")));
+            .contains_key(&format!("{SCRIPT_KEYS}reviews/{id}/v1/script.json")));
     }
 
     // A note on the shared words, a reply, a check, a delete: each Repack's, read back.
     let noted = client
         .post(
-            &format!("/api/writer/scripts/{id}/review/notes"),
+            &format!("/api/script/scripts/{id}/review/notes"),
             json!({ "text": "Name the station.", "details": { "anchor": { "kind": "text", "blockId": "c1", "start": 2, "end": 7, "quote": "March" }, "intent": "fact" } }),
         )
         .await;
     assert_eq!(noted.status, StatusCode::OK, "{}", noted.text());
     let review = client
-        .get(&format!("/api/writer/scripts/{id}/review"))
+        .get(&format!("/api/script/scripts/{id}/review"))
         .await;
     assert_eq!(review.status, StatusCode::OK, "{}", review.text());
     let review = review.json();
@@ -1336,7 +1337,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     assert_eq!(review["approved"], Value::Null);
     let off = client
         .post(
-            &format!("/api/writer/scripts/{id}/review/notes"),
+            &format!("/api/script/scripts/{id}/review/notes"),
             json!({ "text": "x", "details": { "anchor": { "kind": "text", "blockId": "c1", "start": 0, "end": 5, "quote": "Never" } } }),
         )
         .await;
@@ -1347,46 +1348,46 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     );
     let replied = client
         .post(
-            &format!("/api/writer/scripts/{id}/review/notes/note1/replies"),
+            &format!("/api/script/scripts/{id}/review/notes/note1/replies"),
             json!({ "text": "Done." }),
         )
         .await;
     assert_eq!(replied.json(), json!({ "ok": true }));
     let empty = client
         .post(
-            &format!("/api/writer/scripts/{id}/review/notes/note1/replies"),
+            &format!("/api/script/scripts/{id}/review/notes/note1/replies"),
             json!({ "text": " " }),
         )
         .await;
     assert_eq!(error_of(&empty), "Write the reply first.");
     let checked = client
         .post(
-            &format!("/api/writer/scripts/{id}/review/notes/note1/check"),
+            &format!("/api/script/scripts/{id}/review/notes/note1/check"),
             json!({ "verdict": "confirmed" }),
         )
         .await;
     assert_eq!(checked.json(), json!({ "ok": true }));
     let wrong = client
         .post(
-            &format!("/api/writer/scripts/{id}/review/notes/note1/check"),
+            &format!("/api/script/scripts/{id}/review/notes/note1/check"),
             json!({ "verdict": "maybe" }),
         )
         .await;
     assert_eq!(error_of(&wrong), "A fix is confirmed or sent back.");
-    let notes = edit_server::writer::reviews::notes_of(&data_of(&client), id);
+    let notes = edit_server::script::reviews::notes_of(&data_of(&client), id);
     assert_eq!(notes.len(), 2);
     assert_eq!(notes[0]["status"], "done");
     assert_eq!(notes[1]["parentId"], "note1");
     let deleted = client
-        .delete(&format!("/api/writer/scripts/{id}/review/notes/note1"))
+        .delete(&format!("/api/script/scripts/{id}/review/notes/note1"))
         .await;
     assert_eq!(deleted.json(), json!({ "ok": true }));
-    assert!(edit_server::writer::reviews::notes_of(&data_of(&client), id).is_empty());
+    assert!(edit_server::script::reviews::notes_of(&data_of(&client), id).is_empty());
 
     // Approved, then taken back.
     let approved = client
         .put(
-            &format!("/api/writer/scripts/{id}/review/approval"),
+            &format!("/api/script/scripts/{id}/review/approval"),
             json!({ "approve": true }),
         )
         .await;
@@ -1394,7 +1395,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     assert_eq!(approved.json()["approved"]["version"], 1);
     let unapproved = client
         .put(
-            &format!("/api/writer/scripts/{id}/review/approval"),
+            &format!("/api/script/scripts/{id}/review/approval"),
             json!({ "approve": false }),
         )
         .await;
@@ -1402,7 +1403,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
 
     // Shared again (v2), then made v1 on the same link.
     let again = client
-        .post(&format!("/api/writer/scripts/{id}/share"), json!({}))
+        .post(&format!("/api/script/scripts/{id}/share"), json!({}))
         .await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.text());
     until("v2 lands", || {
@@ -1411,7 +1412,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     .await;
     let compressed = client
         .post(
-            &format!("/api/writer/scripts/{id}/review/compress"),
+            &format!("/api/script/scripts/{id}/review/compress"),
             json!({}),
         )
         .await;
@@ -1420,18 +1421,18 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
 
     // The link deleted for good: the script keeps its words.
     let removed = client
-        .delete(&format!("/api/writer/scripts/{id}/review"))
+        .delete(&format!("/api/script/scripts/{id}/review"))
         .await;
     assert_eq!(removed.status, StatusCode::OK, "{}", removed.text());
     assert!(removed.json().get("review").is_none());
     assert!(on_disk(&client, id).get("review").is_none());
     let gone = client
-        .delete(&format!("/api/writer/scripts/{id}/review"))
+        .delete(&format!("/api/script/scripts/{id}/review"))
         .await;
     assert_eq!(error_of(&gone), "This script has no review link to delete.");
     let compress = client
         .post(
-            &format!("/api/writer/scripts/{id}/review/compress"),
+            &format!("/api/script/scripts/{id}/review/compress"),
             json!({}),
         )
         .await;
@@ -1444,7 +1445,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     let importing = "8d4e5f60-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
     put_script(&client, importing, json!({ "status": "processing" }));
     let refused = client
-        .post(&format!("/api/writer/scripts/{importing}/share"), json!({}))
+        .post(&format!("/api/script/scripts/{importing}/share"), json!({}))
         .await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     assert_eq!(
@@ -1452,7 +1453,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         "Share a script once its import has finished."
     );
     let state = client
-        .get(&format!("/api/writer/scripts/{importing}"))
+        .get(&format!("/api/script/scripts/{importing}"))
         .await
         .json();
     assert_eq!(state["shareFailed"]["why"], "refused", "{state}");

@@ -38,7 +38,7 @@ fn script_of(app: &App, id: &str) -> Result<(PathBuf, PathBuf, Value), String> {
 
 /// Refuses while an import runs on the script (it isn't ready to change).
 fn not_importing(app: &App, id: &str) -> Result<(), String> {
-    if app.writer.importing(id) {
+    if app.script.importing(id) {
         return Err("This import is still running.".to_owned());
     }
     Ok(())
@@ -66,7 +66,7 @@ pub fn complete(app: &Arc<App>, id: &str) -> Result<Value, String> {
     let (data, dir, script) = script_of(app, id)?;
     let title = store::text(&script, "title").to_owned();
     let (app_run, id_run) = (Arc::clone(app), id.to_owned());
-    app.writer.jobs.start(
+    app.script.jobs.start(
         &data,
         id,
         &title,
@@ -116,7 +116,7 @@ async fn complete_now(
     }
     let count = words.len();
     let saved = app
-        .writer
+        .script
         .update(
             dir,
             |kept| {
@@ -148,7 +148,7 @@ pub fn retry_speakers(app: &Arc<App>, id: &str) -> Result<Value, String> {
         kind: "speakers",
         what: "checking speakers".to_owned(),
     };
-    app.writer
+    app.script
         .jobs
         .start(&data, id, &title, work, move |job| async move {
             let _ = &id_run;
@@ -188,7 +188,7 @@ async fn speakers_now(app: &Arc<App>, job: Job, dir: &Path) -> Result<(String, f
     }
     let count = labels.len();
     let saved = app
-        .writer
+        .script
         .update(
             dir,
             |kept| {
@@ -251,7 +251,7 @@ pub fn reuses(app: &Arc<App>, id: &str, given: Vec<String>) -> Result<Value, Str
         kind: "reuse",
         what: "bringing in the reused cases".to_owned(),
     };
-    app.writer
+    app.script
         .jobs
         .start(&data, id, &title, work, move |job| async move {
             reuses_now(&app_run, job, &id_run, &dir, urls).await
@@ -381,7 +381,7 @@ async fn reuses_now(
     let before = store::read(dir).map_err(|error| error.message)?;
     let added = parts.len();
     let saved = app
-        .writer
+        .script
         .update(
             dir,
             |kept| {

@@ -55,10 +55,10 @@ export interface Backend {
   cleanupsDue(limit: number, prefix: string): Promise<CleanupRow[] | null>;
   /** A cleanup row done (`error` null) or tried and failed (kept due, tried again later). */
   settleCleanup(id: string, error: string | null): Promise<void>;
-  /** Writer's scripts with their files, as the relay itself (null: the store didn't answer). */
+  /** Script mode's scripts with their files, as the relay itself (null: the store didn't answer). */
   scripts(): Promise<unknown[] | null>;
-  /** The daily footage sweep, given what Writer's live scripts keep; its report (undefined: it didn't answer). */
-  sweepFootage(writerShared: { scriptId: string; text: string }[]): Promise<unknown>;
+  /** The daily footage sweep, given what the live scripts keep; its report (undefined: it didn't answer). */
+  sweepFootage(scriptShared: { scriptId: string; text: string }[]): Promise<unknown>;
   /** A Drive file copied to R2 by a cloud job, registered as its original (Edit's media registry). Throws on failure. */
   registerDriveCopy(media: { source: string; name: string; originalKey: string; size: number }): Promise<void>;
   /** Project uploads no commit kept, removed (Convex's daily cron `edit:sweepUploads`, the relay's on D1); null: the store does it itself. */

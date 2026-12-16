@@ -105,7 +105,7 @@ export interface Player {
   dispose(): void;
 }
 
-/** The proxies are conformed to 30 fps when they're made (writer/media.ts). */
+/** The proxies are conformed to 30 fps when they're made (script/media.ts). */
 const PROXY_FPS = 30;
 /** Sound is scheduled this far ahead of the playhead. */
 const AUDIO_AHEAD_MS = 800;

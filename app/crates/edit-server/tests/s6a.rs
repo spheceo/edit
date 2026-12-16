@@ -343,18 +343,18 @@ async fn scoped_servers_answer_by_their_token() {
     let client = Client::open(&home);
     let started = post(
         &client,
-        "/mcp/writer/abc",
+        "/mcp/script/abc",
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2099-01-01" } }),
         None,
     )
     .await;
     assert_eq!(started.status, StatusCode::OK);
-    assert_eq!(started.json()["result"]["serverInfo"]["name"], "writer");
+    assert_eq!(started.json()["result"]["serverInfo"]["name"], "script");
     assert_eq!(started.json()["result"]["protocolVersion"], "2025-06-18");
     // No session holds the token: it has ended.
     for (path, ended) in [
-        ("/mcp/writer/abc", "This build has ended."),
-        ("/mcp/writer-turn/abc", "This turn has ended."),
+        ("/mcp/script/abc", "This build has ended."),
+        ("/mcp/script-turn/abc", "This turn has ended."),
         ("/mcp/ideas/abc", "This run has ended."),
         ("/mcp/thumbnails/abc", "This turn has ended."),
     ] {

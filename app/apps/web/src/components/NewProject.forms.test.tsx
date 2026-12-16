@@ -13,9 +13,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 delete (Element.prototype as { animate?: unknown }).animate;
 
 const mocks = vi.hoisted(() => ({
-  writerScripts: vi.fn(),
+  scriptRows: vi.fn(),
   createProject: vi.fn(),
-  importWriter: vi.fn(),
+  importScript: vi.fn(),
   firstPrompt: vi.fn(),
   navigate: vi.fn(),
   toast: vi.fn(),
@@ -27,9 +27,9 @@ vi.mock("../lib/api", async () => {
     ...actual,
     api: {
       ...actual.api,
-      writerScripts: (...args: unknown[]) => mocks.writerScripts(...args),
+      scriptRows: (...args: unknown[]) => mocks.scriptRows(...args),
       createProject: (...args: unknown[]) => mocks.createProject(...args),
-      importWriter: (...args: unknown[]) => mocks.importWriter(...args),
+      importScript: (...args: unknown[]) => mocks.importScript(...args),
       firstPrompt: (...args: unknown[]) => mocks.firstPrompt(...args),
     },
   };
@@ -108,9 +108,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   CHANNELS.list = [channel("ch-ted", "Inspector Ted"), channel("ch-shorts", "Shorts Placeholder", ["short"]), channel("ch-both", "Snax Dirt", ["long", "short"])];
   useEditor.setState({ toast: mocks.toast } as never);
-  mocks.writerScripts.mockResolvedValue({ scripts: [] });
+  mocks.scriptRows.mockResolvedValue({ scripts: [] });
   mocks.createProject.mockResolvedValue({ rev: 1, project: { id: "p-new" } });
-  mocks.importWriter.mockResolvedValue({ project: "p-from-script" });
+  mocks.importScript.mockResolvedValue({ project: "p-from-script" });
   mocks.firstPrompt.mockResolvedValue({});
 });
 
@@ -170,7 +170,7 @@ describe("New edit on a channel: long form or short form", () => {
   });
 
   it("an edit from a script on that channel sends the form too", async () => {
-    mocks.writerScripts.mockResolvedValue({ scripts: [{ id: "s-1", title: "The Chase", built: true, channel: "ch-both", project: null, style: null, compilation: false, durationMs: 60_000, updatedAt: 1, createdBy: null, handoff: null }] });
+    mocks.scriptRows.mockResolvedValue({ scripts: [{ id: "s-1", title: "The Chase", built: true, channel: "ch-both", project: null, style: null, compilation: false, durationMs: 60_000, updatedAt: 1, createdBy: null, handoff: null }] });
     await newEdit("ch-both");
     await flush();
     await act(async () => {
@@ -183,6 +183,6 @@ describe("New edit on a channel: long form or short form", () => {
       findButton("Start the edit").click();
     });
     await flush();
-    expect(mocks.importWriter).toHaveBeenCalledWith("s-1", { channel: "ch-both", form: "short" });
+    expect(mocks.importScript).toHaveBeenCalledWith("s-1", { channel: "ch-both", form: "short" });
   });
 });

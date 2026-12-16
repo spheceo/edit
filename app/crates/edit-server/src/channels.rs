@@ -919,7 +919,6 @@ pub fn work_for(app: &App, id: &str) -> Vec<String> {
                 "playback" => "a smooth playback render",
                 "clean" => "cleaning overlays",
                 "script" | "missing" => "a script's import",
-                "writer" => "Claude on a script",
                 _ => "work",
             };
             said.push(words.to_owned());
@@ -1109,7 +1108,7 @@ pub async fn prepare_edit(app: &Arc<App>, id: &str, choice: Option<Value>) -> Ap
         .script
         .as_ref()
         .and_then(|script| script.source.as_deref())
-        .and_then(|source| source.strip_prefix("writer:"))
+        .and_then(crate::project_script::script_of_source)
         .map(str::to_owned);
     let mut linked = project
         .channel
@@ -1117,7 +1116,8 @@ pub async fn prepare_edit(app: &Arc<App>, id: &str, choice: Option<Value>) -> Ap
         .filter(|channel| !channel.is_empty());
     if linked.is_none() && choice.is_none() {
         if let Some(script) = script {
-            linked = linked_channel(app, "writer:getScript", json!({ "scriptId": script })).await?;
+            linked =
+                linked_channel(app, "scripts:getScript", json!({ "scriptId": script })).await?;
         }
     }
     let Some(channel) = destination(app, choice.as_ref(), linked.as_deref()).await? else {

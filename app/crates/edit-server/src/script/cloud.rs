@@ -1,6 +1,6 @@
 //! Every script in the cloud (script/cloud.ts): each script's body (script.json) and files (the preview, transcript
-//! pieces, sources, research) on R2 under `writer/scripts/<id>/`, and an index in Convex (the `writer` module) naming
-//! each script's current rev and files, reached through Edit's relay (`/v1/cloud/writer/*`).
+//! pieces, sources, research) on R2 under `SCRIPT_KEYS` + `scripts/<id>/`, and an index in Convex (the `scripts` module) naming
+//! each script's current rev and files, reached through Edit's relay (`/v1/cloud/scripts/*`).
 //!
 //! Saves land on disk as always. A round every 3 s pushes what changed (the changed files, then a new body, then a
 //! commit naming the rev it began from) and pulls what other Macs pushed every 2 minutes or when asked. Footage goes
@@ -12,7 +12,7 @@
 //! lost is known as this Mac's own. Deleting a script deletes it everywhere. Footage isn't downloaded: a script another
 //! Mac made plays its preview from the cloud through the 2 MiB block cache.
 //!
-//! The ledger (`<home>/writer/cloud/ledger.json`): `{scripts: {id: {rev, body (sha256), files: {name: {key, size,
+//! The ledger (`<home>/script/cloud/ledger.json`): `{scripts: {id: {rev, body (sha256), files: {name: {key, size,
 //! mtime}}, summary}}, copied?, attempts?: {id: {base, bodyKey, known}}}`, as the Bun server keeps it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -31,13 +31,13 @@ use tokio::io::AsyncWriteExt;
 
 use super::store::{self, text};
 use super::{archive, locks, storage, versions};
+use crate::cloud::SCRIPT_KEYS;
 use crate::cloud_blocks::{Sign, Source};
 use crate::cloud_projects::display_name;
 use crate::files::{now_ms, write_atomic};
 use crate::service::ServiceError;
 use crate::{diag, App};
 
-const PREFIX: &str = "writer/scripts";
 /// The least a slow line moves (bytes a millisecond, 400 kbit/s): what a script.json is given to go up or down.
 const SLOW_BYTES_PER_MS: u64 = 50;
 const BACKOFF_FIRST: u64 = 30_000;
@@ -863,17 +863,17 @@ pub fn deleted(app: &App, data: &Path, id: &str) {
         list.push(id.to_owned());
         write_json(&deleting_path(data), &json!(list));
     }
-    app.writer.sync.sync_soon();
+    app.script.sync.sync_soon();
 }
 
 // ---- The relay ----
 
-/// A call to Script mode's cloud routes (`/v1/cloud/writer/<route>`).
+/// A call to Script mode's cloud routes (`/v1/cloud/scripts/<route>`).
 pub async fn call(app: &App, route: &str, body: &Value) -> Result<Value, Problem> {
     app.relay
         .json(
             Method::POST,
-            &format!("/v1/cloud/writer/{route}"),
+            &format!("/v1/cloud/scripts/{route}"),
             Some(body),
             "Script mode's cloud",
             Duration::from_secs(120),
@@ -888,7 +888,7 @@ pub enum Answer {
     Refused { code: String, data: Value },
 }
 
-/// A `writer:`, `reviews:` or `edit:` function's value; its refusal's code and data.
+/// A `scripts:`, `reviews:` or `edit:` function's value; its refusal's code and data.
 pub async fn convex(app: &App, kind: &str, path: &str, args: Value) -> Result<Answer, Problem> {
     let answer = call(
         app,
@@ -940,14 +940,14 @@ async fn remove(app: &App, keys: &[String]) {
     }
 }
 
-/// Deletes `keys` (Script mode's own, under `writer/`) and everything under `prefix`: how many it deleted.
+/// Deletes `keys` (script mode's own, under `SCRIPT_KEYS`) and everything under `prefix`: how many it deleted.
 pub async fn remove_under(app: &App, prefix: &str, keys: &[String]) -> Result<usize, String> {
-    if !prefix.starts_with("writer/") || !prefix.ends_with('/') {
+    if !prefix.starts_with(SCRIPT_KEYS) || !prefix.ends_with('/') {
         return Err(format!("not a prefix Script mode deletes under: {prefix}"));
     }
     let mut found: Vec<String> = keys
         .iter()
-        .filter(|key| key.starts_with("writer/"))
+        .filter(|key| key.starts_with(SCRIPT_KEYS))
         .cloned()
         .collect();
     let mut cursor: Option<String> = None;
@@ -983,7 +983,7 @@ pub async fn remove_under(app: &App, prefix: &str, keys: &[String]) -> Result<us
         match call(app, "r2/delete", &json!({"keys": batch})).await {
             Ok(_) => count += batch.len(),
             Err(problem) => diag::info(
-                "writer",
+                "script",
                 &format!(
                     "deleting {} review files under {prefix}: {}; Repack's cleanup deletes them",
                     batch.len(),
@@ -1012,12 +1012,12 @@ async fn upload(
     let size = std::fs::metadata(path)
         .map(|meta| meta.len())
         .map_err(|error| Problem::new(format!("{name}: {error}")))?;
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let shown: crate::cloud::Report = {
         let app = Arc::clone(app);
         let (script, name) = (script.to_owned(), name.to_owned());
         Arc::new(move |done: u64, total: u64| {
-            *app.writer.sync.sending.lock() = Some(
+            *app.script.sync.sending.lock() = Some(
                 json!({"script": script, "name": name, "up": true, "done": done.min(total), "total": total}),
             );
             if let Some(report) = &on_progress {
@@ -1209,7 +1209,7 @@ async fn download(
                 }
                 done += chunk.len() as u64;
                 set(
-                    &mut app.writer.sync.status.lock(),
+                    &mut app.script.sync.status.lock(),
                     "transfer",
                     json!({"script": script, "name": name, "up": false, "done": done, "total": size}),
                 );
@@ -1242,7 +1242,7 @@ pub async fn fetch_file(
     if path.is_file() {
         return Ok(path);
     }
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let kept = sync
         .file_key(data, id, name)
         .filter(|kept| !kept.key.is_empty())
@@ -1272,13 +1272,13 @@ pub async fn fetch_file(
 /// The address `key`'s bytes are read from, presigned once an hour.
 async fn stream_url(app: &App, key: &str) -> Result<String, Problem> {
     let now = now_ms();
-    if let Some((url, until)) = app.writer.sync.signed_reads.lock().get(key) {
+    if let Some((url, until)) = app.script.sync.signed_reads.lock().get(key) {
         if now < *until {
             return Ok(url.clone());
         }
     }
     let url = presign(app, key, "GET").await?;
-    app.writer
+    app.script
         .sync
         .signed_reads
         .lock()
@@ -1288,7 +1288,7 @@ async fn stream_url(app: &App, key: &str) -> Result<String, Problem> {
 
 /// The address a script's preview in the cloud is read from, or `None` when the cloud has none.
 pub async fn preview_url(app: &App, data: &Path, id: &str) -> Option<String> {
-    let kept = app.writer.sync.file_key(data, id, "proxy.mp4")?;
+    let kept = app.script.sync.file_key(data, id, "proxy.mp4")?;
     if kept.key.is_empty() {
         return None;
     }
@@ -1303,7 +1303,7 @@ pub async fn stream(
     id: &str,
     range: Option<&str>,
 ) -> Option<Response> {
-    let kept = app.writer.sync.file_key(data, id, "proxy.mp4")?;
+    let kept = app.script.sync.file_key(data, id, "proxy.mp4")?;
     let key = kept.key.clone();
     let sign: Sign = {
         let app = Arc::clone(app);
@@ -1364,7 +1364,7 @@ pub async fn bring_first(app: &App, data: &Path, id: &str, wait: Duration) -> bo
     if here() {
         return true;
     }
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     sync.wanted.lock().insert(id.to_owned());
     sync.sync_soon();
     let until = std::time::Instant::now() + wait;
@@ -1380,7 +1380,7 @@ pub async fn bring_first(app: &App, data: &Path, id: &str, wait: Duration) -> bo
 /// Starts syncing in the background, for as long as Edit runs: a round every tick, pulling every two minutes or
 /// when asked; a round never overlaps the last, and one that fails is said and the next goes on.
 pub fn start(app: &Arc<App>) {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     if sync.started.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -1389,22 +1389,22 @@ pub fn start(app: &Arc<App>) {
         let mut last_pull = 0_u64;
         loop {
             let tick = match weak.upgrade() {
-                Some(app) => app.writer.sync.timing().tick_ms,
+                Some(app) => app.script.sync.timing().tick_ms,
                 None => return,
             };
             tokio::time::sleep(Duration::from_millis(tick)).await;
             let Some(app) = weak.upgrade() else {
                 return;
             };
-            if app.writer.sync.stopped.load(Ordering::Relaxed) {
+            if app.script.sync.stopped.load(Ordering::Relaxed) {
                 return;
             }
-            let timing = app.writer.sync.timing();
-            let pull = app.writer.sync.pull_now.load(Ordering::Relaxed)
+            let timing = app.script.sync.timing();
+            let pull = app.script.sync.pull_now.load(Ordering::Relaxed)
                 || now_ms().saturating_sub(last_pull) >= timing.pull_every_ms;
             if sync_round(&app, pull).await && pull {
                 last_pull = now_ms();
-                app.writer.sync.pull_now.store(false, Ordering::Relaxed);
+                app.script.sync.pull_now.store(false, Ordering::Relaxed);
             }
         }
     });
@@ -1412,7 +1412,7 @@ pub fn start(app: &Arc<App>) {
 
 /// One round as the loop runs it, its outcome kept in the status: whether it ran (the cloud on).
 pub async fn sync_round(app: &Arc<App>, pull: bool) -> bool {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     if !app.relay.cloud_enabled() {
         let mut status = sync.status.lock();
         for (field, value) in [
@@ -1435,7 +1435,7 @@ pub async fn sync_round(app: &Arc<App>, pull: bool) -> bool {
         Ok(_) if was == "offline" && !pull => {}
         Ok(waiting) => {
             if was == "offline" || was == "error" {
-                diag::info("writer", "the cloud: back in sync");
+                diag::info("script", "the cloud: back in sync");
             }
             set(&mut status, "pending", json!(waiting));
             set(
@@ -1459,9 +1459,9 @@ pub async fn sync_round(app: &Arc<App>, pull: bool) -> bool {
                     problem.message
                 );
                 if problem.offline {
-                    diag::warn("writer", &said);
+                    diag::warn("script", &said);
                 } else {
-                    diag::error("writer", &said);
+                    diag::error("script", &said);
                 }
             }
             set(
@@ -1479,10 +1479,10 @@ pub async fn sync_round(app: &Arc<App>, pull: bool) -> bool {
 /// One round, never two at once: deletions, then what came from other Macs, then what changed here. Answers how
 /// many scripts still wait. A round that fails lets go of the ledger in hand.
 pub async fn tick(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem> {
-    let _one = app.writer.sync.rounds.lock().await;
+    let _one = app.script.sync.rounds.lock().await;
     let ran = round(app, data, pull).await;
     if ran.is_err() {
-        *app.writer.sync.ledger.lock() = None;
+        *app.script.sync.ledger.lock() = None;
     }
     ran
 }
@@ -1498,13 +1498,13 @@ struct Changed {
 }
 
 async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem> {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let mut waiting = 0_usize;
     for id in deleting(data) {
         let answer = match convex(
             app,
             "mutation",
-            "writer:deleteScript",
+            "scripts:deleteScript",
             json!({"scriptId": id, "holder": holder(app)}),
         )
         .await
@@ -1589,7 +1589,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                     return Err(problem);
                 }
                 diag::warn(
-                    "writer",
+                    "script",
                     &format!(
                         "the cloud: {} didn't come down: {}",
                         row.get("title").and_then(Value::as_str).unwrap_or(&id),
@@ -1650,7 +1650,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                 });
                 footage_committed(sync, data, &one.id, &files);
                 unpushed.lock().remove(&one.id);
-                app.writer.locks.pushed(&one.id);
+                app.script.locks.pushed(&one.id);
             }
             Err(problem) => {
                 if problem.offline {
@@ -1662,7 +1662,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                         (now_ms() + BACKOFF_FIRST / 2, BACKOFF_FIRST / 2),
                     );
                     diag::warn(
-                        "writer",
+                        "script",
                         &format!(
                             "{}: the cloud failed for a moment ({}); trying again soon",
                             named(&one.id, &title),
@@ -1684,7 +1684,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                     .lock()
                     .insert(one.id.clone(), problem.message.clone());
                 diag::warn(
-                    "writer",
+                    "script",
                     &format!(
                         "{}: couldn't save to the cloud ({}); trying again in {} s",
                         named(&one.id, &title),
@@ -1741,7 +1741,7 @@ fn scalar(value: Option<&Value>) -> String {
 
 /// Every script here that changed since the cloud last had it, and how many wait (importing, settling).
 fn changed_here(app: &Arc<App>, data: &Path) -> (Vec<Changed>, usize) {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let timing = sync.timing();
     let mut waiting = 0;
     let mut changed = Vec::new();
@@ -1765,10 +1765,10 @@ fn changed_here(app: &Arc<App>, data: &Path) -> (Vec<Changed>, usize) {
         .unwrap_or_default();
     for id in ids {
         let until = sync.backoff.lock().get(&id).map_or(0, |was| was.0);
-        let busy = app.writer.working(&id);
+        let busy = app.script.working(&id);
         // Worked on here: its lock is taken and kept meanwhile; pushed once done.
         if busy {
-            app.writer.locks.touch(&id);
+            app.script.locks.touch(&id);
         }
         if busy
             || until > now_ms()
@@ -1984,7 +1984,7 @@ fn committed(sync: &Sync, data: &Path, id: &str, key: &str) -> bool {
 
 /// Lets go of a slot: its parts or its object in the cloud too, unless a commit names it.
 fn retire(app: &Arc<App>, data: &Path, slot: &str) {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let entry = sync.footage_of(data, |slots| {
         let at = slots.iter().position(|(one, _)| one == slot)?;
         Some(slots.remove(at).1)
@@ -2017,7 +2017,7 @@ fn footage_first(
     files: &mut BTreeMap<String, Kept>,
     known: Option<&Known>,
 ) {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let now_slot = sync.footage_now.lock().clone();
     let mut changed = false;
     let mut here: HashSet<String> = HashSet::new();
@@ -2063,7 +2063,7 @@ fn footage_first(
             continue;
         }
         if entry.is_none() {
-            let key = format!("{PREFIX}/{id}/files/u-{}/{name}", new_id());
+            let key = format!("{SCRIPT_KEYS}scripts/{id}/files/u-{}/{name}", new_id());
             sync.footage_of(data, |slots| {
                 slots.push((
                     slot.clone(),
@@ -2119,7 +2119,7 @@ fn file_now(data: &Path, slot: &str) -> Option<(PathBuf, u64, u64)> {
 
 /// Starts the footage lane when it isn't running and something is ready to go.
 pub fn send_footage(app: &Arc<App>, data: &Path) {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     if sync.lane.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -2127,18 +2127,18 @@ pub fn send_footage(app: &Arc<App>, data: &Path) {
     let data = data.to_path_buf();
     tokio::spawn(async move {
         footage_run(&app, &data).await;
-        app.writer.sync.lane.store(false, Ordering::Release);
+        app.script.sync.lane.store(false, Ordering::Release);
     });
 }
 
 /// The footage lane's run to its end (tests: a round queues it, this sends it).
 pub async fn footage_for_tests(app: &Arc<App>, data: &Path) {
-    while app.writer.sync.lane.load(Ordering::Acquire) {
+    while app.script.sync.lane.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    if !app.writer.sync.lane.swap(true, Ordering::AcqRel) {
+    if !app.script.sync.lane.swap(true, Ordering::AcqRel) {
         footage_run(app, data).await;
-        app.writer.sync.lane.store(false, Ordering::Release);
+        app.script.sync.lane.store(false, Ordering::Release);
     }
 }
 
@@ -2147,7 +2147,7 @@ async fn footage_run(app: &Arc<App>, data: &Path) {
         if !app.relay.cloud_enabled() {
             return;
         }
-        let sync = &app.writer.sync;
+        let sync = &app.script.sync;
         let now = now_ms();
         let next = {
             let waits = sync.footage_wait.lock().clone();
@@ -2169,7 +2169,7 @@ async fn footage_run(app: &Arc<App>, data: &Path) {
 
 /// Sends one slot's file: done, waiting after a failure, or let go when the file changed or went.
 async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let (id, name) = name_of(slot);
     let file = file_now(data, slot);
     let Some((path, _, _)) = file
@@ -2198,7 +2198,7 @@ async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
     let report: crate::cloud::Report = {
         let app = Arc::clone(app);
         Arc::new(move |done, total| {
-            *app.writer.sync.footage_sent.lock() = Some((done, total));
+            *app.script.sync.footage_sent.lock() = Some((done, total));
         })
     };
     let sent = upload(app, &id, &name, &path, &entry.key, Some(report)).await;
@@ -2230,7 +2230,7 @@ async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
                 },
             );
             diag::warn(
-                "writer",
+                "script",
                 &format!(
                     "{}: {name} didn't get to the cloud ({}); trying again in {} s, from the parts already up",
                     named(&id, ""),
@@ -2259,7 +2259,7 @@ async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
     sync.footage_wait.lock().remove(slot);
     sync.save_footage(data);
     diag::info(
-        "writer",
+        "script",
         &format!(
             "{}: {name} ({} MB) is in the cloud in {} s; its next save names it",
             named(&id, ""),
@@ -2291,7 +2291,7 @@ pub fn send_now(app: &Arc<App>, data: &Path, id: &str, name: &str) -> bool {
     if !app.relay.cloud_enabled() || !store::id_ok(id) || archive::archived(data, id) {
         return false;
     }
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let slot = slot_of(id, name);
     let Some((_, size, mtime)) = file_now(data, &slot) else {
         return false;
@@ -2308,7 +2308,7 @@ pub fn send_now(app: &Arc<App>, data: &Path, id: &str, name: &str) -> bool {
         }
     }
     if sync.slot_entry(data, &slot).is_none() {
-        let key = format!("{PREFIX}/{id}/files/u-{}/{name}", new_id());
+        let key = format!("{SCRIPT_KEYS}scripts/{id}/files/u-{}/{name}", new_id());
         sync.footage_of(data, |slots| {
             slots.push((
                 slot.clone(),
@@ -2330,7 +2330,7 @@ pub fn send_now(app: &Arc<App>, data: &Path, id: &str, name: &str) -> bool {
 
 async fn script_changes(app: &App, since: Option<f64>) -> Result<Option<Value>, Problem> {
     let args = since.map_or_else(|| json!({}), |since| json!({"since": since}));
-    match convex(app, "query", "writer:scriptChanges", args).await {
+    match convex(app, "query", "scripts:scriptChanges", args).await {
         Ok(Answer::Ok(value)) => Ok(Some(value).filter(|value| {
             value.get("full").and_then(Value::as_bool).is_some()
                 && value.get("cursor").and_then(Value::as_f64).is_some()
@@ -2345,7 +2345,7 @@ async fn script_changes(app: &App, since: Option<f64>) -> Result<Option<Value>, 
 /// Every script in the cloud, newest first, as `listScripts` gives them: put together from what changed since the
 /// last pull.
 pub(crate) async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, Problem> {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let whose = format!(
         "{}\n{}\n{}",
         data.display(),
@@ -2424,7 +2424,7 @@ pub(crate) async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, 
             listing.pulls.remove(0);
         }
     }
-    match convex(app, "query", "writer:listScripts", json!({})).await? {
+    match convex(app, "query", "scripts:listScripts", json!({})).await? {
         Answer::Ok(Value::Array(rows)) => Ok(rows),
         Answer::Ok(_) => Ok(Vec::new()),
         Answer::Refused { code, .. } => Err(Problem::new(format!(
@@ -2518,7 +2518,7 @@ pub fn decide_pull(seen: &PullSeen) -> PullDecision {
 
 /// The cloud's row of `id` as it is now, when the script was saved again since `row` was listed (or deleted).
 async fn saved_since(app: &App, id: &str, row: &Value) -> Result<Option<Value>, Problem> {
-    let listed = match convex(app, "query", "writer:getScript", json!({"scriptId": id})).await {
+    let listed = match convex(app, "query", "scripts:getScript", json!({"scriptId": id})).await {
         Ok(Answer::Ok(value)) => value,
         Ok(Answer::Refused { .. }) => return Ok(None),
         Err(problem) if problem.offline => return Err(problem),
@@ -2565,7 +2565,7 @@ fn row_files(row: &Value) -> BTreeMap<String, Kept> {
 
 /// Whether the cloud's row of `id` is this Mac's own commit whose answer was lost: then the ledger takes it.
 fn own_commit(app: &App, data: &Path, id: &str, row: &Value) -> bool {
-    app.writer.sync.change_ledger(data, |ledger| {
+    app.script.sync.change_ledger(data, |ledger| {
         let Some(attempt) = ledger.attempts.as_ref().and_then(|all| all.get(id)).cloned() else {
             return (false, false);
         };
@@ -2579,7 +2579,7 @@ fn own_commit(app: &App, data: &Path, id: &str, row: &Value) -> bool {
             all.remove(id);
         }
         diag::info(
-            "writer",
+            "script",
             &format!(
                 "{}: the cloud's rev {} is this Mac's own save (its answer was lost): taken as saved, no copy",
                 named(id, &scalar(row.get("title"))),
@@ -2649,9 +2649,9 @@ fn pull_one<'a>(
     chased: u32,
 ) -> futures_util::future::BoxFuture<'a, Result<(), Problem>> {
     Box::pin(async move {
-        let sync = &app.writer.sync;
+        let sync = &app.script.sync;
         let id = scalar(row.get("scriptId"));
-        if !store::id_ok(&id) || app.writer.working(&id) || deleting(data).contains(&id) {
+        if !store::id_ok(&id) || app.script.working(&id) || deleting(data).contains(&id) {
             return Ok(());
         }
         let rev = num(&row, "rev") as i64;
@@ -2696,10 +2696,10 @@ fn pull_one<'a>(
                         sync.unkept_deletes.lock().insert(id.clone());
                         return Err(Problem::new(why));
                     }
-                    diag::info("writer", &format!("{}: deleted on another computer after it changed here, so here too; this computer's version is kept in kept/", named(&id, &title)));
+                    diag::info("script", &format!("{}: deleted on another computer after it changed here, so here too; this computer's version is kept in kept/", named(&id, &title)));
                 } else {
                     diag::info(
-                        "writer",
+                        "script",
                         &format!(
                             "{}: deleted on another computer, so here too",
                             named(&id, &title)
@@ -2707,7 +2707,7 @@ fn pull_one<'a>(
                     );
                 }
                 let _ = std::fs::remove_dir_all(&dir);
-                app.writer.lists.forget(&dir);
+                app.script.lists.forget(&dir);
             }
             sync.unkept_deletes.lock().remove(&id);
             sync.change_ledger(data, |ledger| ((), ledger.scripts.remove(&id).is_some()));
@@ -2735,7 +2735,7 @@ fn pull_one<'a>(
             PullDecision::Fail => return Err(Problem::new("Its body isn't in the cloud.")),
             PullDecision::KeepOurs { theirs_missing } => {
                 diag::warn(
-                    "writer",
+                    "script",
                     &if theirs_missing {
                         format!("{}: rev {rev}'s body isn't in the cloud, so this computer's copy is saved as the next revision", named(&id, &title))
                     } else {
@@ -2774,7 +2774,7 @@ fn pull_one<'a>(
         let ours_now = std::fs::read(&body_path).ok();
         let at_start = ours_now.as_deref().map(hash);
         if why == "ours-unfinished" {
-            diag::warn("writer", &format!("{}: this computer's copy is an import that never finished, so rev {rev} replaces it", named(&id, &title)));
+            diag::warn("script", &format!("{}: this computer's copy is an import that never finished, so rev {rev} replaces it", named(&id, &title)));
         }
         let mut overtaken = if keep_ours {
             ours_now.as_deref().and_then(parsed)
@@ -2836,7 +2836,7 @@ fn pull_one<'a>(
                         return Ok(());
                     }
                     diag::warn(
-                        "writer",
+                        "script",
                         &format!(
                             "{}: rev {rev}'s {name} isn't in the cloud, so it's left out{}",
                             named(&id, &title),
@@ -2864,7 +2864,7 @@ fn pull_one<'a>(
         // Saved here while the files came down: that version is the one kept, not lost.
         let now = std::fs::read(&body_path).ok();
         if now.as_deref().map(hash) != at_start {
-            diag::warn("writer", &format!("{}: changed here while rev {rev} came down; this computer's version is kept in its versions", named(&id, &title)));
+            diag::warn("script", &format!("{}: changed here while rev {rev} came down; this computer's version is kept in its versions", named(&id, &title)));
             overtaken = now.as_deref().and_then(parsed).or(overtaken);
         }
         if let Some(ours) = overtaken {
@@ -2878,13 +2878,13 @@ fn pull_one<'a>(
             ) {
                 return Err(Problem::new(format!("rev {rev} from another computer would overtake this computer's changes, which couldn't be kept in its versions, so it isn't taken yet")));
             }
-            diag::warn("writer", &format!("{}: rev {rev} from another computer overtook this computer's changes; they're kept in its versions", named(&id, &title)));
+            diag::warn("script", &format!("{}: rev {rev} from another computer overtook this computer's changes; they're kept in its versions", named(&id, &title)));
         }
         // Who started it, as the cloud recorded it from their verified sign-in, wins over the body's.
         let given = with_creator(body, row.get("createdBy"));
         write_atomic(&body_path, &given).map_err(|error| Problem::new(error.to_string()))?;
         diag::info(
-            "writer",
+            "script",
             &format!(
                 "{}: rev {rev} came from {}",
                 named(&id, &title),
@@ -2918,7 +2918,7 @@ fn pull_one<'a>(
             }
             ((), true)
         });
-        app.writer.saved_elsewhere(&id);
+        app.script.saved_elsewhere(&id);
         Ok(())
     })
 }
@@ -2932,7 +2932,7 @@ async fn keep_cloud_files(
     base: i64,
     files: &mut BTreeMap<String, Kept>,
 ) -> Result<(), Problem> {
-    let row = match convex(app, "query", "writer:getScript", json!({"scriptId": id})).await {
+    let row = match convex(app, "query", "scripts:getScript", json!({"scriptId": id})).await {
         Ok(Answer::Ok(row)) if row.is_object() => row,
         Ok(_) => return Ok(()),
         Err(problem) if problem.offline => return Err(problem),
@@ -2953,7 +2953,7 @@ enum Pushed {
 
 /// Sends a script's changed files and its body, then commits them.
 async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Problem> {
-    let sync = &app.writer.sync;
+    let sync = &app.script.sync;
     let id = one.id.as_str();
     let title = text(&one.script, "title").to_owned();
     // A commit sent before whose answer never came: landed, it's this Mac's, and nothing more is sent for it.
@@ -2964,7 +2964,8 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
             .is_some_and(|all| all.contains_key(id))
     });
     if attempted {
-        let listed = match convex(app, "query", "writer:getScript", json!({"scriptId": id})).await {
+        let listed = match convex(app, "query", "scripts:getScript", json!({"scriptId": id})).await
+        {
             Ok(Answer::Ok(value)) => Some(value),
             Ok(_) => None,
             Err(problem) if problem.offline => return Err(problem),
@@ -3014,7 +3015,10 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
         let Some(path) = inside(&one.dir, name) else {
             continue;
         };
-        let key = format!("{PREFIX}/{id}/files/r{}-{push_id}/{name}", base + 1);
+        let key = format!(
+            "{SCRIPT_KEYS}scripts/{id}/files/r{}-{push_id}/{name}",
+            base + 1
+        );
         match upload(app, id, name, &path, &key, None).await {
             Ok(size) => {
                 sent += 1;
@@ -3047,7 +3051,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
     }
     let digest = hash(&one.body);
     let body_key = format!(
-        "{PREFIX}/{id}/body/{}-{}-{push_id}.json",
+        "{SCRIPT_KEYS}scripts/{id}/body/{}-{}-{push_id}.json",
         base + 1,
         digest.chars().take(12).collect::<String>()
     );
@@ -3077,7 +3081,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
     let committed = convex(
         app,
         "mutation",
-        "writer:commitScript",
+        "scripts:commitScript",
         json!({
             "scriptId": id,
             "baseRev": base,
@@ -3114,7 +3118,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
             remove(app, &stale).await;
             let rev = value.get("rev").and_then(Value::as_i64).unwrap_or(base + 1);
             diag::info(
-                "writer",
+                "script",
                 &format!(
                     "{}: saved to the cloud as rev {rev}{} in {} s",
                     named(id, &title),
@@ -3142,7 +3146,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
             uploaded.push(body_key);
             remove(app, &uploaded).await;
             if code == "conflict" {
-                diag::warn("writer", &format!("{}: another computer saved it first (rev {base} is behind); taking theirs and keeping this computer's in its versions", named(id, &title)));
+                diag::warn("script", &format!("{}: another computer saved it first (rev {base} is behind); taking theirs and keeping this computer's in its versions", named(id, &title)));
                 return Ok(Pushed::Overtaken);
             }
             Err(Problem::new(format!(

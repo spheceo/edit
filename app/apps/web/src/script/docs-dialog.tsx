@@ -22,7 +22,7 @@ export async function makeDoc(script: Script, draft: boolean) {
   return exportDoc(script.id, draft, base64(docx));
 }
 
-/** Comments people left, not the notes Writer put on the Doc itself. */
+/** Comments people left, not the notes Edit put on the Doc itself. */
 const people = (comments: DocComment[]) =>
   comments.filter((comment) => !comment.deleted && comment.author?.displayName !== COMMENT_AUTHOR && comment.content?.trim());
 

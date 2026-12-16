@@ -36,7 +36,7 @@ export const CAPABILITIES = {
   shorts: "edit.shorts",
 } as const;
 
-/** Script mode's kinds of work (Writer's capabilities, merged into Edit on Oct 29 2026: the ids stay Writer's, so grants keep their meaning). */
+/** Script mode's kinds of work (Oct 29 2026: the ids are the ones grants were first made with, so they keep their meaning). */
 export const SCRIPT_CAPABILITIES = [
   { id: "scripts.interrogation", label: "Interrogation", description: "One case's footage (YouTube, Google Drive or this Mac) into an interrogation script.", group: "Scripts from footage" },
   { id: "scripts.interrogation-compilation", label: "Interrogation compilations", description: "2 to 20 cases in one interrogation script, standard (\"When…\") or hidden.", group: "Scripts from footage" },
@@ -82,7 +82,7 @@ export function manifest() {
     presets: [
       { id: "subtitles", label: "Subtitles only", capabilities: [CAPABILITIES.subtitles] },
       { id: "editor", label: "Editor", capabilities: [CAPABILITIES.bodycam, CAPABILITIES.interrogation, CAPABILITIES.courtroom, CAPABILITIES.shorts, CAPABILITIES.subtitles] },
-      { id: "writer", label: "Script writer", capabilities: ["scripts.interrogation", "scripts.interrogation-compilation"] },
+      { id: "scripts", label: "Script writer", capabilities: ["scripts.interrogation", "scripts.interrogation-compilation"] },
       { id: "ideas", label: "Repackager", capabilities: IDEA_CAPABILITIES.map((one) => one.id) },
       { id: "full", label: "Everything", capabilities: [...Object.values(CAPABILITIES), ...SCRIPT_CAPABILITIES.map((one) => one.id), ...IDEA_CAPABILITIES.map((one) => one.id), ...TEACH_CAPABILITIES.map((one) => one.id)] },
     ],

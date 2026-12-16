@@ -475,7 +475,7 @@ function DialogHeader({ title }: { title: string }) {
   );
 }
 
-/** A titled group of rows, as Writer's Settings lays them out. */
+/** A titled group of rows, as script mode's Settings lays them out. */
 function Group({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="flex flex-col">

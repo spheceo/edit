@@ -114,6 +114,10 @@ pub mod research_web;
 pub mod reviews;
 pub mod routes;
 pub mod run_lease;
+pub mod script;
+pub mod script_agent;
+pub mod script_auto_edit;
+pub mod script_handoff;
 pub mod script_import;
 pub mod script_layout;
 pub mod service;
@@ -149,10 +153,6 @@ pub mod waits;
 pub mod watch;
 pub mod window;
 pub mod word_cuts;
-pub mod writer;
-pub mod writer_agent;
-pub mod writer_auto_edit;
-pub mod writer_handoff;
 pub mod wyhash;
 pub mod youtube_auth;
 
@@ -232,7 +232,7 @@ pub struct App {
     /// Slice 8: thumbnails (the team's, kept in the cloud), Claude's turns on them, OpenArt and the renderer.
     pub thumbnails: thumbnails::Thumbnails,
     /// Slice 7a: Script mode's scripts, their cloud sync and locks, jobs, storage rounds and imports.
-    pub writer: writer::Writer,
+    pub script: script::ScriptMode,
     /// Slice 7a: a project's script import (its job table, the Doc pulled again, the narration hold).
     pub project_scripts: project_script::ProjectScripts,
     /// Slice 7a: a project's image research (one collection at a time per project).
@@ -248,6 +248,7 @@ impl App {
         let home = store.home().to_path_buf();
         diag::open(&home);
         trace::open_file(&home);
+        script::store::move_old_names(&home);
         // Process-wide in the engine: the first server in a process sets them.
         edit_engine::util::use_tools(config::tool("ffmpeg"));
         edit_engine::util::use_cache_dir(store.cache_dir());
@@ -265,7 +266,7 @@ impl App {
             library: library::Library::default(),
             cleans: clean::Cleans::default(),
             effects: effects::Effects::new(&home),
-            writer: writer::Writer::new(Arc::clone(&cloud_projects)),
+            script: script::ScriptMode::new(Arc::clone(&cloud_projects)),
             project_scripts: project_script::ProjectScripts::default(),
             research: research::Research::default(),
             cloud_projects,
@@ -341,7 +342,7 @@ impl Server {
         self.app.machines.close_all();
         log_ship::finish(&self.app).await;
         cloud_projects::shutdown(&self.app).await;
-        writer::shutdown(&self.app).await;
+        script::shutdown(&self.app).await;
         self.app.cloud_projects.stop();
         playback::stop(&self.app);
         self.app.exports.stop_all();
@@ -419,7 +420,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(ideas::resumers(&app));
             resumers.extend(thumbnails::resumers(&app));
             resumers.extend(script_import::resumers(&app));
-            resumers.extend(writer::imports::resumers(&app));
+            resumers.extend(script::imports::resumers(&app));
             cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }
@@ -427,10 +428,10 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     clean::follow(&app);
     cloud_projects::start(&app);
     research_cloud::start(&app);
-    writer::start(&app);
+    script::start(&app);
     script_import::register(&app);
-    writer_handoff::register(&app);
-    writer_auto_edit::start(&app);
+    script_handoff::register(&app);
+    script_auto_edit::start(&app);
     effect_cloud::start(&app);
     ideas::start(&app);
     thumbnails::start(&app);

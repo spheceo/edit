@@ -32,7 +32,7 @@ import { clipStarts, editedAtSource, editedPosition, sameCut, type Item, type Pl
 const SLOW_MS = 150;
 /** This many asks failing in a row: the page's player takes the cut back. */
 const FAILURES = 3;
-/** The monitor's top corners inside its 1 px border (writer.css `--radius`). */
+/** The monitor's top corners inside its 1 px border (script.css `--radius`). */
 const RADIUS = 9;
 /** The edit's id in the window: one for the cut and an audition, so its decoders stay open between them. */
 const EDIT_ID = "script-preview";
@@ -204,7 +204,7 @@ export class WindowPlayer implements Player {
     }, () => {});
   }
 
-  /** The page see-through from <html> down to the screen under `canvas` (index.css `native-preview`, writer.css `data-window`), or as it was. */
+  /** The page see-through from <html> down to the screen under `canvas` (index.css `native-preview`, script.css `data-window`), or as it was. */
   private seeThrough(canvas: HTMLCanvasElement | null) {
     const root = document.documentElement;
     for (const element of this.marked) element.removeAttribute("data-window");

@@ -11,7 +11,7 @@
 
 import type { Clip, Media, Project } from "./generated";
 
-/** The cut's frame rate: script proxies are conformed to 30 fps when they're made (writer/media.ts). */
+/** The cut's frame rate: script proxies are conformed to 30 fps when they're made (script/media.ts). */
 export const CUT_FPS = 30;
 
 /** An item of the cut: a stretch `[startMs, endMs)` of the recording `src`, or a card with no picture. */

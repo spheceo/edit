@@ -1,5 +1,5 @@
 //! What Edit.app's window player reads the script page's recordings from (script/window_sources.ts): the page names
-//! the addresses its cut plays from (`/api/writer/scripts/<id>/proxy`, `…/files/<name>`), and each is answered with
+//! the addresses its cut plays from (`/api/script/scripts/<id>/proxy`, `…/files/<name>`), and each is answered with
 //! the file behind it and what's in it (`{path, width, height, durationMs, fps, sound}`, read by `edit_engine::probe`
 //! once a change), or left out when it isn't here; a preview only in the cloud is answered with this server's stream
 //! of it, so the window plays it from the first picture. Only scripts the person may see are answered.
@@ -26,11 +26,11 @@ static STREAMED: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(Mutex::
 fn file_of(data: &Path, src: &str) -> Option<(String, PathBuf, bool)> {
     let path = src.split(['?', '#']).next().unwrap_or("");
     let path = path
-        .find("/api/writer/scripts/")
+        .find("/api/script/scripts/")
         .and_then(|at| path.get(at..))
         .unwrap_or(path);
     let path = super::decode(path);
-    let rest = path.strip_prefix("/api/writer/scripts/")?;
+    let rest = path.strip_prefix("/api/script/scripts/")?;
     let (id, tail) = rest.split_once('/')?;
     if !store::id_ok(id) {
         return None;
@@ -96,7 +96,7 @@ async fn describe(path: &Path) -> Result<Value, String> {
 /// A script's preview in the cloud as this server's stream of it; `None` when the cloud has none.
 async fn stream(app: &App, data: &Path, id: &str) -> Result<Option<Value>, String> {
     let Some(kept) = app
-        .writer
+        .script
         .sync
         .file_key(data, id, "proxy.mp4")
         .filter(|kept| !kept.key.is_empty())
@@ -110,7 +110,7 @@ async fn stream(app: &App, data: &Path, id: &str) -> Result<Option<Value>, Strin
         format!("?token={}", super::encode(token))
     });
     let url = format!(
-        "http://127.0.0.1:{}/api/writer/scripts/{id}/proxy{token}",
+        "http://127.0.0.1:{}/api/script/scripts/{id}/proxy{token}",
         app.port()
     );
     let source = source_of(&url, &probe(&url).await?);
@@ -140,7 +140,7 @@ pub async fn sources(app: &App, srcs: &[String], readable: impl Fn(&str) -> bool
                     out.insert(src.clone(), source);
                 }
                 Err(error) => diag::warn(
-                    "writer",
+                    "script",
                     &format!(
                         "{}: {} can't be read for the window's player: {error}",
                         id.chars().take(8).collect::<String>(),
@@ -155,7 +155,7 @@ pub async fn sources(app: &App, srcs: &[String], readable: impl Fn(&str) -> bool
                 }
                 Ok(None) => {}
                 Err(error) => diag::warn(
-                    "writer",
+                    "script",
                     &format!("{}: its preview in the cloud can't be read through this server for the window's player: {error}", id.chars().take(8).collect::<String>()),
                 ),
             }

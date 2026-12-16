@@ -220,8 +220,8 @@ describe("YouTube's details", () => {
         ],
       }),
     });
-    const writer = { claims: { perms: ["use", "scripts.interrogation"] } };
-    const answer = await ask("/v1/youtube/check?ids=abcdefghijk,lmnopqrstuv,zzzzzzzzzzz", writer);
+    const scripter = { claims: { perms: ["use", "scripts.interrogation"] } };
+    const answer = await ask("/v1/youtube/check?ids=abcdefghijk,lmnopqrstuv,zzzzzzzzzzz", scripter);
     expect(answer.status).toBe(200);
     expect(await answer.json()).toEqual({
       videos: {
@@ -233,7 +233,7 @@ describe("YouTube's details", () => {
     // One call for all of them.
     expect(calls.length).toBe(1);
     expect((await ask("/v1/youtube/check?ids=abcdefghijk", { claims: { perms: ["use", "ideas.bodycam"] } })).status).toBe(403);
-    expect((await ask("/v1/youtube/check?ids=nope", writer)).status).toBe(400);
+    expect((await ask("/v1/youtube/check?ids=nope", scripter)).status).toBe(400);
   });
 
   it("searches YouTube for a script's footage, best first with each one's length, for whoever edits or writes scripts (Sphe, Nov 18)", async () => {
@@ -246,8 +246,8 @@ describe("YouTube's details", () => {
         ],
       }),
     });
-    const writer = { claims: { perms: ["use", "scripts.interrogation"] } };
-    const answer = await ask("/v1/youtube/search?q=esparza%20trial%20day%203&max=10", writer);
+    const scripter = { claims: { perms: ["use", "scripts.interrogation"] } };
+    const answer = await ask("/v1/youtube/search?q=esparza%20trial%20day%203&max=10", scripter);
     expect(answer.status).toBe(200);
     const { videos } = (await answer.json()) as { videos: Record<string, unknown>[] };
     expect(videos.map((one) => one.id)).toEqual(["lmnopqrstuv", "abcdefghijk"]);
@@ -258,7 +258,7 @@ describe("YouTube's details", () => {
     expect(search.url.searchParams.get("maxResults")).toBe("10");
     expect(search.url.searchParams.get("safeSearch")).toBe("none");
     expect((await ask("/v1/youtube/search?q=x", { claims: { perms: ["use", "ideas.bodycam"] } })).status).toBe(403);
-    expect((await ask("/v1/youtube/search?q=", writer)).status).toBe(400);
+    expect((await ask("/v1/youtube/search?q=", scripter)).status).toBe(400);
   });
 
   it("says so when the relay has no key, or the video isn't there", async () => {

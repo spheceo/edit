@@ -90,7 +90,7 @@ export function ChatShell({
     <PinChat.Provider value={pin}>
       <section
         aria-label={label}
-        // repack-chat: the script pages' base styles leave the chat's own alone (writer.css).
+        // repack-chat: the script pages' base styles leave the chat's own alone (script.css).
         className={cx("repack-chat flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel", className)}
       >
         {header}
@@ -707,7 +707,7 @@ function LiveStatus({ parts, startedAt, said }: { parts: TurnPart[]; startedAt: 
 }
 
 const TOOL_ICONS: Record<string, LucideIcon> = {
-  // A script's run (writer/chat/turn.ts names them; their labels ride in the entry's text).
+  // A script's run (script/chat/turn.ts names them; their labels ride in the entry's text).
   build_script: ScrollText,
   plan_part: FileText,
   read_timeline: FileText,

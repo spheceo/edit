@@ -8,7 +8,7 @@
 //!   edit feedback <ref> --wait …                 `edit wait feedback <ref> …`
 //!
 //! A note is its id as listed (the start of a review note's, or app:<id> for the team's own notes in Edit); the
-//! project is found from it when this machine has heard the review, else given with --project. A Writer script's
+//! project is found from it when this machine has heard the review, else given with --project. A script's
 //! review link or id lists that script's notes (#50).
 
 use crate::client::{is_review_link, Client};
@@ -20,7 +20,7 @@ use crate::table::terminal_columns;
 use crate::{obj, out, Fail, Res};
 
 const USAGE: &str = "usage:
-  edit feedback <project|writer script|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach]] [--json]
+  edit feedback <project|script|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach]] [--json]
   edit feedback done|unfixed|answer <note> \"<words>\" [--project <p>] [--replace] [--json]";
 
 fn chars(text: &str) -> usize {
@@ -57,8 +57,8 @@ fn replies(note: &J) -> String {
     }
 }
 
-/// One line for a Writer script review note (#50).
-pub fn writer_note_line(note: &J, width: usize) -> String {
+/// One line for a script review note (#50).
+pub fn script_note_line(note: &J, width: usize) -> String {
     let id = note.get("id").text();
     let id = if chars(id) > 12 {
         take(id, 10)
@@ -285,15 +285,15 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             .collect();
         return crate::wait::run(client, "wait", &forward).await;
     }
-    // A Writer script's review link or id: the Writer script's review notes (#50).
-    if let Ok(writer) = client.resolve_writer_script(first).await {
-        if is_review_link(first) || writer.get("editProject").is_null() {
+    // A script's review link or id: the script's review notes (#50).
+    if let Ok(found) = client.resolve_script(first).await {
+        if is_review_link(first) || found.get("editProject").is_null() {
             let answer = client
                 .api(
                     "GET",
                     &format!(
-                        "/api/host/writer-scripts/{}/feedback",
-                        encode(writer.get("id").text())
+                        "/api/host/scripts/{}/feedback",
+                        encode(found.get("id").text())
                     ),
                     None,
                 )
@@ -312,9 +312,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             };
             let (title, short) = (script.get("title").text(), script.get("short").text());
             if notes.is_empty() {
-                out(&format!(
-                    "{title} ({short}, Writer script{linked}): no notes"
-                ));
+                out(&format!("{title} ({short}, script{linked}): no notes"));
                 return Ok(());
             }
             let open = notes
@@ -322,13 +320,13 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                 .filter(|note| note.get("status").str() != Some("done"))
                 .count();
             out(&format!(
-                "{title} ({short}, Writer script{linked}): {} note{}, {open} open",
+                "{title} ({short}, script{linked}): {} note{}, {open} open",
                 notes.len(),
                 if notes.len() == 1 { "" } else { "s" }
             ));
             let room = width();
             for note in notes {
-                out(&writer_note_line(note, room));
+                out(&script_note_line(note, room));
             }
             return Ok(());
         }

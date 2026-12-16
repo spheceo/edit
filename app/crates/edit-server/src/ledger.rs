@@ -8,7 +8,7 @@
 //! evicts by project state from it.
 //!
 //! Roots: the cache, `<home>/media`, and Script mode's recordings
-//! (`<home>/writer/scripts/*/.originals/`).
+//! (`<home>/script/scripts/*/.originals/`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -327,7 +327,7 @@ pub struct Root {
 
 /// Script mode's scripts in a data folder.
 pub fn scripts_of(home: &Path) -> PathBuf {
-    home.join("writer").join("scripts")
+    home.join("script").join("scripts")
 }
 
 /// The roots of a data folder: its cache, its media, and the recordings Script mode keeps.
@@ -864,8 +864,8 @@ mod tests {
             cache.join("cloud/proxies/x.mp4"),
         )
         .unwrap();
-        std::fs::create_dir_all(home.path().join("writer/scripts/s1/words")).unwrap();
-        std::fs::write(home.path().join("writer/scripts/s1/words/a.json"), b"{}").unwrap();
+        std::fs::create_dir_all(home.path().join("script/scripts/s1/words")).unwrap();
+        std::fs::write(home.path().join("script/scripts/s1/words/a.json"), b"{}").unwrap();
         let ledger = Ledger::default();
         ledger.use_roots(roots_of(home.path(), &cache));
         assert!(!ledger.covers(&cache));

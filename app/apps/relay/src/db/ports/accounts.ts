@@ -1,6 +1,7 @@
 import { ArgsError, fail as failWith, normalizeId, type Port, type PortCtx } from "../port-kit";
 import { lineOf } from "../rows";
 import { mutation, query, type Doc, type Reader, type Tx } from "../guarded";
+import { SCRIPT_APP } from "../../script_names";
 
 /**
  * accounts.spheceo.com's functions on D1 (accounts repo, convex/accounts.ts),
@@ -53,12 +54,13 @@ export const STARTING_CATALOG: [app: string, feature: string, label: string][] =
   ["edit", "export", "Modal exports"],
   ["edit", "ai", "AI Gateway chat"],
   ["edit", "drive", "Google Drive and Docs"],
-  ["writer", "use", "Sign in; ElevenLabs"],
-  ["writer", "ai", "Gemini"],
-  ["writer", "drive", "Drive and Docs export and comments"],
-  ["writer", "trello", "Trello"],
-  ["writer", "proxy", "DataImpulse proxy"],
-  ["writer", "cloud", "Reviews (R2, Convex)"],
+  // The scripts app's own permissions, from before script mode was Edit's, under the app id accounts keeps for it.
+  [SCRIPT_APP, "use", "Sign in; ElevenLabs"],
+  [SCRIPT_APP, "ai", "Gemini"],
+  [SCRIPT_APP, "drive", "Drive and Docs export and comments"],
+  [SCRIPT_APP, "trello", "Trello"],
+  [SCRIPT_APP, "proxy", "DataImpulse proxy"],
+  [SCRIPT_APP, "cloud", "Reviews (R2, Convex)"],
   ["repack", "use", "Sign in"],
   ["accounts", "admin", "Admin: people and permissions"],
 ];

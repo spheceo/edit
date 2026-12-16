@@ -223,7 +223,7 @@ export interface ExportActivity {
 
 /**
  * What the app's own pages start (a project, a script) is a person's, so it isn't a test one (dev_projects.ts,
- * writer/store.ts TEST_FILE): anything else that asks the server is. A browser an agent drives says it's automated
+ * script/store.ts TEST_FILE): anything else that asks the server is. A browser an agent drives says it's automated
  * (`navigator.webdriver`): what it makes is a test one, as an API call's is.
  */
 export const byPerson = (): { person?: true } => (navigator.webdriver ? {} : { person: true });
@@ -443,13 +443,13 @@ export const api = {
   unfetchableFootage: (id: string) => request<{ missing: { source: string; name: string; why: string }[] }>("POST", `/api/projects/${id}/footage/check`),
   /** Brings the cleared footage back from where it came from: a replacement link by source, and the sources to go on without. */
   bringFootageBack: (id: string, replacements: Record<string, string>, leave: string[]) => request<{ started: boolean }>("POST", `/api/projects/${id}/footage/back`, { replacements, leave }),
-  /** Writer's scripts in the cloud, newest first, each with the project made from it here. */
-  writerScripts: () => request<{ scripts: WriterScriptRow[] }>("GET", "/api/writer/handoff"),
-  /** Makes an Edit project from a Writer script and starts its import: the channel's (V2) when one is given, else the script's own channel's while V2 is on. */
-  importWriter: (id: string, made: { channel?: string; compilation?: boolean; form?: "long" | "short" } = {}) => request<{ project: string }>("POST", `/api/writer/handoff/${id}/import`, made),
+  /** script mode's scripts in the cloud, newest first, each with the project made from it here. */
+  scriptRows: () => request<{ scripts: ScriptRow[] }>("GET", "/api/script/handoff"),
+  /** Makes an Edit project from a script and starts its import: the channel's (V2) when one is given, else the script's own channel's while V2 is on. */
+  importScript: (id: string, made: { channel?: string; compilation?: boolean; form?: "long" | "short" } = {}) => request<{ project: string }>("POST", `/api/script/handoff/${id}/import`, made),
 };
 
-export interface WriterScriptRow {
+export interface ScriptRow {
   id: string;
   title: string;
   rev: number;
@@ -458,7 +458,7 @@ export interface WriterScriptRow {
   /** Who started it. */
   createdBy?: Creator | null;
   project: string | null;
-  /** Sent to Edit from Writer ("Send to Edit"): when, by whom, and whether the script changed since. */
+  /** Sent to Edit from script mode ("Send to Edit"): when, by whom, and whether the script changed since. */
   handoff: { at: number; by: string | null; changed: boolean } | null;
   /** Its footage clips and running time; `built` when it has clips to edit (not a source still being researched). */
   clips: number;
@@ -466,7 +466,7 @@ export interface WriterScriptRow {
   built: boolean;
   /** When its first build was saved (Home's New; absent on scripts built before Nov 18). */
   builtAt?: number;
-  /** Its kind of video, when Writer says. */
+  /** Its kind of video, once it has one. */
   style: Style | null;
   /** The channel it's for. */
   channel?: string;
@@ -476,7 +476,7 @@ export interface WriterScriptRow {
   runFailed?: { at: number; error: string } | null;
   /** Its note, left from Home's ⋯. */
   note?: string;
-  /** A test script (writer/store.ts TEST_FILE): hidden on Home unless `shown`. */
+  /** A test script (script/store.ts TEST_FILE): hidden on Home unless `shown`. */
   test?: boolean;
   shown?: boolean;
 }

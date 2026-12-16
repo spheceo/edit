@@ -314,7 +314,7 @@
       "client": {
         "status": 403,
         "body": {
-          "error": "Only the edit: and reviews: functions Edit calls, and Writer's script reads, can be called."
+          "error": "Only the edit: and reviews: functions Edit calls, and script mode's reads, can be called."
         }
       },
       "keyOn": "Only the edit:"

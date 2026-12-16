@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { avatarSrc } from "./api";
 import type { Creator } from "./types";
 
-/** Each person's photo, asked for once per page (Writer keeps the file). */
+/** Each person's photo, asked for once per page (the server keeps the file). */
 const photos = new Map<string, Promise<string | null>>();
 function photoOf(creator: Creator) {
   const key = `${creator.sub}\n${creator.picture}`;

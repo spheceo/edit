@@ -9,7 +9,6 @@
     "./patch": "./src/patch.ts",
     "./problems": "./src/problems.ts",
     "./script": "./src/script.ts",
-    "./writer": "./src/script.ts",
     "./ideas": "./src/ideas.ts",
     "./later": "./src/later.ts",
     "./thumbnails": "./src/thumbnails.ts",

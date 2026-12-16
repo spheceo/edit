@@ -78,10 +78,9 @@ namespace_id = "7701"
 limit = 4
 period = 60
 
-# Script mode's cloud calls a minute per person (/v1/cloud/writer/*: the sync's
-# pulls and pushes, review polling, fixing check-ins, the footage handoff), as
-# Writer's relay allowed them: 4 a minute (BURST) stalled the sync. 7710: not a
-# namespace Writer's relay uses either.
+# Script mode's cloud calls a minute per person (/v1/cloud/scripts/*: the sync's
+# pulls and pushes, review polling, fixing check-ins, the footage handoff):
+# 4 a minute (BURST) stalled the sync. 7710: no other relay's namespace.
 [[ratelimits]]
 name = "CLOUD_BURST"
 namespace_id = "7710"
@@ -110,8 +109,8 @@ namespace_id = "7702"
 limit = 30
 period = 60
 
-# The review page's Google Docs exports a minute per person (moved from
-# Writer's relay, which allowed about as many). 7711: no other relay's.
+# The review page's Google Docs exports a minute per person. 7711: no other
+# relay's.
 [[ratelimits]]
 name = "DOCS_BURST"
 namespace_id = "7711"

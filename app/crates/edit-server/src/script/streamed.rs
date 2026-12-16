@@ -187,7 +187,7 @@ pub async fn from_youtube(
         .await
         .map_err(|error| error.message().to_owned())?;
     diag::info(
-        "writer",
+        "script",
         &format!(
             "YouTube {id} downloaded and put in Edit's originals ({} MB); its copy on {} stays while there's room",
             size / 1_000_000,

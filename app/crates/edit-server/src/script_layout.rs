@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use edit_core::{Clip, ClipContent, MediaKind, Project, ScriptBlock, TextStyle, TrackKind};
 use serde_json::{json, Value};
 
-use crate::writer::preview;
+use crate::script::preview;
 
 /// A cut-in card's length before its voice-over is placed (seconds).
 pub const CUT_IN_SECONDS: f64 = 3.0;
@@ -984,7 +984,7 @@ mod tests {
                 .unwrap(),
         );
         project.script = Some(edit_core::Script {
-            source: Some("writer:s1".to_owned()),
+            source: Some("script:s1".to_owned()),
             blocks: serde_json::from_value(json!([
                 {"kind": "footage", "url": "u", "file": "f1", "start": 10.0, "end": 14.0, "label": "00:10 - 00:14", "media": "m1"},
                 {"kind": "narration", "text": "Two weeks later, the detectives came back."},

@@ -84,7 +84,7 @@ echo "==> qjs starts as signed"
 echo "==> edit-firecrawl starts as signed"
 
 # The signed server must start and answer before anything ships: a program can hang
-# at start under the hardened runtime (Writer's, Oct 23), which only this signing
+# at start under the hardened runtime (script mode's, Oct 23), which only this signing
 # shows. `edit serve` as the team runs it: the command hands it to the window's
 # binary (Contents/MacOS/edit-window serve), the UI inside it.
 echo "==> The signed server starts"

@@ -6,8 +6,8 @@ const signedIn = (perms: string[], admin = false) => ({ person: { email: "a@b.c"
 
 describe("what the signed-in person may do", () => {
   it("someone who only writes scripts makes no videos, so Home sends them to Scripts", () => {
-    const writer = signedIn(["use", "scripts.foia-compilation"]);
-    expect([makesVideos(writer), writesScripts(writer)]).toEqual([false, true]);
+    const scripter = signedIn(["use", "scripts.foia-compilation"]);
+    expect([makesVideos(scripter), writesScripts(scripter)]).toEqual([false, true]);
   });
 
   it("`use` alone opens nothing; an admin and nobody signed in have everything", () => {

@@ -21,6 +21,7 @@
 // what its poll cost anyway. A table no server follows has no topic and costs nothing.
 
 import type { D1, D1Result, D1Statement } from "./d1";
+import { SCRIPTS_TABLE } from "../script_names";
 
 /** Each followed table's topic: what an Edit server (team_feed.ts) or its page reads on a timer. */
 export const TOPICS: Record<string, string> = {
@@ -37,7 +38,7 @@ export const TOPICS: Record<string, string> = {
   ideas: "ideas",
   thumbnails: "thumbnails",
   thumbnailAssets: "thumbnails",
-  writerScripts: "scripts",
+  [SCRIPTS_TABLE]: "scripts",
 };
 
 /**

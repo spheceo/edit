@@ -8,8 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 delete (Element.prototype as { animate?: unknown }).animate;
 
 const mocks = vi.hoisted(() => ({
-  writerScripts: vi.fn(),
-  importWriter: vi.fn(),
+  scriptRows: vi.fn(),
+  importScript: vi.fn(),
   createProject: vi.fn(),
   attachScript: vi.fn(),
   deleteProject: vi.fn(),
@@ -31,8 +31,8 @@ vi.mock("../lib/api", async () => {
     ...actual,
     api: {
       ...actual.api,
-      writerScripts: (...args: unknown[]) => mocks.writerScripts(...args),
-      importWriter: (...args: unknown[]) => mocks.importWriter(...args),
+      scriptRows: (...args: unknown[]) => mocks.scriptRows(...args),
+      importScript: (...args: unknown[]) => mocks.importScript(...args),
       createProject: (...args: unknown[]) => mocks.createProject(...args),
       attachScript: (...args: unknown[]) => mocks.attachScript(...args),
       deleteProject: (...args: unknown[]) => mocks.deleteProject(...args),
@@ -136,7 +136,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   useChannels.setState({ channels: [channel] });
   useEditor.setState({ toast: mocks.toast } as never);
-  mocks.writerScripts.mockResolvedValue({
+  mocks.scriptRows.mockResolvedValue({
     scripts: [
       {
         id: "script-1",
@@ -154,7 +154,7 @@ beforeEach(() => {
       },
     ],
   });
-  mocks.importWriter.mockResolvedValue({ project: "proj-from-script" });
+  mocks.importScript.mockResolvedValue({ project: "proj-from-script" });
   mocks.createProject.mockResolvedValue({ project: { id: "proj-doc" } });
   mocks.attachScript.mockResolvedValue({ ok: true });
   mocks.deleteProject.mockResolvedValue({ ok: true });
@@ -196,7 +196,7 @@ describe("NewProject auto-start after import", () => {
     await act(async () => {
       toggle.click();
     });
-    expect(mocks.importWriter).not.toHaveBeenCalled();
+    expect(mocks.importScript).not.toHaveBeenCalled();
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(document.querySelector('input[placeholder*="Start the editing workflow"]')).toBeNull();
     expect(findButton("Import footage").disabled).toBe(false);
@@ -207,7 +207,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importWriter).toHaveBeenCalledWith("script-1", { channel: "ch-test" });
+    expect(mocks.importScript).toHaveBeenCalledWith("script-1", { channel: "ch-test" });
     expect(mocks.firstPrompt).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(mocks.navigate).toHaveBeenCalledWith("/p/proj-from-script");
@@ -229,7 +229,7 @@ describe("NewProject auto-start after import", () => {
 
   it("respects the choice for edits from a pasted Google Doc and hides the toggle for blank edits", async () => {
     const onClose = vi.fn();
-    mocks.writerScripts.mockResolvedValue({ scripts: [] });
+    mocks.scriptRows.mockResolvedValue({ scripts: [] });
     await renderDialog({ work: "edit", onClose });
     pickChannel();
 

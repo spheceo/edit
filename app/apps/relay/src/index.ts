@@ -208,7 +208,7 @@ export default {
     if (url.pathname.startsWith("/v1/3dtiles/")) return withCors(await tiles(request, url, env));
     if (url.pathname === "/v1/geocode") return geocode(request, url, env);
     if (url.pathname === "/v1/outline") return outline(request, url, env);
-    // Google Docs exports of a script for the review page (moved from Writer's relay): anyone signed in to
+    // Google Docs exports of a script for the review page (script mode's): anyone signed in to
     // the review site (aud "feedback"), a few a minute each; the team account's token stays here.
     if ((url.pathname === "/v1/docs/export" && request.method === "POST") || (url.pathname === "/v1/docs/exports" && request.method === "GET")) {
       const found = await caller(request, env, "feedback").catch((error: unknown) => {
@@ -221,7 +221,7 @@ export default {
       if (!(await env.DOCS_BURST.limit({ key: found.kind === "person" ? found.sub : "unknown" })).success) return json(429, { error: "Too many Docs requests at once; try again in a minute." });
       return url.pathname === "/v1/docs/export" ? exportDoc(request, env) : listDocs(url.searchParams.get("script") ?? "", env);
     }
-    // Trello for Script mode's imports (moved from Writer's relay), and the one write Edit needs (moving a card): people who edit or write scripts, a
+    // Trello for Script mode's imports, and the one write Edit needs (moving a card): people who edit or write scripts, a
     // channel's included (Sphe, Nov 21: "a channel I've given a person access to should be all they need").
     if ((url.pathname === "/v1/trello/card" || url.pathname === "/v1/trello/cards") && request.method === "GET") {
       const found = await allow(request, env, "use", "trello");
@@ -281,7 +281,7 @@ export default {
       if (!mayIdeas(found)) return json(403, { error: NO_IDEAS });
       return openartRoute(request, url, env);
     }
-    // The YouTube proxy, to signed-in people only (as Writer's relay gives it): installed Edits carry no
+    // The YouTube proxy, to signed-in people only: installed Edits carry no
     // keys, so a teammate's download YouTube refused had no proxy to fall back on (Oct 30).
     if (url.pathname === "/v1/proxy" && request.method === "GET") {
       const found = await allow(request, env, "use", "proxy");

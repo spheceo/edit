@@ -30,7 +30,7 @@ export function useUntaughtChannel(): string | null {
  * The channel's title while one of its lanes (and its group's) is still
  * empty, read again whenever `busy` settles; null when it's taught, has no
  * channel, or couldn't be read (never taken for untaught). Script mode's page
- * says so for its Script lane (the server's writer/scripting.ts needsTeaching).
+ * says so for its Script lane (the server's script/scripting.ts needsTeaching).
  */
 export function useUntaughtLane(channel: string | null, lane: "edit" | "script", busy = false): string | null {
   const [empty, setEmpty] = useState<string | null>(null);

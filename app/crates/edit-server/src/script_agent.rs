@@ -1,20 +1,20 @@
-//! The Writer Agent's turns (script/build.ts, revise.ts, scripting.ts, plan.ts, turn_tools.ts, chat.ts): Claude Code
+//! The script agent's turns (script/build.ts, revise.ts, scripting.ts, plan.ts, turn_tools.ts, chat.ts): Claude Code
 //! writing a script from its footage, and changing a written one as the person asks, each a job of the script's
-//! (`writer.jobs`: one at a time, its stage on the page, Stop heard) on its own scoped MCP server.
+//! (`script.jobs`: one at a time, its stage on the page, Stop heard) on its own scoped MCP server.
 //!
-//! - A build (`POST /api/writer/scripts/{id}/build`, `{note?, kind?, review?}`) gives Claude the whole transcript, one
-//!   line per sentence led by its first word's id, and the build's tools on `/mcp/writer/{token}`: the plan is put
+//! - A build (`POST /api/script/scripts/{id}/build`, `{note?, kind?, review?}`) gives Claude the whole transcript, one
+//!   line per sentence led by its first word's id, and the build's tools on `/mcp/script/{token}`: the plan is put
 //!   together in steps (`add_items`, `remove_items`, `read_plan`) and `finish` checks it whole (every clip a range of
 //!   word ids in order, every cut-in's narration as it will be read: no editor's note in it, no em dash unless the
 //!   channel's teaching uses them, at most 6,000 characters) before it's kept. The kept plan becomes the script's
 //!   clips (each footage clip breathing a little either side, never into another word; a cut-in 3 s), `builtAt` set,
 //!   the version before kept, and the report said in the chat.
-//! - A revision (`POST /api/writer/scripts/{id}/revise`, `{request, focus?}`) gives Claude the script and the turn's
-//!   tools on `/mcp/writer-turn/{token}`: `read_script`, `set_narration`, `remove_clips`, `add_cut_in`, `add_clip`,
+//! - A revision (`POST /api/script/scripts/{id}/revise`, `{request, focus?}`) gives Claude the script and the turn's
+//!   tools on `/mcp/script-turn/{token}`: `read_script`, `set_narration`, `remove_clips`, `add_cut_in`, `add_clip`,
 //!   and the case's research on the web (`search_web`, `read_page`). What it changed is saved once, as Claude's
 //!   version, and its answer said in the chat.
 //!
-//! Every write goes through `Writer::update` (refused while another computer holds the script's lock), and the
+//! Every write goes through `ScriptMode::update` (refused while another computer holds the script's lock), and the
 //! script's lock is touched as the turn works so it stays this computer's. A turn's cost is the job's.
 //!
 //! Not here (yet): learning a channel's style from a note, footage linked in a note brought in first, a hunt for more
@@ -34,8 +34,8 @@ use serde_json::{json, Value};
 
 use crate::http::error::bad;
 use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
-use crate::writer::jobs::{Job, Work};
-use crate::writer::{chat, store, versions};
+use crate::script::jobs::{Job, Work};
+use crate::script::{chat, store, versions};
 use crate::{claude, diag, App};
 
 /// A cut-in card's length on the script's clock.
@@ -49,10 +49,10 @@ pub static TURN_TIME: Mutex<Duration> = Mutex::new(Duration::from_secs(40 * 60))
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
-        .route("/api/writer/scripts/{id}/revise", post(revise_route))
+        .route("/api/script/scripts/{id}/revise", post(revise_route))
         .route(
-            "/api/writer/scripts/{id}/auto-edit",
-            post(crate::writer_auto_edit::route),
+            "/api/script/scripts/{id}/auto-edit",
+            post(crate::script_auto_edit::route),
         )
 }
 
@@ -75,7 +75,7 @@ fn answered(done: Result<Value, String>) -> Response {
     }
 }
 
-/// `POST /api/writer/scripts/{id}/build` (with the S7a GET of its status).
+/// `POST /api/script/scripts/{id}/build` (with the S7a GET of its status).
 pub async fn build_route(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
@@ -111,9 +111,9 @@ async fn revise_route(
 }
 
 fn script_of(app: &App, id: &str) -> Result<(PathBuf, PathBuf, Value), String> {
-    let data = crate::writer::data_of(app);
+    let data = crate::script::data_of(app);
     let script = app
-        .writer
+        .script
         .read_for(app, &data, id)
         .map_err(|error| error.message)?;
     let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
@@ -342,7 +342,7 @@ async fn turn(
     let binary = crate::agent::binary(app)
         .await
         .ok_or(claude::NOT_INSTALLED)?;
-    let cwd = app.store.home().join("writer").join("claude");
+    let cwd = app.store.home().join("script").join("claude");
     let _ = std::fs::create_dir_all(&cwd);
     let choice = app.agent.choice();
     let mut options = claude::base(&binary, &cwd);
@@ -354,10 +354,10 @@ async fn turn(
         options.effort = Some(choice.effort.clone());
     }
     options.tools = Some(Vec::new());
-    options.allowed_tools = vec!["mcp__writer".to_owned()];
+    options.allowed_tools = vec!["mcp__script".to_owned()];
     options.permission_mode = Some("dontAsk".to_owned());
     options.mcp_servers.insert(
-        "writer".to_owned(),
+        "script".to_owned(),
         json!({"type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}/{token}", app.port(), server.path())}),
     );
     let message = claude::user_message(&prompt, &[]);
@@ -368,7 +368,7 @@ async fn turn(
     let time = *TURN_TIME.lock();
     let ran = tokio::select! {
         ran = claude::run_turn(&options, &message, time, move |message| {
-            locks.writer.locks.touch(&id);
+            locks.script.locks.touch(&id);
             if message.get("type").and_then(Value::as_str) == Some("assistant") {
                 for part in message.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
                     if part.get("type").and_then(Value::as_str) == Some("text") {
@@ -383,11 +383,11 @@ async fn turn(
             while !job.is_stopped() {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-        } => return Err(crate::writer::jobs::STOPPED.to_owned()),
+        } => return Err(crate::script::jobs::STOPPED.to_owned()),
     };
     if let Some(error) = ran.error {
         diag::warn(
-            "writer",
+            "script",
             &format!("{label}: Claude stopped: {}", diag::gist(&error, 300)),
         );
         return Err(format!("Claude stopped: {}", diag::gist(&error, 300)));
@@ -602,7 +602,7 @@ pub fn start_build(
     if !note.trim().is_empty() {
         chat::add(&dir, chat::turn("user", &note, None, false, &[]));
     }
-    app.writer
+    app.script
         .jobs
         .start(&data, id, &title, work, move |job| async move {
             build(&app_run, job, &id_run, &dir, &note, kind.as_deref()).await
@@ -621,7 +621,7 @@ async fn build(
     let draft = Arc::new(Mutex::new(Draft::default()));
     let token = crate::ideas::types::hex_token(16);
     app.mcp.scoped.open(
-        Server::Writer,
+        Server::Script,
         &token,
         Arc::new(BuildTools {
             script: script.clone(),
@@ -643,14 +643,14 @@ async fn build(
     let ran = turn(
         app,
         &job,
-        Server::Writer,
+        Server::Script,
         &token,
         BUILD_SYSTEM.to_owned(),
         prompt,
-        &format!("Writer {id} build"),
+        &format!("Script {id} build"),
     )
     .await;
-    app.mcp.scoped.close(Server::Writer, &token);
+    app.mcp.scoped.close(Server::Script, &token);
     let (said, cost) = match ran {
         Ok(done) => done,
         Err(error) => {
@@ -673,7 +673,7 @@ async fn build(
     job.stage("Saving");
     let before = store::read(dir).map_err(|error| error.message)?;
     let after = app
-        .writer
+        .script
         .update(
             dir,
             |script| {
@@ -873,7 +873,7 @@ impl scoped::Session for TurnTools {
         };
         Box::pin(async move {
             if !alive {
-                return ToolResult::text(Server::WriterTurn.ended(), true);
+                return ToolResult::text(Server::ScriptTurn.ended(), true);
             }
             let done = match local {
                 Some(done) => done,
@@ -941,7 +941,7 @@ pub fn start_revise(app: &Arc<App>, id: &str, request: &str) -> Result<Value, St
     let title = store::text(&script, "title").to_owned();
     chat::add(&dir, chat::turn("user", request, None, false, &[]));
     let (app_run, request, id_run) = (Arc::clone(app), request.to_owned(), id.to_owned());
-    app.writer.jobs.start(
+    app.script.jobs.start(
         &data,
         id,
         &title,
@@ -965,7 +965,7 @@ async fn revise(
     let changed = Arc::new(Mutex::new(0));
     let token = crate::ideas::types::hex_token(16);
     app.mcp.scoped.open(
-        Server::WriterTurn,
+        Server::ScriptTurn,
         &token,
         Arc::new(TurnTools {
             app: Arc::downgrade(app),
@@ -977,14 +977,14 @@ async fn revise(
     let ran = turn(
         app,
         &job,
-        Server::WriterTurn,
+        Server::ScriptTurn,
         &token,
         REVISE_SYSTEM.to_owned(),
         prompt,
-        &format!("Writer {id} revision"),
+        &format!("Script {id} revision"),
     )
     .await;
-    app.mcp.scoped.close(Server::WriterTurn, &token);
+    app.mcp.scoped.close(Server::ScriptTurn, &token);
     let (said, cost) = match ran {
         Ok(done) => done,
         Err(error) => {
@@ -1001,7 +1001,7 @@ async fn revise(
             .cloned()
             .unwrap_or_else(|| json!([]));
         let after = app
-            .writer
+            .script
             .update(
                 dir,
                 |script| {

@@ -13,7 +13,7 @@
  * footage here. It goes a whole source at a time (`drive:<id>` with every
  * excerpt of it), and only when nothing else names that source: no other
  * project whose footage isn't cleared and that isn't due as well (projects
- * all due clear what they share together, each recording it), no live Writer script still
+ * all due clear what they share together, each recording it), no live script still
  * holding it (`holds`), idea, thumbnail or note. What goes is only ever under `edit/originals/`,
  * `edit/excerpts/`, `edit/proxies/` and `edit/pieces/`; a project's body,
  * chat, analysis, exports and review files are never touched.
@@ -184,7 +184,7 @@ const YOUTUBE = /(?:youtube\.com\/(?:watch\?v=|shorts\/|live\/)|youtu\.be\/)([A-
 const DRIVE = /drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?(?:export=download&)?id=)([A-Za-z0-9_-]{20,})/g;
 
 /**
- * The footage sources a text names, in any of the ways Edit and Writer
+ * The footage sources a text names, in any of the ways Edit and script mode
  * write them: a registry source (`drive:<id>`, an excerpt's `#…` left
  * off), a key under `edit/` (also URL-encoded, as a preview's address is),
  * a Drive or YouTube link. A post's original is named by its folder
@@ -237,7 +237,7 @@ export function footageOf(text: string): Footage | null {
   return { media: out, refs: identities(text) };
 }
 
-/** A live Writer script as the sweep sees it. */
+/** A live script as the sweep sees it. */
 export interface SweepScript {
   scriptId: string;
   title: string;
@@ -270,7 +270,7 @@ export function holds(script: SweepScript, projectRefs: Set<string>, now: number
 export interface PlanInput {
   now: number;
   projects: SweepProject[];
-  /** Writer's live scripts: each holds what it names while `holds` says so. */
+  /** The live scripts: each holds what it names while `holds` says so. */
   scripts: SweepScript[];
   /** What the ideas, thumbnails and notes name, each with who names it. */
   held: Map<string, string>;
@@ -308,7 +308,7 @@ export function plan(input: PlanInput): Planned[] {
   const held = new Map(input.held);
   for (const script of input.scripts) {
     if (!holds(script, projectRefs, input.now)) continue;
-    for (const ref of script.refs) if (!held.has(ref)) held.set(ref, `a Writer script (${script.title})`);
+    for (const ref of script.refs) if (!held.has(ref)) held.set(ref, `a script (${script.title})`);
   }
   // A project whose body couldn't be read may use anything: then nothing is cleared.
   const unread = input.projects.filter((project) => project.footage === null && !project.cleared);

@@ -20,8 +20,7 @@ import { projectsPagePorts } from "./ports/projects-page";
 import { reviewPagePorts } from "./ports/review-page";
 import { reviewsPorts } from "./ports/reviews";
 import { seenPorts } from "./ports/seen";
-import { writerPorts } from "./ports/writer";
-import { writerSupportPorts } from "./ports/writer-support";
+import { scriptPorts } from "./ports/scripts";
 
 /**
  * The Convex functions as D1 runs them (D1_REWRITE.md, "Each write's real
@@ -67,10 +66,9 @@ export const PORTS = portsOf([
   ...reviewPagePorts,
   // Projects, locks, bodies and their sweep (convex/edit.ts).
   ...projectPorts,
-  // Ideas, thumbnails and Writer (convex/ideas.ts, thumbnails.ts, writer.ts, writerSupport.ts).
+  // Ideas, thumbnails and scripts (convex/ideas.ts, thumbnails.ts, and the scripts' functions).
   ...ideaPorts,
-  ...writerPorts,
-  ...writerSupportPorts,
+  ...scriptPorts,
   // Accounts (convex/accounts.ts), the accounts Worker's store.
   ...accountsPorts,
 ]);
@@ -150,7 +148,7 @@ export { livePortCtx };
 
 /**
  * One port's value as the relay itself asks it (no caller: what it reads to
- * judge a call, ideas.ts and writer_cloud.ts): undefined when it refused,
+ * judge a call, ideas.ts and script_cloud.ts): undefined when it refused,
  * isn't there or failed, as a Convex call that didn't answer.
  */
 export async function portValue(db: D1, kind: string, path: string, args: Record<string, unknown>): Promise<unknown> {

@@ -10,7 +10,7 @@ import { Playhead, type Item } from "./playback";
 import { inWindow, monitor } from "./testing/window";
 import { WindowPlayer } from "./window-player";
 
-const SRC = "/api/writer/scripts/s/proxy?v=1";
+const SRC = "/api/script/scripts/s/proxy?v=1";
 const proxy: CutSource = { path: "/scripts/s/proxy.mp4", width: 1280, height: 720, durationMs: 600_000, fps: 30, sound: true };
 // 20 s of footage from 1:00, a 4 s card, 10 s from 0:05, a 3 s card: 37 s, 1110 frames.
 const clips = [

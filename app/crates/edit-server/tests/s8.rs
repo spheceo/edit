@@ -389,7 +389,7 @@ def text_of(message):
     return "".join(block.get("text", "") for block in content if block.get("type") == "text")
 
 def call(tool, arguments):
-    config = json.loads(arg("--mcp-config"))["mcpServers"]["writer"]
+    config = json.loads(arg("--mcp-config"))["mcpServers"]["script"]
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}).encode()
     request = urllib.request.Request(config["url"], data=body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, method="POST")
     with urllib.request.urlopen(request, timeout=60) as answer:
@@ -401,7 +401,7 @@ def call(tool, arguments):
 def turn(message):
     text = text_of(message)
     log({"prompt": text, "system": arg("--system-prompt") or arg("--append-system-prompt") or ""})
-    emit({"type": "system", "subtype": "init", "session_id": session, "model": arg("--model"), "cwd": os.getcwd(), "tools": ["Read"], "mcp_servers": [{"name": "writer", "status": "connected"}]})
+    emit({"type": "system", "subtype": "init", "session_id": session, "model": arg("--model"), "cwd": os.getcwd(), "tools": ["Read"], "mcp_servers": [{"name": "script", "status": "connected"}]})
     script = {"calls": [], "answer": "Done."}
     if os.path.exists(SCRIPT):
         with open(SCRIPT) as f:

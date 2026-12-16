@@ -57,7 +57,7 @@ const TOOLS: Record<string, [doing: string, did: string]> = {
   ],
   read_script: ["Reading the script", "Read the script"],
   write_cut_ins: ["Drafting narration changes", "Proposed narration changes"],
-  // Edit's script build (server/src/writer/build.ts), in Repack's words.
+  // Edit's script build (server/src/script/build.ts), in Repack's words.
   set_outline: ["Outlining the script", "Outlined the script"],
   set_opening: ["Choosing the opening", "Chose the opening"],
   add_section: ["Writing a section", "Wrote a section"],
@@ -67,7 +67,7 @@ const TOOLS: Record<string, [doing: string, did: string]> = {
   replace_items: ["Rewriting clips and cut-ins", "Rewrote clips and cut-ins"],
   remove_items: ["Removing clips", "Removed clips"],
   finish: ["Finishing the script", "Finished the script"],
-  // The chat's own tools (server/src/writer/turn_tools.ts).
+  // The chat's own tools (server/src/script/turn_tools.ts).
   pull_feedback: ["Pulling the review's feedback", "Pulled the review's feedback"],
   search_web: ["Searching the web", "Searched the web"],
   read_page: ["Reading a page", "Read a page"],

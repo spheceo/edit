@@ -2012,7 +2012,7 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Writer's whole Doc text, each link as `label <URL>`, read as the Doc would be.
+/// script mode's whole Doc text, each link as `label <URL>`, read as the Doc would be.
 pub fn parse_script_text(text: &str, title: &str) -> Parsed {
     let Some(linked) = Regex::new(r"<\s*(https?://[^\s<>]+)\s*>").ok() else {
         return Parsed::default();
@@ -2576,7 +2576,7 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
     look_up_finished(app, &mut blocks).await?;
     if !dropped.is_empty() {
         crate::diag::info(
-            "writer",
+            "script",
             &format!(
                 "the same source pasted twice, read once: {}",
                 dropped

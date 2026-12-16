@@ -65,7 +65,7 @@ const settle = () =>
 function show(given: Script, open = true) {
   if (root === null) {
     const container = document.createElement("div");
-    container.className = "writer-root";
+    container.className = "script-root";
     document.body.append(container);
     root = createRoot(container);
   }

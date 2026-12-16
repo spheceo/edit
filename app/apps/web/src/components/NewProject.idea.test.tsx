@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 delete (Element.prototype as { animate?: unknown }).animate;
 
 const mocks = vi.hoisted(() => ({
-  writerScripts: vi.fn(),
+  scriptRows: vi.fn(),
   navigate: vi.fn(),
   toast: vi.fn(),
   checkVideos: vi.fn(),
@@ -23,7 +23,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../lib/api", async () => {
   const actual = await vi.importActual<typeof import("../lib/api")>("../lib/api");
-  return { ...actual, api: { ...actual.api, writerScripts: (...args: unknown[]) => mocks.writerScripts(...args) } };
+  return { ...actual, api: { ...actual.api, scriptRows: (...args: unknown[]) => mocks.scriptRows(...args) } };
 });
 
 vi.mock("../script/api", () => ({
@@ -111,7 +111,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   CHANNELS.list = [channel("ch-ted", "Inspector Ted"), channel("ch-snax", "Snax Dirt")];
   useEditor.setState({ toast: mocks.toast } as never);
-  mocks.writerScripts.mockResolvedValue({ scripts: [] });
+  mocks.scriptRows.mockResolvedValue({ scripts: [] });
   mocks.checkVideos.mockResolvedValue([{ url: "https://youtu.be/abc123", title: "Suspect Chase", durationMs: 600_000, reuse: false, problem: null, warning: null }]);
   mocks.importYoutube.mockResolvedValue({ id: "yt-1" });
 });

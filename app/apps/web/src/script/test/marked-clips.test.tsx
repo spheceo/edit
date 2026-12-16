@@ -117,7 +117,7 @@ describe("Marked clips", () => {
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     localStorage.clear();
-    localStorage.setItem("writer.view.footage", "script");
+    localStorage.setItem("script.view.footage", "script");
     vi.stubGlobal("fetch", () => new Promise(() => {}));
     startRevision.mockReset();
     startRevision.mockResolvedValue({ startedAt: Date.now() });

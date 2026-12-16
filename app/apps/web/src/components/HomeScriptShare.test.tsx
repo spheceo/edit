@@ -9,7 +9,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAccount } from "../lib/account";
-import type { WriterScriptRow } from "../lib/api";
+import type { ScriptRow } from "../lib/api";
 import type { Script, ShareFailed, Sharing } from "../script/types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -23,8 +23,8 @@ vi.mock("../script/api", async (original) => {
 const { ScriptTableRow } = await import("./Home");
 const { ContextMenuHost } = await import("./ContextMenu");
 
-const row = (id: string, title: string, extra: Partial<WriterScriptRow> = {}): WriterScriptRow =>
-  ({ id, title, rev: 1, updatedAt: 1, updatedBy: null, createdBy: null, project: null, handoff: null, clips: 4, durationMs: 600_000, built: true, style: null, ...extra }) as WriterScriptRow;
+const row = (id: string, title: string, extra: Partial<ScriptRow> = {}): ScriptRow =>
+  ({ id, title, rev: 1, updatedAt: 1, updatedBy: null, createdBy: null, project: null, handoff: null, clips: 4, durationMs: 600_000, built: true, style: null, ...extra }) as ScriptRow;
 
 const SENDING: Sharing = { startedAt: 1, stage: "uploading the footage 46%", version: 2, progress: 0.46, leftS: 240, steps: [{ kind: "check", state: "done" }, { kind: "script", state: "done" }, { kind: "footage", state: "current", total: 100, done: 46 }, { kind: "publish", state: "waiting" }] };
 const PUBLISHING: Sharing = { startedAt: 1, stage: "publishing", version: 1, progress: null, leftS: null, steps: [{ kind: "script", state: "done" }, { kind: "publish", state: "current" }] };
@@ -49,7 +49,7 @@ const settle = () =>
     for (let n = 0; n < 10; n++) await Promise.resolve();
   });
 
-type Given = { script: WriterScriptRow; sharing?: Sharing | null; shareFailed?: ShareFailed | null };
+type Given = { script: ScriptRow; sharing?: Sharing | null; shareFailed?: ShareFailed | null };
 function show(rows: Given[]) {
   act(() =>
     root!.render(

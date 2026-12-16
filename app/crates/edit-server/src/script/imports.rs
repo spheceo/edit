@@ -9,7 +9,7 @@
 //!
 //! Each import is a row in the job table from its start to "ready" (`script:<id>`, kind `script`): `edit jobs` lists
 //! it, a restart carries it on from what it kept (`resumers`), and trouble that passes waits there and is tried again
-//! by itself. Each step says what it's doing in the progress list (`GET /api/writer/progress`, `{id, title, stage,
+//! by itself. Each step says what it's doing in the progress list (`GET /api/script/progress`, `{id, title, stage,
 //! percent, detail, startedAt, movedAt}`), a waiting one from its row.
 //!
 //! Three imports run at once (#200): a fourth is made and answered all the same, `{…, stage: "queued", queued: true}`,
@@ -26,7 +26,7 @@
 //!
 //! Not here (yet): the producer's article read as the case's research, a Drive case folder's PDFs, who says each line
 //! read by Claude (caption turns), a recording cut short noted at its playable length, and the first build an import
-//! was made with (`firstBuild` is kept for it; `Writer::on_import_ready` hears each import that's ready).
+//! was made with (`firstBuild` is kept for it; `ScriptMode::on_import_ready` hears each import that's ready).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -182,7 +182,7 @@ impl Imports {
     }
 }
 
-impl super::Writer {
+impl super::ScriptMode {
     /// Every import here, as the page follows it.
     pub fn progress(&self) -> Vec<Value> {
         self.imports.list()
@@ -202,7 +202,7 @@ pub fn key_of(id: &str) -> String {
 /// Every import running or waiting here as the page follows it, and every one waiting in the job table to go on by
 /// itself, read from its row (a restart during a wait keeps it).
 pub fn progress(app: &App) -> Vec<Value> {
-    let mut out = app.writer.progress();
+    let mut out = app.script.progress();
     let now = now_ms();
     for job in app.jobs.list_kind(KIND) {
         if job.state != State::Waiting
@@ -532,12 +532,12 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     let data = super::data_of(app);
     let dir = store::script_dir(&data, &id)?;
     std::fs::create_dir_all(&dir).map_err(|error| bad(error.to_string()))?;
-    app.writer.write(&dir, &script)?;
+    app.script.write(&dir, &script)?;
     if made.test {
         store::write_test(&dir, true, false)?;
     }
     diag::info(
-        "writer",
+        "script",
         &format!(
             "{}: importing from {}",
             super::cloud::named(&id, store::text(&script, "title")),
@@ -550,7 +550,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
         fields.insert("progress".to_owned(), json!(0));
         fields.insert("queued".to_owned(), json!(true));
         let place = app
-            .writer
+            .script
             .imports
             .slots
             .lock()
@@ -646,7 +646,7 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
     let mut made_script = start(app, script, body, made).await?;
     if !lines.dropped.is_empty() {
         diag::info(
-            "writer",
+            "script",
             &format!(
                 "{}: {} duplicate link{} dropped: {}",
                 super::cloud::named(store::text(&made_script, "id"), &title),
@@ -678,7 +678,7 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
 pub fn admit(app: &Arc<App>, id: &str) -> ApiResult<bool> {
     let stop = Arc::new(AtomicBool::new(false));
     let now = {
-        let mut slots = app.writer.imports.slots.lock();
+        let mut slots = app.script.imports.slots.lock();
         if slots.running.contains_key(id) {
             return Err(bad("This import is already running."));
         }
@@ -713,7 +713,7 @@ fn hold(app: &Arc<App>, id: &str) {
     let title = store::script_dir(&data, id)
         .ok()
         .and_then(|dir| {
-            let _ = app.writer.update(
+            let _ = app.script.update(
                 &dir,
                 |script| {
                     let fields = store::object(script);
@@ -725,7 +725,7 @@ fn hold(app: &Arc<App>, id: &str) {
         })
         .map(|script| store::text(&script, "title").to_owned())
         .unwrap_or_default();
-    app.writer.imports.follow(id, &title, true);
+    app.script.imports.follow(id, &title, true);
     let key = key_of(id);
     let mut args = Map::new();
     args.insert("waiting_on".to_owned(), json!("import"));
@@ -735,7 +735,7 @@ fn hold(app: &Arc<App>, id: &str) {
     }
     app.jobs.queued(&key, "queued", args);
     diag::info(
-        "writer",
+        "script",
         &format!(
             "{}: waits its turn: {MOST_AT_ONCE} imports are running",
             super::cloud::named(id, &title)
@@ -749,7 +749,7 @@ fn next(app: &Arc<App>) {
     loop {
         let stop = Arc::new(AtomicBool::new(false));
         let id = {
-            let mut slots = app.writer.imports.slots.lock();
+            let mut slots = app.script.imports.slots.lock();
             if slots.running.len() >= MOST_AT_ONCE {
                 return;
             }
@@ -775,7 +775,7 @@ fn next(app: &Arc<App>) {
             });
         if goes {
             diag::info(
-                "writer",
+                "script",
                 &format!(
                     "{}: its turn: the import starts",
                     super::cloud::named(&id, "")
@@ -784,8 +784,8 @@ fn next(app: &Arc<App>) {
             launch(app, &id, stop);
             return;
         }
-        app.writer.imports.slots.lock().running.remove(&id);
-        app.writer.imports.progress.lock().remove(&id);
+        app.script.imports.slots.lock().running.remove(&id);
+        app.script.imports.progress.lock().remove(&id);
     }
 }
 
@@ -799,7 +799,7 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
         .and_then(|dir| store::read(dir).ok())
         .map(|script| store::text(&script, "title").to_owned())
         .unwrap_or_default();
-    app.writer.imports.follow(id, &title, false);
+    app.script.imports.follow(id, &title, false);
     let mut args = Map::new();
     args.insert("waiting_on".to_owned(), json!("import"));
     args.insert("title".to_owned(), json!(title));
@@ -813,15 +813,15 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
             pipeline(&app, &dir, &id, &stop).await
         })
     };
-    if let Some(running) = app.writer.imports.slots.lock().running.get_mut(id) {
+    if let Some(running) = app.script.imports.slots.lock().running.get_mut(id) {
         running.work = Some(work.abort_handle());
     }
     let (app, id) = (Arc::clone(app), id.to_owned());
     tokio::spawn(async move {
         let ended = work.await;
-        app.writer.imports.progress.lock().remove(&id);
+        app.script.imports.progress.lock().remove(&id);
         let freed = app
-            .writer
+            .script
             .imports
             .slots
             .lock()
@@ -838,7 +838,7 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
         match ended {
             Ok(Ok(Outcome::Ready)) => {
                 app.jobs.end(&key_of(&id));
-                let listeners: Vec<Ready> = app.writer.imports.ready.lock().clone();
+                let listeners: Vec<Ready> = app.script.imports.ready.lock().clone();
                 for listener in listeners {
                     listener(&app, &id);
                 }
@@ -875,7 +875,7 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
             .is_some_and(|job| job.state != State::Failed)
         {
             diag::warn(
-                "writer",
+                "script",
                 &format!(
                     "{}: its import waits by itself ({}): {}",
                     super::cloud::named(id, ""),
@@ -883,7 +883,7 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
                     failure.message
                 ),
             );
-            let _ = app.writer.update(
+            let _ = app.script.update(
                 &dir,
                 |script| {
                     let fields = store::object(script);
@@ -897,7 +897,7 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
     }
     app.jobs.end(&key);
     diag::error(
-        "writer",
+        "script",
         &format!(
             "{}: its import stopped ({}): {}",
             super::cloud::named(id, ""),
@@ -906,7 +906,7 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
         ),
     );
     let message = failure.message.clone();
-    let _ = app.writer.update(
+    let _ = app.script.update(
         &dir,
         |script| {
             let fields = store::object(script);
@@ -928,10 +928,10 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
 /// on after a restart), and its row is crossed off as cancelled. `{stopped, import, claude}`.
 pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
     let dir = store::script_dir(data, id)?;
-    let in_flight = app.writer.imports.stop(id);
-    let claude = app.writer.jobs.running(id);
+    let in_flight = app.script.imports.stop(id);
+    let claude = app.script.jobs.running(id);
     if claude {
-        let _ = app.writer.jobs.stop(id);
+        let _ = app.script.jobs.stop(id);
     }
     let key = key_of(id);
     let row = app.jobs.get(&key).filter(crate::jobs::Job::live);
@@ -950,7 +950,7 @@ pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
     }
     if import || claude {
         diag::info(
-            "writer",
+            "script",
             &format!(
                 "{}: stopped ({why}){}{}",
                 super::cloud::named(
@@ -981,7 +981,7 @@ fn mark_stopped(app: &App, dir: &Path) {
         fields.remove("firstBuild");
         fields.insert("stoppedAt".to_owned(), json!(now_ms()));
     };
-    if app.writer.update(dir, change, true).is_ok() {
+    if app.script.update(dir, change, true).is_ok() {
         return;
     }
     // Saved here even under another computer's lock: the import was this one's, and it must not be carried on.
@@ -1028,7 +1028,7 @@ pub fn carry_on(app: &Arc<App>, id: &str) -> Result<(), String> {
     if store::text(&script, "status") != "processing" {
         return Err("it isn't importing".to_owned());
     }
-    if app.writer.imports.importing(id) {
+    if app.script.imports.importing(id) {
         return Ok(());
     }
     admit(app, id).map(|_| ()).map_err(|error| error.message)
@@ -1051,7 +1051,7 @@ pub fn adopt_cut(app: &Arc<App>, data: &Path) {
             continue;
         }
         diag::info(
-            "writer",
+            "script",
             &format!("{id}: an import a restart cut off, carried on"),
         );
         let _ = carry_on(app, &id);
@@ -1067,12 +1067,12 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    if app.writer.jobs.running(id) {
+    if app.script.jobs.running(id) {
         return Err(bad(
             "Wait for this project's current job to finish before retrying its import.",
         ));
     }
-    if app.writer.imports.importing(id) {
+    if app.script.imports.importing(id) {
         return Err(bad("This import is already running."));
     }
     let mut script = store::read(&dir)?;
@@ -1089,7 +1089,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
         if kind == "skip_missing" {
             let which = choice.get("id").and_then(Value::as_str).unwrap_or("");
             let left = skip_missing(&dir, &script, which)?;
-            return app.writer.update(
+            return app.script.update(
                 &dir,
                 |script| {
                     store::object(script).insert("missing".to_owned(), json!(left));
@@ -1110,7 +1110,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
     let decision = script.get("decision").cloned().unwrap_or(Value::Null);
     match kind.as_str() {
         "dismiss" => {
-            return app.writer.update(
+            return app.script.update(
                 &dir,
                 |script| {
                     store::object(script).insert("dismissedAt".to_owned(), json!(now_ms()));
@@ -1119,7 +1119,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
             );
         }
         "cancel" => {
-            return app.writer.update(
+            return app.script.update(
                 &dir,
                 |script| {
                     let fields = store::object(script);
@@ -1160,7 +1160,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
         fields.insert("error".to_owned(), Value::Null);
         fields.insert("updatedAt".to_owned(), json!(now_ms()));
     }
-    app.writer.write(&dir, &script)?;
+    app.script.write(&dir, &script)?;
     if !admit(app, id)? {
         let fields = store::object(&mut script);
         fields.insert("stage".to_owned(), json!("queued"));
@@ -1462,7 +1462,7 @@ fn stopped(stop: &AtomicBool) -> Result<(), Failure> {
 
 /// Says where the import is: in the progress list and on its row.
 fn say(app: &App, id: &str, stage: &str, percent: u32) {
-    app.writer.imports.stage(id, stage, percent);
+    app.script.imports.stage(id, stage, percent);
     let mut args = Map::new();
     args.insert("stage".to_owned(), json!(stage));
     args.insert("percent".to_owned(), json!(percent));
@@ -1821,7 +1821,7 @@ async fn pipeline(
                     Ok(fetched) => came.push(fetched),
                     Err(error) => {
                         diag::error(
-                            "writer",
+                            "script",
                             &format!(
                                 "{}: {} didn't come through: {error}",
                                 super::cloud::named(id, store::text(&script, "title")),
@@ -2071,7 +2071,7 @@ async fn pipeline(
     let title = store::text(&script, "title").to_owned();
     let missing = script.get("missing").cloned();
     let count = words.len();
-    app.writer
+    app.script
         .update(
             dir,
             |script| {
@@ -2107,7 +2107,7 @@ async fn pipeline(
         .map_err(|error| Failure::new(error.message))?;
     say(app, id, "Ready", 100);
     diag::info(
-        "writer",
+        "script",
         &format!(
             "{}: imported ({count} words{})",
             super::cloud::named(id, &title),
@@ -2129,7 +2129,7 @@ async fn pipeline(
 /// Saves what the import learned so far (a title, the recordings missing).
 fn save(app: &App, dir: &Path, script: &Value) -> Result<(), Failure> {
     let title = store::text(script, "title").to_owned();
-    app.writer
+    app.script
         .update(
             dir,
             |kept| {
@@ -2151,7 +2151,7 @@ fn pause(
     reason: &str,
 ) -> Result<Outcome, Failure> {
     let title = store::text(&script, "title").to_owned();
-    app.writer
+    app.script
         .update(
             dir,
             |kept| {

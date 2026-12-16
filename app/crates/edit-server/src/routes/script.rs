@@ -1,29 +1,29 @@
 //! Script mode's HTTP API (script/routes.ts), the core of it: each route checked against what the signed-in person
-//! may do (writer/can.rs), and answered as the Bun server answers, field for field. A plain failure is a 400 with its
+//! may do (script/can.rs), and answered as the Bun server answers, field for field. A plain failure is a 400 with its
 //! words (routes.ts `answer`); a body that isn't JSON is refused as `readJson` refuses it.
 //!
-//!   GET    /api/writer/scripts                         every script this person may see, newest first
-//!   GET    /api/writer/scripts/{id} · DELETE           one script as the page reads it · deleted everywhere
-//!   POST   /api/writer/scripts/{id}/prepare            {channel?}: an older script onto a channel
-//!   POST   /api/writer/scripts/{id}/open · close       {client}: the page has it open (its cloud lock) · closed it
-//!   POST   /api/writer/scripts/{id}/takeover           the lock taken from another computer
-//!   PUT    /api/writer/scripts/{id}/title · note       {title} · {note}
-//!   POST   /api/writer/scripts/{id}/test · show · hide · promote
-//!   PUT    /api/writer/scripts/{id}/clips · corrections · heading
-//!   GET    /api/writer/scripts/{id}/versions · versions/{version} · POST versions/{version}/restore
-//!   POST   /api/writer/scripts/{id}/proposals · reset · GET chat · DELETE chat
-//!   GET    /api/writer/scripts/{id}/build · POST build/stop · POST restore (POST build: writer_agent.rs)
-//!   GET    /api/writer/scripts/{id}/proxy · edit · docs · docs/comments · docs/{doc}/comments · POST docs
-//!   POST   /api/writer/scripts/youtube · drive · compilation   a script from a video, a Drive file or folder, or
+//!   GET    /api/script/scripts                         every script this person may see, newest first
+//!   GET    /api/script/scripts/{id} · DELETE           one script as the page reads it · deleted everywhere
+//!   POST   /api/script/scripts/{id}/prepare            {channel?}: an older script onto a channel
+//!   POST   /api/script/scripts/{id}/open · close       {client}: the page has it open (its cloud lock) · closed it
+//!   POST   /api/script/scripts/{id}/takeover           the lock taken from another computer
+//!   PUT    /api/script/scripts/{id}/title · note       {title} · {note}
+//!   POST   /api/script/scripts/{id}/test · show · hide · promote
+//!   PUT    /api/script/scripts/{id}/clips · corrections · heading
+//!   GET    /api/script/scripts/{id}/versions · versions/{version} · POST versions/{version}/restore
+//!   POST   /api/script/scripts/{id}/proposals · reset · GET chat · DELETE chat
+//!   GET    /api/script/scripts/{id}/build · POST build/stop · POST restore (POST build: script_agent.rs)
+//!   GET    /api/script/scripts/{id}/proxy · edit · docs · docs/comments · docs/{doc}/comments · POST docs
+//!   POST   /api/script/scripts/youtube · drive · compilation   a script from a video, a Drive file or folder, or
 //!          several videos (three import at once; more wait their turn: `{…, stage: "queued", queued: true}`)
-//!   POST   /api/writer/scripts/{id}/resume · complete-transcription · speakers/retry · reuses · upload
-//!   POST   /api/writer/scripts/{id}/stop                whatever runs on it stopped, the script kept: `{stopped}`
-//!   GET    /api/writer/scripts/{id}/research · POST research · GET audit
-//!   POST   /api/writer/scripts/{id}/share · share/cancel · GET review · DELETE review · POST review/compress
-//!   PUT    /api/writer/scripts/{id}/review/approval · POST review/notes · DELETE review/notes/{note}
-//!   POST   /api/writer/scripts/{id}/review/notes/{note}/replies · review/notes/{note}/check
-//!   POST   /api/writer/videos/check · window-sources
-//!   GET    /api/writer/progress · claude · trello/{list} · POST trello/card · move · remember
+//!   POST   /api/script/scripts/{id}/resume · complete-transcription · speakers/retry · reuses · upload
+//!   POST   /api/script/scripts/{id}/stop                whatever runs on it stopped, the script kept: `{stopped}`
+//!   GET    /api/script/scripts/{id}/research · POST research · GET audit
+//!   POST   /api/script/scripts/{id}/share · share/cancel · GET review · DELETE review · POST review/compress
+//!   PUT    /api/script/scripts/{id}/review/approval · POST review/notes · DELETE review/notes/{note}
+//!   POST   /api/script/scripts/{id}/review/notes/{note}/replies · review/notes/{note}/check
+//!   POST   /api/script/videos/check · window-sources
+//!   GET    /api/script/progress · claude · trello/{list} · POST trello/card · move · remember
 //!   POST   /api/scripts/preview                        {url}: a Doc's (or card's) script as it would import
 
 use std::path::PathBuf;
@@ -38,110 +38,110 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::http::error::{bad, not_found, ApiError, ApiResult};
-use crate::writer::{self, archive, can, chat, cloud, docs, edits, locks, store, trello, versions};
+use crate::script::{self, archive, can, chat, cloud, docs, edits, locks, store, trello, versions};
 use crate::App;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
-        .route("/api/writer/scripts", get(list))
-        .route("/api/writer/scripts/youtube", post(from_youtube))
-        .route("/api/writer/scripts/drive", post(from_drive))
-        .route("/api/writer/scripts/compilation", post(from_compilation))
-        .route("/api/writer/scripts/{id}/resume", post(resume))
+        .route("/api/script/scripts", get(list))
+        .route("/api/script/scripts/youtube", post(from_youtube))
+        .route("/api/script/scripts/drive", post(from_drive))
+        .route("/api/script/scripts/compilation", post(from_compilation))
+        .route("/api/script/scripts/{id}/resume", post(resume))
         .route(
-            "/api/writer/scripts/{id}/complete-transcription",
+            "/api/script/scripts/{id}/complete-transcription",
             post(complete_transcription),
         )
         .route(
-            "/api/writer/scripts/{id}/speakers/retry",
+            "/api/script/scripts/{id}/speakers/retry",
             post(speakers_retry),
         )
-        .route("/api/writer/scripts/{id}/stop", post(stop))
-        .route("/api/writer/scripts/{id}/reuses", post(reuses))
-        .route("/api/writer/scripts/{id}/upload", post(upload))
+        .route("/api/script/scripts/{id}/stop", post(stop))
+        .route("/api/script/scripts/{id}/reuses", post(reuses))
+        .route("/api/script/scripts/{id}/upload", post(upload))
         .route(
-            "/api/writer/scripts/{id}/research",
+            "/api/script/scripts/{id}/research",
             get(research).post(research_again),
         )
-        .route("/api/writer/scripts/{id}/audit", get(audit))
-        .route("/api/writer/scripts/{id}/share", post(share))
-        .route("/api/writer/scripts/{id}/share/cancel", post(share_cancel))
+        .route("/api/script/scripts/{id}/audit", get(audit))
+        .route("/api/script/scripts/{id}/share", post(share))
+        .route("/api/script/scripts/{id}/share/cancel", post(share_cancel))
         .route(
-            "/api/writer/scripts/{id}/review",
+            "/api/script/scripts/{id}/review",
             get(review).delete(review_remove),
         )
         .route(
-            "/api/writer/scripts/{id}/review/compress",
+            "/api/script/scripts/{id}/review/compress",
             post(review_compress),
         )
         .route(
-            "/api/writer/scripts/{id}/review/approval",
+            "/api/script/scripts/{id}/review/approval",
             put(review_approval),
         )
-        .route("/api/writer/scripts/{id}/review/notes", post(review_note))
+        .route("/api/script/scripts/{id}/review/notes", post(review_note))
         .route(
-            "/api/writer/scripts/{id}/review/notes/{note}",
+            "/api/script/scripts/{id}/review/notes/{note}",
             delete(review_note_delete),
         )
         .route(
-            "/api/writer/scripts/{id}/review/notes/{note}/replies",
+            "/api/script/scripts/{id}/review/notes/{note}/replies",
             post(review_reply),
         )
         .route(
-            "/api/writer/scripts/{id}/review/notes/{note}/check",
+            "/api/script/scripts/{id}/review/notes/{note}/check",
             post(review_check),
         )
-        .route("/api/writer/videos/check", post(videos_check))
-        .route("/api/writer/window-sources", post(window_sources))
-        .route("/api/writer/scripts/{id}", get(read).delete(remove))
-        .route("/api/writer/scripts/{id}/prepare", post(prepare))
-        .route("/api/writer/scripts/{id}/open", post(open))
-        .route("/api/writer/scripts/{id}/close", post(close))
-        .route("/api/writer/scripts/{id}/takeover", post(takeover))
-        .route("/api/writer/scripts/{id}/title", put(title))
-        .route("/api/writer/scripts/{id}/test", post(mark_test))
-        .route("/api/writer/scripts/{id}/show", post(mark_show))
-        .route("/api/writer/scripts/{id}/hide", post(mark_hide))
-        .route("/api/writer/scripts/{id}/promote", post(mark_promote))
-        .route("/api/writer/scripts/{id}/note", put(note))
-        .route("/api/writer/scripts/{id}/clips", put(clips))
-        .route("/api/writer/scripts/{id}/corrections", put(corrections))
-        .route("/api/writer/scripts/{id}/heading", put(heading))
-        .route("/api/writer/scripts/{id}/versions", get(version_list))
-        .route("/api/writer/scripts/{id}/versions/{version}", get(version))
+        .route("/api/script/videos/check", post(videos_check))
+        .route("/api/script/window-sources", post(window_sources))
+        .route("/api/script/scripts/{id}", get(read).delete(remove))
+        .route("/api/script/scripts/{id}/prepare", post(prepare))
+        .route("/api/script/scripts/{id}/open", post(open))
+        .route("/api/script/scripts/{id}/close", post(close))
+        .route("/api/script/scripts/{id}/takeover", post(takeover))
+        .route("/api/script/scripts/{id}/title", put(title))
+        .route("/api/script/scripts/{id}/test", post(mark_test))
+        .route("/api/script/scripts/{id}/show", post(mark_show))
+        .route("/api/script/scripts/{id}/hide", post(mark_hide))
+        .route("/api/script/scripts/{id}/promote", post(mark_promote))
+        .route("/api/script/scripts/{id}/note", put(note))
+        .route("/api/script/scripts/{id}/clips", put(clips))
+        .route("/api/script/scripts/{id}/corrections", put(corrections))
+        .route("/api/script/scripts/{id}/heading", put(heading))
+        .route("/api/script/scripts/{id}/versions", get(version_list))
+        .route("/api/script/scripts/{id}/versions/{version}", get(version))
         .route(
-            "/api/writer/scripts/{id}/versions/{version}/restore",
+            "/api/script/scripts/{id}/versions/{version}/restore",
             post(restore_version),
         )
-        .route("/api/writer/scripts/{id}/proposals", post(proposals))
+        .route("/api/script/scripts/{id}/proposals", post(proposals))
         .route(
-            "/api/writer/scripts/{id}/chat",
+            "/api/script/scripts/{id}/chat",
             get(chat_read).delete(chat_clear),
         )
-        .route("/api/writer/scripts/{id}/reset", post(reset))
+        .route("/api/script/scripts/{id}/reset", post(reset))
         .route(
-            "/api/writer/scripts/{id}/build",
-            get(build).post(crate::writer_agent::build_route),
+            "/api/script/scripts/{id}/build",
+            get(build).post(crate::script_agent::build_route),
         )
-        .route("/api/writer/scripts/{id}/build/stop", post(build_stop))
-        .route("/api/writer/scripts/{id}/restore", post(restore))
-        .route("/api/writer/scripts/{id}/proxy", get(proxy))
-        .route("/api/writer/scripts/{id}/edit", get(edit_project))
+        .route("/api/script/scripts/{id}/build/stop", post(build_stop))
+        .route("/api/script/scripts/{id}/restore", post(restore))
+        .route("/api/script/scripts/{id}/proxy", get(proxy))
+        .route("/api/script/scripts/{id}/edit", get(edit_project))
         .route(
-            "/api/writer/scripts/{id}/docs",
+            "/api/script/scripts/{id}/docs",
             get(docs_list).post(docs_export),
         )
-        .route("/api/writer/scripts/{id}/docs/comments", get(docs_comments))
+        .route("/api/script/scripts/{id}/docs/comments", get(docs_comments))
         .route(
-            "/api/writer/scripts/{id}/docs/{doc}/comments",
+            "/api/script/scripts/{id}/docs/{doc}/comments",
             get(doc_comments),
         )
-        .route("/api/writer/progress", get(progress))
-        .route("/api/writer/claude", get(claude))
-        .route("/api/writer/trello/card", post(trello_card))
-        .route("/api/writer/trello/move", post(trello_move))
-        .route("/api/writer/trello/remember", post(trello_remember))
-        .route("/api/writer/trello/{list}", get(trello_list))
+        .route("/api/script/progress", get(progress))
+        .route("/api/script/claude", get(claude))
+        .route("/api/script/trello/card", post(trello_card))
+        .route("/api/script/trello/move", post(trello_move))
+        .route("/api/script/trello/remember", post(trello_remember))
+        .route("/api/script/trello/{list}", get(trello_list))
         .route("/api/scripts/preview", post(preview))
 }
 
@@ -201,7 +201,7 @@ async fn run<T: Send + 'static>(
 ) -> Result<T, Refused> {
     let app = Arc::clone(app);
     crate::routes::blocking(move || {
-        let data = writer::data_of(&app);
+        let data = script::data_of(&app);
         work(&app, &data)
     })
     .await
@@ -218,7 +218,7 @@ async fn list(State(app): State<Arc<App>>) -> Response {
         run(&app, |app, data| {
             let given = app.store.signed.granted();
             let rows = app
-                .writer
+                .script
                 .lists
                 .list(data, &|id| archive::state(app, data, id));
             let rows: Vec<Value> = rows
@@ -226,7 +226,7 @@ async fn list(State(app): State<Arc<App>>) -> Response {
                 .filter(|row| can::sees(row, given.as_deref()))
                 .map(|mut row| {
                     let id = store::text(&row, "id").to_owned();
-                    let building = app.writer.jobs.running(&id);
+                    let building = app.script.jobs.running(&id);
                     let written = row.get("cutInCount").and_then(Value::as_f64).unwrap_or(0.0)
                         > 0.0
                         || row.get("builtAt").is_some_and(|at| !at.is_null());
@@ -237,8 +237,8 @@ async fn list(State(app): State<Arc<App>>) -> Response {
                         building,
                         failed,
                     );
-                    let share = app.writer.share_state(&id);
-                    let refusal = app.writer.sync.refused(&id);
+                    let share = app.script.share_state(&id);
+                    let refusal = app.script.sync.refused(&id);
                     let fields = store::object(&mut row);
                     fields.insert("status".to_owned(), json!(status));
                     fields.insert("building".to_owned(), json!(building));
@@ -262,8 +262,8 @@ async fn list(State(app): State<Arc<App>>) -> Response {
 async fn read(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     reply(
         run(&app, move |app, data| {
-            let script = app.writer.read_for(app, data, &id)?;
-            Ok(app.writer.detail(app, data, script))
+            let script = app.script.read_for(app, data, &id)?;
+            Ok(app.script.detail(app, data, script))
         })
         .await,
     )
@@ -272,18 +272,18 @@ async fn read(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Resp
 async fn remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     let checked = {
         let id = id.clone();
-        run(&app, move |app, data| app.writer.check_for(app, data, &id)).await
+        run(&app, move |app, data| app.script.check_for(app, data, &id)).await
     };
     if let Err(response) = checked {
         return *response;
     }
     // Whatever runs on it, its import (running or in line) or Claude, is stopped first, its row crossed off.
-    if app.writer.imports_stop(&id) || app.jobs.get(&writer::imports::key_of(&id)).is_some() {
-        app.jobs.cancelled(&writer::imports::key_of(&id));
-        app.jobs.end(&writer::imports::key_of(&id));
+    if app.script.imports_stop(&id) || app.jobs.get(&script::imports::key_of(&id)).is_some() {
+        app.jobs.cancelled(&script::imports::key_of(&id));
+        app.jobs.end(&script::imports::key_of(&id));
     }
     if !app
-        .writer
+        .script
         .jobs
         .stop_and_wait(&id, std::time::Duration::from_secs(30))
         .await
@@ -296,7 +296,7 @@ async fn remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Re
             cloud::deleted(app, data, &id);
             store::remove(data, &id)?;
             if let Ok(dir) = store::script_dir(data, &id) {
-                app.writer.lists.forget(&dir);
+                app.script.lists.forget(&dir);
             }
             Ok(json!({"ok": true}))
         })
@@ -315,12 +315,12 @@ async fn prepare(
     let ready = json!({"state": READY});
     let script = {
         let id = id.clone();
-        match run(&app, move |app, data| app.writer.read_for(app, data, &id)).await {
+        match run(&app, move |app, data| app.script.read_for(app, data, &id)).await {
             Ok(script) => script,
             Err(response) => return *response,
         }
     };
-    let data = writer::data_of(&app);
+    let data = script::data_of(&app);
     let Ok(dir) = store::script_dir(&data, &id) else {
         return refused(not_found("Unknown script."));
     };
@@ -374,9 +374,9 @@ async fn prepare(
     };
     let key = crate::channels::key_of(&channel).to_owned();
     let busy = |app: &App| {
-        app.writer.working(&id)
+        app.script.working(&id)
             || app
-                .writer
+                .script
                 .share_state(&id)
                 .get("sharing")
                 .is_some_and(|one| !one.is_null())
@@ -389,7 +389,7 @@ async fn prepare(
         return refused(error);
     }
     // The background sync may still have a newer revision to bring down.
-    let row = match cloud::convex(&app, "query", "writer:getScript", json!({"scriptId": id})).await
+    let row = match cloud::convex(&app, "query", "scripts:getScript", json!({"scriptId": id})).await
     {
         Ok(cloud::Answer::Ok(row)) => row,
         _ => return conflict("Couldn't check the saved script. Try again in a moment."),
@@ -401,13 +401,13 @@ async fn prepare(
         return ok(ready);
     }
     let remote = row.get("rev").and_then(Value::as_i64);
-    if remote != app.writer.sync.rev_of(&data, &id) {
-        app.writer.sync.sync_soon();
+    if remote != app.script.sync.rev_of(&data, &id) {
+        app.script.sync.sync_soon();
         return conflict("A newer copy of this script is syncing. Try again in a moment.");
     }
     let current = {
         let id = id.clone();
-        match run(&app, move |app, data| app.writer.read_for(app, data, &id)).await {
+        match run(&app, move |app, data| app.script.read_for(app, data, &id)).await {
             Ok(script) => script,
             Err(response) => return *response,
         }
@@ -434,10 +434,10 @@ async fn prepare(
     if busy(&app) {
         return conflict("Work is running on this script. Try again once it's finished.");
     }
-    if let Err(error) = app.writer.assign_channel(&dir, &key) {
+    if let Err(error) = app.script.assign_channel(&dir, &key) {
         return refused(error);
     }
-    app.writer.sync.sync_soon();
+    app.script.sync.sync_soon();
     ok(json!({"state": READY, "moved": true}))
 }
 
@@ -458,8 +458,8 @@ async fn open(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    app.writer.locks.viewing(&id, &client_of(&body));
-    ok(app.writer.locks.status(&id, &app.writer.timing()))
+    app.script.locks.viewing(&id, &client_of(&body));
+    ok(app.script.locks.status(&id, &app.script.timing()))
 }
 
 async fn close(
@@ -472,7 +472,7 @@ async fn close(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    app.writer.locks.closed(&id, &client_of(&body));
+    app.script.locks.closed(&id, &client_of(&body));
     ok(json!({"ok": true}))
 }
 
@@ -494,7 +494,7 @@ async fn with_body(
     };
     reply(
         run(&app, move |app, data| {
-            app.writer.check_for(app, data, &id)?;
+            app.script.check_for(app, data, &id)?;
             work(app, data, &id, body)
         })
         .await,
@@ -509,7 +509,7 @@ async fn on_script(
 ) -> Response {
     reply(
         run(&app, move |app, data| {
-            app.writer.check_for(app, data, &id)?;
+            app.script.check_for(app, data, &id)?;
             work(app, data, &id)
         })
         .await,
@@ -523,8 +523,8 @@ async fn title(
     bytes: Bytes,
 ) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
-        let script = edits::rename(&app.writer, data, id, &field_text(&body, "title"))?;
-        Ok(app.writer.detail(app, data, script))
+        let script = edits::rename(&app.script, data, id, &field_text(&body, "title"))?;
+        Ok(app.script.detail(app, data, script))
     })
     .await
 }
@@ -572,7 +572,7 @@ async fn note(
 }
 
 fn idle(app: &App, id: &str) -> ApiResult<()> {
-    if app.writer.importing(id) {
+    if app.script.importing(id) {
         return Err(bad("This import is still running."));
     }
     Ok(())
@@ -591,8 +591,8 @@ async fn clips(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let script = edits::save_clips(&app.writer, data, id, revision(&body), given)?;
-        Ok(app.writer.detail(app, data, script))
+        let script = edits::save_clips(&app.script, data, id, revision(&body), given)?;
+        Ok(app.script.detail(app, data, script))
     })
     .await
 }
@@ -605,14 +605,14 @@ async fn corrections(
 ) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         let script = edits::correct_word(
-            &app.writer,
+            &app.script,
             data,
             id,
             revision(&body),
             &field_text(&body, "word"),
             &field_text(&body, "text"),
         )?;
-        Ok(app.writer.detail(app, data, script))
+        Ok(app.script.detail(app, data, script))
     })
     .await
 }
@@ -625,13 +625,13 @@ async fn heading(
 ) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
         let script = edits::set_heading(
-            &app.writer,
+            &app.script,
             data,
             id,
             revision(&body),
             &field_text(&body, "heading"),
         )?;
-        Ok(app.writer.detail(app, data, script))
+        Ok(app.script.detail(app, data, script))
     })
     .await
 }
@@ -654,7 +654,7 @@ async fn version(
 }
 
 fn not_while_claude(app: &App, id: &str) -> ApiResult<()> {
-    if app.writer.jobs.running(id) {
+    if app.script.jobs.running(id) {
         return Err(bad("Claude is still working on this script."));
     }
     Ok(())
@@ -668,8 +668,8 @@ async fn restore_version(
 ) -> Response {
     with_body(app, id, headers, bytes, move |app, data, id, body| {
         not_while_claude(app, id)?;
-        let script = edits::restore_version(&app.writer, data, id, revision(&body), &version)?;
-        Ok(app.writer.detail(app, data, script))
+        let script = edits::restore_version(&app.script, data, id, revision(&body), &version)?;
+        Ok(app.script.detail(app, data, script))
     })
     .await
 }
@@ -681,7 +681,7 @@ async fn proposals(
     bytes: Bytes,
 ) -> Response {
     with_body(app, id, headers, bytes, |app, data, id, body| {
-        if app.writer.working(id) {
+        if app.script.working(id) {
             return Err(bad(
                 "Wait for the current work to finish before reviewing changes.",
             ));
@@ -697,8 +697,8 @@ async fn proposals(
             .unwrap_or_default();
         let accept = body.get("accept") == Some(&json!(true));
         let script =
-            edits::resolve_proposals(&app.writer, data, id, revision(&body), &ids, accept)?;
-        Ok(app.writer.detail(app, data, script))
+            edits::resolve_proposals(&app.script, data, id, revision(&body), &ids, accept)?;
+        Ok(app.script.detail(app, data, script))
     })
     .await
 }
@@ -728,26 +728,26 @@ async fn reset(
     with_body(app, id, headers, bytes, |app, data, id, body| {
         not_while_claude(app, id)?;
         let script = edits::reset_script(
-            &app.writer,
+            &app.script,
             data,
             id,
             body.get("accept") == Some(&json!(true)),
         )?;
-        Ok(app.writer.detail(app, data, script))
+        Ok(app.script.detail(app, data, script))
     })
     .await
 }
 
 async fn build(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     on_script(app, id, |app, data, id| {
-        Ok(app.writer.jobs.status(data, id).unwrap_or(Value::Null))
+        Ok(app.script.jobs.status(data, id).unwrap_or(Value::Null))
     })
     .await
 }
 
 async fn build_stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     on_script(app, id, |app, _, id| {
-        plain(app.writer.jobs.stop(id))?;
+        plain(app.script.jobs.stop(id))?;
         Ok(json!({"ok": true}))
     })
     .await
@@ -762,7 +762,7 @@ async fn restore(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> R
 
 async fn edit_project(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     on_script(app, id, |app, _, id| {
-        Ok(json!({"project": app.writer.edit_project(app, id)}))
+        Ok(json!({"project": app.script.edit_project(app, id)}))
     })
     .await
 }
@@ -777,7 +777,7 @@ async fn proxy(
     let found = {
         let id = id.clone();
         run(&app, move |app, data| {
-            app.writer.check_for(app, data, &id)?;
+            app.script.check_for(app, data, &id)?;
             Ok(store::proxy_path(&store::script_dir(data, &id)?))
         })
         .await
@@ -792,7 +792,7 @@ async fn proxy(
     let range = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
-    let data = writer::data_of(&app);
+    let data = script::data_of(&app);
     match cloud::stream(&app, &data, &id, range).await {
         Some(response) => response,
         None => refused(not_found("No preview here.")),
@@ -809,13 +809,13 @@ async fn docs_export(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
     match docs::export_doc(
         &app,
-        &app.writer,
+        &app.script,
         &data,
         &id,
         body.get("draft") == Some(&json!(true)),
@@ -829,16 +829,16 @@ async fn docs_export(
 }
 
 async fn docs_list(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
     docs::list_docs(&app, &id).await.map_or_else(said, ok)
 }
 
 async fn docs_comments(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
     docs::doc_comments(&app, &data, &id, None)
@@ -850,8 +850,8 @@ async fn doc_comments(
     State(app): State<Arc<App>>,
     UrlPath((id, doc)): UrlPath<(String, String)>,
 ) -> Response {
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
     docs::doc_comments(&app, &data, &id, Some(&doc))
@@ -863,9 +863,9 @@ async fn doc_comments(
 async fn progress(State(app): State<Arc<App>>) -> Response {
     reply(
         run(&app, |app, data| {
-            Ok(json!(writer::imports::progress(app)
+            Ok(json!(script::imports::progress(app)
                 .into_iter()
-                .filter(|one| app.writer.sees(app, data, store::text(one, "id")))
+                .filter(|one| app.script.sees(app, data, store::text(one, "id")))
                 .collect::<Vec<_>>()))
         })
         .await,
@@ -907,7 +907,7 @@ async fn claude(State(_app): State<Arc<App>>) -> Response {
 
 /// The scripts already made, lowercased, so a Trello card with one is marked.
 fn titles(app: &App, data: &std::path::Path) -> Vec<String> {
-    app.writer
+    app.script
         .lists
         .list(data, &|_| None)
         .iter()
@@ -920,7 +920,7 @@ async fn trello_card(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byt
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let data = writer::data_of(&app);
+    let data = script::data_of(&app);
     let known = {
         let (app, data) = (Arc::clone(&app), data.clone());
         crate::routes::blocking(move || titles(&app, &data))
@@ -957,14 +957,14 @@ async fn trello_remember(
         Ok(None) => return said("no such channel".to_owned()),
         Err(error) => return refused(error),
     }
-    app.writer
+    app.script
         .trello
-        .remember(&writer::data_of(&app), &body, &key);
+        .remember(&script::data_of(&app), &body, &key);
     ok(json!({"ok": true}))
 }
 
 async fn trello_list(State(app): State<Arc<App>>, UrlPath(list): UrlPath<String>) -> Response {
-    let data = writer::data_of(&app);
+    let data = script::data_of(&app);
     let known = {
         let (app, data) = (Arc::clone(&app), data.clone());
         crate::routes::blocking(move || titles(&app, &data))
@@ -982,10 +982,10 @@ async fn from_youtube(State(app): State<Arc<App>>, headers: HeaderMap, bytes: By
         Ok(body) => body,
         Err(response) => return *response,
     };
-    match writer::imports::from_youtube(&app, &body).await {
+    match script::imports::from_youtube(&app, &body).await {
         Ok(script) => {
-            let data = writer::data_of(&app);
-            ok(app.writer.detail(&app, &data, script))
+            let data = script::data_of(&app);
+            ok(app.script.detail(&app, &data, script))
         }
         Err(error) => refused(error),
     }
@@ -1004,8 +1004,8 @@ async fn preview(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) 
             "missing field `url`"
         }));
     };
-    match writer::preview::read(&app, url).await {
-        Ok(parsed) => ok(writer::preview::summary(&parsed)),
+    match script::preview::read(&app, url).await {
+        Ok(parsed) => ok(script::preview::summary(&parsed)),
         Err(message) => said(message),
     }
 }
@@ -1017,7 +1017,7 @@ async fn made(app: &Arc<App>, done: ApiResult<Value>) -> Response {
             let app = Arc::clone(app);
             reply(
                 run(&app, move |app, data| {
-                    Ok(app.writer.detail(app, data, script))
+                    Ok(app.script.detail(app, data, script))
                 })
                 .await,
             )
@@ -1032,7 +1032,7 @@ async fn from_drive(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let done = writer::imports::from_drive(&app, &body).await;
+    let done = script::imports::from_drive(&app, &body).await;
     made(&app, done).await
 }
 
@@ -1046,7 +1046,7 @@ async fn from_compilation(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let done = writer::imports::from_compilation(&app, &body).await;
+    let done = script::imports::from_compilation(&app, &body).await;
     made(&app, done).await
 }
 
@@ -1063,12 +1063,12 @@ async fn resume(
     };
     let checked = {
         let id = id.clone();
-        run(&app, move |app, data| app.writer.check_for(app, data, &id)).await
+        run(&app, move |app, data| app.script.check_for(app, data, &id)).await
     };
     if let Err(response) = checked {
         return *response;
     }
-    let done = writer::imports::resume(&app, &id, &body).await;
+    let done = script::imports::resume(&app, &id, &body).await;
     made(&app, done).await
 }
 
@@ -1080,7 +1080,7 @@ async fn job_on(
 ) -> Response {
     let checked = {
         let id = id.clone();
-        run(&app, move |app, data| app.writer.check_for(app, data, &id)).await
+        run(&app, move |app, data| app.script.check_for(app, data, &id)).await
     };
     if let Err(response) = checked {
         return *response;
@@ -1092,11 +1092,11 @@ async fn complete_transcription(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
 ) -> Response {
-    job_on(app, id, writer::work::complete).await
+    job_on(app, id, script::work::complete).await
 }
 
 async fn speakers_retry(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    job_on(app, id, writer::work::retry_speakers).await
+    job_on(app, id, script::work::retry_speakers).await
 }
 
 /// A compilation's reused cases' videos, brought in for its opening's intro clips (all not yet in, by default).
@@ -1121,18 +1121,18 @@ async fn reuses(
         .unwrap_or_default();
     let read = {
         let id = id.clone();
-        run(&app, move |app, data| app.writer.read_for(app, data, &id)).await
+        run(&app, move |app, data| app.script.read_for(app, data, &id)).await
     };
     if let Err(response) = read {
         return *response;
     }
-    writer::work::reuses(&app, &id, urls).map_or_else(said, ok)
+    script::work::reuses(&app, &id, urls).map_or_else(said, ok)
 }
 
 /// Stops whatever runs on the script (its import, running or in line, and Claude) without deleting it (#202).
 async fn stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     on_script(app, id, |app, data, id| {
-        writer::imports::stop(app, data, id, "stopped from the script")
+        script::imports::stop(app, data, id, "stopped from the script")
     })
     .await
 }
@@ -1151,7 +1151,7 @@ async fn upload(
         let id = id.clone();
         run(&app, move |app, data| {
             // Read for the person: refused when they may not see it.
-            app.writer.read_for(app, data, &id)?;
+            app.script.read_for(app, data, &id)?;
             let size = match size {
                 Some(size)
                     if !size.is_empty() && size.bytes().all(|byte| byte.is_ascii_digit()) =>
@@ -1166,7 +1166,7 @@ async fn upload(
             };
             let dir = store::script_dir(data, &id)?;
             let (upload, name, folder) =
-                writer::work::prepare_upload(&dir, &name, size).map_err(bad)?;
+                script::work::prepare_upload(&dir, &name, size).map_err(bad)?;
             Ok((upload, name, folder, size))
         })
         .await
@@ -1191,7 +1191,7 @@ async fn upload(
         let _ = std::fs::remove_dir_all(&folder);
         return said(error.to_string());
     }
-    match writer::work::check_upload(&folder, &name).await {
+    match script::work::check_upload(&folder, &name).await {
         Ok(()) => ok(json!({"upload": upload, "name": name})),
         Err(message) => said(message),
     }
@@ -1200,18 +1200,18 @@ async fn upload(
 /// The case's research as the page shows it (`null`: none yet).
 async fn research(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     on_script(app, id, |_, data, id| {
-        Ok(writer::research::shown(&store::script_dir(data, id)?))
+        Ok(script::research::shown(&store::script_dir(data, id)?))
     })
     .await
 }
 
 /// Looks for the case's news again.
 async fn research_again(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
-    writer::research::again(&app, &data, &id)
+    script::research::again(&app, &data, &id)
         .await
         .map_or_else(said, ok)
 }
@@ -1220,11 +1220,11 @@ async fn research_again(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String
 async fn audit(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     reply(
         run(&app, move |app, data| {
-            let script = app.writer.read_for(app, data, &id)?;
+            let script = app.script.read_for(app, data, &id)?;
             Ok(json!({
                 "measures": null,
-                "pages": writer::audit::page_count(&script),
-                "flags": writer::audit::audit(&script),
+                "pages": script::audit::page_count(&script),
+                "flags": script::audit::audit(&script),
             }))
         })
         .await,
@@ -1233,11 +1233,11 @@ async fn audit(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Res
 
 /// Shares the script for review: it runs on its own; refused at once says so, else the script says it's sharing.
 async fn share(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
-    let done = match writer::reviews::start_share(&app, &data, &id) {
+    let done = match script::reviews::start_share(&app, &data, &id) {
         Ok(done) => done,
         Err(message) => return said(message),
     };
@@ -1247,7 +1247,7 @@ async fn share(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Res
         Ok(Ok(Err(stopped))) => return said(stopped.message()),
         _ => {
             let id = id.clone();
-            match run(&app, move |app, data| app.writer.read_for(app, data, &id)).await {
+            match run(&app, move |app, data| app.script.read_for(app, data, &id)).await {
                 Ok(script) => script,
                 Err(response) => return *response,
             }
@@ -1255,47 +1255,47 @@ async fn share(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Res
     };
     reply(
         run(&app, move |app, data| {
-            Ok(app.writer.detail(app, data, script))
+            Ok(app.script.detail(app, data, script))
         })
         .await,
     )
 }
 
 async fn share_cancel(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    ok(json!({"cancelled": app.writer.reviews.cancel(&id)}))
+    ok(json!({"cancelled": app.script.reviews.cancel(&id)}))
 }
 
 /// A script's review as the page shows it: its notes, its blocks as shared, its approval.
 async fn review(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
-    writer::reviews::review_state(&app, &data, &id)
+    script::reviews::review_state(&app, &data, &id)
         .await
         .map_or_else(said, ok)
 }
 
 /// Deletes the script's review link for good: reviewers lose the page and their notes.
 async fn review_remove(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
-    match writer::reviews::remove_link(&app, &data, &id).await {
-        Ok(script) => ok(app.writer.detail(&app, &data, script)),
+    match script::reviews::remove_link(&app, &data, &id).await {
+        Ok(script) => ok(app.script.detail(&app, &data, script)),
         Err(message) => said(message),
     }
 }
 
 /// Makes the script as it is now the review's only version, v1, on the same link.
 async fn review_compress(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
-    match writer::reviews::compress(&app, &data, &id).await {
-        Ok(script) => ok(app.writer.detail(&app, &data, script)),
+    match script::reviews::compress(&app, &data, &id).await {
+        Ok(script) => ok(app.script.detail(&app, &data, script)),
         Err(message) => said(message),
     }
 }
@@ -1311,19 +1311,19 @@ async fn review_approval(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
     let done = if body.get("approve") == Some(&json!(false)) {
-        writer::reviews::unapprove(&app, &data, &id).await
+        script::reviews::unapprove(&app, &data, &id).await
     } else {
-        writer::reviews::approve(&app, &data, &id).await.map(|_| ())
+        script::reviews::approve(&app, &data, &id).await.map(|_| ())
     };
     if let Err(message) = done {
         return said(message);
     }
-    writer::reviews::review_state(&app, &data, &id)
+    script::reviews::review_state(&app, &data, &id)
         .await
         .map_or_else(said, ok)
 }
@@ -1339,12 +1339,12 @@ async fn review_note(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
     let details = body.get("details").cloned().unwrap_or_else(|| json!({}));
-    writer::reviews::add_note(&app, &data, &id, &field_text(&body, "text"), &details)
+    script::reviews::add_note(&app, &data, &id, &field_text(&body, "text"), &details)
         .await
         .map_or_else(said, |()| ok(json!({"ok": true})))
 }
@@ -1353,11 +1353,11 @@ async fn review_note_delete(
     State(app): State<Arc<App>>,
     UrlPath((id, note)): UrlPath<(String, String)>,
 ) -> Response {
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
-    writer::reviews::delete_note(&app, &data, &note)
+    script::reviews::delete_note(&app, &data, &note)
         .await
         .map_or_else(said, |()| ok(json!({"ok": true})))
 }
@@ -1372,11 +1372,11 @@ async fn review_reply(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
-    writer::reviews::reply(&app, &data, &note, &field_text(&body, "text"))
+    script::reviews::reply(&app, &data, &note, &field_text(&body, "text"))
         .await
         .map_or_else(said, |()| ok(json!({"ok": true})))
 }
@@ -1392,11 +1392,11 @@ async fn review_check(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let data = writer::data_of(&app);
-    if let Err(error) = app.writer.check_for(&app, &data, &id) {
+    let data = script::data_of(&app);
+    if let Err(error) = app.script.check_for(&app, &data, &id) {
         return refused(error);
     }
-    writer::reviews::check(
+    script::reviews::check(
         &app,
         &data,
         &note,
@@ -1422,7 +1422,7 @@ async fn videos_check(State(app): State<Arc<App>>, headers: HeaderMap, bytes: By
                 .collect()
         })
         .unwrap_or_default();
-    writer::imports::check_videos(&app, &lines)
+    script::imports::check_videos(&app, &lines)
         .await
         .map_or_else(said, |checks| ok(json!(checks)))
 }
@@ -1443,7 +1443,7 @@ async fn window_sources(State(app): State<Arc<App>>, headers: HeaderMap, bytes: 
                 .collect()
         })
         .unwrap_or_default();
-    let data = writer::data_of(&app);
-    let found = writer::window::sources(&app, &srcs, |id| app.writer.sees(&app, &data, id)).await;
+    let data = script::data_of(&app);
+    let found = script::window::sources(&app, &srcs, |id| app.script.sees(&app, &data, id)).await;
     ok(found)
 }

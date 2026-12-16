@@ -1,10 +1,10 @@
-//! Writer scripts' cloud locks (script/locks.ts): the same lock as an edit's (cloud_projects.rs), so two Macs never
-//! both change one script. A script's lock is Convex's project lease under `writer-<id>` (`edit:acquireLock` /
+//! scripts' cloud locks (script/locks.ts): the same lock as an edit's (cloud_projects.rs), so two Macs never
+//! both change one script. A script's lock is Convex's project lease under `LOCK_PREFIX` and its id (`edit:acquireLock` /
 //! `renewLock` / `releaseLock`), held by presence like an edit's: while the script page has it open here (its
 //! heartbeat), or an import or Claude works on it here, or for LINGER after a push with nobody looking. A save to a
 //! script another computer holds is refused (423, saying who), and the page offers Take over. Where the cloud refuses
 //! the lock call or can't be reached, scripts sync as they did: pushed, the overtaken one kept in its versions.
-//! The tokens held are kept in `<home>/writer/cloud/locks.json` (`{id: token}`), so a restart takes them back.
+//! The tokens held are kept in `<home>/script/cloud/locks.json` (`{id: token}`), so a restart takes them back.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -82,8 +82,12 @@ impl Default for Locks {
     }
 }
 
+/// The name a script's lock is taken under. Macs on builds from before script mode's rename take the same lock by
+/// this name, so it keeps it until every Mac is past them (TODO.md).
+pub const LOCK_PREFIX: &str = "writer-";
+
 fn key_of(id: &str) -> String {
-    format!("writer-{id}")
+    format!("{LOCK_PREFIX}{id}")
 }
 
 fn tokens_path(data: &Path) -> PathBuf {
@@ -216,7 +220,7 @@ impl Locks {
                 )
             });
         if let Err(error) = written {
-            diag::warn("writer", &format!("keeping the scripts' locks: {error}"));
+            diag::warn("script", &format!("keeping the scripts' locks: {error}"));
         }
     }
 
@@ -338,7 +342,7 @@ fn no_locks(error: &ConvexFailure) -> bool {
 }
 
 async fn acquire(app: &Arc<App>, id: &str, holder: &str, force: bool) {
-    let locks = &app.writer.locks;
+    let locks = &app.script.locks;
     let now = locks.now();
     locks.with(id, |lock| lock.checked_at = Some(now));
     let t = timing(app);
@@ -356,7 +360,7 @@ async fn acquire(app: &Arc<App>, id: &str, holder: &str, force: bool) {
             locks.with(id, |lock| {
                 if no_locks(&error) && lock.state != State::None {
                     diag::info(
-                        "writer",
+                        "script",
                         &format!(
                             "the cloud keeps no lock for scripts ({}); they sync without one",
                             error.message()
@@ -401,14 +405,14 @@ async fn acquire(app: &Arc<App>, id: &str, holder: &str, force: bool) {
     locks.persist();
     if had {
         diag::info(
-            "writer",
+            "script",
             &format!("{}: {} took over", short(id), display_name(&by)),
         );
     }
 }
 
 async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
-    let locks = &app.writer.locks;
+    let locks = &app.script.locks;
     let Some(token) = locks.with(id, |lock| lock.token.clone()) else {
         acquire(app, id, holder, false).await;
         return Ok(());
@@ -440,7 +444,7 @@ async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
                 (lock.renew_failures == 2).then(|| renewal_trouble(lock, now, &t, &error.message()))
             });
             if let Some(trouble) = trouble {
-                diag::warn("writer", &format!("{}: {trouble}", short(id)));
+                diag::warn("script", &format!("{}: {trouble}", short(id)));
             }
             return Ok(());
         }
@@ -470,7 +474,7 @@ async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
         });
         locks.persist();
         diag::info(
-            "writer",
+            "script",
             &format!("{}: {} took over", short(id), display_name(&by)),
         );
         return Ok(());
@@ -485,7 +489,7 @@ async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
 }
 
 async fn release(app: &Arc<App>, id: &str) {
-    let locks = &app.writer.locks;
+    let locks = &app.script.locks;
     let token = locks.with(id, |lock| {
         lock.state = State::Unknown;
         lock.closing = false;
@@ -509,12 +513,12 @@ async fn release(app: &Arc<App>, id: &str) {
 /// Whether this Mac may push `id` now: its lock is ours, or the cloud keeps none (or can't be reached); asked for
 /// first when it isn't known yet.
 pub async fn may_push(app: &Arc<App>, id: &str, holder: &str) -> bool {
-    let state = app.writer.locks.with(id, |lock| lock.state);
+    let state = app.script.locks.with(id, |lock| lock.state);
     if state == State::Unknown {
         acquire(app, id, holder, false).await;
     }
     matches!(
-        app.writer.locks.with(id, |lock| lock.state),
+        app.script.locks.with(id, |lock| lock.state),
         State::Held | State::None
     )
 }
@@ -522,9 +526,9 @@ pub async fn may_push(app: &Arc<App>, id: &str, holder: &str) -> bool {
 /// A channel assignment needs a confirmed lease because it changes who may open the script.
 pub async fn reserve_channel_move(app: &Arc<App>, id: &str, holder: &str) -> ApiResult<()> {
     let t = timing(app);
-    let now = app.writer.locks.now();
+    let now = app.script.locks.now();
     let (state, renewed) = app
-        .writer
+        .script
         .locks
         .with(id, |lock| (lock.state, lock.renewed_at));
     if state != State::Held {
@@ -539,9 +543,9 @@ pub async fn reserve_channel_move(app: &Arc<App>, id: &str, holder: &str) -> Api
 
 pub fn require_channel_lease(app: &App, id: &str) -> ApiResult<()> {
     let t = timing(app);
-    app.writer.locks.may_write(id, &t)?;
-    let now = app.writer.locks.now();
-    let ok = app.writer.locks.locks.lock().get(id).is_some_and(|lock| {
+    app.script.locks.may_write(id, &t)?;
+    let now = app.script.locks.now();
+    let ok = app.script.locks.locks.lock().get(id).is_some_and(|lock| {
         lock.state == State::Held
             && lock
                 .renewed_at
@@ -560,15 +564,15 @@ pub fn require_channel_lease(app: &App, id: &str) -> ApiResult<()> {
 /// Takes `id` from whoever has it (the page's Take over).
 pub async fn take_over(app: &Arc<App>, id: &str, holder: &str) -> Value {
     acquire(app, id, holder, true).await;
-    app.writer.locks.status(id, &timing(app))
+    app.script.locks.status(id, &timing(app))
 }
 
 /// Renews every held lock due, before a sync round's pulls and pushes: a lease never waits behind other cloud work.
 pub async fn renewals(app: &Arc<App>, holder: &str) {
     let t = timing(app);
-    let now = app.writer.locks.now();
+    let now = app.script.locks.now();
     let due: Vec<String> = app
-        .writer
+        .script
         .locks
         .locks
         .lock()
@@ -584,7 +588,7 @@ pub async fn renewals(app: &Arc<App>, holder: &str) {
         .collect();
     for id in due {
         if let Err(error) = renew(app, &id, holder).await {
-            diag::warn("writer", &format!("{}'s lock renewal: {error}", short(&id)));
+            diag::warn("script", &format!("{}'s lock renewal: {error}", short(&id)));
         }
     }
 }
@@ -594,9 +598,9 @@ pub async fn renewals(app: &Arc<App>, holder: &str) {
 /// it has changes not pushed yet (kept until they go).
 pub async fn round(app: &Arc<App>, holder: &str, changed: &(dyn Fn(&str) -> bool + Send + Sync)) {
     let t = timing(app);
-    let now = app.writer.locks.now();
+    let now = app.script.locks.now();
     let all: Vec<(String, Lock)> = app
-        .writer
+        .script
         .locks
         .locks
         .lock()
@@ -605,7 +609,7 @@ pub async fn round(app: &Arc<App>, holder: &str, changed: &(dyn Fn(&str) -> bool
         .collect();
     for (id, lock) in all {
         let is_watched = watched(&lock, now, &t);
-        let working = app.writer.working(&id);
+        let working = app.script.working(&id);
         let lingering = lock
             .pushed_at
             .is_some_and(|at| now.saturating_sub(at) < t.linger);
@@ -649,9 +653,9 @@ pub async fn round(app: &Arc<App>, holder: &str, changed: &(dyn Fn(&str) -> bool
             }
         };
         if let Err(error) = outcome {
-            diag::warn("writer", &format!("{}'s lock: {error}", short(&id)));
+            diag::warn("script", &format!("{}'s lock: {error}", short(&id)));
         }
-        let mut locks = app.writer.locks.locks.lock();
+        let mut locks = app.script.locks.locks.lock();
         let forget = locks.get(&id).is_some_and(|lock| {
             lock.state != State::Held
                 && lock.viewers.is_empty()
@@ -668,7 +672,7 @@ pub async fn round(app: &Arc<App>, holder: &str, changed: &(dyn Fn(&str) -> bool
 pub async fn release_all(app: &Arc<App>) {
     let t = timing(app);
     let held: Vec<(String, String)> = {
-        let mut locks = app.writer.locks.locks.lock();
+        let mut locks = app.script.locks.locks.lock();
         locks
             .iter_mut()
             .filter(|(_, lock)| lock.state == State::Held)
@@ -692,5 +696,5 @@ pub async fn release_all(app: &Arc<App>) {
         }
     });
     futures_util::future::join_all(calls).await;
-    app.writer.locks.persist();
+    app.script.locks.persist();
 }

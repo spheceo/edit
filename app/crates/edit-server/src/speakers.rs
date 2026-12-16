@@ -333,7 +333,7 @@ fn schema() -> Value {
     })
 }
 
-/// Names the voices in `words` (a Writer script's, on its own clock): Opus reads the conversation as it reads a
+/// Names the voices in `words` (a script's, on its own clock): Opus reads the conversation as it reads a
 /// file's. None when no word has a voice.
 pub async fn name_words(app: &App, words: &[Word]) -> Result<Vec<Speaker>, String> {
     let voiced: Vec<Word> = words

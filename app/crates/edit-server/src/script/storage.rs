@@ -101,7 +101,7 @@ pub fn shared(dir: &Path) -> HashMap<String, String> {
 
 /// Work running on it here, or its page open here: the file must not go from under it.
 fn busy(app: &App, id: &str) -> bool {
-    app.writer.working(id) || app.writer.locks.open_here(id, &app.cloud_projects.timing())
+    app.script.working(id) || app.script.locks.open_here(id, &app.cloud_projects.timing())
 }
 
 /// Leaves an idle script's footage to the cloud: the bytes freed.
@@ -110,7 +110,7 @@ pub fn free(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<u64
         return Ok(0);
     }
     let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    if let Some(row) = app.writer.lists.row_of(&dir) {
+    if let Some(row) = app.script.lists.row_of(&dir) {
         let updated = row.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0) as u64;
         if store::text(&row, "status") != "ready" || now.saturating_sub(updated) < idle {
             return Ok(0);
@@ -126,8 +126,8 @@ pub fn free(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<u64
         .unwrap_or(0.0) as u64;
     if store::text(&script, "status") != "ready"
         || now.saturating_sub(updated) < idle
-        || app.writer.sync.rev_of(data, id).is_none()
-        || app.writer.sync.refused(id).is_some()
+        || app.script.sync.rev_of(data, id).is_none()
+        || app.script.sync.refused(id).is_some()
     {
         return Ok(0);
     }
@@ -142,7 +142,7 @@ pub fn free(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<u64
         if now.saturating_sub(cloud::mtime(&path)) < idle {
             continue;
         }
-        let kept = app.writer.sync.file_key(data, id, &name);
+        let kept = app.script.sync.file_key(data, id, &name);
         let held = kept.is_some_and(|kept| {
             !kept.key.is_empty() && kept.size == meta.len() && kept.mtime == cloud::mtime(&path)
         });
@@ -166,7 +166,7 @@ pub fn free(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<u64
         let _ = std::fs::remove_file(dir.join(name));
     }
     diag::info(
-        "writer",
+        "script",
         &format!(
             "{}: {} MB of footage left to the cloud ({})",
             cloud::named(id, store::text(&script, "title")),
@@ -186,7 +186,7 @@ async fn from_cloud(app: &Arc<App>, data: &Path, id: &str, dir: &Path, name: &st
             .await
             .map_err(|error| error.message().to_owned()),
         None if app
-            .writer
+            .script
             .sync
             .file_key(data, id, name)
             .is_some_and(|kept| !kept.key.is_empty()) =>
@@ -199,7 +199,7 @@ async fn from_cloud(app: &Arc<App>, data: &Path, id: &str, dir: &Path, name: &st
         Ok(()) => true,
         Err(error) => {
             diag::warn(
-                "writer",
+                "script",
                 &format!(
                     "{}: {name} didn't come back from the cloud: {error}",
                     cloud::named(id, "")
@@ -254,7 +254,7 @@ async fn from_drive(
         .and_then(Value::as_u64)
         .filter(|size| *size > 0)
         .or_else(|| {
-            app.writer
+            app.script
                 .sync
                 .file_key(data, id, name)
                 .map(|kept| kept.size)
@@ -330,7 +330,7 @@ pub async fn bring_back(
     let mut missing = Vec::new();
     // A joined case's recordings, and any other footage the cloud names for it.
     let mut wanted: Vec<String> = app
-        .writer
+        .script
         .sync
         .file_names(data, id)
         .into_iter()
@@ -376,7 +376,7 @@ pub async fn bring_back(
                     Ok(()) => recording = Some(original.clone()),
                     Err(error) => {
                         diag::warn(
-                            "writer",
+                            "script",
                             &format!(
                                 "{}: {title} can't come back: {error}",
                                 cloud::named(id, &title)
@@ -391,7 +391,7 @@ pub async fn bring_back(
         }
     }
     let in_cloud =
-        app.writer.sync.file_key(data, id, "proxy.mp4").is_some() && !archive::archived(data, id);
+        app.script.sync.file_key(data, id, "proxy.mp4").is_some() && !archive::archived(data, id);
     if !proxy.is_file() && in_cloud && preview {
         cloud::fetch_file(app, data, id, "proxy.mp4").await?;
     } else if !proxy.is_file() && !in_cloud {
@@ -430,7 +430,7 @@ async fn again_from_drive(
         Some(Ok(())) => true,
         Some(Err(error)) => {
             diag::warn(
-                "writer",
+                "script",
                 &format!(
                     "{}: {name} didn't come back from Drive: {error}",
                     cloud::named(id, "")
@@ -486,7 +486,7 @@ pub fn round(
             let at = store::script_dir(data, &id)
                 .ok()
                 .and_then(|dir| {
-                    app.writer
+                    app.script
                         .lists
                         .row_of(&dir)
                         .or_else(|| store::read(&dir).ok())
@@ -511,7 +511,7 @@ pub fn round(
             Err(message) => {
                 if said.get(&id) != Some(&message) {
                     diag::warn(
-                        "writer",
+                        "script",
                         &format!(
                             "{}: its footage stays here: {message}",
                             cloud::named(&id, "")
@@ -596,7 +596,7 @@ pub fn clear_strays(
         return cleared;
     }
     let (Some(live), Some(used)) = (
-        app.writer.sync.live_in_cloud(),
+        app.script.sync.live_in_cloud(),
         used_by_projects(data, projects),
     ) else {
         return cleared;
@@ -607,7 +607,7 @@ pub fn clear_strays(
         };
         if live.contains(id)
             || used.contains(id)
-            || app.writer.working(id)
+            || app.script.working(id)
             || dir.join("script.json").is_file()
             || now.saturating_sub(newest(&dir)) < STRAY_QUIET_MS
         {
@@ -664,7 +664,7 @@ pub fn start(app: &Arc<App>) {
             said = kept;
             if freed > 0 {
                 diag::info(
-                    "writer",
+                    "script",
                     &format!(
                         "{:.2} GB of scripts' footage left to the cloud",
                         freed as f64 / 1e9
@@ -672,14 +672,14 @@ pub fn start(app: &Arc<App>) {
                 );
             }
             if !cleared.is_empty() {
-                diag::info("writer", &format!("cleared {} folder{} among the scripts with no script.json, which nothing needed ({})", cleared.len(), if cleared.len() == 1 { "" } else { "s" }, short_ids(&cleared)));
+                diag::info("script", &format!("cleared {} folder{} among the scripts with no script.json, which nothing needed ({})", cleared.len(), if cleared.len() == 1 { "" } else { "s" }, short_ids(&cleared)));
             }
             let kept: Vec<String> = strays
                 .into_iter()
                 .filter(|id| !cleared.contains(id))
                 .collect();
             if kept.len() > told {
-                diag::warn("writer", &format!("{} folder{} among the scripts {} no script.json, kept as something may still need them ({})", kept.len(), if kept.len() == 1 { "" } else { "s" }, if kept.len() == 1 { "has" } else { "have" }, short_ids(&kept)));
+                diag::warn("script", &format!("{} folder{} among the scripts {} no script.json, kept as something may still need them ({})", kept.len(), if kept.len() == 1 { "" } else { "s" }, if kept.len() == 1 { "has" } else { "have" }, short_ids(&kept)));
             }
             told = kept.len();
             drop(app);

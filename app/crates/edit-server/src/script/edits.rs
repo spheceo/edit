@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::store::{self, is_cut_in, text};
 use super::versions::{self, Author};
-use super::{chat, Writer};
+use super::{chat, ScriptMode};
 use crate::files::now_ms;
 use crate::http::error::{bad, ApiResult};
 
@@ -145,7 +145,7 @@ pub fn bump(script: &mut Value) {
 
 /// A save of the producer's: refused when the script moved on since `revision`; recorded as a version.
 fn edit(
-    writer: &Writer,
+    mode: &ScriptMode,
     data: &Path,
     id: &str,
     revision: Option<f64>,
@@ -160,7 +160,7 @@ fn edit(
     let before = script.clone();
     change(&mut script)?;
     bump(&mut script);
-    writer.write(&dir, &script)?;
+    mode.write(&dir, &script)?;
     versions::keep(&dir, author, &before, &script);
     Ok(script)
 }
@@ -170,14 +170,14 @@ fn duration(script: &Value) -> f64 {
 }
 
 pub fn save_clips(
-    writer: &Writer,
+    mode: &ScriptMode,
     data: &Path,
     id: &str,
     revision: f64,
     clips: Vec<Value>,
 ) -> ApiResult<Value> {
     edit(
-        writer,
+        mode,
         data,
         id,
         Some(revision),
@@ -195,7 +195,7 @@ pub fn save_clips(
 
 /// Respells a transcript word, or puts it back with an empty text; its timing never changes.
 pub fn correct_word(
-    writer: &Writer,
+    mode: &ScriptMode,
     data: &Path,
     id: &str,
     revision: f64,
@@ -203,7 +203,7 @@ pub fn correct_word(
     given: &str,
 ) -> ApiResult<Value> {
     edit(
-        writer,
+        mode,
         data,
         id,
         Some(revision),
@@ -236,14 +236,14 @@ pub fn correct_word(
 
 /// The producer's own heading in place of the generated one; empty puts the generated one back.
 pub fn set_heading(
-    writer: &Writer,
+    mode: &ScriptMode,
     data: &Path,
     id: &str,
     revision: f64,
     heading: &str,
 ) -> ApiResult<Value> {
     edit(
-        writer,
+        mode,
         data,
         id,
         Some(revision),
@@ -264,13 +264,13 @@ pub fn set_heading(
     )
 }
 
-pub fn rename(writer: &Writer, data: &Path, id: &str, title: &str) -> ApiResult<Value> {
+pub fn rename(mode: &ScriptMode, data: &Path, id: &str, title: &str) -> ApiResult<Value> {
     let given = title.trim();
     if given.is_empty() || given.chars().count() > 180 || has_control(given) {
         return Err(bad("Give it a title of up to 180 characters."));
     }
     let dir = store::script_dir(data, id)?;
-    writer.update(
+    mode.update(
         &dir,
         |script| {
             fields(script).insert("title".to_owned(), json!(given));
@@ -282,7 +282,7 @@ pub fn rename(writer: &Writer, data: &Path, id: &str, title: &str) -> ApiResult<
 /// Makes an earlier version the script again; the restore is a version too. Respellings of words no longer there
 /// are left out.
 pub fn restore_version(
-    writer: &Writer,
+    mode: &ScriptMode,
     data: &Path,
     id: &str,
     revision: f64,
@@ -336,14 +336,14 @@ pub fn restore_version(
         fields.insert("proposals".to_owned(), Value::Array(waiting));
     }
     bump(&mut script);
-    writer.write(&dir, &script)?;
+    mode.write(&dir, &script)?;
     versions::keep_restored(&dir, &before, &script, at);
     Ok(script)
 }
 
 /// Accepts or declines the chosen proposals together, against the revision reviewed.
 pub fn resolve_proposals(
-    writer: &Writer,
+    mode: &ScriptMode,
     data: &Path,
     id: &str,
     revision: f64,
@@ -351,7 +351,7 @@ pub fn resolve_proposals(
     accept: bool,
 ) -> ApiResult<Value> {
     edit(
-        writer,
+        mode,
         data,
         id,
         Some(revision),
@@ -416,14 +416,14 @@ pub fn resolve_proposals(
 /// The producer's answer to Claude asking to start over: accepted, the built script goes (every clip and cut-in);
 /// the transcript, speakers, sources and research stay, and Versions keeps the script as
 /// it was.
-pub fn reset_script(writer: &Writer, data: &Path, id: &str, accept: bool) -> ApiResult<Value> {
+pub fn reset_script(mode: &ScriptMode, data: &Path, id: &str, accept: bool) -> ApiResult<Value> {
     let dir = store::script_dir(data, id)?;
     chat::settle_reset(&dir, accept).map_err(bad)?;
     if !accept {
         return store::read(&dir);
     }
     edit(
-        writer,
+        mode,
         data,
         id,
         None,

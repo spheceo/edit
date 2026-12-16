@@ -5,7 +5,7 @@
 # as it starts) and copied into the trial home's bin, so neither other sessions'
 # saves nor another checkout's build in the shared target change it mid-trial;
 # restart it on purpose between trials to pick up new code.
-# EDIT_TRIALS=1 keeps it out of the team's work (review fixes, Writer jobs, idea
+# EDIT_TRIALS=1 keeps it out of the team's work (review fixes, script jobs, idea
 # runs, first prompts, remote support): this Mac's id is the fixing computer's.
 # Its own sign-in (one Keychain item per data folder): the first start prints a
 # code and link; approve it once in the browser.

@@ -1,6 +1,6 @@
-//! Script mode's scripts on disk (script/store.ts): `<home>/writer/scripts/<id>/script.json` beside the script's own
-//! files (footage, the preview, transcripts, research, versions, chat), the same body and layout Writer kept, so its
-//! cloud copies and an old Writer folder both read here as they are. A body is kept as JSON (`Value`), so every field
+//! Script mode's scripts on disk (script/store.ts): `<home>/script/scripts/<id>/script.json` beside the script's own
+//! files (footage, the preview, transcripts, research, versions, chat), the same body and layout it has always had, so its
+//! cloud copies and an old folder both read here as they are. A body is kept as JSON (`Value`), so every field
 //! the Bun server or the page writes comes back as it went, and is saved pretty-printed (2 spaces) through a
 //! temporary file renamed into place.
 //!
@@ -20,14 +20,67 @@ use crate::http::error::{bad, ApiResult};
 
 /// Script mode's data folder in Edit's home.
 pub fn data_dir(home: &Path) -> PathBuf {
-    home.join("writer")
+    home.join("script")
+}
+
+/// What script mode's data was called in Edit's home before it was script mode: its folder and its two files.
+const OLD_FOLDER: &str = "writer";
+const OLD_FILES: [(&str, &str); 2] = [
+    ("writer-imports.json", "script-imports.json"),
+    ("writer-auto-edits.json", "script-auto-edits.json"),
+];
+
+/// Moves script mode's data from its old names to its own, once, as the server starts (each only when the new one
+/// isn't there yet, so it's safe to run on every start). The old folder's name is left as a link to the new one:
+/// an edit made from a script before the move can name a file inside it by its full path (TODO.md).
+pub fn move_old_names(home: &Path) {
+    let old = home.join(OLD_FOLDER);
+    let new = data_dir(home);
+    let real_folder = std::fs::symlink_metadata(&old).is_ok_and(|meta| meta.is_dir());
+    if real_folder && !new.exists() {
+        match std::fs::rename(&old, &new) {
+            Ok(()) => {
+                crate::diag::info("script", "moved script mode's folder to its own name");
+                #[cfg(unix)]
+                let linked = std::os::unix::fs::symlink("script", &old);
+                #[cfg(not(unix))]
+                let linked: std::io::Result<()> = Ok(());
+                if let Err(error) = linked {
+                    crate::diag::warn(
+                        "script",
+                        &format!("couldn't leave a link at the old folder's name: {error}"),
+                    );
+                }
+            }
+            Err(error) => crate::diag::warn(
+                "script",
+                &format!("couldn't move script mode's folder: {error}"),
+            ),
+        }
+    } else if real_folder {
+        crate::diag::warn(
+            "script",
+            "script mode's folder is under both names: the old one is left as it is",
+        );
+    }
+    for (old, new) in OLD_FILES {
+        let (old, new) = (home.join(old), home.join(new));
+        if old.is_file() && !new.exists() {
+            if let Err(error) = std::fs::rename(&old, &new) {
+                crate::diag::warn(
+                    "script",
+                    &format!("couldn't move {}: {error}", old.display()),
+                );
+            }
+        }
+    }
 }
 
 pub fn scripts_root(data: &Path) -> PathBuf {
     data.join("scripts")
 }
 
-/// A script id is Writer's UUID (hex and hyphens).
+/// A script id is script mode's UUID (hex and hyphens).
 pub fn id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
@@ -711,6 +764,49 @@ pub fn remove(data: &Path, id: &str) -> ApiResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn old_names_move_once_and_the_folder_leaves_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        std::fs::create_dir_all(home.join("writer/scripts/s1")).unwrap();
+        std::fs::write(home.join("writer/scripts/s1/script.json"), b"{}").unwrap();
+        std::fs::write(home.join("writer-imports.json"), b"{\"s1\":\"p1\"}").unwrap();
+        super::move_old_names(home);
+        assert!(home.join("script/scripts/s1/script.json").is_file());
+        assert!(std::fs::symlink_metadata(home.join("writer"))
+            .unwrap()
+            .is_symlink());
+        // A path saved before the move still reads.
+        assert!(home.join("writer/scripts/s1/script.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(home.join("script-imports.json")).unwrap(),
+            "{\"s1\":\"p1\"}"
+        );
+        assert!(!home.join("writer-imports.json").exists());
+        // Again: nothing moves, nothing is lost.
+        super::move_old_names(home);
+        assert!(home.join("script/scripts/s1/script.json").is_file());
+        assert!(std::fs::symlink_metadata(home.join("writer"))
+            .unwrap()
+            .is_symlink());
+        // An old file that turns up again beside a new one is left alone.
+        std::fs::write(home.join("writer-imports.json"), b"{}").unwrap();
+        super::move_old_names(home);
+        assert_eq!(
+            std::fs::read_to_string(home.join("script-imports.json")).unwrap(),
+            "{\"s1\":\"p1\"}"
+        );
+    }
+
+    #[test]
+    fn a_home_with_nothing_old_is_left_as_it_is() {
+        let home = tempfile::tempdir().unwrap();
+        super::move_old_names(home.path());
+        assert!(!home.path().join("writer").exists());
+        assert!(!home.path().join("script").exists());
+    }
+
     use super::*;
 
     #[test]

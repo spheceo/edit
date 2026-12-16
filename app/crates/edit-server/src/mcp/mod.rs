@@ -6,7 +6,7 @@
 //! 2024-11-05 … 2025-11-25, `?project=` pinning a connection to one project and `?by=edit` for Edit's own agent, the
 //! tool list (`registry`), the `edit_project` prompt, and the preamble every tool call shares (which project it
 //! works on, add-on gating, media swapped for what replaced it, pictures kept as files, long tools run once). The
-//! tools themselves are `tools`; the per-token servers of the Writer, Ideas and Thumbnails are `scoped`.
+//! tools themselves are `tools`; the per-token servers of script mode, Ideas and Thumbnails are `scoped`.
 //!
 //! Not here until their slices: the review guard of a turn driven by review notes and a project brought here from
 //! the cloud on first call (S5), Edit's own agent's running turn said to outside clients (S6b's `agent_running`).
@@ -116,7 +116,7 @@ pub struct Mcp {
     /// The revisions the agent was last shown, per project (a few), so a plan based on one still saves when only
     /// background work wrote since.
     pub seen: Mutex<HashMap<String, Vec<Seen>>>,
-    /// The Writer's, Ideas' and Thumbnails' per-token servers.
+    /// Script mode's, Ideas' and Thumbnails' per-token servers.
     pub scoped: scoped::Servers,
     /// Each project's tool calls running now, and when one last began or ended: a turn whose agent is quiet while
     /// Edit's tools work for it (an export, a render, a long wait) isn't stalled (agent/mod.rs `check_stalls`).

@@ -5,7 +5,7 @@
 //!
 //! A channel's script is checked only by what it was taught (its lessons say what the team flags): no flags. A
 //! compilation's are the team's (dead space in teasers, an opening or a case's intro clips that run long, a case's
-//! footage out of order, cut-ins that start mid-thought, intro clips that never play again) and Writer's house rules
+//! footage out of order, cut-ins that start mid-thought, intro clips that never play again) and script mode's house rules
 //! (outros short and final, cut-ins in their length, no addresses, care with harm and children, no narrated
 //! flashbacks, varied transitions, dated case openings, people named in full); a courtroom compilation has none. One
 //! line each, said as the team's notes say it.
@@ -492,7 +492,7 @@ fn replayed_ms(clip: &Value, later: &[&Value]) -> f64 {
     total
 }
 
-/// Writer's house rules on the narration.
+/// script mode's house rules on the narration.
 fn text_flags(script: &Value, clips: &[Value], roles: &[&str], compilation: bool) -> Vec<String> {
     let cut_ins: Vec<(String, &str)> = clips
         .iter()

@@ -52,7 +52,7 @@ describe("ImportScreen", () => {
     expect(document.body.textContent).toContain("1st in line");
     const stop = [...document.querySelectorAll("button")].find((button) => button.textContent === "Stop")!;
     await act(async () => stop.click());
-    expect(asked).toEqual([["POST", "/api/writer/scripts/s1/stop"]]);
+    expect(asked).toEqual([["POST", "/api/script/scripts/s1/stop"]]);
     expect(onLeave).toHaveBeenCalled();
     vi.unstubAllGlobals();
   });

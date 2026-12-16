@@ -13,7 +13,7 @@
 //!
 //! An agent's turn is read from the agent here (`turn_now`); with `send` (`edit do --wait`'s message id, #195) the
 //! turn waited on is that message's own, queued behind another or not. What isn't in this server yet (effects'
-//! renders, reviews and their cloud versions, Writer scripts, the import's questions) is asked through `Others`,
+//! renders, reviews and their cloud versions, scripts, the import's questions) is asked through `Others`,
 //! whose defaults say there's none of it here; each slice that brings one plugs it in with `Waits::use_others`. `full` never hangs on a share or upload that isn't happening
 //! (#166): with no cloud versions to read, it says so and ends.
 
@@ -76,7 +76,7 @@ pub struct Spec {
     pub what: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// A Writer script's id (`script`, and `notes`/`feedback` on a script).
+    /// A script's id (`script`, and `notes`/`feedback` on a script).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,18 +256,18 @@ pub trait Others: Send + Sync {
     /// The notes on a project's or script's review. `Err`: the outcome at once (no such script).
     fn notes(&self, spec: &Spec) -> Result<Notes, Outcome> {
         match &spec.script {
-            Some(script) => Err(Outcome::none(format!("no Writer script {script}"))),
+            Some(script) => Err(Outcome::none(format!("no script {script}"))),
             None => Ok(Notes::default()),
         }
     }
-    /// A Writer script's import, build or share.
+    /// A script's import, build or share.
     fn script(&self, spec: &Spec) -> Outcome {
         let id = spec
             .script
             .as_deref()
             .or(spec.project.as_deref())
             .unwrap_or("");
-        Outcome::none(format!("no Writer script {id} (edit scripts lists them)"))
+        Outcome::none(format!("no script {id} (edit scripts lists them)"))
     }
     fn script_title(&self, _script: &str) -> Option<String> {
         None
@@ -605,7 +605,7 @@ fn job_data(job: &Job) -> Value {
     data
 }
 
-/// Review feedback on a project or a Writer script. With `idle_ms` (30 min for `feedback` by default), it waits until
+/// Review feedback on a project or a script. With `idle_ms` (30 min for `feedback` by default), it waits until
 /// a reviewer's open note is there and nothing new has come for that long (overnight work).
 pub fn check_feedback(app: &App, spec: &Spec, now: u64) -> Outcome {
     let idle_ms = spec.idle_ms.unwrap_or(if spec.what == "feedback" {
@@ -910,7 +910,6 @@ fn busy_word(kind: &str) -> Option<&'static str> {
         "playback" => "a smooth playback render",
         "clean" => "cleaning overlays",
         "script" | "missing" => "a script's import",
-        "writer" => "Claude on a script",
         _ => return None,
     })
 }
@@ -1386,7 +1385,7 @@ pub fn spec_of(given: &Map<String, Value>) -> Result<Spec, String> {
     }
     if what == "notes" || what == "feedback" {
         if project.is_none() && script.is_none() {
-            return Err("Name the project or Writer script.".to_owned());
+            return Err("Name the project or script.".to_owned());
         }
     } else if !["task", "job", "idle", "script", "renders"].contains(&what) && project.is_none() {
         return Err("Name the project.".to_owned());
@@ -1769,7 +1768,7 @@ mod tests {
         );
         assert_eq!(
             spec_of(&given(&[("what", json!("notes"))])).unwrap_err(),
-            "Name the project or Writer script."
+            "Name the project or script."
         );
         let spec = spec_of(&given(&[
             ("what", json!("feedback")),

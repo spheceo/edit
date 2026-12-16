@@ -591,25 +591,25 @@ pub fn at_once() -> Option<CanRestart> {
 
 /// The turns an update's restart waits for (#195: an update restarted Edit three hours into a 50-minute video's
 /// build turn, and the `edit do` queued behind it and the `edit wait` on it failed): an agent turn running or about
-/// to (a queued message, a retry, one a restart cut short), and a Writer script Claude works on.
+/// to (a queued message, a retry, one a restart cut short), and a script Claude works on.
 pub fn turns_running(app: &App) -> Vec<String> {
     let mut out = Vec::new();
     if app.agent.has_running_turns(&app.jobs) {
         out.push("an agent turn".to_owned());
     }
-    let writing = app.writer.jobs.running_list();
+    let writing = app.script.jobs.running_list();
     if !writing.is_empty() {
         out.push(if writing.len() == 1 {
-            "a Writer script's build".to_owned()
+            "a script's build".to_owned()
         } else {
-            format!("{} Writer scripts' builds", writing.len())
+            format!("{} scripts' builds", writing.len())
         });
     }
     out
 }
 
 /// Starts installing the newest release; the server starts again into it when done. `can_restart` is asked again
-/// just before, as work may have started meanwhile; `None` waits for no agent turn or Writer build to be running
+/// just before, as work may have started meanwhile; `None` waits for no agent turn or script build to be running
 /// (`turns_running`), so an update never cuts a turn off (`at_once` for one asked to restart now).
 pub async fn install(app: &Arc<App>, can_restart: Option<CanRestart>) -> Result<Value, String> {
     if !app.updater.enabled() {

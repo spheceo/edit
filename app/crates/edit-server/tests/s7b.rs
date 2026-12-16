@@ -930,7 +930,8 @@ async fn the_script_tools_research_answer_the_import_and_reset_the_edit() {
 // ── The script agent, served (its turns call back into Edit's port) ──
 
 /// Answers `--version` and `auth status`; for its one turn, calls the tools the script names on the turn's MCP server,
-/// sleeps if it says so, then answers with its words.
+/// sleeps if it says so, then answers with its words (and its structured answer). A script may hold `phases`: the first
+/// whose `when` is in the prompt is the turn's.
 const MOCK: &str = r#"#!/usr/bin/env python3
 import json, os, sys, time, urllib.request
 
@@ -956,7 +957,7 @@ def arg(name):
     return None
 
 log({"start": argv})
-session = "session-1"
+session = "session-" + str(os.getpid())
 
 def emit(message):
     sys.stdout.write(json.dumps(message) + "\n")
@@ -984,6 +985,10 @@ def turn(message):
     if os.path.exists(SCRIPT):
         with open(SCRIPT) as f:
             script = json.load(f)
+    for phase in script.get("phases", []):
+        if phase["when"] in text_of(message):
+            script = phase
+            break
     for tool, arguments in script["calls"]:
         call(tool, arguments)
     time.sleep(script.get("sleep", 0))
@@ -991,7 +996,7 @@ def turn(message):
     emit({"type": "assistant", "session_id": session, "parent_tool_use_id": None,
           "message": {"id": "msg_1", "role": "assistant", "model": arg("--model"), "content": [{"type": "text", "text": answer}]}})
     emit({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 12, "num_turns": 1, "session_id": session,
-          "total_cost_usd": 0.02, "result": answer, "usage": {"input_tokens": 10, "output_tokens": 5}})
+          "total_cost_usd": 0.02, "result": answer, "structured_output": script.get("structured"), "usage": {"input_tokens": 10, "output_tokens": 5}})
 
 for line in sys.stdin:
     line = line.strip()
@@ -1080,6 +1085,22 @@ impl Edit {
         .unwrap();
     }
 
+    /// The stand-in's next turns, each told apart by what its prompt holds.
+    fn phases(&self, phases: &Value) {
+        std::fs::write(
+            &self.script,
+            json!({ "calls": [], "answer": "Done.", "phases": phases }).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// The prompts Claude was given (`prompt`, `system`), in order.
+    fn prompts(&self) -> Vec<Value> {
+        let mut all = self.log();
+        all.retain(|entry| entry.get("prompt").is_some());
+        all
+    }
+
     /// The stand-in's log, one entry a line.
     fn log(&self) -> Vec<Value> {
         std::fs::read_to_string(&self.log)
@@ -1165,22 +1186,37 @@ async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_
     assert_eq!((status, queued), (200, json!({ "ok": true })));
     assert!(edit_server::script_auto_edit::waiting(app.store.home(), SCRIPT).is_some());
 
-    // The build: a narration with an em dash is refused by the tool, then the plan is put together and kept.
-    edit.script(
-        &json!([
-            ["add_items", { "items": [{ "kind": "cut-in", "narration": "Then — it began." }] }],
-            ["add_items", { "items": [
-                { "kind": "cut-in", "narration": "She came in on a Monday.", "notes": [{ "on": "Monday", "text": "Show the station" }] },
+    // The build: outlined, its two sections written at once (an item with an em dash refused), joined and finished.
+    edit.phases(&json!([
+        { "when": "YOUR PHASE: THE OUTLINE", "answer": "Outlined.", "calls": [["set_outline", {
+            "opening": "one-run",
+            "report": "Two cut-ins around the interview.",
+            "sections": [
+                { "title": "Opening", "plan": "Her first answer, w00000 to w00002.", "seconds": 2 },
+                { "title": "Ending", "plan": "Her first answer again where it happens, then the rest, w00000 to w00007.", "seconds": 4 },
+            ],
+        }]] },
+        { "when": "YOUR PHASE: SECTION 1 OF 2", "answer": "Written.", "calls": [
+            ["add_section", { "items": [{ "kind": "cut-in", "narration": "Then — it began." }] }],
+            ["add_section", { "items": [
                 { "kind": "clip", "firstWordId": "w00000", "lastWordId": "w00002" },
-                { "kind": "cut-in", "narration": "Her answer never changed." },
-                { "kind": "clip", "firstWordId": "w00003", "lastWordId": "w00007" },
+                { "kind": "cut-in", "narration": "She came in on a Monday.", "notes": [{ "on": "Monday", "text": "Show the station" }] },
             ] }],
+            ["finish_section", {}],
+        ] },
+        { "when": "YOUR PHASE: SECTION 2 OF 2", "answer": "Written.", "calls": [
+            ["add_section", { "items": [
+                { "kind": "clip", "firstWordId": "w00000", "lastWordId": "w00007" },
+                { "kind": "cut-in", "narration": "Her answer never changed." },
+            ] }],
+            ["finish_section", { "note": "Ends on her answer." }],
+        ] },
+        { "when": "YOUR PHASE: THE FINISH", "answer": "Finished.", "calls": [
             ["read_plan", {}],
             ["finish", { "report": "Two cut-ins around the interview." }],
-        ]),
-        "Two cut-ins around the interview.",
-        0,
-    );
+        ] },
+        { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [] } },
+    ]));
     let (status, started) = edit
         .send(
             Method::POST,
@@ -1192,64 +1228,62 @@ async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_
     assert_eq!(started["running"], true);
     let job = edit.job_ended(SCRIPT).await;
     assert!(job["error"].is_null(), "{job}");
-    assert_eq!(job["report"], "Two cut-ins around the interview.");
-    assert_eq!(job["costUsd"], 0.02);
+    let report = job["report"].as_str().unwrap();
+    assert!(
+        report.starts_with("Two cut-ins around the interview.")
+            && report.contains("Research: ")
+            && report.ends_with("Fresh eyes: Nothing to fix."),
+        "{report}"
+    );
+    assert!(
+        (job["costUsd"].as_f64().unwrap() - 0.1).abs() < 1e-9,
+        "{job}"
+    );
 
     let calls: Vec<Value> = edit
         .log()
         .into_iter()
         .filter(|entry| entry.get("mcp").is_some())
         .collect();
-    assert_eq!(calls.len(), 4, "{calls:?}");
+    let refused: Vec<&Value> = calls.iter().filter(|call| call["error"] == true).collect();
+    assert_eq!(refused.len(), 1, "{calls:?}");
     assert!(
-        calls[0]["error"] == true && calls[0]["text"].as_str().unwrap().contains("em dash"),
-        "{calls:?}"
-    );
-    assert!(
-        calls[1..].iter().all(|call| call["error"] == false),
-        "{calls:?}"
-    );
-    assert!(
-        calls[2]["text"]
-            .as_str()
-            .unwrap()
-            .contains("2. clip w00000 to w00002"),
-        "{calls:?}"
+        refused[0]["text"].as_str().unwrap().contains("em dash"),
+        "{refused:?}"
     );
     let build_url = calls[0]["url"].as_str().unwrap().to_owned();
     assert!(build_url.contains("/mcp/script/"), "{build_url}");
-    let prompt = edit
-        .log()
+    // The script's own turns; the queued edit's may have started already.
+    let prompts: Vec<Value> = edit
+        .prompts()
         .into_iter()
-        .find(|entry| entry.get("prompt").is_some())
-        .unwrap();
-    assert!(
-        prompt["prompt"]
-            .as_str()
-            .unwrap()
-            .contains("[0:01] Detective: w00000 Where were you?"),
-        "{prompt}"
-    );
-    assert!(
-        prompt["prompt"]
-            .as_str()
-            .unwrap()
-            .contains("The producer asks: Keep it tight"),
-        "{prompt}"
-    );
+        .filter(|one| {
+            !one["prompt"]
+                .as_str()
+                .unwrap()
+                .starts_with("(Edit, automatically)")
+        })
+        .collect();
+    assert_eq!(prompts.len(), 5, "{prompts:?}");
+    let told = format!("{}\n{}", prompts[0]["system"], prompts[0]["prompt"]);
+    for said in ["A: w0 Where were you?", "Keep it tight"] {
+        assert!(told.contains(said), "{said}: {told}");
+    }
 
     let script = read_json(&dir.join("script.json"));
     let clips = script["clips"].as_array().unwrap();
     assert_eq!(clips.len(), 4);
-    assert_eq!(clips[0]["kind"], "cut-in");
-    assert_eq!(clips[0]["notes"][0]["anchor"]["quote"], "Monday");
+    assert_eq!(clips[1]["kind"], "cut-in");
+    assert_eq!(clips[1]["notes"][0]["anchor"]["quote"], "Monday");
     assert_eq!(
-        (clips[1]["startMs"].as_f64(), clips[1]["endMs"].as_f64()),
-        (Some(380.0), Some(1700.0))
+        (clips[0]["startMs"].as_f64(), clips[0]["endMs"].as_f64()),
+        (Some(350.0), Some(1800.0)),
+        "150 ms before its first word, 400 after its last"
     );
     assert_eq!(
-        (clips[3]["startMs"].as_f64(), clips[3]["endMs"].as_f64()),
-        (Some(1880.0), Some(5300.0))
+        (clips[2]["startMs"].as_f64(), clips[2]["endMs"].as_f64()),
+        (Some(350.0), Some(4400.0)),
+        "a lone \"Yes.\" after the thought is trimmed, as the clip-edge review always has"
     );
     assert!(script["builtAt"].is_number());
     let chat = read_json(&dir.join("chat.json"));
@@ -1260,9 +1294,18 @@ async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_
         .filter_map(|turn| turn["text"].as_str())
         .collect();
     assert!(
-        said.contains(&"Keep it tight") && said.contains(&"Two cut-ins around the interview."),
+        said.first() == Some(&"Build the script. Keep it tight")
+            && said[1].starts_with("Two cut-ins around the interview.")
+            && said[2..] == ["Fresh eyes: the final read.", "Nothing to fix."],
         "{chat}"
     );
+    let roles: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|turn| turn["role"].as_str())
+        .collect();
+    assert_eq!(roles, ["producer", "editor", "producer", "editor"]);
     // Its lock was kept while it worked, and its MCP server went with the turn.
     assert!(app.script.locks.state(SCRIPT).is_some());
     let gone = edit
@@ -1313,17 +1356,17 @@ async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_
     })
     .await;
 
-    // A revision on the turn's own server: the script read, a cut-in rewritten, saved once as Claude's version.
-    let cut_in = clips[0]["id"].as_str().unwrap().to_owned();
-    edit.script(
-        &json!([
-            ["read_script", {}],
-            ["set_narration", { "clip_id": cut_in, "narration": "She came in at dawn." }],
-            ["set_narration", { "clip_id": "nope", "narration": "No such card." }],
-        ]),
-        "Moved her arrival to dawn.",
-        0,
-    );
+    // A revision: its edits come with its answer, a refused one sent back once, the rewrite of saved narration proposed.
+    edit.phases(&json!([
+        { "when": "The app refused your edits", "answer": "", "calls": [], "structured": {
+            "answer": "Moved her arrival to dawn.",
+            "edits": [{ "op": "write", "id": "i2", "narration": "She came in at dawn." }],
+        } },
+        { "when": "Make it dawn", "answer": "", "calls": [["pull_feedback", {}]], "structured": {
+            "answer": "Moved her arrival to dawn.",
+            "edits": [{ "op": "write", "id": "nope", "narration": "No such card." }],
+        } },
+    ]));
     let (status, started) = edit
         .send(
             Method::POST,
@@ -1333,31 +1376,41 @@ async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_
         .await;
     assert_eq!(status, 200, "{started}");
     let job = edit.job_ended(SCRIPT).await;
-    assert_eq!(job["report"], "Moved her arrival to dawn.", "{job}");
-    let calls: Vec<Value> = edit
+    let report = job["report"].as_str().unwrap_or_default();
+    assert!(
+        report.starts_with("Moved her arrival to dawn.")
+            && report.contains("1 wording change is pending as proposal"),
+        "{job}"
+    );
+    let turn_calls: Vec<Value> = edit
         .log()
         .into_iter()
-        .filter(|entry| entry.get("mcp").is_some())
+        .filter(|entry| entry["mcp"] == "pull_feedback")
         .collect();
-    let turn_calls = &calls[4..];
     assert!(
-        turn_calls
-            .iter()
-            .all(|call| call["url"].as_str().unwrap().contains("/mcp/script-turn/")),
-        "{turn_calls:?}"
-    );
-    assert!(
-        turn_calls[0]["text"]
+        turn_calls[0]["url"]
             .as_str()
             .unwrap()
-            .contains("1. cut-in"),
+            .contains("/mcp/script-turn/"),
         "{turn_calls:?}"
     );
-    assert_eq!(turn_calls[1]["error"], false);
-    assert_eq!(turn_calls[2]["error"], true);
     let script = read_json(&dir.join("script.json"));
-    assert_eq!(script["clips"][0]["narration"], "She came in at dawn.");
-    assert_eq!(script["clips"][1], clips[1], "the rest as it was");
+    assert_eq!(
+        script["clips"][1]["narration"], "She came in on a Monday.",
+        "proposed, not written over"
+    );
+    assert_eq!(script["proposals"].as_array().unwrap().len(), 1, "{script}");
+    let (status, accepted) = edit
+        .send(
+            Method::POST,
+            &format!("/api/script/scripts/{SCRIPT}/proposals"),
+            Some(json!({ "revision": script["revision"], "proposals": [script["proposals"][0]["id"]], "accept": true })),
+        )
+        .await;
+    assert_eq!(status, 200, "{accepted}");
+    let script = read_json(&dir.join("script.json"));
+    assert_eq!(script["clips"][1]["narration"], "She came in at dawn.");
+    assert_eq!(script["clips"][0], clips[0], "the rest as it was");
 
     // One job at a time: a second is refused while a slow turn runs, and Stop ends it.
     edit.script(&json!([]), "Still thinking.", 30);
@@ -1392,7 +1445,150 @@ async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_
         "{job}"
     );
     assert_eq!(
-        read_json(&dir.join("script.json"))["clips"][0]["narration"],
+        read_json(&dir.join("script.json"))["clips"][1]["narration"],
         "She came in at dawn."
     );
+}
+
+// ── What a channel taught its scripts reaches what Claude is told ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_taught_channels_lessons_reach_the_build_and_the_revision_and_an_untaught_ones_invent_none(
+) {
+    use edit_server::skills::{use_for_tests, Skill};
+    const TAUGHT: &str = "a7a0b000-0000-4000-8000-0000000000a1";
+    const UNTAUGHT: &str = "a7a0b000-0000-4000-8000-0000000000a2";
+    const HOUSE: &str = "a7a0b000-0000-4000-8000-0000000000a3";
+    const LESSON: &str = "Open on the 911 call and never name the dispatcher.";
+    const STYLE: &str = "Every paragraph ends on a question the next clip answers.";
+    const ELSEWHERE: &str = "Pace thumbnails around one yellow arrow.";
+    let _turn = SERIAL.lock().await;
+    if !python() || !media_tools() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let app = Arc::clone(&edit.app);
+    let lesson = |place: &str, name: &str, text: &str| {
+        let mut one = Skill::new(name, text);
+        one.key = Some(format!("skill:@{place}/{name}"));
+        one
+    };
+    use_for_tests(
+        &app,
+        vec![
+            lesson("bodycam--script", "openings", LESSON),
+            lesson(
+                "bodycam--script",
+                "style-questions",
+                &format!("# Questions\n\n{STYLE}"),
+            ),
+            lesson("bodycam--script", "style-default", "style-questions"),
+            lesson("bodycam--thumbnails", "arrows", ELSEWHERE),
+        ],
+        Vec::new(),
+        true,
+    );
+    let channel = |id: &str, channel: Option<&str>| {
+        let mut script = footage_script(id, "Jane Doe Interview");
+        if let Some(channel) = channel {
+            let fields = script.as_object_mut().unwrap();
+            fields.insert("channel".to_owned(), json!(channel));
+            fields.remove("kind");
+        }
+        put_script(&app, &script, true);
+    };
+    channel(TAUGHT, Some("bodycam"));
+    channel(UNTAUGHT, Some("courtcam"));
+    channel(HOUSE, None);
+    edit.phases(&json!([
+        { "when": "YOUR PHASE: THE OUTLINE", "answer": "Outlined.", "calls": [["set_outline", {
+            "opening": "one-run",
+            "report": "Built.",
+            "sections": [
+                { "title": "Opening", "plan": "Her first answer.", "seconds": 2 },
+                { "title": "Ending", "plan": "The rest.", "seconds": 4 },
+            ],
+        }]] },
+        { "when": "YOUR PHASE: SECTION 1 OF 2", "answer": "", "calls": [["add_section", { "items": [
+            { "kind": "clip", "firstWordId": "w0", "lastWordId": "w2" },
+            { "kind": "cut-in", "narration": "She came in on a Monday." },
+        ] }]] },
+        { "when": "YOUR PHASE: SECTION 2 OF 2", "answer": "", "calls": [["add_section", { "items": [
+            { "kind": "clip", "firstWordId": "w0", "lastWordId": "w7" },
+            { "kind": "cut-in", "narration": "Her answer never changed." },
+        ] }]] },
+        { "when": "YOUR PHASE: THE FINISH", "answer": "", "calls": [["finish", { "report": "Built." }]] },
+        { "when": "", "answer": "", "calls": [], "structured": { "answer": "Done.", "edits": [] } },
+    ]));
+
+    // What each script's build (four turns and the fresh read) and its revision were told, whole.
+    let mut told = Vec::new();
+    for id in [TAUGHT, UNTAUGHT, HOUSE] {
+        let before = edit.prompts().len();
+        for (path, body) in [
+            ("build", json!({ "note": "Keep it tight" })),
+            ("revise", json!({ "request": "Shorter" })),
+        ] {
+            let (status, started) = edit
+                .send(
+                    Method::POST,
+                    &format!("/api/script/scripts/{id}/{path}"),
+                    Some(body),
+                )
+                .await;
+            assert_eq!(status, 200, "{started}");
+            let job = edit.job_ended(id).await;
+            assert!(job["error"].is_null(), "{job}");
+        }
+        let prompts = edit.prompts().split_off(before);
+        assert_eq!(prompts.len(), 6, "{prompts:?}");
+        told.push(
+            prompts
+                .iter()
+                .map(|one| {
+                    format!(
+                        "{}\n{}",
+                        one["system"].as_str().unwrap(),
+                        one["prompt"].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    for (at, one) in told[0].iter().enumerate() {
+        assert!(one.contains(LESSON), "turn {at} has the lesson: {one}");
+        assert!(one.contains(STYLE), "turn {at} has the style: {one}");
+        assert!(!one.contains(ELSEWHERE), "turn {at}: another lane's");
+    }
+    // Nothing of another channel's, nothing of the house's, and it's said that nothing was taught.
+    for (at, one) in told[1].iter().enumerate() {
+        for theirs in [LESSON, STYLE, ELSEWHERE, "openings"] {
+            assert!(!one.contains(theirs), "turn {at} has {theirs}: {one}");
+        }
+        assert!(one.contains("ISN'T TAUGHT YET"), "turn {at}: {one}");
+    }
+    // A script of no channel is written from the house's guides, and no channel's lane.
+    for (at, one) in told[2].iter().enumerate() {
+        assert!(!one.contains("THIS CHANNEL:"), "turn {at}: {one}");
+        assert!(!one.contains(LESSON), "turn {at}");
+    }
+    // Only its plan is held to the house's lengths.
+    assert!(told[0][0].contains("the length this channel was taught"));
+    assert!(told[1][0].contains("the length this channel was taught"));
+    assert!(told[2][0].contains("the format's length target"));
+
+    // Lessons that can't be read now are never taken for untaught: a build waits for them, with a note or without.
+    use_for_tests(&app, Vec::new(), Vec::new(), false);
+    let (status, refused) = edit
+        .send(
+            Method::POST,
+            &format!("/api/script/scripts/{TAUGHT}/build"),
+            Some(json!({ "note": "Keep it tight" })),
+        )
+        .await;
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(refused["error"], edit_server::script_agent::UNREAD);
 }

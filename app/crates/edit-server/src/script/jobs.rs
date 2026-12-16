@@ -17,7 +17,8 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
 
-use super::store;
+use super::live::Turn;
+use super::{chat, store};
 use crate::diag;
 use crate::files::{now_ms, write_atomic};
 
@@ -76,6 +77,18 @@ struct Running {
     stop: Arc<AtomicBool>,
     stopped: Arc<Notify>,
     ended: watch::Receiver<bool>,
+    turn: Arc<Mutex<Turn>>,
+}
+
+impl Running {
+    /// Its state, with what Claude is doing while it runs (live.rs).
+    fn shown(&self) -> Value {
+        let mut status = self.status.clone();
+        if status.get("running") == Some(&json!(true)) {
+            store::object(&mut status).insert("turn".to_owned(), self.turn.lock().shown());
+        }
+        status
+    }
 }
 
 /// What a job's work is handed: its stop and a way to say what it's doing.
@@ -85,9 +98,22 @@ pub struct Job {
     stop: Arc<AtomicBool>,
     stopped: Arc<Notify>,
     jobs: Arc<Mutex<HashMap<String, Running>>>,
+    turn: Arc<Mutex<Turn>>,
 }
 
 impl Job {
+    /// What Claude says and the tools it runs, for the chat's live turn.
+    pub fn hear(&self, message: &Value) {
+        self.turn.lock().hear(message);
+    }
+
+    /// Claude's answer said in the chat at `dir`, with the tools it ran and how long it worked.
+    pub fn say(&self, dir: &Path, text: &str, cost: Option<f64>, failed: bool) {
+        let mut turn = chat::turn("editor", text, cost, failed, &[]);
+        store::object(&mut turn).extend(self.turn.lock().worked(failed));
+        chat::add(dir, turn);
+    }
+
     /// Says what the job is doing (a new step goes in the log too; a percentage ticking over doesn't).
     pub fn stage(&self, text: &str) {
         stage_in(&self.jobs, &self.id, text);
@@ -117,6 +143,21 @@ impl Job {
         self.check()
     }
 
+    /// Ends once the job is stopped.
+    pub async fn until_stopped(&self) {
+        while self.wait(1_000).await.is_ok() {}
+    }
+
+    /// What it says it's doing now.
+    pub fn stage_now(&self) -> Option<String> {
+        self.jobs
+            .lock()
+            .get(&self.id)
+            .and_then(|job| job.status.get("stage"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
     /// The flag a transfer checks to stop.
     pub fn flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop)
@@ -144,11 +185,7 @@ fn keep(data: &Path, id: &str, status: &Value) {
     if !path.parent().is_some_and(Path::is_dir) {
         return;
     }
-    let mut kept = status.clone();
-    if let Some(fields) = kept.as_object_mut() {
-        fields.remove("turn");
-    }
-    let _ = write_atomic(&path, kept.to_string().as_bytes());
+    let _ = write_atomic(&path, status.to_string().as_bytes());
 }
 
 fn interrupted(status: &Value) -> Value {
@@ -188,7 +225,7 @@ impl Jobs {
     /// The latest job of a script, running or finished: this run's, else the one kept on disk.
     pub fn status(&self, data: &Path, id: &str) -> Option<Value> {
         if let Some(job) = self.jobs.lock().get(id) {
-            return Some(job.status.clone());
+            return Some(job.shown());
         }
         let kept: Value =
             serde_json::from_str(&std::fs::read_to_string(file(data, id)?).ok()?).ok()?;
@@ -301,6 +338,7 @@ impl Jobs {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(Notify::new());
         let (done, ended) = watch::channel(false);
+        let turn = Arc::new(Mutex::new(Turn::begin()));
         {
             let mut all = self.jobs.lock();
             if all
@@ -317,6 +355,7 @@ impl Jobs {
                     stop: Arc::clone(&stop),
                     stopped: Arc::clone(&stopped),
                     ended,
+                    turn: Arc::clone(&turn),
                 },
             );
         }
@@ -328,6 +367,7 @@ impl Jobs {
             stop: Arc::clone(&stop),
             stopped,
             jobs: Arc::clone(&self.jobs),
+            turn,
         };
         let future = run(job);
         let jobs = Arc::clone(&self.jobs);
@@ -335,7 +375,11 @@ impl Jobs {
         let (data, id) = (data.to_path_buf(), id.to_owned());
         let began = now_ms();
         tokio::spawn(async move {
-            let outcome = future.await;
+            // On a task of its own, so work that panics ends as a failure rather than running for good.
+            let outcome = tokio::spawn(future).await.unwrap_or_else(|error| {
+                diag::error("script", &format!("{name}: the work broke: {error}"));
+                Err("Edit hit a problem of its own while working on this. Try again.".to_owned())
+            });
             let seconds = now_ms().saturating_sub(began) / 1000;
             let outcome = match outcome {
                 Ok(done) if !stop.load(Ordering::Acquire) => Ok(done),
@@ -358,7 +402,6 @@ impl Jobs {
                     }
                     fields.insert("running".to_owned(), json!(false));
                     fields.insert("finishedAt".to_owned(), json!(now_ms()));
-                    fields.remove("turn");
                     job.status.clone()
                 })
             };

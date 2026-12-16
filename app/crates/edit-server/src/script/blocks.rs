@@ -18,7 +18,7 @@ fn num(value: &Value, field: &str) -> f64 {
     value.get(field).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-fn units(text: &str) -> usize {
+pub(crate) fn units(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
@@ -38,6 +38,36 @@ pub fn edit_lines<'a>(notes: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         .collect()
 }
 
+/// A note for the video editor: one line or two, each starting "edit:" (the only lines the editor is shown).
+pub fn edit_note(text: &str) -> Result<String, String> {
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(str::trim)
+        .map(|line| {
+            let led = line
+                .get(..5)
+                .is_some_and(|head| head.eq_ignore_ascii_case("edit:"));
+            if led {
+                line.get(5..).unwrap_or_default().trim()
+            } else {
+                line
+            }
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Err("Say what the editor should do in the note.".to_owned());
+    }
+    if lines.join(" ").chars().count() > 600 {
+        return Err("Keep an edit note under 600 characters.".to_owned());
+    }
+    Ok(lines
+        .iter()
+        .map(|line| format!("edit: {line}"))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     Text,
@@ -46,7 +76,7 @@ enum Side {
 }
 
 /// A word as the script prints it: its correction, else what was heard.
-fn word_text<'a>(script: &'a Value, word: &'a Value) -> &'a str {
+pub(crate) fn word_text<'a>(script: &'a Value, word: &'a Value) -> &'a str {
     let id = store::text(word, "id");
     script
         .get("corrections")
@@ -107,7 +137,12 @@ fn find_units(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
 }
 
 /// Where a note's words are in its item: at `near` when they're there, else their first place (any case).
-fn note_anchor(script: &Value, clip: &Value, on: &str, near: Option<usize>) -> Option<Value> {
+pub(crate) fn note_anchor(
+    script: &Value,
+    clip: &Value,
+    on: &str,
+    near: Option<usize>,
+) -> Option<Value> {
     let said = if store::is_cut_in(clip) {
         store::text(clip, "narration").to_owned()
     } else {

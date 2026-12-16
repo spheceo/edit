@@ -294,3 +294,112 @@ async fn run_ffmpeg(
         }
     }
 }
+
+/// The footage's loudest sample in each 20 ms (0 to 1), read through FFmpeg in up to four times its length (at least ten
+/// minutes). `source` may be a file or an address; `stop` ends it early.
+pub async fn peaks(source: String, stop: Option<Arc<AtomicBool>>) -> Result<Vec<f32>, String> {
+    let length = streams(Path::new(&source))
+        .await
+        .map_or(0.0, |found| found.duration_ms);
+    let limit = Duration::from_millis(((length * 4.0) as u64).max(600_000));
+    let argv: Vec<String> = [
+        tool("ffmpeg").as_str(),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        &source,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "24000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    .iter()
+    .map(|part| (*part).to_owned())
+    .collect();
+    tokio::task::spawn_blocking(move || read_peaks(&argv, limit, stop.as_deref()))
+        .await
+        .map_err(|error| format!("reading the sound: {error}"))?
+}
+
+/// 24 kHz mono s16: 480 samples a window.
+const WINDOW: usize = 480;
+
+fn read_peaks(
+    argv: &[String],
+    limit: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<f32>, String> {
+    use std::io::Read;
+    const FAILED: &str = "Could not read the audio.";
+    let mut command = crate::process::Group::command(&crate::process::low_priority(argv))
+        .map_err(|error| format!("ffmpeg: {error}"))?;
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child =
+        crate::process::Group::spawn(command).map_err(|error| format!("ffmpeg: {error}"))?;
+    let mut sound = child.child().stdout.take().ok_or(FAILED)?;
+    // Read on a thread of its own, so a read that never answers still ends with the stop or the limit.
+    let (send, heard) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    let reading = std::thread::spawn(move || {
+        let mut chunk = vec![0_u8; 64 * 1024];
+        while let Ok(count) = sound.read(&mut chunk) {
+            let Some(bytes) = chunk.get(..count).filter(|bytes| !bytes.is_empty()) else {
+                break;
+            };
+            if send.send(bytes.to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let began = std::time::Instant::now();
+    let (mut out, mut held, mut loud, mut filled) = (Vec::new(), None::<u8>, 0_u16, 0_usize);
+    let ended = loop {
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            break Err(super::jobs::STOPPED.to_owned());
+        }
+        if began.elapsed() > limit {
+            break Err(FAILED.to_owned());
+        }
+        match heard.recv_timeout(Duration::from_millis(200)) {
+            Ok(bytes) => {
+                for byte in bytes {
+                    let Some(low) = held.take() else {
+                        held = Some(byte);
+                        continue;
+                    };
+                    loud = loud.max(i16::from_le_bytes([low, byte]).unsigned_abs());
+                    filled += 1;
+                    if filled == WINDOW {
+                        out.push(f32::from(loud) / 32_768.0);
+                        (loud, filled) = (0, 0);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
+        }
+    };
+    drop(heard);
+    if ended.is_err() {
+        child.kill();
+        let _ = reading.join();
+        return ended.map(|()| out);
+    }
+    let _ = reading.join();
+    let status = child
+        .wait_until(std::time::Instant::now() + Duration::from_secs(20))
+        .map_err(|error| format!("ffmpeg: {error}"))?;
+    if !status.is_some_and(|status| status.success()) {
+        return Err(FAILED.to_owned());
+    }
+    if filled > 0 {
+        out.push(f32::from(loud) / 32_768.0);
+    }
+    Ok(out)
+}

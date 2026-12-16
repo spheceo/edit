@@ -24,9 +24,8 @@
 //! it chose, then what it said), so a restart carries it on from there (`resumers`): what it chose is added without
 //! searching again, and nothing is added twice.
 //!
-//! The `style` job (style_learn.ts: a note that brings references to learn a channel's script style from) isn't here:
-//! this server's builds don't read a channel's Script lane, its styles or a script's `style` yet, so a learned style
-//! would be kept and never written in. Such a note is the build's note, as before.
+//! A message that brings a channel's script references to learn a style from comes here only once that's done
+//! (style_learn.rs), or when it wasn't one after all.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -42,6 +41,7 @@ use serde_json::{json, Map, Value};
 
 use super::jobs::{Job, Outcome, Work};
 use super::links::{self, Video};
+use super::scripting::{self, said_of, Message, Revision};
 use super::{chat, store};
 use crate::ask_claude::{self, Question};
 use crate::files::{now_ms, write_atomic};
@@ -217,6 +217,15 @@ pub struct Hunting {
     pub request: String,
     /// The script isn't built yet: what follows is its first build, not a revision.
     pub build: bool,
+    /// Whether that build is read once more with fresh eyes.
+    #[serde(default)]
+    pub review: bool,
+    /// What the producer had in front of them, for a revision.
+    #[serde(default)]
+    pub focus: Value,
+    /// The chat shows the message already.
+    #[serde(default)]
+    pub asked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1165,20 +1174,13 @@ pub fn report(chosen: &Chosen, added: &HashMap<String, links::Added>, failed: &[
 
 /// Starts a hunt on script `id` for `request`, then its first build (`build`) or a revision: a job of the script's,
 /// and a row in the job table until it ends. The request is said in the chat by its caller.
-pub fn start(app: &Arc<App>, id: &str, request: &str, build: bool) -> Result<Value, String> {
+pub fn start(app: &Arc<App>, id: &str, asked: &Message, build: bool) -> Result<Value, String> {
     let data = super::data_of(app);
     let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
     if app.script.jobs.running(id) {
         return Err("Claude is already writing this script.".to_owned());
     }
-    keep(
-        &dir,
-        &Hunting {
-            request: request.to_owned(),
-            build,
-            ..Hunting::default()
-        },
-    );
+    keep(&dir, &hunting_of(asked, build));
     let title = store::read(&dir)
         .map(|script| store::text(&script, "title").to_owned())
         .unwrap_or_default();
@@ -1186,6 +1188,47 @@ pub fn start(app: &Arc<App>, id: &str, request: &str, build: bool) -> Result<Val
     args.insert("title".to_owned(), json!(title));
     app.jobs.begin(KIND, id, args, "", Some("reading the ask"));
     launch(app, id, &dir, &title)
+}
+
+fn hunting_of(asked: &Message, build: bool) -> Hunting {
+    Hunting {
+        request: asked.text.trim().to_owned(),
+        build,
+        review: asked.review,
+        focus: asked.focus.clone(),
+        ..Hunting::default()
+    }
+}
+
+/// A hunt as the next step of a job under way, its message in the chat already.
+pub async fn find_within(
+    app: &Arc<App>,
+    job: &Job,
+    id: &str,
+    dir: &Path,
+    asked: &Message,
+    build: bool,
+) -> Outcome {
+    keep(
+        dir,
+        &Hunting {
+            asked: true,
+            ..hunting_of(asked, build)
+        },
+    );
+    let title = store::read(dir).map(|script| store::text(&script, "title").to_owned());
+    let mut args = Map::new();
+    args.insert("title".to_owned(), json!(title.unwrap_or_default()));
+    app.jobs.begin(KIND, id, args, "", Some("reading the ask"));
+    let out = run(app, job, id, dir).await;
+    over(app, id, dir);
+    out
+}
+
+/// However a hunt ended, it's over: nothing carries it on after a restart.
+fn over(app: &App, id: &str, dir: &Path) {
+    let _ = std::fs::remove_file(state_path(dir));
+    app.jobs.end(&crate::jobs::key_of(KIND, id, ""));
 }
 
 fn launch(app: &Arc<App>, id: &str, dir: &Path, title: &str) -> Result<Value, String> {
@@ -1201,9 +1244,7 @@ fn launch(app: &Arc<App>, id: &str, dir: &Path, title: &str) -> Result<Value, St
         },
         move |job| async move {
             let out = run(&app_run, &job, &id_run, &dir_run).await;
-            // However it ended, it's over: nothing carries it on after a restart.
-            let _ = std::fs::remove_file(state_path(&dir_run));
-            app_run.jobs.end(&crate::jobs::key_of(KIND, &id_run, ""));
+            over(&app_run, &id_run, &dir_run);
             out
         },
     );
@@ -1225,7 +1266,12 @@ async fn run(app: &Arc<App>, job: &Job, id: &str, dir: &Path) -> Outcome {
             job.stage("Reading the ask");
             let plan = match plan_for(app, job, dir, &script, &hunting.request).await {
                 Ok(plan) => plan,
-                Err(error) => return Err(said_failed(job, dir, error)),
+                Err(error) => {
+                    if !job.is_stopped() && !hunting.asked {
+                        chat::asked(dir, &hunting.request, true, &[]);
+                    }
+                    return Err(said_failed(job, dir, error));
+                }
             };
             hunting.plan = Some(plan.clone());
             keep(dir, &hunting);
@@ -1236,6 +1282,10 @@ async fn run(app: &Arc<App>, job: &Job, id: &str, dir: &Path) -> Outcome {
     job.check()?;
     if !plan.find {
         return hand_on(app, job, id, dir, &hunting, None).await;
+    }
+    // Said once: a hunt carried on after a restart said it already.
+    if !hunting.asked {
+        chat::asked(dir, &hunting.request, true, &[]);
     }
     let chosen = match hunting.chosen.clone() {
         Some(chosen) => chosen,
@@ -1293,7 +1343,7 @@ async fn run(app: &Arc<App>, job: &Job, id: &str, dir: &Path) -> Outcome {
             named.sort();
             hunting.added = named.into_iter().map(|(_, said)| said).collect();
             hunting.said = Some(said.clone());
-            chat::add(dir, chat::turn("assistant", &said, None, false, &[]));
+            chat::add(dir, chat::turn("editor", &said, None, false, &[]));
             keep(dir, &hunting);
             app.jobs.step(&key, "added", Map::new());
             said
@@ -1313,7 +1363,7 @@ async fn run(app: &Arc<App>, job: &Job, id: &str, dir: &Path) -> Outcome {
 
 fn said_failed(job: &Job, dir: &Path, error: String) -> String {
     if !job.is_stopped() {
-        chat::add(dir, chat::turn("assistant", &error, None, true, &[]));
+        chat::add(dir, chat::turn("editor", &error, None, true, &[]));
     }
     error
 }
@@ -1327,17 +1377,37 @@ async fn hand_on(
     hunting: &Hunting,
     note: Option<&str>,
 ) -> Outcome {
-    let told = match note {
-        Some(note) => format!("{}\n\n({note})", hunting.request),
-        None => hunting.request.clone(),
-    };
     if hunting.build {
         job.stage("Starting");
-        crate::script_agent::build(app, job.clone(), id, dir, &told, None).await
-    } else {
-        job.stage("Editing the script");
-        crate::script_agent::revise(app, job.clone(), id, dir, &told).await
+        let request = hunting.request.trim();
+        let (told, said) = match note {
+            Some(note) => (format!("{request}\n\n(Edit's note: {note})"), None),
+            None => (
+                request.to_owned(),
+                (!hunting.asked).then(|| said_of(request, true)),
+            ),
+        };
+        let asked = Message {
+            review: hunting.review,
+            ..Message::new(&told)
+        };
+        return scripting::build(app, job, id, dir, &asked, said.as_deref()).await;
     }
+    job.stage("Editing the script");
+    let (request, said) = match note {
+        Some(note) => (format!("{}\n\n({note})", hunting.request), None),
+        None => (
+            hunting.request.clone(),
+            (!hunting.asked).then(|| hunting.request.clone()),
+        ),
+    };
+    let revision = Revision {
+        request,
+        focus: hunting.focus.clone(),
+        said,
+        own: false,
+    };
+    scripting::revise(app, job, id, dir, &revision).await
 }
 
 /// What carries a hunt on after a restart: from what it kept, nothing searched or added twice.

@@ -865,7 +865,7 @@ async fn a_channel_keeps_its_lessons_drafts_and_add_ons() {
     assert!(said.contains("pacing"), "{said}");
     assert!(world.lock().unwrap().library["skill:@case-files--edit/pacing"].archived);
 
-    // A draft, then taught: its edit lessons kept, another lane's left in the draft.
+    // A draft, then taught: each lesson kept in its own lane.
     let said = ok(
         &client,
         &id,
@@ -888,9 +888,15 @@ async fn a_channel_keeps_its_lessons_drafts_and_add_ons() {
     let said = ok(&client, &id, "teach_drafted", json!({})).await;
     assert!(said.contains("captions"), "{said}");
     assert!(
-        said.contains("the script lane's lessons are kept by its own runs"),
+        said.contains("Kept as hooks (version 1)") && said.contains("script style"),
         "{said}"
     );
+    assert!(!said.contains("Left in the draft"), "{said}");
+    assert!(world
+        .lock()
+        .unwrap()
+        .library
+        .contains_key("skill:@case-files--script/hooks"));
     assert!(world
         .lock()
         .unwrap()

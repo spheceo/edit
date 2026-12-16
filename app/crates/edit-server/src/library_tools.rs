@@ -14,8 +14,8 @@
 //! taught with); a lesson may require such sounds in the intro with one line (`[requires-intro-sounds: …]`), and
 //! reading that lesson brings them into the project.
 //!
-//! The teaching draft holds the edit lane's lessons and the effects; a lesson drafted for another lane (script, ideas,
-//! thumbnails) stays in the draft until that lane's runs keep lessons themselves.
+//! The teaching draft holds lessons for any of the channel's lanes, and effects: an edit lesson is kept as `remember`
+//! keeps one, another lane's (script, ideas, thumbnails) as that lane's own agent does (lanes.rs).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use crate::agent_library::{self as library, Item, Version};
 use crate::effect_tools::{text, Answer, Call, Content};
 use crate::effects::{self, fonts};
+use crate::lanes;
 use crate::skills::{self, Keeping};
 use crate::teaching::{self, Draft, DraftEffect, DraftLesson};
 use crate::App;
@@ -2281,13 +2282,6 @@ pub async fn teach_drafted(call: Call) -> Answer {
             kept_lessons.push(one.clone());
             continue;
         }
-        if one.lane != "edit" {
-            left.push(format!(
-                "{}: the {} lane's lessons are kept by its own runs, not from an edit on this server yet",
-                one.name, one.lane
-            ));
-            continue;
-        }
         let mut given = json!({ "skill": one.name, "text": one.text, "reason": one.said });
         if let Some(fields) = given.as_object_mut() {
             if let Some(note) = &one.note {
@@ -2297,7 +2291,14 @@ pub async fn teach_drafted(call: Call) -> Answer {
                 fields.insert("for".into(), json!(scope));
             }
         }
-        match remember_edit_lesson(app, &project, given, None).await {
+        let saved = match one.lane.as_str() {
+            "edit" => remember_edit_lesson(app, &project, given, None).await,
+            lane => match lanes::Place::named(&channel, lane, &project) {
+                Some(place) => lanes::remember(app, &place, &given).await,
+                None => Err(format!("there's no {lane} lane")),
+            },
+        };
+        match saved {
             Ok(said) => {
                 kept.push(said);
                 kept_lessons.push(one.clone());

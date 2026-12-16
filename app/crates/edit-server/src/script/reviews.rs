@@ -11,8 +11,10 @@
 //! good. Notes are kept in `<data>/reviews/notes.json` (each Mac its own copy), asked for again (`reviews:changes`)
 //! when the review is read (at most every 15 s) and after each note, reply, check or delete made here.
 //!
-//! Not here (yet): the 45-second background poll and check-in, notes fixed by the chat's agent (pull_feedback), and
-//! marks owed for notes fixed while the cloud couldn't be reached.
+//! Notes the chat's agent fixes (turn_tools.rs `pull_feedback`, fixing.rs) are claimed first, so no note is fixed
+//! twice, then resolved with what changed; a mark the review couldn't take is owed to it and tried at each poll.
+//!
+//! Not here (yet): the 45-second background poll and check-in.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -590,6 +592,7 @@ fn scan_links(data: &Path) -> Map<String, Value> {
 pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
     let _turn = app.script.reviews.polling.lock().await;
     *app.script.reviews.polled.lock() = now_ms();
+    pay_owed(app, data).await;
     let listed = call(app, "query", "reviews:open", json!({}))
         .await
         .ok()
@@ -687,6 +690,11 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
             fields.insert("scriptId".to_owned(), script);
             fields.remove("deleted");
             let kept = field(known, "notes").get(&id).cloned();
+            // Fixed here and its mark owed: it stays done here, never taken to fix again, until the review has it.
+            let owed = field(known, "owed").contains_key(&id);
+            if owed && kept.is_some() && is_open(&one) {
+                continue;
+            }
             let same = kept.as_ref().is_some_and(|kept| {
                 kept.get("updatedAt") == one.get("updatedAt")
                     && kept.get("status") == one.get("status")
@@ -943,6 +951,176 @@ pub async fn check(
             },
         );
     }
+    let _ = poll(app, data).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- fixing (script/fixing.rs, turn_tools.rs)
+
+pub fn is_root(note: &Value) -> bool {
+    note.get("parentId").is_none_or(Value::is_null)
+}
+
+pub fn is_open(note: &Value) -> bool {
+    store::text(note, "status") != "done"
+}
+
+pub fn is_suggestion(note: &Value) -> bool {
+    store::text(note, "intent") == "suggestion" || note.get("replacement").is_some()
+}
+
+/// The ids of a script's open notes.
+pub fn open_notes(data: &Path, id: &str) -> Vec<String> {
+    notes_of(data, id)
+        .iter()
+        .filter(|note| is_root(note) && is_open(note))
+        .map(|note| store::text(note, "id").to_owned())
+        .collect()
+}
+
+pub fn note(data: &Path, id: &str) -> Option<Value> {
+    load(data).get("notes")?.get(id).cloned()
+}
+
+/// The replies under a note, oldest first.
+pub fn replies(data: &Path, id: &str) -> Vec<Value> {
+    let mut found: Vec<Value> = load(data)
+        .get("notes")
+        .and_then(Value::as_object)
+        .map(|notes| notes.values().cloned().collect())
+        .unwrap_or_default();
+    found.retain(|one| store::text(one, "parentId") == id);
+    found.sort_by_key(|one| one.get("createdAt").and_then(Value::as_i64).unwrap_or(0));
+    found
+}
+
+/// Takes notes to fix: the ids this computer got (not replies, done, or under another run's claim).
+pub async fn claim(app: &App, notes: &[String]) -> Result<Vec<String>, String> {
+    let notes = notes.get(..100).unwrap_or(notes);
+    let value = call(
+        app,
+        "mutation",
+        "reviews:claim",
+        json!({"noteIds": notes, "by": by(app), "machine": crate::accounts::machine_id(), "manual": true}),
+    )
+    .await?;
+    Ok(value
+        .get("claimed")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Lets go of notes a turn couldn't get to, so a later one may take them.
+pub async fn release(app: &App, notes: &[String]) -> Result<(), String> {
+    call(
+        app,
+        "mutation",
+        "reviews:release",
+        json!({"noteIds": notes, "by": by(app)}),
+    )
+    .await
+    .map(|_| ())
+}
+
+pub fn mark_tried(data: &Path, notes: &[String]) {
+    change(data, |known| {
+        for id in notes {
+            let tries = field(known, "attempts")
+                .get(id)
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            field(known, "attempts").insert(id.clone(), json!(tries + 1));
+            field(known, "tried").insert(id.clone(), json!(now_ms()));
+        }
+    });
+}
+
+/// How a note ended, as the review keeps it.
+#[derive(Clone, Debug)]
+pub struct Mark {
+    pub version: i64,
+    /// What changed, for the review page to mark.
+    pub ranges: Vec<Value>,
+    pub summary: String,
+    /// A suggestion's: "accepted" or "rejected".
+    pub outcome: Option<&'static str>,
+}
+
+/// Marks a note done on its review, and here. A mark the review couldn't take is owed to it and tried at each poll, so
+/// the note is never fixed twice: whether it landed.
+pub async fn resolve(app: &App, data: &Path, id: &str, mark: &Mark) -> bool {
+    let owed = json!({"version": mark.version, "ranges": mark.ranges, "summary": mark.summary, "outcome": mark.outcome, "at": now_ms()});
+    let landed = send_mark(app, id, &owed).await;
+    if let Err(error) = &landed {
+        diag::warn(
+            "script",
+            &format!(
+                "review note {id}: marking it done on the review failed, so it's owed: {error}"
+            ),
+        );
+    }
+    // One write for both, so a stop between can't leave it done here with nothing owed.
+    change(data, |known| {
+        if let Some(note) = field(known, "notes").get_mut(id) {
+            let fields = store::object(note);
+            fields.insert("status".to_owned(), json!("done"));
+            fields.insert("doneInVersion".to_owned(), json!(mark.version));
+            fields.insert("changedRanges".to_owned(), json!(mark.ranges));
+            fields.insert("fixSummary".to_owned(), json!(mark.summary));
+            fields.insert("updatedAt".to_owned(), json!(now_ms()));
+        }
+        if landed.is_err() {
+            field(known, "owed").insert(id.to_owned(), owed);
+        }
+    });
+    landed.is_ok()
+}
+
+async fn send_mark(app: &App, id: &str, owed: &Value) -> Result<(), String> {
+    let mut args = json!({"noteId": id, "version": owed.get("version"), "changedRanges": owed.get("ranges"), "fixSummary": owed.get("summary")});
+    if let Some(outcome) = owed.get("outcome").filter(|one| one.is_string()) {
+        store::object(&mut args).insert("outcome".to_owned(), outcome.clone());
+    }
+    call(app, "mutation", "reviews:resolve", args)
+        .await
+        .map(|_| ())
+}
+
+/// The owed marks, tried again: each one that lands is no longer owed; one whose note is gone is let go.
+async fn pay_owed(app: &App, data: &Path) {
+    let owed = load(data)
+        .get("owed")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (id, owed) in owed {
+        let landed = send_mark(app, &id, &owed).await;
+        if landed.is_ok() || note(data, &id).is_none() {
+            change(data, |known| field(known, "owed").remove(&id));
+        }
+        if let Err(error) = landed {
+            diag::warn(
+                "script",
+                &format!("review note {id}: still couldn't be marked on the review: {error}"),
+            );
+        }
+    }
+}
+
+/// A reply the agent writes while fixing (why a note is left), signed as the agent, never as the person signed in.
+pub async fn agent_reply(app: &App, data: &Path, note: &str, text: &str) -> Result<(), String> {
+    call(
+        app,
+        "mutation",
+        "reviews:reply",
+        json!({"noteId": note, "text": text, "author": "Edit's agent"}),
+    )
+    .await?;
     let _ = poll(app, data).await;
     Ok(())
 }

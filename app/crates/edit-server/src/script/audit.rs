@@ -349,11 +349,24 @@ fn people(script: &Value) -> Vec<Vec<String>> {
 }
 
 /// What a script's format is, as the checks read it.
-struct Format {
-    kind: String,
-    compilation: bool,
-    when: bool,
-    taught: bool,
+#[derive(Clone, Debug)]
+pub struct Format {
+    pub(crate) kind: String,
+    pub(crate) compilation: bool,
+    /// A compilation titled "When…".
+    pub(crate) when: bool,
+    /// A channel's script: written only from what the channel was taught, none of the house's checks.
+    pub(crate) taught: bool,
+}
+
+impl Format {
+    pub(crate) fn foia(&self) -> bool {
+        self.kind == "foia" && !self.compilation
+    }
+
+    pub(crate) fn courtroom(&self) -> bool {
+        self.kind == "courtroom" && !self.compilation
+    }
 }
 
 /// `formats.style`: a compilation titled "When…" opens on a hook.
@@ -376,7 +389,7 @@ fn court_scripts(channel: &str) -> bool {
         .any(|one| one.name == "court-script" && one.on)
 }
 
-fn format_of(script: &Value) -> Format {
+pub(crate) fn format_of(script: &Value) -> Format {
     let channel = store::text(script, "channel");
     let taught = !channel.is_empty();
     let kind = match store::text(script, "kind") {
@@ -396,7 +409,7 @@ fn format_of(script: &Value) -> Format {
     }
 }
 
-fn courtroom_now(script: &Value) -> bool {
+pub(crate) fn courtroom_now(script: &Value) -> bool {
     if store::text(script, "kind") != "courtroom" {
         return false;
     }
@@ -404,8 +417,8 @@ fn courtroom_now(script: &Value) -> bool {
     channel.is_empty() || court_scripts(channel)
 }
 
-/// Every cut-in's purpose, in order, as Repack names them (one-run openings).
-fn purposes(clips: &[Value], format: &Format) -> Vec<&'static str> {
+/// Every cut-in's purpose, in order. `two_split`: the plan opens on an intro before its case opening.
+pub(crate) fn purposes(clips: &[Value], format: &Format, two_split: bool) -> Vec<&'static str> {
     let mut bare: Vec<bool> = Vec::new();
     let mut footage = false;
     for clip in clips {
@@ -447,10 +460,11 @@ fn purposes(clips: &[Value], format: &Format) -> Vec<&'static str> {
                 return "conclusion";
             }
             if (format.kind == "foia") || format.taught {
-                return if index == 0 {
-                    "case-opening"
-                } else {
-                    "story-development"
+                return match index {
+                    0 if two_split => "intro",
+                    0 => "case-opening",
+                    1 if two_split => "case-opening",
+                    _ => "story-development",
                 };
             }
             if format.kind == "courtroom" {
@@ -469,14 +483,14 @@ fn purposes(clips: &[Value], format: &Format) -> Vec<&'static str> {
         .collect()
 }
 
-fn part_at(parts: &[Value], ms: f64) -> usize {
+pub(crate) fn part_at(parts: &[Value], ms: f64) -> usize {
     parts
         .iter()
         .position(|part| ms < num(part, "startMs") + num(part, "durationMs"))
         .unwrap_or(parts.len().saturating_sub(1))
 }
 
-fn replayed_ms(clip: &Value, later: &[&Value]) -> f64 {
+pub(crate) fn replayed_ms(clip: &Value, later: &[&Value]) -> f64 {
     let (from, to) = (num(clip, "startMs"), num(clip, "endMs"));
     let mut spans: Vec<(f64, f64)> = later
         .iter()
@@ -493,7 +507,12 @@ fn replayed_ms(clip: &Value, later: &[&Value]) -> f64 {
 }
 
 /// script mode's house rules on the narration.
-fn text_flags(script: &Value, clips: &[Value], roles: &[&str], compilation: bool) -> Vec<String> {
+pub(crate) fn text_flags(
+    script: &Value,
+    clips: &[Value],
+    roles: &[&str],
+    compilation: bool,
+) -> Vec<String> {
     let cut_ins: Vec<(String, &str)> = clips
         .iter()
         .filter(|clip| store::is_cut_in(clip))
@@ -737,7 +756,7 @@ fn said_in(script: &Value, clip: &Value) -> Vec<String> {
 }
 
 /// The opening and the pacing, as the producers revised them.
-fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<String> {
+pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<String> {
     let mut flags = Vec::new();
     let footage: Vec<&Value> = clips
         .iter()
@@ -835,11 +854,11 @@ fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<String> {
 }
 
 /// What the team flagged in past compilations that a count can find.
-fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Vec<String> {
+pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Vec<String> {
     if !format.compilation || format.kind == "courtroom" {
         return Vec::new();
     }
-    let roles = purposes(clips, format);
+    let roles = purposes(clips, format, false);
     #[derive(Clone, Copy, PartialEq)]
     enum Role {
         Opening,
@@ -1096,7 +1115,7 @@ pub fn audit(script: &Value) -> Vec<String> {
         pace_flags(script, clips, !format.compilation)
     };
     if !format.compilation && format.kind != "courtroom" {
-        let mut flags = text_flags(script, clips, &purposes(clips, &format), false);
+        let mut flags = text_flags(script, clips, &purposes(clips, &format, false), false);
         flags.extend(pace);
         return flags;
     }
@@ -1374,6 +1393,76 @@ pub fn page_count(script: &Value) -> u64 {
         place(32.0, LINE, 0.0);
     }
     page + 1
+}
+
+/// The editor's mute notes, put on by the app (house.ts `withMuteNotes`): each footage clip saying a word that's muted
+/// ("sex", "rape"…) gets an `edit:` note naming the words and when, unless a note there already asks to mute them. How
+/// many clips got one.
+pub fn with_mute_notes(script: &mut Value) -> usize {
+    static MUTED: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let Some(muted) = MUTED
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)\b(sex|sexual|sexually|rape|raped|raping|penis|vagina|molest\w*|porn\w*)\b",
+            )
+            .ok()
+        })
+        .as_ref()
+    else {
+        return 0;
+    };
+    let said: Vec<(f64, String)> = store::words(script)
+        .iter()
+        .filter(|word| muted.is_match(store::text(word, "text")))
+        .map(|word| (num(word, "startMs"), store::text(word, "text").to_owned()))
+        .collect();
+    let Some(clips) = script.get_mut("clips").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut added = 0;
+    for clip in clips.iter_mut().filter(|clip| !store::is_cut_in(clip)) {
+        let (start, end) = (num(clip, "startMs"), num(clip, "endMs"));
+        let words: Vec<&(f64, String)> = said
+            .iter()
+            .filter(|(at, _)| *at >= start - 50.0 && *at < end)
+            .collect();
+        let mut notes = clip
+            .get("notes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let asked = notes.iter().any(|note| {
+            store::text(note, "text")
+                .to_lowercase()
+                .split(|char: char| !char.is_alphanumeric() && char != '_')
+                .any(|word| word == "mute")
+        });
+        if words.is_empty() || asked {
+            continue;
+        }
+        let mut named: Vec<String> = Vec::new();
+        for (_, word) in &words {
+            let bare: String = word
+                .chars()
+                .filter(|char| char.is_alphabetic() || *char == '\'')
+                .collect();
+            let bare = format!("\"{}\"", bare.to_lowercase());
+            if !named.contains(&bare) {
+                named.push(bare);
+            }
+        }
+        let times: Vec<String> = words
+            .iter()
+            .map(|(at, _)| super::blocks::stamp(*at))
+            .collect();
+        let text = format!("edit: mute {} ({}).", named.join(", "), times.join(", "));
+        notes.push(
+            json!({ "id": crate::transcribe::uuid(), "text": text, "at": crate::files::now_ms() }),
+        );
+        store::object(clip).insert("notes".to_owned(), json!(notes));
+        added += 1;
+    }
+    added
 }
 
 #[cfg(test)]

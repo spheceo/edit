@@ -6,13 +6,15 @@
 //! (`documents.json`) ahead of what the web gave.
 
 use std::path::Path;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::{json, Value};
 
 use super::store;
 use crate::ask_claude::{self, Question};
 use crate::files::{now_ms, write_atomic};
-use crate::App;
+use crate::{diag, App};
 
 /// What the producer's notes are filed as among the research.
 pub const BRIEF: &str = "The producer's brief";
@@ -47,7 +49,7 @@ fn keep(dir: &Path, research: &Value) {
 }
 
 /// The case folder's documents as research, ahead of what the web gave.
-fn with_documents(dir: &Path, mut research: Value) -> Value {
+pub fn with_documents(dir: &Path, mut research: Value) -> Value {
     let documents: Vec<Value> = std::fs::read_to_string(dir.join("documents.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -357,6 +359,186 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
         );
     }
     Ok(research)
+}
+
+/// Why a case whose folder holds its incident report isn't searched for.
+const REPORTED: &str = "not searched: the case folder's incident report gives the facts.";
+
+/// The research a build is written from, before the case folder's documents: what's kept once something was searched
+/// for, none when the case folder's incident report gives the facts, else None (it's still to search).
+pub fn kept_for_build(dir: &Path) -> Option<Value> {
+    let searched = |found: &Value| {
+        !list(found, "queries").is_empty()
+            || list(found, "articles")
+                .iter()
+                .any(|article| store::text(article, "outlet") != BRIEF)
+    };
+    let usable =
+        |found: &Value| !list(found, "articles").is_empty() || found.get("problem").is_none();
+    if let Some(kept) = load(dir).filter(|kept| usable(kept) && searched(kept)) {
+        return Some(kept);
+    }
+    let reported = std::fs::read_to_string(dir.join("documents.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|found| {
+            list(&found, "read")
+                .iter()
+                .any(|one| one.get("incidentReport") == Some(&json!(true)))
+        });
+    reported.then(|| json!({"articles": [], "queries": [], "at": now_ms(), "problem": REPORTED}))
+}
+
+fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
+    value
+        .get(field)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn add(research: &mut Value, articles: Vec<Value>) {
+    let mut all = list(research, "articles").to_vec();
+    all.extend(articles);
+    store::object(research).insert("articles".to_owned(), json!(all));
+}
+
+/// How the writer is given what the producer's note points at (a Doc, another project), before its name.
+const REFERENCE: &str = "The producer's reference";
+
+/// The Google Docs a build's note links to (the first three), read with the team's sign-in and given to the writer
+/// beside the research. One that can't be read is said so to the writer, which tells the producer.
+pub async fn with_note_docs(app: &App, note: &str, mut found: Value, title: &str) -> Value {
+    static LINKS: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"https://docs\.google\.com/document/d/([\w-]+)[^\s)]*").ok());
+    let mut links: Vec<(String, String)> = Vec::new();
+    for link in LINKS.iter().flat_map(|links| links.captures_iter(note)) {
+        let part = |at: usize| link.get(at).map_or("", |one| one.as_str()).to_owned();
+        if !links.iter().any(|(_, id)| *id == part(1)) {
+            links.push((part(0), part(1)));
+        }
+    }
+    let mut articles = Vec::new();
+    for (link, _) in links.into_iter().take(3) {
+        articles.push(match super::reading::fetch_source(app, &link).await {
+            Ok((name, text)) => json!({
+                "title": format!("{REFERENCE}: {name}"),
+                "outlet": "A Doc the producer's note links to (follow the note on what to take from it)",
+                "published": null,
+                "url": link,
+                "summary": text.trim().chars().take(20_000).collect::<String>(),
+                "facts": [],
+            }),
+            Err(error) => {
+                diag::warn(
+                    "script",
+                    &format!("{title}: the note's Doc {link} couldn't be read: {error}"),
+                );
+                json!({
+                    "title": format!("{REFERENCE} (not read)"),
+                    "outlet": "A Doc the producer's note links to",
+                    "published": null,
+                    "url": link,
+                    "summary": format!("This Doc couldn't be read ({error}). Say so in the report, with the reason."),
+                    "facts": [],
+                })
+            }
+        });
+    }
+    if !articles.is_empty() {
+        add(&mut found, articles);
+    }
+    found
+}
+
+/// Another of the team's projects a build's note points at ("build it out like the Kimberly script"), given to the
+/// writer beside the research as the producer's reference. Its case is another's: its shape and what was asked there,
+/// never its facts. Not read, the build goes on without it.
+pub async fn with_note_projects(
+    app: &App,
+    note: &str,
+    mut found: Value,
+    id: &str,
+    title: &str,
+) -> Value {
+    let pointed = match crate::other_projects::pointed_at(app, note, id).await {
+        Ok(pointed) => pointed,
+        Err(error) => {
+            diag::warn(
+                "script",
+                &format!("{title}: which project the note points at couldn't be read: {error}"),
+            );
+            return found;
+        }
+    };
+    if pointed.is_empty() {
+        return found;
+    }
+    let articles = pointed
+        .into_iter()
+        .map(|(one, text)| {
+            json!({
+                "title": format!("{REFERENCE}: the {} \"{}\"", one.kind, one.title),
+                "outlet": "Another of the team's projects the producer's note points at: follow what they asked for there and how it's built, as the note says; its case is another's, so never take its facts, names or words",
+                "published": null,
+                "url": "",
+                "summary": text,
+                "facts": [],
+            })
+        })
+        .collect();
+    add(&mut found, articles);
+    found
+}
+
+/// The build report's line on its research: the news reports counted, and the producer's references said by name, never
+/// counted as reports.
+pub fn line(found: &Value) -> String {
+    let (references, news): (Vec<&Value>, Vec<&Value>) = list(found, "articles")
+        .iter()
+        .partition(|article| store::text(article, "title").starts_with(REFERENCE));
+    let said = if news.is_empty() {
+        let problem = match store::text(found, "problem") {
+            "" => "nothing found.",
+            problem => problem,
+        };
+        format!("Research: {problem}")
+    } else {
+        let outlets: Vec<&str> = news.iter().map(|one| store::text(one, "outlet")).collect();
+        format!(
+            "Research: {} {} ({}).",
+            news.len(),
+            if news.len() == 1 { "report" } else { "reports" },
+            outlets.join(", ")
+        )
+    };
+    if references.is_empty() {
+        return said;
+    }
+    let named: Vec<String> = references
+        .iter()
+        .map(|one| {
+            let title = store::text(one, "title");
+            if title.ends_with(" (not read)") {
+                format!("{} (couldn't be read)", store::text(one, "url"))
+            } else {
+                title
+                    .strip_prefix(REFERENCE)
+                    .and_then(|rest| rest.strip_prefix(": "))
+                    .unwrap_or(title)
+                    .to_owned()
+            }
+        })
+        .collect();
+    format!(
+        "{said}\n\nYour {}: {}.",
+        if references.len() == 1 {
+            "reference"
+        } else {
+            "references"
+        },
+        named.join("; ")
+    )
 }
 
 /// Looks for the case's news again: never fails on what it can't find (the research says why); the producer's own

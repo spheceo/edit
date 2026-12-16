@@ -33,8 +33,10 @@
 //! until it comes or is gone without (missing.rs), a channel's script taught nothing and told nothing keeps why
 //! (`buildWaits`) and lets it go, and one whose lessons can't be read yet keeps it, its row waiting to try again.
 //!
-//! Not here (yet): the producer's article read as the case's research, a Drive case folder's PDFs, who says each line
-//! read by Claude (caption turns), and a recording cut short noted at its playable length.
+//! Not here (yet), each an item of TODO.md: YouTube's captions and the words Edit mode already heard used before a
+//! hearing, who says each line read by Claude (caption turns, spilled words), the producer's article read as the case's
+//! research, a Drive case folder's PDFs, a recording cut short noted at its playable length, and the waveform of the
+//! lower timeline (`overview`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,7 +47,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
-use super::{can, media, speech, store, streamed};
+use super::{can, media, speech, store, streamed, style_learn};
 use crate::failure::{Failure, Kind};
 use crate::files::{now_ms, write_atomic};
 use crate::http::error::{bad, ApiError, ApiResult};
@@ -478,11 +480,20 @@ fn new_script(app: &App, title: &str, source_kind: &str, source_url: &str) -> Va
     script
 }
 
-/// A first message: a note of up to 4,000 characters.
-fn first_build(body: &Value) -> Option<Value> {
-    body.get("build")
-        .and_then(Value::as_str)
-        .map(|note| json!({"note": note.trim().chars().take(4_000).collect::<String>()}))
+/// A first message: a note of up to 4,000 characters, or a style's references with a script pasted in, of up to
+/// 100,000 (refused when over, rather than cut).
+fn first_build(body: &Value) -> Result<Option<Value>, String> {
+    let Some(note) = body.get("build").and_then(Value::as_str).map(str::trim) else {
+        return Ok(None);
+    };
+    if !style_learn::may_ask(note) {
+        let note: String = note.chars().take(4_000).collect();
+        return Ok(Some(json!({ "note": note })));
+    }
+    match style_learn::too_long(note) {
+        Some(said) => Err(said.to_owned()),
+        None => Ok(Some(json!({ "note": note }))),
+    }
 }
 
 /// Makes `script` (its first build, channel, card and kind set as routes.ts `start` sets them), saves it, and starts
@@ -491,7 +502,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     let given = app.store.signed.granted();
     {
         let fields = store::object(&mut script);
-        if let Some(note) = first_build(body) {
+        if let Some(note) = first_build(body).map_err(bad)? {
             fields.insert("firstBuild".to_owned(), note);
         }
         if let Some(trello) = &made.trello {
@@ -1160,7 +1171,11 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
             ),
         );
     }
-    match crate::script_agent::start_build(app, id, &note, None) {
+    let asked = super::scripting::Message {
+        files: crate::script_agent::files_of(kept),
+        ..super::scripting::Message::new(&note)
+    };
+    match crate::script_agent::start_build(app, id, &asked) {
         Ok(_) => {
             diag::info(
                 "script",
@@ -1203,12 +1218,12 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> FirstBuild {
                 &format!("{name}: starting its build after the import: {error}"),
             );
             if !note.trim().is_empty() {
-                super::chat::add(&dir, super::chat::turn("user", &note, None, false, &[]));
+                super::chat::add(&dir, super::chat::turn("producer", &note, None, false, &[]));
             }
             super::chat::add(
                 &dir,
                 super::chat::turn(
-                    "assistant",
+                    "editor",
                     &format!("The first build didn't start: {error}"),
                     None,
                     true,
@@ -1292,10 +1307,15 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
         if kind == "skip_missing" {
             let which = choice.get("id").and_then(Value::as_str).unwrap_or("");
             let left = skip_missing(&dir, &script, which)?;
+            let title = missing
+                .iter()
+                .find(|one| store::text(one, "id") == which)
+                .map_or("", |one| store::text(one, "title"));
             let saved = app.script.update(
                 &dir,
                 |script| {
                     store::object(script).insert("missing".to_owned(), json!(left));
+                    super::missing::add_note(script, &super::missing::left_out_note(title));
                 },
                 true,
             )?;
@@ -1427,18 +1447,7 @@ fn replace_source(
     } else {
         return Err("Give a YouTube or Google Drive link to the video.".to_owned());
     };
-    let note = |script: &mut Value, text: String| {
-        let fields = store::object(script);
-        let mut notes: Vec<Value> = fields
-            .get("notes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if !notes.contains(&json!(text)) {
-            notes.push(json!(text));
-        }
-        fields.insert("notes".to_owned(), json!(notes));
-    };
+    let note = |script: &mut Value, text: String| super::missing::add_note(script, &text);
     if store::text(script, "sourceKind") == "compilation" {
         let path = dir.join("compilation").join("videos.json");
         let mut videos = read_json(&path)
@@ -1543,43 +1552,20 @@ async fn check_one(app: &App, url: &str, reuse: bool, earlier: Option<&str>) -> 
         Option<String>,
         Option<String>,
     ) = if super::trello::is_doc(url) {
-        match super::preview::doc_id(url) {
-            Some(doc) => match super::preview::fetch_doc(app, &doc).await {
-                Ok((html, name)) => {
-                    let parsed = super::preview::parse(&html);
-                    let narration = parsed
-                        .blocks
-                        .iter()
-                        .any(|block| matches!(block, edit_core::ScriptBlock::Narration { .. }));
-                    let footage = parsed
-                        .blocks
-                        .iter()
-                        .any(|block| matches!(block, edit_core::ScriptBlock::Footage { .. }));
-                    let title = if parsed.title.is_empty() {
-                        name
-                    } else {
-                        parsed.title
-                    };
-                    (
-                        title,
-                        "Google Doc".to_owned(),
-                        None,
-                        (!narration).then(|| "That Doc holds no script to reuse.".to_owned()),
-                        (!footage).then(|| {
-                            "Lists no footage, so its video can't be brought in for intro clips."
-                                .to_owned()
-                        }),
-                    )
-                }
-                Err(error) => (String::new(), String::new(), None, Some(error), None),
-            },
-            None => (
-                String::new(),
-                String::new(),
+        match super::reuse::read_doc(app, url).await {
+            Ok(doc) => (
+                doc.title,
+                "Google Doc".to_owned(),
                 None,
-                Some("That isn't a Google Doc link.".to_owned()),
-                None,
+                doc.narration
+                    .trim()
+                    .is_empty()
+                    .then(|| "That Doc holds no script to reuse.".to_owned()),
+                doc.footage.is_none().then(|| {
+                    "Lists no footage, so its video can't be brought in for intro clips.".to_owned()
+                }),
             ),
+            Err(error) => (String::new(), String::new(), None, Some(error), None),
         }
     } else if url.contains("drive.google.com") {
         match drive_recordings(app, url).await {
@@ -1607,7 +1593,10 @@ async fn check_one(app: &App, url: &str, reuse: bool, earlier: Option<&str>) -> 
         "warning": warning,
     });
     if let Some(earlier) = earlier {
-        store::object(&mut check).insert("earlier".to_owned(), json!(earlier));
+        let found = super::reuse::earlier_found(app, earlier, url).await;
+        let fields = store::object(&mut check);
+        fields.insert("earlier".to_owned(), json!(earlier));
+        fields.insert("earlierFound".to_owned(), json!(found));
     }
     check
 }
@@ -1706,7 +1695,7 @@ struct Fetched {
 }
 
 /// A Drive link's name and videos: a folder's, by name, or the one file's.
-async fn drive_recordings(
+pub(super) async fn drive_recordings(
     app: &App,
     url: &str,
 ) -> Result<(String, Vec<crate::drive_import::Listed>), String> {
@@ -2038,6 +2027,7 @@ async fn pipeline(
             let items = if kind == "drive" {
                 drive_items(app, dir, &mut script).await?
             } else {
+                read_reuses(app, dir, &mut script).await?;
                 compilation_items(app, dir, &script).await?
             };
             save(app, dir, &script)?;
@@ -2393,6 +2383,27 @@ async fn pipeline(
     }
     super::cloud::send_now(app, &super::data_of(app), id, "proxy.mp4");
     Ok(Outcome::Ready)
+}
+
+/// A compilation's reused cases read (reuse.rs) and kept on the script: what their transitions are written from.
+async fn read_reuses(app: &App, dir: &Path, script: &mut Value) -> Result<(), Failure> {
+    if !super::reuse::read_all(app, script)
+        .await
+        .map_err(Failure::new)?
+    {
+        return Ok(());
+    }
+    let reuses = script.get("reuses").cloned();
+    app.script
+        .update(
+            dir,
+            |kept| {
+                store::object(kept).insert("reuses".to_owned(), json!(reuses));
+            },
+            true,
+        )
+        .map(|_| ())
+        .map_err(|error| Failure::new(error.message))
 }
 
 /// Saves what the import learned so far (a title, the recordings missing).

@@ -442,7 +442,7 @@ fn named_entity(name: &str) -> Option<&'static str> {
     })
 }
 
-fn decode_entities(text: &str) -> String {
+pub fn decode_entities(text: &str) -> String {
     if !text.contains('&') {
         return text.to_owned();
     }
@@ -1530,51 +1530,40 @@ async fn bounded_text(response: reqwest::Response) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// A Doc as the person's Google sign-in reads it (Drive's HTML export), through the relay's gateway.
-async fn doc_signed_in(app: &App, id: &str) -> Option<(String, String)> {
+/// What Google's API at `path` answers with the person's sign-in, through the relay; None when it isn't theirs to read.
+pub async fn google(app: &App, path: &str) -> Option<reqwest::Response> {
     let headers = app
         .relay
         .signed_headers()
         .await
         .ok()
         .filter(|headers| !headers.is_empty())?;
-    let encoded = super::encode(id);
-    let meta = app
-        .relay
+    app.relay
         .http()
-        .get(through_gateway(
-            app,
-            &format!("{GOOGLE_API}drive/v3/files/{encoded}?fields=name&supportsAllDrives=true"),
-        ))
-        .headers(headers.clone())
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .ok()?;
-    if meta.status().as_u16() != 200 {
-        return None;
-    }
-    let meta: Value = serde_json::from_slice(&meta.bytes().await.ok()?).ok()?;
-    let name = meta
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let export = app
-        .relay
-        .http()
-        .get(through_gateway(
-            app,
-            &format!("{GOOGLE_API}drive/v3/files/{encoded}/export?mimeType=text/html"),
-        ))
+        .get(through_gateway(app, &format!("{GOOGLE_API}{path}")))
         .headers(headers)
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .ok()?;
-    if export.status().as_u16() != 200 {
-        return None;
-    }
+        .ok()
+        .filter(|answer| answer.status().is_success())
+}
+
+/// A Doc as the person's Google sign-in reads it (Drive's HTML export), through the relay's gateway.
+async fn doc_signed_in(app: &App, id: &str) -> Option<(String, String)> {
+    let encoded = super::encode(id);
+    let about = google(
+        app,
+        &format!("drive/v3/files/{encoded}?fields=name&supportsAllDrives=true"),
+    )
+    .await?;
+    let about: Value = serde_json::from_slice(&about.bytes().await.ok()?).ok()?;
+    let name = super::store::text(&about, "name").to_owned();
+    let export = google(
+        app,
+        &format!("drive/v3/files/{encoded}/export?mimeType=text/html"),
+    )
+    .await?;
     let body = bounded_text(export).await.ok()?;
     body.contains("<body").then_some((body, name))
 }
@@ -2044,7 +2033,8 @@ pub fn parse_script_text(text: &str, title: &str) -> Parsed {
     ))
 }
 
-fn mark_reused_script(parsed: &mut Parsed, url: &str) {
+/// Marks a reused script's blocks as kept as written (`url`: its script).
+pub fn mark_reused_script(parsed: &mut Parsed, url: &str) {
     for block in &mut parsed.blocks {
         notes_mut(block).push(format!("{REUSED_SCRIPT_NOTE}{url}"));
         if let ScriptBlock::Footage { words, cut, .. } = block {

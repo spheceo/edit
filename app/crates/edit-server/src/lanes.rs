@@ -54,6 +54,17 @@ pub struct Place {
 }
 
 impl Place {
+    /// A lane by its word, as a draft names it.
+    pub fn named(channel: &str, lane: &str, work: &str) -> Option<Self> {
+        let lane = match lane {
+            "ideas" => "ideas",
+            "script" => "script",
+            "thumbnails" => "thumbnails",
+            _ => return None,
+        };
+        Self::of(Some(channel), lane, work)
+    }
+
     /// None for work that isn't a channel's.
     pub fn of(channel: Option<&str>, lane: &'static str, work: &str) -> Option<Self> {
         let channel = channel.filter(|channel| !channel.is_empty())?;
@@ -113,11 +124,16 @@ pub async fn refresh(app: &Arc<App>) {
 /// its lessons can't be read now, never taken for untaught.
 pub async fn teaching_of(app: &Arc<App>, channel: &str, lane: &str) -> Teaching {
     refresh(app).await;
-    if has_words(app, channel, lane) {
-        Teaching::Taught
-    } else if !skills::known(app) {
+    teaching(app, channel, lane)
+}
+
+/// `teaching_of` from what was last read.
+pub fn teaching(app: &App, channel: &str, lane: &str) -> Teaching {
+    if !skills::known(app) {
         Teaching::Unknown
-    } else if skills::taught_anything(app, &skills::places_of(channel, lane)) {
+    } else if has_words(app, channel, lane)
+        || skills::taught_anything(app, &skills::places_of(channel, lane))
+    {
         Teaching::Taught
     } else {
         Teaching::Untaught

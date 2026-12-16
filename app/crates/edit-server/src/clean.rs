@@ -840,7 +840,12 @@ fn ffmpeg_argv(rest: &[&str]) -> Vec<String> {
 }
 
 /// One frame of `path` at `time`, scaled for a sheet.
-fn raw_frame(path: &str, time: f64, width: u32, height: u32) -> Result<RgbaImage, String> {
+pub(crate) fn raw_frame(
+    path: &str,
+    time: f64,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, String> {
     let (w, h) = scaled(width, height);
     let at = format!("{time:.3}");
     let filter = format!("scale={w}:{h},format=rgba");

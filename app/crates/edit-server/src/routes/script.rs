@@ -1138,7 +1138,7 @@ async fn reuses(
     if let Err(response) = read {
         return *response;
     }
-    script::work::reuses(&app, &id, urls).map_or_else(said, ok)
+    script::reuse::start(&app, &id, &urls).map_or_else(said, ok)
 }
 
 /// Stops whatever runs on the script (its import, running or in line, and Claude) without deleting it (#202).

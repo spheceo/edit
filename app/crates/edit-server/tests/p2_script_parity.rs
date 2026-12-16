@@ -847,7 +847,7 @@ fn asked_in_chat(client: &Client, id: &str) -> Vec<String> {
         .and_then(|chat| chat.as_array().cloned())
         .unwrap_or_default()
         .iter()
-        .filter(|turn| turn["role"] == "user")
+        .filter(|turn| turn["role"] == "producer")
         .map(|turn| turn["text"].as_str().unwrap_or_default().to_owned())
         .collect()
 }
@@ -1011,7 +1011,10 @@ async fn a_first_build_stays_on_its_script_until_it_has_started_so_a_restart_bet
         "{both:?}"
     );
     built(&client, twice).await;
-    assert_eq!(asked_in_chat(&client, twice), vec!["Write it".to_owned()]);
+    assert_eq!(
+        asked_in_chat(&client, twice),
+        vec!["Build the script. Write it".to_owned()]
+    );
 
     // Edit closed after the build's start was written and before it was taken off: the build was cut off with Edit,
     // the import's row is still live, and the restart starts it again, once.
@@ -1052,7 +1055,7 @@ async fn a_first_build_stays_on_its_script_until_it_has_started_so_a_restart_bet
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_note_builds_with_lessons_unread_and_a_first_build_without_one_waits_for_them() {
+async fn a_build_waits_for_lessons_not_read_yet_with_a_note_or_without() {
     use edit_server::script_agent::UNREAD;
     use edit_server::skills::{use_for_tests, Skill};
     let (base, _world) = mock().await;
@@ -1080,16 +1083,16 @@ async fn a_note_builds_with_lessons_unread_and_a_first_build_without_one_waits_f
     );
     use_for_tests(&app, Vec::new(), Vec::new(), false);
 
-    // A note says what to write: it builds though the lessons can't be read.
+    // A note says what to write, not how the channel's scripts are written: it waits for the lessons too.
     let answer = client
         .post(
             &format!("/api/script/scripts/{noted}/build"),
             json!({ "note": "Open on the arrest" }),
         )
         .await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    built(&client, noted).await;
-    assert!(on_disk(&client, noted).get("buildWaits").is_none());
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
+    assert_eq!(error_of(&answer), UNREAD);
+    assert_eq!(on_disk(&client, noted)["buildWaits"], UNREAD);
 
     // No note: the import's first build waits, kept on the script, its row waiting to try again by itself, and the
     // script isn't shown as importing.
@@ -1295,7 +1298,10 @@ async fn footage_still_on_its_way_holds_the_build_until_it_comes_or_is_gone_with
     assert!(script.get("missing").is_none(), "{script}");
     assert_eq!(script["parts"].as_array().unwrap().len(), 2, "{script}");
     assert!(script.get("firstBuild").is_none(), "{script}");
-    assert_eq!(asked_in_chat(&client, &held), vec!["Write it".to_owned()]);
+    assert_eq!(
+        asked_in_chat(&client, &held),
+        vec!["Build the script. Write it".to_owned()]
+    );
     until("its tries' row is crossed off", || {
         client.app.jobs.get(&format!("missing:{held}")).is_none()
     })
@@ -1316,7 +1322,7 @@ async fn footage_still_on_its_way_holds_the_build_until_it_comes_or_is_gone_with
     assert_eq!(script["words"].as_array().unwrap().len(), 1, "{script}");
     assert_eq!(
         asked_in_chat(&client, &skipped),
-        vec!["Write it".to_owned()]
+        vec!["Build the script. Write it".to_owned()]
     );
     assert!(client.app.jobs.get(&format!("missing:{skipped}")).is_none());
     edit_server::script::speech::use_helper(None);
@@ -1397,7 +1403,7 @@ async fn an_untaught_channels_script_waits_for_a_note_or_its_teaching() {
     assert!(on_disk(&client, noted).get("buildWaits").is_none());
     assert_eq!(
         asked_in_chat(&client, noted),
-        vec!["Open on the arrest, then the interview".to_owned()]
+        vec!["Build the script. Open on the arrest, then the interview".to_owned()]
     );
 
     // Once the channel is taught, the Build button builds it with no note.
@@ -1762,12 +1768,12 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 
-    // Reused cases: none to bring in.
+    // Reused cases: only a compilation has them.
     let reuses = client
         .post(&format!("/api/script/scripts/{id}/reuses"), json!({}))
         .await;
     assert_eq!(reuses.status, StatusCode::BAD_REQUEST);
-    assert_eq!(error_of(&reuses), "Every reused case is already imported.");
+    assert_eq!(error_of(&reuses), "Only a compilation has reused cases.");
 
     // Who each voice is: Opus's answer kept as the script's speakers.
     client

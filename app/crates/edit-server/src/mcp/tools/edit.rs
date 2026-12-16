@@ -33,29 +33,16 @@ pub async fn list_projects(call: ToolCall) -> Answer {
     ))
 }
 
-/// The other projects there are, most recent first, to read from (other_projects).
+/// Another of the team's edits or scripts, when the person points at one (other_projects.rs).
 pub async fn other_projects(call: ToolCall) -> Answer {
-    let visible = serde_json::to_value(call.app.store.visible()).unwrap_or(Value::Null);
-    let query = call.string("query").map(str::to_lowercase);
-    let rows: Vec<Value> = visible
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|row| row.get("id").and_then(Value::as_str) != Some(call.project.as_str()))
-        .filter(|row| {
-            query.as_ref().is_none_or(|query| {
-                row.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| name.to_lowercase().contains(query.as_str()))
-            })
-        })
-        .take(40)
-        .collect();
-    if rows.is_empty() {
-        return Ok(text("no other projects"));
-    }
-    Ok(text(stable_stringify(&Value::Array(rows))))
+    let ToolCall {
+        app, project, args, ..
+    } = call;
+    let said = blocking(move || {
+        crate::other_projects::answer(&app, &args, &project, crate::other_projects::Asker::Edit)
+    })
+    .await?;
+    Ok(text(said))
 }
 
 /// The project as JSON, a page of its clips at a time when it's big (getProject).

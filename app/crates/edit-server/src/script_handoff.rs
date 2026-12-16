@@ -11,9 +11,12 @@
 //!
 //! Which script became which project here is kept in `<home>/script-imports.json` (`{scriptId: projectId}`), and
 //! Script mode's `GET .../edit` answers from it. The script's case names come with it (`research/<project>/
-//! names.json`). Not here (yet): a reused case's Doc read in, a Drive folder's recordings sent up first, the channel
+//! names.json`). A compilation's reused case given as its earlier script's Doc brings that whole script in after its
+//! transition, its ranges and words as written (`read_cases`: the text its import kept, else the Doc read again); one
+//! given as its finished video plays whole. Not here (yet): a Drive folder's recordings sent up first, the channel
 //! token's check for a channel given since sign-in, and the script's research reports carried over.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -209,8 +212,111 @@ fn recordings(given: &Value) -> Result<Vec<Recording>, String> {
     Ok(out)
 }
 
-/// A script as Edit's script blocks, or why it can't come over.
-pub fn to_parsed(given: &Value) -> Result<Parsed, String> {
+/// The script blocks of reused cases read from their Docs, by the cases' links.
+type Cases = HashMap<String, Parsed>;
+
+fn reuse_of<'a>(given: &'a Value, url: &str) -> Option<&'a Value> {
+    given
+        .get("reuses")?
+        .as_array()?
+        .iter()
+        .find(|one| text(one, "url") == url)
+}
+
+/// The Doc a reused case's script is in, when it comes over as a script and not as its finished video.
+fn case_doc(reuse: Option<&Value>, url: &str) -> Option<String> {
+    let script = reuse.map(|one| text(one, "script")).unwrap_or_default();
+    match preview::doc_id(url) {
+        Some(own) => Some(preview::doc_id(script).unwrap_or(own)),
+        None if preview::footage_file(url).is_none() => preview::doc_id(script),
+        None => None,
+    }
+}
+
+/// Each reused case kept without its script's text (an older script's), its Doc read again, its own reused scripts in
+/// it too: never its narration's summary in its place.
+async fn read_cases(app: &App, given: &Value) -> Result<Cases, String> {
+    let mut cases = Cases::new();
+    for reuse in given
+        .get("reuses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let url = text(reuse, "url");
+        if !text(reuse, "scriptText").is_empty() {
+            continue;
+        }
+        let Some(doc) = case_doc(Some(reuse), url) else {
+            continue;
+        };
+        if preview::doc_id(url).is_none() {
+            return Err("The earlier case's selected script text is missing. Sync it again in script mode; its whole compilation Doc cannot replace the selected case.".to_owned());
+        }
+        let (html, title) = preview::fetch_doc(app, &doc).await?;
+        let seen = HashSet::from([doc]);
+        let mut parsed = preview::join_cases(app, preview::parse(&html), seen, 0).await?;
+        parsed.title = title;
+        cases.insert(url.to_owned(), parsed);
+    }
+    Ok(cases)
+}
+
+/// A reused case after its transition: its whole script, else its finished video whole.
+fn append_reuse(
+    blocks: &mut Vec<ScriptBlock>,
+    given: &Value,
+    url: &str,
+    cases: &Cases,
+) -> Result<(), String> {
+    let reuse = reuse_of(given, url);
+    if case_doc(reuse, url).is_some() {
+        let kept = reuse.map_or(("", ""), |one| {
+            (text(one, "scriptText"), text(one, "scriptTitle"))
+        });
+        let parsed = match cases.get(url) {
+            Some(read) => Some(read.clone()),
+            None if kept.0.is_empty() => None,
+            None => Some(preview::parse_script_text(kept.0, kept.1)),
+        };
+        let mut parsed = parsed
+            .filter(|parsed| {
+                parsed
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, ScriptBlock::Footage { .. }))
+            })
+            .ok_or("The reused case has no complete linked script text. Finish syncing it in script mode; the narration summary cannot rebuild it.")?;
+        let script = match reuse.map(|one| text(one, "script")).unwrap_or_default() {
+            "" => url,
+            script => script,
+        };
+        preview::mark_reused_script(&mut parsed, script);
+        blocks.append(&mut parsed.blocks);
+        return Ok(());
+    }
+    let file = preview::footage_file(url)
+        .ok_or_else(|| format!("The reused video has no supported footage link: {url}"))?;
+    blocks.push(ScriptBlock::Footage {
+        url: url.to_owned(),
+        file,
+        start: 0.0,
+        end: 1.0,
+        label: preview::REUSE.to_owned(),
+        notes: vec![format!("Reuse: {url}")],
+        comments: Vec::new(),
+        media: None,
+        media_start: None,
+        words: None,
+        cut: None,
+        clip: None,
+        origin: None,
+    });
+    Ok(())
+}
+
+/// A script as Edit's script blocks, or why it can't come over. `cases`: what `read_cases` read.
+fn to_parsed(given: &Value, cases: &Cases) -> Result<Parsed, String> {
     let files = recordings(given)?;
     let mut blocks = Vec::new();
     let mut reused: Vec<String> = Vec::new();
@@ -236,24 +342,7 @@ pub fn to_parsed(given: &Value) -> Result<Parsed, String> {
                 });
             }
             if !reuse.is_empty() && !reused.iter().any(|url| url == reuse) {
-                let file = preview::footage_file(reuse).ok_or_else(|| {
-                    format!("The reused case {reuse} is a script, which this server doesn't read in yet: hand it over from the Bun server, or reuse its video")
-                })?;
-                blocks.push(ScriptBlock::Footage {
-                    url: reuse.to_owned(),
-                    file,
-                    start: 0.0,
-                    end: 1.0,
-                    label: preview::REUSE.to_owned(),
-                    notes: vec![format!("Reuse: {reuse}")],
-                    comments: Vec::new(),
-                    media: None,
-                    media_start: None,
-                    words: None,
-                    cut: None,
-                    clip: None,
-                    origin: None,
-                });
+                append_reuse(&mut blocks, given, reuse, cases)?;
                 reused.push(reuse.to_owned());
             }
             continue;
@@ -526,7 +615,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         .map_err(|error| error.message)?,
         None => Settings::default(),
     };
-    let parsed = to_parsed(&given)?;
+    let parsed = to_parsed(&given, &read_cases(app, &given).await?)?;
     let count = parsed.blocks.len();
     let title = text(&given, "title").to_owned();
     let compilation = asked.get("compilation").and_then(Value::as_bool);
@@ -642,7 +731,7 @@ mod tests {
                 {"id": "c2", "startMs": 50_000, "endMs": 70_000},
             ],
         });
-        let parsed = to_parsed(&given).unwrap();
+        let parsed = to_parsed(&given, &Cases::new()).unwrap();
         assert_eq!(parsed.blocks.len(), 3);
         let ScriptBlock::Narration {
             comments, origin, ..
@@ -680,7 +769,95 @@ mod tests {
         };
         assert_eq!(file, "1AbCdEfGhIjKlMnOpQrStUvWxYz012345");
         assert_eq!((*start, *end), (0.0, 10.0));
-        assert!(to_parsed(&json!({"title": "x", "clips": []})).is_err());
+        assert!(to_parsed(&json!({"title": "x", "clips": []}), &Cases::new()).is_err());
         assert_eq!(style_of("foia"), Style::Bodycam);
+    }
+
+    const SOURCE: &str = "https://youtu.be/dslLBsHkVzE";
+    const DOC: &str = "https://docs.google.com/document/d/1EarlierScriptAbcdef/edit";
+
+    fn compilation(reuse: &Value) -> Value {
+        json!({ "id": "comp", "title": "Compilation", "sourceUrl": SOURCE, "sourceKind": "compilation",
+            "clips": [
+                { "id": "c1", "startMs": 0, "endMs": 5000 },
+                { "id": "c2", "startMs": 0, "endMs": 3000, "kind": "cut-in", "narration": "In another case…", "reuse": reuse["url"] },
+            ],
+            "reuses": [reuse] })
+    }
+
+    #[test]
+    fn a_reused_doc_brings_its_whole_script_in_after_its_transition_as_written() {
+        let original = "https://drive.google.com/file/d/1OriginalFootageAbcdef/view";
+        let script = format!("Earlier case\n\n(00:12 - 00:18) <{original}>\n\nThe finished words must stay exactly as written.\n\n(01:23 - 01:29) <{original}>");
+        let given = compilation(
+            &json!({ "url": DOC, "after": 1, "script": DOC, "scriptTitle": "Earlier case", "scriptText": script }),
+        );
+        let parsed = to_parsed(&given, &Cases::new()).unwrap();
+        let said: Vec<String> = parsed
+            .blocks
+            .iter()
+            .map(|block| match block {
+                ScriptBlock::Footage {
+                    file, start, end, ..
+                } => format!("{file} {start} {end}"),
+                ScriptBlock::Narration { text, .. } => text.clone(),
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "youtube:dslLBsHkVzE 0 5",
+                "In another case…",
+                "1OriginalFootageAbcdef 12 18",
+                "The finished words must stay exactly as written.",
+                "1OriginalFootageAbcdef 83 89",
+            ]
+        );
+        for block in &parsed.blocks[2..] {
+            let (ScriptBlock::Footage { notes, .. } | ScriptBlock::Narration { notes, .. }) = block;
+            assert!(notes
+                .iter()
+                .any(|note| note.starts_with(preview::REUSED_SCRIPT_NOTE)));
+        }
+    }
+
+    #[test]
+    fn a_reused_video_plays_whole_and_a_doc_never_falls_back_to_its_summary() {
+        let whole = to_parsed(
+            &compilation(&json!({ "url": SOURCE, "after": 1 })),
+            &Cases::new(),
+        )
+        .unwrap();
+        let Some(ScriptBlock::Footage { file, label, .. }) = whole.blocks.last() else {
+            panic!()
+        };
+        assert_eq!(
+            (file.as_str(), label.as_str()),
+            ("youtube:dslLBsHkVzE", preview::REUSE)
+        );
+        let unread = compilation(&json!({ "url": DOC, "after": 1, "narration": "A summary." }));
+        assert!(to_parsed(&unread, &Cases::new())
+            .unwrap_err()
+            .contains("complete linked script text"));
+        // Read again from the Doc, as an older script's is.
+        let read = preview::parse(&format!("<html><body><p><a href=\"{SOURCE}\">00:01 - 00:03</a></p><p>Keep the original words.</p></body></html>"));
+        let parsed = to_parsed(&unread, &Cases::from([(DOC.to_owned(), read)])).unwrap();
+        let Some(ScriptBlock::Narration { text, .. }) = parsed.blocks.last() else {
+            panic!()
+        };
+        assert_eq!(text, "Keep the original words.");
+    }
+
+    #[test]
+    fn a_case_on_an_earlier_card_is_its_selected_part_of_that_script() {
+        let card = "https://trello.com/c/AbCd1234/earlier-compilation";
+        let given = compilation(
+            &json!({ "url": card, "after": 1, "script": DOC, "scriptText": format!("(00:12 - 00:18) <{SOURCE}>\nKeep this selected case's words.") }),
+        );
+        let parsed = to_parsed(&given, &Cases::new()).unwrap();
+        let Some(ScriptBlock::Narration { text, .. }) = parsed.blocks.last() else {
+            panic!()
+        };
+        assert_eq!(text, "Keep this selected case's words.");
     }
 }

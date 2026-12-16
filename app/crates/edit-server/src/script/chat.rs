@@ -16,6 +16,20 @@ pub const SENT: usize = 20;
 /// What the chat shows for a build's own last read: Edit's request, not the producer's.
 pub const FRESH_EYES: &str = "Fresh eyes: the final read.";
 
+/// What the chat shows for a review's notes being fixed: Edit's request, not the producer's.
+pub const REVIEW_FIX: &str = "Apply the review's feedback.";
+
+/// Whether an answer's tools read the review's notes (what it says may be the reviewers' words).
+pub fn pulled_feedback(turn: &Value) -> bool {
+    turn.get("trace")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("calls").and_then(Value::as_array))
+        .flatten()
+        .any(|call| call.get("tool").and_then(Value::as_str) == Some("pull_feedback"))
+}
+
 pub fn read(dir: &Path) -> Vec<Value> {
     std::fs::read_to_string(dir.join("chat.json"))
         .ok()

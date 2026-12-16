@@ -319,6 +319,38 @@ pub async fn fetch_through(
     landed
 }
 
+/// YouTube video `id`'s sound alone, into `folder`: the file it made. Asked as the ideas' videos are (the proxy
+/// first, this computer's address sparingly), each try two minutes at most.
+pub async fn fetch_sound(app: &App, id: &str, folder: &Path) -> Result<PathBuf, String> {
+    tokio::fs::create_dir_all(folder)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut args = base_args();
+    args.extend([
+        "-f".to_owned(),
+        "ba[ext=m4a]/ba/b".to_owned(),
+        "--no-part".to_owned(),
+        "-o".to_owned(),
+        folder.join("%(id)s.%(ext)s").to_string_lossy().into_owned(),
+    ]);
+    crate::ideas::youtube::ask(app, id, &args, |tried| tried.code == 0, None)
+        .await
+        .map_err(|error| error.message)?;
+    let mut files = tokio::fs::read_dir(folder)
+        .await
+        .map_err(|error| error.to_string())?;
+    while let Ok(Some(file)) = files.next_entry().await {
+        if file
+            .metadata()
+            .await
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        {
+            return Ok(file.path());
+        }
+    }
+    Err(format!("YouTube video {id}'s sound couldn't be downloaded"))
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {

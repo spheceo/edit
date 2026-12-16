@@ -99,6 +99,95 @@ pub fn line(holding: &[Value]) -> String {
     format!("Writing waits: {list} {verb} still on its way. It starts by itself in a few minutes, with or without it.")
 }
 
+const LEFT_OUT: &str = "Left out at the producer's word: ";
+const DAMAGED: &str = "Damaged at its source: ";
+
+/// The script's note that the producer went on without a recording.
+pub fn left_out_note(title: &str) -> String {
+    format!("{LEFT_OUT}{title} didn't come in.")
+}
+
+/// A case joined without one of its recordings, which came down whole but can't be played.
+pub fn damaged_note(name: &str, case: &str) -> String {
+    format!("{DAMAGED}{name} (in {case}) can't be played, so the case was joined without it.")
+}
+
+/// Adds a line to the script's notes, once.
+pub fn add_note(script: &mut Value, said: &str) {
+    let fields = store::object(script);
+    let mut notes: Vec<Value> = fields
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !notes.iter().any(|one| one == said) {
+        notes.push(json!(said));
+    }
+    fields.insert("notes".to_owned(), json!(notes));
+}
+
+/// What the writer is told of footage not in the case: what's still missing, and what the producer went on without, so
+/// it never writes around a gap without saying so. Empty when the case is whole.
+pub fn for_writer(script: &Value) -> String {
+    let missing: Vec<String> = listed(script)
+        .iter()
+        .map(|one| store::text(one, "title").to_owned())
+        .collect();
+    let noted = |head: &str, tail: &str| -> Vec<String> {
+        script
+            .get("notes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|one| one.as_str()?.strip_prefix(head))
+            .map(|one| one.strip_suffix(tail).unwrap_or(one).to_owned())
+            .collect()
+    };
+    let left_out = noted(LEFT_OUT, " didn't come in.");
+    let damaged = noted(
+        DAMAGED,
+        " can't be played, so the case was joined without it.",
+    );
+    if missing.is_empty() && left_out.is_empty() && damaged.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    if !missing.is_empty() {
+        lines.push(format!(
+            "Not in the footage yet: {} didn't come in, and Edit is still trying to bring {} in.",
+            missing.join(", "),
+            if missing.len() == 1 { "it" } else { "them" }
+        ));
+    }
+    if !left_out.is_empty() {
+        lines.push(format!(
+            "Not in the footage: the producer went on without {}, which didn't come in.",
+            left_out.join(", ")
+        ));
+    }
+    if !damaged.is_empty() {
+        lines.push(format!(
+            "Not in the footage: {} came down damaged and can't be played.",
+            damaged.join(", ")
+        ));
+    }
+    lines.push("Don't write around the gap as if the case were whole: where the story needs what's missing, say so in your answer.".to_owned());
+    lines.join(" ")
+}
+
+/// `said` with what footage isn't in the case, as Edit's note after it.
+pub fn with_missing(said: &str, script: &Value) -> String {
+    let note = for_writer(script);
+    if note.is_empty() {
+        return said.to_owned();
+    }
+    let said = said.trim();
+    format!(
+        "{said}{}(Edit's note on the footage: {note})",
+        if said.is_empty() { "" } else { "\n\n" }
+    )
+}
+
 /// The recordings an import run left missing (`now`), each with its tries carried from the list before the run
 /// (`before`) and its next try set by what it failed on: what this run found missing again keeps counting.
 pub fn carried(before: &[Value], now: Vec<Value>, at: u64) -> Vec<Value> {

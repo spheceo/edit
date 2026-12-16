@@ -268,6 +268,13 @@ fn claude_answers(app: &App) -> Arc<StdMutex<Vec<String>>> {
     let asked: Arc<StdMutex<Vec<String>>> = Arc::default();
     let kept = Arc::clone(&asked);
     app.asks.stand_in(Arc::new(move |question: &edit_server::ask_claude::Question| {
+        // Who speaks, what the case calls things and its research are asked of every script: not the search's.
+        if ["haiku", "names", "which project"]
+            .iter()
+            .any(|one| question.label.contains(one))
+        {
+            return Err("not asked here".to_owned());
+        }
         kept.lock().unwrap().push(question.label.clone());
         let answer = if question.label.contains("planning") {
             assert!(question.model.contains("opus"), "{}", question.model);
@@ -338,13 +345,17 @@ def turn(message):
     if os.path.exists(SCRIPT):
         with open(SCRIPT) as f:
             script = json.load(f)
+    for phase in script.get("phases", []):
+        if phase["when"] in text_of(message):
+            script = phase
+            break
     for tool, arguments in script["calls"]:
         call(tool, arguments)
     answer = script["answer"]
     emit({"type": "assistant", "session_id": "session-1", "parent_tool_use_id": None,
           "message": {"id": "msg_1", "role": "assistant", "model": arg("--model"), "content": [{"type": "text", "text": answer}]}})
     emit({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 12, "num_turns": 1, "session_id": "session-1",
-          "total_cost_usd": 0.02, "result": answer, "usage": {"input_tokens": 10, "output_tokens": 5}})
+          "total_cost_usd": 0.02, "result": answer, "structured_output": script.get("structured"), "usage": {"input_tokens": 10, "output_tokens": 5}})
 
 for line in sys.stdin:
     line = line.strip()
@@ -383,31 +394,34 @@ impl Stand {
         Self { log, script }
     }
 
-    /// Its next turn: these tool calls, then these words.
-    fn next(&self, calls: &Value, answer: &str) {
+    /// Its next build: an outline of one section, the section's `items`, the finish and the last read.
+    fn builds(&self, items: &Value, report: &str) {
+        let phases = json!([
+            { "when": "YOUR PHASE: THE OUTLINE", "answer": "", "calls": [["set_outline", {
+                "opening": "one-run", "report": report,
+                "sections": [{ "title": "Whole", "plan": "All of it.", "seconds": 5 }],
+            }]] },
+            { "when": "YOUR PHASE: SECTION", "answer": "", "calls": [["add_section", { "items": items }]] },
+            { "when": "YOUR PHASE: THE FINISH", "answer": "", "calls": [["finish", { "report": report }]] },
+            { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [] } },
+        ]);
         std::fs::write(
             &self.script,
-            json!({ "calls": calls, "answer": answer }).to_string(),
+            json!({ "calls": [], "answer": "Done.", "phases": phases }).to_string(),
         )
         .unwrap();
     }
 
-    /// The prompts it was given, in order.
+    /// What it was given, in order: each turn's system prompt and prompt.
     fn prompts(&self) -> Vec<String> {
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter_map(|entry| entry["prompt"].as_str().map(str::to_owned))
-            .collect()
-    }
-
-    fn systems(&self) -> Vec<String> {
-        std::fs::read_to_string(&self.log)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter_map(|entry| entry["system"].as_str().map(str::to_owned))
+            .filter_map(|entry| {
+                let prompt = entry["prompt"].as_str()?;
+                Some(format!("{}\n{prompt}", entry["system"].as_str()?))
+            })
             .collect()
     }
 }
@@ -579,40 +593,40 @@ async fn a_note_asking_for_more_footage_searches_adds_it_then_builds_and_a_plain
     // A plain note: the build, and nothing searched or asked first.
     let plain = "b1a1d000-0000-4000-8000-000000000001";
     put_script(&app, plain);
-    stand.next(
+    stand.builds(
         &json!([
-            ["add_items", { "items": [{ "kind": "clip", "firstWordId": "w00000", "lastWordId": "w00007" }] }],
-            ["finish", { "report": "One clip." }],
+            { "kind": "clip", "firstWordId": "w0", "lastWordId": "w2" },
+            { "kind": "cut-in", "narration": "She was asked again." },
+            { "kind": "clip", "firstWordId": "w0", "lastWordId": "w7" },
+            { "kind": "cut-in", "narration": "Her answer never changed." },
         ]),
-        "One clip.",
+        "Two clips.",
     );
     let (status, started) = build(plain, "Keep it tight").await;
     assert_eq!(status, 200, "{started}");
     let job = ended(&app, plain).await;
     assert!(job["error"].is_null(), "{job}");
-    assert_eq!(job["report"], "One clip.");
+    assert!(
+        job["report"].as_str().unwrap().starts_with("Two clips."),
+        "{job}"
+    );
     assert!(world.lock().unwrap().searches.is_empty());
     assert!(
         asked.lock().unwrap().is_empty(),
         "{:?}",
         asked.lock().unwrap()
     );
-    assert!(
-        stand.systems()[0].contains("Edit's footage search"),
-        "{:?}",
-        stand.systems()
-    );
 
     // A note asking for more footage: searched, read, the right one added and said, then the build uses it.
     let hunted = "b1a1d000-0000-4000-8000-000000000002";
     let dir = put_script(&app, hunted);
-    stand.next(
+    stand.builds(
         &json!([
-            ["add_items", { "items": [
-                { "kind": "clip", "firstWordId": "w00003", "lastWordId": "w00005" },
-                { "kind": "clip", "firstWordId": "w00008", "lastWordId": "w00009" },
-            ] }],
-            ["finish", { "report": "Two clips, the confession last." }],
+            { "kind": "clip", "firstWordId": "w3", "lastWordId": "w5" },
+            { "kind": "cut-in", "narration": "Then she was asked once more." },
+            { "kind": "clip", "firstWordId": "w3", "lastWordId": "w7" },
+            { "kind": "clip", "firstWordId": "w8", "lastWordId": "w9" },
+            { "kind": "cut-in", "narration": "It was over." },
         ]),
         "Two clips, the confession last.",
     );
@@ -659,7 +673,7 @@ async fn a_note_asking_for_more_footage_searches_adds_it_then_builds_and_a_plain
 
     // The chat: the ask, what was added with its moment, the maybe with its link, then the build's report.
     let chat = chat_of(&dir);
-    assert_eq!(chat[0], ("user".to_owned(), FOOTAGE_NOTE.to_owned()));
+    assert_eq!(chat[0], ("producer".to_owned(), FOOTAGE_NOTE.to_owned()));
     let said = &chat[1].1;
     assert!(said.contains("Recording 2"), "{said}");
     assert!(said.contains("Jane says she was home"), "{said}");
@@ -668,15 +682,13 @@ async fn a_note_asking_for_more_footage_searches_adds_it_then_builds_and_a_plain
         "{said}"
     );
     assert!(!said.contains(OTHER), "{said}");
-    let prompt = stand.prompts().last().cloned().unwrap();
-    assert!(
-        prompt.contains("The footage search added Recording 2"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("w00008"),
-        "the build reads the new words: {prompt}"
-    );
+    let prompts = stand.prompts();
+    for told in ["The footage search added Recording 2", "w8 "] {
+        assert!(
+            prompts.iter().any(|prompt| prompt.contains(told)),
+            "the build reads the new footage ({told}): {prompts:?}"
+        );
+    }
     edit_server::script::speech::use_helper(None);
 }
 
@@ -742,7 +754,7 @@ async fn a_restart_after_the_search_adds_what_it_chose_without_searching_again()
     let asked = claude_answers(&app);
     sign_in(&app, &base);
     let stand = Stand::new(&app, home.path());
-    stand.next(&json!([]), "Done.");
+    stand.builds(&json!([]), "Done.");
     let scratch = tempfile::tempdir().unwrap();
     hearing(scratch.path());
     let found = scratch.path().join("found.mp4");
@@ -765,14 +777,16 @@ async fn a_restart_after_the_search_adds_what_it_chose_without_searching_again()
     assert_eq!(script["words"].as_array().unwrap().len(), 10, "{script}");
     let reports: Vec<String> = chat_of(&dir)
         .into_iter()
-        .filter(|(role, text)| role == "assistant" && text.contains("Recording 2"))
+        .filter(|(role, text)| role == "editor" && text.contains("Recording 2"))
         .map(|(_, text)| text)
         .collect();
     assert_eq!(reports.len(), 1, "{reports:?}");
-    let prompt = stand.prompts().last().cloned().unwrap_or_default();
+    let prompts = stand.prompts();
     assert!(
-        prompt.contains("The footage search added Recording 2"),
-        "{prompt}"
+        prompts
+            .iter()
+            .any(|prompt| prompt.contains("The footage search added Recording 2")),
+        "{prompts:?}"
     );
     assert!(!dir.join(".added/hunt.json").exists());
     assert!(app.jobs.get(&format!("hunt:{id}")).is_none());

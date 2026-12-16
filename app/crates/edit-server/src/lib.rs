@@ -12,6 +12,7 @@ pub mod accounts;
 pub mod addons;
 pub mod agent;
 pub mod agent_library;
+pub mod app_icon;
 pub mod archive;
 pub mod ask_claude;
 pub mod avatars;
@@ -449,7 +450,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     tunnel::start(&app);
     remote_actions::keep_latest(&app);
     remote_actions::watch_idle(&app);
-    launcher::start();
+    launcher::start(app.store.home());
     let router = http::router(Arc::clone(&app));
     platform::Platform::start(&app);
     effects::start(&app);

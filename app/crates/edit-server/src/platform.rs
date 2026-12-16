@@ -49,8 +49,10 @@ pub struct Platform {
 
 impl Platform {
     pub fn new(home: &Path) -> Self {
+        let window = Window::default();
+        window.set_icon(crate::app_icon::read(home));
         Self {
-            window: Window::default(),
+            window,
             access: Arc::new(FolderAccess::default()),
             memory: Memory::default(),
             record: Arc::new(Record::open(home)),

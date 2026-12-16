@@ -76,6 +76,7 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(crate::take_voice::routes())
         .merge(crate::project_state::routes())
         .merge(crate::teaching_read::routes())
+        .merge(crate::app_icon::routes())
 }
 
 /// Runs file and CPU work off the async workers; a panic in it answers 500.

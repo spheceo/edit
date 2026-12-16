@@ -314,7 +314,7 @@ try {
   const cdp = await connect();
   // Headless Chrome's GPU process often fails its first Vulkan surface and starts again; an adapter asked for meanwhile
   // is none, and the engine says "Preview failed to start". Asked for here until the GPU's comes, as a running browser has it.
-  await cdp.send("Page.navigate", { url: `${API}/favicon.svg` });
+  await cdp.send("Page.navigate", { url: `${API}/icons/default.svg` });
   for (let tries = 0; tries < 40; tries++) {
     await sleep(500);
     result.gpu = await cdp.js(`(navigator.gpu ? navigator.gpu.requestAdapter({ powerPreference: "high-performance" }) : Promise.resolve(null)).then((a) => a ? { vendor: a.info.vendor, architecture: a.info.architecture, tries: ${tries} } : null)`).catch(() => null);

@@ -6,7 +6,9 @@
 //!
 //! The same poll carries the notifications the window posts (`notices`, each
 //! with the page a click opens), the Dock's badge (a window says the count
-//! it shows, `?badge=`, and is answered at once when that's not it), and the
+//! it shows, `?badge=`, and is answered at once when that's not it), the icon
+//! picked in Settings for the Dock (`?icon=` the one it shows, app_icon.rs;
+//! answered at once with `icon` when that's not it), and the
 //! `edit` command's asks: `open` a page (`edit open`) and `quit` (`edit stop`).
 //! A window of another build than the server (`?build=`) is told `relaunch`
 //! unless an export runs.
@@ -45,6 +47,8 @@ pub struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub badge: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub quit: bool,
@@ -60,8 +64,14 @@ struct Ask {
 struct Waiting {
     id: u64,
     answer: oneshot::Sender<Answer>,
-    /// The badge its window shows (`None`: an older window, which has none).
-    shown: Option<u64>,
+    shown: Shown,
+}
+
+/// What a waiting window shows (`None`: an older window, which shows none of it).
+#[derive(Clone, Debug, Default)]
+struct Shown {
+    badge: Option<u64>,
+    icon: Option<String>,
 }
 
 #[derive(Default)]
@@ -73,6 +83,8 @@ struct State {
     owed_ask: Option<(Ask, Instant)>,
     queued: Vec<(Notice, Instant)>,
     badge: u64,
+    /// The icon style picked (app_icon.rs; empty: Default).
+    icon: String,
 }
 
 impl State {
@@ -85,9 +97,34 @@ impl State {
             .collect()
     }
 
-    fn with_badge(&self, mut answer: Answer, shown: Option<u64>) -> Answer {
-        if shown.is_some_and(|shown| shown != self.badge) {
+    fn icon(&self) -> &str {
+        if self.icon.is_empty() {
+            crate::app_icon::DEFAULT
+        } else {
+            &self.icon
+        }
+    }
+
+    /// Whether a window showing `shown` should be told what's so.
+    fn behind(&self, shown: &Shown) -> bool {
+        shown.badge.is_some_and(|badge| badge != self.badge)
+            || shown
+                .icon
+                .as_deref()
+                .is_some_and(|icon| icon != self.icon())
+    }
+
+    /// `answer`, with the badge and icon where its window shows others.
+    fn with_shown(&self, mut answer: Answer, shown: &Shown) -> Answer {
+        if shown.badge.is_some_and(|shown| shown != self.badge) {
             answer.badge = Some(self.badge);
+        }
+        if shown
+            .icon
+            .as_deref()
+            .is_some_and(|icon| icon != self.icon())
+        {
+            answer.icon = Some(self.icon().to_owned());
         }
         answer
     }
@@ -117,6 +154,7 @@ impl Default for Window {
 pub struct Asking {
     pub build: Option<String>,
     pub badge: Option<u64>,
+    pub icon: Option<String>,
     pub busy: bool,
 }
 
@@ -145,7 +183,7 @@ impl Window {
                 notices: std::mem::take(&mut notices),
                 ..Answer::default()
             };
-            let answer = state.with_badge(answer, one.shown);
+            let answer = state.with_shown(answer, &one.shown);
             let _ = one.answer.send(answer);
         }
     }
@@ -154,10 +192,22 @@ impl Window {
     pub fn set_badge(&self, count: u64) {
         let mut state = self.state.lock();
         state.badge = count;
-        let (told, kept): (Vec<Waiting>, Vec<Waiting>) = state
-            .waiting
-            .drain(..)
-            .partition(|one| one.shown.is_some_and(|shown| shown != count));
+        Self::tell_behind(&mut state);
+    }
+
+    /// Sets the icon style the Dock shows (app_icon.rs): a window waiting that shows another is told at once.
+    pub fn set_icon(&self, style: &str) {
+        let mut state = self.state.lock();
+        style.clone_into(&mut state.icon);
+        Self::tell_behind(&mut state);
+    }
+
+    /// Answers the waiting windows that show another badge or icon than what's so.
+    fn tell_behind(state: &mut State) {
+        let waiting = std::mem::take(&mut state.waiting);
+        let (told, kept): (Vec<Waiting>, Vec<Waiting>) = waiting
+            .into_iter()
+            .partition(|one| state.behind(&one.shown));
         state.waiting = kept;
         if told.is_empty() {
             return;
@@ -168,7 +218,7 @@ impl Window {
                 notices: std::mem::take(&mut notices),
                 ..Answer::default()
             };
-            let answer = state.with_badge(answer, one.shown);
+            let answer = state.with_shown(answer, &one.shown);
             let _ = one.answer.send(answer);
         }
     }
@@ -211,7 +261,7 @@ impl Window {
                 quit: what.quit,
                 ..Answer::default()
             };
-            let answer = state.with_badge(answer, one.shown);
+            let answer = state.with_shown(answer, &one.shown);
             let _ = one.answer.send(answer);
         }
     }
@@ -229,7 +279,7 @@ impl Window {
                 notices: state.take(),
                 ..Answer::default()
             };
-            let answer = state.with_badge(answer, first.shown);
+            let answer = state.with_shown(answer, &first.shown);
             let _ = first.answer.send(answer);
         }
         true
@@ -247,7 +297,10 @@ impl Window {
                     ..Answer::default()
                 };
             }
-            let shown = asking.badge;
+            let shown = Shown {
+                badge: asking.badge,
+                icon: asking.icon,
+            };
             let asked = state.owed_ask.take().filter(|(_, at)| at.elapsed() < OWED);
             if let Some((what, _)) = asked {
                 let answer = Answer {
@@ -257,20 +310,17 @@ impl Window {
                     quit: what.quit,
                     ..Answer::default()
                 };
-                return state.with_badge(answer, shown);
+                return state.with_shown(answer, &shown);
             }
             let focus_owed = state.owed.is_some_and(|at| at.elapsed() < OWED);
-            if focus_owed
-                || !state.queued.is_empty()
-                || shown.is_some_and(|shown| shown != state.badge)
-            {
+            if focus_owed || !state.queued.is_empty() || state.behind(&shown) {
                 state.owed = None;
                 let answer = Answer {
                     focus: focus_owed,
                     notices: state.take(),
                     ..Answer::default()
                 };
-                return state.with_badge(answer, shown);
+                return state.with_shown(answer, &shown);
             }
             let (sender, receiver) = oneshot::channel();
             state.next_id += 1;
@@ -278,7 +328,7 @@ impl Window {
             state.waiting.push(Waiting {
                 id,
                 answer: sender,
-                shown,
+                shown: shown.clone(),
             });
             (receiver, id, shown)
         };
@@ -300,7 +350,7 @@ impl Window {
             Ok(Ok(answer)) => answer,
             _ => {
                 let state = self.state.lock();
-                state.with_badge(Answer::default(), shown)
+                state.with_shown(Answer::default(), &shown)
             }
         }
     }
@@ -360,5 +410,29 @@ mod tests {
             .await;
         assert_eq!(answer.badge, Some(3));
         assert!(!answer.focus);
+    }
+
+    #[tokio::test]
+    async fn the_icon_is_said_when_the_window_shows_another_and_a_pick_wakes_it() {
+        let window = std::sync::Arc::new(Window::default());
+        let asking = |icon: &str| Asking {
+            icon: Some(icon.to_owned()),
+            ..Asking::default()
+        };
+        // A window just opened shows none yet: told Default at once.
+        assert_eq!(
+            window.next(asking(""), "b").await.icon.as_deref(),
+            Some("default")
+        );
+        let polling = {
+            let window = std::sync::Arc::clone(&window);
+            tokio::spawn(async move { window.next(asking("default"), "b").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        window.set_icon("dark");
+        assert_eq!(polling.await.unwrap().icon.as_deref(), Some("dark"));
+        // An older window, which says no icon, is never told one.
+        window.set_hold(Duration::from_millis(30));
+        assert_eq!(window.next(Asking::default(), "b").await.icon, None);
     }
 }

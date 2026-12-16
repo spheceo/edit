@@ -44,6 +44,8 @@
 //! page in front, as a notice's click does.
 
 #[cfg(target_os = "macos")]
+mod dock_icon;
+#[cfg(target_os = "macos")]
 mod events;
 #[cfg(target_os = "macos")]
 mod notices;
@@ -402,7 +404,8 @@ struct Notice {
 
 /// One poll's answer: whether to come to the front, notices to post, the
 /// server's build, whether this window should open itself again, and the
-/// Dock's badge when it isn't the one shown (finished things not looked at yet).
+/// Dock's badge and icon when they aren't the ones shown (finished things not
+/// looked at yet; the icon style picked in Settings).
 #[derive(serde::Deserialize, Debug, Default, PartialEq)]
 struct Answer {
     #[serde(default)]
@@ -415,6 +418,8 @@ struct Answer {
     relaunch: bool,
     #[serde(default)]
     badge: Option<i64>,
+    #[serde(default)]
+    icon: Option<String>,
     /// A page to show in front (`edit open`).
     #[serde(default)]
     open: Option<String>,
@@ -561,8 +566,9 @@ fn relaunch(_handle: &AppHandle, _ours: &Ours, _build: &str) -> bool {
 /// Asks the server, again and again, whether the window should come to the
 /// front (`GET /api/window/next`, a long poll: `{"focus":true}` when it should,
 /// `{"focus":false}` after ~25 s to ask again), and brings it forward when
-/// told; notices that came with the answer are posted (src/notices.rs), and
-/// the Dock's badge set to the count it says (0 clears it).
+/// told; notices that came with the answer are posted (src/notices.rs), the
+/// Dock's badge set to the count it says (0 clears it), and its icon to the
+/// style it says (src/dock_icon.rs).
 /// A server without the route (older) or not answering is asked again later.
 /// Told to `relaunch` at a quiet moment, it opens the window again.
 fn follow_focus(
@@ -574,9 +580,11 @@ fn follow_focus(
     leaving: &AtomicBool,
 ) {
     let mut badge = 0;
+    // None shown yet: the first answer says the style picked.
+    let mut icon = String::from("none");
     loop {
         let asking = build.to_send(quiet(handle)).map(str::to_owned);
-        match ask_focus(host, port, asking.as_deref(), badge) {
+        match ask_focus(host, port, asking.as_deref(), badge, &icon) {
             Ok(answer) => {
                 if answer.quit {
                     // The server is stopping itself: never stopped from here (the one inside is waited for on exit).
@@ -623,6 +631,11 @@ fn follow_focus(
                     }
                     badge = count;
                 }
+                if let Some(style) = answer.icon {
+                    #[cfg(target_os = "macos")]
+                    dock_icon::show(handle, &style);
+                    icon = style;
+                }
             }
             Err(()) => std::thread::sleep(Duration::from_secs(5)),
         }
@@ -630,14 +643,26 @@ fn follow_focus(
 }
 
 /// One long poll: whether the server wants the window in front, and what to post. `build`: the
-/// window's, sent once it's quiet; `badge`: the count its Dock badge shows.
-fn ask_focus(host: &str, port: u16, build: Option<&str>, badge: i64) -> Result<Answer, ()> {
+/// window's, sent once it's quiet; `badge`: the count its Dock badge shows; `icon`: the style its Dock shows.
+fn ask_focus(
+    host: &str,
+    port: u16,
+    build: Option<&str>,
+    badge: i64,
+    icon: &str,
+) -> Result<Answer, ()> {
     let mut stream = TcpStream::connect((host, port)).map_err(|_| ())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(40)))
         .map_err(|_| ())?;
-    let query = build.map_or(format!("?badge={badge}"), |build| {
-        format!("?build={build}&badge={badge}")
+    // A style is a plain word (app_icon.rs); anything else isn't sent.
+    let icon = if icon.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+        icon
+    } else {
+        "none"
+    };
+    let query = build.map_or(format!("?badge={badge}&icon={icon}"), |build| {
+        format!("?build={build}&badge={badge}&icon={icon}")
     });
     write!(
         stream,
@@ -972,19 +997,22 @@ mod tests {
         let (port, asked) =
             serve_once("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"focus\":true}");
         assert_eq!(
-            ask_focus("127.0.0.1", port, None, 0).map(|answer| answer.focus),
+            ask_focus("127.0.0.1", port, None, 0, "none").map(|answer| answer.focus),
             Ok(true)
         );
         assert!(asked
             .join()
             .unwrap()
-            .starts_with("GET /api/window/next?badge=0 HTTP/1.1\r\n"));
+            .starts_with("GET /api/window/next?badge=0&icon=none HTTP/1.1\r\n"));
         let (port, _) = serve_once("HTTP/1.1 200 OK\r\n\r\n{\"focus\":false}");
-        assert_eq!(ask_focus("127.0.0.1", port, None, 0), Ok(Answer::default()));
+        assert_eq!(
+            ask_focus("127.0.0.1", port, None, 0, "none"),
+            Ok(Answer::default())
+        );
         // Notices to post come with the answer.
         let (port, _) = serve_once("HTTP/1.1 200 OK\r\n\r\n{\"focus\":false,\"notices\":[{\"key\":\"k\",\"title\":\"First draft is ready\",\"body\":\"Mom\",\"path\":\"/scripts/a\"}]}");
         assert_eq!(
-            ask_focus("127.0.0.1", port, None, 0).map(|answer| answer.notices),
+            ask_focus("127.0.0.1", port, None, 0, "none").map(|answer| answer.notices),
             Ok(vec![Notice {
                 key: "k".into(),
                 title: "First draft is ready".into(),
@@ -994,23 +1022,28 @@ mod tests {
         );
         // An older server without the route: asked again later.
         let (port, _) = serve_once("HTTP/1.1 404 Not Found\r\n\r\nnot found");
-        assert_eq!(ask_focus("127.0.0.1", port, None, 0), Err(()));
+        assert_eq!(ask_focus("127.0.0.1", port, None, 0, "none"), Err(()));
     }
 
-    /// The window sends its build and badge with the poll, and hears the server's.
+    /// The window sends its build, badge and icon with the poll, and hears the server's.
     #[test]
     fn the_poll_carries_both_builds() {
         let (port, asked) = serve_once(
-            "HTTP/1.1 200 OK\r\n\r\n{\"focus\":false,\"notices\":[],\"relaunch\":true,\"build\":\"nightly-77\",\"badge\":2}",
+            "HTTP/1.1 200 OK\r\n\r\n{\"focus\":false,\"notices\":[],\"relaunch\":true,\"build\":\"nightly-77\",\"badge\":2,\"icon\":\"dark\"}",
         );
-        let answer = ask_focus("127.0.0.1", port, Some("nightly-76"), 0).unwrap();
+        let answer = ask_focus("127.0.0.1", port, Some("nightly-76"), 0, "none").unwrap();
         assert!(asked
             .join()
             .unwrap()
-            .starts_with("GET /api/window/next?build=nightly-76&badge=0 HTTP/1.1\r\n"));
+            .starts_with("GET /api/window/next?build=nightly-76&badge=0&icon=none HTTP/1.1\r\n"));
         assert_eq!(
-            (answer.relaunch, answer.build.as_deref(), answer.badge),
-            (true, Some("nightly-77"), Some(2))
+            (
+                answer.relaunch,
+                answer.build.as_deref(),
+                answer.badge,
+                answer.icon.as_deref()
+            ),
+            (true, Some("nightly-77"), Some(2), Some("dark"))
         );
     }
 
@@ -1020,13 +1053,13 @@ mod tests {
         let (port, _) = serve_once(
             "HTTP/1.1 200 OK\r\n\r\n{\"focus\":true,\"notices\":[],\"open\":\"/p/abc\"}",
         );
-        let answer = ask_focus("127.0.0.1", port, None, 0).unwrap();
+        let answer = ask_focus("127.0.0.1", port, None, 0, "none").unwrap();
         assert_eq!(
             (answer.focus, answer.open.as_deref(), answer.quit),
             (true, Some("/p/abc"), false)
         );
         let (port, _) = serve_once("HTTP/1.1 200 OK\r\n\r\n{\"focus\":false,\"quit\":true}");
-        assert!(ask_focus("127.0.0.1", port, None, 0).unwrap().quit);
+        assert!(ask_focus("127.0.0.1", port, None, 0, "none").unwrap().quit);
     }
 
     fn told(relaunch: bool, build: &str) -> Answer {

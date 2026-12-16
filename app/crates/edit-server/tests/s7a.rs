@@ -713,11 +713,20 @@ fn sign_in(client: &Client, base: &str, on: bool) {
     app.relay.set_url(base);
 }
 
+/// A stand-in `claude` that fails at once: a first build started here never reaches a real one.
+fn no_claude(home: &FsPath) -> PathBuf {
+    let path = home.join("no-claude");
+    std::fs::write(&path, "#!/bin/sh\necho 'no Claude in tests' >&2\nexit 1\n").unwrap();
+    executable(&path);
+    path
+}
+
 /// An Edit on a temporary home with the cloud on, asking the mock, with short waits.
 fn open(home: &Home, base: &str) -> Client {
     let client = Client::open(home);
     sign_in(&client, base, true);
     let app = &client.app;
+    app.agent.use_claude(Some(no_claude(home.path())));
     app.relay.set_unchecked_wait(Duration::from_millis(0));
     app.cloud.set_timing(|timing| {
         timing.retry_unit = Duration::from_millis(1);
@@ -1785,11 +1794,35 @@ async fn a_script_from_a_youtube_video_imports_its_footage_preview_and_words() {
         client.get("/api/script/progress").await.json() == json!([])
     })
     .await;
+    // Made with a first build: it started by itself once the import was ready, with the request it was made with,
+    // and was taken off the script so nothing starts it again.
+    let data = data_of(&client);
+    until("its first build has run", || {
+        client
+            .app
+            .script
+            .jobs
+            .status(&data, &id)
+            .is_some_and(|job| job["running"] == false)
+    })
+    .await;
+    assert!(read_json(&dir.join("script.json"))
+        .get("firstBuild")
+        .is_none());
+    let chat = read_json(&dir.join("chat.json"));
+    let asked: Vec<&Value> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|turn| turn["role"] == "user")
+        .collect();
+    assert_eq!(asked.len(), 1, "{chat}");
+    assert_eq!(asked[0]["text"], "Keep it short");
     let detail = client
         .get(&format!("/api/script/scripts/{id}"))
         .await
         .json();
-    assert_eq!(detail["status"], "unwritten", "{detail}");
+    assert!(detail.get("firstBuild").is_none(), "{detail}");
     assert!(detail["proxyPath"].as_str().unwrap().ends_with("proxy.mp4"));
     let preview = client.get(&format!("/api/script/scripts/{id}/proxy")).await;
     assert_eq!(preview.status, StatusCode::OK);

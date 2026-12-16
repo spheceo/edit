@@ -24,9 +24,14 @@
 //! Trello card's links with the same video or folder pasted beside it) keep the first of each, and the response says
 //! which were dropped (`duplicatesDropped`).
 //!
+//! A script made with a first build (`firstBuild`: New project's first message, or "" to start the script workflow)
+//! is built once its import is ready, the Build button's way (`start_first_build`). It's taken off the script as it
+//! starts, so it starts once. It starts before the import's row is crossed off, so a restart in between finds the row
+//! and starts it (`resumers`), and only on the computer that imported it: another Mac has no row for it. A stopped
+//! import has none (`mark_stopped`).
+//!
 //! Not here (yet): the producer's article read as the case's research, a Drive case folder's PDFs, who says each line
-//! read by Claude (caption turns), a recording cut short noted at its playable length, and the first build an import
-//! was made with (`firstBuild` is kept for it; `ScriptMode::on_import_ready` hears each import that's ready).
+//! read by Claude (caption turns), and a recording cut short noted at its playable length.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -55,8 +60,6 @@ const DOWNLOADS: usize = 3;
 const DRIVE_DEFAULT: &str = "Google Drive footage";
 const YOUTUBE_DEFAULT: &str = "YouTube video";
 
-type Ready = Arc<dyn Fn(&App, &str) + Send + Sync>;
-
 struct Running {
     stop: Arc<AtomicBool>,
     work: Option<tokio::task::AbortHandle>,
@@ -73,7 +76,6 @@ struct Slots {
 pub struct Imports {
     slots: Mutex<Slots>,
     progress: Mutex<BTreeMap<String, Value>>,
-    ready: Mutex<Vec<Ready>>,
 }
 
 fn ordinal(place: usize) -> String {
@@ -156,11 +158,6 @@ impl Imports {
             work.abort();
         }
         queued || running.is_some()
-    }
-
-    /// Hears each import that's ready.
-    pub fn on_ready(&self, listener: impl Fn(&App, &str) + Send + Sync + 'static) {
-        self.ready.lock().push(Arc::new(listener));
     }
 
     fn stage(&self, id: &str, stage: &str, percent: u32) {
@@ -837,11 +834,11 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
         }
         match ended {
             Ok(Ok(Outcome::Ready)) => {
+                // Its first build starts before its row is crossed off: a restart in between finds the row.
+                let (starting, which) = (Arc::clone(&app), id.clone());
+                let _ =
+                    tokio::task::spawn_blocking(move || start_first_build(&starting, &which)).await;
                 app.jobs.end(&key_of(&id));
-                let listeners: Vec<Ready> = app.script.imports.ready.lock().clone();
-                for listener in listeners {
-                    listener(&app, &id);
-                }
             }
             Ok(Ok(Outcome::Paused)) => app.jobs.end(&key_of(&id)),
             Ok(Err(failure)) => failed(&app, &id, &failure),
@@ -1010,6 +1007,17 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 let Some(app) = weak.upgrade() else {
                     return Err(Resume::Gone("Edit is stopping".to_owned()));
                 };
+                // Ready before the restart, its first build not started yet: started now, and its row crossed off.
+                let (starting, which) = (Arc::clone(&app), job.project.clone());
+                let started =
+                    tokio::task::spawn_blocking(move || start_first_build(&starting, &which))
+                        .await
+                        .unwrap_or(false);
+                if started {
+                    return Err(Resume::Gone(
+                        "its import was ready: its first build started".to_owned(),
+                    ));
+                }
                 carry_on(&app, &job.project).map_err(Resume::Gone)
             })
         }),
@@ -1032,6 +1040,113 @@ pub fn carry_on(app: &Arc<App>, id: &str) -> Result<(), String> {
         return Ok(());
     }
     admit(app, id).map(|_| ()).map_err(|error| error.message)
+}
+
+/// Starts the first build script `id` was made with (imports.ts `buildWhenReady`), as the Build button starts one
+/// (script_agent.rs `start_build`): its note the producer's request. Taken off the script before it starts, so it
+/// never starts twice; one not ready or stopped starts nothing and keeps it, one already written or with Claude
+/// already on it lets it go. A build that won't start says why in the chat. True when it started. Reads and writes
+/// the script's JSON: its callers run it off the server's thread.
+pub fn start_first_build(app: &Arc<App>, id: &str) -> bool {
+    let data = super::data_of(app);
+    let Ok(dir) = store::script_dir(&data, id) else {
+        return false;
+    };
+    let Ok(script) = store::read(&dir) else {
+        return false;
+    };
+    if script.get("firstBuild").is_none_or(Value::is_null)
+        || store::text(&script, "status") != "ready"
+        || store::truthy(script.get("stoppedAt"))
+    {
+        return false;
+    }
+    let name = super::cloud::named(id, store::text(&script, "title"));
+    let mut taken = None;
+    if let Err(error) = app.script.update(
+        &dir,
+        |script| taken = store::object(script).remove("firstBuild"),
+        true,
+    ) {
+        diag::warn(
+            "script",
+            &format!(
+                "{name}: its import is ready, but its first build wasn't started: {}",
+                error.message
+            ),
+        );
+        return false;
+    }
+    let Some(taken) = taken else {
+        return false;
+    };
+    let note = store::text(&taken, "note").to_owned();
+    if store::written(&script) {
+        diag::info(
+            "script",
+            &format!("{name}: its import is ready; it's written already, so no first build"),
+        );
+        return false;
+    }
+    if app.script.jobs.running(id) {
+        diag::info(
+            "script",
+            &format!("{name}: its import is ready; Claude is on it already, so no first build"),
+        );
+        return false;
+    }
+    let missing: Vec<String> = script
+        .get("missing")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|one| store::text(one, "title").to_owned())
+        .collect();
+    if !missing.is_empty() {
+        diag::info(
+            "script",
+            &format!(
+                "{name}: writing starts without {}, missing",
+                missing.join(", ")
+            ),
+        );
+    }
+    match crate::script_agent::start_build(app, id, &note, None) {
+        Ok(_) => {
+            diag::info(
+                "script",
+                &format!(
+                    "{name}: its import is ready, so its build started{}",
+                    if note.trim().is_empty() {
+                        ""
+                    } else {
+                        " with the note given"
+                    }
+                ),
+            );
+            true
+        }
+        Err(error) => {
+            diag::warn(
+                "script",
+                &format!("{name}: starting its build after the import: {error}"),
+            );
+            if !note.trim().is_empty() {
+                super::chat::add(&dir, super::chat::turn("user", &note, None, false, &[]));
+            }
+            super::chat::add(
+                &dir,
+                super::chat::turn(
+                    "assistant",
+                    &format!("The first build didn't start: {error}"),
+                    None,
+                    true,
+                    &[],
+                ),
+            );
+            false
+        }
+    }
 }
 
 /// Imports a restart cut off before they had rows of their own: given one, so the runner carries them on.

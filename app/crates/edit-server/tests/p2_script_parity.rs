@@ -818,6 +818,133 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
     .await;
 }
 
+// ── A script's first build, once its import is ready ──
+
+/// A stand-in `claude` that fails at once: a first build started here never reaches a real one.
+fn no_claude(client: &Client, home: &Home) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.path().join("no-claude");
+    std::fs::write(&path, "#!/bin/sh\necho 'no Claude in tests' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    client.app.agent.use_claude(Some(path));
+}
+
+/// What the producer asked in script `id`'s chat, turn by turn.
+fn asked_in_chat(client: &Client, id: &str) -> Vec<String> {
+    std::fs::read_to_string(script_dir(client, id).join("chat.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|chat| chat.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|turn| turn["role"] == "user")
+        .map(|turn| turn["text"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Edit opened again on `home`, and what a restart cut off carried on.
+async fn restart(home: &Home, base: &str) -> Client {
+    let client = open(home, base);
+    no_claude(&client, home);
+    client
+        .app
+        .jobs
+        .resume(edit_server::script::imports::resumers(&client.app))
+        .await;
+    client
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ready_import_starts_its_first_build_once_and_a_stopped_one_never() {
+    let (base, _world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    no_claude(&client, &home);
+    let asked = "f1757b00-0000-4000-8000-000000000001";
+    let plain = "f1757b00-0000-4000-8000-000000000002";
+    let stopped = "f1757b00-0000-4000-8000-000000000003";
+    let written = "f1757b00-0000-4000-8000-000000000004";
+    // Each import ready on disk with its row still live: Edit restarted between the import's end and its first build.
+    put_script(
+        &client,
+        asked,
+        json!({ "firstBuild": { "note": "Find more bodycam footage, then write" } }),
+    );
+    put_script(&client, plain, json!({}));
+    put_script(
+        &client,
+        stopped,
+        json!({ "firstBuild": { "note": "Write it" } }),
+    );
+    put_script(
+        &client,
+        written,
+        json!({ "firstBuild": { "note": "Write it" }, "builtAt": 1_700_000_100_000_u64 }),
+    );
+    for id in [asked, plain, stopped, written] {
+        client
+            .app
+            .jobs
+            .begin("script", id, serde_json::Map::new(), "", Some("importing"));
+    }
+    // Stopped before it started: its first build goes with it.
+    let answer = client
+        .post(&format!("/api/script/scripts/{stopped}/stop"), json!({}))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    assert_eq!(answer.json()["import"], true);
+    assert!(on_disk(&client, stopped).get("firstBuild").is_none());
+    drop(client);
+
+    // The restart finds the rows: the one made with a first build starts it, the producer's request its note.
+    let client = restart(&home, &base).await;
+    let data = data_of(&client);
+    until("the first build has run", || {
+        client
+            .app
+            .script
+            .jobs
+            .status(&data, asked)
+            .is_some_and(|job| job["running"] == false)
+    })
+    .await;
+    assert_eq!(
+        asked_in_chat(&client, asked),
+        vec!["Find more bodycam footage, then write".to_owned()]
+    );
+    assert!(on_disk(&client, asked).get("firstBuild").is_none());
+    for id in [asked, plain, stopped, written] {
+        until("its row is crossed off", || {
+            client.app.jobs.get(&format!("script:{id}")).is_none()
+        })
+        .await;
+    }
+    // Made without one, stopped, or written already: nothing built, nothing said.
+    for id in [plain, stopped, written] {
+        assert!(client.app.script.jobs.status(&data, id).is_none(), "{id}");
+        assert!(asked_in_chat(&client, id).is_empty(), "{id}");
+        assert!(on_disk(&client, id).get("firstBuild").is_none(), "{id}");
+    }
+
+    // Edit restarts again: nothing starts it twice.
+    let began = client.app.script.jobs.status(&data, asked).unwrap()["startedAt"].clone();
+    drop(client);
+    let client = restart(&home, &base).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for id in [asked, plain, stopped, written] {
+        assert!(!edit_server::script::imports::start_first_build(
+            &client.app,
+            id
+        ));
+        assert!(!client.app.script.jobs.running(id), "{id}");
+    }
+    assert_eq!(asked_in_chat(&client, asked).len(), 1);
+    assert_eq!(
+        client.app.script.jobs.status(&data, asked).unwrap()["startedAt"],
+        began
+    );
+}
+
 // ── #201: one source, however its link is written ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

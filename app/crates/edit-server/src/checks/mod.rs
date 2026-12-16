@@ -10,7 +10,9 @@
 //! Issues are `{kind, clip?, start|at, …, fix}`, in the timeline's order, at most 25 of a kind with the rest counted.
 
 pub mod blurs;
+pub mod content;
 pub mod framing;
+pub mod levels;
 pub mod onscreen;
 pub mod picture;
 pub mod reading;
@@ -121,7 +123,8 @@ pub fn of_files(view: &View, files: &onscreen::Files) -> Vec<Value> {
 }
 
 /// Every check, with what only the app knows (files measured, sounds' waves).
-fn run(app: &App, project: &Project, heard: &Heard) -> Value {
+fn run(app: &Arc<App>, project: &Project, heard: &Heard) -> Value {
+    let has = |name: &str| crate::addons::has(project, name);
     let view = View::new(project);
     let borders = framing::pending(&view, |path| app.media.media_dir(path));
     let mut found = Found {
@@ -134,8 +137,38 @@ fn run(app: &App, project: &Project, heard: &Heard) -> Value {
     found.issues.extend(of_files(&view, &files));
     found.issues.extend(sounds::silent(app, &view, None));
     found.issues.extend(words::fonts_missing(app, &view));
-    let page = |effect: &str| effect_page(app, &project.id, effect);
-    found.issues.extend(transitions::off_lesson(&view, page));
+    let said = crate::mcp::tools::footage::footage(app, project);
+    let mood = has("interrogation-music");
+    if mood {
+        // Categories come from the library's listing: read once in the background, then kept.
+        let app = Arc::clone(app);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { crate::library::list(&app, false).await.map(drop) });
+        }
+    }
+    let (off, unmeasured) = levels::issues(&view, &said, levels::measured, |path| {
+        mood.then(|| app.library.category_of(path)).flatten()
+    });
+    found.issues.extend(off);
+    found.levels = levels::measure(project, unmeasured);
+    let pages: HashMap<String, String> = project
+        .media
+        .iter()
+        .filter_map(|media| media.effect.as_deref())
+        .map(|effect| (effect.to_owned(), effect_page(app, &project.id, effect)))
+        .collect();
+    found
+        .issues
+        .extend(transitions::off_lesson(&view, |effect| {
+            pages.get(effect).cloned().unwrap_or_default()
+        }));
+    found.issues.extend(content::issues(
+        &view,
+        &pages,
+        heard,
+        &content::research(app, &project.id),
+        &content::others(app, project),
+    ));
     let (censored, mut waiting) = edit_engine::censor::issues(project, app.media.cache(), true);
     found.issues.extend(censored);
     // A file that isn't here to read is nothing to wait for.

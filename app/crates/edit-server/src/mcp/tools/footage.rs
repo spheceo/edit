@@ -223,16 +223,16 @@ const MOST_DOWN: f64 = -12.0;
 
 /// A stretch of a file.
 #[derive(Clone)]
-struct Stretch {
-    path: PathBuf,
-    from: f64,
-    seconds: f64,
+pub(crate) struct Stretch {
+    pub path: PathBuf,
+    pub from: f64,
+    pub seconds: f64,
 }
 
 /// A footage clip and the stretch of it that's speech (`None`: nothing said in it).
-struct Footage {
-    clip: Clip,
-    speech: Option<Stretch>,
+pub(crate) struct Footage {
+    pub clip: Clip,
+    pub speech: Option<Stretch>,
 }
 
 /// The words' times of a file's transcript, if it's been transcribed.
@@ -250,7 +250,7 @@ fn word_times(app: &App, path: &str) -> Option<Vec<(f64, f64)>> {
 
 /// The footage's sound clips (sound from video, on tracks that play), in timeline order: what plays is measured (the
 /// cleaned file, its music taken out); whether it's footage, and its words, are the source's.
-fn footage(app: &App, project: &Project) -> Vec<Footage> {
+pub(crate) fn footage(app: &App, project: &Project) -> Vec<Footage> {
     let fps = project.fps();
     let mut words: HashMap<String, Option<Vec<(f64, f64)>>> = HashMap::new();
     let mut out = Vec::new();

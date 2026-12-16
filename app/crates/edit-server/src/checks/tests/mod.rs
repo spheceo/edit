@@ -1,6 +1,8 @@
 //! The old audit's cases (edit_plan.test.ts, edit_review.test.ts, sfx_hits, typing_sounds, riser), by kind.
 
+mod content;
 mod framing;
+mod levels;
 mod onscreen;
 mod words;
 

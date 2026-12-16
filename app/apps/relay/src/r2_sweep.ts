@@ -11,7 +11,7 @@
 //
 // - footage: an original, proxy, excerpt, pieced proxy or sound copy no record names (no project body, live Writer
 //   script, idea, thumbnail, note or library version names its source or its key), written 30 days ago or more, with
-//   no registry row naming it written in that time: a deleted project's footage, a deleted script's recordings, a
+//   no registry row naming it written in that time (15 days since Dec 16, Sphe: "set to 15 to get twice as many gone twice as quickly"): a deleted project's footage, a deleted script's recordings, a
 //   render no project uses. A cleaned copy (`… (cleaned <stamp>).<ext>`, edit-clean's render) a week after it was
 //   written, as the Mac lets one go two hours after a later clean replaced it. A project whose footage the footage
 //   sweep cleared no longer names what was cleared (its `footageCleared`), so what that sweep leaves behind of it (its
@@ -26,17 +26,22 @@
 //   video, poster or a meta key), a week old: a share that failed before its version was written, a deleted review's.
 //   A live version's files stay; an older one's go by `versions` once its project is done (a review's approval, and
 //   Edit's next share, already retire the others').
-// - versions: a review's older versions once its project has been Done and untouched for 30 days (Sphe, Dec 6: 227 GB
-//   that day), the footage sweep's own rule (footage-plan.ts `due`, whether or not its footage was cleared). Every live
+// - versions: a review's older versions once its project has been Done and untouched for a week (REVIEWS_DONE_DAYS;
+//   30 days, the footage sweep's rule, from Dec 6 to Dec 16), whether or not its footage was cleared. Every live
 //   version of an Edit review but its newest is retired as an approval retires the others (review-store.ts
 //   `retireOthers`): its row kept, marked deleted, its meta gone, every note kept, and its files (its folder's, and
 //   any key it names under `edit/reviews/` no staying version names) queued. The review page and Edit already show
 //   such a version as deleted, with no player. Each version is retired in a batch of its own, guarded on it being live
 //   and not its review's newest still, so a share or an approval since the plan never loses its files. Writer's
 //   reviews are never touched (their files aren't under `edit/`).
+// - full: a review's full-quality file (`full.<ext>`, the export itself, named by its version's `meta.fullKey`) once
+//   its Edit project has been Done for a week (Sphe, Dec 16: "keep a review's full-quality file only on the newest
+//   version of a live project"), its `fullKey` set to null in the same batch, so the page shows no Download. The
+//   720p review copy stays, and so the player, the notes and their frames; sharing the export again uploads it again.
+//   Older versions go whole by `versions`, and a new version retires the others as it's published (reviews.ts).
 // - exports: a project's export archives (`edit/exports/<project>/<file>`) but its newest, once that newest is a week
 //   old (the Mac's own rule, `cleanSupersededCloudExports`, kept from every Mac whatever exported it); never one its
-//   body names. A deleted project's archives a month after they were written.
+//   body names. A deleted project's archives 15 days after they were written.
 // - bodies: a project body's bytes no `_storage` row keeps (`edit/projects/uploads/<id>`: a body a commit replaced, a
 //   deleted project's), a day old, and only from Dec 20 (`WAY_BACK_RETIRED`): until the way back to Convex is retired
 //   it needs every body (D1_REWRITE.md). Before then it's always a dry run, switch or not.
@@ -51,13 +56,14 @@
 // key) is settled without being deleted. The relay runs it once a day (index.ts `R2_SWEEP`), on D1 only and never
 // while frozen; `scripts/r2-sweep.ts` runs the same plan, read only, against prod from a terminal.
 
-import { due, identities as namedIn } from "./db/ports/footage-plan";
+import { stringify } from "./db/cjson";
+import { identities as namedIn, lastActive } from "./db/ports/footage-plan";
 
-/** Each class's switch: off, it's a dry run (the plan logged, nothing queued). On Dec 6 after the dry run against prod (footage 36.7 GB, effects 8.0, reviews 7.0, exports 1.7; Sphe: "do what you think is best"): all but bodies, which waits for Dec 20 whatever its switch. Versions on by Sphe's decision that day. */
-export const SWEEP_ON: Record<SweepClass, boolean> = { footage: true, cleaned: true, effects: true, reviews: true, versions: true, exports: true, bodies: false };
+/** Each class's switch: off, it's a dry run (the plan logged, nothing queued). On Dec 6 after the dry run against prod (footage 36.7 GB, effects 8.0, reviews 7.0, exports 1.7; Sphe: "do what you think is best"): all but bodies, which waits for Dec 20 whatever its switch. Versions on by Sphe's decision that day; full on Dec 16. */
+export const SWEEP_ON: Record<SweepClass, boolean> = { footage: true, cleaned: true, effects: true, reviews: true, versions: true, full: true, exports: true, bodies: false };
 
-export type SweepClass = "footage" | "cleaned" | "effects" | "reviews" | "versions" | "exports" | "bodies";
-export const CLASSES: readonly SweepClass[] = ["footage", "cleaned", "effects", "reviews", "versions", "exports", "bodies"];
+export type SweepClass = "footage" | "cleaned" | "effects" | "reviews" | "versions" | "full" | "exports" | "bodies";
+export const CLASSES: readonly SweepClass[] = ["footage", "cleaned", "effects", "reviews", "versions", "full", "exports", "bodies"];
 
 /** The day the way back to Convex is retired (D1_REWRITE.md): replaced bodies stay on R2 until then. */
 export const WAY_BACK_RETIRED = Date.UTC(2026, 11, 20);
@@ -65,9 +71,11 @@ export const WAY_BACK_RETIRED = Date.UTC(2026, 11, 20);
 const DAY = 86_400_000;
 
 /** How old an object is before its class may take it. */
-export const GRACE: Record<SweepClass, number> = { footage: 30 * DAY, cleaned: 7 * DAY, effects: 7 * DAY, reviews: 7 * DAY, versions: 7 * DAY, exports: 7 * DAY, bodies: DAY };
+export const GRACE: Record<SweepClass, number> = { footage: 15 * DAY, cleaned: 7 * DAY, effects: 7 * DAY, reviews: 7 * DAY, versions: 7 * DAY, full: 7 * DAY, exports: 7 * DAY, bodies: DAY };
 /** A deleted project's export archives, from when they were written. */
-export const DELETED_EXPORTS_MS = 30 * DAY;
+export const DELETED_EXPORTS_MS = 15 * DAY;
+/** How long a project is Done (and untouched, nobody holding it) before its reviews keep only the newest version's 720p copy. */
+export const REVIEWS_DONE_DAYS = 7;
 /** The cleanup consumer never deletes a sweep's target written this lately (it was uploaded again after the plan). */
 export const FRESH_MS = 7 * DAY;
 /** The cleanup queue's kind for a class's targets. */
@@ -149,6 +157,9 @@ export interface LiveVersion {
   app: string | null;
   sourceId: string | null;
   keys: string[];
+  /** Its `meta.fullKey` (the full-quality file), and its meta as stored, which the `full` class rewrites with it null. */
+  fullKey?: string | null;
+  meta?: string | null;
 }
 
 /** What the footage sweep reads of a project to tell it's done (footage-plan.ts `due`). */
@@ -159,9 +170,9 @@ export interface Activity {
   lockedUntil: number | null;
 }
 
-/** Whether a project has been Done and untouched for 30 days, nobody holding it: the footage sweep's `due`, cleared or archived alike. */
-export const doneFor30Days = (projectId: string, activity: Activity, now: number): boolean =>
-  due({ projectId, name: "", rev: 0, ...activity, archived: false, cleared: false, footage: null }, now);
+/** Whether a project has been Done and untouched (no commit, open or Done) for `days`, nobody holding it, cleared or archived alike. */
+export const doneFor = (days: number, activity: Activity, now: number): boolean =>
+  activity.doneAt !== null && !(activity.lockedUntil !== null && activity.lockedUntil > now) && now - lastActive(activity) >= days * DAY;
 
 export interface SweepInput {
   now: number;
@@ -174,7 +185,7 @@ export interface SweepInput {
   registry: RegistryRow[];
   /** Every live review version. */
   versions: LiveVersion[];
-  /** Projects Done and untouched for 30 days (`doneFor30Days`): their reviews keep only their newest version. */
+  /** Projects Done and untouched for REVIEWS_DONE_DAYS (`doneFor`): their reviews keep only their newest version's 720p copy. */
   settled: Set<string>;
   /** Every key a `_storage` row keeps (a project body in use, an upload a commit may still attach). */
   stored: Set<string>;
@@ -206,6 +217,8 @@ export interface SweepPlan {
   registry: { key: string; field: "originalReady" | "proxyReady" }[];
   /** Review versions retired with the `versions` class: each with its planned targets. */
   retire: { id: string; reviewId: string; n: number; keys: string[] }[];
+  /** Live versions whose full-quality file the `full` class takes: their meta as it was (the guard) and with `fullKey` null. */
+  unfull: { id: string; reviewId: string; key: string; meta: string; next: string }[];
   classes: Record<SweepClass, ClassReport>;
   /** Why nothing of a class was planned, when that's the case (a body unread: footage can't be known unused). */
   held: string[];
@@ -255,8 +268,12 @@ export function plan(input: SweepInput): SweepPlan {
   const goneKeys = new Map<string, string[]>();
   const goneFolders = new Map<string, string[]>();
   const retire = new Map<string, SweepPlan["retire"][number]>();
+  // A done project's live versions that stay (its newest) let their full-quality file go.
+  const fullOf = new Map<string, LiveVersion>();
   for (const version of input.versions) {
     const gone = retiring(version);
+    const full = version.fullKey;
+    if (!gone && version.app === "edit" && version.sourceId !== null && input.settled.has(version.sourceId) && typeof full === "string" && REVIEW_FOLDER.test(full) && typeof version.meta === "string") fullOf.set(full, version);
     if (gone) retire.set(version.id, { id: version.id, reviewId: version.reviewId, n: version.n, keys: [] });
     for (const key of version.keys) {
       const folder = REVIEW_FOLDER.exec(key)?.[1];
@@ -272,6 +289,7 @@ export function plan(input: SweepInput): SweepPlan {
   // Each effect's renders and each project's archives, newest first: the newest unnamed render (the undo) and the newest archive stay.
   const effects = new Map<string, Obj[]>();
   const archives = new Map<string, Obj[]>();
+  const unfull: SweepPlan["unfull"] = [];
   const registry: SweepPlan["registry"] = [];
   const take = (one: SweepClass, object: Obj) => targets.push({ class: one, key: object.key, size: object.size, at: object.at });
   for (const object of input.objects) {
@@ -313,6 +331,16 @@ export function plan(input: SweepInput): SweepPlan {
         continue;
       }
       const folder = REVIEW_FOLDER.exec(key)?.[1];
+      const fullFor = fullOf.get(key);
+      if (fullFor !== undefined) {
+        // Named by no other staying version (a replace in place keeps one folder): only then is it this one's alone.
+        const elsewhere = input.versions.some((other) => other.id !== fullFor.id && !retiring(other) && other.keys.includes(key));
+        if (!elsewhere && age >= GRACE.full) {
+          take("full", object);
+          unfull.push({ id: fullFor.id, reviewId: fullFor.reviewId, key, meta: fullFor.meta!, next: withoutFull(fullFor.meta!) });
+        }
+        continue;
+      }
       if (keptKeys.has(key)) continue;
       const of = goneKeys.get(key) ?? (folder === undefined || keptFolders.has(folder) ? undefined : goneFolders.get(folder));
       if (of !== undefined) {
@@ -344,7 +372,13 @@ export function plan(input: SweepInput): SweepPlan {
     for (const file of files.slice(1)) take("exports", file);
   }
   const classes = Object.fromEntries(CLASSES.map((one) => [one, report(one, targets.filter((target) => target.class === one), now)])) as Record<SweepClass, ClassReport>;
-  return { at: now, targets, registry, retire: [...retire.values()], classes, held };
+  return { at: now, targets, registry, retire: [...retire.values()], unfull, classes, held };
+}
+
+/** A version's meta (Convex-JSON text) with its `fullKey` null, as Edit's `setMeta` would leave it. */
+function withoutFull(meta: string): string {
+  const value = safeJson(meta);
+  return stringify(value !== null && typeof value === "object" && !Array.isArray(value) ? { ...(value as Record<string, unknown>), fullKey: null } : value);
 }
 
 function report(one: SweepClass, planned: Planned[], now: number): ClassReport {
@@ -374,6 +408,7 @@ export function planLines(swept: SweepPlan): string[] {
       return `${one}: ${it.objects.toLocaleString("en-US")} objects, ${(it.bytes / 1e9).toFixed(1)} GB ($${it.perMonth.toFixed(2)}/mo)${it.objects > 0 ? `, ${it.newestDays}–${it.oldestDays} days old` : ""} (${it.deletes ? "queued for deleting" : "dry run"})`;
     }),
     ...(swept.retire.length > 0 ? [`versions: ${swept.retire.length} review versions retired with them (${swept.classes.versions.deletes ? "queued" : "dry run"})`] : []),
+    ...(swept.unfull.length > 0 ? [`full: ${swept.unfull.length} review versions lose their Download (${swept.classes.full.deletes ? "queued" : "dry run"})`] : []),
     ...swept.held,
   ];
 }
@@ -449,21 +484,27 @@ export async function gather(source: SweepSource, now: number): Promise<SweepInp
   });
   if (unreadShared > 0) projects.set(`(${unreadShared} Writer shared files unread)`, null);
   const num = (value: unknown) => (typeof value === "number" ? value : null);
-  const settled = new Set(projectRows.filter((row) => doneFor30Days(String(row.projectId), { updatedAt: Number(row.updatedAt), openedAt: num(row.openedAt), doneAt: num(row.doneAt), lockedUntil: num(row.lockedUntil) }, now)).map((row) => String(row.projectId)));
+  const settled = new Set(projectRows.filter((row) => doneFor(REVIEWS_DONE_DAYS, { updatedAt: Number(row.updatedAt), openedAt: num(row.openedAt), doneAt: num(row.doneAt), lockedUntil: num(row.lockedUntil) }, now)).map((row) => String(row.projectId)));
   return {
     now,
     objects,
     projects,
     others,
     registry: media.map((row) => ({ source: String(row.source), originalKey: String(row.originalKey), proxyKey: typeof row.proxyKey === "string" ? row.proxyKey : null, updatedAt: Number(row.updatedAt) })),
-    versions: versions.map((version) => ({
+    versions: versions.map((version) => {
+      const meta = typeof version.meta === "string" ? safeJson(version.meta) : version.meta;
+      const fullKey = meta !== null && typeof meta === "object" ? (meta as { fullKey?: unknown }).fullKey : null;
+      return {
       id: String(version._id),
       reviewId: String(version.reviewId),
       n: Number(version.n),
       app: typeof version.app === "string" ? version.app : null,
       sourceId: typeof version.sourceId === "string" ? version.sourceId : null,
-      keys: [version.key, version.posterKey, ...metaKeyValues(typeof version.meta === "string" ? safeJson(version.meta) : version.meta)].filter((key): key is string => typeof key === "string"),
-    })),
+      keys: [version.key, version.posterKey, ...metaKeyValues(meta)].filter((key): key is string => typeof key === "string"),
+      fullKey: typeof fullKey === "string" ? fullKey : null,
+      meta: typeof version.meta === "string" ? version.meta : null,
+      };
+    }),
     settled,
     stored: new Set(storage.map((row) => String(row.key))),
   };

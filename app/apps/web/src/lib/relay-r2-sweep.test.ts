@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { deletes, doneFor30Days, plan, projectRefs, SWEEP_ON, WAY_BACK_RETIRED, type LiveVersion, type Obj, type ProjectRefs, type SweepInput } from "../../../relay/src/r2_sweep";
+import { deletes, doneFor, plan, projectRefs, SWEEP_ON, WAY_BACK_RETIRED, type LiveVersion, type Obj, type ProjectRefs, type SweepInput } from "../../../relay/src/r2_sweep";
 
 const NOW = Date.UTC(2026, 11, 6);
 const DAY = 86_400_000;
@@ -97,7 +97,7 @@ describe("the R2 sweep's plan", () => {
     expect(swept.retire).toEqual([]);
   });
 
-  it("a project done 30 days keeps its review's newest version; the older ones retire with their folders' files, but never what a staying version names", () => {
+  it("a project done a week keeps its review's newest version; the older ones retire with their folders' files, but never what a staying version names", () => {
     const versions = [
       version("p1", 1, ["edit/reviews/p1/v1/video.mp4", "edit/reviews/p1/v1/poster.jpg", "edit/reviews/p1/shared/transcript.json"]),
       version("p1", 2, ["edit/reviews/p1/v2/video.mp4", "edit/reviews/p1/v2/poster.jpg"]),
@@ -138,15 +138,36 @@ describe("the R2 sweep's plan", () => {
     expect(swept.retire).toEqual([]);
   });
 
-  it("done for 30 days is the footage sweep's rule: Done, then no commit, open or Done for 30 days, and nobody holding it", () => {
+  it("done for a week: Done, then no commit, open or Done for 7 days, and nobody holding it", () => {
     const at = (days: number) => NOW - days * DAY;
-    expect(doneFor30Days("p1", { updatedAt: at(40), openedAt: at(35), doneAt: at(31), lockedUntil: null }, NOW)).toBe(true);
-    expect(doneFor30Days("p1", { updatedAt: at(40), openedAt: at(10), doneAt: at(31), lockedUntil: null }, NOW)).toBe(false);
-    expect(doneFor30Days("p1", { updatedAt: at(40), openedAt: null, doneAt: null, lockedUntil: null }, NOW)).toBe(false);
-    expect(doneFor30Days("p1", { updatedAt: at(40), openedAt: null, doneAt: at(31), lockedUntil: NOW + 60_000 }, NOW)).toBe(false);
+    expect(doneFor(7, { updatedAt: at(40), openedAt: at(9), doneAt: at(8), lockedUntil: null }, NOW)).toBe(true);
+    expect(doneFor(7, { updatedAt: at(40), openedAt: at(3), doneAt: at(8), lockedUntil: null }, NOW)).toBe(false);
+    expect(doneFor(7, { updatedAt: at(40), openedAt: null, doneAt: null, lockedUntil: null }, NOW)).toBe(false);
+    expect(doneFor(7, { updatedAt: at(40), openedAt: null, doneAt: at(8), lockedUntil: NOW + 60_000 }, NOW)).toBe(false);
   });
 
-  it("keeps a project's newest export archive; the rest go once it's a week old; a deleted project's after a month", () => {
+  it("a done project's staying version lets its full-quality file go and its fullKey become null; a live project's, a young file and one another version names stay", () => {
+    const meta = (fullKey: string) => JSON.stringify({ fullKey, fullUpload: null, export: { width: 1920.0 } });
+    const versions: LiveVersion[] = [
+      { ...version("p1", 2, ["edit/reviews/p1/v2/video.mp4", "edit/reviews/p1/v2/full.mov"]), fullKey: "edit/reviews/p1/v2/full.mov", meta: meta("edit/reviews/p1/v2/full.mov") },
+      { ...version("p2", 1, ["edit/reviews/p2/v1/video.mp4", "edit/reviews/p2/v1/full.mp4"]), fullKey: "edit/reviews/p2/v1/full.mp4", meta: meta("edit/reviews/p2/v1/full.mp4") },
+      { ...version("p3", 1, ["edit/reviews/p3/v1/video.mp4", "edit/reviews/p3/v1/full.mp4"]), fullKey: "edit/reviews/p3/v1/full.mp4", meta: meta("edit/reviews/p3/v1/full.mp4") },
+      { ...version("p4", 1, ["edit/reviews/p4/v1/full.mp4"]), fullKey: "edit/reviews/p4/v1/full.mp4", meta: meta("edit/reviews/p4/v1/full.mp4") },
+      { ...version("p5", 1, ["edit/reviews/p4/v1/full.mp4"]), id: "p5-other" },
+    ];
+    const swept = plan(input([
+      old("edit/reviews/p1/v2/video.mp4", 20),
+      old("edit/reviews/p1/v2/full.mov", 20, 4000),
+      old("edit/reviews/p2/v1/full.mp4", 20),
+      old("edit/reviews/p3/v1/full.mp4", 3),
+      old("edit/reviews/p4/v1/full.mp4", 20),
+    ], { versions, settled: new Set(["p1", "p3", "p4"]) }));
+    expect(taken(swept)).toEqual(["full edit/reviews/p1/v2/full.mov"]);
+    expect(swept.unfull).toEqual([{ id: "p1-v2", reviewId: "r-p1", key: "edit/reviews/p1/v2/full.mov", meta: meta("edit/reviews/p1/v2/full.mov"), next: '{"fullKey":null,"fullUpload":null,"export":{"width":1920.0}}' }]);
+    expect(swept.classes.full).toMatchObject({ objects: 1, bytes: 4000, deletes: true });
+  });
+
+  it("keeps a project's newest export archive; the rest go once it's a week old; a deleted project's after 15 days", () => {
     const projects = new Map<string, ProjectRefs | null>([["p1", projectRefs("{}")], ["p3", projectRefs("{}")], ["p4", projectRefs(JSON.stringify({ drive: { key: "edit/exports/p4/named.mp4" } }))]]);
     const swept = plan(input([
       old("edit/exports/p1/v1.mp4", 30),
@@ -160,7 +181,7 @@ describe("the R2 sweep's plan", () => {
       old("edit/exports/p1/fonts/a/a.ttf", 30),
       old("edit/exports/playback/p1/x.mp4", 30),
     ], { projects }));
-    expect(taken(swept)).toEqual(["exports edit/exports/p1/v1.mp4", "exports edit/exports/p2/v1.mp4"]);
+    expect(taken(swept)).toEqual(["exports edit/exports/p1/v1.mp4", "exports edit/exports/p2/v1.mp4", "exports edit/exports/p2/v2.mp4"]);
   });
 
   it("plans replaced bodies, but never deletes one before the way back is retired on Dec 20", () => {

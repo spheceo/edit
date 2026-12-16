@@ -106,9 +106,9 @@ export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv,
 }
 
 /**
- * The daily slots (wrangler.toml `crons`, both relays), each an invocation of its own, so each job has a Worker's
- * 1,000 subrequests to itself: the footage sweep (an R2 read a project body and a live script's edit-shared.json:
- * 322 on Dec 6), and the rest. Not exported: workerd takes every export of the entry as a handler, and `wrangler dev`
+ * The daily slots (wrangler.toml `crons`, both relays), each an invocation of its own, so each job has a run's
+ * subrequests and 15 minutes to itself: the footage sweep (an R2 read a project body and a live script's
+ * edit-shared.json: 322 on Dec 6), and the rest. Not exported: workerd takes every export of the entry as a handler, and `wrangler dev`
  * refused a string.
  */
 const FOOTAGE_SWEEP = "15 3 * * *";
@@ -126,56 +126,39 @@ export default {
    * no commit kept (`sweepUploads`, on D1 only) and the report of footage nobody has read in 14 days (footage_use.ts:
    * a report only).
    */
-  async scheduled(event: { cron?: string }, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): Promise<void> {
+  async scheduled(event: { cron?: string }, env: Env): Promise<void> {
+    // Each job is awaited here, never handed to `waitUntil`: work a handler leaves behind is cut 30 s after it returns,
+    // and the R2 sweep (a listing of `edit/` and every body, ~40 s) was cut there every night from Dec 6 to Dec 16,
+    // after its third batch of queued deletes and before any review version was retired. Awaited, a cron run has 15 min.
+    const report = async (name: string, job: Promise<unknown>, done: (value: never) => string | null) => {
+      const started = Date.now();
+      try {
+        const line = done((await job) as never);
+        if (line !== null) console.log(`${name}: ${line} (${Math.round((Date.now() - started) / 1000)} s)`);
+      } catch (error) {
+        console.error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
     if (event.cron === FOOTAGE_SWEEP) {
-      ctx.waitUntil(
-        sweepFootage(env).then(
-          (done) => console.log(`footage sweep: ${JSON.stringify(done)}`),
-          (error: unknown) => console.error(`footage sweep: ${error instanceof Error ? error.message : String(error)}`),
-        ),
-      );
+      await report("footage sweep", sweepFootage(env), (done) => JSON.stringify(done));
       return;
     }
     if (event.cron === R2_SWEEP) {
-      ctx.waitUntil(
-        sweepStorage(env).then(
-          (done) => {
-            if (done === null) console.log("r2 sweep: not on D1 (or no R2 here): nothing planned");
-          },
-          (error: unknown) => console.error(`r2 sweep: ${error instanceof Error ? error.message : String(error)}`),
-        ),
-      );
+      await report("r2 sweep", sweepStorage(env), (done: Awaited<ReturnType<typeof sweepStorage>>) => (done === null ? "not on D1 (or no R2 here): nothing planned" : "done"));
       return;
     }
     if (event.cron === DAILY) {
       // Convex's daily "edit orphaned uploads", the relay's once the backend is D1 (nothing while it's Convex).
-      ctx.waitUntil(
-        sweepUploads(env).then(
-          (done) => {
-            if (done !== null) console.log(`upload sweep: ${done.removed} removed`);
-          },
-          (error: unknown) => console.error(`upload sweep: ${error instanceof Error ? error.message : String(error)}`),
-        ),
-      );
       const r2 = r2Config(env);
-      if (r2 !== null) {
-        ctx.waitUntil(
-          makeIdleReport(env, r2Lister(r2)).then(
-            (report) => console.log(`footage unread ${report.idleDays} days: ${report.count} of ${report.objects} objects, ${(report.bytes / 1e9).toFixed(1)} GB (a report: nothing deleted)`),
-            (error: unknown) => console.error(`footage unread report: ${error instanceof Error ? error.message : String(error)}`),
-          ),
-        );
-      }
+      await Promise.all([
+        report("upload sweep", sweepUploads(env), (done: Awaited<ReturnType<typeof sweepUploads>>) => (done === null ? null : `${done.removed} removed`)),
+        r2 === null
+          ? Promise.resolve()
+          : report("footage unread report", makeIdleReport(env, r2Lister(r2)), (report: Awaited<ReturnType<typeof makeIdleReport>>) => `${report.idleDays} days: ${report.count} of ${report.objects} objects, ${(report.bytes / 1e9).toFixed(1)} GB (a report: nothing deleted)`),
+      ]);
       return;
     }
-    ctx.waitUntil(
-      emptyCleanups(env).then(
-        (done) => {
-          if (done.deleted + done.failed > 0) console.log(`cleanups: ${done.deleted} deleted, ${done.failed} failed`);
-        },
-        (error: unknown) => console.error(`cleanups: ${error instanceof Error ? error.message : String(error)}`),
-      ),
-    );
+    await report("cleanups", emptyCleanups(env), (done: Awaited<ReturnType<typeof emptyCleanups>>) => (done.deleted + done.failed > 0 ? `${done.deleted} deleted, ${done.failed} failed` : null));
   },
 
   async fetch(request: Request, env: Env, ctx?: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {

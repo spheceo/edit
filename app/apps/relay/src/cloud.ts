@@ -706,7 +706,7 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
   );
   for (const line of planLines(swept)) console.log(`r2 sweep: ${line}`);
   // A retired review version's files are queued with its row (below), never apart from it.
-  const queued = swept.targets.filter((target) => target.class !== "versions" && deletes(target.class, now));
+  const queued = swept.targets.filter((target) => target.class !== "versions" && target.class !== "full" && deletes(target.class, now));
   const ctx = relayPortCtx(db);
   for (let at = 0; at < queued.length; at += SWEEP_BATCH) {
     const some = queued.slice(at, at + SWEEP_BATCH);
@@ -718,8 +718,8 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
     ]);
   }
   if (queued.length > 0) console.log(`r2 sweep: ${queued.length} objects queued for deleting`);
+  const changed = new Set<string>();
   if (deletes("versions", now)) {
-    const changed = new Set<string>();
     for (const version of swept.retire) {
       // As an approval retires the others (review-store.ts `retireOthers`): marked deleted, its meta gone, its files
       // queued, in one batch, and only while it's live and not its review's newest (a share or an approval since the
@@ -735,12 +735,28 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
         console.error(`r2 sweep: review version ${version.id} (v${version.n}) not retired: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    if (changed.size > 0) {
-      console.log(`r2 sweep: older review versions retired on ${changed.size} reviews`);
-      // Their open pages read them again (feedback.ts), and every Edit its reviews (the team's feed, changes.ts).
-      const tokens = await db.prepare('SELECT "token" FROM "reviews" WHERE "_id" IN (SELECT "value" FROM json_each(?))').bind(JSON.stringify([...changed])).all<{ token: string }>();
-      await tellChanged(env, new Set([...tokens.results.map((row) => `review:${row.token}`), "changed:reviews"]));
+  }
+  if (deletes("full", now)) {
+    for (const version of swept.unfull) {
+      // Its meta rewritten with `fullKey` null and its full-quality file queued, in one batch, only while the version is
+      // live and its meta is still what the plan read (a share or a late full upload since refuses it: the next run plans again).
+      try {
+        await db.batch([
+          guard(db, 'EXISTS (SELECT 1 FROM "reviewVersions" WHERE "_id" = ? AND "deletedAt" IS NULL AND "meta" = ?)', version.id, version.meta),
+          db.prepare('UPDATE "reviewVersions" SET "meta" = ? WHERE "_id" = ?').bind(version.next, version.id),
+          await queueCleanup(ctx, kindOf("full"), version.key),
+        ]);
+        changed.add(version.reviewId);
+      } catch (error) {
+        console.error(`r2 sweep: review version ${version.id}'s full-quality file not let go: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
+  }
+  if (changed.size > 0) {
+    console.log(`r2 sweep: review versions retired or let go of their full-quality file on ${changed.size} reviews`);
+    // Their open pages read them again (feedback.ts), and every Edit its reviews (the team's feed, changes.ts).
+    const tokens = await db.prepare('SELECT "token" FROM "reviews" WHERE "_id" IN (SELECT "value" FROM json_each(?))').bind(JSON.stringify([...changed])).all<{ token: string }>();
+    await tellChanged(env, new Set([...tokens.results.map((row) => `review:${row.token}`), "changed:reviews"]));
   }
   return swept;
 }

@@ -180,6 +180,8 @@ async fn wait(
                     }
                 }
                 () = send.closed() => return,
+                // The server is stopping: the command hears it's gone and looks again.
+                () = app.platform.closing() => return,
             }
         }
     });

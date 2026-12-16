@@ -8,7 +8,9 @@
 //!   minutes, then hourly (cache_cleanup.rs);
 //! - the machine kept awake while something runs or host mode is on (awake.rs);
 //! - host mode's login service (host.ts `service`, `hostOn`);
-//! - a stop asked for (`POST /api/host/stop`), which `run` waits on.
+//! - a stop asked for (`POST /api/host/stop`), which `run` waits on;
+//! - the server stopping (`close`): what's held open only to wait (the window's long poll, the page's socket, an
+//!   `edit` command's stream) ends at once, so the stop waits only on real requests (lib.rs `Server::stop`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +46,7 @@ pub struct Platform {
     /// When the window was last used (ms; 0: not since the server started).
     used_at: Arc<AtomicU64>,
     stop: tokio::sync::watch::Sender<bool>,
+    closing: tokio::sync::watch::Sender<bool>,
     loops: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -63,6 +66,7 @@ impl Platform {
             background: Background::default(),
             used_at: Arc::new(AtomicU64::new(0)),
             stop: tokio::sync::watch::channel(false).0,
+            closing: tokio::sync::watch::channel(false).0,
             loops: Mutex::new(Vec::new()),
         }
     }
@@ -86,6 +90,17 @@ impl Platform {
     pub async fn stop_asked(&self) {
         let mut asked = self.stop.subscribe();
         let _ = asked.wait_for(|asked| *asked).await;
+    }
+
+    /// The server is stopping: what waits on `closing` ends now.
+    pub fn close(&self) {
+        self.closing.send_replace(true);
+    }
+
+    /// Resolves once the server is stopping.
+    pub async fn closing(&self) {
+        let mut closing = self.closing.subscribe();
+        let _ = closing.wait_for(|closing| *closing).await;
     }
 
     /// Starts the machine's loops for `app`'s server.

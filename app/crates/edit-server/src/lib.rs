@@ -173,7 +173,9 @@ use tokio::task::JoinHandle;
 
 pub use config::Config;
 
-/// How long a stop waits for requests in flight before it lets go of them.
+/// How long a stop waits for requests in flight before it lets go of them (those held open only to wait end at once:
+/// `Platform::close`). A process left seconds after Quit is still Edit to macOS, which hands it an open meant for a
+/// new one (the M4, Dec 16: Edit reopened within 3 s of Quit stayed closed).
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// Everything a request can reach.
@@ -330,6 +332,7 @@ pub struct Server {
 impl Server {
     /// Stops taking requests, lets those in flight finish (a few seconds at most), and stops the work it started.
     pub async fn stop(mut self) {
+        self.app.platform.close();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }

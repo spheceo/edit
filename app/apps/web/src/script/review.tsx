@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { askConfirm } from "./confirm";
-import { approveReview, cancelScriptShare, compressReview, deleteReviewLink, getScript, restoreScript, message, onReviews, reviewNotes, scriptAudit, shareScript } from "./api";
+import { approveReview, cancelScriptShare, compressReview, deleteReviewLink, getScript, leaveArchive, restoreScript, message, onReviews, reviewNotes, scriptAudit, shareScript } from "./api";
 import { makeDoc } from "./docs-dialog";
 import type { BuildStatus, DocFile, ReviewApproval, ReviewBlock, ReviewNote, Script, ShareFailed, ShareStep, Sharing } from "./types";
 import { useGrants } from "./can";
 import { Dialog, Icon } from "./ui";
-import { formatBytes } from "../lib/time";
-import { THIS_MACHINE } from "../lib/platform";
 import { ShareRunning, ShareSteps } from "./share-progress";
 import { runningTitle, stoppedWords } from "./share-steps";
 
@@ -548,29 +546,29 @@ export function ReviewDialog({
 
 
 /**
- * An archived script, read-only: its footage was deleted to free space (from
- * Repack's page), its words and everything small kept. Restore brings the
- * footage back from its links; what came from this Mac's disk can't come back.
+ * An archived script's footage comes back by itself as it's opened (archive.rs), with nothing to press. This says
+ * something only when it can't: why, with Try again, or Go on without it (the script editable again, its preview as
+ * it is).
  */
 export function ArchivedBanner({ script, working, onJob, onProblem }: { script: Script; working: boolean; onJob: (job: BuildStatus) => void; onProblem: (text: string) => void }) {
   const archive = script.archive;
-  if (!archive) return null;
-  const restore = async () => {
+  if (!archive?.failure || working || archive.restoring) return null;
+  const run = async (leave: boolean) => {
     try {
-      onJob(await restoreScript(script.id));
+      if (leave) await leaveArchive(script.id);
+      else onJob(await restoreScript(script.id));
     } catch (cause) {
       onProblem(message(cause));
     }
   };
   return (
     <div className="notice archived-notice">
-      <span>
-        <b>Footage archived</b> by {archive.by || "Repack"}, {when(archive.at)}
-        {archive.freedBytes > 0 ? `, freeing ${formatBytes(archive.freedBytes)}` : ""}. The script and its words are kept; it reads but can't be edited until the footage is back.
-        {archive.missing.length > 0 && <span className="bad"> Missing after the last restore (from {THIS_MACHINE}'s disk): {archive.missing.join(", ")}.</span>}
-      </span>
-      <button type="button" className="primary sm" disabled={working || archive.restoring} onClick={() => void restore()}>
-        {working || archive.restoring ? "Restoring…" : "Restore footage"}
+      <span>{archive.failure}</span>
+      <button type="button" className="sm" onClick={() => void run(true)}>
+        Go on without it
+      </button>
+      <button type="button" className="primary sm" onClick={() => void run(false)}>
+        Try again
       </button>
     </div>
   );

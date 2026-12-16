@@ -1514,7 +1514,7 @@ async fn drive_recordings(
     ))
 }
 
-fn extension(name: &str) -> String {
+pub(crate) fn extension(name: &str) -> String {
     let ext = name
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_lowercase())

@@ -1808,6 +1808,7 @@ fn changed_here(app: &Arc<App>, data: &Path) -> (Vec<Changed>, usize) {
                 .map(|known| known.files.clone())
                 .unwrap_or_default(),
             &purged,
+            &super::archive::gone(data, &id),
         );
         // Its words go now; footage that changed goes up beside the rounds and is named once it's there.
         footage_first(app, data, &id, &mut files, known.as_ref());
@@ -1938,16 +1939,18 @@ fn held_in_cloud(name: &str, purged: &HashSet<String>, shared: &HashSet<String>)
     (storage::is_footage(name) || pieces(name)) && !shared.contains(name)
 }
 
-/// Copies cloud files this Mac doesn't have into `files`, so the commit still names them.
+/// Copies cloud files this Mac doesn't have into `files`, so the commit still names them: but for one an archive
+/// deleted from the cloud that never came back (`gone`, by its dead key), which the commit drops.
 fn carry_cloud_files(
     dir: &Path,
     files: &mut BTreeMap<String, Kept>,
     cloud: &BTreeMap<String, Kept>,
     purged: &HashSet<String>,
+    gone: &HashMap<String, String>,
 ) {
     let shared = shared_files(dir);
     for (name, kept) in cloud {
-        if files.contains_key(name) || kept.key.is_empty() {
+        if files.contains_key(name) || kept.key.is_empty() || gone.get(name) == Some(&kept.key) {
             continue;
         }
         if inside(dir, name).is_some_and(|path| path.is_file()) {
@@ -2942,7 +2945,13 @@ async fn keep_cloud_files(
         return Ok(());
     }
     let purged: HashSet<String> = purged_names(data, id).into_iter().collect();
-    carry_cloud_files(dir, files, &row_files(&row), &purged);
+    carry_cloud_files(
+        dir,
+        files,
+        &row_files(&row),
+        &purged,
+        &super::archive::gone(data, id),
+    );
     Ok(())
 }
 
@@ -3161,6 +3170,47 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_push_drops_what_an_archive_deleted_but_keeps_a_newer_copy() {
+        let dir = std::env::temp_dir().join(format!("edit-carry-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kept = |key: &str| Kept {
+            key: key.to_owned(),
+            size: 5,
+            mtime: 1,
+        };
+        let cloud: BTreeMap<String, Kept> = [
+            (
+                "proxy.mp4".to_owned(),
+                kept(&format!("{SCRIPT_KEYS}scripts/a/files/u-1/proxy.mp4")),
+            ),
+            (
+                "pieces/00.mp4".to_owned(),
+                kept(&format!("{SCRIPT_KEYS}scripts/a/files/u-1/pieces/00.mp4")),
+            ),
+        ]
+        .into();
+        // The proxy's dead key is gone; the pieces were uploaded again since, at a key of their own.
+        let gone: HashMap<String, String> = [
+            (
+                "proxy.mp4".to_owned(),
+                format!("{SCRIPT_KEYS}scripts/a/files/u-1/proxy.mp4"),
+            ),
+            (
+                "pieces/00.mp4".to_owned(),
+                format!("{SCRIPT_KEYS}scripts/a/files/u-0/pieces/00.mp4"),
+            ),
+        ]
+        .into();
+        let mut files = BTreeMap::new();
+        carry_cloud_files(&dir, &mut files, &cloud, &HashSet::new(), &gone);
+        assert_eq!(files.keys().collect::<Vec<_>>(), vec!["pieces/00.mp4"]);
+        let mut all = BTreeMap::new();
+        carry_cloud_files(&dir, &mut all, &cloud, &HashSet::new(), &HashMap::new());
+        assert_eq!(all.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn seen() -> PullSeen {
         PullSeen {

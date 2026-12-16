@@ -60,6 +60,9 @@ export function d1Backend(db: D1, files?: FileStore): Backend {
     async sweepFootage(scriptShared) {
       return (await orNull(() => call("action", "footage:sweep", { scriptShared }))) ?? undefined;
     },
+    async archiveScripts(known) {
+      return (await orNull(() => call("action", "footage:archiveScripts", { known }, relayPortCtx(db, files), true))) ?? undefined;
+    },
     async registerDriveCopy(media) {
       await call("mutation", "edit:putMedia", { ...media, originalReady: true });
     },

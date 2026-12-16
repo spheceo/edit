@@ -223,8 +223,11 @@ export type Sharing = { startedAt: number; stage?: string; version?: number; ste
  */
 export type ShareFailed = { error: string; at: number; step?: ShareStep["kind"]; why?: "cancelled" | "refused" };
 
-/** A script archived from Repack's page to free space: footage deleted, the script and its words kept. */
-export type Archive = { at: number; by: string; freedBytes: number; restoring: boolean; missing: string[] };
+/**
+ * A script whose footage was deleted to free space (the footage sweep, or Repack's page), the script and its words
+ * kept. It comes back by itself as it's opened; `failure` says why it couldn't.
+ */
+export type Archive = { at: number; by: string; freedBytes: number; restoring: boolean; missing: string[]; failure?: string | null };
 
 export type Summary = {
   /** Its import stopped on a failure Retry can't get past on this build (`Script.stuckOn`): Retry isn't offered until Edit is updated. */

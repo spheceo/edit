@@ -12,6 +12,9 @@ export const SCRIPT_APP = "writer" as const;
 /** Script mode's D1 table, as accounts' schema (db/schema.ts, generated from it) and both repos' migrations name it. */
 export const SCRIPTS_TABLE = "writerScripts" as const;
 
+/** A script's lease in `editLocks` (`<prefix><id>`): Macs on older builds take the same key (the server's locks.rs). */
+export const SCRIPT_LOCK_PREFIX = "writer-";
+
 /** The Drive folder exported scripts go in, and the properties each Doc is found by (google.ts lets only these through). */
 export const DOCS_FOLDER = "Writer scripts";
 export const DOC_SCRIPT_PROPERTY = "writerScript";

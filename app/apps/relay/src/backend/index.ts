@@ -59,6 +59,8 @@ export interface Backend {
   scripts(): Promise<unknown[] | null>;
   /** The daily footage sweep, given what the live scripts keep; its report (undefined: it didn't answer). */
   sweepFootage(scriptShared: { scriptId: string; text: string }[]): Promise<unknown>;
+  /** The daily archive of idle scripts' footage (db/ports/script-archive.ts), beside the sweep, handed what the last run kept of why scripts wait; its report and what to keep for the next (undefined: it didn't answer). */
+  archiveScripts(known: unknown[]): Promise<unknown>;
   /** A Drive file copied to R2 by a cloud job, registered as its original (Edit's media registry). Throws on failure. */
   registerDriveCopy(media: { source: string; name: string; originalKey: string; size: number }): Promise<void>;
   /** Project uploads no commit kept, removed (Convex's daily cron `edit:sweepUploads`, the relay's on D1); null: the store does it itself. */

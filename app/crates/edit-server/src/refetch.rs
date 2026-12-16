@@ -64,8 +64,8 @@ const HEAL_AGAIN_MS: u64 = 24 * 3_600_000;
 const STOPPED_MS: u64 = 30 * 24 * 3_600_000;
 
 /// How far a copy's length may be from the one it stands for: a quarter second, or half a percent of a long one.
-const LENGTH_SLACK: f64 = 0.25;
-const LENGTH_SHARE: f64 = 0.005;
+pub(crate) const LENGTH_SLACK: f64 = 0.25;
+pub(crate) const LENGTH_SHARE: f64 = 0.005;
 /// How far its picture's shape may be.
 const SHAPE_SHARE: f64 = 0.02;
 

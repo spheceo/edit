@@ -59,7 +59,10 @@ function nightlies(): { tags: string[] } | { why: string } {
       .sort(byNumber)
       .slice(0, BACK);
     const missing = remote.filter((one) => !tags.includes(one));
-    for (const tag of missing) git(["fetch", "--quiet", "--depth=1", "--no-tags", "origin", `refs/tags/${tag}:refs/tags/${tag}`]);
+    // Only a shallow checkout (CI's) fetches them shallow: in a full one, `--depth=1` marks each tag's commit as a
+    // root (.git/shallow), and its history reads as gone (Dec 16: nightly-140's commit looked parentless on main).
+    const shallow = git(["rev-parse", "--is-shallow-repository"]).trim() === "true";
+    for (const tag of missing) git(["fetch", "--quiet", ...(shallow ? ["--depth=1"] : []), "--no-tags", "origin", `refs/tags/${tag}:refs/tags/${tag}`]);
     tags = here().slice(0, BACK);
     if (tags.length === 0) return { why: "no nightly tags here or on origin" };
     return { tags };

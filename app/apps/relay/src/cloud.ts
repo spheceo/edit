@@ -48,6 +48,7 @@ import type { FeedbackEnv } from "./feedback";
 import { relayPortCtx } from "./backend/d1";
 import { stringify } from "./db/cjson";
 import { queueCleanup } from "./db/ports/cleanup";
+import { SCRIPT_CLEANUP_KIND, scriptFootageTarget } from "./db/ports/script-archive-plan";
 import { guard } from "./db/ports/rows";
 import { deletes, FRESH_MS, gather, isSweepKind, kindOf, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
 import { tellChanged } from "./changes";
@@ -447,6 +448,9 @@ export const fileStore = (r2: R2): FileStore => ({
     await Promise.all(keys.map((key) => r2Fetch(r2, "DELETE", key, {}, { allow404: true })));
   },
   url: (key) => objectUrl(r2, "GET", key, {}, HOUR),
+  async exists(key) {
+    return (await r2Fetch(r2, "HEAD", key, {}, { allow404: true })).status !== 404;
+  },
 });
 
 /**
@@ -681,6 +685,26 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
     }
     if (due.length < 50) break;
   }
+  // An archived script's footage (db/ports/script-archive.ts): only what the archive queued, each a footage file under
+  // a script's own `SCRIPT_KEYS` `scripts/<id>/files/`, never a folder, a body or a small file.
+  for (let page = 0; page < 4 && deleted < RUN_DELETES; page++) {
+    const due = await backend.cleanupsDue(50, `${SCRIPT_KEYS}scripts/`);
+    if (due === null || due.length === 0) break;
+    for (const row of due) {
+      if (deleted >= RUN_DELETES) break;
+      let error: string | null = null;
+      try {
+        if (row.kind !== SCRIPT_CLEANUP_KIND || !scriptFootageTarget(row.target)) throw new Error("not an archived script's footage");
+        await r2Fetch(r2, "DELETE", row.target, {}, { allow404: true });
+        deleted += 1;
+      } catch (thrown) {
+        error = thrown instanceof Error ? thrown.message : String(thrown);
+        failed += 1;
+      }
+      await backend.settleCleanup(row.id, error);
+    }
+    if (due.length < 50) break;
+  }
   return { deleted, failed };
 }
 
@@ -817,6 +841,35 @@ export async function sweepFootage(env: CloudEnv): Promise<unknown> {
   const answer = await backend.sweepFootage(scriptShared);
   if (answer === undefined) throw new Error("mamagi's footage:sweep didn't answer");
   return answer;
+}
+
+/** Where the script archive keeps, between runs, why each script it read waits (db/ports/script-archive.ts `known`). */
+const ARCHIVE_KNOWN = `${SCRIPT_KEYS}archive/known.json`;
+
+/**
+ * Idle scripts' footage archived, once a day beside the footage sweep (db/ports/script-archive.ts): its report, or
+ * null when there's no D1 or R2 here. What it learned of the scripts that wait is kept on R2 for the next run.
+ */
+export async function archiveScripts(env: CloudEnv): Promise<unknown> {
+  const r2 = r2Config(env);
+  const backend = r2 === null ? null : await backendNow(env, fileStore(r2));
+  if (!r2 || backend === null) return null;
+  let known: unknown = [];
+  try {
+    const kept = await r2Fetch(r2, "GET", ARCHIVE_KNOWN, {}, { allow404: true });
+    if (kept.status !== 404) known = JSON.parse(await kept.text()) as unknown;
+  } catch {
+    known = [];
+  }
+  const fits = (one: unknown) => {
+    const entry = one as Record<string, unknown> | null;
+    return typeof entry === "object" && entry !== null && typeof entry.scriptId === "string" && typeof entry.changedAt === "number" && typeof entry.why === "string" && Object.keys(entry).length === 3;
+  };
+  const answer = await backend.archiveScripts(Array.isArray(known) ? known.filter(fits) : []);
+  if (answer === undefined) throw new Error("footage:archiveScripts didn't answer");
+  const { known: next, ...report } = (answer ?? {}) as Record<string, unknown>;
+  if (Array.isArray(next)) await r2Fetch(r2, "PUT", ARCHIVE_KNOWN, {}, { body: JSON.stringify(next), headers: { "content-type": "application/json" } });
+  return report;
 }
 
 /**

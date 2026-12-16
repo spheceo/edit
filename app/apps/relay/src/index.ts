@@ -2,7 +2,7 @@ import { allow, budgetKey, burstKey, caller, KeysUnread, mayVoice, uncheckable, 
 import { exportDoc, listDocs } from "./docs";
 import { trelloCard, trelloCards, trelloMove } from "./trello";
 import { manifest } from "./manifest";
-import { cloud, emptyCleanups, portCtx, sweepFootage, sweepStorage, sweepUploads, type CloudEnv } from "./cloud";
+import { archiveScripts, cloud, emptyCleanups, portCtx, sweepFootage, sweepStorage, sweepUploads, type CloudEnv } from "./cloud";
 import { r2Config } from "./r2";
 import { media, type EdgeCache } from "./media";
 import { makeIdleReport, noteRead, r2Lister, useRoute, type UseStorage } from "./footage_use";
@@ -122,7 +122,8 @@ const MODEL = "scribe_v3";
 export default {
   /**
    * Every half hour (wrangler.toml `crons`): Edit's queued cloud files deleted (cloud.ts `emptyCleanups`); once a day
-   * (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts); and once a day after it, the R2 sweep (R2_SWEEP, `sweepStorage`: r2_sweep.ts, a dry run until a class is switched on); once a day after that (DAILY), uploads
+   * (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts) and then idle scripts' archive
+   * (`archiveScripts`: db/ports/script-archive.ts); and once a day after it, the R2 sweep (R2_SWEEP, `sweepStorage`: r2_sweep.ts, a dry run until a class is switched on); once a day after that (DAILY), uploads
    * no commit kept (`sweepUploads`, on D1 only) and the report of footage nobody has read in 14 days (footage_use.ts:
    * a report only).
    */
@@ -141,6 +142,8 @@ export default {
     };
     if (event.cron === FOOTAGE_SWEEP) {
       await report("footage sweep", sweepFootage(env), (done) => JSON.stringify(done));
+      // Idle scripts' footage, after the projects' (db/ports/script-archive.ts): its own report, a failure its own.
+      await report("script archive", archiveScripts(env), (done: unknown) => (done === null ? null : JSON.stringify(done)));
       return;
     }
     if (event.cron === R2_SWEEP) {

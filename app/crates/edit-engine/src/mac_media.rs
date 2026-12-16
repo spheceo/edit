@@ -29,11 +29,14 @@ unsafe extern "C" {
         out: *mut c_char,
         capacity: usize,
         length: *mut usize,
+        modified: *mut f64,
     ) -> i32;
     fn edit_keychain_set(
         service: *const c_char,
         account: *const c_char,
         value: *const c_char,
+        trusted: *const *const c_char,
+        count: usize,
     ) -> i32;
     fn edit_keychain_delete(service: *const c_char, account: *const c_char) -> i32;
     fn edit_image_thumbnail(path: *const c_char, output: *const c_char) -> i32;
@@ -982,13 +985,14 @@ fn keychain_string(value: &str) -> Result<CString, i32> {
     CString::new(value).map_err(|_| -50)
 }
 
-/// A generic password this program may read, without a prompt (mac_media.m):
-/// `Ok(None)` when there's none, `Err(status)` otherwise (-25308,
-/// errSecInteractionNotAllowed, or -25293: an item this program isn't trusted for).
-pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, i32> {
+/// A generic password this program may read, without a prompt (mac_media.m), and when it last changed (seconds
+/// since 1970): `Ok(None)` when there's none, `Err(status)` otherwise (-25293, errSecAuthFailed, or -25308,
+/// errSecInteractionNotAllowed: an item this program isn't trusted for).
+pub fn keychain_get(service: &str, account: &str) -> Result<Option<(String, f64)>, i32> {
     let (service, account) = (keychain_string(service)?, keychain_string(account)?);
     let mut out = vec![0u8; 16 * 1024];
     let mut length = 0usize;
+    let mut modified = 0f64;
     // SAFETY: the strings live through the call; `out` has `capacity` bytes and the call writes at most that many.
     let status = unsafe {
         edit_keychain_get(
@@ -997,27 +1001,49 @@ pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, i32>
             out.as_mut_ptr().cast(),
             out.len(),
             &mut length,
+            &mut modified,
         )
     };
     match status {
         0 => {
             out.truncate(length);
-            String::from_utf8(out).map(Some).map_err(|_| -26275)
+            String::from_utf8(out)
+                .map(|value| Some((value, modified)))
+                .map_err(|_| -26275)
         }
         KEYCHAIN_NOT_FOUND => Ok(None),
         other => Err(other),
     }
 }
 
-/// Keeps a generic password, made (when new) to trust only this program.
-pub fn keychain_set(service: &str, account: &str, value: &str) -> Result<(), i32> {
+/// Keeps a generic password. A new one trusts this program and each of `trusted` that is a signed program (by its
+/// designated requirement, so its later builds too); one already there keeps whom it trusts.
+pub fn keychain_set(
+    service: &str,
+    account: &str,
+    value: &str,
+    trusted: &[&Path],
+) -> Result<(), i32> {
     let (service, account, value) = (
         keychain_string(service)?,
         keychain_string(account)?,
         keychain_string(value)?,
     );
-    // SAFETY: the strings live through the call.
-    match unsafe { edit_keychain_set(service.as_ptr(), account.as_ptr(), value.as_ptr()) } {
+    let trusted = trusted
+        .iter()
+        .map(|path| keychain_string(&path.to_string_lossy()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pointers: Vec<*const c_char> = trusted.iter().map(|path| path.as_ptr()).collect();
+    // SAFETY: the strings and the array of pointers to them live through the call, which reads `count` of them.
+    match unsafe {
+        edit_keychain_set(
+            service.as_ptr(),
+            account.as_ptr(),
+            value.as_ptr(),
+            pointers.as_ptr(),
+            pointers.len(),
+        )
+    } {
         0 => Ok(()),
         other => Err(other),
     }

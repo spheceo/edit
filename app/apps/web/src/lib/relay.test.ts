@@ -8,6 +8,7 @@ import type { D1 } from "../../../relay/src/db/d1";
 import { encode } from "../../../relay/src/db/ids";
 import { local, type Local } from "../../../relay/src/db/local";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
+import { SCRIPT_CLEANUP_KIND } from "../../../relay/src/db/ports/script-archive-plan";
 import { presign } from "../../../relay/src/r2";
 import { forgetScripts } from "../../../relay/src/script_cloud";
 import relay, { TranscriptionBudget, type Env } from "../../../relay/src/index";
@@ -775,6 +776,24 @@ describe("relay cloud: Edit's queued files", () => {
     expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(c1).first()).toBeNull();
     expect(await d1.db.prepare('SELECT "attempts" FROM "cleanup" WHERE "_id" = ?').bind(c2).first()).toEqual({ attempts: 1 });
     expect(await d1.db.prepare('SELECT "attempts" FROM "cleanup" WHERE "_id" = ?').bind(c3).first()).toEqual({ attempts: 1 });
+  });
+
+  it("deletes an archived script's footage the archive queued, and nothing else under the scripts' keys (Dec 16)", async () => {
+    await clearD1("cleanup");
+    const c1 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/proxy.mp4`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c2 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/transcript.json`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c3 = await putRow(d1.db, "cleanup", { kind: "r2", target: `${SCRIPT_KEYS}scripts/abc1/files/u-1/pieces/00.mp4`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const c4 = await putRow(d1.db, "cleanup", { kind: SCRIPT_CLEANUP_KIND, target: `${SCRIPT_KEYS}scripts/abc1/`, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const deleted: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      deleted.push(decodeURIComponent(new URL(String(url)).pathname.split("/").slice(2).join("/")));
+      return new Response(null, { status: 204 });
+    }));
+    const env = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "key", R2_SECRET_ACCESS_KEY: "secret", R2_BUCKET: "bucket", DB: d1.db } as unknown as Env;
+    expect(await emptyCleanups(env)).toEqual({ deleted: 1, failed: 3 });
+    expect(deleted).toEqual([`${SCRIPT_KEYS}scripts/abc1/files/u-1/proxy.mp4`]);
+    expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(c1).first()).toBeNull();
+    for (const kept of [c2, c3, c4]) expect(await d1.db.prepare('SELECT "attempts", "lastError" FROM "cleanup" WHERE "_id" = ?').bind(kept).first()).toEqual({ attempts: 1, lastError: "not an archived script's footage" });
   });
 
   it("sends the footage sweep what the live scripts keep in Edit's originals, and stops when one can't be read", async () => {

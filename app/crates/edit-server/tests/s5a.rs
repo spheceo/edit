@@ -25,7 +25,9 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use common::{bare, Client, Home, HOST};
 use edit_core::{Clip, Media, Project, Track};
+use edit_server::cloud::SCRIPT_KEYS;
 use edit_server::cloud_blocks::Priority;
+use edit_server::script::locks::LOCK_PREFIX;
 use edit_server::{archive, cloud_media, cloud_projects, refetch, research_cloud};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -471,6 +473,7 @@ async fn mock() -> (String, Shared) {
     let router = Router::new()
         .route("/v1/cloud/r2/{*route}", post(r2))
         .route("/v1/cloud/convex", post(convex))
+        .route("/v1/cloud/scripts/convex", post(convex))
         .route("/r2/{*key}", put(object_put).get(object_get))
         .route("/part/{id}/{n}", put(part_put))
         .route("/upload", post(storage_post))
@@ -534,10 +537,15 @@ fn open(home: &Home, base: &str, start: bool) -> Client {
 }
 
 /// Waits until `check` holds, saying `what` when it never does.
-async fn until(what: &str, mut check: impl FnMut() -> bool) {
+async fn until(what: &str, check: impl FnMut() -> bool) {
+    until_within(what, PATIENCE, check).await;
+}
+
+/// `until`, for work that encodes footage for real (a bring-back): a busy Mac runner takes past `PATIENCE`.
+async fn until_within(what: &str, patience: Duration, mut check: impl FnMut() -> bool) {
     let began = std::time::Instant::now();
     while !check() {
-        assert!(began.elapsed() < PATIENCE, "never happened: {what}");
+        assert!(began.elapsed() < patience, "never happened: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -1568,7 +1576,8 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
         )
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
-    until("the footage back", || {
+    // Footage downloaded, cut, encoded and analysed again: ~20 s here, past 30 s on a busy Mac runner (Dec 16).
+    until_within("the footage back", Duration::from_secs(120), || {
         called(&world, "edit:clearRestore") == 1
     })
     .await;
@@ -2234,4 +2243,373 @@ async fn the_chat_and_research_follow_a_cloud_project_to_another_machine() {
 
     cloud_projects::shutdown(&a.app).await;
     cloud_projects::shutdown(&b.app).await;
+}
+
+// ── An archived script's footage, back as it's opened ──
+
+/// A stand-in yt-dlp at `<home>/bin/yt-dlp` that "downloads" any video by copying `source` to its `-o`.
+fn fake_ytdlp(app: &edit_server::App, source: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = app.store.home().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("yt-dlp");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncp \"{}\" \"$out\"\n",
+            source.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A compilation of a YouTube video and a Drive file, archived by the footage sweep: no copy of either on this Mac, no
+/// preview, its preview's key in the cloud as this Mac last synced it. Answers its folder.
+fn archived_compilation(
+    app: &edit_server::App,
+    world: &Shared,
+    id: &str,
+    youtube: &std::path::Path,
+    on_drive: &std::path::Path,
+    drive_ms: f64,
+) -> PathBuf {
+    let data = edit_server::script::data_of(app);
+    let dir = data.join("scripts").join(id);
+    std::fs::create_dir_all(dir.join("compilation")).unwrap();
+    let length =
+        |path: &std::path::Path| edit_engine::media::probe(path).unwrap().duration * 1000.0;
+    let first = length(youtube);
+    fake_ytdlp(app, youtube);
+    world.lock().unwrap().drive.insert(
+        "1AbCdEfGhIjKlMnOp".into(),
+        ("two.mp4".into(), std::fs::read(on_drive).unwrap()),
+    );
+    let (yt, drive) = (
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view",
+    );
+    std::fs::write(
+        dir.join("script.json"),
+        serde_json::to_vec(&json!({
+            "id": id, "title": "Compiled", "sourceKind": "compilation", "status": "ready",
+            "originalPath": dir.join("proxy.mp4"), "durationMs": first + drive_ms,
+            "parts": [
+                { "title": "One", "startMs": 0.0, "durationMs": first, "audio": "", "url": yt },
+                { "title": "Two", "startMs": first, "durationMs": drive_ms, "audio": "", "url": drive },
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("compilation").join("videos.json"),
+        serde_json::to_vec(&json!({
+            "videos": [{ "url": yt, "title": "One" }, { "url": drive, "title": "Two" }],
+            "skipped": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("edit-shared.json"), b"[]").unwrap();
+    std::fs::create_dir_all(data.join("cloud")).unwrap();
+    std::fs::write(
+        data.join("cloud").join("ledger.json"),
+        serde_json::to_vec(&json!({ "scripts": { id: { "rev": 1, "body": "b", "files": {
+            "proxy.mp4": { "key": format!("{SCRIPT_KEYS}scripts/{id}/files/u-1/proxy.mp4"), "size": 1, "mtime": 1 },
+        } } } }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("cloud").join("archive.json"),
+        serde_json::to_vec(&json!({ id: {
+            "archived": { "at": 5.0, "by": "the footage sweep", "freedBytes": 1 }, "restore": null,
+        } }))
+        .unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compilations_preview_is_made_again_from_youtube_and_drive() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let made = tempfile::tempdir().unwrap();
+    let one = video(made.path(), "one.mp4", 2, 30);
+    let two = video(made.path(), "two.mp4", 3, 30);
+    let longer = video(made.path(), "longer.mp4", 5, 30);
+    let data = edit_server::script::data_of(&app);
+    let two_ms = edit_engine::media::probe(&two).unwrap().duration * 1000.0;
+
+    // Drive's file at the link isn't the one the words were heard on now: nothing is put in place.
+    let id = "0123abcd-0000-4000-8000-00000000c0a1";
+    let dir = archived_compilation(&app, &world, id, &one, &longer, two_ms);
+    let refused = edit_server::script::storage::bring_back(&app, &data, id, None, false)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("Two came back"), "{refused}");
+    assert!(!dir.join("proxy.mp4").exists());
+
+    // As it was: both fetched, each made its piece, and joined as long as the script's parts.
+    world.lock().unwrap().drive.insert(
+        "1AbCdEfGhIjKlMnOp".into(),
+        ("two.mp4".into(), std::fs::read(&two).unwrap()),
+    );
+    let _ = std::fs::remove_dir_all(dir.join(".again"));
+    let missing = edit_server::script::storage::bring_back(&app, &data, id, None, false)
+        .await
+        .unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+    let preview = edit_engine::media::probe(&dir.join("proxy.mp4")).unwrap();
+    let want = edit_engine::media::probe(&one).unwrap().duration + two_ms / 1000.0;
+    assert!(
+        (preview.duration - want).abs() < 0.3,
+        "{} vs {want}",
+        preview.duration
+    );
+    assert!(!dir.join(".again").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_script_comes_back_as_it_opens_on_the_mac_working_on_it() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let made = tempfile::tempdir().unwrap();
+    let one = video(made.path(), "one.mp4", 2, 30);
+    let two = video(made.path(), "two.mp4", 2, 30);
+    let two_ms = edit_engine::media::probe(&two).unwrap().duration * 1000.0;
+    let id = "0123abcd-0000-4000-8000-00000000c0a2";
+    let held = "0123abcd-0000-4000-8000-00000000c0a3";
+    let dir = archived_compilation(&app, &world, id, &one, &two, two_ms);
+    // Another, held by a teammate (the ledger and archive name only one script at a time: both written again).
+    let theirs = archived_compilation(&app, &world, held, &one, &two, two_ms);
+    let data = edit_server::script::data_of(&app);
+    for (name, file) in [("ledger.json", "scripts"), ("archive.json", "")] {
+        let path = data.join("cloud").join(name);
+        let mut all: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entry = |id: &str| -> Value {
+            if file.is_empty() {
+                json!({ "archived": { "at": 5.0, "by": "the footage sweep", "freedBytes": 1 }, "restore": null })
+            } else {
+                json!({ "rev": 1, "body": "b", "files": {
+                    "proxy.mp4": { "key": format!("{SCRIPT_KEYS}scripts/{id}/files/u-1/proxy.mp4"), "size": 1, "mtime": 1 },
+                } })
+            }
+        };
+        let into = if file.is_empty() {
+            &mut all
+        } else {
+            &mut all[file]
+        };
+        into[id] = entry(id);
+        into[held] = entry(held);
+        std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+    }
+    // An Edit that quit mid-restore left its mark: it holds nothing.
+    std::fs::write(
+        data.join("cloud").join("archive-local.json"),
+        serde_json::to_vec(&json!({ id: { "restoring": true } })).unwrap(),
+    )
+    .unwrap();
+    let shown = client
+        .get(&format!("/api/script/scripts/{id}"))
+        .await
+        .json();
+    assert_eq!(shown["archive"]["restoring"], json!(false), "{shown}");
+    world.lock().unwrap().locks.insert(
+        format!("{LOCK_PREFIX}{held}"),
+        Lock {
+            holder: "a teammate's Mac".into(),
+            token: "theirs".into(),
+            until: now_ms() + 600_000,
+        },
+    );
+
+    // Opened here with nothing asked: the one this Mac may work on comes back, and the cloud hears it's back; the
+    // teammate's is only looked at, and nothing of it is fetched.
+    let began = std::time::Instant::now();
+    loop {
+        for one in [id, held] {
+            assert!(client
+                .post(&format!("/api/script/scripts/{one}/open"), json!({}))
+                .await
+                .status
+                .is_success());
+        }
+        let told = world.lock().unwrap().calls.iter().any(|(path, args)| {
+            path == "scripts:clearRestore"
+                && args["scriptId"] == json!(id)
+                && args["back"] == json!(true)
+        });
+        if dir.join("proxy.mp4").is_file() && told {
+            break;
+        }
+        assert!(
+            began.elapsed() < PATIENCE * 2,
+            "never came back: {:?}, {}, {:?}, {:?}",
+            app.script.locks.state(id),
+            std::fs::read_to_string(data.join("cloud").join("archive-local.json"))
+                .unwrap_or_default(),
+            world
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|one| one.file_name())
+                .collect::<Vec<_>>(),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!theirs.join("proxy.mp4").exists());
+    assert!(!theirs.join(".again").exists());
+    assert!(!world
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|(path, args)| path == "scripts:clearRestore" && args["scriptId"] == json!(held)));
+    let script = client.get(&format!("/api/script/scripts/{id}")).await;
+    assert!(script.json()["archive"].is_null(), "{}", script.json());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_comes_back_from_its_link(
+) {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let made = tempfile::tempdir().unwrap();
+    let one = video(made.path(), "one.mp4", 2, 30);
+    let one_ms = edit_engine::media::probe(&one).unwrap().duration * 1000.0;
+    let data = edit_server::script::data_of(&app);
+    let (id, left) = (
+        "0123abcd-0000-4000-8000-00000000c0b1",
+        "0123abcd-0000-4000-8000-00000000c0b2",
+    );
+    let drive = "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view";
+    world.lock().unwrap().drive.insert(
+        "1AbCdEfGhIjKlMnOp".into(),
+        ("one.mp4".into(), std::fs::read(&one).unwrap()),
+    );
+    // A compilation of one Drive video (its preview made from `compilation/00.mp4`, which the sync put in the cloud),
+    // and a recording of a second that failed, only ever on this Mac.
+    let mut ledger = json!({ "scripts": {} });
+    let mut states = json!({});
+    for script in [id, left] {
+        let dir = data.join("scripts").join(script);
+        std::fs::create_dir_all(dir.join("compilation")).unwrap();
+        std::fs::write(
+            dir.join("script.json"),
+            serde_json::to_vec(&json!({
+                "id": script, "title": "One video", "sourceKind": "compilation", "status": "ready",
+                "originalPath": dir.join("compilation").join("00.mp4"), "durationMs": one_ms,
+                "missing": [{ "id": "1", "title": "Failed" }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("compilation").join("videos.json"),
+            serde_json::to_vec(&json!({
+                "videos": [{ "url": drive, "title": "One" }, { "url": "https://example.com/x.mp4", "title": "Failed" }],
+                "skipped": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::copy(&one, dir.join("compilation").join("00.mp4")).unwrap();
+        std::fs::copy(&one, dir.join("proxy.mp4")).unwrap();
+        std::fs::write(dir.join("compilation").join("01.mp4"), b"only here").unwrap();
+        let key = |name: &str| format!("{SCRIPT_KEYS}scripts/{script}/files/u-1/{name}");
+        ledger["scripts"][script] = json!({ "rev": 1, "body": "b", "files": {
+            "proxy.mp4": { "key": key("proxy.mp4"), "size": 1, "mtime": 1 },
+            "compilation/00.mp4": { "key": key("compilation/00.mp4"), "size": 1, "mtime": 1 },
+        } });
+        states[script] = json!({ "archived": { "at": 5.0, "by": "the footage sweep", "freedBytes": 2 }, "restore": null });
+    }
+    std::fs::create_dir_all(data.join("cloud")).unwrap();
+    std::fs::write(
+        data.join("cloud").join("ledger.json"),
+        serde_json::to_vec(&ledger).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("cloud").join("archive.json"),
+        serde_json::to_vec(&states).unwrap(),
+    )
+    .unwrap();
+
+    // The archive heard: what the sweep took from the cloud goes here too; what only this Mac had stays.
+    edit_server::script::archive::react(&app, &data);
+    let dir = data.join("scripts").join(id);
+    assert!(!dir.join("proxy.mp4").exists());
+    assert!(!dir.join("compilation").join("00.mp4").exists());
+    assert_eq!(
+        std::fs::read(dir.join("compilation").join("01.mp4")).unwrap(),
+        b"only here"
+    );
+
+    // The one video comes back from its link, and the preview is made from it.
+    let missing = edit_server::script::storage::bring_back(&app, &data, id, None, false)
+        .await
+        .unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+    assert_eq!(
+        std::fs::read(dir.join("compilation").join("00.mp4")).unwrap(),
+        std::fs::read(&one).unwrap()
+    );
+    let preview = edit_engine::media::probe(&dir.join("proxy.mp4")).unwrap();
+    assert!(
+        (preview.duration * 1000.0 - one_ms).abs() < 300.0,
+        "{}",
+        preview.duration
+    );
+
+    // Going on without it: the cloud hears it's back, and what the archive deleted is gone, by its dead key, so the
+    // next push names it no more.
+    let answer = client
+        .post(
+            &format!("/api/script/scripts/{left}/restore"),
+            json!({ "leave": true }),
+        )
+        .await;
+    assert!(answer.status.is_success(), "{}", answer.text());
+    let gone = edit_server::script::archive::gone(&data, left);
+    assert_eq!(
+        gone.get("proxy.mp4").map(String::as_str),
+        Some(format!("{SCRIPT_KEYS}scripts/{left}/files/u-1/proxy.mp4").as_str())
+    );
+    assert!(gone.contains_key("compilation/00.mp4"));
+    until("the cloud told it's back", || {
+        world.lock().unwrap().calls.iter().any(|(path, args)| {
+            path == "scripts:clearRestore"
+                && args["scriptId"] == json!(left)
+                && args["back"] == json!(true)
+        })
+    })
+    .await;
 }

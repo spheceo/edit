@@ -8,9 +8,9 @@
 //! S7b's script, voice-over, research and `reset_edit` tools (`script`), the review's feedback and sharing
 //! (`feedback`), and watching the footage (`watch`, `camera_clock`).
 //!
-//! A tool whose work isn't on this server yet answers in words naming what it waits on (`pending`), so the agent tells
-//! the person and goes on: `cover_cut_in`, `build_edit_stage` and the uploads, shot and motion checks, reverb-out and
-//! music tools.
+//! A tool whose work isn't on this server yet is named in `PENDING` and answers in words naming what it waits on
+//! (`pending`), so the agent tells the person and goes on: only `cover_cut_in` now. Any other declared tool without a
+//! handler is a bug, and `every_declared_tool_is_answered` fails on it.
 
 pub mod batch;
 pub mod common;
@@ -20,11 +20,14 @@ pub mod hearing;
 pub mod history;
 pub mod look;
 pub mod media;
+pub mod motion;
 pub mod plan;
 pub mod project;
 pub mod reports;
 pub mod review;
 pub mod script;
+pub mod shots;
+pub mod stage;
 pub mod work;
 
 /// The project brief (MCP's `prompts/get edit_project` and `get_project_brief`).
@@ -61,18 +64,17 @@ async fn effect(call: ToolCall) -> Answer {
     Ok(answer?)
 }
 
-/// What a tool that is another slice's work says.
+/// The tools declared but not on this server yet, each with what it waits on.
+const PENDING: [(&str, &str); 1] = [(
+    "cover_cut_in",
+    "covering a cut-in with B-roll in one call hasn't been ported from the Bun server yet; place the shots with the editing tools",
+)];
+
 fn waits_on(tool: &str) -> &'static str {
-    match tool {
-        "build_edit_stage" | "read_upload" | "check_shots" | "review_motion" | "commentary_reverb_out"
-        | "import_music" => {
-            "B-roll, links, uploads and references come with a later slice"
-        }
-        "cover_cut_in" => {
-            "covering a cut-in with B-roll reads the script's narration and voice-overs, which come with script mode, Slice 7"
-        }
-        _ => "it hasn't been ported from the Bun server yet",
-    }
+    PENDING
+        .iter()
+        .find(|(name, _)| *name == tool)
+        .map_or("it hasn't been ported yet", |(_, why)| why)
 }
 
 // "New chat" (reset.ts): the panel has no button for it; the person asks the agent, which calls this, says so, and
@@ -128,6 +130,8 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add("render_frame", handler!(look::render_frame));
     add("contact_sheet", handler!(look::contact_sheet));
     add("look_at_media", handler!(look::look_at_media));
+    add("check_shots", handler!(shots::check_shots));
+    add("review_motion", handler!(motion::review_motion));
     add("export", handler!(work::export));
     add("wait", handler!(work::wait));
     add("batch", handler!(batch::batch));
@@ -248,6 +252,15 @@ pub fn table() -> HashMap<&'static str, Registered> {
     );
     // links.ts: a pasted link brought in whole
     add("import_link", handler!(crate::links::import_link));
+    // shorts.ts: a Short's song
+    add("import_music", handler!(crate::short_music::import_music));
+    // commentary_effects.ts
+    add(
+        "commentary_reverb_out",
+        handler!(crate::commentary_effects::commentary_reverb_out),
+    );
+    // uploads.ts: a dropped file's words
+    add("read_upload", handler!(crate::upload_words::read_upload));
     // commentary_sources.ts: B-roll research and the details a commentary graphic shows
     add(
         "search_broll",
@@ -285,26 +298,47 @@ pub fn table() -> HashMap<&'static str, Registered> {
     for (name, run) in script::TOOLS {
         add(name, *run);
     }
-    // Everything else declared: another slice's, or not ported yet.
-    for tool in crate::mcp::registry::declared() {
-        if let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) {
-            if !table.contains_key(name) {
-                table.insert(
-                    name,
-                    Registered {
-                        handler: handler!(pending),
-                        no_project: false,
-                    },
-                );
-            }
+    add("build_edit_stage", handler!(stage::build_edit_stage));
+    // Declared but not ported yet: said so in words (every other declared tool has its handler above).
+    for (name, _) in PENDING {
+        add(name, handler!(pending));
+    }
+    add("other_projects", handler!(edit::other_projects));
+    table.insert(
+        "list_projects",
+        Registered {
+            handler: handler!(edit::list_projects),
+            no_project: true,
+        },
+    );
+    table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every tool tools.json declares has its own handler, but the few named in `PENDING` (#nightly-141: a pasted
+    /// link answered "isn't on this Edit server yet" once the Bun server went).
+    #[test]
+    fn every_declared_tool_is_answered() {
+        let unanswered = crate::mcp::registry::unregistered();
+        assert!(
+            unanswered.is_empty(),
+            "declared without a handler: {unanswered:?}"
+        );
+        for (name, _) in PENDING {
+            assert!(
+                crate::mcp::registry::is_declared(name),
+                "{name} is pending but not declared"
+            );
+        }
+        let table = table();
+        for tool in crate::mcp::registry::declared() {
+            let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            assert!(table.contains_key(name), "{name} has no handler");
         }
     }
-    if let Some(list) = table.get_mut("list_projects") {
-        list.handler = handler!(edit::list_projects);
-        list.no_project = true;
-    }
-    if let Some(other) = table.get_mut("other_projects") {
-        other.handler = handler!(edit::other_projects);
-    }
-    table
 }

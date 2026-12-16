@@ -966,15 +966,15 @@ async fn signed_out_the_library_says_so() {
     assert!(said.contains("signed in"), "{said}");
 }
 
-// ── What's left waits on later slices ──
+// ── What's left unported says so ──
 
 #[tokio::test]
-async fn what_waits_on_script_mode_says_so() {
+async fn what_isnt_ported_says_so() {
     let home = Home::new();
     let client = Client::open(&home);
     let id = client.new_project("Pending").await;
     let said = refused(&client, &id, "cover_cut_in", json!({})).await;
-    assert!(said.contains("script mode"), "{said}");
+    assert!(said.contains("place the shots with the editing tools"), "{said}");
 }
 
 // ── What an effect is given: footage, its sound, and points followed ──

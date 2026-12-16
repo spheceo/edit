@@ -9,12 +9,18 @@
 //!
 //! Issues are `{kind, clip?, start|at, …, fix}`, in the timeline's order, at most 25 of a kind with the rest counted.
 
+pub mod blurs;
+pub mod framing;
+pub mod onscreen;
 pub mod picture;
+pub mod reading;
 pub mod sounds;
 pub mod speech;
 #[cfg(test)]
 mod tests;
+pub mod transitions;
 pub mod view;
+pub mod vignettes;
 pub mod words;
 
 use std::collections::{BTreeMap, HashMap};
@@ -89,32 +95,61 @@ pub fn of_project(project: &Project, heard: &Heard) -> Vec<Value> {
             .unwrap_or(true);
         issues.extend(picture::issues(&view, any_transition, has("held-broll")));
         issues.extend(sounds::issues(&view, has("interrogation-music")));
+        issues.extend(framing::issues(&view));
+        issues.extend(vignettes::issues(&view));
         if has("interrogation-structure") {
             issues.extend(sounds::tape(&view));
+            issues.extend(framing::interrogation(&view, &sections.parts));
         }
     }
     issues.extend(sounds::beds(&view));
     issues.extend(sounds::effects(&view));
     issues.extend(sounds::risers(&view));
     issues.extend(sounds::typing_off(&view));
+    issues.extend(blurs::off_shot(&view));
     issues.extend(words::issues(&view, &teasers, sections.outro));
     issues.extend(speech::issues(&view, heard, &teasers, has("bodycam-intro")));
     issues
 }
 
+/// The checks that read what's been found in the footage's picture.
+pub fn of_files(view: &View, files: &onscreen::Files) -> Vec<Value> {
+    let held = crate::addons::has(view.project, "held-broll");
+    let mut issues = onscreen::issues(view, files, held);
+    issues.extend(blurs::issues(view, files));
+    issues
+}
+
 /// Every check, with what only the app knows (files measured, sounds' waves).
 fn run(app: &App, project: &Project, heard: &Heard) -> Value {
+    let view = View::new(project);
+    let borders = framing::pending(&view, |path| app.media.media_dir(path));
     let mut found = Found {
         issues: of_project(project, heard),
+        pictures: borders,
         ..Found::default()
     };
-    let view = View::new(project);
+    let (files, reading) = onscreen::files(&view);
+    found.pictures.extend(reading);
+    found.issues.extend(of_files(&view, &files));
     found.issues.extend(sounds::silent(app, &view, None));
     found.issues.extend(words::fonts_missing(app, &view));
-    let (censored, waiting) = edit_engine::censor::issues(project, app.media.cache(), true);
+    let page = |effect: &str| effect_page(app, &project.id, effect);
+    found.issues.extend(transitions::off_lesson(&view, page));
+    let (censored, mut waiting) = edit_engine::censor::issues(project, app.media.cache(), true);
     found.issues.extend(censored);
+    // A file that isn't here to read is nothing to wait for.
+    waiting.retain(|id| project.media(id).is_some_and(reading::readable));
     found.censors = waiting;
     report(project, found)
+}
+
+/// An effect's scene.html, its first 400k characters; empty when its folder isn't on this computer.
+fn effect_page(app: &App, project: &str, effect: &str) -> String {
+    let page = crate::effects::folder(&app.store, project, effect)
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join(crate::effects::ENTRY)).ok());
+    page.unwrap_or_default().chars().take(400_000).collect()
 }
 
 /// The audit as it's answered.

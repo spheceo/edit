@@ -1470,6 +1470,11 @@ fn watches_file(home: &Path) -> PathBuf {
     home.join("watches.json")
 }
 
+/// Held around every read-then-write of watches.json: the 10 s look keeps a watch's line while a `DELETE` takes it
+/// away, and one writing back what it read before the other wrote brought a removed watch back (CI: s2a's second
+/// delete found it). Each holder only reads and writes one small file.
+static WATCHES_FILE: Mutex<()> = Mutex::new(());
+
 /// The watches held here.
 pub fn read_watches(home: &Path) -> Vec<Watch> {
     let value = match crate::files::read_state(&watches_file(home)) {
@@ -1570,6 +1575,7 @@ pub fn add_watch(app: &App, spec: Spec, notify: bool, until: Option<u64>) -> Wat
         line: None,
     };
     let home = app.store.home();
+    let _file = WATCHES_FILE.lock();
     let mut all = read_watches(home);
     all.push(watch.clone());
     write_watches(home, &all);
@@ -1579,6 +1585,7 @@ pub fn add_watch(app: &App, spec: Spec, notify: bool, until: Option<u64>) -> Wat
 /// Takes a watch away by its id or a unique start of it; `Err` is the 404's words.
 pub fn remove_watch(app: &App, id: &str) -> Result<String, String> {
     let home = app.store.home();
+    let _file = WATCHES_FILE.lock();
     let all = read_watches(home);
     let found: Vec<&Watch> = all
         .iter()
@@ -1631,6 +1638,7 @@ pub fn look_at_watches(app: &App, only: Option<&HashSet<String>>) {
         let title = watch_title(app, &watch.spec);
         if outcome.state == OutcomeState::Pending {
             if watch.line.as_deref() != Some(outcome.line.as_str()) {
+                let _file = WATCHES_FILE.lock();
                 let mut kept = read_watches(home);
                 if let Some(one) = kept.iter_mut().find(|other| other.id == watch.id) {
                     one.line = Some(outcome.line.clone());
@@ -1640,13 +1648,16 @@ pub fn look_at_watches(app: &App, only: Option<&HashSet<String>>) {
             app.waits.looking.lock().remove(&watch.id);
             continue;
         }
-        write_watches(
-            home,
-            &read_watches(home)
-                .into_iter()
-                .filter(|other| other.id != watch.id)
-                .collect::<Vec<_>>(),
-        );
+        {
+            let _file = WATCHES_FILE.lock();
+            write_watches(
+                home,
+                &read_watches(home)
+                    .into_iter()
+                    .filter(|other| other.id != watch.id)
+                    .collect::<Vec<_>>(),
+            );
+        }
         app.waits.untellable.lock().remove(&watch.id);
         let ok = outcome.state == OutcomeState::Done;
         let lead = match outcome.state {

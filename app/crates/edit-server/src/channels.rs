@@ -919,6 +919,7 @@ pub fn work_for(app: &App, id: &str) -> Vec<String> {
                 "playback" => "a smooth playback render",
                 "clean" => "cleaning overlays",
                 "script" | "missing" => "a script's import",
+                "hunt" => "a script's footage search",
                 _ => "work",
             };
             said.push(words.to_owned());

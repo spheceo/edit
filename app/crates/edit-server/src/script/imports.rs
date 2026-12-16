@@ -28,7 +28,9 @@
 //! is built once its import is ready, the Build button's way (`start_first_build`). It's taken off the script as it
 //! starts, so it starts once. It starts before the import's row is crossed off, so a restart in between finds the row
 //! and starts it (`resumers`), and only on the computer that imported it: another Mac has no row for it. A stopped
-//! import has none (`mark_stopped`).
+//! import has none (`mark_stopped`). What holds a build holds this one too (script_agent.rs `start_build`): footage
+//! still on its way keeps it on the script until it comes or is gone without (missing.rs), and a channel's script
+//! taught nothing and told nothing keeps why (`buildWaits`).
 //!
 //! Not here (yet): the producer's article read as the case's research, a Drive case folder's PDFs, who says each line
 //! read by Claude (caption turns), and a recording cut short noted at its playable length.
@@ -834,10 +836,21 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
         }
         match ended {
             Ok(Ok(Outcome::Ready)) => {
-                // Its first build starts before its row is crossed off: a restart in between finds the row.
+                // Footage still missing is tried again by itself while it holds the build (missing.rs); the first
+                // build starts before the row is crossed off, so a restart in between finds the row, the channel's
+                // teaching read fresh for it.
+                crate::skills::refresh(&app).await;
                 let (starting, which) = (Arc::clone(&app), id.clone());
-                let _ =
-                    tokio::task::spawn_blocking(move || start_first_build(&starting, &which)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(script) = store::script_dir(&super::data_of(&starting), &which)
+                        .ok()
+                        .and_then(|dir| store::read(&dir).ok())
+                    {
+                        super::missing::schedule(&starting, &which, &script);
+                    }
+                    start_first_build(&starting, &which)
+                })
+                .await;
                 app.jobs.end(&key_of(&id));
             }
             Ok(Ok(Outcome::Paused)) => app.jobs.end(&key_of(&id)),
@@ -1008,6 +1021,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                     return Err(Resume::Gone("Edit is stopping".to_owned()));
                 };
                 // Ready before the restart, its first build not started yet: started now, and its row crossed off.
+                crate::skills::refresh(&app).await;
                 let (starting, which) = (Arc::clone(&app), job.project.clone());
                 let started =
                     tokio::task::spawn_blocking(move || start_first_build(&starting, &which))
@@ -1126,7 +1140,16 @@ pub fn start_first_build(app: &Arc<App>, id: &str) -> bool {
             );
             true
         }
-        Err(error) => {
+        // Footage on its way keeps it on the script, and an untaught channel's script with no note keeps why
+        // (`buildWaits`): neither is a failure to say in the chat.
+        Err(crate::script_agent::NotStarted::Waits(why)) => {
+            diag::info(
+                "script",
+                &format!("{name}: its import is ready; its build waits: {why}"),
+            );
+            false
+        }
+        Err(crate::script_agent::NotStarted::Refused(error)) => {
             diag::warn(
                 "script",
                 &format!("{name}: starting its build after the import: {error}"),
@@ -1204,13 +1227,22 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
         if kind == "skip_missing" {
             let which = choice.get("id").and_then(Value::as_str).unwrap_or("");
             let left = skip_missing(&dir, &script, which)?;
-            return app.script.update(
+            let saved = app.script.update(
                 &dir,
                 |script| {
                     store::object(script).insert("missing".to_owned(), json!(left));
                 },
                 true,
-            );
+            )?;
+            // Gone without: a build it held starts once nothing else is still on its way (missing.rs).
+            super::missing::schedule(app, id, &saved);
+            if status == "ready" && super::missing::holding(&saved).is_empty() {
+                let (app, id) = (Arc::clone(app), id.to_owned());
+                tokio::spawn(async move {
+                    super::missing::build_if_waiting(&app, &id).await;
+                });
+            }
+            return Ok(saved);
         }
     }
     let words_missing = status == "ready"
@@ -1835,6 +1867,56 @@ async fn fetch_item(
     })
 }
 
+/// Fetches only script `id`'s missing recordings `which` (their ids on its `missing` list), as the import would:
+/// each one's outcome, by id. What comes is kept where the import finds it when it runs again (missing.rs).
+pub(crate) async fn fetch_missing(
+    app: &Arc<App>,
+    dir: &Path,
+    id: &str,
+    script: &Value,
+    which: &[String],
+) -> Vec<(String, Result<(), String>)> {
+    let kind = store::text(script, "sourceKind").to_owned();
+    let mut copy = script.clone();
+    let items = match kind.as_str() {
+        "drive" => drive_items(app, dir, &mut copy).await,
+        "compilation" => compilation_items(app, dir, script).await,
+        _ => Err(Failure::new(
+            "only a case of several recordings has footage missing",
+        )),
+    };
+    let items = match items {
+        Ok(items) => items,
+        Err(failure) => {
+            return which
+                .iter()
+                .map(|one| (one.clone(), Err(failure.message.clone())))
+                .collect()
+        }
+    };
+    let sub = if kind == "drive" {
+        "drive"
+    } else {
+        "compilation"
+    };
+    let mut out = Vec::new();
+    for one in which {
+        let item = items.iter().find(|item| {
+            if kind == "drive" {
+                item.from.trim_start_matches("drive:") == one.as_str()
+            } else {
+                item.index.to_string() == *one
+            }
+        });
+        let got = match item {
+            Some(item) => fetch_item(app, dir, id, sub, item).await.map(|_| ()),
+            None => Err("it isn't among the case's recordings any more".to_owned()),
+        };
+        out.push((one.clone(), got));
+    }
+    out
+}
+
 /// The import's steps: the footage, its preview, its words.
 async fn pipeline(
     app: &Arc<App>,
@@ -1952,6 +2034,13 @@ async fn pipeline(
                     }
                 }
             }
+            // Each one's tries carried from the run before: writing waits only through their quick tries (missing.rs).
+            let before: Vec<Value> = script
+                .get("missing")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let missing = super::missing::carried(&before, missing, now_ms());
             let one_case = kind == "compilation" && script.get("compilation") != Some(&json!(true));
             let first_error = missing
                 .first()

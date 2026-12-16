@@ -910,6 +910,7 @@ fn busy_word(kind: &str) -> Option<&'static str> {
         "playback" => "a smooth playback render",
         "clean" => "cleaning overlays",
         "script" | "missing" => "a script's import",
+        "hunt" => "a script's footage search",
         _ => return None,
     })
 }

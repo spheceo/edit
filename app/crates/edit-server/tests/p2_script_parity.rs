@@ -49,6 +49,8 @@ struct World {
     bytes: HashMap<String, Vec<u8>>,
     /// Drive downloads held open until let go.
     held: HashSet<String>,
+    /// Drive downloads Google turns away for now (a 503), until taken off.
+    failing: HashSet<String>,
     /// Each Drive download asked for, in order.
     asked: Vec<String>,
     /// Script mode's R2.
@@ -116,6 +118,13 @@ async fn google(
     let id = id.to_owned();
     if query.contains("alt=media") {
         world.lock().unwrap().asked.push(id.clone());
+        if world.lock().unwrap().failing.contains(&id) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": { "message": "Backend Error" } })),
+            )
+                .into_response();
+        }
         loop {
             if !world.lock().unwrap().held.contains(&id) {
                 break;
@@ -943,6 +952,280 @@ async fn a_ready_import_starts_its_first_build_once_and_a_stopped_one_never() {
         client.app.script.jobs.status(&data, asked).unwrap()["startedAt"],
         began
     );
+}
+
+// ── What holds a script's build: footage still on its way, a channel taught nothing ──
+
+/// Waits for script `id`'s job to have run and ended (a build started and, with no Claude here, failed).
+async fn built(client: &Client, id: &str) -> Value {
+    let data = data_of(client);
+    let mut last = Value::Null;
+    until("its build has run", || {
+        last = client
+            .app
+            .script
+            .jobs
+            .status(&data, id)
+            .unwrap_or(Value::Null);
+        last["running"] == false
+    })
+    .await;
+    last
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn footage_still_on_its_way_holds_the_build_until_it_comes_or_is_gone_without() {
+    if !media_tools() {
+        eprintln!("skipped: FFmpeg isn't on this machine");
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    no_claude(&client, &home);
+    let mut resumers = edit_server::script::missing::resumers(&client.app);
+    resumers.extend(edit_server::script::imports::resumers(&client.app));
+    client.app.jobs.use_resumers(resumers);
+    let scratch = tempfile::tempdir().unwrap();
+    let one = std::fs::read(test_video(scratch.path(), "one.mp4")).unwrap();
+    let two = std::fs::read(test_video(scratch.path(), "two.mp4")).unwrap();
+    let (late, gone) = ("1HoldTwoBbbbbbbb2", "1SkipTwoBbbbbbbb2");
+    {
+        let mut world = world.lock().unwrap();
+        for (folder, name, files) in [
+            (
+                "1HoldFolderAbCdEf",
+                "Hold folder",
+                ["1HoldOneAaaaaaaa1", late],
+            ),
+            (
+                "1SkipFolderAbCdEf",
+                "Skip folder",
+                ["1SkipOneAaaaaaaa1", gone],
+            ),
+        ] {
+            world.names.insert(folder.to_owned(), name.to_owned());
+            world.folders.insert(
+                folder.to_owned(),
+                vec![
+                    (files[0].to_owned(), "a.mp4".to_owned()),
+                    (files[1].to_owned(), "b.mp4".to_owned()),
+                ],
+            );
+            world.bytes.insert(files[0].to_owned(), one.clone());
+            world.bytes.insert(files[1].to_owned(), two.clone());
+            world.failing.insert(files[1].to_owned());
+        }
+    }
+    let helper = scratch.path().join("edit-speech");
+    std::fs::write(&helper, "#!/bin/sh\necho '{\"words\":[{\"text\":\"hello\",\"start\":0.1,\"end\":0.4}],\"language\":\"en-US\",\"ms\":12}'\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    edit_server::script::speech::use_helper(Some(helper));
+    let mut made = Vec::new();
+    for folder in ["1HoldFolderAbCdEf", "1SkipFolderAbCdEf"] {
+        let answer = client
+            .post(
+                "/api/script/scripts/drive",
+                json!({ "url": format!("https://drive.google.com/drive/folders/{folder}"), "build": "Write it" }),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+        made.push(answer.json()["id"].as_str().unwrap().to_owned());
+    }
+    let (held, skipped) = (made[0].clone(), made[1].clone());
+    for id in [&held, &skipped] {
+        let mut last = Value::Null;
+        until("the import ends", || {
+            last = on_disk(&client, id);
+            last["status"] == "ready" || last["status"] == "error"
+        })
+        .await;
+        assert_eq!(last["status"], "ready", "{last}");
+        until("its import's row is crossed off", || {
+            client.app.jobs.get(&format!("script:{id}")).is_none()
+        })
+        .await;
+    }
+
+    // Ready without one recording still on its way: the build waits, kept on the script, and its tries wait in a row.
+    let data = data_of(&client);
+    for id in [&held, &skipped] {
+        let script = on_disk(&client, id);
+        let missing = script["missing"].as_array().unwrap();
+        assert_eq!(missing.len(), 1, "{script}");
+        assert_eq!(missing[0]["tries"], 0, "{script}");
+        assert!(missing[0]["nextAt"].as_u64().unwrap() > 1_700_000_000_000);
+        assert_eq!(
+            script["firstBuild"],
+            json!({ "note": "Write it" }),
+            "{script}"
+        );
+        assert!(client.app.script.jobs.status(&data, id).is_none());
+        assert!(asked_in_chat(&client, id).is_empty());
+        let row = job_row(&client, &format!("missing:{id}")).await.unwrap();
+        assert_eq!(row["state"], "waiting", "{row}");
+    }
+    // The Build button says why, and keeps it.
+    let answer = client
+        .post(
+            &format!("/api/script/scripts/{held}/build"),
+            json!({ "note": "Write it" }),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
+    assert_eq!(
+        error_of(&answer),
+        "Writing waits: b is still on its way. It starts by itself in a few minutes, with or without it."
+    );
+    assert!(client.app.script.jobs.status(&data, &held).is_none());
+    assert_eq!(
+        on_disk(&client, &held)["firstBuild"],
+        json!({ "note": "Write it" })
+    );
+
+    // It comes on its next try: the import runs again with it, and the build starts as it ends ready.
+    world.lock().unwrap().failing.remove(late);
+    let dir = script_dir(&client, &held);
+    client
+        .app
+        .script
+        .update(
+            &dir,
+            |script| {
+                for one in script["missing"].as_array_mut().unwrap() {
+                    one["nextAt"] = json!(0);
+                }
+            },
+            true,
+        )
+        .unwrap();
+    assert!(client
+        .app
+        .jobs
+        .wake_now(&format!("missing:{held}"), "its try is due"));
+    let job = built(&client, &held).await;
+    assert!(!job["error"].is_null(), "no Claude here: {job}");
+    let script = on_disk(&client, &held);
+    assert_eq!(script["status"], "ready", "{script}");
+    assert!(script.get("missing").is_none(), "{script}");
+    assert_eq!(script["parts"].as_array().unwrap().len(), 2, "{script}");
+    assert!(script.get("firstBuild").is_none(), "{script}");
+    assert_eq!(asked_in_chat(&client, &held), vec!["Write it".to_owned()]);
+    until("its tries' row is crossed off", || {
+        client.app.jobs.get(&format!("missing:{held}")).is_none()
+    })
+    .await;
+
+    // Gone without, as the person asked: the build starts from what came.
+    let answer = client
+        .post(
+            &format!("/api/script/scripts/{skipped}/resume"),
+            json!({ "kind": "skip_missing", "id": gone }),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    built(&client, &skipped).await;
+    let script = on_disk(&client, &skipped);
+    assert!(script.get("firstBuild").is_none(), "{script}");
+    assert_eq!(script["missing"], json!([]), "{script}");
+    assert_eq!(script["words"].as_array().unwrap().len(), 1, "{script}");
+    assert_eq!(
+        asked_in_chat(&client, &skipped),
+        vec!["Write it".to_owned()]
+    );
+    assert!(client.app.jobs.get(&format!("missing:{skipped}")).is_none());
+    edit_server::script::speech::use_helper(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untaught_channels_script_waits_for_a_note_or_its_teaching() {
+    use edit_server::script_agent::{UNREAD, UNTAUGHT};
+    use edit_server::skills::{use_for_tests, Skill};
+    let (base, _world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    // Signed out: what's taught is as the test says, never read from the cloud.
+    client
+        .app
+        .accounts
+        .configure(|settings| settings.relay_token = None);
+    no_claude(&client, &home);
+    let app = Arc::clone(&client.app);
+    let data = data_of(&client);
+    let noted = "a7a0b000-0000-4000-8000-000000000001";
+    let taught = "a7a0b000-0000-4000-8000-000000000002";
+    let elsewhere = "a7a0b000-0000-4000-8000-000000000003";
+    for id in [noted, taught] {
+        put_script(
+            &client,
+            id,
+            json!({ "channel": "bodycam", "clips": [], "firstBuild": { "note": "" } }),
+        );
+    }
+    put_script(&client, elsewhere, json!({ "clips": [] }));
+
+    // Taught nothing, told nothing: the import's first build waits, why kept on the script, nothing said in the chat.
+    use_for_tests(&app, Vec::new(), Vec::new(), true);
+    for id in [noted, taught] {
+        assert!(!edit_server::script::imports::start_first_build(&app, id));
+        let script = on_disk(&client, id);
+        assert_eq!(script["buildWaits"], UNTAUGHT, "{script}");
+        assert!(script.get("firstBuild").is_none(), "{script}");
+        assert!(app.script.jobs.status(&data, id).is_none());
+        assert!(asked_in_chat(&client, id).is_empty());
+    }
+    let answer = client
+        .post(
+            &format!("/api/script/scripts/{noted}/build"),
+            json!({ "note": "  " }),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_of(&answer), UNTAUGHT);
+    // Lessons that can't be read are never taken for untaught.
+    use_for_tests(&app, Vec::new(), Vec::new(), false);
+    let answer = client
+        .post(&format!("/api/script/scripts/{noted}/build"), json!({}))
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_of(&answer), UNREAD);
+    use_for_tests(&app, Vec::new(), Vec::new(), true);
+    // A script of no channel builds as it always did.
+    let answer = client
+        .post(&format!("/api/script/scripts/{elsewhere}/build"), json!({}))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    built(&client, elsewhere).await;
+
+    // A note says what to write: it builds, and the reason goes.
+    let answer = client
+        .post(
+            &format!("/api/script/scripts/{noted}/build"),
+            json!({ "note": "Open on the arrest, then the interview" }),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    built(&client, noted).await;
+    assert!(on_disk(&client, noted).get("buildWaits").is_none());
+    assert_eq!(
+        asked_in_chat(&client, noted),
+        vec!["Open on the arrest, then the interview".to_owned()]
+    );
+
+    // Once the channel is taught, the Build button builds it with no note.
+    let mut lesson = Skill::new("openings", "Open on the most shocking moment.");
+    lesson.key = Some("skill:@bodycam--script/openings".to_owned());
+    use_for_tests(&app, vec![lesson], Vec::new(), true);
+    let answer = client
+        .post(&format!("/api/script/scripts/{taught}/build"), json!({}))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    built(&client, taught).await;
+    assert!(on_disk(&client, taught).get("buildWaits").is_none());
 }
 
 // ── #201: one source, however its link is written ──

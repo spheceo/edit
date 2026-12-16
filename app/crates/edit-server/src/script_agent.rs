@@ -17,8 +17,21 @@
 //! Every write goes through `ScriptMode::update` (refused while another computer holds the script's lock), and the
 //! script's lock is touched as the turn works so it stays this computer's. A turn's cost is the job's.
 //!
-//! Not here (yet): learning a channel's style from a note, footage linked in a note brought in first, a hunt for more
-//! footage, the second pass with fresh eyes and compilations' reused cases.
+//! Before a build starts (`start_build`: the Build button's, and the first build an import starts by itself,
+//! imports.rs `start_first_build`), what holds it is asked, in one place:
+//! - footage still on its way (script/missing.rs `holding`): the build is kept on the script (`firstBuild`) and
+//!   starts by itself once the footage comes, is gone without, or its quick tries are over;
+//! - a channel's script with nothing taught and no note (scripting.ts `needsTeaching`; Sphe, Nov 18: "if you haven't
+//!   taught the scripting agents lessons and skills… it should just be empty"): it waits, why kept on the script
+//!   (`buildWaits`, which the phone's script page shows) until a build with a note, or one after the channel is
+//!   taught, starts; the web page says "Not taught yet" from the channel itself;
+//! - a note (or a revision's message) that may ask for more of the case's footage on YouTube goes to the footage
+//!   search first (script/finder.rs), which builds or revises after; both prompts say the search is Edit's, never
+//!   Claude's.
+//!
+//! Not here (yet): learning a channel's style from a note (style_learn.ts: the build doesn't read the channel's
+//! Script lane or its styles yet), footage linked in a note brought in first, the second pass with fresh eyes and
+//! compilations' reused cases.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -90,7 +103,9 @@ pub async fn build_route(
         .unwrap_or_default()
         .to_owned();
     let kind = given.get("kind").and_then(Value::as_str).map(str::to_owned);
-    answered(start_build(&app, &id, &note, kind.as_deref()))
+    // What the channel was taught, read fresh: a channel's script taught nothing and told nothing waits.
+    crate::skills::refresh(&app).await;
+    answered(start_build(&app, &id, &note, kind.as_deref()).map_err(NotStarted::message))
 }
 
 async fn revise_route(
@@ -570,23 +585,117 @@ impl scoped::Session for BuildTools {
     }
 }
 
-const BUILD_SYSTEM: &str = "You write video scripts from footage for a YouTube channel's editors. The script is a plan: footage clips (inclusive ranges of the transcript's word ids, in the order they play) and cut-ins (a narrator's paragraph between clips, read aloud as written). Tell the story in the footage's own words where they carry it, and narrate only what the footage can't: who, where, when, what happened between clips. Never invent facts; say in the report what you couldn't find. Narration never holds notes for the editor (put them in the item's notes). Build the plan with add_items (and remove_items, read_plan to check it), then call finish with a short report for the producer. Never show word ids or milliseconds in the report: give moments as [m:ss].";
+const BUILD_SYSTEM: &str = "You write video scripts from footage for a YouTube channel's editors. The script is a plan: footage clips (inclusive ranges of the transcript's word ids, in the order they play) and cut-ins (a narrator's paragraph between clips, read aloud as written). Tell the story in the footage's own words where they carry it, and narrate only what the footage can't: who, where, when, what happened between clips. Never invent facts; say in the report what you couldn't find. Narration never holds notes for the editor (put them in the item's notes). Bringing more of the case's footage in is Edit's footage search, which runs before you when the producer asks to find or get more footage and adds what it finds: you never add footage. Build the plan with add_items (and remove_items, read_plan to check it), then call finish with a short report for the producer. Never show word ids or milliseconds in the report: give moments as [m:ss].";
 
-/// Starts a build of script `id` (the note: what the person asked for).
+/// Said when a channel's script is asked to build with nothing to go on: taught nothing and told nothing.
+pub const UNTAUGHT: &str =
+    "This channel's scripts aren't taught yet. Tell the agent how to write this one.";
+/// Said when what the channel was taught can't be read now: never taken for untaught.
+pub const UNREAD: &str = "This channel's lessons couldn't be read just now. Try again in a moment.";
+
+/// Why a channel's script can't build now, or None (scripting.ts `needsTeaching`, routes.ts `waitsForTeaching`): a
+/// channel's script (a commentary too) is written only from what it was taught, so with nothing taught and no note it
+/// waits for the person to say what to write; lessons that can't be read now are never taken for untaught. Reads
+/// what's taught as last read (`skills::refresh` before it, by the caller).
+pub fn needs_teaching(app: &App, script: &Value, note: &str) -> Option<&'static str> {
+    let channel = store::text(script, "channel");
+    if channel.is_empty() {
+        return None;
+    }
+    if !crate::skills::known(app) {
+        return Some(UNREAD);
+    }
+    let taught = crate::skills::taught_anything(app, &crate::skills::places_of(channel, "script"));
+    (!taught && note.trim().is_empty()).then_some(UNTAUGHT)
+}
+
+/// Why a build didn't start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotStarted {
+    /// It waits, kept on the script (footage on its way: `firstBuild`; an untaught channel: `buildWaits`).
+    Waits(String),
+    /// It can't, as said.
+    Refused(String),
+}
+
+impl NotStarted {
+    pub fn message(self) -> String {
+        match self {
+            Self::Waits(line) | Self::Refused(line) => line,
+        }
+    }
+}
+
+/// A held build's reason (`buildWaits`) goes once anything that writes the script starts.
+fn clear_waits(app: &App, dir: &Path, script: &Value) {
+    if script.get("buildWaits").is_some() {
+        let _ = app.script.update(
+            dir,
+            |script| {
+                store::object(script).remove("buildWaits");
+            },
+            true,
+        );
+    }
+}
+
+/// Starts a build of script `id` (the note: what the person asked for), once nothing holds it: footage still on its
+/// way keeps it on the script to start by itself (script/missing.rs), and a channel's script taught nothing and told
+/// nothing waits (`needs_teaching`), each said as `NotStarted::Waits`. A note that may ask for more footage starts
+/// the footage search, which builds after (script/finder.rs). Reads and writes the script's JSON.
 pub fn start_build(
     app: &Arc<App>,
     id: &str,
     note: &str,
     kind: Option<&str>,
-) -> Result<Value, String> {
-    let (data, dir, script) = script_of(app, id)?;
+) -> Result<Value, NotStarted> {
+    let (data, dir, script) = script_of(app, id).map_err(NotStarted::Refused)?;
     if store::text(&script, "status") != "ready" {
-        return Err(
+        return Err(NotStarted::Refused(
             "The script's footage isn't ready yet: build it once it's imported.".to_owned(),
-        );
+        ));
     }
     if list(&script, "words").is_empty() {
-        return Err("The footage has no words to build from.".to_owned());
+        return Err(NotStarted::Refused(
+            "The footage has no words to build from.".to_owned(),
+        ));
+    }
+    if app.script.jobs.running(id) {
+        return Err(NotStarted::Refused(
+            "Claude is already writing this script.".to_owned(),
+        ));
+    }
+    // Footage still on its way: kept as the build to start by itself once it's here or its quick tries are over.
+    let holding = crate::script::missing::holding(&script);
+    if !holding.is_empty() {
+        let kept = json!({"note": note});
+        let _ = app.script.update(
+            &dir,
+            |script| {
+                let fields = store::object(script);
+                fields.insert("firstBuild".to_owned(), kept);
+                fields.remove("buildWaits");
+            },
+            true,
+        );
+        return Err(NotStarted::Waits(crate::script::missing::line(&holding)));
+    }
+    // Taught nothing and told nothing (or lessons unread): why, kept for whoever opens it, until a build starts.
+    if let Some(why) = needs_teaching(app, &script, note) {
+        let _ = app.script.update(
+            &dir,
+            |script| {
+                store::object(script).insert("buildWaits".to_owned(), json!(why));
+            },
+            true,
+        );
+        return Err(NotStarted::Waits(why.to_owned()));
+    }
+    clear_waits(app, &dir, &script);
+    // A note that may ask for more of the case's footage found on YouTube is read for that first.
+    if !store::truthy(script.get("commentary")) && crate::script::finder::may_ask(note) {
+        chat::add(&dir, chat::turn("user", note, None, false, &[]));
+        return crate::script::finder::start(app, id, note, true).map_err(NotStarted::Refused);
     }
     let title = store::text(&script, "title").to_owned();
     let work = Work {
@@ -607,9 +716,10 @@ pub fn start_build(
         .start(&data, id, &title, work, move |job| async move {
             build(&app_run, job, &id_run, &dir, &note, kind.as_deref()).await
         })
+        .map_err(NotStarted::Refused)
 }
 
-async fn build(
+pub(crate) async fn build(
     app: &Arc<App>,
     job: Job,
     id: &str,
@@ -919,7 +1029,7 @@ impl scoped::Session for TurnTools {
     }
 }
 
-const REVISE_SYSTEM: &str = "You change a video script as its producer asks. Read it first (read_script), make exactly the change asked with the tools (set_narration, add_cut_in, add_clip, remove_clips), checking facts on the web when the change needs them (search_web, read_page). Narration is read aloud as written: no notes for the editor in it. Leave everything not asked about as it is. End with one or two sentences saying what you changed.";
+const REVISE_SYSTEM: &str = "You change a video script as its producer asks. Read it first (read_script), make exactly the change asked with the tools (set_narration, add_cut_in, add_clip, remove_clips), checking facts on the web when the change needs them (search_web, read_page). Bringing more of the case's footage into the script is Edit's footage search, which runs before you when the producer asks to find or get more footage and adds what it finds: your tools read the web for research and never add footage. Narration is read aloud as written: no notes for the editor in it. Leave everything not asked about as it is. End with one or two sentences saying what you changed.";
 
 /// Starts a revision of script `id` as `request` asks.
 pub fn start_revise(app: &Arc<App>, id: &str, request: &str) -> Result<Value, String> {
@@ -940,6 +1050,11 @@ pub fn start_revise(app: &Arc<App>, id: &str, request: &str) -> Result<Value, St
     }
     let title = store::text(&script, "title").to_owned();
     chat::add(&dir, chat::turn("user", request, None, false, &[]));
+    clear_waits(app, &dir, &script);
+    // One that may ask for more of the case's footage found on YouTube is read for that first (script/finder.rs).
+    if !store::truthy(script.get("commentary")) && crate::script::finder::may_ask(request) {
+        return crate::script::finder::start(app, id, request, false);
+    }
     let (app_run, request, id_run) = (Arc::clone(app), request.to_owned(), id.to_owned());
     app.script.jobs.start(
         &data,
@@ -953,7 +1068,7 @@ pub fn start_revise(app: &Arc<App>, id: &str, request: &str) -> Result<Value, St
     )
 }
 
-async fn revise(
+pub(crate) async fn revise(
     app: &Arc<App>,
     job: Job,
     id: &str,

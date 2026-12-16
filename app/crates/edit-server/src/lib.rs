@@ -426,6 +426,8 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(thumbnails::resumers(&app));
             resumers.extend(script_import::resumers(&app));
             resumers.extend(script::imports::resumers(&app));
+            resumers.extend(script::missing::resumers(&app));
+            resumers.extend(script::finder::resumers(&app));
             cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }

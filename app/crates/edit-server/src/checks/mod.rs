@@ -15,6 +15,7 @@ pub mod speech;
 #[cfg(test)]
 mod tests;
 pub mod view;
+pub mod words;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -96,6 +97,7 @@ pub fn of_project(project: &Project, heard: &Heard) -> Vec<Value> {
     issues.extend(sounds::effects(&view));
     issues.extend(sounds::risers(&view));
     issues.extend(sounds::typing_off(&view));
+    issues.extend(words::issues(&view, &teasers, sections.outro));
     issues.extend(speech::issues(&view, heard, &teasers, has("bodycam-intro")));
     issues
 }
@@ -108,6 +110,7 @@ fn run(app: &App, project: &Project, heard: &Heard) -> Value {
     };
     let view = View::new(project);
     found.issues.extend(sounds::silent(app, &view, None));
+    found.issues.extend(words::fonts_missing(app, &view));
     let (censored, waiting) = edit_engine::censor::issues(project, app.media.cache(), true);
     found.issues.extend(censored);
     found.censors = waiting;

@@ -1150,6 +1150,23 @@ async fn previews_blocks_and_the_reader_read_cloud_ranges() {
     assert_eq!(read.status, StatusCode::PARTIAL_CONTENT, "{}", read.text());
     assert_eq!(read.bytes, bytes[..100].to_vec());
     assert_eq!(read.header("connection"), Some("close"));
+    let piece = "edit/pieces/v3/youtube/m8UqNAnazoc/proxy.mp4";
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(piece.into(), bytes.clone());
+    let url = format!(
+        "/api/cloud/preview?key={}",
+        cloud_media::encode_component(piece)
+    );
+    let read = ranged(&client, &url, "bytes=100-199").await;
+    assert_eq!(read.status, StatusCode::PARTIAL_CONTENT, "{}", read.text());
+    assert_eq!(read.bytes, bytes[100..200]);
+    let private = client
+        .get(&url.replace("proxy.mp4", "transcript.json"))
+        .await;
+    assert_eq!(private.status, StatusCode::BAD_REQUEST);
     let invalid = client.get("/api/cloud/preview?key=nope").await;
     assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
     assert!(invalid.text().contains("invalid cloud preview key"));
@@ -1972,6 +1989,8 @@ async fn only_the_mac_editing_a_project_fetches_its_footage_back() {
     })
     .await;
     assert!(!b.app.cloud_projects.holds_here(&id));
+    assert!(edit_server::effects::render::can_auto_render(&a.app, &id));
+    assert!(!edit_server::effects::render::can_auto_render(&b.app, &id));
 
     // B fetches nothing by itself, and an archive's restore it hears waits for A.
     refetch::look(&b.app, &id).await;

@@ -991,8 +991,8 @@ pub fn kept_from(dir: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Effects start with the server: its app and runtime noted, every project with effects watched and brought up to
-/// date, and each change to a project (an effect's clip placed) rendering what it needs.
+/// Effects start with the server: its app and runtime noted, existing folders watched for changes.
+/// Only edits and explicit requests should start rendering.
 pub fn start(app: &Arc<App>) {
     let effects = &app.effects;
     let _ = effects.app.set(Arc::downgrade(app));
@@ -1057,7 +1057,7 @@ pub fn start(app: &Arc<App>) {
             render::render_soon(&app, &change.id);
         }
     });
-    // The projects with effects folders here: watched, and their renders made (cheap when nothing's to do).
+    // Discovering a folder is not an edit.
     let app = Arc::clone(app);
     tokio::task::spawn_blocking(move || {
         let Ok(entries) = std::fs::read_dir(app.store.home().join("media")) else {
@@ -1069,7 +1069,6 @@ pub fn start(app: &Arc<App>) {
                 continue;
             }
             watch::watch(&app, &id);
-            render::render_soon(&app, &id);
         }
     });
 }

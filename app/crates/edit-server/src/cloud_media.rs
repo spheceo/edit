@@ -355,6 +355,13 @@ pub fn playback_path(key: &str, port: u16) -> String {
 
 /// Whether `/api/cloud/preview` serves `key`: footage, sounds and an effect's render, never exports or reviews.
 pub fn previewable(key: &str) -> bool {
+    // Older timelines still reference the proxy alongside the source's analysis files.
+    if let Some(piece) = key.strip_prefix("edit/pieces/v3/") {
+        return matches!(
+            piece.split('/').collect::<Vec<_>>().as_slice(),
+            [scheme, source, "proxy.mp4"] if !scheme.is_empty() && !source.is_empty()
+        );
+    }
     if ["edit/proxies/", "edit/originals/", "edit/excerpts/"]
         .iter()
         .any(|prefix| key.starts_with(prefix))

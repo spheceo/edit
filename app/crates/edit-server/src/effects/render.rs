@@ -155,10 +155,15 @@ impl Renders {
     }
 }
 
+/// Watchers also see sync writes. Only start automatic work where the result can be saved.
+pub fn can_auto_render(app: &App, project: &str) -> bool {
+    !app.effects.renders.stopped() && app.cloud_projects.holds_here(project)
+}
+
 /// Renders `project`'s effects once its code has settled (`SETTLE` after the last call).
 pub fn render_soon(app: &Arc<App>, project: &str) {
     let renders = &app.effects.renders;
-    if renders.stopped() {
+    if !can_auto_render(app, project) {
         return;
     }
     let Some(runtime) = app.effects.runtime() else {
@@ -172,6 +177,9 @@ pub fn render_soon(app: &Arc<App>, project: &str) {
             return;
         };
         app.effects.renders.settling.lock().remove(&id);
+        if !can_auto_render(&app, &id) {
+            return;
+        }
         if let Err(error) = start_renders(&app, &id, None, false, false).await {
             crate::diag::warn("effects", &format!("{id}: starting its renders: {error}"));
         }

@@ -292,6 +292,22 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     await d1.db.prepare('DELETE FROM "cleanup"').run();
   });
 
+  it("a review file a live version names again since it was queued is settled and kept; an unnamed one, or a retired version's, is deleted", async () => {
+    await d1.db.prepare('DELETE FROM "cleanup"').run();
+    const folder = "edit/reviews/p-lang/c602b072504f075c";
+    const meta = { fullKey: `${folder}/full.mp4`, languages: [{ code: "en", original: true }, { code: "es", key: `${folder}/es/video.mp4`, fullKey: `${folder}/es/full.mp4` }] };
+    await put(d1.db, "reviewVersions", { reviewId: "r-lang", n: 1, kind: "video", key: `${folder}/video.mp4`, posterKey: `${folder}/poster.jpg`, meta, createdBy: "m", createdAt: 1 });
+    await put(d1.db, "reviewVersions", { reviewId: "r-lang", n: 0, kind: "video", key: "edit/reviews/p-lang/old/video.mp4", meta: { fullKey: "edit/reviews/p-lang/old/full.mp4" }, createdBy: "m", createdAt: 1, deletedAt: 2 });
+    const queued = (target: string) => put(d1.db, "cleanup", { kind: "review-file", target, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const ids = await Promise.all([`${folder}/es/full.mp4`, `${folder}/es/full.mp4.old`, "edit/reviews/p-lang/old/full.mp4"].map(queued));
+    const deleted: { key: string; rowThere: boolean }[] = [];
+    vi.stubGlobal("fetch", r2(deleted));
+    expect(await emptyCleanups(await withState("d1"))).toEqual({ deleted: 2, failed: 0 });
+    expect(deleted.map((one) => one.key).sort()).toEqual([`${folder}/es/full.mp4.old`, "edit/reviews/p-lang/old/full.mp4"]);
+    for (const id of ids) expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(id).first()).toBeNull();
+    await d1.db.prepare('DELETE FROM "reviewVersions"').run();
+  });
+
   it("the R2 sweep's targets: one written again since it was planned is settled and kept, an old one deleted (r2_sweep.ts)", async () => {
     const queued = (target: string) => put(d1.db, "cleanup", { kind: "edit-sweep:footage", target, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
     const old = await queued("edit/originals/drive/oldOne1234/old.mp4");

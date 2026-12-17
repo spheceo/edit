@@ -674,6 +674,13 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
             await backend.settleCleanup(row.id, null);
             continue;
           }
+          // A review file a live version names again since it was queued stays (Dec 17: a re-share replaced in place wrote
+          // `languages` without their `fullKey`s, which queued es/full.mp4 and de/full.mp4; Edit copied the new files to
+          // the same keys minutes later and named them again, and this deleted them, so the page's Download found nothing).
+          if (row.target.startsWith("edit/reviews/") && env.DB !== undefined && (await namedByLiveReview(env.DB, row.target))) {
+            await backend.settleCleanup(row.id, null);
+            continue;
+          }
           await r2Fetch(r2, "DELETE", row.target, {}, { allow404: true });
           deleted += 1;
         }
@@ -706,6 +713,15 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
     if (due.length < 50) break;
   }
   return { deleted, failed };
+}
+
+/** Whether a live review version names `key`: its video, its poster, or any key in its meta (a language's included). */
+async function namedByLiveReview(db: D1, key: string): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT 1 FROM "reviewVersions" WHERE "deletedAt" IS NULL AND ("key" = ? OR "posterKey" = ? OR instr("meta", ?) > 0) LIMIT 1')
+    .bind(key, key, JSON.stringify(key))
+    .first();
+  return row !== null;
 }
 
 /** Whether `key` was written in the last `FRESH_MS` (null: it's gone already, nothing to keep). */

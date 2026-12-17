@@ -8,6 +8,15 @@ The one list of work that isn't done. An item is deleted from this file when it'
 
 - **Trello cards on the shared Raw Channels board (#104)**: once the relay is deployed with board/list names (the next nightly), check a pasted Daily Interrogation card on a shared-board list picks its channel, including one remembered from an earlier pick.
 
+## The narrator's recording in a new edit (Dec 17)
+
+On nightly-145 a channel narrated by the team's recording (Fear Factory, courtroom, interrogation) has no way to give it with the edit: the recording goes into the editor chat after the edit is made, and the agent has to be asked to place it (`place_voiceovers`). The old server's behaviour is the spec: `git show nightly-137:app/apps/server/src/script.ts` (`followOn` at 3295, the Doc's link at 1017–1060 and 1232) and `voiceover.ts`.
+
+- **Give the recording with the edit, and place it by itself**: the New edit dialog's voice-over picker went in the redesign (4d6fcfd3, `voiceFile` in `Home.tsx`: uploaded as `voiceover-<client>` right after the project was made). Bring it back with no new toggle or line: a recording dropped on the Script field goes up with the edit, and `script_import.rs` `follow_on` places it once the footage is in (it already places audio that is in the project and not on the timeline, but a new edit never has any by then). A recording dropped in the chat later, on an edit whose cut-ins have no voice-over or only the stand-in's, should be placed the same way without asking. Then fix `lib/types.ts`'s `NARRATION` comment, which still talks about "the new project's voice-over box".
+- **A recording linked in the Doc isn't fetched**: "Voice-over: <Drive link>", "VO - <link>", "Recording: <link>" anywhere in the script (old `fetchRecording`, the note on the first narration). `script_import.rs`'s header lists it under "Not here (yet)". Goes in `follow_on` before the placing, through `drive_import.rs`.
+- **No stand-in voice while the recording isn't there**: `follow_on`'s `"recording"` arm does nothing without audio, so a courtroom or interrogation edit is laid out silent. The old server voiced what no recording read in the house voice, named as a stand-in (`STAND_IN` takes), and `place` replaced those takes when the recording came (`voiceover.ts` 141–147: a cut-in no recording reads keeps its stand-in, never silence). The `narration_held` hold still applies.
+- **A Fear Factory Doc previewed "1 source · 0 cut-ins" (Dec 17 screenshot, `docs.google.com/document/d/1jy-yia6Oxb9_O-yD9DPJ3RCTkp5hOB3LmTjb7vT-c1s`)**: with no cut-ins the recording has nothing to be placed on. Find whether the Doc really has no narration or `script/preview.rs` misses this channel's way of writing it (old: the Bun server's preview on the same Doc).
+
 ## Edit agent, remaining Bun parity checks
 
 Compare with `git show cb3615f2:app/apps/server/src/<file>` and the tests under `app/apps/server/test/`. Leave commentary and horror out (#207). The detailed test cases are in MIGRATION_HANDOFF.md, sections 6–8.
@@ -27,6 +36,9 @@ Compare with `git show cb3615f2:app/apps/server/src/<file>` and the tests under 
 - **Computers reached from the phone, on a Mac (`tunnel.ts`, `awake.ts`, host.ts `POST /api/host/mode`; Dec 9, proven on mandalorian through dev)**: on an Apple Silicon Mac, check the pinned cloudflared's `.tgz` unpacks and runs (Gatekeeper), the tunnel connects within seconds of sign-in, and Settings → Background → "Keep running when closed": on, closing the window leaves Edit serving (gone from the Dock) and `caffeinate -s` held on power; off while the service serves, the window stays working and the server stops a minute after the window closes, and isn't back at the next login.
 
 ## Prod ops & follow-ups
+
+- **Spanish and German downloads of p1795434371577-2639's review (Dec 17)**: `es/full.mp4` and `de/full.mp4` were deleted from R2 by a queued cleanup (fixed in the relay's `emptyCleanups`, 1b4906ac); the meta still names them. Once a nightly has deployed the relay, share the project again in English, Spanish and German so they're uploaded again. Sharing before then deletes them again.
+- **`Unfold must not be polled after it returned Poll::Ready(None)`**: a tokio worker panic, 144 times in one day of nightly-145's `serve.log` on mandalorian. One of the `stream::unfold` response streams (`routes/streams.rs`, `routes/waits.rs`, `http/files.rs`, `drive.rs`, `cloud_blocks.rs`) is polled after it ended.
 
 - **M1 recording gaps** — Measure dialog latency independently from screenshot timestamps. Replace the screenshot loop if it misses transitions under load. The New edit click had a 7.8-second capture gap.
 - **Missing dev scripts** — Identify the dev cloud rows behind the 42 missing body warnings on the M1. Recover from verified same-revision dev copies if available. No matching titles in the Linux dev home. Leave shared rows intact until recovery is settled.

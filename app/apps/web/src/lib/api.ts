@@ -138,7 +138,8 @@ export interface FsListing {
   path: string;
   parent: string | null;
   entries: FsEntry[];
-  places: { name: string; path: string }[];
+  /** Finder's folders, Home, then each drive plugged in (`drive`). */
+  places: { name: string; path: string; drive?: boolean }[];
   /** Edit may not open this folder (the server's 403): macOS's privacy settings keep it, or its permissions do. No entries then. */
   refused?: "privacy" | "permission";
 }

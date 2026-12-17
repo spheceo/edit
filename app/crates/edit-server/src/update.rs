@@ -572,12 +572,18 @@ pub(crate) async fn refreshed(app: &App) -> Result<Value, String> {
 
 /// The current state, asking GitHub first if it's been a while. A temporary
 /// outage leaves the last known state visible to the UI.
-pub async fn status(app: &App) -> Value {
-    refreshed(app).await.unwrap_or_else(|_| snapshot(app))
+pub async fn status(app: &Arc<App>) -> Value {
+    // The window gives up after five seconds. Keep the shared check alive
+    // if its HTTP request goes away so the next poll can use the result.
+    let checking = Arc::clone(app);
+    match tokio::spawn(async move { refreshed(&checking).await }).await {
+        Ok(Ok(state)) => state,
+        _ => snapshot(app),
+    }
 }
 
 /// Switches channel and asks GitHub again.
-pub async fn set_channel(app: &App, channel: &str) -> Result<Value, String> {
+pub async fn set_channel(app: &Arc<App>, channel: &str) -> Result<Value, String> {
     if channel != "nightly" && channel != "stable" {
         return Err(format!("no such channel: {channel} (nightly or stable)"));
     }
@@ -1209,7 +1215,7 @@ mod tests {
             sources.enabled = Some(true);
         });
         let other = app.clone();
-        let request = tokio::spawn(async move { status(&other).await });
+        let request = tokio::spawn(async move { refreshed(&other).await });
         let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .unwrap()

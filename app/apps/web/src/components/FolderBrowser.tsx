@@ -1,8 +1,9 @@
 // Folders on the Mac running Edit (`/api/fs`, so it works over Tailscale too),
 // browsed the same way wherever Edit asks for one: importing media, and where
-// exports go.
+// exports go. Drives plugged in sit under the places, a little apart, as
+// Finder's Locations do.
 
-import { AudioLines, ChevronRight, CircleArrowDown, Clapperboard, FileText, Film, FolderPlus, House, Image, Monitor, Music, type LucideIcon } from "lucide-react";
+import { AudioLines, ChevronRight, CircleArrowDown, Clapperboard, FileText, Film, FolderPlus, HardDrive, House, Image, Monitor, Music, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { api, type FsEntry, type FsListing } from "../lib/api";
@@ -149,15 +150,16 @@ export function FolderBrowser({
     <div className="flex min-h-0 flex-1">
       <aside className="flex w-44 shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-line p-2">
         {heading && <div className="px-2 pt-1 pb-2 text-[13px] font-medium text-muted">{heading}</div>}
-        {listing?.places.map((place) => {
-          const Glyph = GLYPHS[place.name] ?? House;
+        {listing?.places.map((place, index) => {
+          const Glyph = place.drive ? HardDrive : (GLYPHS[place.name] ?? House);
           const here = listing.path === place.path;
+          const firstDrive = place.drive && !listing.places[index - 1]?.drive;
           return (
             <button
               key={place.path}
               type="button"
               onClick={() => onGo(place.path)}
-              className={cx("flex h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-left text-[13px] transition-colors", here ? "bg-active text-fg" : "text-muted hover:bg-hover hover:text-fg")}
+              className={cx("flex h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-left text-[13px] transition-colors", firstDrive && "mt-3", here ? "bg-active text-fg" : "text-muted hover:bg-hover hover:text-fg")}
             >
               <Glyph size={14} className="shrink-0 text-[#62acf2]" />
               <span className="min-w-0 flex-1 truncate">{place.name}</span>

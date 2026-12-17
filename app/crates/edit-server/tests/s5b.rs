@@ -1883,6 +1883,74 @@ async fn the_update_is_found_per_channel_checked_and_swapped_in() {
     until("the restart is asked for", edit_server::update::restarting).await;
 }
 
+/// The window may disconnect before GitHub answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_check_finishes_after_the_client_disconnects() {
+    let _turn = SERIAL.lock().await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let answers = Arc::new(tokio::sync::Semaphore::new(0));
+    let github = Router::new().route(
+        "/releases",
+        get({
+            let (asked, answers) = (Arc::clone(&asked), Arc::clone(&answers));
+            move || async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let _open = answers.acquire().await.unwrap();
+                Json(json!([{
+                    "tag_name": "nightly-99999",
+                    "published_at": "2026-12-01T00:00:00Z",
+                    "draft": false,
+                    "assets": ([
+                        format!("edit-{}.tar.gz", edit_server::update::asset_target()),
+                        format!("Edit-{}.zip", edit_server::update::asset_target()),
+                    ].map(|name| json!({
+                        "name": name,
+                        "browser_download_url": "http://127.0.0.1:9/edit",
+                        "size": 1,
+                        "digest": format!("sha256:{}", "0".repeat(64)),
+                    }))),
+                }]))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}/releases", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, github).await.unwrap() });
+    let home = Home::new();
+    let client = Client::open(&home);
+    client.app.updater.use_sources(|sources| {
+        sources.api = api;
+        sources.feed = None;
+        sources.enabled = Some(true);
+    });
+
+    // Drop the request future just as the server does on disconnect, after the
+    // check starts but before the release server is allowed to reply.
+    tokio::select! {
+        _ = client.get("/api/update") => panic!("returned before GitHub answered"),
+        _ = until("GitHub receives the check", || asked.load(Ordering::SeqCst) > 0) => {}
+    }
+    answers.add_permits(1);
+    let began = std::time::Instant::now();
+    loop {
+        let now = client.get("/api/update").await.json();
+        if now["latest"] == "nightly-99999" {
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "never found, GitHub asked {} time(s): {now}",
+            asked.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "the original check completed"
+    );
+}
+
 // ── The tunnel's door ──
 
 fn b64(bytes: &[u8]) -> String {

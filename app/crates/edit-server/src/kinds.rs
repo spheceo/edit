@@ -175,6 +175,15 @@ pub fn may_edit(style: Style, given: Option<&HashSet<String>>) -> bool {
     given.is_none_or(|given| given.contains(&format!("edit.{}", style_name(style))))
 }
 
+/// Whether they may make a full edit of `style` on a project of `channel`: a channel's edit is theirs once they're
+/// given the channel, whatever kinds they hold (as `may_work`); one of no channel goes by the kind (`may_edit`).
+pub fn may_edit_on(style: Style, channel: Option<&str>, given: Option<&HashSet<String>>) -> bool {
+    if on_channel(channel) {
+        return may_channel(channel, given);
+    }
+    may_edit(style, given)
+}
+
 /// Whether they may make full edits of any style.
 pub fn edits_any(given: Option<&HashSet<String>>) -> bool {
     given.is_none_or(|given| given.iter().any(|perm| perm.starts_with("edit.")))
@@ -268,6 +277,19 @@ mod tests {
         };
         assert!(may_work(&footage, Some(&subtitler)));
         assert!(may_start(Style::Courtroom, Some(&subtitler)));
+        // Given a channel and no kinds: its edits take a script, anything of no channel or another channel doesn't.
+        let channel_only = perms(&["use", "channel.fear-factory"]);
+        assert!(may_edit_on(
+            Style::Bodycam,
+            Some("fear-factory"),
+            Some(&channel_only)
+        ));
+        assert!(!may_edit_on(Style::Bodycam, None, Some(&channel_only)));
+        assert!(!may_edit_on(
+            Style::Bodycam,
+            Some("other"),
+            Some(&channel_only)
+        ));
         assert!(!may_edit(Style::Courtroom, Some(&subtitler)));
     }
 

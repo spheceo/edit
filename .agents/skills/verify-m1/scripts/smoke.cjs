@@ -54,7 +54,13 @@ async function main() {
   verifyServer();
   step = 'launch T3 Chromium';
   assert(chrome, 'Set EDIT_SMOKE_CHROME to T3 Chrome Headless Shell');
-  const browser = await require(playwright).chromium.launch({ executablePath: chrome, headless: true, slowMo: 250 });
+  // These flags apply only to the disposable offscreen browser.
+  const browser = await require(playwright).chromium.launch({
+    executablePath: chrome,
+    headless: true,
+    slowMo: 250,
+    args: ['--enable-unsafe-webgpu', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+  });
   const frames = fs.mkdtempSync(path.join(home, 'smoke-frames-'));
   let recording;
   let finished = false;
@@ -83,13 +89,12 @@ async function main() {
     // including pauses and failures, even when the M1 drops frames under load.
     async function capture() {
       const mask = [
-        page.locator('aside > div > div:first-child, header img, [title^="Started by "], [data-option], [data-group]'),
-        page.getByRole('row').filter({ hasNotText: runId }),
+        page.locator('aside > div > div:first-child, header img, [title^="Started by "]'),
       ];
-      while (!finished && new URL(page.url()).origin === origin) {
+      while (!finished && page.url() === projectURL) {
         const file = path.join(frames, times.length + '.jpg');
         try {
-          await page.screenshot({ path: file, quality: 80, mask, maskColor: '#151515', timeout: 2000 });
+          await editor.screenshot({ path: file, quality: 80, mask, maskColor: '#151515', timeout: 2000 });
           times.push(performance.now());
         } catch (error) {
           if (page.isClosed()) break;
@@ -107,7 +112,6 @@ async function main() {
     step = 'open Edits and New edit';
     await page.goto(origin, { waitUntil: 'domcontentloaded' });
     await edits();
-    recording = capture();
     await button('New edit').click();
     const form = page.locator('form').filter({ has: page.getByRole('heading', { name: 'New edit', exact: true }) });
     step = 'choose existing channel';
@@ -128,47 +132,45 @@ async function main() {
     const projectURL = page.url();
     await titleInput(title).waitFor();
     console.log('Created blank edit and opened editor:', title);
-    await delay(1200);
+    recording = capture();
+    diagnostics.webGPU = await page.evaluate(async () => {
+      const adapter = await navigator.gpu?.requestAdapter();
+      return adapter ? { vendor: adapter.info.vendor, architecture: adapter.info.architecture } : null;
+    });
+    console.log('Offscreen graphics requested SwiftShader software rendering');
+    await delay(1000);
 
-    step = 'look for the disposable edit on Home';
+    step = 'rename via editor header and wait for save';
+    const saved = page.waitForResponse((response) =>
+      response.url() === origin + '/api/projects/' + new URL(projectURL).pathname.split('/')[2] &&
+      response.request().method() === 'PUT', { timeout: 15000 });
+    await Promise.all([saved, (async () => {
+      await titleInput(title).fill(renamed);
+      await editor.locator('header input:focus').press('Enter');
+    })()]);
+    assert((await saved).ok(), 'Rename save failed');
+    await titleInput(renamed).waitFor();
+
+    step = 'reload the same editor';
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    assert.equal(page.url(), projectURL);
+    await titleInput(renamed).waitFor();
+    console.log('Renamed through the editor header and verified the same URL and title after reload:', projectURL);
+    await delay(1500);
+    finished = true;
+    await recording;
+
+    step = 'observe the disposable edit in Home search';
     await button('All projects').click();
     await edits();
     const search = page.getByPlaceholder('Search everything by name…');
     await search.fill(runId);
-    const foundOnHome = await row(title).waitFor({ timeout: 5000 }).then(() => true, (error) => {
+    const foundOnHome = await row(renamed).waitFor({ timeout: 5000 }).then(() => true, (error) => {
       if (error.name !== 'TimeoutError') throw error;
       return false;
     });
-    if (foundOnHome) {
-      step = 'rename via Home row context menu';
-      await row(title).click({ button: 'right' });
-      await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
-      const input = page.locator('input:focus');
-      assert.equal(await input.inputValue(), title);
-      await input.fill(renamed);
-      await input.press('Enter');
-      await row(renamed).waitFor();
-      step = 'reload Home and reopen the renamed project';
-      await page.reload({ waitUntil: 'domcontentloaded' });
-      await edits();
-      await search.fill(runId);
-      await row(renamed).click();
-      await page.waitForURL(projectURL);
-    } else {
-      console.warn('Home search did not list the disposable edit within five seconds. Checking rename in the editor.');
-      step = 'rename via editor title';
-      await page.goto(projectURL, { waitUntil: 'domcontentloaded' });
-      await titleInput(title).fill(renamed);
-      await titleInput(title).press('Enter');
-      await titleInput(renamed).waitFor();
-      // Let the editor's debounced autosave finish before reloading.
-      await delay(2000);
-      step = 'reload the same editor';
-      await page.reload({ waitUntil: 'domcontentloaded' });
-    }
-    await titleInput(renamed).waitFor();
-    console.log('Renamed and reloaded the same editor');
-    await delay(1500);
+    if (foundOnHome) console.log('Home search listed the disposable edit');
+    else console.warn('Finding: Home search did not list the disposable edit within five seconds.');
 
     if (process.argv.includes('--cleanup') && foundOnHome) {
       step = 'delete verified disposable project from this dev home';

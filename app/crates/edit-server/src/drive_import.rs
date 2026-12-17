@@ -123,6 +123,14 @@ pub struct Listed {
 
 /// A folder's videos, by name.
 pub async fn videos_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
+    listed_in(app, folder, "video/").await
+}
+
+pub(crate) async fn pdfs_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
+    listed_in(app, folder, "application/pdf").await
+}
+
+async fn listed_in(app: &App, folder: &str, mime: &str) -> Result<Vec<Listed>, String> {
     let mut files: Vec<Value> = Vec::new();
     let mut page = String::new();
     loop {
@@ -171,7 +179,7 @@ pub async fn videos_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
         .filter(|file| {
             file.get("mimeType")
                 .and_then(Value::as_str)
-                .is_some_and(|kind| kind.starts_with("video/"))
+                .is_some_and(|kind| kind.starts_with(mime))
         })
         .filter_map(|file| {
             Some(Listed {

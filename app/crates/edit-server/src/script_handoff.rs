@@ -13,8 +13,7 @@
 //! Script mode's `GET .../edit` answers from it. The script's case names come with it (`research/<project>/
 //! names.json`). A compilation's reused case given as its earlier script's Doc brings that whole script in after its
 //! transition, its ranges and words as written (`read_cases`: the text its import kept, else the Doc read again); one
-//! given as its finished video plays whole. Not here (yet): a Drive folder's recordings sent up first, the channel
-//! token's check for a channel given since sign-in, and the script's research reports carried over.
+//! given as its finished video plays whole. Research comes with the script and a channel grant is checked before creating a project.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -536,6 +535,30 @@ fn carry_names(app: &App, script: &str, project: &str) {
     let Ok(dir) = store::script_dir(&data, script) else {
         return;
     };
+    let path = app
+        .store
+        .home()
+        .join("research")
+        .join(project)
+        .join("articles.json");
+    if !path.exists() {
+        use sha2::{Digest, Sha256};
+        let research = crate::script::research::shown(&dir);
+        let articles:Vec<Value>=research.get("articles").and_then(Value::as_array).into_iter().flatten().filter_map(|a|{
+            let url=a.get("url")?.as_str()?;
+            let id=format!("{:x}",Sha256::digest(url.as_bytes())).chars().take(16).collect::<String>();
+            let summary=text(a,"summary");
+            let body=std::iter::once(summary).chain(a.get("facts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)).collect::<Vec<_>>().join("\n");
+            Some(json!({"id":id,"url":url,"title":text(a,"title"),"outlet":text(a,"outlet"),"summary":summary,"published":a.get("published").and_then(Value::as_str),"text":body}))
+        }).collect();
+        if !articles.is_empty() {
+            if let Err(e) = std::fs::create_dir_all(app.store.home().join("research").join(project))
+                .and_then(|()| write_atomic(&path, json!(articles).to_string().as_bytes()))
+            {
+                diag::warn("script", &format!("{project}: carrying research: {e}"));
+            }
+        }
+    }
     let names = crate::names::kept(&dir.join("names.json"));
     if names.is_empty() || !crate::names::known(app, project).is_empty() {
         return;
@@ -550,12 +573,132 @@ fn carry_names(app: &App, script: &str, project: &str) {
     diag::info("script", &said);
 }
 
+// A folder case imported by the older writer is one joined master, not
+// a downloadable Drive file. Name it by content and start a resumable
+// upload. The importing computer can cut immediately using edit-shared.
+async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<(), String> {
+    if text(script, "sourceKind") != "compilation" {
+        return Ok(());
+    }
+    let Some(parts) = script.get_mut("parts").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for part in parts {
+        let url = text(part, "url").to_owned();
+        if part.get("mediaSource").is_some()
+            || !matches!(crate::script::imports::drive_of(&url), Ok((true, _)))
+        {
+            continue;
+        }
+        let manifest: Value = std::fs::read(dir.join("compilation/videos.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let index=manifest.get("videos").and_then(Value::as_array).and_then(|rows|rows.iter().position(|v|text(v,"url")==url)).ok_or("Start the edit on the computer that imported the Drive folder. Its joined recording is missing here.")?;
+        let file = dir.join("compilation").join(format!("{index:02}.mp4"));
+        let meta = tokio::fs::symlink_metadata(&file).await.map_err(|_| {
+            "The Drive folder's master is missing. Start the edit on the computer that imported it."
+        })?;
+        if !meta.is_file() || !app.cloud.enabled() {
+            return Err("A folder master needs its original file and a cloud connection.".into());
+        }
+        let (hashing, path) = (Arc::clone(app), file.clone());
+        let hex =
+            tokio::task::spawn_blocking(move || crate::cloud_media::sha256_file(&hashing, &path))
+                .await
+                .map_err(|e| e.to_string())??;
+        let source = format!("sha256:{hex}");
+        let name = format!("{}.mp4", text(part, "title"));
+        let record = crate::cloud_media::get_record(app, &source).await?;
+        let key = record
+            .as_ref()
+            .map(|r| r.original_key.clone())
+            .filter(|key| !key.is_empty())
+            .unwrap_or_else(|| crate::script::streamed::original_key(&source, &name));
+        if !key.starts_with(&format!("edit/originals/sha256/{hex}/")) || key.contains("..") {
+            return Err("Invalid Drive folder master key.".into());
+        }
+        if record.is_none() {
+            crate::cloud_media::put_record(
+                app,
+                json!({"source":source,"name":name,"originalKey":key,"size":meta.len()}),
+            )
+            .await?;
+        }
+        crate::script::streamed::keep_shared(dir, Some(&file), &source, &key);
+        if crate::cloud_media::ready_original(record.as_ref()).is_none() {
+            crate::cloud_media::upload_later(
+                app,
+                crate::cloud_media::Upload {
+                    file: file.to_string_lossy().into_owned(),
+                    source: source.clone(),
+                    size: meta.len(),
+                    duration: number(part, "durationMs") / 1000.,
+                    original_key: key.clone(),
+                    upload_original: true,
+                    proxy: None,
+                    local: None,
+                    remove_after: None,
+                    name: Some(name),
+                },
+            );
+        }
+        let body = store::object(part);
+        body.insert("mediaSource".into(), json!(source));
+        body.insert("originalKey".into(), json!(key));
+        let (weak, dir) = (Arc::downgrade(app), dir.to_owned());
+        let path = file.to_string_lossy().into_owned();
+        tokio::spawn(async move {
+            // Finish when the upload lands or its job stops. A later handoff
+            // checks the registry again if the app quits while sending.
+            while let Some(app) = weak.upgrade() {
+                if !app.cloud_media.uploading_now(&path) {
+                    if crate::cloud_media::get_record(&app, &source)
+                        .await
+                        .is_ok_and(|r| {
+                            crate::cloud_media::ready_original(r.as_ref()).as_deref()
+                                == Some(key.as_str())
+                        })
+                    {
+                        let _ = app.script.update(
+                            &dir,
+                            |kept| {
+                                if let Some(current) = kept
+                                    .get_mut("parts")
+                                    .and_then(Value::as_array_mut)
+                                    .and_then(|p| {
+                                        p.iter_mut().find(|p| {
+                                            text(p, "url") == url && p.get("mediaSource").is_none()
+                                        })
+                                    })
+                                {
+                                    let fields = store::object(current);
+                                    fields.insert("mediaSource".into(), json!(source));
+                                    fields.insert("originalKey".into(), json!(key));
+                                }
+                            },
+                            false,
+                        );
+                    }
+                    break;
+                }
+                drop(app);
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
+    Ok(())
+}
+
 /// Makes an Edit project from script `id` and starts its import: the project's id.
 pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<String, String> {
     if !store::id_ok(id) {
         return Err("no such script".to_owned());
     }
     let data = crate::script::data_of(app);
+    if app.script.working(id) {
+        return Err("The script is still being worked on. Start the edit once it finishes.".into());
+    }
     let failed_here = store::script_dir(&data, id)
         .ok()
         .filter(|dir| dir.join("script.json").is_file())
@@ -592,6 +735,13 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         Some(channel) => crate::channels::style_of(channel),
         None => style_of(text(&given, "kind")),
     };
+    if let Some(channel) = &channel {
+        if !crate::channels::token_carries(app, &[crate::channels::key_of(channel).to_owned()])
+            .await
+        {
+            return Err(format!("{} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.",crate::channels::title_of(channel)));
+        }
+    }
     let granted = app.store.signed.granted();
     if channel.is_none() && !crate::kinds::may_edit(style, granted.as_deref()) {
         return Err(crate::kinds::cant_make(&format!(
@@ -608,6 +758,26 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         .map_err(|error| error.message)?,
         None => Settings::default(),
     };
+    let mut given = given;
+    if let Ok(dir) = store::script_dir(&data, id) {
+        if dir.join("script.json").is_file() && !app.script.working(id) {
+            if crate::script::exact::waits(app, id) {
+                return Err("The chosen footage is waiting for transcription credit. Edit will retry every 30 minutes.".into());
+            }
+            match crate::script::exact::refine(app, &dir).await {
+                Err(error) if crate::script::exact::waits(app, id) => return Err(error),
+                Ok(()) => given = store::read(&dir).map_err(|e| e.message)?,
+                Err(error) => diag::warn(
+                    "script",
+                    &format!("{id}: starting with rough words: {error}"),
+                ),
+            }
+        }
+    }
+    if let Ok(dir) = store::script_dir(&data, id) {
+        folder_masters(app, &dir, &mut given).await?;
+        crate::script::share_words::share(app, &dir, &given).await;
+    }
     let parsed = to_parsed(&given, &read_cases(app, &given).await?)?;
     let count = parsed.blocks.len();
     let title = text(&given, "title").to_owned();

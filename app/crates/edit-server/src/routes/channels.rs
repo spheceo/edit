@@ -1078,7 +1078,13 @@ async fn mark_later(State(app): State<Arc<App>>, request: Request) -> ApiResult<
     Ok(ok(if back {
         json!({ "key": key, "back": true })
     } else {
-        json!({ "key": key, "done": true })
+        let mut result = json!({ "key": key, "done": true });
+        if let Some(project) = key.strip_prefix("edit:") {
+            if let Some(moved) = crate::script::trello::follow(&app, project, true).await {
+                crate::script::store::object(&mut result).insert("trello".into(), moved);
+            }
+        }
+        result
     }))
 }
 

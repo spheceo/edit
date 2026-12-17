@@ -229,6 +229,17 @@ pub async fn transcribe(
     length_ms: f64,
     on_progress: Option<Progress>,
 ) -> Result<Transcript, String> {
+    transcribe_with(app, file, target, length_ms, on_progress, None).await
+}
+
+async fn transcribe_with(
+    app: &App,
+    file: &Path,
+    target: &Path,
+    length_ms: f64,
+    on_progress: Option<Progress>,
+    case: Option<(&Path, &Value)>,
+) -> Result<Transcript, String> {
     if helper().is_some() {
         match hear(file, target, length_ms, on_progress).await {
             Ok(transcript) => return Ok(transcript),
@@ -241,7 +252,11 @@ pub async fn transcribe(
             ),
         }
     }
-    crate::transcribe::transcribe_file(app, &file.to_string_lossy(), target, &[], false)
+    let names = match case {
+        Some((dir, script)) => super::turns::names_of(app, dir, script).await,
+        None => Vec::new(),
+    };
+    crate::transcribe::transcribe_file(app, &file.to_string_lossy(), target, &names, false)
         .await
         .map_err(|error| error.message().to_owned())?;
     Transcript::read(target).ok_or_else(|| "Scribe's transcript couldn't be read.".to_owned())
@@ -255,6 +270,7 @@ pub(super) async fn first_words(
     folder: &Path,
     url: &str,
     length: f64,
+    case: (&Path, &Value),
 ) -> Result<Transcript, String> {
     let video = super::sources::video_id(url);
     let source = video
@@ -267,16 +283,19 @@ pub(super) async fn first_words(
         });
     let target = folder.join("transcript.json");
     let Some(source) = source else {
-        return transcribe(app, file, &target, length, None).await;
+        return transcribe_with(app, file, &target, length, None, Some(case)).await;
     };
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let marker = folder.join("source.txt");
     let captions = folder.join("captions.json");
+    let partial = folder.join("partial.json");
     if let Ok(saved) = std::fs::read_to_string(&marker) {
         let cached = if saved == format!("{source}\ntranscript.json") {
             Some(&target)
         } else if saved == format!("{source}\ncaptions.json") {
             Some(&captions)
+        } else if saved == format!("{source}\npartial.json") {
+            Some(&partial)
         } else {
             None
         };
@@ -311,11 +330,20 @@ pub(super) async fn first_words(
                     .as_ref()
                     .and_then(Transcript::from_json)
                     .filter(|t| {
-                        t.heard.is_none() && t.model.starts_with("scribe") && !t.words.is_empty()
+                        !t.words.is_empty()
+                            && t.heard.as_ref().map_or_else(
+                                || t.model.starts_with("scribe"),
+                                |spans| !spans.is_empty(),
+                            )
                     })
                 {
-                    write_atomic(&target, text.as_bytes()).map_err(|e| e.to_string())?;
-                    return finish(heard, &target);
+                    let dest = if heard.heard.is_some() {
+                        &partial
+                    } else {
+                        &target
+                    };
+                    write_atomic(dest, text.as_bytes()).map_err(|e| e.to_string())?;
+                    return finish(heard, dest);
                 }
             }
         }
@@ -326,6 +354,67 @@ pub(super) async fn first_words(
             return finish(words, &captions);
         }
     }
-    let heard = transcribe(app, file, &target, length, None).await?;
+    let heard = transcribe_with(app, file, &target, length, None, Some(case)).await?;
     finish(heard, &target)
+}
+
+/// Stretches already heard exactly in Edit, on the joined script clock.
+/// A name counts only when each recording was heard with that hint.
+#[derive(Default)]
+pub(super) struct Spans {
+    times: Vec<[f64; 2]>,
+    terms: Vec<String>,
+}
+impl Spans {
+    pub fn whole(&mut self, t: &Transcript, offset: f64, length: f64) {
+        self.include(
+            &Transcript {
+                heard: Some(vec![[0., length / 1000.]]),
+                keyterms: t.keyterms.clone(),
+                ..Default::default()
+            },
+            offset,
+        );
+    }
+    pub fn include(&mut self, t: &Transcript, offset: f64) {
+        let Some(spans) = &t.heard else { return };
+        self.terms = t
+            .keyterms
+            .iter()
+            .filter(|name| {
+                self.times.is_empty()
+                    || self
+                        .terms
+                        .iter()
+                        .any(|old| old.to_lowercase() == name.to_lowercase())
+            })
+            .cloned()
+            .collect();
+        self.times.extend(
+            spans
+                .iter()
+                .filter(|[a, b]| a.is_finite() && b.is_finite() && a < b)
+                .map(|[a, b]| [offset + (a * 1000.).round(), offset + (b * 1000.).round()]),
+        );
+    }
+    pub fn save(&self, fields: &mut serde_json::Map<String, Value>) {
+        if !self.times.is_empty() {
+            fields.insert("exact".into(), serde_json::json!(self.times));
+            fields.insert("exactKeyterms".into(), serde_json::json!(self.terms));
+        }
+    }
+}
+#[test]
+fn shared_hearings_use_joined_times_and_common_hints() {
+    let mut kept = Spans::default();
+    let mut t = Transcript {
+        heard: Some(vec![[1., 2.2]]),
+        keyterms: vec!["Amy".into(), "Tom".into()],
+        ..Default::default()
+    };
+    kept.include(&t, 0.);
+    t.keyterms = vec!["amy".into()];
+    kept.include(&t, 5000.);
+    assert_eq!(kept.times, [[1000., 2200.], [6000., 7200.]]);
+    assert_eq!(kept.terms, ["amy"]);
 }

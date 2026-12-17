@@ -6,17 +6,9 @@
 //! can put right, a refusal the same every time, a long wait like Drive's day) or still not here after them holds
 //! nothing: the build starts, and writes from what came.
 //!
-//! The hold is the build kept on the script (`firstBuild`, script_agent.rs `start_build`), and what ends it is named:
-//! the recording arriving (its import runs again, and starts the build as it ends ready), the person going on without
-//! it (Write without it: `skip_missing`), or its quick tries running out. The tries are a row in the job table
-//! (`missing:<id>`, waiting until the soonest try, `waiting_on: passing` so the connection coming back wakes it), so
-//! a restart keeps them, and only the computer that ran the import has one. Each recording's tries and next try are
-//! kept on its line of `missing` (`tries`, `nextAt`); a try fetches only the recordings due, and the import runs again
-//! only once one of them came.
-//!
-//! Not here (yet), Bun's tries past the hold: a recording still missing after its quick tries was tried every 30
-//! minutes for as long as the script wasn't written, then left out with a note; and one that came was joined onto the
-//! case (`rejoin`) where here the import runs again whole (its recordings heard again).
+//! Quick retries hold writing, later retries only append to an unwritten script.
+//! A recording that arrives too late is left out with a note. The missing job
+//! belongs only to the computer that imported it and survives restarts.
 
 use std::sync::Arc;
 
@@ -213,7 +205,7 @@ pub fn carried(before: &[Value], now: Vec<Value>, at: u64) -> Vec<Value> {
 /// build, else crossed off. Reads the job table: off the server's thread.
 pub fn schedule(app: &App, id: &str, script: &Value) {
     let key = key_of(id);
-    let hold = holding(script);
+    let hold = listed(script);
     let Some(at) = hold.iter().map(next_at).min() else {
         if app.jobs.get(&key).is_some() {
             app.jobs.end(&key);
@@ -269,10 +261,8 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
     if store::truthy(script.get("stoppedAt")) || store::text(&script, "status") != "ready" {
         return Err(Resume::Gone("its import isn't ready".to_owned()));
     }
-    if store::written(&script) {
-        return Err(Resume::Gone("it's written already".to_owned()));
-    }
-    let hold = holding(&script);
+
+    let hold = listed(&script);
     if hold.is_empty() {
         build_if_waiting(app, id).await;
         return Err(Resume::Gone("nothing holds its build any more".to_owned()));
@@ -295,6 +285,16 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
         .await;
         return Ok(());
     }
+    if store::written(&script) {
+        app.script.update(&dir,|kept|{
+            for one in &hold{
+                let _=super::imports::skip_missing(&dir,kept,store::text(one,"id"));
+                add_note(kept,&format!("{} didn't come in before the script was written: add it from the footage list.",store::text(one,"title")));
+            }
+            store::object(kept).remove("missing");
+        },true).map_err(|e|Resume::Gone(e.message))?;
+        return Err(Resume::Gone("it's written already".into()));
+    }
     let due: Vec<String> = hold
         .iter()
         .filter(|one| next_at(one) <= now)
@@ -304,30 +304,43 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
     let tried = if due.is_empty() {
         Vec::new()
     } else {
-        super::imports::fetch_missing(app, &dir, id, &script, &due).await
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let (doing, folder, which, copy) =
+            (Arc::clone(app), dir.clone(), id.to_owned(), script.clone());
+        let work = super::jobs::Work {
+            kind: "link",
+            what: "trying missing footage".into(),
+        };
+        if app
+            .script
+            .jobs
+            .start(
+                &data,
+                id,
+                store::text(&script, "title"),
+                work,
+                move |job| async move {
+                    let results =
+                        super::imports::fetch_missing(&doing, &folder, &which, &copy, &due, &job)
+                            .await;
+                    let _ = send.send(results);
+                    Ok(("Checked missing footage.".into(), 0.0))
+                },
+            )
+            .is_err()
+        {
+            schedule(app, id, &script);
+            return Ok(());
+        }
+        let results = receive.await.unwrap_or_default();
+        app.script.jobs.finished(id).await;
+        results
     };
     let arrived: Vec<String> = tried
         .iter()
         .filter(|(_, got)| got.is_ok())
         .map(|(which, _)| which.clone())
         .collect();
-    if !arrived.is_empty() {
-        diag::info(
-            "script",
-            &format!(
-                "{name}: {} missing recording{} came in: its import runs again",
-                arrived.len(),
-                if arrived.len() == 1 { "" } else { "s" }
-            ),
-        );
-        app.jobs.end(&key_of(id));
-        return super::imports::resume(app, id, &json!({"kind": "retry_missing"}))
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                Resume::Gone(format!("its import didn't run again: {}", error.message))
-            });
-    }
     let failed: Vec<(String, String)> = tried
         .into_iter()
         .filter_map(|(which, got)| got.err().map(|error| (which, error)))
@@ -343,6 +356,12 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
         let saved = doing.script.update(
             &dir,
             |script| {
+                if let Some(list) = store::object(script)
+                    .get_mut("missing")
+                    .and_then(Value::as_array_mut)
+                {
+                    list.retain(|one| !arrived.iter().any(|id| id == store::text(one, "id")));
+                }
                 for one in store::object(script)
                     .get_mut("missing")
                     .and_then(Value::as_array_mut)

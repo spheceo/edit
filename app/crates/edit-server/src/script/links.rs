@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 
 use super::jobs::{Job, Outcome};
 use super::scripting::{self, Message, Revision};
-use super::{chat, media, naming, speech, store, streamed, tidy, work};
+use super::{chat, media, speech, store, streamed, tidy, work};
 use crate::links::Link;
 use crate::transcribe::Transcript;
 use crate::{diag, App};
@@ -162,6 +162,7 @@ enum From {
     File(PathBuf),
     /// In the script already (its attached file was let go as it went in).
     Here,
+    Recovered(PathBuf),
 }
 
 /// One recording to add: how it's known, and how it comes.
@@ -531,6 +532,12 @@ async fn fetch(app: &Arc<App>, dir: &Path, piece: &Piece) -> Result<Got, String>
             name_of(path),
             path.parent().map(Path::to_path_buf),
         )),
+        From::Recovered(path) => Ok(Got {
+            read: path.clone(),
+            name: name_of(path),
+            here: None,
+            spent: None,
+        }),
         From::Here => Err("it's in the script already".to_owned()),
     }
 }
@@ -1007,7 +1014,19 @@ async fn join_on(
             let _ = copy_dir(&one.hearing, &key);
         }
     }
-    let speakers = voices_named(app, job, &before, &parts, &words).await?;
+    let prior = store::words(&before).len();
+    let speakers = if words.len() > prior {
+        let mut checked = before.clone();
+        let fields = store::object(&mut checked);
+        fields.insert("words".into(), Value::Array(words));
+        fields.insert("parts".into(), json!(parts));
+        job.stage("Reading who speaks in the new footage");
+        scripting::or_stopped(job, super::turns::read_new(app, dir, &mut checked, prior)).await?;
+        words = store::words(&checked).to_vec();
+        checked.get("speakers").cloned()
+    } else {
+        None
+    };
     // The script saves its new footage first, and only then does the new preview take the old one's place (the same
     // folder, so the same disk): a save refused (another computer holds the script) or failed leaves the preview as it
     // was, so asking again joins onto the same footage, never onto a preview that has the videos already.
@@ -1086,35 +1105,6 @@ async fn join_on(
     Ok(said)
 }
 
-/// Who the new recordings' voices are, beside the names already there; None when there's no one new or Claude can't say
-/// (the script's next build asks again for a script with none).
-async fn voices_named(
-    app: &Arc<App>,
-    job: &Job,
-    before: &Value,
-    parts: &[Value],
-    words: &[Value],
-) -> Result<Option<Value>, String> {
-    if words.len() == store::words(before).len() {
-        return Ok(None);
-    }
-    job.stage("Reading who speaks in the new footage");
-    let mut script = before.clone();
-    let fields = store::object(&mut script);
-    fields.insert("parts".to_owned(), json!(parts));
-    fields.insert("words".to_owned(), json!(words));
-    match scripting::or_stopped(job, naming::name_voices(app, &script)).await? {
-        Ok((speakers, _)) => Ok(Some(Value::Object(speakers))),
-        Err(error) => {
-            diag::warn(
-                "script",
-                &format!("the new footage's speakers weren't named: {error}"),
-            );
-            Ok(None)
-        }
-    }
-}
-
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -1126,6 +1116,45 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
             std::fs::copy(&path, to.join(entry.file_name()))?;
         }
     }
+    Ok(())
+}
+
+/// Append one recovered recording. Its cached download stays in the
+/// import folder and none of the original pieces need to be heard again.
+pub(super) async fn rejoin(
+    app: &Arc<App>,
+    job: &Job,
+    id: &str,
+    dir: &Path,
+    url: &str,
+    title: &str,
+    path: PathBuf,
+) -> Result<(), String> {
+    let key = key_of(url).ok_or("The recovered recording has no link.")?;
+    let before = store::read(dir).map_err(|e| e.message)?;
+    if store::written(&before) {
+        return Err("The script has been written.".into());
+    }
+    if place_of(&before, &key).is_some() {
+        return Ok(());
+    }
+    let piece = Piece {
+        key,
+        url: Some(url.into()),
+        upload: None,
+        title: Some(title.into()),
+        from: From::Recovered(path),
+        exact: false,
+        reuse: None,
+    };
+    let ready = prepare(app, job, dir, &piece, &[]).await?;
+    job.check()?;
+    let fresh = store::read(dir).map_err(|e| e.message)?;
+    if store::written(&fresh) || fresh.get("revision") != before.get("revision") {
+        return Err("The script changed while its footage was coming in.".into());
+    }
+    join_on(app, job, id, dir, std::slice::from_ref(&ready), &[]).await?;
+    let _ = std::fs::remove_file(ready.segment);
     Ok(())
 }
 

@@ -9,8 +9,7 @@
 //! A file attached to a chat message (`POST …/upload?name=&size=`) is streamed into the script's `.added/uploads/<id>/`
 //! until the message adds it (links.ts `receiveUpload`); one not sent is let go after two days.
 //!
-//! Not here (yet), each an item of TODO.md: who says each line read turn by turn (caption_turns.ts), words spilled
-//! across speakers put back.
+//! Rough transcripts are split into speaking turns. Scribe turns are checked for words assigned to a neighbour.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -210,27 +209,166 @@ async fn complete_now(
     }
     let revision = script.get("revision").cloned().unwrap_or(Value::Null);
     let before = store::words(&script).len();
-    // Hearing needs the footage: back from the cloud if it was left there.
-    job.stage("Bringing the footage here");
+    // Only fetch the preview when a recording has no completed hearing.
     let data = super::data_of(app);
-    let proxy = cloud::fetch_file(app, &data, id, "proxy.mp4").await?;
+    let mut proxy = None;
     job.check()?;
     job.stage("Completing transcription");
-    let target = dir
-        .join("transcript")
-        .join("complete")
-        .join("transcript.json");
-    crate::transcribe::transcribe_file(app, &proxy.to_string_lossy(), &target, &[], true)
-        .await
-        .map_err(|error| error.message().to_owned())?;
-    job.check()?;
-    let heard = crate::transcribe::Transcript::read(&target)
-        .ok_or_else(|| "Scribe's transcript couldn't be read.".to_owned())?;
-    let words = tokio::task::spawn_blocking(move || {
-        fill_missing(&script, words_from(&heard.words, 0.0, 0))
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let parts = store::parts(&script);
+    let mut words = Vec::new();
+    let mut names = None;
+    for index in 0..parts.len().max(1) {
+        job.check()?;
+        let part = parts.get(index).unwrap_or(&script);
+        let offset = super::tidy::num(part, "startMs");
+        let length = super::tidy::num(part, "durationMs");
+        if length <= 0. {
+            return Err("A recording has no length.".into());
+        }
+        let key = if parts.is_empty() {
+            "whole".into()
+        } else {
+            format!("part-{:02}", index + 1)
+        };
+        let folder = dir.join("transcript").join(&key);
+        let url = if parts.is_empty() {
+            store::text(&script, "sourceUrl")
+        } else {
+            store::text(part, "url")
+        };
+        let source = super::sources::video_id(url)
+            .map(|id| format!("youtube:{id}"))
+            .or_else(|| {
+                super::imports::drive_of(url)
+                    .ok()
+                    .and_then(|(folder, id)| (!folder).then(|| format!("drive:{id}")))
+            });
+        let mut cache = vec![];
+        if source.is_some_and(|source| {
+            std::fs::read_to_string(folder.join("source.txt")).ok()
+                == Some(format!("{source}\ntranscript.json"))
+        }) {
+            cache.push(folder.join("transcript.json"));
+        }
+        // A changed source or a different position in the joined preview
+        // cannot reuse a previous completion's audio or transcript.
+        use sha2::{Digest, Sha256};
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(format!("{url}/{offset}/{length}/{key}").as_bytes())
+        );
+        let target = dir
+            .join("transcript")
+            .join("complete")
+            .join(hash)
+            .join("transcript.json");
+        cache.push(target.clone());
+        let heard = if let Some(saved) = cache
+            .iter()
+            .filter_map(|p| crate::transcribe::Transcript::read(p))
+            .find(|t| t.heard.is_none() && t.model.starts_with("scribe") && !t.words.is_empty())
+        {
+            saved
+        } else {
+            if proxy.is_none() {
+                job.stage("Bringing the footage here");
+                proxy = Some(cloud::fetch_file(app, &data, id, "proxy.mp4").await?);
+                job.check()?;
+                job.stage("Completing transcription");
+            }
+            let proxy = proxy.as_ref().ok_or("Missing proxy.mp4")?;
+            if names.is_none() {
+                names = Some(super::turns::names_of(app, dir, &script).await);
+            }
+            let slice = target.with_extension("mka");
+            let source = if parts.is_empty() {
+                proxy.clone()
+            } else {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let args = vec![
+                    crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
+                    "-nostdin".into(),
+                    "-v".into(),
+                    "error".into(),
+                    "-y".into(),
+                    "-ss".into(),
+                    format!("{:.3}", offset / 1000.),
+                    "-i".into(),
+                    proxy.to_string_lossy().into_owned(),
+                    "-t".into(),
+                    format!("{:.3}", length / 1000.),
+                    "-map".into(),
+                    "0:a:0".into(),
+                    "-c:a".into(),
+                    "copy".into(),
+                    slice.to_string_lossy().into_owned(),
+                ];
+                let out = crate::process::run_async(args, std::time::Duration::from_secs(600))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "Couldn't read recording {}: {}",
+                        index + 1,
+                        out.stderr_text()
+                    ));
+                }
+                slice.clone()
+            };
+            let result = crate::transcribe::transcribe_file(
+                app,
+                &source.to_string_lossy(),
+                &target,
+                names.as_deref().unwrap_or_default(),
+                false,
+            )
+            .await;
+            let _ = std::fs::remove_file(slice);
+            result.map_err(|e| e.message().to_owned())?;
+            crate::transcribe::Transcript::read(&target)
+                .ok_or("Scribe's transcript couldn't be read.")?
+        };
+        let mut recovered = words_from(&heard.words, offset, words.len());
+        recovered.retain(|word| super::tidy::num(word, "startMs") < offset + length);
+        if !parts.is_empty() {
+            for word in &mut recovered {
+                if let Some(speaker) = word
+                    .get("speaker")
+                    .and_then(Value::as_str)
+                    .map(|s| format!("{}:{s}", index + 1))
+                {
+                    store::object(word).insert("speaker".into(), json!(speaker));
+                }
+            }
+        }
+        let saved = store::words(&script)
+            .iter()
+            .filter(|word| super::tidy::part_at(parts, super::tidy::num(word, "startMs")) == index)
+            .collect::<Vec<_>>();
+        let local = json!({"words":saved,"corrections":script.get("corrections")});
+        words.extend(
+            tokio::task::spawn_blocking(move || fill_missing(&local, recovered))
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    if words.is_empty() {
+        return Err("No words were heard.".into());
+    }
+    if before == 0 {
+        for (i, word) in words.iter_mut().enumerate() {
+            store::object(word).insert("id".into(), json!(format!("w{i:05}")));
+        }
+    }
+    let mut checked = script.clone();
+    store::object(&mut checked).insert("words".into(), Value::Array(words));
+    if before == 0 {
+        super::turns::read_turns(app, dir, &mut checked, &|_, _| {}).await;
+        super::turns::fix_spills(app, dir, &mut checked, None).await;
+    }
+    let words = store::words(&checked);
     job.check()?;
     let fresh = store::read(dir).map_err(|error| error.message)?;
     if fresh.get("revision").cloned().unwrap_or(Value::Null) != revision {
@@ -245,6 +383,11 @@ async fn complete_now(
                 let fields = store::object(kept);
                 fields.insert("words".to_owned(), json!(words));
                 if before == 0 {
+                    for key in ["speakers", "suspects", "notes"] {
+                        if let Some(value) = checked.get(key) {
+                            fields.insert(key.into(), value.clone());
+                        }
+                    }
                     fields.remove("rough");
                     fields.remove("exact");
                 }
@@ -284,63 +427,62 @@ async fn speakers_now(app: &Arc<App>, job: Job, dir: &Path) -> Result<(String, f
     let script = store::read(dir).map_err(|error| error.message)?;
     let revision = script.get("revision").cloned().unwrap_or(Value::Null);
     job.stage("Reading who says each line");
-    let words: Vec<crate::transcribe::Word> = store::words(&script)
-        .iter()
-        .map(|word| crate::transcribe::Word {
-            text: store::text(word, "text").to_owned(),
-            start: word.get("startMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0,
-            end: word.get("endMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0,
-            speaker: word
-                .get("speaker")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            confidence: None,
-        })
-        .collect();
-    let named = crate::speakers::name_words(app, &words).await?;
+    let mut checked = script.clone();
+    let result = if store::truthy(script.get("rough"))
+        || store::words(&script)
+            .iter()
+            .all(|w| store::text(w, "speaker").is_empty())
+    {
+        super::turns::retry(app, dir, &mut checked, &|_, _| {}).await?
+    } else {
+        let words: Vec<crate::transcribe::Word> = store::words(&script)
+            .iter()
+            .map(|word| crate::transcribe::Word {
+                text: store::text(word, "text").to_owned(),
+                start: word.get("startMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0,
+                end: word.get("endMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0,
+                speaker: word
+                    .get("speaker")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                confidence: None,
+            })
+            .collect();
+        let named = crate::speakers::name_words(app, &words).await?;
+        job.check()?;
+        if named.is_empty() {
+            return Ok((
+                "No voices to name: the transcript has no speakers.".to_owned(),
+                0.0,
+            ));
+        }
+        let labels = crate::speakers::labels(&named);
+        let count = labels.len();
+        store::object(&mut checked).insert("speakers".into(), json!(labels));
+        let moved = super::turns::fix_spills(app, dir, &mut checked, None).await;
+        format!("Named {count} voices. Reassigned {moved} words.")
+    };
     job.check()?;
-    if named.is_empty() {
-        return Ok((
-            "No voices to name: the transcript has no speakers.".to_owned(),
-            0.0,
-        ));
-    }
-    let labels = crate::speakers::labels(&named);
-    let fresh = store::read(dir).map_err(|error| error.message)?;
+    let fresh = store::read(dir).map_err(|e| e.message)?;
     if fresh.get("revision").cloned().unwrap_or(Value::Null) != revision {
-        return Err("The script changed while checking speakers. Retry to apply them.".to_owned());
+        return Err("The script changed while checking speakers. Retry to apply them.".into());
     }
-    let count = labels.len();
     let saved = app
         .script
         .update(
             dir,
             |kept| {
-                let fields = store::object(kept);
-                fields.insert("speakers".to_owned(), json!(labels));
-                let notes: Vec<Value> = fields
-                    .get("notes")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|note| {
-                        !note
-                            .as_str()
-                            .unwrap_or("")
-                            .starts_with("Who says each line")
-                    })
-                    .collect();
-                fields.insert("notes".to_owned(), json!(notes));
+                for field in ["words", "speakers", "notes", "suspects"] {
+                    if let Some(value) = checked.get(field) {
+                        store::object(kept).insert(field.into(), value.clone());
+                    }
+                }
             },
             false,
         )
-        .map_err(|error| error.message)?;
+        .map_err(|e| e.message)?;
     versions::keep(dir, versions::Author::Claude, &fresh, &saved);
-    Ok((
-        format!("Named {count} voice{}.", if count == 1 { "" } else { "s" }),
-        0.0,
-    ))
+    Ok((result, 0.0))
 }
 
 // ---------------------------------------------------------------- attached files

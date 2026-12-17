@@ -33,8 +33,7 @@
 //! until it comes or is gone without (missing.rs), a channel's script taught nothing and told nothing keeps why
 //! (`buildWaits`) and lets it go, and one whose lessons can't be read yet keeps it, its row waiting to try again.
 //!
-//! Not here (yet), each an item of TODO.md: partial stretches from Edit mode, who says each line read by Claude (caption turns, spilled words), the producer's article read as the case's
-//! research, a Drive case folder's PDFs, a recording cut short noted at its playable length.
+//! The producer’s article is kept as research before import. Each recording is checked for truncation.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -543,6 +542,19 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     let data = super::data_of(app);
     let dir = store::script_dir(&data, &id)?;
     std::fs::create_dir_all(&dir).map_err(|error| bad(error.to_string()))?;
+    if let Some(link) = body
+        .get("article")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let article = super::research::provided(link).await.map_err(bad)?;
+        write_atomic(
+            &dir.join("research.json"),
+            store::pretty(&article).as_bytes(),
+        )
+        .map_err(|e| bad(e.to_string()))?;
+    }
     app.script.write(&dir, &script)?;
     if made.test {
         store::write_test(&dir, true, false)?;
@@ -1035,6 +1047,23 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 let Some(app) = weak.upgrade() else {
                     return Err(Resume::Gone("Edit is stopping".to_owned()));
                 };
+                if job.key == crate::jobs::key_of(KIND, &job.project, "exact") {
+                    let dir = store::script_dir(&super::data_of(&app), &job.project)
+                        .map_err(|e| Resume::Gone(e.message))?;
+                    if app.script.working(&job.project) {
+                        return Err(Resume::from("The script is busy.".to_owned()));
+                    }
+                    return match super::exact::refine(&app, &dir).await {
+                        Ok(()) => Ok(()),
+                        Err(error)
+                            if crate::failure::kind_of(&Failure::new(error.as_str()))
+                                == Kind::Quota =>
+                        {
+                            Ok(())
+                        }
+                        Err(error) => Err(Resume::from(error)),
+                    };
+                }
                 // Ready before the restart, its first build not started yet: started now, and its row crossed off.
                 crate::skills::refresh(&app).await;
                 let (starting, which) = (Arc::clone(&app), job.project.clone());
@@ -1400,7 +1429,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
 }
 
 /// A recording that didn't come in, gone without: left out of the case for good.
-fn skip_missing(dir: &Path, script: &Value, which: &str) -> ApiResult<Vec<Value>> {
+pub(super) fn skip_missing(dir: &Path, script: &Value, which: &str) -> ApiResult<Vec<Value>> {
     let missing: Vec<Value> = script
         .get("missing")
         .and_then(Value::as_array)
@@ -1760,7 +1789,7 @@ async fn drive_items(app: &App, dir: &Path, script: &mut Value) -> Result<Vec<It
 /// out. A Drive folder among them is its recordings, each a video.
 async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<Item>, Failure> {
     let path = dir.join("compilation").join("videos.json");
-    let videos = match read_json(&path) {
+    let mut videos = match read_json(&path) {
         Some(kept) => kept,
         None => {
             let mut listed: Vec<Value> = Vec::new();
@@ -1806,6 +1835,33 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
                 .collect()
         })
         .unwrap_or_default();
+    // Old manifests and replacements keep stable retry IDs. Append
+    // additional entries to storage, then group them only in playback order.
+    let mut expanded = false;
+    if let Some(rows) = videos.get_mut("videos").and_then(Value::as_array_mut) {
+        for index in 0..rows.len() {
+            let Some(row) = rows.get_mut(index) else {
+                continue;
+            };
+            let url = store::text(row, "url").to_owned();
+            if skipped.contains(&index.to_string()) || !matches!(drive_of(&url), Ok((true, _))) {
+                continue;
+            }
+            let Ok((_, files)) = drive_recordings(app, &url).await else {
+                continue;
+            };
+            let mut entries=files.into_iter().map(|file|json!({"url":format!("https://drive.google.com/file/d/{}/view",file.id),"title":stem(&file.name),"after":index}));
+            if let Some(first) = entries.next() {
+                *row = first;
+                rows.extend(entries);
+                expanded = true;
+            }
+        }
+    }
+    if expanded {
+        write_atomic(&path, store::pretty(&videos).as_bytes())
+            .map_err(|e| Failure::new(e.to_string()))?;
+    }
     let mut items: Vec<Item> = Vec::new();
     for (index, video) in videos
         .get("videos")
@@ -1825,14 +1881,9 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
         };
         let from = match drive_of(&url) {
             Ok((false, file)) => format!("drive:{file}"),
-            // A folder in a compilation: its first video stands for the case (its recordings listed by name).
-            Ok((true, folder)) => match crate::drive_import::videos_in(app, &folder).await {
-                Ok(found) => match found.first() {
-                    Some(first) => format!("drive:{}", first.id),
-                    None => format!("missing:That Drive folder has no recordings ({url})."),
-                },
-                Err(error) => format!("missing:{error}"),
-            },
+            Ok((true, _)) => {
+                format!("missing:Couldn't read the recordings in this Drive folder ({url}).")
+            }
             Err(_) => url.clone(),
         };
         items.push(Item {
@@ -1843,6 +1894,14 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
             ext: "mp4".to_owned(),
         });
     }
+    items.sort_by_key(|item| {
+        videos
+            .get("videos")
+            .and_then(|list| list.get(item.index))
+            .and_then(|v| v.get("after"))
+            .and_then(Value::as_u64)
+            .unwrap_or(item.index as u64)
+    });
     let one_case = script.get("compilation") != Some(&json!(true));
     if items.is_empty() || (one_case && items.len() < 2) {
         return Err(Failure::of(
@@ -1905,6 +1964,7 @@ pub(crate) async fn fetch_missing(
     id: &str,
     script: &Value,
     which: &[String],
+    job: &super::jobs::Job,
 ) -> Vec<(String, Result<(), String>)> {
     let kind = store::text(script, "sourceKind").to_owned();
     let mut copy = script.clone();
@@ -1931,6 +1991,9 @@ pub(crate) async fn fetch_missing(
     };
     let mut out = Vec::new();
     for one in which {
+        if job.is_stopped() {
+            break;
+        }
         let item = items.iter().find(|item| {
             if kind == "drive" {
                 item.from.trim_start_matches("drive:") == one.as_str()
@@ -1939,7 +2002,12 @@ pub(crate) async fn fetch_missing(
             }
         });
         let got = match item {
-            Some(item) => fetch_item(app, dir, id, sub, item).await.map(|_| ()),
+            Some(item) => match fetch_item(app, dir, id, sub, item).await {
+                Ok(got) => {
+                    super::links::rejoin(app, job, id, dir, &item.url, &item.title, got.read).await
+                }
+                Err(e) => Err(e),
+            },
             None => Err("it isn't among the case's recordings any more".to_owned()),
         };
         out.push((one.clone(), got));
@@ -1957,7 +2025,7 @@ async fn pipeline(
     let mut script = store::read(dir).map_err(|error| Failure::of(Kind::Person, error.message))?;
     say(app, id, "Reading the footage", 5);
     let kind = store::text(&script, "sourceKind").to_owned();
-    let fetched: Vec<Fetched> = match kind.as_str() {
+    let mut fetched: Vec<Fetched> = match kind.as_str() {
         "youtube" => {
             let url = store::text(&script, "sourceUrl").to_owned();
             if store::text(&script, "title") == YOUTUBE_DEFAULT {
@@ -2130,6 +2198,23 @@ async fn pipeline(
         }
     };
     stopped(stop)?;
+    for recording in &mut fetched {
+        stopped(stop)?;
+        let claimed = recording.found.duration_ms;
+        let held = media::playable_ms(&recording.read, claimed).await;
+        if held < claimed {
+            super::missing::add_note(
+                &mut script,
+                &format!(
+                    "{} ends at {} instead of {}. Only the playable footage was imported.",
+                    recording.item.title,
+                    clock_of(held as u64),
+                    clock_of(claimed as u64)
+                ),
+            );
+            recording.found.duration_ms = held;
+        }
+    }
     // Its length and sound.
     let total: f64 = fetched.iter().map(|one| one.found.duration_ms).sum();
     if total <= 0.0 {
@@ -2162,7 +2247,11 @@ async fn pipeline(
             .take(8)
             .collect::<String>()
     ));
-    let joined = fetched.len() > 1;
+    let joined = fetched.len() > 1
+        || script
+            .get("missing")
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.is_empty());
     let mut parts: Vec<Value> = Vec::new();
     let mut pieces: Vec<PathBuf> = Vec::new();
     let made = if joined {
@@ -2240,11 +2329,17 @@ async fn pipeline(
         let _ = std::fs::remove_file(dir.join("peaks.bin"));
     }
     let overview = super::tidy::overview(&peaks, 800);
+    super::casefiles::read(app, dir, &script, stop).await;
+    stopped(stop)?;
     // Its words, recording by recording on the joined clock.
     let mut words: Vec<Value> = Vec::new();
     let mut rough = false;
     let mut captioned = false;
+    let mut exact = speech::Spans::default();
     if !no_speech {
+        if joined {
+            store::object(&mut script).insert("parts".into(), json!(parts));
+        }
         say(app, id, "Transcribing", 75);
         let heard_from: Vec<(PathBuf, f64, f64, String)> = if joined {
             parts
@@ -2278,11 +2373,20 @@ async fn pipeline(
             }
             let folder = dir.join("transcript").join(&key);
             let url = fetched.get(step).map_or("", |one| one.item.url.as_str());
-            let heard = speech::first_words(app, &file, &folder, url, length)
+            let heard = speech::first_words(app, &file, &folder, url, length, (dir, &script))
                 .await
                 .map_err(Failure::new)?;
             captioned |= heard.model == crate::ideas::youtube::MODEL;
-            rough |= captioned || heard.words.is_empty() || heard.model == speech::MODEL;
+            if heard.heard.is_none() && heard.model.starts_with("scribe") && !heard.words.is_empty()
+            {
+                exact.whole(&heard, offset, length);
+            } else {
+                exact.include(&heard, offset);
+            }
+            rough |= heard.heard.is_some()
+                || captioned
+                || heard.words.is_empty()
+                || heard.model == speech::MODEL;
             for word in &heard.words {
                 words.push(json!({
                     "id": format!("w{:05}", words.len()),
@@ -2317,6 +2421,19 @@ async fn pipeline(
     let title = store::text(&script, "title").to_owned();
     let missing = script.get("missing").cloned();
     let count = words.len();
+    if count > 0 {
+        let fields = store::object(&mut script);
+        fields.insert("words".into(), Value::Array(words));
+        fields.insert("parts".into(), json!(parts));
+        if rough {
+            say(app, id, "Reading who says each line", 96);
+            super::turns::read_turns(app, dir, &mut script, &|_, _| {}).await;
+        } else {
+            super::turns::fix_spills(app, dir, &mut script, None).await;
+        }
+        stopped(stop)?;
+    }
+    let checked = script;
     app.script
         .update(
             dir,
@@ -2330,7 +2447,19 @@ async fn pipeline(
                 fields.insert("durationMs".to_owned(), json!(duration));
                 fields.insert("overview".to_owned(), json!(overview));
                 fields.insert("originalPath".to_owned(), json!(original_path));
-                fields.insert("words".to_owned(), json!(words));
+                fields.insert(
+                    "words".into(),
+                    if no_speech {
+                        json!([])
+                    } else {
+                        checked.get("words").cloned().unwrap_or_else(|| json!([]))
+                    },
+                );
+                for key in ["speakers", "suspects", "notes"] {
+                    if let Some(value) = checked.get(key) {
+                        fields.insert(key.into(), value.clone());
+                    }
+                }
                 fields.insert(
                     "clips".to_owned(),
                     json!([{"id": crate::transcribe::uuid(), "startMs": 0, "endMs": duration}]),
@@ -2344,6 +2473,11 @@ async fn pipeline(
                     fields.insert("missing".to_owned(), missing);
                 } else {
                     fields.remove("missing");
+                }
+                fields.remove("exact");
+                fields.remove("exactKeyterms");
+                if rough {
+                    exact.save(fields);
                 }
                 if captioned {
                     fields.insert("captions".to_owned(), json!(true));

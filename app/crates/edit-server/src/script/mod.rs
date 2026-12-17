@@ -19,10 +19,12 @@ pub mod audit;
 pub mod blocks;
 pub mod build;
 pub mod can;
+mod casefiles;
 pub mod chat;
 pub mod cloud;
 pub mod docs;
 pub mod edits;
+pub mod exact;
 pub mod finder;
 pub mod fixing;
 pub mod imports;
@@ -42,6 +44,7 @@ pub mod reuse;
 pub mod reviews;
 pub mod revise;
 pub mod scripting;
+pub(crate) mod share_words;
 pub mod sources;
 pub mod speech;
 pub mod stamp;
@@ -53,6 +56,7 @@ pub mod styles;
 pub mod tidy;
 pub mod trello;
 pub mod turn_tools;
+pub mod turns;
 pub mod versions;
 pub mod window;
 pub mod work;
@@ -82,6 +86,7 @@ pub struct ScriptMode {
     pub locks: locks::Locks,
     pub sync: cloud::Sync,
     pub jobs: jobs::Jobs,
+    exact: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub imports: imports::Imports,
     pub reviews: reviews::Reviews,
     pub trello: trello::Trello,
@@ -102,6 +107,7 @@ impl ScriptMode {
             locks: locks::Locks::default(),
             sync: cloud::Sync::default(),
             jobs: jobs::Jobs::default(),
+            exact: Mutex::default(),
             imports: imports::Imports::default(),
             reviews: reviews::Reviews::default(),
             trello: trello::Trello::default(),
@@ -440,7 +446,9 @@ pub fn start(app: &Arc<App>) {
     let _ = std::fs::create_dir_all(store::scripts_root(&data));
     app.script.locks.start(&data);
     for id in store::ids(&data) {
-        app.script.jobs.mark_interrupted(&data, &id);
+        if !scripting::resume(app, &data, &id) {
+            app.script.jobs.mark_interrupted(&data, &id);
+        }
     }
     // Imports a restart cut off before they had a row of their own carry on (a stopped one never does).
     imports::adopt_cut(app, &data);

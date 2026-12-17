@@ -1121,6 +1121,85 @@ pub async fn move_card(app: &App, link: &str, list: &str) -> Result<Value, Strin
     })
 }
 
+// A board may not have a review or done lane. Move only on an exact
+// case/whitespace-insensitive match, in this order of preference.
+const REVIEW: &[&str] = &[
+    "In review",
+    "Review",
+    "Ready for review",
+    "Needs review",
+    "Edited",
+    "Edit done",
+    "Editing done",
+    "For review",
+];
+const DONE: &[&str] = &[
+    "Done",
+    "Published",
+    "Posted",
+    "Uploaded",
+    "Complete",
+    "Completed",
+];
+
+fn stage_list<'a>(lists: &'a [String], wanted: &[&str]) -> Option<&'a str> {
+    let key = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    wanted.iter().find_map(|name| {
+        lists
+            .iter()
+            .find(|list| key(list) == key(name))
+            .map(String::as_str)
+    })
+}
+
+pub(crate) async fn follow(app: &App, project: &str, done: bool) -> Option<Value> {
+    let live = app.store.get(project)?;
+    let source = live.project.script.as_ref()?.source.as_deref()?;
+    let card = if let Some(id) = crate::project_script::script_of_source(source) {
+        let script = crate::script_handoff::fetch_script(app, id).await.ok()?;
+        card_id(script.get("trello")?.as_str()?)?
+    } else {
+        card_id(source)?
+    };
+    let wanted = if done { DONE } else { REVIEW };
+    let first = *wanted.first()?;
+    let answer = trello(
+        app,
+        Method::POST,
+        "/v1/trello/card/move",
+        Some(&json!({"card":card,"list":first})),
+    )
+    .await;
+    let result = match answer {
+        Err((404, report)) if report.get("lists").is_some() => {
+            let lists = strings(report.get("lists"));
+            let list = stage_list(&lists, wanted)?;
+            move_card(app, &format!("https://trello.com/c/{card}"), list).await
+        }
+        other => other.map_err(|(status, report)| refusal(status, &report)),
+    };
+    Some(result.unwrap_or_else(|problem| {
+        crate::diag::warn(
+            "trello",
+            &format!("{project}: card wasn't moved: {problem}"),
+        );
+        json!({"problem":problem})
+    }))
+}
+
+#[test]
+fn trello_stages_follow_board_names_and_prefer_review() {
+    let names = ["Edited", " IN   Review ", "Published"].map(String::from);
+    assert_eq!(stage_list(&names, REVIEW), Some(" IN   Review "));
+    assert_eq!(stage_list(&names, DONE), Some("Published"));
+    assert_eq!(stage_list(&["Not done".into()], DONE), None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

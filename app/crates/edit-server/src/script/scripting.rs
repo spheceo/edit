@@ -16,9 +16,8 @@
 //! kept in the channel's Script lane, starting over left for the producer to confirm, and the review notes it pulled
 //! settled on the review (fixing.rs), or let go when it fails.
 //!
-//! Not here (yet): a build a restart cut off isn't carried on by itself. Built again within six hours, it goes on from
-//! the last phase done (`.build-progress.json`). Nor are the clips a build chose from rough words (captions, Apple's)
-//! heard again exactly (exact.ts).
+//! After a build or revision, re-hear selected footage from rough transcripts
+//! in one pass. The script remains available if the hearing fails.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,7 +36,7 @@ const CHANGED: &str =
     "The script changed while Claude was editing it, so nothing was applied. Ask again.";
 
 /// What a message to a script asks, as its route (or an import's first build) took it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Message {
     pub text: String,
     /// A build's format, for a script of no channel.
@@ -328,6 +327,7 @@ async fn evidence_of(
     job: &Job,
 ) -> Result<Value, String> {
     let (id, title) = (store::text(script, "id"), store::text(script, "title"));
+    or_stopped(job, super::casefiles::read(app, dir, script, &job.flag())).await?;
     let found = match research::kept_for_build(dir) {
         Some(found) => research::with_documents(dir, found),
         None => {
@@ -424,6 +424,11 @@ async fn build_once(
     })
     .map_err(|error| failed(job, dir, error, Some(built.cost)))?;
     let mut report = Vec::new();
+    if let Err(error) = or_stopped(job, super::exact::refine(app, dir)).await? {
+        report.push(format!(
+            "The chosen footage still has rough timings: {error}"
+        ));
+    }
     if !brought.report.is_empty() {
         report.push(brought.report);
     }
@@ -474,7 +479,10 @@ pub(crate) async fn build(
     if let Some(said) = said {
         chat::asked(dir, said, false, &[]);
     }
-    let (report, cost) = build_once(app, job, &data, dir, asked).await?;
+    remember(dir, asked);
+    let result = build_once(app, job, &data, dir, asked).await;
+    let _ = std::fs::remove_file(dir.join(RESUME));
+    let (report, cost) = result?;
     if !asked.review {
         return Ok((report, cost));
     }
@@ -641,6 +649,9 @@ async fn turn(
         many => format!("\n\n{many} notes are still open on the review, with why under each."),
     };
     let answer = format!("{}{noted}{open}", done.answer);
+    if store::truthy(after.get("rough")) || store::truthy(after.get("captions")) {
+        super::exact::after_revision(app, store::text(&after, "id"), dir);
+    }
     job.say(dir, &answer, Some(cost), false);
     // Pending wording proposals with the command that accepts them, in the job's report only, which the CLI prints.
     let pending = match pending {
@@ -653,6 +664,95 @@ async fn turn(
         ),
     };
     Ok((format!("{answer}{pending}"), cost))
+}
+
+// Local only. A stopped or finished build clears this marker. Only a job
+// whose process disappeared while running can resume, and never over a
+// timeline someone has edited in the meantime.
+const RESUME: &str = ".resume-build.json";
+
+fn remember(dir: &Path, asked: &Message) {
+    if let Ok(script) = read(dir) {
+        let saved =
+            json!({"request":asked,"clips":script.get("clips"),"at":crate::files::now_ms()});
+        let _ = crate::files::write_atomic(&dir.join(RESUME), saved.to_string().as_bytes());
+    }
+}
+
+pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
+    let Ok(dir) = store::script_dir(data, id) else {
+        return false;
+    };
+    let path = dir.join(RESUME);
+    if !path.is_file() {
+        return false;
+    }
+    let load = |file: &Path| {
+        std::fs::read(file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    };
+    let Some(saved) = load(&path) else {
+        return false;
+    };
+    let Some(status) = load(&dir.join("build.json")) else {
+        return false;
+    };
+    let at = saved.get("at").and_then(Value::as_u64).unwrap_or_default();
+    if status.get("running") != Some(&Value::Bool(true))
+        || status
+            .get("startedAt")
+            .and_then(Value::as_u64)
+            .is_none_or(|started| started > at)
+        || crate::files::now_ms().saturating_sub(at) > 6 * 3600 * 1000
+    {
+        let _ = std::fs::remove_file(path);
+        return false;
+    }
+    let Ok(script) = read(&dir) else {
+        return false;
+    };
+    if script.get("clips") != saved.get("clips")
+        || store::text(&script, "status") != "ready"
+        || store::truthy(script.get("stoppedAt"))
+    {
+        return false;
+    }
+    let Some(asked) = saved
+        .get("request")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<Message>(v).ok())
+    else {
+        return false;
+    };
+    let work = super::jobs::Work {
+        kind: "build",
+        what: "continuing the interrupted build".into(),
+    };
+    let (doing, which) = (Arc::clone(app), id.to_owned());
+    let started = app.script.jobs.start(
+        data,
+        id,
+        store::text(&script, "title"),
+        work,
+        move |job| async move {
+            job.stage("Continuing the interrupted build");
+            remember(&dir, &asked);
+            let script = read(&dir)?;
+            super::can::require_script(&script, doing.store.signed.granted().as_deref())?;
+            if doing.relay.cloud_enabled()
+                && !super::locks::may_push(&doing, &which, &super::cloud::lock_holder(&doing)).await
+            {
+                return Err("The script is open elsewhere. Finish the build there.".into());
+            }
+            job.check()?;
+            if read(&dir)?.get("clips") != saved.get("clips") {
+                return Err(CHANGED.into());
+            }
+            build(&doing, &job, &which, &dir, &asked, None).await
+        },
+    );
+    started.is_ok()
 }
 
 #[cfg(test)]

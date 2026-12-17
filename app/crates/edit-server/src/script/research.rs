@@ -574,3 +574,14 @@ pub async fn again(app: &App, data: &Path, id: &str) -> Result<Value, String> {
     keep(&dir, &research);
     Ok(with_documents(&dir, research))
 }
+
+/// A producer-supplied article takes the place of an automatic search.
+pub(super) async fn provided(url: &str) -> Result<Value, String> {
+    if url.len() > 2000 || !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("The article needs a web link (https://…).".into());
+    }
+    let page=crate::research_web::read(url).await.ok().filter(|p|p.text.chars().count()>=400).ok_or("Couldn't read that article. Check the link opens without a sign-in, or leave it out and Edit researches the case.")?;
+    Ok(
+        json!({"queries":[],"at":now_ms(),"articles":[{"title":page.title,"outlet":page.outlet,"url":page.url,"published":page.published,"summary":page.text.chars().take(6000).collect::<String>(),"facts":[]}]}),
+    )
+}

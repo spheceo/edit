@@ -293,6 +293,14 @@ impl Jobs {
         Ok(())
     }
 
+    /// Wait for the current job to publish its final status before starting a queued build.
+    pub(super) async fn finished(&self, id: &str) {
+        let ended = self.jobs.lock().get(id).map(|j| j.ended.clone());
+        if let Some(mut ended) = ended {
+            let _ = ended.wait_for(|done| *done).await;
+        }
+    }
+
     /// Stops script `id`'s job, if one runs, and waits up to `wait` for it to end: false when it hadn't by then.
     pub async fn stop_and_wait(&self, id: &str, wait: Duration) -> bool {
         let ended = {

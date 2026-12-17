@@ -403,3 +403,57 @@ fn read_peaks(
     }
     Ok(out)
 }
+
+// The last packet may be minutes before a truncated recording's advertised
+// duration. Seek to its tail first. Never scan a cloud original over HTTP.
+pub(super) async fn playable_ms(path: &Path, claimed: f64) -> f64 {
+    if !path.is_file() || claimed <= 2000. {
+        return claimed;
+    }
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let end = |seek: bool| {
+            let mut args = vec![tool("ffprobe"), "-v".into(), "error".into()];
+            if seek {
+                args.extend([
+                    "-read_intervals".into(),
+                    format!("{}%+3", claimed / 1000. - 2.),
+                ]);
+            }
+            args.extend([
+                "-show_entries".into(),
+                "packet=pts_time,duration_time".into(),
+                "-of".into(),
+                "csv=p=0".into(),
+                path.to_string_lossy().into_owned(),
+            ]);
+            let output =
+                crate::process::run(&args, Duration::from_secs(if seek { 20 } else { 300 }))
+                    .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            output
+                .stdout
+                .split(|b| *b == b'\n')
+                .filter_map(|line| {
+                    let mut parts = std::str::from_utf8(line).ok()?.split(',');
+                    let start = parts.next()?.parse::<f64>().ok()?;
+                    let span = parts
+                        .next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or_default();
+                    Some(((start + span) * 1000.).round())
+                })
+                .reduce(f64::max)
+        };
+        if end(true).is_some_and(|ms| ms + 2000. >= claimed) {
+            return claimed;
+        }
+        end(false)
+            .filter(|ms| *ms > 0. && *ms + 2000. < claimed)
+            .unwrap_or(claimed)
+    })
+    .await
+    .unwrap_or(claimed)
+}

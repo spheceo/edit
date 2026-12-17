@@ -36,6 +36,9 @@ The Bun server's behaviour is the spec: `git show nightly-137:app/apps/server/sr
 
 ## Prod ops & follow-ups
 
+- **M1 verification, dev sync**: reproduce the missing cloud script bodies and project revision conflict logged on shutdown in `~/.edit-verify` after the blank edit rename and reload check. Confirm whether the conflicting revision belongs to the new test edit before changing sync behavior.
+- **Linux duplicate windows**: Picture Perfect Cops opened repeatedly on nightly-145, every 30–32 seconds while the preview failed to get a graphics adapter. Trace the caller and check whether repeated open requests reuse the same Chrome app window.
+
 - **Linux upgrades launched from a legacy single-program Edit (nightly-137 or older)**: verify the transition to a split build with a live legacy server. Already-installed old updaters can still replace helpers mid-render. Stop the old server before upgrading.
 
 - **The agent's tools on the Rust server, small leftovers (`crates/edit-server/src/mcp/tools/`, Dec 16)**: `import_broll` downloads a YouTube source whole and cuts its excerpts here (the Bun server registered range downloads in the cloud), and `review_motion` draws its frames on the compositor rather than from an export render, so it doesn't wait out an export. Check `read_upload` on a Mac (textutil, mdls).

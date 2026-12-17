@@ -72,12 +72,17 @@ async fn start(
         blocking(move || live_or_404(&app, &id).map(|_| ())).await??;
     }
     let (name, force) = asked(request).await;
-    let started = render::start_renders(&app, &id, name.as_deref(), true, force)
-        .await
-        .map_err(|error| match error {
-            render::StartError::NotOnTimeline(why) => bad(why),
-            render::StartError::Failed(why) => failed(why),
-        })?;
+    let started = render::start_renders(
+        &app,
+        &id,
+        name.as_deref(),
+        render::Trigger::Manual { force },
+    )
+    .await
+    .map_err(|error| match error {
+        render::StartError::NotOnTimeline(why) => bad(why),
+        render::StartError::Failed(why) => failed(why),
+    })?;
     Ok(raw_json(StatusCode::OK, started.to_string()))
 }
 

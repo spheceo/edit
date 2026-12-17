@@ -796,6 +796,17 @@ impl Pass<'_> {
     /// Half-written and abandoned files, old chunks and review copies, wherever they are.
     fn leftovers(&mut self, names: &[String], used: Option<&Used>, now: u64) {
         let cache = self.ctx.cache.clone();
+        // The engine normally drops these links itself. A crash can leave the whole directory.
+        for name in names {
+            if name
+                .strip_prefix(crate::exports::GRAPHICS_PREFIX)
+                .and_then(|rest| rest.split_once('-'))
+                .and_then(|(pid, _)| pid.parse().ok())
+                .is_some_and(writer_gone)
+            {
+                self.remove(&cache.join(name));
+            }
+        }
         // Smooth playback's partial renders whose writer is gone.
         let playback = cache.join("playback");
         for name in names_in(&playback) {

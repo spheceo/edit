@@ -24,8 +24,7 @@
 //! projects read-only (`guards_team_projects`); `EDIT_PROD_LOCKS=1` lets it on purpose.
 //!
 //! An agent turn or a script's import running here keeps the lock (`working_here`); a turn stops when someone else
-//! takes over (agent.rs). Left for later slices: Edit's own work keeping a lock (`keeping_here`: S6c's effects) and
-//! the teaching draft brought down beside a downloaded project (S6).
+//! takes over (agent.rs). Preparing, queued and running effects keep a held lock through placement.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1235,7 +1234,9 @@ impl CloudProjects {
                     return Ok(());
                 };
                 let permission = entry.permission(self.now(), &t);
-                let unconfirmed = confirm && entry.lock == Lock::Provisional && entry.saved.rev > 0;
+                let unconfirmed = confirm
+                    && ((entry.lock == Lock::Provisional && entry.saved.rev > 0)
+                        || entry.busy == Some(Step::Release));
                 match permission {
                     Permission::Allow if !unconfirmed => return Ok(()),
                     Permission::Refuse(why) => return Err(why),
@@ -1396,11 +1397,6 @@ fn working_here(projects: &CloudProjects, id: &str) -> bool {
             app.agent.running_projects().iter().any(|one| one == id)
                 || app.project_scripts.working(id)
         })
-}
-
-/// Whether Edit's own work on project `id` runs here (S6c's renders; nothing here yet).
-fn keeping_here(_id: &str) -> bool {
-    false
 }
 
 fn projects_of(app: &App) -> &Arc<CloudProjects> {
@@ -1779,9 +1775,12 @@ async fn run_loop(app: Arc<App>) {
                         entry.renewing = true;
                         alive.push(id.clone());
                     }
-                    if let Some(step) =
-                        entry.step(at, working_here(&projects, id), keeping_here(id), &t)
-                    {
+                    if let Some(step) = entry.step(
+                        at,
+                        working_here(&projects, id),
+                        entry.lock == Lock::Held && app.effects.renders.busy(id),
+                        &t,
+                    ) {
                         entry.busy = Some(step);
                         due.push((id.clone(), step));
                     }
@@ -2414,7 +2413,7 @@ pub fn held_here(app: &App) -> Vec<Value> {
         if working_here(projects, &id) {
             keeping.push("an agent turn or an import here");
         }
-        if keeping_here(&id) {
+        if app.effects.renders.busy(&id) {
             keeping.push("Edit's own work here (an effect's render)");
         }
         if entry.saved.dirty {

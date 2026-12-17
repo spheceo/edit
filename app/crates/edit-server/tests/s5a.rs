@@ -645,6 +645,131 @@ async fn ranged(client: &Client, path: &str, range: &str) -> common::Answer {
 // ── Cloud projects ──
 
 #[tokio::test]
+async fn requested_graphics_hold_a_cloud_project_without_an_editor_or_a_timeline_edit() {
+    use edit_server::effects::render;
+
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, true);
+    let app = &client.app;
+    let id = client.new_project("Headless export").await;
+    until("initial project synced and released", || {
+        let state = world.lock().unwrap();
+        state.projects.contains_key(&id)
+            && lock_of(&state, &id).is_none()
+            && app
+                .cloud_projects
+                .with(&id, |e| e.lock == cloud_projects::Lock::Unknown)
+                == Some(true)
+    })
+    .await;
+    let rev = app.cloud_projects.saved_rev(&id);
+    assert!(!render::can_auto_render(app, &id));
+    let request = render::request(app, &id).await.unwrap().unwrap();
+    assert!(render::can_auto_render(app, &id));
+    let renewals = called(&world, "edit:renewLock");
+    until("renewed during render preparation", || {
+        called(&world, "edit:renewLock") > renewals
+    })
+    .await;
+    assert!(app
+        .cloud_projects
+        .may_write_blocking(&id, true, false)
+        .is_ok());
+    assert_eq!(app.cloud_projects.saved_rev(&id), rev);
+    drop(request);
+    until("released after render preparation", || {
+        !app.cloud_projects.holds_here(&id) && lock_of(&world.lock().unwrap(), &id).is_none()
+    })
+    .await;
+
+    // Looking at the edit alone does not permit background writes. An explicit render does.
+    app.cloud_projects.viewing(&id, "editor");
+    until("editor's lease", || {
+        app.cloud_projects
+            .with(&id, |e| e.lock == cloud_projects::Lock::Held)
+            == Some(true)
+    })
+    .await;
+    assert!(!render::can_auto_render(app, &id));
+    let request = render::request(app, &id).await.unwrap().unwrap();
+    app.cloud_projects.closed(&id, "editor");
+    let renewals = called(&world, "edit:renewLock");
+    until("renewed after the editor closed", || {
+        called(&world, "edit:renewLock") > renewals
+    })
+    .await;
+    assert!(render::can_auto_render(app, &id));
+    drop(request);
+    until("released after closing", || {
+        !app.cloud_projects.holds_here(&id)
+    })
+    .await;
+}
+
+/// A cloud edit with an out-of-date graphic, exported after its editor and lease are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_headless_export_places_the_graphic_before_encoding() {
+    if common::ffmpeg().is_none() || edit_engine::render::new_renderer(64, 64).is_err() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, true);
+    let id = client.new_project("Waiting for ck21").await;
+    change(&client, &id, |project| {
+        project.settings.width = 320;
+        project.settings.height = 180;
+        project.settings.fps = 30;
+        project
+            .tracks
+            .push(serde_json::from_value::<Track>(json!({"id":"t1","kind":"video"})).unwrap());
+        project.media.push(media(json!({
+            "id":"m1","name":"ck21","effect":"ck21","path":"old.mp4","kind":"video",
+            "width":320,"height":180,"duration":1.0,"effect_key":"old"
+        })));
+        project.clips.push(
+            serde_json::from_value::<Clip>(json!({
+                "id":"c1","track":"t1","start":0,"duration":30,"type":"video","media":"m1"
+            }))
+            .unwrap(),
+        );
+    })
+    .await;
+    until("saved and closed", || {
+        !client.app.cloud_projects.dirty(&id)
+            && lock_of(&world.lock().unwrap(), &id).is_none()
+            && client
+                .app
+                .cloud_projects
+                .with(&id, |e| e.lock == cloud_projects::Lock::Unknown)
+                == Some(true)
+    })
+    .await;
+    let folder = edit_server::effects::folder(&client.app.store, &id, "ck21").unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("scene.json"),
+        r#"{"width":320,"height":180,"fps":30,"duration":1,
+        "background":[0.0,0.0,1.0,1.0],"layers":[]}"#,
+    )
+    .unwrap();
+    let route = format!("/api/projects/{id}/export");
+    let started = client.post(&route, json!({})).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    until_async("export finished", || async {
+        let state = client.get(&route).await.json()["export"].clone();
+        assert_ne!(state["state"], "failed", "{state}");
+        state["state"] == "done"
+    })
+    .await;
+    let live = project_of(&client, &id).unwrap();
+    assert_ne!(live.media[0].effect_key.as_deref().unwrap(), "old");
+}
+
+#[tokio::test]
 async fn shutdown_waits_for_the_in_flight_save_before_deciding_to_push() {
     let _turn = SERIAL.lock().await;
     let (base, world) = mock().await;
@@ -660,7 +785,9 @@ async fn shutdown_waits_for_the_in_flight_save_before_deciding_to_push() {
         entry.busy = Some(cloud_projects::Step::Push);
     });
     let mut quit = Box::pin(cloud_projects::shutdown(&a.app));
-    assert!(tokio::time::timeout(Duration::from_millis(30), &mut quit).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(30), &mut quit)
+        .await
+        .is_err());
     projects.with(&id, |entry| {
         entry.pushed(1, entry.edits);
         entry.busy = None;
@@ -752,6 +879,11 @@ async fn the_lock_is_leased_renewed_taken_over_and_released_between_two_machines
     assert_eq!(shown["lock"], "elsewhere", "{shown}");
     assert_eq!(shown["sync"], "readonly", "{shown}");
     assert_eq!(shown["writable"], false, "{shown}");
+    // B cannot take the lease for a render either.
+    assert!(edit_server::effects::render::request(&b.app, &id)
+        .await
+        .is_err());
+    assert!(!b.app.effects.renders.busy(&id));
     // B's edit is refused while A edits it.
     let (app_b, refused_id) = (Arc::clone(&b.app), id.clone());
     let refused = tokio::task::spawn_blocking(move || {

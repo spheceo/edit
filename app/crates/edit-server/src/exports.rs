@@ -10,6 +10,10 @@
 //! time left from this computer's measured pace (export_speeds.rs). Smooth playback's render takes a place here as an
 //! export does (`take_turn`), ahead of the line, and gives way to an export someone asks for.
 //!
+//! Each engine attempt holds private hard links to the graphics it reads. Cloud sync can move the original
+//! to the cache and a later render can replace it while the encoder is still opening clips. Links live on
+//! the engine thread through its last read, even if the watcher has already given up on a stalled attempt.
+//!
 //! The engine's render is watched (`watch_engine`): nothing new for 8 minutes stops it and starts it again from the
 //! chunks it made, three times at most; told to stop, it has a minute to end before it's left to itself (a stuck
 //! encoder session), and the export waits and goes again by itself on a fresh job (a second time in a run says to
@@ -875,6 +879,46 @@ fn located(snapshot: &Project, live: Option<&Project>) -> Project {
         }
     }
     out
+}
+
+pub(crate) const GRAPHICS_PREFIX: &str = "export-graphics-";
+
+/// Keep the exact render bytes without changing the saved timeline or the engine's effect content keys.
+fn pin_graphics(cache: &Path, project: &mut Project) -> Result<Option<tempfile::TempDir>, String> {
+    let shown: HashSet<_> = project
+        .clips
+        .iter()
+        .filter_map(|clip| clip.media_id())
+        .collect();
+    let mut pins: Option<tempfile::TempDir> = None;
+    for (index, media) in project.media.iter_mut().enumerate() {
+        if media.effect_key.is_none()
+            || media.effect.is_none()
+            || !shown.contains(media.id.as_str())
+            || media.path.contains("://")
+        {
+            continue;
+        }
+        let dir = match &pins {
+            Some(dir) => dir,
+            None => pins.insert(
+                tempfile::Builder::new()
+                    .prefix(&format!("{GRAPHICS_PREFIX}{}-", std::process::id()))
+                    .tempdir_in(cache)
+                    .map_err(|error| format!("couldn't keep the export's graphics: {error}"))?,
+            ),
+        };
+        let source = Path::new(&media.path);
+        let dest = dir.path().join(format!("{index}.mp4"));
+        // An external media volume may not support hard links into the cache.
+        std::fs::hard_link(source, &dest)
+            .or_else(|_| std::fs::copy(source, &dest).map(|_| ()))
+            .map_err(|error| {
+                format!("couldn't keep {} for the export: {error}", source.display())
+            })?;
+        media.path = dest.to_string_lossy().into_owned();
+    }
+    Ok(pins)
 }
 
 /// Why an export of frames `start`–`end` can't read its footage now: signed out, with a clip there whose footage is
@@ -2730,7 +2774,7 @@ fn watch_engine(
     let spawned = std::thread::Builder::new()
         .name(format!("export engine {id}"))
         .spawn({
-            let (project, options, plan, output) = (
+            let (mut project, options, plan, output) = (
                 reading.clone(),
                 options.clone(),
                 plan.clone(),
@@ -2745,6 +2789,7 @@ fn watch_engine(
                 let sounds = HashMap::new();
                 let progress_to = sender.clone();
                 let result = edit_engine::util::catch("the export", || {
+                    let _pins = pin_graphics(&cache, &mut project)?;
                     edit_engine::render::export_file_of(
                         &project,
                         &options,
@@ -2808,6 +2853,10 @@ fn watch_engine(
         );
     };
     let ended = loop {
+        // A busy encoder may send progress more frequently than the receive timeout.
+        if stop.load(Ordering::Acquire) {
+            cancel.store(true, Ordering::Release);
+        }
         match heard.recv_timeout(look) {
             Ok(Heard::Progress(progress)) => {
                 if progress != last {
@@ -3037,6 +3086,30 @@ pub fn encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_export_keeps_its_graphics_when_sync_removes_the_original() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("ck21-abc.mp4");
+        std::fs::write(&source, b"original render").unwrap();
+        let mut project: Project = serde_json::from_value(json!({
+            "version":1,"id":"p","name":"P","settings":{"width":320,"height":180,"fps":30},
+            "tracks":[{"id":"v1","kind":"video","name":"V1"}],
+            "media":[{"id":"m1","name":"ck21","path":source,"kind":"video","width":320,"height":180,
+                      "fps":30,"has_audio":false,"duration":1,"effect":"ck21","effect_key":"abc"}],
+            "clips":[{"id":"c1","track":"v1","type":"video","media":"m1","start":0,"duration":30,"source_in":0}]
+        })).unwrap();
+        let keys = contents_of(&project);
+        let pins = pin_graphics(home.path(), &mut project).unwrap().unwrap();
+        let pinned = Path::new(&project.media[0].path);
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&source, b"new render").unwrap();
+        assert_eq!(std::fs::read(pinned).unwrap(), b"original render");
+        assert_eq!(contents_of(&project), keys);
+        drop(pins);
+        assert!(!pinned.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"new render");
+    }
 
     #[test]
     fn options_are_the_defaults_with_what_was_asked() {

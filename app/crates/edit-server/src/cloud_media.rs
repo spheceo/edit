@@ -2450,7 +2450,9 @@ async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Va
             if let (Some(render), Some(cloud)) = (&one.render, &made.cloud) {
                 let cached =
                     crate::effect_cloud::cache_path(&app.store.cache_dir(), &cloud.original);
-                if is_file(&cached) && made.path != one.path {
+                // An export may have already read the old path but not linked it yet.
+                // The render sweep collects it later once the project uses the cloud copy.
+                if is_file(&cached) && made.path != one.path && !app.exports.busy(id) {
                     let _ = std::fs::remove_file(&one.path);
                 }
                 crate::effect_cloud::in_use(app, id, render, &cloud.original).await;

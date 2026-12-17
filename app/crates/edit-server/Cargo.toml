@@ -55,8 +55,9 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys",
 flate2 = "1"
 tokio-tungstenite = "0.29"
 
-[dev-dependencies]
 tempfile = "3"
+
+[dev-dependencies]
 # Slice 10: the slim `edit` command (its library) driven against a live server (tests/s10.rs).
 edit-cli = { path = "../edit-cli" }
 tower = { version = "0.5", features = ["util"] }

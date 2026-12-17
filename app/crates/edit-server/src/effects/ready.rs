@@ -48,6 +48,7 @@ pub async fn renders(
 ) -> Result<(), String> {
     let began = Instant::now();
     let mut first = true;
+    let mut _request = None;
     loop {
         let todo = unready(app, project, only).await?;
         if todo.is_empty() {
@@ -94,8 +95,11 @@ pub async fn renders(
             ));
         }
         // One that failed before is tried again once for this; one that only now needs drawing is started as it does.
+        if first {
+            _request = render::request(app, project).await?;
+        }
         if first || idle {
-            render::start_renders(app, project, None, first, false)
+            render::start_renders(app, project, None, render::Trigger::Export { first })
                 .await
                 .map_err(|error| error.to_string())?;
         }

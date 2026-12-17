@@ -573,7 +573,7 @@ fn render(
     }
     let contents = crate::exports::contents_of(&own);
     let cache = app.store.cache_dir();
-    let work = app.effects.renders.begin_beneath(id)?;
+    let work = app.effects.renders.begin_preparation(id)?;
     let cancel = Arc::clone(&work.cancel);
     let (done, waited) = mpsc::channel::<()>();
     let timer = std::thread::spawn({

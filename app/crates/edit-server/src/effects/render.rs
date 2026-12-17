@@ -16,6 +16,9 @@
 //! colour premultiplied above its alpha as grey, `Media::stacked_alpha`). A stacked render whose alpha is clear on
 //! every frame is never placed: it's drawn again in Chrome, or its code is told.
 //!
+//! Explicit renders and exports confirm the cloud lease before preparing graphics. Preparation and queued
+//! renders keep that lease until placement. Watchers can use an existing lease but never claim one.
+//!
 //! Not here yet (Bun's render pipeline did these; see the slice's notes): chunked renders that give way between
 //! projects and go on from their chunks, renders brought from or sent up to the cloud, the library's versions kept,
 //! and the render's job rows and traces. What's beneath an effect is made from the timeline first (effect_beneath.rs).
@@ -67,7 +70,7 @@ pub struct Renders {
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// Failed renders by `project/name/key`: what was said and when.
     failed: Mutex<HashMap<String, (String, Instant)>>,
-    beneath: Mutex<Vec<(String, Arc<AtomicBool>)>>,
+    preparing: Mutex<Vec<(String, Arc<AtomicBool>)>>,
     settling: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     slot: Arc<tokio::sync::Semaphore>,
     stopped: AtomicBool,
@@ -78,7 +81,7 @@ impl Default for Renders {
         Self {
             running: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
-            beneath: Mutex::default(),
+            preparing: Mutex::default(),
             settling: Mutex::new(HashMap::new()),
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             stopped: AtomicBool::new(false),
@@ -90,33 +93,42 @@ fn id(project: &str, name: &str, key: &str) -> String {
     format!("{project}/{name}/{key}")
 }
 
-/// Timeline video prepared before a browser render. Drop also unregisters failed exports.
-pub struct BeneathWork<'a> {
+/// Preparing a batch or the timeline video beneath it. Drop also unregisters failed requests.
+pub struct Preparation<'a> {
     renders: &'a Renders,
     pub cancel: Arc<AtomicBool>,
 }
 
-impl Drop for BeneathWork<'_> {
+impl Drop for Preparation<'_> {
     fn drop(&mut self) {
         self.renders
-            .beneath
+            .preparing
             .lock()
             .retain(|(_, flag)| !Arc::ptr_eq(flag, &self.cancel));
     }
 }
 
 impl Renders {
-    pub fn begin_beneath(&self, project: &str) -> Result<BeneathWork<'_>, String> {
-        let mut work = self.beneath.lock();
+    pub fn begin_preparation(&self, project: &str) -> Result<Preparation<'_>, String> {
+        let mut work = self.preparing.lock();
         if self.stopped() {
             return Err("Edit is stopping".into());
         }
         let cancel = Arc::new(AtomicBool::new(false));
         work.push((project.to_owned(), Arc::clone(&cancel)));
-        Ok(BeneathWork {
+        Ok(Preparation {
             renders: self,
             cancel,
         })
+    }
+
+    pub fn busy(&self, project: &str) -> bool {
+        self.preparing.lock().iter().any(|(id, _)| id == project)
+            || self
+                .running
+                .lock()
+                .values()
+                .any(|one| one.project == project && !one.cancelled())
     }
 
     pub fn busy_projects(&self) -> Vec<String> {
@@ -126,7 +138,7 @@ impl Renders {
             .values()
             .map(|one| one.project.clone())
             .collect();
-        ids.extend(self.beneath.lock().iter().map(|(id, _)| id.clone()));
+        ids.extend(self.preparing.lock().iter().map(|(id, _)| id.clone()));
         ids.sort();
         ids.dedup();
         ids
@@ -139,7 +151,7 @@ impl Renders {
     /// Every render cancelled and every settle dropped (the server is stopping).
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        for (_, flag) in self.beneath.lock().iter() {
+        for (_, flag) in self.preparing.lock().iter() {
             flag.store(true, Ordering::Release);
         }
         for running in self.running.lock().values() {
@@ -226,7 +238,7 @@ pub fn render_soon(app: &Arc<App>, project: &str) {
         if !can_auto_render(&app, &id) {
             return;
         }
-        if let Err(error) = start_renders(&app, &id, None, false, false).await {
+        if let Err(error) = start_renders(&app, &id, None, Trigger::Automatic).await {
             crate::diag::warn("effects", &format!("{id}: starting its renders: {error}"));
         }
     });
@@ -239,19 +251,53 @@ pub fn render_soon(app: &Arc<App>, project: &str) {
     }
 }
 
+/// Hold the lease across the gap between asking for renders and registering them in the queue.
+pub async fn request<'a>(
+    app: &'a Arc<App>,
+    project: &str,
+) -> Result<Option<Preparation<'a>>, String> {
+    if !app.cloud_projects.is_cloud(project) {
+        return Ok(None);
+    }
+    let work = app.effects.renders.begin_preparation(project)?;
+    let projects = Arc::clone(&app.cloud_projects);
+    let id = project.to_owned();
+    tokio::task::spawn_blocking(move || {
+        projects.may_write_blocking(&id, false, true)?;
+        if let Some(why) = projects.background_refusal(&id, true) {
+            return Err(why);
+        }
+        projects.asked(&id);
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    Ok(Some(work))
+}
+
 /// What `start_renders` answers.
 pub type Started = Value;
 
-/// Starts each effect on the timeline (only `only` when given) whose render isn't of its code now: `{started,
-/// rendering, fresh, failed: [{name, state}], fonts_missing?}`. `retry_failed`: one that failed is tried again now;
-/// `force`: drawn again whatever is made of it.
+/// The watcher can only use an existing lease. An export holds its request across all passes,
+/// including gaps between dependent graphics. A manual render holds it until the batch is queued.
+pub enum Trigger {
+    Automatic,
+    Manual { force: bool },
+    Export { first: bool },
+}
+
+/// Starts the stale effects on the timeline (only `only` when given).
 pub async fn start_renders(
     app: &Arc<App>,
     project: &str,
     only: Option<&str>,
-    retry_failed: bool,
-    force: bool,
+    trigger: Trigger,
 ) -> Result<Started, StartError> {
+    let (retry_failed, force) = match trigger {
+        Trigger::Automatic => (false, false),
+        Trigger::Manual { force } => (true, force),
+        Trigger::Export { first } => (first, false),
+    };
     let in_scope = |app: &Arc<App>| -> Vec<super::Needed> {
         app.effects
             .needed(&app.store, project)
@@ -278,6 +324,16 @@ pub async fn start_renders(
             return Err(StartError::NotOnTimeline(format!(
                 "the {only} effect isn't on the timeline"
             )));
+        }
+    }
+    let _request = if matches!(trigger, Trigger::Manual { .. }) && !scoped.is_empty() {
+        request(app, project).await.map_err(StartError::Failed)?
+    } else {
+        None
+    };
+    if !scoped.is_empty() {
+        if let Some(why) = app.cloud_projects.background_refusal(project, false) {
+            return Err(StartError::Failed(why));
         }
     }
     let mut forced: Vec<String> = Vec::new();
@@ -480,6 +536,13 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
     let _turn = slot.acquire_owned().await.map_err(|_| Ended::Cancelled)?;
     if render.cancelled() {
         return Err(Ended::Cancelled);
+    }
+    // Ownership can change while another project is using the browser.
+    if let Some(why) = app
+        .cloud_projects
+        .background_refusal(&render.project, false)
+    {
+        return Err(Ended::Failed(why));
     }
     render.started.store(true, Ordering::Release);
     let drawn = {

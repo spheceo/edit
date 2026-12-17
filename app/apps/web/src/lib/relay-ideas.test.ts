@@ -111,7 +111,7 @@ describe("who may work on ideas", () => {
     expect((await ask("/v1/ideas/lanes", { claims: { perms: ["use"], admin: true } })).status).toBe(200);
     const refused = await ask("/v1/ideas/lanes", { claims: { perms: ["use", "edit.interrogation", "scripts.interrogation"] } });
     expect(refused.status).toBe(403);
-    expect(((await refused.json()) as { error: string }).error).toContain("Interrogation or bodycam ideas");
+    expect(((await refused.json()) as { error: string }).error).toBe("Your account can't work on ideas yet: ask an admin for a channel at accounts.spheceo.com.");
     expect((await ask("/v1/ideas/lanes", { bearer: null })).status).toBe(401);
   });
 
@@ -123,7 +123,8 @@ describe("who may work on ideas", () => {
     // Only their own workspace: Interrogation's board (the default) is refused them.
     const other = await ask("/v1/ideas/lanes", bodycam);
     expect(other.status).toBe(403);
-    expect(((await other.json()) as { error: string }).error).toContain("Interrogation ideas");
+    // Refused without naming the workspace they weren't given.
+    expect(((await other.json()) as { error: string }).error).toBe("This idea isn't available to your account: ask an admin at accounts.spheceo.com.");
     expect((await ask("/v1/ideas/lanes?workspace=courtroom", { claims: { perms: ["use"], admin: true } })).status).toBe(400);
   });
 

@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import relay, { type Env } from "../../../relay/src/index";
-import { CAPABILITIES, ICON_SVG, IDEA_CAPABILITIES, TEACH_CAPABILITIES, manifest, SCRIPT_CAPABILITIES } from "../../../relay/src/manifest";
+import { ICON_SVG, RETIRED, TEACH_CAPABILITIES, manifest } from "../../../relay/src/manifest";
 
 const ID = /^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$/;
 
@@ -24,17 +24,17 @@ describe("Edit's manifest", () => {
     expect(new Set(m.capabilities.map((one) => one.id)).size).toBe(m.capabilities.length);
     const ids = new Set(m.capabilities.map((one) => one.id));
     for (const preset of m.presets) for (const id of preset.capabilities) expect(ids.has(id)).toBe(true);
-    expect(m.presets.find((one) => one.id === "full")?.capabilities.sort()).toEqual([...ids].sort());
     expect(m.icon.startsWith("data:image/svg+xml;base64,")).toBe(true);
     expect(m.icon.length).toBeLessThanOrEqual(16 * 1024);
   });
 
-  it("keeps its ids (they're forever) and the brand's icon", () => {
-    expect(Object.values(CAPABILITIES).sort()).toEqual(["edit.bodycam", "edit.courtroom", "edit.interrogation", "edit.shorts", "video.subtitles"]);
-    expect(SCRIPT_CAPABILITIES.map((one) => one.id).sort()).toEqual(["review.lessons", "scripts.courtroom", "scripts.courtroom-compilation", "scripts.foia", "scripts.foia-compilation", "scripts.interrogation", "scripts.interrogation-compilation"]);
-    expect(IDEA_CAPABILITIES.map((one) => one.id)).toEqual(["ideas.interrogation", "ideas.bodycam"]);
+  it("offers channels' work by the channel alone: no kinds of video, script or idea, only teaching (ids are forever)", () => {
     expect(TEACH_CAPABILITIES.map((one) => one.id)).toEqual(["agent.teach"]);
-    expect(manifest().presets.map((one) => [one.id, one.capabilities.length])).toEqual([["subtitles", 1], ["editor", 5], ["scripts", 2], ["ideas", 2], ["full", 15]]);
+    expect(manifest().capabilities.map((one) => one.id)).toEqual(["agent.teach"]);
+    expect(manifest().presets).toEqual([]);
+    // A retired kind is never offered again, nor its id given to other work.
+    for (const id of RETIRED) expect(manifest().capabilities.some((one) => one.id === id)).toBe(false);
+    expect(RETIRED).toContain("edit.bodycam");
     expect(ICON_SVG).toBe(fs.readFileSync(new URL("../../../../assets/brand/edit-icon.svg", import.meta.url), "utf8"));
   });
 

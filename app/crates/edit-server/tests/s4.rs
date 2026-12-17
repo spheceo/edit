@@ -783,13 +783,15 @@ async fn channels_list_and_change_and_projects_are_made_on_them() {
         "{}",
         not_given.text()
     );
+    // Never named: a channel not given is outside what they may see.
     assert!(
         not_given
             .text()
-            .contains("Other isn't given to your account yet"),
+            .contains("That channel isn't given to your account yet"),
         "{}",
         not_given.text()
     );
+    assert!(!not_given.text().contains("Other"), "{}", not_given.text());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -13,7 +13,7 @@ export const CAN = {
   foiaCompilation: "scripts.foia-compilation",
   courtroom: "scripts.courtroom",
   courtroomCompilation: "scripts.courtroom-compilation",
-  lessons: "review.lessons",
+  lessons: "agent.teach",
 } as const;
 
 /** `shares`: may share for review (links, approving, fixing notes, Doc exports): anyone signed in (Sphe, Nov 6). */

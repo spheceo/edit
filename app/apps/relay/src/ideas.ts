@@ -134,7 +134,7 @@ function workspaceOf(given: unknown, found: Caller): Board {
   const board = typeof workspace === "string" ? BOARDS[workspace] : undefined;
   if (board === undefined) throw new Refused(400, `There are no ideas for the ${String(workspace)} workspace.`);
   if (found.kind !== "person" || !(found.admin || found.perms.includes(`ideas.${workspace as string}`))) {
-    throw new Refused(403, `Your account can't work on ${board === BOARD ? "Interrogation" : "bodycam"} ideas: an admin can give you them at accounts.spheceo.com.`);
+    throw new Refused(403, NOT_THIS_WORKSPACE);
   }
   return board;
 }
@@ -150,7 +150,7 @@ export function mayIdeas(found: Caller): boolean {
   return found.kind === "person" && (found.admin || found.perms.some((perm) => perm.startsWith("ideas.")) || holdsAnyChannel(found.perms));
 }
 
-export const NO_IDEAS = "Your account can't work on ideas yet: an admin can give you Interrogation or bodycam ideas at accounts.spheceo.com.";
+export const NO_IDEAS = "Your account can't work on ideas yet: ask an admin for a channel at accounts.spheceo.com.";
 
 /** The ideas functions Edit calls, each as its kind. */
 export const IDEA_FUNCTIONS = new Map([
@@ -283,7 +283,7 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
 
 const isAdmin = (found: Caller) => found.kind === "person" && found.admin;
 
-export const NOT_THIS_WORKSPACE = "This idea isn't available to your account: an admin can give you its workspace's ideas at accounts.spheceo.com.";
+export const NOT_THIS_WORKSPACE = "This idea isn't available to your account: ask an admin at accounts.spheceo.com.";
 
 /** Whether the caller works on ideas in `workspace` (none named: Interrogation, as Edit reads an idea without one). */
 function mayWorkspace(found: Caller, workspace: unknown): boolean {

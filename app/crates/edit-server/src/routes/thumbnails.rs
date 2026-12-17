@@ -74,7 +74,7 @@ pub fn routes() -> Router<Arc<App>> {
 }
 
 const NO_THUMBNAILS: &str =
-    "Your account can't make thumbnails yet: an admin can give you ideas at accounts.spheceo.com.";
+    "Your account can't make thumbnails yet: ask an admin for a channel at accounts.spheceo.com.";
 /// A thumbnail's brief: what it's for, or its whole thumbnail guide (an idea's is a paragraph).
 const GUIDE_MOST: usize = 2000;
 const PICTURE_LIMIT: usize = 20 * 1024 * 1024;
@@ -204,13 +204,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
     if let Some(channel) = &channel {
         let key = channels::key_of(channel).to_owned();
         if !channels::token_carries(&app, std::slice::from_ref(&key)).await {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "{} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.",
-                    channels::title_of(channel)
-                ),
-            ));
+            return Err(ApiError::new(StatusCode::FORBIDDEN, channels::NOT_GIVEN));
         }
     }
     let who = by(&app);

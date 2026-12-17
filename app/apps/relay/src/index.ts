@@ -230,7 +230,7 @@ export default {
       const found = await allow(request, env, "use", "trello");
       if (found instanceof Response) return found;
       if (!importsWork(found)) {
-        return json(403, { error: "Your account can't import from Trello: an admin can give you an editing or scripts permission at accounts.spheceo.com." });
+        return json(403, { error: "Your account can't import from Trello: ask an admin for a channel at accounts.spheceo.com." });
       }
       return url.pathname === "/v1/trello/card" ? trelloCard(url.searchParams.get("card") ?? "", env) : trelloCards(url.searchParams.get("list") ?? "", env);
     }
@@ -238,7 +238,7 @@ export default {
       const found = await allow(request, env, "use", "trello");
       if (found instanceof Response) return found;
       if (!importsWork(found)) {
-        return json(403, { error: "Your account can't move Trello cards: an admin can give you an editing or scripts permission at accounts.spheceo.com." });
+        return json(403, { error: "Your account can't move Trello cards: ask an admin for a channel at accounts.spheceo.com." });
       }
       const given = (await request.json().catch(() => ({}))) as { card?: unknown; list?: unknown };
       return trelloMove(String(given.card ?? ""), String(given.list ?? ""), env);
@@ -249,7 +249,7 @@ export default {
       const found = await allow(request, env, "use", "youtube");
       if (found instanceof Response) return found;
       if (!importsWork(found)) {
-        return json(403, { error: "Your account can't import from YouTube: an admin can give you an editing or scripts permission at accounts.spheceo.com." });
+        return json(403, { error: "Your account can't import from YouTube: ask an admin for a channel at accounts.spheceo.com." });
       }
       try {
         if (url.pathname === "/v1/youtube/search") return json(200, await youtubeSearch(url.searchParams.get("q") ?? "", url.searchParams.get("max") ?? "", env));
@@ -290,7 +290,7 @@ export default {
       const found = await allow(request, env, "use", "proxy");
       if (found instanceof Response) return found;
       // Only to someone whose work downloads from YouTube (any kind of work: edits, scripts, subtitles and ideas all do), never `use` alone.
-      if (!mayUseDrive(found)) return json(403, { error: "Your account can't download from YouTube: an admin can give you a kind of work at accounts.spheceo.com." });
+      if (!mayUseDrive(found)) return json(403, { error: "Your account can't download from YouTube: ask an admin for a channel at accounts.spheceo.com." });
       return json(200, { proxyUrl: env.PROXY_URL || null });
     }
     // Today's transcription spend (bytes; ~14.4 MB an hour of audio), for Edit's log and the team.
@@ -516,7 +516,7 @@ async function speech(request: Request, env: Env): Promise<Response> {
   const found = await allow(request, env, "use", "speech");
   if (found instanceof Response) return found;
   // Voice generation is paid: the one thing the relay checks beyond `use`. It comes with editing.
-  if (!mayVoice(found)) return json(403, { error: "Voice-overs come with editing: ask an admin for an Edit style at accounts.spheceo.com." });
+  if (!mayVoice(found)) return json(403, { error: "Voice-overs come with a channel: ask an admin for one at accounts.spheceo.com." });
   const limits = [env.MAX_SPEECH_CHARS, env.DAILY_SPEECH_CHARS_PER_IP, env.DAILY_SPEECH_CHARS_TOTAL].map(Number);
   if (!limits.every((value) => Number.isSafeInteger(value) && value > 0)) return json(503, { error: "Voice budget is misconfigured." });
   let body: {
@@ -577,7 +577,7 @@ async function isolate(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return json(405, { error: "POST a WAV to /v1/isolate" });
   const found = await allow(request, env, "use", "speech");
   if (found instanceof Response) return found;
-  if (!mayVoice(found)) return json(403, { error: "Music removal comes with editing: ask an admin for an Edit style at accounts.spheceo.com." });
+  if (!mayVoice(found)) return json(403, { error: "Music removal comes with a channel: ask an admin for one at accounts.spheceo.com." });
   const key = mainKey(env);
   if (!key) return json(503, { error: "Music removal is not configured on the relay yet." });
   const size = Number(request.headers.get("content-length"));

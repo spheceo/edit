@@ -97,7 +97,7 @@ export function mayUseDrive(found: Caller): boolean {
   return found.kind === "person" && (found.admin || found.perms.some((perm) => perm.includes(".")));
 }
 
-export const NO_DRIVE = "Your account can't use the team's Google Drive: an admin can give you a kind of work at accounts.spheceo.com.";
+export const NO_DRIVE = "Your account can't use the team's Google Drive: ask an admin for a channel at accounts.spheceo.com.";
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8" } });

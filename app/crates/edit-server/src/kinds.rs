@@ -66,25 +66,12 @@ impl Signed {
     }
 }
 
-/// The kinds of video and how they're named to a person: what it's called, and what an admin gives.
-const LABELS: [(&str, &str, &str); 5] = [
-    ("video.subtitles", "subtitled videos", "Subtitled videos"),
-    ("edit.bodycam", "bodycam edits", "Bodycam edits"),
-    (
-        "edit.interrogation",
-        "interrogation edits",
-        "Interrogation edits",
-    ),
-    ("edit.courtroom", "courtroom edits", "Courtroom edits"),
-    ("edit.shorts", "Shorts", "Shorts"),
-];
-
-fn label(kind: &str) -> Option<(&'static str, &'static str)> {
-    LABELS
-        .iter()
-        .find(|(one, _, _)| *one == kind)
-        .map(|(_, said, grant)| (*said, *grant))
-}
+/// Why a project isn't there for them, and why they can't make one. Neither names its kind or its channel
+/// (Sphe, Dec 17: errors "shouldn't show any niche/channel that is outside of someone's permissions").
+pub const UNAVAILABLE: &str =
+    "This project isn't available to your account: ask an admin at accounts.spheceo.com.";
+pub const CANT_MAKE: &str =
+    "Your account can't make this edit: ask an admin at accounts.spheceo.com.";
 
 /// A style as projects name it (`bodycam`).
 pub fn style_name(style: Style) -> String {
@@ -92,14 +79,6 @@ pub fn style_name(style: Style) -> String {
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| "bodycam".to_owned())
-}
-
-pub fn kind_of(shape: &Shape) -> String {
-    if shape.subtitles {
-        "video.subtitles".to_owned()
-    } else {
-        format!("edit.{}", style_name(shape.style))
-    }
 }
 
 /// Whether work names a channel (Edit V2's); none and "" are no channel's (V1).
@@ -189,33 +168,6 @@ pub fn edits_any(given: Option<&HashSet<String>>) -> bool {
     given.is_none_or(|given| given.iter().any(|perm| perm.starts_with("edit.")))
 }
 
-/// Why a project they can't work on isn't there for them.
-pub fn unavailable(shape: Option<&Shape>, given: Option<&HashSet<String>>) -> String {
-    // Its channel isn't theirs (never named: they may not know it).
-    if let Some(shape) = shape {
-        if !may_channel(shape.channel.as_deref(), given) {
-            return "This project isn't available to your account: it's for a channel you haven't been given. An admin can give you it at accounts.spheceo.com.".to_owned();
-        }
-    }
-    match shape.and_then(|shape| label(&kind_of(shape))) {
-        None => "This project isn't available to your account.".to_owned(),
-        Some((said, grant)) => format!(
-            "This project isn't available to your account: it's one of the {said}. An admin can give you {grant} at accounts.spheceo.com."
-        ),
-    }
-}
-
-/// Why they can't make a project of this kind (a change that would turn one into it, a new one, an import).
-pub fn cant_make(kind: &str) -> String {
-    match label(kind) {
-        None => "Your account can't make this kind of video: ask an admin at accounts.spheceo.com."
-            .to_owned(),
-        Some((said, grant)) => format!(
-            "Your account can't make {said}: an admin can give you {grant} at accounts.spheceo.com."
-        ),
-    }
-}
-
 /// A change the signed-in person may not make (store.ts `refusalOf`): to a project of a kind they can't work on,
 /// or one that turns it into one. `None` when it's fine.
 pub fn refusal_of(
@@ -225,12 +177,12 @@ pub fn refusal_of(
 ) -> Option<String> {
     let given = given?;
     if !may_work(before, Some(given)) {
-        return Some(unavailable(Some(before), Some(given)));
+        return Some(UNAVAILABLE.to_owned());
     }
     if may_work(after, Some(given)) {
         None
     } else {
-        Some(cant_make(&kind_of(after)))
+        Some(CANT_MAKE.to_owned())
     }
 }
 
@@ -307,24 +259,28 @@ mod tests {
     }
 
     #[test]
-    fn refusals_say_what_to_ask_for() {
+    fn refusals_never_name_a_kind_or_a_channel() {
         let given = perms(&["edit.bodycam"]);
+        let refused = refusal_of(
+            &shape(Style::Bodycam, None),
+            &shape(Style::Courtroom, None),
+            Some(&given),
+        )
+        .unwrap();
+        assert_eq!(refused, CANT_MAKE);
         assert_eq!(
             refusal_of(
-                &shape(Style::Bodycam, None),
-                &shape(Style::Courtroom, None),
+                &shape(Style::Bodycam, Some("ted")),
+                &shape(Style::Bodycam, Some("ted")),
                 Some(&given)
             )
             .unwrap(),
-            "Your account can't make courtroom edits: an admin can give you Courtroom edits at accounts.spheceo.com."
+            UNAVAILABLE
         );
-        assert_eq!(
-            unavailable(Some(&shape(Style::Bodycam, Some("ted"))), Some(&given)),
-            "This project isn't available to your account: it's for a channel you haven't been given. An admin can give you it at accounts.spheceo.com."
-        );
-        assert_eq!(
-            unavailable(Some(&shape(Style::Shorts, None)), Some(&given)),
-            "This project isn't available to your account: it's one of the Shorts. An admin can give you Shorts at accounts.spheceo.com."
-        );
+        for said in [UNAVAILABLE, CANT_MAKE] {
+            for named in ["bodycam", "courtroom", "ted", "edits:"] {
+                assert!(!said.to_lowercase().contains(named), "{said}");
+            }
+        }
     }
 }

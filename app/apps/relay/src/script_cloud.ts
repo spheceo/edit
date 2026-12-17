@@ -127,7 +127,7 @@ export function workOf(summary: unknown): string | null {
 
 const refuse = (what: string) => json(403, { error: `Your account can't ${what}. Ask an admin at accounts.spheceo.com.` });
 
-export const SCRIPT_UNAVAILABLE = "This script isn't available to your account: an admin can give you its kind of script at accounts.spheceo.com.";
+export const SCRIPT_UNAVAILABLE = "This script isn't available to your account: ask an admin at accounts.spheceo.com.";
 
 /** The work a script is, exactly as Script mode's can.ts reads it (no kind, or one it doesn't know: an interrogation). */
 export function scriptWork(summary: unknown): string {
@@ -256,7 +256,8 @@ export async function scriptCloud(request: Request, url: URL, route: string, env
     // A report is put in one request; reading, listing or deleting them is an admin's.
     if (!(route === "r2/url" && body.method === "PUT" && touched.length === 1)) return refuse("read the team's problem reports");
   } else if (writes) {
-    if (touched.includes(LESSONS_KEY) && !has(grants, "review.lessons")) return refuse("change the shared lessons");
+    // A teacher's (Dec 17: one Teacher switch, `agent.teach`; `review.lessons` was its Script mode half).
+    if (touched.includes(LESSONS_KEY) && !has(grants, "agent.teach") && !has(grants, "review.lessons")) return refuse("change the shared lessons");
     // A channel given is script work too (Nov 21): which script's files is each key's own check below.
     if (!writesAtAll(grants)) return refuse("write scripts");
   }

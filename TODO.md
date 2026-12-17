@@ -36,8 +36,8 @@ The Bun server's behaviour is the spec: `git show nightly-137:app/apps/server/sr
 
 ## Prod ops & follow-ups
 
-- **M1 verification, dev sync**: reproduce the missing cloud script bodies and project revision conflict logged on shutdown in `~/.edit-verify` after the blank edit rename and reload check. Confirm whether the conflicting revision belongs to the new test edit before changing sync behavior.
-- **Linux duplicate windows**: Picture Perfect Cops opened repeatedly on nightly-145, every 30–32 seconds while the preview failed to get a graphics adapter. Trace the caller and check whether repeated open requests reuse the same Chrome app window.
+- **Missing dev scripts** — Identify the dev cloud rows behind the 42 missing body warnings on the M1. Recover from verified same-revision dev copies if available. No matching titles in the Linux dev home. Leave shared rows intact until recovery is settled.
+- **Linux desktop check** — Trace the original caller if the repeated Picture Perfect Cops requests recur. Confirm foreground focus and playback on a real NVIDIA desktop after restarting Chrome. Offscreen checks cover connected-window reuse and drawing on the RTX 4060.
 
 - **Linux upgrades launched from a legacy single-program Edit (nightly-137 or older)**: verify the transition to a split build with a live legacy server. Already-installed old updaters can still replace helpers mid-render. Stop the old server before upgrading.
 

@@ -1,11 +1,11 @@
 //! Reading this machine's log and timings, filtered as apps/server/src/log_read.ts does: by time (`since`), level,
 //! area, a pattern, or one job (`job`: the lines about it while it ran, by its id, project, name or task). The routes
-//! (routes/logs.rs) answer `edit logs`, `edit timeline` and `edit timings` with it. Another Mac's log (`?mac=`) comes
-//! with the team's cloud and sign-in in a later slice; until then asking for one is refused as not signed in.
+//! (routes/logs.rs) answer `edit logs`, `edit timeline` and `edit timings` with it. Remote reads use the same job and entry filters
+//! on the chunks sent by the selected Mac.
 //! Everything here reads files: callers run it off the async workers.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
@@ -31,7 +31,7 @@ pub fn duration(text: &str) -> Option<u64> {
     Some((amount * unit) as u64)
 }
 
-/// Why another Mac's log can't be read here: it needs an admin's sign-in, which comes in a later slice.
+/// Shown before listing any reports when Edit is signed out.
 pub const NOT_SIGNED_IN: &str = "reading another Mac's log needs Edit signed in (edit login)";
 
 /// A log's lines and their time zone (minutes east of UTC).
@@ -286,21 +286,74 @@ pub struct Picked {
 
 /// The log lines `query` picks on this machine; `Err` says why it can't (a job not in the timings, a bad pattern).
 pub fn logs(home: &Path, query: &LogQuery) -> Result<Picked, String> {
-    let mut from = query.from;
-    let mut job = None;
-    let mut lines_of = None;
-    if let Some(named) = &query.job {
-        let all = spans(home, 0);
-        let Some(line) = trace_read::timeline(&all, named) else {
-            return Err(format!(
-                "no job {named} in the timings (edit timings lists the kinds; edit timeline <project> finds a project's)"
-            ));
-        };
-        let picked = job_lines(&line);
-        from = picked.from;
-        job = Some(line.job);
-        lines_of = Some(picked);
+    let job = match &query.job {
+        Some(named) => Some(find_job(&spans(home, 0), named, None)?),
+        None => None,
+    };
+    let from = job.as_ref().map_or(query.from, |job| job.1.from);
+    filtered(query, job, local_log(&home.join("logs"), from), Vec::new())
+}
+
+pub(crate) type LogJob = (SpanRecord, JobLines);
+
+pub(crate) fn find_job(
+    all: &[SpanRecord],
+    named: &str,
+    mac: Option<&str>,
+) -> Result<LogJob, String> {
+    let line = trace_read::timeline(all, named).ok_or_else(|| {
+        let place = mac.map_or_else(String::new, |mac| format!(" {mac} sent"));
+        format!("no job {named} in the timings{place} (edit timings lists the kinds; edit timeline <project> finds a project's)")
+    })?;
+    let lines = job_lines(&line);
+    Ok((line.job, lines))
+}
+
+pub(crate) fn sent_spans(paths: &[PathBuf]) -> Result<Vec<SpanRecord>, String> {
+    let mut all = Vec::new();
+    for path in paths {
+        let (_, _, lines) = crate::log_ship::read_sent(path)?;
+        all.extend(trace_read::parse(&lines.join("\n")));
     }
+    Ok(all)
+}
+
+pub(crate) fn sent_logs(
+    paths: &[PathBuf],
+    query: &LogQuery,
+    job: Option<LogJob>,
+) -> Result<Picked, String> {
+    let mut chunks = Vec::new();
+    let mut notes = Vec::new();
+    for path in paths {
+        let (header, tz, lines) = crate::log_ship::read_sent(path)?;
+        notes.extend(header.into_iter().skip(1));
+        chunks.push(Chunk {
+            tz: tz.unwrap_or(0),
+            lines,
+        });
+    }
+    if let Some(at) = paths
+        .last()
+        .and_then(|path| crate::log_ship::key_time(&path.to_string_lossy()))
+    {
+        let age = crate::diag::human(crate::files::now_ms().saturating_sub(at) as f64);
+        notes.push(format!(
+            "the latest of {} chunk(s) was sent {age} ago",
+            chunks.len()
+        ));
+    }
+    filtered(query, job, chunks, notes)
+}
+
+fn filtered(
+    query: &LogQuery,
+    job: Option<LogJob>,
+    chunks: Vec<Chunk>,
+    notes: Vec<String>,
+) -> Result<Picked, String> {
+    let (job, lines_of) = job.unzip();
+    let from = lines_of.as_ref().map_or(query.from, |lines| lines.from);
     let grep = match &query.grep {
         None => None,
         Some(pattern) => Some(
@@ -312,7 +365,6 @@ pub fn logs(home: &Path, query: &LogQuery) -> Result<Picked, String> {
     };
     let test =
         |entry: &[String], at: u64| lines_of.as_ref().is_none_or(|lines| lines.test(entry, at));
-    let chunks = local_log(&home.join("logs"), from);
     let (matched, lines) = pick(
         &chunks,
         &Pick {
@@ -329,7 +381,7 @@ pub fn logs(home: &Path, query: &LogQuery) -> Result<Picked, String> {
         matched,
         lines,
         job,
-        notes: Vec::new(),
+        notes,
     })
 }
 
@@ -360,8 +412,47 @@ pub fn timeline_answer(line: &Timeline, width: usize) -> Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shipped_job_uses_its_own_timings_time_zone_and_chunk_notes() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |suffix: &str, text: &str| {
+            let path = dir
+                .path()
+                .join(format!("2026-10-22T19-24-00.000Z.{suffix}.gz"));
+            let file = std::fs::File::create(&path).unwrap();
+            let mut gzip = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            gzip.write_all(text.as_bytes()).unwrap();
+            gzip.finish().unwrap();
+            path
+        };
+        let timing = write(
+            "timings",
+            r#"{"id":"export-1234","job":"export-1234","kind":"export","start":1792696985123,"ms":500}"#,
+        );
+        let all = sent_spans(&[timing]).unwrap();
+        let job = find_job(&all, "1234", Some("studio")).unwrap();
+        let log = write("log", "# studio times UTC+02:00\n# missed lines\n2026-10-22 21:23:05.123 WARN [export] export-1234 slow\n  detail\n2026-10-22 21:23:05.200 WARN [export] unrelated\n2026-10-22 21:23:10.000 WARN [export] export-1234 late\n");
+        let query = LogQuery {
+            job: Some("1234".to_owned()),
+            limit: 10,
+            ..LogQuery::default()
+        };
+        let picked = sent_logs(&[log], &query, Some(job)).unwrap();
+        assert_eq!(picked.job.unwrap().id, "export-1234");
+        assert_eq!(picked.matched, 1);
+        assert_eq!(picked.lines.last().unwrap(), "  detail");
+        assert_eq!(picked.notes.first().unwrap(), "missed lines");
+        assert!(picked
+            .notes
+            .last()
+            .unwrap()
+            .starts_with("the latest of 1 chunk(s)"));
+    }
 
     #[test]
     fn durations_and_stamps_read_as_the_bun_server_reads_them() {

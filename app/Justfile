@@ -31,6 +31,7 @@ icons *args:
 # Install the Bun workspace's dependencies (apps/*, packages/*; first run only)
 web-install:
     @if [ ! -d apps/web/node_modules ]; then bun install; fi
+    @git config core.hooksPath .githooks
 
 # Build the UI into apps/web/dist (embedded into the binaries that ship)
 web: wasm web-install
@@ -341,8 +342,9 @@ check-rust:
 # CI's halves, side by side) and its own unit tests (`unit`, a CI job of their own), or all of it (1/1). The unit
 # tests compile the whole server a second time: with the first half, the two compiles ran at once on CI's Mac and took
 # 41 of its 45 minutes (Dec 16), where the second half, which compiles it once, took 14. Its codegen split finer than
-# the dev profile's, so a test build recompiles less of it after a change.
-check-server shard="1/1":
+# the dev profile's, so a test build recompiles less of it after a change. Anything after the shard goes to cargo
+# (CI builds with `--no-run` first, so the run itself is timed on its own).
+check-server shard="1/1" *cargo_args:
     #!/usr/bin/env bash
     set -euo pipefail
     args=()
@@ -356,7 +358,7 @@ check-server shard="1/1":
             at=$((at + 1))
         done
     fi
-    cargo test --config 'profile.dev.package.edit-server.codegen-units=255' -p edit-server "${args[@]}"
+    cargo test --config 'profile.dev.package.edit-server.codegen-units=255' -p edit-server "${args[@]}" {{cargo_args}}
 
 # The generated TS types are committed: they must match the Rust.
 types-committed: types

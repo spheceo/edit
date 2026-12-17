@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Before a push, what CI's Check would refuse in seconds here rather than in 40 minutes there (Dec 14: 21 of 28
+# Checks failed, most on formatting, clippy or a type error): the Rust's formatting, clippy on the files this push
+# changes (a lint in a file someone else changed isn't this push's to fix; a compile error anywhere is), and the web
+# app's lint and typecheck when TypeScript changed. Turned on by `just web-install` (core.hooksPath). Skipped with
+# `git push --no-verify`.
+set -uo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+zero=0000000000000000000000000000000000000000
+changed=""
+while read -r _ local_sha _ remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue
+    if [ "$remote_sha" != "$zero" ] && git cat-file -e "$remote_sha" 2>/dev/null; then
+        base="$remote_sha"
+    else
+        base="$(git merge-base "$local_sha" origin/main 2>/dev/null || true)"
+    fi
+    [ -z "$base" ] && continue
+    changed+="$(git diff --name-only --diff-filter=d "$base" "$local_sha")"$'\n'
+done
+[ -z "${changed//$'\n'/}" ] && exit 0
+
+cd "$root/app" || exit 0
+failed=0
+
+if grep -qE '^app/(crates/|Cargo\.)' <<<"$changed"; then
+    echo "pre-push: the Rust's formatting and clippy"
+    if ! cargo --version >/dev/null 2>&1; then
+        echo "pre-push: no cargo here, so the Rust isn't checked before this push" >&2
+    else
+        if ! cargo fmt --all --check >/dev/null; then
+            echo "pre-push: not formatted: run \`cargo fmt --all\` in app/" >&2
+            failed=1
+        fi
+        out="$(cargo clippy --workspace --all-targets --message-format=short -- -D warnings 2>&1)"
+        mine="$(grep -E '^[^ ]+\.rs:[0-9]+:[0-9]+: error' <<<"$out" | while IFS= read -r line; do
+            file="app/${line%%:*}"
+            if [[ "$line" == *": error["* ]] || grep -qxF "$file" <<<"$changed"; then echo "$line"; fi
+        done)"
+        if [ -n "$mine" ]; then
+            echo "$mine" >&2
+            failed=1
+        elif ! grep -qE '\.rs:[0-9]+:[0-9]+: error' <<<"$out" && grep -q '^error' <<<"$out"; then
+            # Clippy didn't get as far as the code (a bad Cargo.toml, a missing toolchain): say so, don't guess.
+            echo "$out" | tail -20 >&2
+            failed=1
+        fi
+    fi
+fi
+
+if grep -qE '^app/(apps|packages)/.*\.(ts|tsx)$' <<<"$changed"; then
+    echo "pre-push: the web app's lint and typecheck"
+    just lint >/dev/null 2>&1 || { just lint >&2; failed=1; }
+    bun run --cwd apps/web typecheck >/dev/null 2>&1 || { bun run --cwd apps/web typecheck >&2; failed=1; }
+fi
+
+if [ "$failed" = 1 ]; then
+    echo "pre-push: Check would fail on this: fix it, or push with --no-verify." >&2
+    exit 1
+fi

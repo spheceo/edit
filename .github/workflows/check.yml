@@ -62,6 +62,9 @@ jobs:
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts"}]') }}
     name: check (${{ matrix.os }}, ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
+    # A hang fails the run, not the release waiting on it (Dec 17: a server test hung 70 minutes and nightly-144
+    # took 2 h 13 min). The slowest that passed took 46 minutes (Dec 16, a cold build).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # A Rust part passed already for these very sources on this Rust (stable's release, by its manifest's hash):
@@ -143,8 +146,15 @@ jobs:
       - name: Dependencies
         if: matrix.part == 'ts' || matrix.part == 'acceptance'
         run: bun install --frozen-lockfile
+      # The server's tests built first, so the run after it is timed on its own: compiling takes ~16 minutes on
+      # CI's Mac, running them ~2, and a test that hangs fails in minutes with its name in the log.
+      - name: The server's tests, built
+        if: startsWith(matrix.part, 'server-') && steps.passed.outputs.cache-hit != 'true'
+        timeout-minutes: 55
+        run: just check-server "${{ matrix.shard }}" --no-run
       - name: Check
         if: matrix.part != 'acceptance' && steps.passed.outputs.cache-hit != 'true'
+        timeout-minutes: ${{ startsWith(matrix.part, 'server-') && 15 || 50 }}
         run: |
           case "${{ matrix.part }}" in
             rust) just check-rust && touch .rust-passed ;;
@@ -162,6 +172,7 @@ jobs:
       # skipped and said in the run's summary.
       - name: The UI and the server, for acceptance
         if: matrix.part == 'acceptance'
+        timeout-minutes: 40
         run: |
           bun run --cwd apps/web build
           cargo build -p edit-server
@@ -207,6 +218,7 @@ jobs:
     if: inputs.parts != 'linux' && needs.rust-passed.outputs.passed != 'true'
     name: check (macos-latest, rust)
     runs-on: macos-latest
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

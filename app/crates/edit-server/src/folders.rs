@@ -6,6 +6,10 @@
 //!   POST /api/fs/folder         {path, name} → {path}: a new folder inside this person's home; 409 when it's there
 //!   POST /api/fs/privacy        {ok}: macOS's Files and Folders settings opened (400 anywhere else)
 //!
+//! The places are Finder's folders in this person's home, then Home, then each drive plugged in (`drive: true`):
+//! `/Volumes/*` on a Mac but the startup disk, `/media/<user>/*` and `/run/media/<user>/*` on Linux. So an export can go
+//! straight to an external drive, and a new folder can be made on one.
+//!
 //! A folder Edit may not open is its own answer, a 403 with `refused` ("privacy" | "permission") and where the picker
 //! is (`path`, `parent`, `places`), never an empty or missing folder: on a Mac, Desktop, Documents and Downloads are
 //! kept from an app until the person allows it (TCC answers EPERM), and the picker stays on the folder and says so.
@@ -95,7 +99,65 @@ fn shown(path: &FilePath) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// The places on this machine, then Home.
+/// Where drives are mounted here: `/Volumes` on a Mac, the desktop's own mount folders on Linux.
+fn drive_roots() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return vec![PathBuf::from("/Volumes")];
+    }
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|user| !user.is_empty())
+        .or_else(|| {
+            home()
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if user.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        PathBuf::from("/media").join(&user),
+        PathBuf::from("/run/media").join(&user),
+    ]
+}
+
+/// The drives mounted in `roots`, by name: each folder there but hidden ones, macOS's own (`com.apple.…`), and the
+/// startup disk (`/Volumes/Macintosh HD` is a link to `/`).
+fn drives_in(roots: &[PathBuf]) -> Vec<Value> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.starts_with("com.apple.") {
+                continue;
+            }
+            let path = root.join(&name);
+            if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                continue;
+            }
+            if std::fs::canonicalize(&path).is_ok_and(|real| real == FilePath::new("/")) {
+                continue;
+            }
+            found.push((name, shown(&path)));
+        }
+    }
+    found.sort_by_key(|(name, _)| name.to_lowercase());
+    found
+        .into_iter()
+        .map(|(name, path)| json!({ "name": name, "path": path, "drive": true }))
+        .collect()
+}
+
+/// The drives plugged in here.
+fn drives() -> Vec<Value> {
+    drives_in(&drive_roots())
+}
+
+/// The places on this machine, then Home, then the drives plugged in.
 fn places() -> Vec<Value> {
     let at = home();
     let mut found: Vec<Value> = PLACES
@@ -109,6 +171,7 @@ fn places() -> Vec<Value> {
         })
         .collect();
     found.push(json!({ "name": "Home", "path": shown(&at) }));
+    found.extend(drives());
     found
 }
 
@@ -266,7 +329,7 @@ pub fn bad_folder_name(name: &str) -> Option<&'static str> {
     None
 }
 
-/// A new folder `name` in `path`, inside this person's home: its real path.
+/// A new folder `name` in `path`, inside this person's home or on a drive plugged in: its real path.
 async fn new_folder(State(_app): State<Arc<App>>, request: Request) -> Response {
     let body = match Body::read(request).await {
         Ok(body) => body,
@@ -285,9 +348,16 @@ async fn new_folder(State(_app): State<Arc<App>>, request: Request) -> Response 
         }
         let place = real_folder(&expand_home(&path))?;
         let mine = real_folder(&home())?;
-        let inside = place == mine || mine == FilePath::new("/") || place.starts_with(&mine);
+        let on_drive = drives()
+            .iter()
+            .filter_map(|drive| drive["path"].as_str())
+            .any(|drive| std::fs::canonicalize(drive).is_ok_and(|drive| place.starts_with(drive)));
+        let inside =
+            place == mine || mine == FilePath::new("/") || place.starts_with(&mine) || on_drive;
         if !inside {
-            return Err(Failure::Api(bad("New folders go inside your home folder")));
+            return Err(Failure::Api(bad(
+                "New folders go inside your home folder or on a drive",
+            )));
         }
         let made = place.join(&name);
         if let Err(error) = std::fs::create_dir(&made) {
@@ -402,6 +472,30 @@ mod tests {
         );
         assert_eq!(bad_folder_name("Case files"), None);
         assert_eq!(nfc("Cafe\u{301}"), "Café");
+    }
+
+    #[test]
+    fn drives_are_each_folder_where_they_mount_but_hidden_ones_and_the_startup_disk() {
+        let volumes = tempfile::tempdir().unwrap();
+        for name in [
+            "Samsung T7",
+            "archive",
+            ".Trashes",
+            "com.apple.TimeMachine.localsnapshots",
+        ] {
+            std::fs::create_dir(volumes.path().join(name)).unwrap();
+        }
+        std::fs::write(volumes.path().join("notes.txt"), b"").unwrap();
+        std::os::unix::fs::symlink("/", volumes.path().join("Macintosh HD")).unwrap();
+        let missing = volumes.path().join("nothing here");
+        let found = drives_in(&[volumes.path().to_path_buf(), missing]);
+        let names: Vec<&str> = found
+            .iter()
+            .map(|one| one["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["archive", "Samsung T7"]);
+        assert_eq!(found[1]["path"], shown(&volumes.path().join("Samsung T7")));
+        assert_eq!(found[1]["drive"], true);
     }
 
     #[test]

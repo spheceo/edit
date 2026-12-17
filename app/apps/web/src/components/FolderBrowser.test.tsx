@@ -25,11 +25,12 @@ const button = (words: string) => [...document.querySelectorAll("button")].find(
 const rows = () => [...document.querySelectorAll("button")].map((one) => one.textContent?.trim());
 
 const HOME = "/Users/jj";
-const places = ["Desktop", "Documents", "Downloads", "Movies"].map((name) => ({ name, path: `${HOME}/${name}` })).concat({ name: "Home", path: HOME });
+const DRIVE = "/Volumes/Samsung T7";
+const places = [...["Desktop", "Documents", "Downloads", "Movies"].map((name) => ({ name, path: `${HOME}/${name}` })), { name: "Home", path: HOME }, { name: "Samsung T7", path: DRIVE, drive: true }];
 
 /** Edit's /api/fs as a Mac answers it: Documents kept by macOS's privacy settings, Movies open. */
 function server() {
-  const folders: Record<string, string[]> = { [HOME]: ["Desktop", "Documents", "Downloads", "Movies"], [`${HOME}/Movies`]: ["Old"] };
+  const folders: Record<string, string[]> = { [HOME]: ["Desktop", "Documents", "Downloads", "Movies"], [`${HOME}/Movies`]: ["Old"], [DRIVE]: ["Exports"] };
   const calls: string[] = [];
   const answer = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   vi.stubGlobal(
@@ -69,6 +70,21 @@ function render(onPick = vi.fn(async () => {})) {
 }
 
 describe("the folder picker", () => {
+  it("lists a drive plugged in under the places, apart from them, and exports can go there", async () => {
+    server();
+    const { onPick } = render();
+    await settle();
+    const drive = button("Samsung T7")!;
+    expect(drive.className).toContain("mt-3");
+    expect(button("Home")!.className).not.toContain("mt-3");
+    await act(async () => drive.click());
+    await settle();
+    expect(rows()).toContain("Exports");
+    await act(async () => button("Use this folder")!.click());
+    await settle();
+    expect(onPick).toHaveBeenCalledWith(DRIVE);
+  });
+
   it("opens at the nearest folder that's there, and offers no suggested folder to click", async () => {
     const calls = server();
     render();

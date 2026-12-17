@@ -201,7 +201,7 @@ async fn the_picker_browses_folders_and_makes_new_ones_inside_home() {
     assert_eq!(outside.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         outside.json()["error"],
-        "New folders go inside your home folder"
+        "New folders go inside your home folder or on a drive"
     );
     let missing = client.post("/api/fs/folder", json!({ "path": path })).await;
     assert_eq!(missing.json()["error"], "path and name are required");

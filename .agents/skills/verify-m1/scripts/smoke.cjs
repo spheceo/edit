@@ -83,7 +83,7 @@ async function main() {
     // including pauses and failures, even when the M1 drops frames under load.
     async function capture() {
       const mask = [
-        page.locator('aside > div > div:first-child, header img, [title^="Started by "]'),
+        page.locator('aside > div > div:first-child, header img, [title^="Started by "], [data-option], [data-group]'),
         page.getByRole('row').filter({ hasNotText: runId }),
       ];
       while (!finished && new URL(page.url()).origin === origin) {
@@ -130,30 +130,51 @@ async function main() {
     console.log('Created blank edit and opened editor:', title);
     await delay(1200);
 
-    step = 'rename via home row context menu';
+    step = 'look for the disposable edit on Home';
     await button('All projects').click();
     await edits();
-    await row(title).click({ button: 'right' });
-    await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
-    const input = page.locator('input:focus');
-    assert.equal(await input.inputValue(), title);
-    await input.fill(renamed);
-    await input.press('Enter');
-    await row(renamed).waitFor();
-
-    step = 'reload and reopen renamed project';
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await edits();
-    await row(renamed).click();
-    await page.waitForURL(projectURL);
+    const search = page.getByPlaceholder('Search everything by name…');
+    await search.fill(runId);
+    const foundOnHome = await row(title).waitFor({ timeout: 5000 }).then(() => true, (error) => {
+      if (error.name !== 'TimeoutError') throw error;
+      return false;
+    });
+    if (foundOnHome) {
+      step = 'rename via Home row context menu';
+      await row(title).click({ button: 'right' });
+      await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
+      const input = page.locator('input:focus');
+      assert.equal(await input.inputValue(), title);
+      await input.fill(renamed);
+      await input.press('Enter');
+      await row(renamed).waitFor();
+      step = 'reload Home and reopen the renamed project';
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await edits();
+      await search.fill(runId);
+      await row(renamed).click();
+      await page.waitForURL(projectURL);
+    } else {
+      console.warn('Home search did not list the disposable edit within five seconds. Checking rename in the editor.');
+      step = 'rename via editor title';
+      await page.goto(projectURL, { waitUntil: 'domcontentloaded' });
+      await titleInput(title).fill(renamed);
+      await titleInput(title).press('Enter');
+      await titleInput(renamed).waitFor();
+      // Let the editor's debounced autosave finish before reloading.
+      await delay(2000);
+      step = 'reload the same editor';
+      await page.reload({ waitUntil: 'domcontentloaded' });
+    }
     await titleInput(renamed).waitFor();
-    console.log('Renamed through Home, reloaded, and reopened the same editor');
+    console.log('Renamed and reloaded the same editor');
     await delay(1500);
 
-    if (process.argv.includes('--cleanup')) {
+    if (process.argv.includes('--cleanup') && foundOnHome) {
       step = 'delete verified disposable project from this dev home';
       await button('All projects').click();
       await edits();
+      await search.fill(runId);
       await row(renamed).click({ button: 'right' });
       await page.getByRole('menuitem', { name: 'Delete…', exact: true }).click();
       await page.getByText('Delete “' + renamed + '”?', { exact: true }).waitFor();

@@ -33,10 +33,8 @@
 //! until it comes or is gone without (missing.rs), a channel's script taught nothing and told nothing keeps why
 //! (`buildWaits`) and lets it go, and one whose lessons can't be read yet keeps it, its row waiting to try again.
 //!
-//! Not here (yet), each an item of TODO.md: YouTube's captions and the words Edit mode already heard used before a
-//! hearing, who says each line read by Claude (caption turns, spilled words), the producer's article read as the case's
-//! research, a Drive case folder's PDFs, a recording cut short noted at its playable length, and the waveform of the
-//! lower timeline (`overview`).
+//! Not here (yet), each an item of TODO.md: partial stretches from Edit mode, who says each line read by Claude (caption turns, spilled words), the producer's article read as the case's
+//! research, a Drive case folder's PDFs, a recording cut short noted at its playable length.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1507,42 +1505,6 @@ fn read_json(path: &Path) -> Option<Value> {
 
 // ---------------------------------------------------------------- checking videos
 
-/// A YouTube video as yt-dlp reads it: its title, channel and length.
-async fn youtube_probe(app: &App, url: &str) -> Result<(String, String, Option<f64>), String> {
-    let binary = crate::youtube_auth::ytdlp(app.store.home())
-        .ok_or_else(|| format!("yt-dlp isn't on {} yet.", app.machine))?;
-    let argv = vec![
-        binary.to_string_lossy().into_owned(),
-        "--ignore-config".to_owned(),
-        "--no-warnings".to_owned(),
-        "--no-playlist".to_owned(),
-        "--skip-download".to_owned(),
-        "--print".to_owned(),
-        "%(title)s\t%(channel)s\t%(duration)s".to_owned(),
-        url.to_owned(),
-    ];
-    let output = crate::process::run_async(argv, std::time::Duration::from_secs(90))
-        .await
-        .map_err(|error| format!("yt-dlp: {error}"))?;
-    let said = output.stdout_text();
-    let line = said.lines().next().unwrap_or("").trim().to_owned();
-    if !output.status.success() || line.is_empty() {
-        return Err(crate::process::last_line(
-            &output.stderr_text(),
-            "yt-dlp couldn't read the video",
-        ));
-    }
-    let mut parts = line.split('\t');
-    let title = parts.next().unwrap_or("").to_owned();
-    let channel = parts.next().unwrap_or("").to_owned();
-    let seconds = parts.next().and_then(|one| one.parse::<f64>().ok());
-    Ok((
-        title,
-        channel,
-        seconds.map(|seconds| (seconds * 1000.0).round()),
-    ))
-}
-
 /// One line checked: what the video is, or why it can't be imported.
 async fn check_one(app: &App, url: &str, reuse: bool, earlier: Option<&str>) -> Value {
     let (title, channel, duration, problem, warning): (
@@ -1578,9 +1540,12 @@ async fn check_one(app: &App, url: &str, reuse: bool, earlier: Option<&str>) -> 
             Err(error) => (String::new(), String::new(), None, Some(error), None),
         }
     } else {
-        match youtube_probe(app, url).await {
-            Ok((title, channel, duration)) => (title, channel, duration, None, None),
-            Err(error) => (String::new(), String::new(), None, Some(error), None),
+        match super::sources::probe(app, url).await {
+            Ok(v) => (v.title, v.channel, v.duration, v.problem, None),
+            Err(error) => {
+                let (problem, warning) = super::sources::trouble(error);
+                (String::new(), String::new(), None, problem, warning)
+            }
         }
     };
     let mut check = json!({
@@ -1804,7 +1769,18 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
                 .map(str::trim)
                 .filter(|one| !one.is_empty())
             {
-                let title = if url.contains("drive.google.com") {
+                // Expand before assigning indices. Every recording keeps its own
+                // file, preview piece and retry/skip ID across restarts.
+                let title = if matches!(drive_of(url), Ok((true, _))) {
+                    let (_, recordings) = drive_recordings(app, url).await.map_err(Failure::new)?;
+                    if !recordings.is_empty() {
+                        for recording in recordings {
+                            listed.push(json!({"url":format!("https://drive.google.com/file/d/{}/view",recording.id),"title":stem(&recording.name)}));
+                        }
+                        continue;
+                    }
+                    "Drive folder".to_owned()
+                } else if drive_of(url).is_ok() {
                     drive_recordings(app, url)
                         .await
                         .map_or_else(|_| "Drive video".to_owned(), |(name, _)| name)
@@ -2253,9 +2229,21 @@ async fn pipeline(
     let duration = media::streams(&proxy)
         .await
         .map_or(total, |made| made.duration_ms);
+    // Use the joined preview clock for both the timeline and silence trimming.
+    let peaks = media::peaks(proxy.to_string_lossy().into_owned(), Some(Arc::clone(stop)))
+        .await
+        .unwrap_or_default();
+    stopped(stop)?;
+    if !peaks.is_empty() {
+        let _ = super::tidy::keep_peaks(dir, &peaks);
+    } else {
+        let _ = std::fs::remove_file(dir.join("peaks.bin"));
+    }
+    let overview = super::tidy::overview(&peaks, 800);
     // Its words, recording by recording on the joined clock.
     let mut words: Vec<Value> = Vec::new();
     let mut rough = false;
+    let mut captioned = false;
     if !no_speech {
         say(app, id, "Transcribing", 75);
         let heard_from: Vec<(PathBuf, f64, f64, String)> = if joined {
@@ -2288,23 +2276,22 @@ async fn pipeline(
                     75 + u32::try_from(step * 20 / count).unwrap_or(20),
                 );
             }
-            let target = dir.join("transcript").join(&key).join("transcript.json");
-            let heard = speech::transcribe(app, &file, &target, length, None)
+            let folder = dir.join("transcript").join(&key);
+            let url = fetched.get(step).map_or("", |one| one.item.url.as_str());
+            let heard = speech::first_words(app, &file, &folder, url, length)
                 .await
                 .map_err(Failure::new)?;
-            if heard.words.is_empty()
-                || crate::transcribe::Transcript::read(&target)
-                    .is_some_and(|kept| kept.model == speech::MODEL)
-            {
-                rough = true;
-            }
+            captioned |= heard.model == crate::ideas::youtube::MODEL;
+            rough |= captioned || heard.words.is_empty() || heard.model == speech::MODEL;
             for word in &heard.words {
                 words.push(json!({
                     "id": format!("w{:05}", words.len()),
                     "text": word.text,
                     "startMs": (offset + word.start * 1000.0).round(),
                     "endMs": (offset + word.end * 1000.0).round(),
-                    "speaker": word.speaker,
+                    "speaker": if joined {
+                        word.speaker.as_ref().map(|name|format!("{}:{name}",step+1))
+                    } else {word.speaker.clone()},
                 }));
             }
         }
@@ -2341,6 +2328,7 @@ async fn pipeline(
                 fields.insert("progress".to_owned(), json!(100));
                 fields.insert("error".to_owned(), Value::Null);
                 fields.insert("durationMs".to_owned(), json!(duration));
+                fields.insert("overview".to_owned(), json!(overview));
                 fields.insert("originalPath".to_owned(), json!(original_path));
                 fields.insert("words".to_owned(), json!(words));
                 fields.insert(
@@ -2357,8 +2345,15 @@ async fn pipeline(
                 } else {
                     fields.remove("missing");
                 }
+                if captioned {
+                    fields.insert("captions".to_owned(), json!(true));
+                } else {
+                    fields.remove("captions");
+                }
                 if rough {
                     fields.insert("rough".to_owned(), json!(true));
+                } else {
+                    fields.remove("rough");
                 }
             },
             false,

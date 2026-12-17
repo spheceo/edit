@@ -734,6 +734,19 @@ pub async fn words(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Transcript, 
     }
 }
 
+/// Scripts cut at individual words. Line-timed cues are useful only for reading.
+pub(crate) async fn timed_words(app: &App, id: &str) -> Option<Transcript> {
+    let stop = Stop::default();
+    read(app, id, &stop).await.ok()??;
+    kept(
+        &app.store
+            .home()
+            .join("cache/youtube-captions")
+            .join(id)
+            .join("transcript-v1.json"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

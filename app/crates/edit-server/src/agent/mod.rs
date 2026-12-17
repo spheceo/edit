@@ -1514,6 +1514,9 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
     note_running(app);
     watch(app);
     let model_shown = model_name(app, key);
+    if key == project_of(key) && turn.generation.is_none() && !turn.replay {
+        app.mcp.review_guard.start(key, &turn.text);
+    }
     crate::turn_end::started(app, project_of(key));
     emit(
         app,

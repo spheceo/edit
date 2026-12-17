@@ -246,3 +246,86 @@ pub async fn transcribe(
         .map_err(|error| error.message().to_owned())?;
     Transcript::read(target).ok_or_else(|| "Scribe's transcript couldn't be read.".to_owned())
 }
+
+/// A recording can change position between retries. Reuse a hearing only
+/// for the same source. Never promote partial analysis or captions to Scribe.
+pub(super) async fn first_words(
+    app: &App,
+    file: &Path,
+    folder: &Path,
+    url: &str,
+    length: f64,
+) -> Result<Transcript, String> {
+    let video = super::sources::video_id(url);
+    let source = video
+        .as_ref()
+        .map(|id| format!("youtube:{id}"))
+        .or_else(|| {
+            super::imports::drive_of(url)
+                .ok()
+                .and_then(|(folder, id)| (!folder).then(|| format!("drive:{id}")))
+        });
+    let target = folder.join("transcript.json");
+    let Some(source) = source else {
+        return transcribe(app, file, &target, length, None).await;
+    };
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let marker = folder.join("source.txt");
+    let captions = folder.join("captions.json");
+    if let Ok(saved) = std::fs::read_to_string(&marker) {
+        let cached = if saved == format!("{source}\ntranscript.json") {
+            Some(&target)
+        } else if saved == format!("{source}\ncaptions.json") {
+            Some(&captions)
+        } else {
+            None
+        };
+        if let Some(heard) = cached
+            .and_then(|path| Transcript::read(path))
+            .filter(|t| !t.words.is_empty())
+        {
+            return Ok(heard);
+        }
+    }
+    // Invalidate the marker before replacing either file, even if the task is stopped.
+    write_atomic(&marker, b"").map_err(|e| e.to_string())?;
+    let finish = |heard: Transcript, path: &Path| -> Result<Transcript, String> {
+        write_atomic(
+            &marker,
+            format!(
+                "{source}\n{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(heard)
+    };
+    if app.cloud.enabled() {
+        if let Some(prefix) = crate::cloud_media::analysis_prefix(&source) {
+            let lookup = crate::cloud_media::shared_words(app, &prefix, folder);
+            if let Ok(Some((text, _))) = tokio::time::timeout(Duration::from_secs(10), lookup).await
+            {
+                if let Some(heard) = serde_json::from_str(&text)
+                    .ok()
+                    .as_ref()
+                    .and_then(Transcript::from_json)
+                    .filter(|t| {
+                        t.heard.is_none() && t.model.starts_with("scribe") && !t.words.is_empty()
+                    })
+                {
+                    write_atomic(&target, text.as_bytes()).map_err(|e| e.to_string())?;
+                    return finish(heard, &target);
+                }
+            }
+        }
+    }
+    if let Some(id) = video {
+        if let Some(words) = crate::ideas::youtube::timed_words(app, &id).await {
+            write_atomic(&captions, words.serialize().as_bytes()).map_err(|e| e.to_string())?;
+            return finish(words, &captions);
+        }
+    }
+    let heard = transcribe(app, file, &target, length, None).await?;
+    finish(heard, &target)
+}

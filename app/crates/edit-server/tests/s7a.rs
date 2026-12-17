@@ -684,6 +684,8 @@ async fn mock() -> (String, Shared) {
         .route("/v1/cloud/scripts/convex", post(scripts_convex))
         .route("/r2/{*key}", put(object_put).get(object_get))
         .route("/part/{id}/{n}", put(part_put))
+        .route("/v1/proxy", get(||async {Json(json!({"proxyUrl":"http://test.invalid:9999"}))}))
+        .route("/v1/youtube/check", get(||async {Json(json!({"videos":{"avTBdmwLYbs":{"title":"Relay case","channel":"Test","durationSeconds":90,"ageRestricted":false,"live":"none"}}}))}))
         .route("/v1/trello/cards", get(trello_cards))
         .route("/v1/trello/card", get(trello_card))
         .route("/v1/trello/card/move", post(trello_move))
@@ -961,7 +963,7 @@ fn fake_ytdlp(client: &Client, source: &FsPath) -> PathBuf {
     let script = format!(
         r#"#!/bin/sh
 for arg in "$@"; do
-  if [ "$arg" = "--skip-download" ]; then echo "A Test Video"; exit 0; fi
+  if [ "$arg" = "--skip-download" ]; then echo '{{"title":"A Test Video","duration":2}}'; exit 0; fi
 done
 out=""
 prev=""
@@ -1377,7 +1379,11 @@ async fn missing_script_body_waits_but_a_replacement_is_read_immediately() {
         json!({"scriptId": SCRIPT, "rev": 1, "title": "Interview", "bodyKey": key}),
     );
     let checks = || {
-        world.lock().unwrap().calls.iter()
+        world
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
             .filter(|(name, _)| name == "scripts:getScript")
             .count()
     };
@@ -1809,6 +1815,8 @@ async fn a_script_from_a_youtube_video_imports_its_footage_preview_and_words() {
     assert_eq!(last["status"], "ready", "{last}");
     assert_eq!(last["progress"], 100);
     assert_eq!(last["rough"], true);
+    assert!(dir.join("peaks.bin").metadata().unwrap().len() > 0);
+    assert_eq!(last["overview"].as_array().unwrap().len(), 800);
     let words = last["words"].as_array().unwrap();
     assert_eq!(words.len(), 2, "{last}");
     assert_eq!(words[0]["id"], "w00000");
@@ -2455,4 +2463,130 @@ async fn research_collects_found_images_for_review() {
     assert!(edit_server::research::download(&folder, &hit, "q")
         .await
         .is_none());
+}
+
+#[tokio::test]
+async fn new_script_uses_relay_then_proxy_and_does_not_block_on_a_bot_check() {
+    use edit_server::script::{imports::check_videos, sources::fetch_video};
+    let _turn = SERIAL.lock().await;
+    let (base, _world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let scratch = tempfile::tempdir().unwrap();
+    let binary = fake_ytdlp(&client, scratch.path());
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+echo "$@" >> "$0.log"
+case "$*" in
+  *--cookies-from-browser*ccccccccccc*) ;;
+  *ccccccccccc*) echo "ERROR: Sign in to confirm your age" >&2; exit 1 ;;
+  *--cookies-from-browser*) exit 10 ;;
+  *--skip-download*bbbbbbbbbbb*) echo "ERROR: Sign in to confirm you're not a bot" >&2; exit 1 ;;
+esac
+case "$*" in
+  *--skip-download*) echo '{"title":"Checked","duration":120}'; exit 0 ;;
+  *--proxy*) echo "ERROR: HTTP Error 403" >&2; exit 1 ;;
+esac
+while [ "$1" != "-o" ]; do [ "$#" -gt 0 ] || exit 2; shift; done
+echo footage > "$2"
+"#,
+    )
+    .unwrap();
+    let log = binary.with_extension("log");
+    let check = check_videos(&client.app, &["https://youtu.be/avTBdmwLYbs".into()])
+        .await
+        .unwrap();
+    assert_eq!(check[0]["title"], "Relay case");
+    assert_eq!(check[0]["durationMs"], 90000.);
+    assert!(!log.exists());
+    let url = "https://youtu.be/aaaaaaaaaaa";
+    let check = check_videos(&client.app, &[url.into()]).await.unwrap();
+    assert_eq!(check[0]["title"], "Checked");
+    assert!(std::fs::read_to_string(&log).unwrap().contains("--proxy"));
+    let dest = scratch.path().join("video.mp4");
+    fetch_video(&client.app, url, &dest, None, None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(dest).unwrap().trim(), "footage");
+    let refused = check_videos(&client.app, &["https://youtu.be/bbbbbbbbbbb".into()])
+        .await
+        .unwrap();
+    assert!(refused[0]["problem"].is_null());
+    assert!(refused[0]["warning"].is_string());
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("--cookies-from-browser"));
+    let chrome = scratch.path().join("Default/Network");
+    std::fs::create_dir_all(&chrome).unwrap();
+    rusqlite::Connection::open(chrome.join("Cookies")).unwrap().execute_batch(
+        "CREATE TABLE cookies (host_key TEXT, name TEXT); INSERT INTO cookies VALUES ('.youtube.com','LOGIN_INFO');"
+    ).unwrap();
+    edit_server::youtube_auth::use_chrome_root(Some(scratch.path().to_owned()));
+    let restricted = "https://youtu.be/ccccccccccc";
+    let gated = check_videos(&client.app, &[restricted.into()])
+        .await
+        .unwrap();
+    let got = fetch_video(
+        &client.app,
+        restricted,
+        &scratch.path().join("restricted.mp4"),
+        None,
+        None,
+    )
+    .await;
+    edit_server::youtube_auth::use_chrome_root(None);
+    assert_eq!(gated[0]["title"], "Checked");
+    got.unwrap();
+    let all = std::fs::read_to_string(log).unwrap();
+    let signed: Vec<_> = all
+        .lines()
+        .filter(|line| line.contains("--cookies-from-browser"))
+        .collect();
+    assert_eq!(signed.len(), 2);
+    assert!(signed
+        .iter()
+        .all(|line| !line.contains("--proxy") && line.contains("ccccccccccc")));
+    assert!(calls
+        .lines()
+        .any(|line| line.contains("--proxy") && line.contains("--newline")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_can_use_timed_youtube_captions_without_buying_a_transcript() {
+    if !media_tools() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, _world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let scratch = tempfile::tempdir().unwrap();
+    fake_ytdlp(&client, &test_video(scratch.path()));
+    let folder = home.path().join("cache/youtube-captions/avTBdmwLYbs");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("transcript-v1.json"),
+        json!({"model":"youtube-captions","words":[{"text":"caption","start":0.1,"end":0.4}]})
+            .to_string(),
+    )
+    .unwrap();
+    let made = client
+        .post(
+            "/api/script/scripts/youtube",
+            json!({"url":"https://youtu.be/avTBdmwLYbs","title":"Caption test"}),
+        )
+        .await
+        .json();
+    let dir = script_dir(&client, made["id"].as_str().unwrap());
+    let mut saved = Value::Null;
+    until("the captioned import finishes", || {
+        saved = read_json(&dir.join("script.json"));
+        saved["status"] == "ready" || saved["status"] == "error"
+    })
+    .await;
+    assert_eq!(saved["words"][0]["text"], "caption", "{saved}");
+    assert_eq!(saved["rough"], true);
+    assert_eq!(saved["captions"], true);
+    assert!(dir.join("transcript/whole/captions.json").is_file());
+    assert!(!dir.join("transcript/whole/transcript.json").exists());
 }

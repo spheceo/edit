@@ -168,7 +168,7 @@ pub async fn fetch(
             let work = Box::pin(async move {
                 let (title, got) = tokio::join!(
                     youtube_title(app, url),
-                    youtube_whole(app, url, &dest, on_percent)
+                    crate::script::sources::fetch_video(app, url, &dest, Some(on_percent), None)
                 );
                 got?;
                 Ok(Fetched {
@@ -274,57 +274,11 @@ async fn youtube_title(app: &App, url: &str) -> Option<String> {
 }
 
 /// A proxy's address taken out of what yt-dlp said (it's a credential).
-fn scrubbed(said: &str) -> String {
+pub(crate) fn scrubbed(said: &str) -> String {
     regex::Regex::new(r"https?://[^\s@]*@\S*").map_or_else(
         |_| said.to_owned(),
         |re| re.replace_all(said, "<proxy>").into_owned(),
     )
-}
-
-/// Downloads a YouTube video whole to `dest` as youtube.ts `download` did: through the relay's YouTube proxy first,
-/// each try from an address of its own, then straight from this computer (YouTube turns a home address away in
-/// waves); a video that can't be had (taken down, private) ends it at once. Each try ends as yt-dlp does (three hours
-/// at most).
-async fn youtube_whole(
-    app: &App,
-    url: &str,
-    dest: &Path,
-    on_percent: Arc<dyn Fn(u32) + Send + Sync>,
-) -> Result<(), String> {
-    if dest.is_file() && std::fs::metadata(dest).is_ok_and(|meta| meta.len() > 0) {
-        return Ok(());
-    }
-    let base = crate::ideas::youtube::proxy_url(app).await;
-    let mut routes: Vec<Option<String>> = if base.is_empty() {
-        Vec::new()
-    } else {
-        (0..crate::ideas::youtube::PROXY_TRIES)
-            .map(|_| Some(crate::ideas::youtube::session(&base)))
-            .collect()
-    };
-    routes.push(None);
-    let mut last = "YouTube didn't answer".to_owned();
-    for proxy in routes {
-        let got = crate::script::sources::fetch_through(
-            app,
-            url,
-            dest,
-            Some(Arc::clone(&on_percent)),
-            None,
-            proxy.as_deref(),
-        )
-        .await;
-        match got {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last = scrubbed(&error);
-                if crate::ideas::youtube::gone(&error) {
-                    break;
-                }
-            }
-        }
-    }
-    Err(last)
 }
 
 /// How long the words may take once they've started (Scribe by link hears a long file in minutes; ten hours is its

@@ -446,6 +446,7 @@ pub fn start(app: &Arc<App>) {
     imports::adopt_cut(app, &data);
     cloud::start(app);
     storage::start(app);
+    reviews::start(app);
     let weak = Arc::downgrade(app);
     // Archives and restores heard from the cloud, acted on after each pull.
     tokio::spawn(async move {

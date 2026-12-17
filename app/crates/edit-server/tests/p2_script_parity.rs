@@ -1430,7 +1430,10 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
         let mut world = world.lock().unwrap();
         world.folders.insert(
             folder.to_owned(),
-            vec![("1RecAaaaaaaaaaaa1".to_owned(), "one.mp4".to_owned())],
+            vec![
+                ("1RecBbbbbbbbbbbb2".to_owned(), "two.mp4".to_owned()),
+                ("1RecAaaaaaaaaaaa1".to_owned(), "one.mp4".to_owned()),
+            ],
         );
         world
             .names
@@ -1496,7 +1499,13 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
     })
     .await;
     let videos = read_json(&script_dir(&client, &id).join("compilation/videos.json"));
-    assert_eq!(videos["videos"].as_array().unwrap().len(), 2, "{videos}");
+    assert_eq!(videos["videos"].as_array().unwrap().len(), 3, "{videos}");
+    assert_eq!(videos["videos"][0]["title"], "one");
+    assert_eq!(videos["videos"][1]["title"], "two");
+    assert_eq!(
+        videos["videos"][1]["url"],
+        "https://drive.google.com/file/d/1RecBbbbbbbbbbbb2/view"
+    );
     let stopped = client
         .post(&format!("/api/script/scripts/{id}/stop"), json!({}))
         .await;
@@ -1511,7 +1520,7 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
         .await;
     assert_eq!(preview.status, StatusCode::OK, "{}", preview.text());
     let preview = preview.json();
-    assert_eq!(preview["files"], 2, "{preview}");
+    assert_eq!(preview["files"], 3, "{preview}");
     let dropped = preview["duplicatesDropped"].as_array().unwrap();
     assert_eq!(dropped.len(), 2, "{preview}");
 
@@ -1538,7 +1547,7 @@ async fn a_cards_links_pasted_again_are_imported_once_and_the_dropped_said() {
         .await;
     let youtube = youtube.json();
     assert_eq!(
-        youtube[0]["problem"], "ERROR: [youtube] Video unavailable",
+        youtube[0]["problem"], "[youtube] Video unavailable",
         "{youtube}"
     );
     assert_eq!(youtube[0]["title"], "");

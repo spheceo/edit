@@ -1,8 +1,7 @@
 //! Work on a script's footage after its import, each a job of the script's (jobs.rs: one at a time, its stage on
 //! the page, Stop heard), as imports.ts `complete`/`retrySpeakers` run them (a compilation's reused cases: reuse.rs):
 //!
-//! - Complete transcription (`POST …/complete-transcription`): the whole preview heard again by Scribe, and only the
-//!   words (and who says them) put on the script as it is now; cuts and narration stay. Refused when the
+//! - Complete transcription (`POST …/complete-transcription`): Scribe fills gaps without renumbering saved words; cuts and narration stay. Refused when the
 //!   script changed meanwhile (the transcript is kept to apply again).
 //! - Retry speaker checks (`POST …/speakers/retry`): Opus reads the conversation and names each voice
 //!   (speakers.rs), kept as the script's `speakers`.
@@ -11,8 +10,7 @@
 //! until the message adds it (links.ts `receiveUpload`); one not sent is let go after two days.
 //!
 //! Not here (yet), each an item of TODO.md: who says each line read turn by turn (caption_turns.ts), words spilled
-//! across speakers put back, and a completion that only fills in what's missing: it gives every word a new id, so a
-//! correction, highlight or cut kept by a word's id may land on another word.
+//! across speakers put back.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,6 +55,126 @@ fn words_from(heard: &[crate::transcribe::Word], offset: f64, first: usize) -> V
             })
         })
         .collect()
+}
+
+// Match saved words in order, near their original time. A correction may
+// cover several tokens. Then pair unmatched spellings only between their
+// neighbours, so a short missing word survives even when timings overlap.
+fn fill_missing(script: &Value, recovered: Vec<Value>) -> Vec<Value> {
+    let saved = store::words(script);
+    if saved.is_empty() {
+        return recovered;
+    }
+    let normal = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let tokens = |s: &str| {
+        s.split_whitespace()
+            .map(normal)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let start = |w: &Value| w["startMs"].as_f64().unwrap_or_default();
+    let end = |w: &Value| w["endMs"].as_f64().unwrap_or_default();
+    let normalized: Vec<_> = recovered
+        .iter()
+        .map(|w| normal(store::text(w, "text")))
+        .collect();
+    let mut used = vec![false; recovered.len()];
+    let mut floor = 0;
+    let mut first = 0;
+    let mut anchors = Vec::with_capacity(saved.len());
+    for old in saved {
+        while recovered
+            .get(first)
+            .is_some_and(|w| end(w) + 1500. < start(old))
+        {
+            first += 1;
+        }
+        let variants = [
+            tokens(store::text(&script["corrections"], store::text(old, "id"))),
+            tokens(store::text(old, "text")),
+        ];
+        let best = recovered
+            .iter()
+            .enumerate()
+            .skip(first.max(floor))
+            .take_while(|(_, w)| start(w) <= end(old) + 1500.)
+            .filter_map(|(at, w)| {
+                let want = variants.iter().find(|v| {
+                    !v.is_empty() && normalized.get(at..at + v.len()) == Some(v.as_slice())
+                })?;
+                Some(((start(w) - start(old)).abs(), at..at + want.len()))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, range)| range);
+        if let Some(range) = &best {
+            floor = range.end;
+            if let Some(span) = used.get_mut(range.clone()) {
+                span.fill(true);
+            }
+        }
+        anchors.push(best);
+    }
+    let mut ceiling = recovered.len();
+    let mut ceilings = Vec::with_capacity(saved.len());
+    for anchor in anchors.iter().rev() {
+        ceilings.push(ceiling);
+        if let Some(range) = anchor {
+            ceiling = range.start;
+        }
+    }
+    floor = 0;
+    first = 0;
+    for ((old, anchor), limit) in saved.iter().zip(anchors).zip(ceilings.into_iter().rev()) {
+        if let Some(range) = anchor {
+            floor = range.end;
+            continue;
+        }
+        while recovered
+            .get(first)
+            .is_some_and(|w| end(w) + 150. < start(old))
+        {
+            first += 1;
+        }
+        let best = recovered
+            .iter()
+            .enumerate()
+            .take(limit)
+            .skip(first.max(floor))
+            .take_while(|(_, w)| start(w) < end(old) + 150.)
+            .filter(|(_, w)| end(w) + 150. > start(old))
+            .min_by(|(_, a), (_, b)| {
+                (start(a) - start(old))
+                    .abs()
+                    .total_cmp(&(start(b) - start(old)).abs())
+            });
+        if let Some((at, _)) = best {
+            if let Some(flag) = used.get_mut(at) {
+                *flag = true;
+            }
+            floor = at + 1;
+        }
+    }
+    let mut out = saved.to_vec();
+    for (mut word, taken) in recovered.into_iter().zip(used) {
+        if !taken {
+            store::object(&mut word).insert(
+                "id".into(),
+                json!(format!("w-{}", crate::transcribe::uuid())),
+            );
+            out.push(word);
+        }
+    }
+    out.sort_by(|a, b| {
+        start(a)
+            .total_cmp(&start(b))
+            .then_with(|| end(a).total_cmp(&end(b)))
+    });
+    out
 }
 
 /// Completes the script's transcription as a job; its first status.
@@ -108,7 +226,12 @@ async fn complete_now(
     job.check()?;
     let heard = crate::transcribe::Transcript::read(&target)
         .ok_or_else(|| "Scribe's transcript couldn't be read.".to_owned())?;
-    let words = words_from(&heard.words, 0.0, 0);
+    let words = tokio::task::spawn_blocking(move || {
+        fill_missing(&script, words_from(&heard.words, 0.0, 0))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    job.check()?;
     let fresh = store::read(dir).map_err(|error| error.message)?;
     if fresh.get("revision").cloned().unwrap_or(Value::Null) != revision {
         return Err("The project changed during transcription. The transcripts are saved; complete transcription again to apply them.".to_owned());
@@ -121,8 +244,10 @@ async fn complete_now(
             |kept| {
                 let fields = store::object(kept);
                 fields.insert("words".to_owned(), json!(words));
-                fields.remove("rough");
-                fields.remove("exact");
+                if before == 0 {
+                    fields.remove("rough");
+                    fields.remove("exact");
+                }
             },
             false,
         )
@@ -130,7 +255,7 @@ async fn complete_now(
     versions::keep(dir, versions::Author::Claude, &fresh, &saved);
     Ok((
         format!(
-            "Transcription completed: {} words added; {count} words in total. Cuts and narration kept. The words were heard again, so check spelling corrections and highlights: some may sit on another word now.",
+            "Transcription completed: {} words added; {count} words in total. Saved words, corrections, highlights, cuts and narration kept.",
             count.saturating_sub(before)
         ),
         0.0,
@@ -298,4 +423,31 @@ pub async fn check_upload(folder: &Path, name: &str) -> Result<(), String> {
     Err(format!(
         "{name} isn't video or sound, so it can't be added to the footage."
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn corrections_and_short_gaps_keep_their_own_ids() {
+        let word = |id: &str, text: &str, ms: u64| json!({"id":id,"text":text,"startMs":ms,"endMs":ms+180});
+        let old = json!({"words":[word("a","Jon",0),word("b","here",400),word("c","here",3000)],"corrections":{"a":"John Doe"}});
+        let filled = fill_missing(
+            &old,
+            vec![
+                word("1", "John", 0),
+                word("2", "Doe,", 100),
+                word("3", "is", 300),
+                word("4", "here", 400),
+                word("5", "here", 3000),
+            ],
+        );
+        assert_eq!(filled.len(), 4);
+        assert_eq!(filled[0], old["words"][0]);
+        assert_eq!(filled[1]["text"], "is");
+        assert!(store::text(&filled[1], "id").starts_with("w-"));
+        assert_eq!(filled[2], old["words"][1]);
+        assert_eq!(filled[3], old["words"][2]);
+    }
 }

@@ -1269,6 +1269,26 @@ async fn the_reviews_notes_are_fixed_left_answered_reopened_and_shared_again() {
     })
     .await;
     assert!(reviews_json(&home)["notes"]["n1"].get("pending").is_none());
+
+    // Once guest words reach Edit's own agent, even a no-project tool must
+    // pass the review guard. Editing the current project remains possible.
+    let (failed, text) = tool_by(&client, &id, "pull_feedback", json!({"done":true}), true).await;
+    assert!(!failed && text.contains("Cut the pause"), "{text}");
+    for (tool, args) in [
+        ("list_projects", json!({})),
+        ("get_project", json!({"project_id":"somewhere-else"})),
+        ("share_for_review", json!({})),
+        ("export", json!({})),
+        ("read_page", json!({"url":"https://example.invalid"})),
+    ] {
+        let (failed, text) = tool_by(&client, &id, tool, args, true).await;
+        assert!(
+            failed && text.contains("while fixing review notes"),
+            "{tool}: {text}"
+        );
+    }
+    let (failed, text) = tool_by(&client, &id, "get_project", json!({}), true).await;
+    assert!(!failed, "{text}");
 }
 
 #[tokio::test]

@@ -2972,7 +2972,11 @@ async fn fetch_analysis_of(app: &App, source: &str, dir: &Path) -> usize {
 
 /// The best shared transcript under `prefix` (shared_words.ts `read`): the whole one when Scribe heard it all, else
 /// whichever heard more; its text and the name it's shared under.
-async fn shared_words(app: &App, prefix: &str, scratch: &Path) -> Option<(String, &'static str)> {
+pub(crate) async fn shared_words(
+    app: &App,
+    prefix: &str,
+    scratch: &Path,
+) -> Option<(String, &'static str)> {
     async fn one(app: &App, key: String, scratch: &Path) -> Option<(String, Value)> {
         if !app.cloud.has(&key).await.ok()? {
             return None;

@@ -14,7 +14,7 @@
 //! Notes the chat's agent fixes (turn_tools.rs `pull_feedback`, fixing.rs) are claimed first, so no note is fixed
 //! twice, then resolved with what changed; a mark the review couldn't take is owed to it and tried at each poll.
 //!
-//! Not here (yet): the 45-second background poll and check-in.
+//! Team feed notices and a 45-second fallback refresh notes while the page is closed.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -588,6 +588,36 @@ fn scan_links(data: &Path) -> Map<String, Value> {
     links
 }
 
+/// Script reviews have their own notes and cursor. Listen for the same
+/// review notifications as edits, with the old 45-second offline-feed fallback.
+/// The edit review worker already checks this computer in for both.
+pub(super) fn start(app: &Arc<App>) {
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let heard = Arc::clone(&wake);
+    let feed = crate::team_feed::on(app, "reviews", Arc::new(move || heard.notify_one()));
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        let _feed = feed;
+        let mut first = true;
+        loop {
+            let notified = tokio::select! {
+                _ = wake.notified() => true,
+                _ = tokio::time::sleep(Duration::from_secs(if first {3} else {45})) => false,
+            };
+            first = false;
+            let Some(app) = weak.upgrade() else { return };
+            let last = *app.script.reviews.polled.lock();
+            if app.relay.cloud_enabled()
+                && (notified || crate::team_feed::due(&app, 45_000, last, now_ms()))
+            {
+                if let Err(error) = poll(&app, &super::data_of(&app)).await {
+                    diag::warn("script", &format!("review notes: {error}"));
+                }
+            }
+        }
+    });
+}
+
 /// One round of changed notes (and approvals): whether anything changed.
 pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
     let _turn = app.script.reviews.polling.lock().await;
@@ -608,6 +638,10 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
         }
     }
     let mut moved = change(data, |known| {
+        // A failed listing must not clear the last known approvals.
+        if listed.is_none() {
+            return false;
+        }
         let moved = known.get("approved") != Some(&Value::Object(approved.clone()));
         known.insert("approved".to_owned(), Value::Object(approved));
         let Some(listed) = listed.as_ref().filter(|listed| listed.len() < 1000) else {

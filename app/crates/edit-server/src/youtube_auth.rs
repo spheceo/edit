@@ -285,7 +285,7 @@ pub fn ytdlp(home: &Path) -> Option<PathBuf> {
 }
 
 /// yt-dlp's JavaScript runtime, for YouTube's player challenges.
-fn runtime_args() -> Vec<String> {
+pub(crate) fn runtime_args() -> Vec<String> {
     [
         ("deno", "deno"),
         ("node", "node"),

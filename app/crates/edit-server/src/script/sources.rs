@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::App;
+use crate::{ideas::youtube, App};
+use serde_json::Value;
 
 /// The video id of a YouTube link (watch, youtu.be, shorts, live, embed), or `None`.
 pub fn video_id(url: &str) -> Option<String> {
@@ -160,8 +161,177 @@ fn base_args() -> Vec<String> {
         .collect()
 }
 
-/// A YouTube video's title, as yt-dlp reads it.
+// Keep sign-in local and limited to explicit content restrictions. A refusal
+// or an unavailable proxy must never cause a request with personal cookies.
+fn restricted(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    !lower.contains("not a bot")
+        && [
+            "confirm your age",
+            "age-restricted",
+            "age restricted",
+            "members-only",
+            "members only",
+            "join this channel",
+            "inappropriate for some users",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+}
+
+async fn sign_in() -> Result<Vec<String>, String> {
+    let args = tokio::task::spawn_blocking(crate::youtube_auth::cookie_args)
+        .await
+        .map_err(|e| e.to_string())?;
+    if args.is_empty() {
+        return Err(
+            "This video requires YouTube access. Sign in through Chrome in Settings → YouTube."
+                .into(),
+        );
+    }
+    Ok(args)
+}
+
+pub(super) struct Details {
+    pub title: String,
+    pub channel: String,
+    pub duration: Option<f64>,
+    pub problem: Option<String>,
+}
+
+fn details(v: &Value) -> Details {
+    let seconds = v["durationSeconds"]
+        .as_f64()
+        .or_else(|| v["duration"].as_f64())
+        .filter(|n| *n > 0.);
+    let live = v["live"].as_str().or_else(|| v["live_status"].as_str());
+    let problem = if v["is_live"] == true || matches!(live, Some("live" | "is_live")) {
+        Some("It's live now. Import it once the stream has ended.")
+    } else if matches!(live, Some("upcoming" | "is_upcoming")) {
+        Some("It hasn't premiered yet.")
+    } else if seconds.is_none() {
+        Some("YouTube doesn't give its length.")
+    } else if seconds.is_some_and(|n| n > 36000.) {
+        Some("It runs over 10 hours.")
+    } else {
+        None
+    };
+    Details {
+        title: v["title"]
+            .as_str()
+            .unwrap_or("YouTube video")
+            .chars()
+            .take(180)
+            .collect(),
+        channel: v["channel"]
+            .as_str()
+            .or_else(|| v["uploader"].as_str())
+            .unwrap_or_default()
+            .into(),
+        duration: seconds.map(|n| (n * 1000.).floor()),
+        problem: problem.map(str::to_owned),
+    }
+}
+
+pub(super) fn trouble(message: String) -> (Option<String>, Option<String>) {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("isn't a youtube video link")
+        || restricted(&message)
+        || youtube::gone(&message)
+        || lower.contains("settings → youtube")
+        || lower.contains("premiere")
+        || lower.contains("live event")
+        || lower.contains("isn't on this computer")
+    {
+        (Some(message), None)
+    } else {
+        (
+            None,
+            Some(
+                "YouTube couldn't confirm the video just now. Edit will try again during import."
+                    .into(),
+            ),
+        )
+    }
+}
+
+// Read public details through the relay first. Use the same fallback as
+// other YouTube metadata requests, with a direct-only gated video retry.
+pub(super) async fn probe(app: &App, url: &str) -> Result<Details, String> {
+    let Some(id) = video_id(url) else {
+        return Err("That isn't a YouTube video link.".into());
+    };
+    if app.relay.cloud_enabled() {
+        if let Ok(reply) = app
+            .relay
+            .json(
+                axum::http::Method::GET,
+                &format!("/v1/youtube/check?ids={id}"),
+                None,
+                "YouTube's details",
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            let video = reply
+                .get("videos")
+                .and_then(|videos| videos.get(&id))
+                .unwrap_or(&Value::Null);
+            if video["ageRestricted"] != true
+                && video["durationSeconds"].as_f64().is_some_and(|n| n > 0.)
+            {
+                return Ok(details(video));
+            }
+        }
+    }
+    let mut args = base_args();
+    args.extend(crate::youtube_auth::runtime_args());
+    args.extend(["--skip-download".into(), "--dump-single-json".into()]);
+    let read = |s: &str| {
+        serde_json::from_str::<Value>(s)
+            .map_err(|_| "YouTube didn't return video details.".to_owned())
+    };
+    match youtube::ask(
+        app,
+        &id,
+        &args,
+        |a| a.code == 0 && !a.stdout.trim().is_empty(),
+        None,
+    )
+    .await
+    {
+        Ok(answer) => {
+            let video = read(&answer.stdout)?;
+            if video
+                .get("age_limit")
+                .and_then(Value::as_f64)
+                .unwrap_or_default()
+                < 18.
+            {
+                return Ok(details(&video));
+            }
+        }
+        Err(error) if !restricted(&error.message) => return Err(error.message),
+        Err(_) => {}
+    }
+    let mut argv = vec![binary(app)?.to_string_lossy().into_owned()];
+    argv.extend(args);
+    argv.extend(sign_in().await?);
+    argv.push(format!("https://www.youtube.com/watch?v={id}"));
+    let result = crate::process::run_async(argv, Duration::from_secs(90))
+        .await
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err("Check this video's access in Chrome and Settings → YouTube.".into());
+    }
+    Ok(details(&read(&result.stdout_text())?))
+}
+
 pub async fn title(app: &App, url: &str) -> Result<String, String> {
+    if video_id(url).is_some() {
+        return Ok(probe(app, url).await?.title);
+    }
+    // Non-YouTube posts retain their own direct title lookup.
     let mut argv = vec![binary(app)?.to_string_lossy().into_owned()];
     argv.extend(base_args());
     argv.extend([
@@ -196,10 +366,39 @@ pub async fn fetch_video(
     if dest.is_file() && std::fs::metadata(dest).is_ok_and(|meta| meta.len() > 0) {
         return Ok(());
     }
-    if video_id(url).is_none() {
-        return Err(format!("{url} isn't a YouTube video link."));
+
+    let id = video_id(url).ok_or_else(|| format!("{url} isn't a YouTube video link."))?;
+    let url = format!("https://www.youtube.com/watch?v={id}");
+    if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(super::jobs::STOPPED.into());
     }
-    fetch_with_ytdlp(app, url, dest, on_percent, stop).await
+    let base = youtube::proxy_url(app).await;
+    let mut last = String::new();
+    let attempts = if base.is_empty() {
+        0
+    } else {
+        youtube::PROXY_TRIES
+    };
+    for attempt in 0..=attempts {
+        if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(super::jobs::STOPPED.into());
+        }
+        let proxy = (attempt < attempts).then(|| youtube::session(&base));
+        let route = proxy.as_deref().map_or(Route::Direct, Route::Proxy);
+        match fetch_through(app, &url, dest, on_percent.clone(), stop.clone(), route).await {
+            Ok(()) => return Ok(()),
+            Err(error) if restricted(&error) => {
+                return fetch_through(app, &url, dest, on_percent, stop, Route::SignedIn).await;
+            }
+            Err(error) => {
+                last = crate::links::scrubbed(&error);
+                if youtube::gone(&last) || last == super::jobs::STOPPED {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 /// `fetch_video` for any link yt-dlp reads (a post's video: the caller checks it's one), unchecked.
@@ -210,17 +409,22 @@ pub async fn fetch_with_ytdlp(
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    fetch_through(app, url, dest, on_percent, stop, None).await
+    fetch_through(app, url, dest, on_percent, stop, Route::Direct).await
 }
 
-/// `fetch_with_ytdlp` through `proxy` (a credential: never said) when given.
-pub async fn fetch_through(
+enum Route<'a> {
+    Direct,
+    Proxy(&'a str),
+    SignedIn,
+}
+
+async fn fetch_through(
     app: &App,
     url: &str,
     dest: &Path,
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
-    proxy: Option<&str>,
+    route: Route<'_>,
 ) -> Result<(), String> {
     if tokio::fs::metadata(dest)
         .await
@@ -237,8 +441,11 @@ pub async fn fetch_through(
     let _ = tokio::fs::remove_file(&partial).await;
     let mut argv = vec![binary(app)?.to_string_lossy().into_owned()];
     argv.extend(base_args());
-    if let Some(proxy) = proxy {
-        argv.extend(["--proxy".to_owned(), proxy.to_owned()]);
+    argv.extend(crate::youtube_auth::runtime_args());
+    match route {
+        Route::Proxy(proxy) => argv.extend(["--proxy".to_owned(), proxy.to_owned()]),
+        Route::SignedIn => argv.extend(sign_in().await?),
+        Route::Direct => {}
     }
     argv.extend([
         "--newline".to_owned(),
@@ -354,6 +561,31 @@ pub async fn fetch_sound(app: &App, id: &str, folder: &Path) -> Result<PathBuf, 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
+    #[test]
+    fn temporary_refusals_never_require_chrome_or_block_a_script() {
+        for error in [
+            "Sign in to confirm you’re not a bot",
+            "HTTP Error 429",
+            "YouTube took too long",
+        ] {
+            assert!(!super::restricted(error));
+            let (problem, warning) = super::trouble(error.into());
+            assert!(problem.is_none() && warning.is_some());
+        }
+        for error in ["Join this channel", "confirm your age"] {
+            assert!(super::restricted(error));
+            assert!(super::trouble(error.into()).0.is_some());
+        }
+        assert!(super::trouble("Private video".into()).0.is_some());
+        for v in [
+            serde_json::json!({"live":"live","durationSeconds":1}),
+            serde_json::json!({"live_status":"is_upcoming"}),
+            serde_json::json!({"duration":36001}),
+        ] {
+            assert!(super::details(&v).problem.is_some());
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -8,11 +8,12 @@
 //! works on, add-on gating, media swapped for what replaced it, pictures kept as files, long tools run once). The
 //! tools themselves are `tools`; the per-token servers of script mode, Ideas and Thumbnails are `scoped`.
 //!
-//! Not here until their slices: the review guard of a turn driven by review notes and a project brought here from
+//! Guest-driven turns are limited by review_guard. Not here yet: a project brought here from
 //! the cloud on first call (S5), Edit's own agent's running turn said to outside clients (S6b's `agent_running`).
 
 pub mod instructions;
 pub mod registry;
+mod review_guard;
 pub mod scoped;
 pub mod tools;
 
@@ -110,6 +111,7 @@ pub struct Seen {
 /// The MCP server's state: sessions, long runs, what each project's agent was shown, the scoped servers.
 #[derive(Default)]
 pub struct Mcp {
+    pub(crate) review_guard: review_guard::Guard,
     sessions: Mutex<VecDeque<(String, String)>>,
     flights: Mutex<HashMap<String, Flight>>,
     pub timing: Mutex<LongTiming>,
@@ -591,6 +593,13 @@ pub async fn call(
     scope: Option<String>,
     caller: Caller,
 ) -> Answer {
+    if let Some(project) = scope.as_deref() {
+        if let Err(reason) = app.mcp.review_guard.check(project, name, &args) {
+            crate::diag::warn("review", &format!("{project}: {reason}"));
+            app.store.events.emit_value(&json!({"type":"review-refused","id":project,"message":format!("Blocked {name} while fixing review notes. Reviewers can only ask for changes to this video.")}));
+            return Err(reason.into());
+        }
+    }
     let registered = registry::handler_for(name);
     let asked = args
         .get("project_id")

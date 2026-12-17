@@ -1160,8 +1160,7 @@ async fn a_short_follow_up_keeps_legacy_feedback_and_a_long_transcript() {
     let (relay, _world) = mock().await;
     let edit = Edit::start(&home, &relay).await;
     let mut script = written_script(SCRIPT, "Interview");
-    script["clips"][0]["notes"][0]["anchor"] =
-        json!({"quote": "Monday", "start": 17, "end": 23});
+    script["clips"][0]["notes"][0]["anchor"] = json!({"quote": "Monday", "start": 17, "end": 23});
     let words = script["words"].as_array_mut().unwrap();
     for i in 8..50_000 {
         let start = 6000 + i as u64 * 300;

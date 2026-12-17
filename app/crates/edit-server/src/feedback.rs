@@ -17,8 +17,7 @@
 //! left unanswered stay open for the next pull, said in a line in the chat. A summary already written is changed from
 //! outside Edit only with `replace`; what it said is kept (`earlier`).
 //!
-//! Not here yet: the review guard's tighter tool limits for a turn driven by guests' notes (review_guard.ts), and
-//! sharing in other languages (`languages`: the edit's own only).
+//! Sharing in other languages is not yet supported.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1913,6 +1912,9 @@ pub async fn pull_feedback(call: ToolCall) -> Answer {
         )
         .await?
     };
+    if call.caller.in_app && (said.contains(UNTRUSTED_OPEN) || call.flag("done") == Some(true)) {
+        call.app.mcp.review_guard.restrict(&call.project);
+    }
     Ok(text(said))
 }
 

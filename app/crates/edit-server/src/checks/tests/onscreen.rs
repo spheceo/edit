@@ -539,3 +539,31 @@ fn an_intro_punch_in_checks_the_largest_visible_face() {
         .insert(2, vec![[0.35, 0.4, 0.65, 0.6], [0.05, 0.4, 0.16, 0.6]]);
     assert!(edit.seen(&file, "punch_in_off_face").is_empty());
 }
+
+#[test]
+fn a_required_intro_sound_counts_only_when_audible_in_a_teaser() {
+    let mut edit = Edit::new("bodycam");
+    edit.media("m2", "audio", "boom.wav", 4., json!({})).clip(
+        "audio",
+        "hit",
+        "a1",
+        (25, 30),
+        json!({"media":"m2"}),
+    );
+    let required =
+        [json!({"lesson":"opening","name":"boom","media_id":"m2","source_in":0.5,"volume_db":-9})];
+    let mut project = edit.project();
+    let found = |project: &edit_core::Project| {
+        crate::checks::missing_sounds(project, &[(0, 30), (60, 90)], &required)
+    };
+    assert!(found(&project).is_empty());
+    project
+        .tracks
+        .iter_mut()
+        .find(|t| t.id == "a1")
+        .unwrap()
+        .muted = true;
+    assert_eq!(of(&found(&project), "sound"), ["boom"]);
+    edit.set("hit", json!({"start":30}));
+    assert_eq!(of(&found(&edit.project()), "seconds"), [json!(2.0)]);
+}

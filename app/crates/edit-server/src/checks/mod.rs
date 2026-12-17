@@ -151,7 +151,12 @@ fn run(app: &Arc<App>, project: &Project, heard: &Heard, live: Option<&Live>) ->
                 .and_then(Value::as_str)
                 .and_then(|id| project.clip(id))
             {
-                found.issues.push(json!({"kind":"voice_mismatch","cut_in":row.get("cut_in").unwrap_or(&Value::Null),"clip":clip.id,"start":clip.start,"end":clip.end(),"voice":row.get("voice"),"channel_voice":wanted.1,"fix":format!("revoice_cut_in cut_in={} in {}, then mute_house_words",row.get("cut_in").unwrap_or(&Value::Null),wanted.1)}));
+                let number = row.get("cut_in").unwrap_or(&Value::Null);
+                found.issues.push(json!({
+                    "kind":"voice_mismatch","cut_in":number,"clip":clip.id,
+                    "start":clip.start,"end":clip.end(),"voice":row.get("voice"),"channel_voice":wanted.1,
+                    "fix":format!("revoice_cut_in cut_in={number} in {}, then mute_house_words",wanted.1)
+                }));
             }
         }
     }
@@ -476,37 +481,78 @@ async fn intro_findings(app: &Arc<App>, project: &Project, audit: &mut Value) {
         .filter(|part| part.kind == SectionKind::Intro)
         .map(|part| (part.start, part.end))
         .collect();
-    if let (Some(start), Some(end)) = (
-        intros.iter().map(|i| i.0).min(),
-        intros.iter().map(|i| i.1).max(),
-    ) {
-        let required = crate::library_tools::intro_sounds(app, project).await;
-        if let Some(issues) = audit.get_mut("issues").and_then(Value::as_array_mut) {
-            for sound in required {
-                let present = project.clips.iter().any(|clip| {
-                    let edit_core::ClipContent::Audio { media, .. } = &clip.content else {
-                        return false;
-                    };
-                    !project.track(&clip.track).is_some_and(|t| t.muted)
-                        && intros
-                            .iter()
-                            .any(|(a, b)| clip.start < *b && clip.end() > *a)
-                        && (sound.get("media_id").and_then(Value::as_str) == Some(media.as_str())
-                            || project
-                                .media(media)
-                                .and_then(|m| m.cloud.as_ref())
-                                .and_then(|cloud| cloud.source.strip_prefix("sha256:"))
-                                .is_some_and(|hash| {
-                                    sound.get("sha256").and_then(Value::as_str) == Some(hash)
-                                }))
-                });
-                if !present {
-                    issues.push(json!({"kind":"intro_required_sound_missing","lesson":sound.get("lesson"),"sound":sound.get("name").and_then(Value::as_str).unwrap_or_default(),"start":start,"end":end,"fix":format!("Place {} in the intro using its library source_in and volume_db. If unavailable, check the lesson.",sound.get("name").and_then(Value::as_str).unwrap_or_default())}));
-                }
-            }
-            sort(issues);
+    if intros.is_empty() {
+        return;
+    }
+    let required = crate::library_tools::intro_sounds(app, project).await;
+    if let Some(issues) = audit.get_mut("issues").and_then(Value::as_array_mut) {
+        issues.extend(missing_sounds(project, &intros, &required));
+        sort(issues);
+    }
+}
+
+fn missing_sounds(project: &Project, intros: &[(i64, i64)], required: &[Value]) -> Vec<Value> {
+    if required.is_empty() {
+        return vec![];
+    }
+    let Some(start) = intros.iter().map(|i| i.0).min() else {
+        return vec![];
+    };
+    let Some(end) = intros.iter().map(|i| i.1).max() else {
+        return vec![];
+    };
+    let seconds = (intros.iter().map(|(a, b)| view::float(b - a)).sum::<f64>() / project.fps())
+        .round()
+        .max(1.);
+    let mut used = std::collections::HashSet::new();
+    let mut hashes = std::collections::HashSet::new();
+    for clip in &project.clips {
+        let edit_core::ClipContent::Audio { media, .. } = &clip.content else {
+            continue;
+        };
+        if project.track(&clip.track).is_some_and(|t| t.muted)
+            || !intros
+                .iter()
+                .any(|(a, b)| clip.start < *b && clip.end() > *a)
+        {
+            continue;
+        }
+        used.insert(media.as_str());
+        if let Some(hash) = project
+            .media(media)
+            .and_then(|m| m.cloud.as_ref())
+            .and_then(|c| c.source.strip_prefix("sha256:"))
+        {
+            hashes.insert(hash);
         }
     }
+    required
+        .iter()
+        .filter_map(|sound| {
+            let text = |key: &str| sound.get(key).and_then(Value::as_str);
+            if text("media_id").is_some_and(|id| used.contains(id))
+                || text("sha256").is_some_and(|hash| hashes.contains(hash))
+            {
+                return None;
+            }
+            let name = text("name")?;
+            let fix = if let Some(error) = text("error") {
+                format!("{name} is {error}. Save it in the library as audio or change the lesson.")
+            } else {
+                let source = text("media_id").map_or_else(
+                    || format!("use_from_library kind sound name {name}, then place it"),
+                    |id| format!("place media {id}"),
+                );
+                let offset = sound.get("source_in")?;
+                let volume = sound.get("volume_db")?;
+                format!("{source} in the intro from source_in {offset} at volume_db {volume}")
+            };
+            Some(json!({
+                "kind": "intro_required_sound_missing", "lesson": text("lesson"), "sound": name,
+                "file": text("filename"), "start": start, "end": end, "seconds": seconds, "fix": fix
+            }))
+        })
+        .collect()
 }
 
 /// The audit of a live revision, kept a while.

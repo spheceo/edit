@@ -8,7 +8,7 @@ cd "$scripts/../../../../app"
 [[ "$(uname -s)" == Darwin && "$(sysctl -n machdep.cpu.brand_string)" == 'Apple M1' ]] || { echo 'Run on the verification M1.' >&2; exit 1; }
 revision=${1:?Pass the full git revision}
 check_revision() {
-  [[ "$(git rev-parse HEAD)" == "$revision" ]] && git diff --quiet HEAD -- . || {
+  [[ "$(git rev-parse HEAD)" == "$revision" ]] && git diff --quiet HEAD -- . ../.agents/skills/verify-m1 || {
     echo 'The checkout differs from the requested build.' >&2; exit 1;
   }
 }
@@ -67,5 +67,5 @@ if ! signed_in; then
 fi
 owns_port && signed_in || { echo 'Verification blocked before recording.' >&2; exit 1; }
 echo "Testing $revision on port $port"
-node "$scripts/smoke.cjs" --cleanup
+node "$scripts/smoke.cjs"
 check_revision

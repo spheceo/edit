@@ -44,8 +44,8 @@ function verifyServer() {
 }
 
 const runId = new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID().slice(0, 8);
-const title = 'Smoke ' + runId;
-const renamed = 'Renamed ' + title;
+const title = 'Midnight Express';
+const renamed = 'The Last Train Home · ' + runId.slice(-6);
 const output = path.join(home, 'edit-' + runId + '.mp4');
 
 let step = 'verify dev server and CLI sign-in';
@@ -58,13 +58,13 @@ async function main() {
   const browser = await require(playwright).chromium.launch({
     executablePath: chrome,
     headless: true,
-    slowMo: 250,
+
     args: ['--enable-unsafe-webgpu', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
   });
   const frames = fs.mkdtempSync(path.join(home, 'smoke-frames-'));
   let recording;
   let finished = false;
-  const times = [];
+  const times = [], clicks = [];
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     page.setDefaultTimeout(15000);
@@ -85,23 +85,35 @@ async function main() {
     const row = (name) => page.getByRole('row').filter({ has: page.getByText(name, { exact: true }) });
     const editor = page.locator('.editor-root');
     const titleInput = (name) => editor.locator('header input').and(page.getByTitle(name, { exact: true }));
-    // Capture only the test page, hiding account badges and other projects. Keep real elapsed time,
-    // including pauses and failures, even when the M1 drops frames under load.
+    // Apply privacy filters to the capture only. Keep layout and hit targets intact.
+    const style = `
+      aside > div > div:first-child, header img, [title^="Started by "] { visibility:hidden !important }
+      [role="row"], form div:has(> label input[placeholder="Search the scripts"]) > div button,
+      form [class*="max-h-[248px]"] > button { filter:blur(9px) !important }
+    `;
     async function capture() {
-      const mask = [
-        page.locator('aside > div > div:first-child, header img, [title^="Started by "]'),
-      ];
-      while (!finished && page.url() === projectURL) {
-        const file = path.join(frames, times.length + '.jpg');
+      while (!finished && new URL(page.url()).origin === origin) {
         try {
-          await editor.screenshot({ path: file, quality: 80, mask, maskColor: '#151515', timeout: 2000 });
+          const file = path.join(frames, times.length + '.jpg');
+          await page.screenshot({ path: file, quality: 94, style, timeout: 2000 });
           times.push(performance.now());
-        } catch (error) {
+        } catch {
           if (page.isClosed()) break;
           diagnostics.missedFrames = (diagnostics.missedFrames || 0) + 1;
         }
-        await delay(75);
+        await delay(32);
       }
+    }
+    async function click(target, hold = 860) {
+      await target.scrollIntoViewIfNeeded();
+      await delay(520);
+      await target.hover();
+      await delay(140);
+      const box = await target.boundingBox();
+      assert(box);
+      clicks.push({ at: performance.now(), x: box.x + box.width / 2, y: box.y + box.height / 2, hold });
+      await target.click();
+      await delay(350);
     }
     async function edits() {
       const tab = button('Edits');
@@ -112,44 +124,58 @@ async function main() {
     step = 'open Edits and New edit';
     await page.goto(origin, { waitUntil: 'domcontentloaded' });
     await edits();
-    await button('New edit').click();
+    recording = capture();
+    await delay(800);
+    assert(times.length, "Missing opening frames");
+    await click(button('New edit'));
     const form = page.locator('form').filter({ has: page.getByRole('heading', { name: 'New edit', exact: true }) });
     step = 'choose existing channel';
     await form.locator('button[data-option], button[data-group]').first().waitFor();
     let options = form.locator('button[data-option]');
-    if (await options.count() === 0) await form.locator('button[data-group]').first().click();
-    await options.first().click();
+    if (await options.count() === 0) await click(form.locator('button[data-group]').first());
+    await click(options.first());
     assert.equal(await options.first().getAttribute('aria-pressed'), 'true');
 
     step = 'create blank edit';
     const paste = form.getByText('Paste a Doc instead', { exact: true });
     const field = form.getByPlaceholder('What the video is called');
     await field.or(paste).first().waitFor();
-    if (await paste.isVisible()) await paste.click();
-    await field.fill(title);
-    await form.getByRole('button', { name: 'Create', exact: true }).click();
+    if (await paste.isVisible()) await click(paste);
+    await click(field, 1900);
+    await page.keyboard.type(title, { delay: 80 });
+    await click(form.getByRole('button', { name: 'Create', exact: true }));
     await page.waitForURL((url) => url.origin === origin && /^\/p\/[\w-]+\/?$/.test(url.pathname));
     const projectURL = page.url();
     await titleInput(title).waitFor();
     console.log('Created blank edit and opened editor:', title);
-    recording = capture();
     diagnostics.webGPU = await page.evaluate(async () => {
       const adapter = await navigator.gpu?.requestAdapter();
       return adapter ? { vendor: adapter.info.vendor, architecture: adapter.info.architecture } : null;
     });
-    console.log('Offscreen graphics requested SwiftShader software rendering');
+    assert(diagnostics.webGPU, "No WebGPU adapter");
     await delay(1000);
 
     step = 'rename via editor header and wait for save';
-    const saved = page.waitForResponse((response) =>
-      response.url() === origin + '/api/projects/' + new URL(projectURL).pathname.split('/')[2] &&
-      response.request().method() === 'PUT', { timeout: 15000 });
-    await Promise.all([saved, (async () => {
-      await titleInput(title).fill(renamed);
-      await editor.locator('header input:focus').press('Enter');
-    })()]);
-    assert((await saved).ok(), 'Rename save failed');
-    await titleInput(renamed).waitFor();
+    async function expectSave(action, name) {
+      const [saved] = await Promise.all([
+        page.waitForResponse(response => response.url() === origin + '/api/projects/' +
+          new URL(projectURL).pathname.split('/')[2] && response.request().method() === 'PUT' &&
+          response.request().postData()?.includes(name)),
+        action(),
+      ]);
+      assert(saved.ok(), 'Project save failed');
+      await titleInput(name).waitFor();
+      await delay(600);
+    }
+    await click(titleInput(title), 2800);
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.type(renamed, { delay: 73 });
+    await expectSave(() => page.keyboard.press('Enter'), renamed);
+
+    step = 'undo and redo the rename';
+    await expectSave(() => click(page.getByRole('button', { name: /^Undo / })), title);
+    await expectSave(() => click(page.getByRole('button', { name: /^Redo / })), renamed);
+    await delay(700);
 
     step = 'reload the same editor';
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -157,6 +183,7 @@ async function main() {
     await titleInput(renamed).waitFor();
     console.log('Renamed through the editor header and verified the same URL and title after reload:', projectURL);
     await delay(1500);
+    assert.equal(await page.getByText(/couldn.t draw this frame/i).count(), 0, 'Preview failed');
     finished = true;
     await recording;
 
@@ -164,7 +191,7 @@ async function main() {
     await button('All projects').click();
     await edits();
     const search = page.getByPlaceholder('Search everything by name…');
-    await search.fill(runId);
+    await search.fill(renamed);
     const foundOnHome = await row(renamed).waitFor({ timeout: 5000 }).then(() => true, (error) => {
       if (error.name !== 'TimeoutError') throw error;
       return false;
@@ -173,39 +200,20 @@ async function main() {
     if (foundOnHome) console.warn('Unexpected: Home listed an automated test edit');
     else console.log('Test edit hidden on Home as expected');
 
-    if (process.argv.includes('--cleanup') && foundOnHome) {
-      step = 'delete verified disposable project from this dev home';
-      await row(renamed).click({ button: 'right' });
-      await page.getByRole('menuitem', { name: 'Delete…', exact: true }).click();
-      await page.getByText('Delete “' + renamed + '”?', { exact: true }).waitFor();
-      if (await button('Delete project').isVisible()) {
-        await button('Delete project').click();
-        await row(renamed).waitFor({ state: 'hidden' });
-        console.log('Deleted disposable project locally');
-      } else {
-        await page.keyboard.press('Escape');
-        console.log('Disposable project retained because deletion would affect cloud data');
-      }
-    }
-
     assert(!foundOnHome, 'Automated edits should stay hidden on Home');
     assert.equal(diagnostics.pageErrors, 0, 'Uncaught UI exceptions');
   } finally {
     finished = true;
     await recording;
-    await browser.close();
     try {
       if (times.length > 0) {
-        const list = times.map((at, i) => 'file ' + i + '.jpg\nduration ' + ((times[i + 1] ?? at + 250) - at) / 1000);
-        fs.writeFileSync(path.join(frames, 'frames.txt'), list.join('\n') + '\nfile ' + (times.length - 1) + '.jpg\n');
-        execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-f', 'concat', '-i', 'frames.txt',
-          '-vf', 'fps=15', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output],
-          { cwd: frames, stdio: 'inherit' });
+        await require('./demo.cjs')(browser, frames, times, clicks, output);
         console.log('Review recording before sharing:', output);
       } else if (recording) {
         throw new Error('No frames captured');
       }
     } finally {
+      await browser.close();
       fs.rmSync(frames, { recursive: true, force: true });
     }
   }

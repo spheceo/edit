@@ -239,18 +239,30 @@ async fn reader(
     cloud_media::answer_read(&app, &id, &headers).await
 }
 
-/// Each project's line on Home (reviews.ts `projectStatus`): what this server knows; feedback, approvals, sharing,
-/// the agent's turn and imports come with their slices.
+/// Each project's line on Home. Include turns in any chat on the project,
+/// using the same live snapshot as the host's running agents.
 async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let answer = blocking(move || {
         let home = app.store.home().to_path_buf();
         let here = archive::archived(&home);
         let open = crate::reviews::open_counts(&app);
+        let running = app.agent.running_projects();
+        let at = crate::files::now_ms();
         let mut out = Map::new();
         for summary in app.store.visible() {
             let Some(live) = app.store.get(&summary.id) else {
                 continue;
             };
+            let working = running.contains(&summary.id);
+            let line = working.then(|| {
+                let status = crate::agent::slots::turn_status(&app, &summary.id);
+                crate::agent::slots::working_line(
+                    status.get("since").and_then(Value::as_u64),
+                    status.get("last").and_then(Value::as_str),
+                    status.get("waiting").and_then(Value::as_bool) == Some(true),
+                    at,
+                )
+            });
             let now = crate::exports::timeline_hash(&live.project);
             let exported =
                 app.exports
@@ -275,8 +287,8 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
                     "imported_ms": null,
                     "importing": null,
                     "sharing": crate::reviews::share_now(&app, &summary.id, None).0,
-                    "working": false,
-                    "working_line": null,
+                    "working": working,
+                    "working_line": line,
                 }),
             );
         }

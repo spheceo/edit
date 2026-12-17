@@ -835,6 +835,12 @@ async fn first_prompts_wait_for_a_slot_and_go_oldest_first() {
     assert_eq!(running_now.len(), 1, "{host:#}");
     assert_eq!(running_now[0]["project"], busy.as_str());
     assert_eq!(running_now[0]["name"], "Busy");
+    let statuses = live.get("/api/projects/status").await;
+    assert_eq!(statuses[&busy]["working"], true);
+    assert!(statuses[&busy]["working_line"]
+        .as_str()
+        .is_some_and(|line| line.starts_with("working")));
+    assert_eq!(statuses[&older]["working"], false);
     let waiting = host["waiting"].as_array().unwrap();
     assert_eq!(waiting[0]["project"], older.as_str());
     assert_eq!(waiting[1]["project"], newer.as_str());
@@ -890,6 +896,9 @@ async fn first_prompts_wait_for_a_slot_and_go_oldest_first() {
     }
     let host = live.get("/api/host/agents").await;
     assert_eq!(host["waiting"], json!([]));
+    let statuses = live.get("/api/projects/status").await;
+    assert_eq!(statuses[&busy]["working"], false);
+    assert!(statuses[&busy]["working_line"].is_null());
     live.stop().await;
 }
 

@@ -812,11 +812,32 @@ async fn teachers_only_change_channels_and_groups() {
             "channels:saveChannel".to_owned(),
             channel("new-one", "New One"),
         );
+        world.answers.insert(
+            "channels:getChannel".to_owned(),
+            channel("case-files", "Case Files"),
+        );
         world
             .answers
             .insert("edit:listLibrary".to_owned(), json!([]));
     }
     sign_in_with_code(&client, &world, &["channel.case-files"], false).await;
+    // New edit on the channel with a script: the channel is all it takes, no kind of edit given (Dec 17).
+    let made = client
+        .post(
+            "/api/projects",
+            json!({ "name": "Forest", "channel": "case-files", "person": true }),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let id = made.json()["project"]["id"].as_str().unwrap().to_owned();
+    let script = client
+        .post(
+            &format!("/api/projects/{id}/script"),
+            json!({ "url": "https://docs.google.com/document/d/1abc/edit" }),
+        )
+        .await;
+    assert_ne!(script.status, StatusCode::FORBIDDEN, "{}", script.text());
+    assert!(!script.text().contains("can't make"), "{}", script.text());
     let listed = client.get("/api/channels").await.json();
     assert_eq!(listed["teacher"], false);
     assert_eq!(listed["groups"][0]["key"], "g1");

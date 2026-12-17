@@ -92,7 +92,11 @@ async fn attach(
             ));
         }
         let given = app.store.signed.granted();
-        if !crate::kinds::may_edit(live.project.style, given.as_deref()) {
+        if !crate::kinds::may_edit_on(
+            live.project.style,
+            live.project.channel.as_deref(),
+            given.as_deref(),
+        ) {
             let style = crate::kinds::style_name(live.project.style);
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,

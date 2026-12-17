@@ -1,26 +1,17 @@
 # Faster CI: what's left
 
-From a change to a published nightly took 2 h 13 min on Dec 17 (nightly-144). Already done: time limits in
-`check.yml` (a hung test fails in minutes) and the pre-push check (`.githooks/pre-push`). Delete this file when both
-items below are done.
+From a change to a published nightly took 2 h 13 min on Dec 17 (nightly-144). Done: time limits on Check, the pre-push
+check (`.githooks/pre-push`), the server compiled once per Check and unoptimised for its tests (check.yml `server`,
+`just check-server`), acceptance run a second time when it fails once, and a test that runs past 8 minutes stopped with
+its threads' stacks (`app/scripts/watch-tests.sh`). Delete this file when the items below are done.
 
-## 1. Build the server once, not four times (after tonight's nightly)
-
-Each Mac job (`server-1`, `server-2`, `server-unit`, `acceptance`) compiles the ~254k-line server from scratch:
-~16 minutes each, with the tests themselves running ~2 minutes. GitHub gives us 5 Macs at once, and the release build
-uses them too, so jobs also wait 8-16 minutes in line.
-
-- One Mac job builds the server's test programs and the debug server once (`cargo nextest archive`, or `cargo test
-  --no-run` and upload the binaries), then `server-1`, `server-2`, `server-unit` and `acceptance` download them and
-  only run.
-- Expected: Check in ~20 minutes instead of 35-45, and no runner queue.
-- Try it on a branch (Check runs on pull requests) and merge only when it's green there. Not before a nightly.
-- Later, maybe: the server's tests at opt-level 0 in CI (deps stay optimised); measure first. A self-hosted Mac that
-  keeps its build between runs would bring Check down to a few minutes.
-
-## 2. The test that hung for 70 minutes (after PR #210 lands; it edits that file)
-
-`what_is_beneath_an_effect_is_the_timeline_below_it` (`app/crates/edit-server/tests/s6a5.rs`) hung on CI's Mac on
-Dec 17 and passed on the rerun. It's probably a wait with nothing to end it: find it and give it an end. The same run's
-acceptance failed on "play 3 s: the playhead didn't move" (the virtual Mac's player) and passed on the rerun: retry
-that once inside the acceptance job, so a flake doesn't rerun all of Check.
+- **The hang in s6a5.** `what_is_beneath_an_effect_is_the_timeline_below_it` hung on CI's Mac for 70 minutes on
+  Dec 17 although its render cancels itself at 10 (`effect_beneath.rs` `MOST`), so something under
+  `export_file_of` doesn't watch the cancel. The next time it hangs, the watchdog's stacks in the log say where: fix
+  that wait.
+- **A flake to watch:** `subtitled`'s `a_stretch_questioned_on_a_moving_camera_…` failed once in a full run here
+  (Perez's line at 22 s not under his face) and passed 9 times after. If CI shows it again, find what it races.
+- **mandalorian only:** a server test program sometimes dies at exit (SIGSEGV): NVIDIA's EGL driver tears down in
+  `exit()` while a renderer thread (`edit_engine::render` `start` → `make_pipeline`) is still making a pipeline. CI's
+  Macs don't have it. The fix is the renderer thread stopped before the process exits.
+- **Later, maybe:** a self-hosted Mac that keeps its build between runs would bring Check down to a few minutes.

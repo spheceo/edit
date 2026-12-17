@@ -334,31 +334,26 @@ check-rust:
     # abort prints first (a panic that can't unwind, a failed unsafe check) gone with the harness's captured
     # output. Not reproduced in 20 runs under lldb since; uncaptured, the next one says what it was. One run for
     # the workspace: `-p edit-engine` on its own unifies features differently and compiled it again (3 min 54 s).
-    # The server's tests are check-server's (CI runs them in parts beside this).
-    cargo test {{rust_crates}} --exclude edit-server -- --nocapture
+    # The server's tests and the window's (built on the server) are check-server's, so this never compiles the server.
+    cargo test {{rust_crates}} --exclude edit-server --exclude edit-window -- --nocapture
     cargo clippy -p edit-wasm --target wasm32-unknown-unknown -- -D warnings
 
-# Edit's server's tests (crates/edit-server), `shard` of them: its test files dealt out in turn (1/2 and 2/2 are
-# CI's halves, side by side) and its own unit tests (`unit`, a CI job of their own), or all of it (1/1). The unit
-# tests compile the whole server a second time: with the first half, the two compiles ran at once on CI's Mac and took
-# 41 of its 45 minutes (Dec 16), where the second half, which compiles it once, took 14. Its codegen split finer than
-# the dev profile's, so a test build recompiles less of it after a change. Anything after the shard goes to cargo
-# (CI builds with `--no-run` first, so the run itself is timed on its own).
-check-server shard="1/1" *cargo_args:
+# Edit's server's tests (crates/edit-server). `tests`: its test files and its programs', and the window's
+# (crates/edit-window, built on the server), all on one build of the server, which CI's acceptance then runs (`server`).
+# `unit`: its own unit tests, which compile it a second way (cfg(test)), so CI runs them beside it (`server-unit`).
+# `all`: both. Dec 17: dealt out in halves, with acceptance and the window's tests elsewhere, the server was compiled
+# five times a Check, ~16 minutes each on CI's Mac. The server's own code unoptimised for its tests (what it depends
+# on, the engine with it, stays as the dev profile has it): Dec 18 on mandalorian, 161 s to compile it, not 871.
+check-server part="all":
     #!/usr/bin/env bash
     set -euo pipefail
-    args=()
-    case "{{shard}}" in unit | 1/1) args+=(--lib) ;; esac
-    if [ "{{shard}}" != unit ]; then
-        IFS=/ read -r part of <<<"{{shard}}"
-        if [ "$part" = 1 ]; then args+=(--bins); fi
-        at=0
-        for file in $(ls crates/edit-server/tests/*.rs | sort); do
-            if [ $((at % of + 1)) = "$part" ]; then args+=(--test "$(basename "$file" .rs)"); fi
-            at=$((at + 1))
-        done
-    fi
-    cargo test --config 'profile.dev.package.edit-server.codegen-units=255' -p edit-server "${args[@]}" {{cargo_args}}
+    test=(cargo test --no-fail-fast --config 'profile.dev.package.edit-server.opt-level=0')
+    case "{{part}}" in
+        tests) "${test[@]}" -p edit-server -p edit-window --bins --test '*' ;;
+        unit) "${test[@]}" -p edit-server --lib ;;
+        all) "${test[@]}" -p edit-server -p edit-window --bins --test '*' && "${test[@]}" -p edit-server --lib ;;
+        *) echo "just check-server [tests|unit|all]"; exit 1 ;;
+    esac
 
 # The generated TS types are committed: they must match the Rust.
 types-committed: types

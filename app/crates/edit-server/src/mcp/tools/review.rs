@@ -3,8 +3,9 @@
 //! media, script blocks and clip rows within a budget, narrowed by span, section or clips), the mechanical audit
 //! (`review_edit`, with a sheet of review frames when asked) and `finish_edit`.
 //!
-//! The audit is checks/'s, the same one a plan's result and the end-of-turn check read. The brief's skills and
-//! memories come with the channels' teaching (agent_library.ts), and its instructions are the MCP server's own.
+//! The audit is checks/'s, the same one a plan's result reads. The brief says in words that the channel's lessons,
+//! required intro sounds and open notes aren't in it yet (TODO.md); its instructions are the MCP server's own.
+//! `finish_edit` puts one-sided speech in both ears (ears.rs) and does the house words (house_pass.rs) first.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -73,7 +74,7 @@ pub fn scoped_audit(audit: &Value, span: Option<(i64, i64)>, fps: f64) -> Value 
 // ------------------------------------------------------------------ the brief
 
 /// The full operating brief for an agent working on `project` (edit_tools.ts `buildProjectBrief`).
-pub async fn build(app: &App, project: &str, include_skills: bool) -> Result<Value, String> {
+pub async fn build(app: &App, project: &str) -> Result<Value, String> {
     let current = app.store.get(project).ok_or("no such project")?;
     let found = &current.project;
     let effects_dir = crate::effects::root(&app.store, project);
@@ -96,7 +97,6 @@ pub async fn build(app: &App, project: &str, include_skills: bool) -> Result<Val
         .filter(|addon| crate::addons::has(found, addon.name))
         .map(|addon| json!({ "name": addon.name, "title": addon.title, "description": addon.description }))
         .collect();
-    let _ = include_skills;
     Ok(json!({
         "project": {
             "id": found.id,
@@ -109,14 +109,11 @@ pub async fn build(app: &App, project: &str, include_skills: bool) -> Result<Val
         "channel": channel,
         "effects_dir": effects_dir.to_string_lossy(),
         "addons": addons,
-        "memories": [],
-        "skills": [],
-        "required_intro_sounds": [],
-        "open_notes": [],
+        "not_in_this_brief": "the channel's lessons, its required intro sounds and the open notes aren't listed here yet: read_skill reads the lessons, pull_feedback the notes",
         "instructions": INSTRUCTIONS,
         "workflow": [
             "1. Call get_edit_context to inspect base_rev, tracks, media, script blocks, script comments, and current audit issues.",
-            "2. Call read_skill for any channel skill relevant to the part of the edit you are about to work on (or pass include_skills: true to get_project_brief).",
+            "2. Call read_skill for any channel skill relevant to the part of the edit you are about to work on.",
             "3. Plan the full story. Register custom effects with add_effect, then use build_edit_stage for each stage with one focused context read and one plan. Use apply_edit_plan for individual revisions.",
             "4. Inspect the returned sheet across cuts, graphics and subtitle boundaries. Resolve audit findings and verify fixes, including audio and any pending checks.",
             "5. Use finish:true in the final stage or call finish_edit when done so Edit runs stereo speech routing, house-word muting/starring, local preview warming, and returns the final mechanical audit.",
@@ -214,12 +211,7 @@ pub fn format(brief: &Value) -> String {
 }
 
 pub async fn get_project_brief(call: ToolCall) -> Answer {
-    let brief = build(
-        &call.app,
-        &call.project,
-        call.flag("include_skills") == Some(true),
-    )
-    .await?;
+    let brief = build(&call.app, &call.project).await?;
     Ok(text(stable_stringify(&brief)))
 }
 
@@ -726,13 +718,16 @@ pub async fn review_edit(call: ToolCall) -> Answer {
 }
 
 pub async fn finish_edit(call: ToolCall) -> Answer {
+    live(&call.app, &call.project)?;
+    let sided = crate::ears::fix(&call.app, &call.project).await?;
+    let words = crate::house_pass::pass(&call.app, &call.project).await?;
     let latest = live(&call.app, &call.project)?;
     crate::sharpness::ensure(&call.app, &latest.project).await;
     call.app.media.ensure_project(&latest.project);
     Ok(text(stable_stringify(&json!({
         "rev": latest.rev,
-        "stereo_clips_fixed": 0,
-        "house_words": null,
+        "stereo_clips_fixed": sided,
+        "house_words": words.map(|words| words.said()),
         "audit": crate::checks::audited(&call.app, &latest).await?,
     }))))
 }

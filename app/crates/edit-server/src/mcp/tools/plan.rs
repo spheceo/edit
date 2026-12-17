@@ -860,3 +860,33 @@ fn review_frames_of(call: &ToolCall) -> Result<Vec<i64>, String> {
     }
     Ok(frames)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An operation that isn't here is never offered: not in the plan's list, and said to be refused in its words.
+    #[test]
+    fn operations_not_here_are_said_not_offered() {
+        let declared: Value = serde_json::from_str(include_str!("../tools.json")).unwrap();
+        let tools = declared
+            .as_array()
+            .or_else(|| declared["tools"].as_array())
+            .unwrap();
+        let plan = tools
+            .iter()
+            .find(|tool| tool["name"] == "apply_edit_plan")
+            .unwrap();
+        let offered =
+            &plan["inputSchema"]["properties"]["operations"]["items"]["properties"]["op"]["enum"];
+        assert!(offered.as_array().is_some_and(|ops| !ops.is_empty()));
+        assert!(
+            NOT_HERE
+                .iter()
+                .all(|op| !offered.to_string().contains(&format!("\"{op}\""))),
+            "{offered}"
+        );
+        let said = format!("the operations {}, described below", NOT_HERE.join(", "));
+        assert!(plan["description"].as_str().unwrap().contains(&said));
+    }
+}

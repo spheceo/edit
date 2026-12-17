@@ -455,7 +455,7 @@ fn index_addons(app: &App) {
             .name
             .strip_prefix(addons::ADDON_PREFIX)
             .unwrap_or(&one.name);
-        if addons::RETIRED.contains(&name) {
+        if addons::RETIRED.contains(&name) || addons::NOT_YET.contains(&name) {
             continue;
         }
         let place = library::own_place_of(&key);

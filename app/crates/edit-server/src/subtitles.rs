@@ -80,7 +80,7 @@ pub fn subtitled_spans(project: &Project, start: i64, end: i64) -> Vec<(i64, i64
 }
 
 /// The voice-overs heard in frames from–to: audio clips on heard tracks that play a voice-over.
-fn voiceover_sound(project: &Project, from: i64, to: i64) -> Vec<&Clip> {
+pub(crate) fn voiceover_sound(project: &Project, from: i64, to: i64) -> Vec<&Clip> {
     project
         .clips
         .iter()
@@ -2453,7 +2453,7 @@ const VOICEOVER_ONSET_MS: f64 = 120.0;
 const VOICEOVER_ONSET_SHARE: f64 = 0.4;
 
 /// The mute for a word found: a voice-over's keeps the word's first sound.
-fn mute_of(suggestion: &Suggestion, words: &[TimedWord], voice_over: bool) -> Mute {
+pub(crate) fn mute_of(suggestion: &Suggestion, words: &[TimedWord], voice_over: bool) -> Mute {
     let mut from_ms = suggestion.start_ms;
     if voice_over {
         let said = words

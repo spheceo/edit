@@ -1,6 +1,6 @@
 //! The edit's checks: what the team would send back, found by looking at the project instead of watching it
 //! (edit_tools.ts `auditedGently`; the kinds each file finds are said at its top). `review_edit`, `finish_edit`,
-//! `get_edit_context`, a plan's result and the end-of-turn check (end_check.rs) all read the same one.
+//! `get_edit_context` and a plan's result all read the same one.
 //!
 //! Only what's already on disk is read: transcripts made, pictures and levels measured. What a check still needs is
 //! started in the background and counted in the audit's `…_pending` fields, so an audit never waits for a file.

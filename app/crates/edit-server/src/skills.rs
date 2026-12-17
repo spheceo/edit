@@ -98,6 +98,7 @@ impl Keyed for (String, String) {
 #[derive(Default)]
 struct State {
     skills: Vec<Skill>,
+    sounds: Option<Vec<Item>>,
     addons: Vec<Skill>,
     /// The effects and sounds, by key and name.
     pieces: Vec<(String, String)>,
@@ -117,6 +118,8 @@ struct State {
 #[derive(Default)]
 pub struct Skills {
     state: Mutex<State>,
+    /// Immutable metadata keyed by its library file hash.
+    pub(crate) audio_meta: Mutex<HashMap<String, crate::library_tools::AudioMeta>>,
 }
 
 fn now_ms() -> u64 {
@@ -254,6 +257,16 @@ pub fn taught_anything(app: &App, places: &[String]) -> bool {
     }
     let pieces = app.skills.state.lock().pieces.clone();
     !for_place(&pieces, places).is_empty()
+}
+
+/// Reuse the listing fetched alongside the lessons rather than contacting
+/// the relay on every audit. Never trust a list after a library change.
+pub(crate) fn sounds(app: &App) -> Option<Vec<Item>> {
+    let state = app.skills.state.lock();
+    if now_ms().saturating_sub(state.read_at) >= FRESH_MS {
+        return None;
+    }
+    state.sounds.clone()
 }
 
 /// Every add-on item as last read, whatever its place.
@@ -416,6 +429,7 @@ async fn read(app: Arc<App>, done: tokio::sync::watch::Sender<bool>) {
                     .chain(sounds.iter())
                     .map(|item| (item.key.clone(), item.name.clone()))
                     .collect();
+                state.sounds = Some(sounds);
                 state.skills = next
                     .iter()
                     .filter(|one| !is_addon(&one.name) && !old_removal(one))

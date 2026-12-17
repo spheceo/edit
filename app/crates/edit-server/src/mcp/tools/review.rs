@@ -3,8 +3,7 @@
 //! media, script blocks and clip rows within a budget, narrowed by span, section or clips), the mechanical audit
 //! (`review_edit`, with a sheet of review frames when asked) and `finish_edit`.
 //!
-//! The audit is checks/'s, the same one a plan's result reads. The brief says in words that the channel's lessons,
-//! required intro sounds and open notes aren't in it yet (TODO.md); its instructions are the MCP server's own.
+//! The audit is checks/'s, the same one a plan's result reads.
 //! `finish_edit` puts one-sided speech in both ears (ears.rs) and does the house words (house_pass.rs) first.
 
 use std::collections::{BTreeMap, HashSet};
@@ -74,7 +73,12 @@ pub fn scoped_audit(audit: &Value, span: Option<(i64, i64)>, fps: f64) -> Value 
 // ------------------------------------------------------------------ the brief
 
 /// The full operating brief for an agent working on `project` (edit_tools.ts `buildProjectBrief`).
-pub async fn build(app: &App, project: &str) -> Result<Value, String> {
+pub async fn build(
+    app: &std::sync::Arc<App>,
+    project: &str,
+    include_skills: bool,
+) -> Result<Value, String> {
+    crate::skills::refresh(app).await;
     let current = app.store.get(project).ok_or("no such project")?;
     let found = &current.project;
     let effects_dir = crate::effects::root(&app.store, project);
@@ -97,6 +101,53 @@ pub async fn build(app: &App, project: &str) -> Result<Value, String> {
         .filter(|addon| crate::addons::has(found, addon.name))
         .map(|addon| json!({ "name": addon.name, "title": addon.title, "description": addon.description }))
         .collect();
+    let places = crate::skills::places_of_project(found);
+    let mut memories = vec![];
+    let mut skills = vec![];
+    for skill in crate::skills::memories(app, &places) {
+        let scope = match skill
+            .key
+            .as_deref()
+            .and_then(crate::agent_library::own_place_of)
+        {
+            None => "global",
+            Some(key) if places.first().is_some_and(|first| first == key) => "channel",
+            Some(_) => "group",
+        };
+        let mut row = Map::from_iter([
+            ("name".into(), json!(skill.name)),
+            ("scope".into(), json!(scope)),
+        ]);
+        if let Some(note) = skill.note {
+            row.insert("note".into(), json!(note));
+            if include_skills {
+                row.insert("text".into(), json!(skill.text));
+            }
+            skills.push(row);
+        } else {
+            row.insert("text".into(), json!(skill.text));
+            memories.push(row);
+        }
+    }
+    let notes = async {
+        if !app.relay.cloud_enabled() {
+            return vec![];
+        }
+        crate::edit_notes::list(app, project)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|n| !n.get("status").is_some_and(|s| s == "done"))
+            .filter_map(|n| {
+                Some(json!({
+                    "id":format!("app:{}",n.get("id")?.as_str()?),
+                    "status":n.get("status"),"frame":n.get("now"),"end_frame":n.get("nowEnd"),
+                    "text":n.get("text"),"by":n.pointer("/by/name")
+                }))
+            })
+            .collect::<Vec<_>>()
+    };
+    let (open_notes, sounds) = tokio::join!(notes, crate::library_tools::intro_sounds(app, found));
     Ok(json!({
         "project": {
             "id": found.id,
@@ -109,7 +160,10 @@ pub async fn build(app: &App, project: &str) -> Result<Value, String> {
         "channel": channel,
         "effects_dir": effects_dir.to_string_lossy(),
         "addons": addons,
-        "not_in_this_brief": "the channel's lessons, its required intro sounds and the open notes aren't listed here yet: read_skill reads the lessons, pull_feedback the notes",
+        "memories": memories,
+        "skills": skills,
+        "open_notes": open_notes,
+        "required_intro_sounds": sounds,
         "instructions": INSTRUCTIONS,
         "workflow": [
             "1. Call get_edit_context to inspect base_rev, tracks, media, script blocks, script comments, and current audit issues.",
@@ -168,6 +222,29 @@ pub fn format(brief: &Value) -> String {
     ));
     lines.push(String::new());
     lines.push(words(get(&["instructions"])));
+    for (key, title) in [
+        ("memories", "Channel lessons"),
+        ("skills", "Skills"),
+        ("required_intro_sounds", "Required intro sounds"),
+        ("open_notes", "Open notes"),
+    ] {
+        if let Some(items) = brief
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+        {
+            lines.push(format!("\n## {title}"));
+            for item in items {
+                let mut item = item.clone();
+                if key == "skills" {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("text");
+                    }
+                }
+                lines.push(format!("- {item}"));
+            }
+        }
+    }
     let skills = get(&["skills"]);
     let full: Vec<&Value> = skills
         .as_array()
@@ -211,7 +288,12 @@ pub fn format(brief: &Value) -> String {
 }
 
 pub async fn get_project_brief(call: ToolCall) -> Answer {
-    let brief = build(&call.app, &call.project).await?;
+    let brief = build(
+        &call.app,
+        &call.project,
+        call.args.get("include_skills").is_some_and(|v| v == true),
+    )
+    .await?;
     Ok(text(stable_stringify(&brief)))
 }
 
@@ -296,7 +378,16 @@ fn media_kind(media: &edit_core::Media) -> &'static str {
 }
 
 /// The edit's context (edit_tools.ts `editContext`).
-pub fn edit_context(found: &Live, args: &Value, mut full_audit: Value) -> Value {
+pub fn edit_context(found: &Live, args: &Value, full_audit: Value) -> Value {
+    context_for(found, args, full_audit, None, vec![])
+}
+fn context_for(
+    found: &Live,
+    args: &Value,
+    mut full_audit: Value,
+    app: Option<&App>,
+    sounds: Vec<Value>,
+) -> Value {
     let project = &found.project;
     let fps = project.fps();
     let total = project.duration();
@@ -544,6 +635,51 @@ pub fn edit_context(found: &Live, args: &Value, mut full_audit: Value) -> Value 
         (from.is_some() || to.is_some()).then(|| (from.unwrap_or(0), to.unwrap_or(i64::MAX)));
     let marked = marker_listing(project, marker_span);
     if let Some(fields) = context.as_object_mut() {
+        if !sounds.is_empty() {
+            fields.insert("required_intro_sounds".into(), json!(sounds));
+        }
+        if let Some(app) = app {
+            if args.get("include_transcript").is_some_and(|v| v == true) {
+                let heard = super::hearing::timeline_transcript(app, project);
+                let mut selected = String::new();
+                for line in heard.lines() {
+                    let time = line
+                        .strip_prefix('[')
+                        .and_then(|l| l.split_once("s]"))
+                        .and_then(|(t, _)| t.parse::<f64>().ok());
+                    if time
+                        .is_some_and(|s| !inside(round(s * fps), round(s * fps).saturating_add(1)))
+                    {
+                        continue;
+                    }
+                    if selected.len() + line.len() > BUDGET / 2 {
+                        if selected.is_empty() {
+                            selected.extend(line.chars().take(BUDGET / 8));
+                        }
+                        selected.push_str("\n[cut here: narrow with start/end for the rest]");
+                        break;
+                    }
+                    if !selected.is_empty() {
+                        selected.push('\n');
+                    }
+                    selected.push_str(line);
+                }
+                fields.insert("transcript".into(), json!(selected));
+            }
+            let wanted = crate::take_voice::channel_voice(app, project);
+            let voices = crate::take_voice::cut_in_voices(project, wanted.as_ref());
+            if let Some(rows) = fields.get_mut("cut_ins").and_then(Value::as_array_mut) {
+                for row in rows {
+                    if let Some(v) = voices.iter().find(|v| v.get("cut_in") == row.get("cut_in")) {
+                        if let Some(fields) = row.as_object_mut() {
+                            for key in ["voice", "mismatch"] {
+                                fields.insert(key.into(), v.get(key).cloned().unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !comments.is_empty() {
             fields.insert("script_comments".to_owned(), Value::Array(comments));
         }
@@ -614,9 +750,17 @@ pub async fn get_edit_context(call: ToolCall) -> Answer {
     .await;
     let args = call.args.clone();
     let audit = crate::checks::audited(&call.app, &found).await?;
-    let context =
-        super::common::blocking(move || Ok(stable_stringify(&edit_context(&found, &args, audit))))
-            .await?;
+    let sounds = crate::library_tools::intro_sounds(&call.app, &found.project).await;
+    let context = super::common::blocking(move || {
+        Ok(stable_stringify(&context_for(
+            &found,
+            &args,
+            audit,
+            Some(&call.app),
+            sounds,
+        )))
+    })
+    .await?;
     Ok(text(context))
 }
 

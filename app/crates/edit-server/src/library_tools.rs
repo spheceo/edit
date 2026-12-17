@@ -685,6 +685,9 @@ pub async fn read_meta(
     else {
         return Ok(None);
     };
+    if let Some(meta) = app.skills.audio_meta.lock().get(&entry.sha256).cloned() {
+        return Ok(Some((version, meta)));
+    }
     let scratch = effects::Scratch::new(&app.store.cache_dir(), "library-sound-meta")
         .map_err(|error| error.to_string())?;
     let target = scratch.path().join(META_FILE);
@@ -696,6 +699,13 @@ pub async fn read_meta(
     let meta = serde_json::from_str::<Value>(&read)
         .ok()
         .and_then(parse_meta);
+    if let Some(value) = &meta {
+        let mut known = app.skills.audio_meta.lock();
+        if known.len() >= 5000 {
+            known.clear();
+        }
+        known.insert(entry.sha256, value.clone());
+    }
     Ok(meta.map(|meta| (version, meta)))
 }
 
@@ -2401,6 +2411,52 @@ pub async fn read_skill(call: Call) -> Answer {
                 .join("\n")
         )
     }))
+}
+
+// Resolve lessons without importing or modifying the edit. A failed lookup must
+// never turn a network outage into a missing-sound finding.
+pub async fn intro_sounds(app: &Arc<App>, project: &edit_core::Project) -> Vec<Value> {
+    async fn resolve(app: &Arc<App>, project: &edit_core::Project) -> Result<Vec<Value>, String> {
+        let places = skills::places_of_project(project);
+        let mut wanted = Vec::new();
+        let mut seen = HashSet::new();
+        for lesson in skills::memories(app, &places) {
+            for name in required_in_lesson(&lesson.text) {
+                if seen.insert(name.clone()) {
+                    wanted.push((lesson.name.clone(), name));
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(vec![]);
+        }
+        let listed = match skills::sounds(app) {
+            Some(items) => items,
+            None => library::list(app, "sound", false).await?,
+        };
+        let items = skills::for_place(&listed, &places);
+        let mut out = vec![];
+        for (lesson, name) in wanted {
+            let Some(item) = items.iter().find(|item| item.name == name) else {
+                out.push(json!({"lesson":lesson,"name":name,"error":"not in the library"}));
+                continue;
+            };
+            let Some((version, meta)) = read_meta(app, item, None).await? else {
+                out.push(
+                    json!({"lesson":lesson,"name":name,"error":"a coded sound, not an audio file"}),
+                );
+                continue;
+            };
+            let media = media_with(app, project, &meta.sha256).await;
+            out.push(json!({"lesson":lesson,"name":name,"key":item.key,"version":version.n,"filename":meta.filename,"duration":meta.duration,"volume_db":meta.volume_db,"source_in":meta.source_in,"sha256":meta.sha256,"media_id":media}));
+        }
+        Ok(out)
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(8), resolve(app, project))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -161,6 +161,7 @@ pub const CATALOGUE: &[BuiltIn] = &[
     BuiltIn { name: "interrogation-structure", title: "Interrogation structure checks", description: "Says when the tape's start isn't felt (a riser, a hit, the music cut), the countdown is late, the video ends on a new picture after the last page, the teasers or the room are held too wide, the first hook comes in unmarked, the person questioned isn't introduced by name, or a bridge shows only the room.", lane: "edit", trigger: "change", form: "long", settings: STRUCTURE, tools: &[], styles: &[Interrogation], style_settings: none },
     BuiltIn { name: "courtroom-text", title: "Courtroom text", description: "Words on screen big enough to read on a phone, and subtitles white whoever speaks: says when they aren't, and keeps unlabelled subtitles white.", lane: "edit", trigger: "change", form: "long", settings: COURTROOM_TEXT, tools: &[], styles: &[Courtroom], style_settings: none },
     BuiltIn { name: "case-research", title: "Research the case after import", description: "When the footage is in, the agent researches the case (articles, photos) before editing.", lane: "edit", trigger: "import", form: "long", settings: &[], tools: &[], styles: &[Bodycam, Interrogation, Courtroom], style_settings: none },
+    BuiltIn { name: "end-check", title: "Check when a turn ends", description: "When a turn that changed the edit ends, Edit runs the edit's checks again where it changed, in the background; if something there is still wrong, the agent is started again with what was found, to fix it and say what it changed. Nothing shows when nothing is.", lane: "edit", trigger: "turn-end", form: "any", settings: &[], tools: &[], styles: &[], style_settings: none },
     BuiltIn { name: "muted-words", title: "Extra muted words", description: "More words muted in the sound and starred on screen than the house's own list.", lane: "edit", trigger: "turn-end", form: "any", settings: MUTED, tools: &[], styles: &[], style_settings: none },
     BuiltIn { name: "short-form", title: "Shorts", description: "9:16 Shorts: the whole source cut to a minute, reframed on the subject, with a Short's checks.", lane: "edit", trigger: "made", form: "short", settings: SHORT_FORM, tools: &["reframe"], styles: &[Shorts], style_settings: |style| (style == Shorts).then(|| json!({"forms": "short"})) },
     BuiltIn { name: "court-script", title: "Courtroom script", description: "A script made in this channel is a courtroom case: the Doc's running time and total clip length, and court clip names.", lane: "script", trigger: "made", form: "any", settings: &[], tools: &[], styles: &[Courtroom], style_settings: none },
@@ -182,7 +183,7 @@ pub const RETIRED: [&str; 7] = [
 
 /// Add-ons nothing here does yet (TODO.md), so they aren't offered: a channel's item for one is passed over too, and
 /// works again once it's back in `CATALOGUE`.
-pub const NOT_YET: [&str; 1] = ["end-check"];
+pub const NOT_YET: [&str; 0] = [];
 
 /// The add-on called `name`.
 pub fn built_in(name: &str) -> Option<&'static BuiltIn> {
@@ -566,5 +567,73 @@ mod tests {
             .iter()
             .chain(&NOT_YET)
             .all(|name| built_in(name).is_none()));
+    }
+}
+
+// A literal absent from all production code cannot be read. This is a smoke
+// test for newly advertised controls, not a substitute for behavioural tests.
+#[cfg(test)]
+mod advertised {
+    use std::{collections::HashSet, path::Path, sync::LazyLock};
+    static READ: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        fn scan(dir: &Path, found: &mut HashSet<String>) {
+            for file in std::fs::read_dir(dir).unwrap() {
+                let path = file.unwrap().path();
+                if path.is_dir() {
+                    if !path.ends_with("tests") {
+                        scan(&path, found);
+                    }
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && !path.ends_with("addons.rs")
+                {
+                    let text = std::fs::read_to_string(path).unwrap();
+                    for line in text.lines().filter(|l| !l.trim().starts_with("//")) {
+                        // Typed argument structs deserialize field names directly.
+                        if let Some((field, ty)) = line.trim().split_once(": ") {
+                            if ty.starts_with("Option<")
+                                && field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            {
+                                found.insert(field.to_owned());
+                            }
+                        }
+                        for term in line.split('"').skip(1).step_by(2) {
+                            if term.len() < 80 {
+                                found.insert(term.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = HashSet::new();
+        scan(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        found
+    });
+    #[test]
+    fn every_addon_is_read() {
+        for item in super::CATALOGUE {
+            assert!(READ.contains(item.name), "unread add-on {}", item.name);
+        }
+    }
+    #[test]
+    fn every_advertised_option_is_read() {
+        for tool in crate::mcp::registry::declared() {
+            let Some(props) = tool
+                .pointer("/inputSchema/properties")
+                .and_then(serde_json::Value::as_object)
+            else {
+                continue;
+            };
+            for field in props.keys() {
+                assert!(
+                    READ.contains(field),
+                    "unread option {}.{field}",
+                    tool["name"]
+                );
+            }
+        }
     }
 }

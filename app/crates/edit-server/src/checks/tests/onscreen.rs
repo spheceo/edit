@@ -18,6 +18,7 @@ fn seen(b: [f64; 4], t: &str) -> Seen {
 /// A file with nothing in it, its faces, cuts and censors all read.
 fn read() -> File {
     File {
+        openings: Default::default(),
         text: Texts::new(),
         faces: Some((0..1400).map(|index| (index, Vec::new())).collect()),
         cuts: Some(Vec::new()),
@@ -445,4 +446,67 @@ fn a_box_blur_a_plan_lays_on_a_moving_card_moves_with_it_and_stops_at_its_edges(
     assert_eq!(lay(&edit, 500.0).0, None);
     edit.set("chat", json!({ "keyframes": {} }));
     assert_eq!(lay(&edit, 150.0).0, None);
+}
+
+#[test]
+fn broll_flags_a_scene_boundary_only_in_its_first_half_second() {
+    let mut file = read();
+    let mut edit = Edit::new("courtroom");
+    edit.shot(
+        "shot",
+        (0, 90),
+        30.,
+        json!({"name":"Cut-in 1 · B-roll: shot 1"}),
+    );
+    file.openings.insert("30".into(), Some(0.25));
+    file.openings.insert("30.7".into(), Some(0.51));
+    let found = edit.seen(&file, "broll_opening_glimpse");
+    assert_eq!(of(&found, "seconds"), [json!(0.25)]);
+    edit.set("shot", json!({"source_in":30.7}));
+    assert!(edit.seen(&file, "broll_opening_glimpse").is_empty());
+}
+
+#[test]
+fn a_file_viewer_over_a_face_can_move_clear() {
+    let mut file = read();
+    file.faces
+        .as_mut()
+        .unwrap()
+        .insert(2, vec![[0.45, 0.45, 0.55, 0.55]]);
+    let mut edit = Edit::new("interrogation");
+    edit.shot("base", (0, 60), 0., json!({}))
+        .media("art", "image", "photo.png", 0., json!({}))
+        .clip(
+            "video",
+            "viewer",
+            "v2",
+            (0, 60),
+            json!({"name":"File Viewer","media":"art","transform":{"x":0.0,"y":0.0,"scale":0.25}}),
+        );
+    assert_eq!(of(&edit.seen(&file, "picture_on_face"), "clip"), ["viewer"]);
+    edit.set(
+        "viewer",
+        json!({"transform":{"x":500.0,"y":0.0,"scale":0.25}}),
+    );
+    assert!(edit.seen(&file, "picture_on_face").is_empty());
+}
+
+#[test]
+fn a_caption_checks_the_face_at_its_midpoint_only() {
+    let mut file = read();
+    let mut edit = Edit::new("interrogation");
+    edit.shot("base", (0, 120), 0., json!({})).clip(
+        "text",
+        "caption",
+        "v2",
+        (0, 60),
+        json!({"name":"Caption · Jane","text":"Jane Doe"}),
+    );
+    file.faces
+        .as_mut()
+        .unwrap()
+        .insert(2, vec![[0.49, 0.49, 0.51, 0.51]]);
+    assert_eq!(of(&edit.seen(&file, "text_on_face"), "clip"), ["caption"]);
+    edit.set("caption", json!({"start":60}));
+    assert!(edit.seen(&file, "text_on_face").is_empty());
 }

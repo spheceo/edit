@@ -87,6 +87,7 @@ fn a_shot_whose_main_faces_are_all_at_the_edge_is_off_its_subject() {
         [(
             "m1".to_owned(),
             File {
+                openings: Default::default(),
                 text: Default::default(),
                 faces: Some([(50, boxes)].into()),
                 cuts: None,

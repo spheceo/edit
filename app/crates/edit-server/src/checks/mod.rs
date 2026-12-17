@@ -11,6 +11,7 @@
 
 pub mod blurs;
 pub mod content;
+mod faces;
 pub mod framing;
 pub mod levels;
 pub mod onscreen;
@@ -125,6 +126,7 @@ pub fn of_files(view: &View, files: &onscreen::Files) -> Vec<Value> {
         issues.extend(shorts::issues(view, files));
     }
     issues.extend(blurs::issues(view, files));
+    issues.extend(faces::issues(view, files));
     issues
 }
 
@@ -139,6 +141,20 @@ fn run(app: &Arc<App>, project: &Project, heard: &Heard, live: Option<&Live>) ->
         pictures: borders,
         ..Found::default()
     };
+    if let Some(wanted) = crate::take_voice::channel_voice(app, project) {
+        for row in crate::take_voice::cut_in_voices(project, Some(&wanted)) {
+            if row.get("mismatch").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            if let Some(clip) = row
+                .get("clip")
+                .and_then(Value::as_str)
+                .and_then(|id| project.clip(id))
+            {
+                found.issues.push(json!({"kind":"voice_mismatch","cut_in":row.get("cut_in").unwrap_or(&Value::Null),"clip":clip.id,"start":clip.start,"end":clip.end(),"voice":row.get("voice"),"channel_voice":wanted.1,"fix":format!("revoice_cut_in cut_in={} in {}, then mute_house_words",row.get("cut_in").unwrap_or(&Value::Null),wanted.1)}));
+            }
+        }
+    }
     let (files, reading) = onscreen::files(&view);
     found.pictures.extend(reading);
     found.issues.extend(of_files(&view, &files));
@@ -442,12 +458,55 @@ pub fn is_pending(audit: &Value) -> bool {
 
 /// The audit of `project` as it is, an unsaved copy or not.
 pub async fn of_copy(app: &Arc<App>, project: Project) -> Result<Value, String> {
-    let app = Arc::clone(app);
-    crate::mcp::tools::common::blocking(move || {
-        let words = heard(&app, &project);
-        Ok(run(&app, &project, &words, None))
+    let own = Arc::clone(app);
+    let (project, mut audit) = crate::mcp::tools::common::blocking(move || {
+        let words = heard(&own, &project);
+        let audit = run(&own, &project, &words, None);
+        Ok((project, audit))
     })
-    .await
+    .await?;
+    intro_findings(app, &project, &mut audit).await;
+    Ok(audit)
+}
+
+async fn intro_findings(app: &Arc<App>, project: &Project, audit: &mut Value) {
+    let intros: Vec<_> = edit_core::sections(project)
+        .parts
+        .into_iter()
+        .filter(|part| part.kind == SectionKind::Intro)
+        .map(|part| (part.start, part.end))
+        .collect();
+    if let (Some(start), Some(end)) = (
+        intros.iter().map(|i| i.0).min(),
+        intros.iter().map(|i| i.1).max(),
+    ) {
+        let required = crate::library_tools::intro_sounds(app, project).await;
+        if let Some(issues) = audit.get_mut("issues").and_then(Value::as_array_mut) {
+            for sound in required {
+                let present = project.clips.iter().any(|clip| {
+                    let edit_core::ClipContent::Audio { media, .. } = &clip.content else {
+                        return false;
+                    };
+                    !project.track(&clip.track).is_some_and(|t| t.muted)
+                        && intros
+                            .iter()
+                            .any(|(a, b)| clip.start < *b && clip.end() > *a)
+                        && (sound.get("media_id").and_then(Value::as_str) == Some(media.as_str())
+                            || project
+                                .media(media)
+                                .and_then(|m| m.cloud.as_ref())
+                                .and_then(|cloud| cloud.source.strip_prefix("sha256:"))
+                                .is_some_and(|hash| {
+                                    sound.get("sha256").and_then(Value::as_str) == Some(hash)
+                                }))
+                });
+                if !present {
+                    issues.push(json!({"kind":"intro_required_sound_missing","lesson":sound.get("lesson"),"sound":sound.get("name").and_then(Value::as_str).unwrap_or_default(),"start":start,"end":end,"fix":format!("Place {} in the intro using its library source_in and volume_db. If unavailable, check the lesson.",sound.get("name").and_then(Value::as_str).unwrap_or_default())}));
+                }
+            }
+            sort(issues);
+        }
+    }
 }
 
 /// The audit of a live revision, kept a while.
@@ -469,6 +528,8 @@ pub async fn audited(app: &Arc<App>, live: &Live) -> Result<Value, String> {
         Ok(run(&own, &now.project, &own_words, Some(&now)))
     })
     .await?;
+    let mut audit = audit;
+    intro_findings(app, &live.project, &mut audit).await;
     let long = if is_pending(&audit) {
         KEPT_PENDING
     } else {

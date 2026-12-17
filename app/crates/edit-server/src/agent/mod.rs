@@ -255,6 +255,7 @@ struct State {
 
 /// The agents of a home (App's `agent`).
 pub struct Agents {
+    pub(crate) checks: Arc<crate::end_check::Checks>,
     home: PathBuf,
     dir: PathBuf,
     state: Mutex<State>,
@@ -334,6 +335,7 @@ impl Agents {
             home: home.to_path_buf(),
             dir,
             state: Mutex::new(state),
+            checks: Default::default(),
             sending: Mutex::default(),
             timing: RwLock::new(Timing::default()),
             claude: RwLock::new(None),
@@ -1517,6 +1519,10 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
     if key == project_of(key) && turn.generation.is_none() && !turn.replay {
         app.mcp.review_guard.start(key, &turn.text);
     }
+    // Queued review notes may be carried only in the invisible context.
+    if turn.context.contains(crate::feedback::UNTRUSTED_OPEN) {
+        app.mcp.review_guard.restrict(project_of(key));
+    }
     crate::turn_end::started(app, project_of(key));
     emit(
         app,
@@ -2582,6 +2588,7 @@ pub async fn steer(app: &Arc<App>, key: &str, id: &str) -> Result<(), String> {
 
 /// Stop pressed: the turn ends, and messages queued behind it go too (`clear_queue`); the number dropped.
 pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: bool) -> usize {
+    app.agent.checks.cancel(project_of(key));
     if cancel_renders {
         let cancelled = app.effects.renders.cancel(project_of(key), None);
         if cancelled > 0 {
@@ -3067,6 +3074,7 @@ pub fn attach(app: &Arc<App>) {
         plan_later(app, &key, until, wait);
     }
     app.agent.support.attach(app);
+    crate::end_check::attach(app);
     freshen_models(app);
     first_prompt::start(app);
     sessions::start(app);
@@ -3249,4 +3257,26 @@ pub fn pending_chats(app: &App) -> Vec<String> {
         .iter()
         .map(|(key, _)| key.clone())
         .collect()
+}
+
+/// Only a completed turn the person started is eligible for an automatic
+/// follow-up. The generation also protects against a new turn during the audit.
+pub(crate) fn check_generation(app: &App, id: &str) -> Option<u64> {
+    let state = app.agent.state.lock();
+    let chat = state.chats.get(id)?;
+    if state.quitting
+        || state.queued.contains(id)
+        || chat.running
+        || chat.halted
+        || !chat.queue.is_empty()
+        || chat
+            .entries
+            .last()
+            .is_some_and(|e| e.kind == "error" && e.status.as_deref() != Some("done"))
+    {
+        return None;
+    }
+    let user = chat.entries.iter().rev().find(|e| e.kind == "user")?;
+    (user.by.as_deref() != Some("edit") && !user.text.starts_with(EDIT_EVENT))
+        .then_some(chat.generation)
 }

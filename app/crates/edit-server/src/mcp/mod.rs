@@ -376,6 +376,7 @@ fn prompts() -> Value {
         "name": "edit_project",
         "description": "Load the full project brief: channel edit style, active add-ons, effects_dir path, and operating instructions.",
         "arguments": [
+            {"name":"include_skills","description":"Include full channel skill text","required":false},
             {
                 "name": "project_id",
                 "description": "Target project ID (defaults to the project open in the UI or the scoped ?project=).",
@@ -446,7 +447,14 @@ pub async fn dispatch(
             let brief = async {
                 let named = target_project(scope.as_deref(), asked, "get_project_brief")?;
                 let project = app.store.resolve(named.as_deref())?;
-                let brief = tools::brief::build(app, &project).await?;
+                let brief = tools::brief::build(
+                    app,
+                    &project,
+                    arguments
+                        .get("include_skills")
+                        .is_some_and(|v| v == true || v == "true"),
+                )
+                .await?;
                 Ok::<_, String>(brief)
             }
             .await;

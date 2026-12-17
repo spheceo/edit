@@ -65,6 +65,7 @@ pub struct File {
     pub text: Texts,
     pub faces: Option<Faces>,
     pub cuts: Option<Vec<f64>>,
+    pub openings: BTreeMap<String, Option<f64>>,
     pub censors: Option<Boxes>,
 }
 
@@ -116,11 +117,22 @@ struct Censors {
     seconds: Boxes,
 }
 
+fn opening_key(start: f64) -> String {
+    ((start * 1000.).round() / 1000.).to_string()
+}
+
 /// Every file of the timeline as it's been read so far, and the names of those still being read: what's missing (the
 /// seconds it plays, its cuts when B-roll uses it) starts reading in the background.
 pub fn files(view: &View) -> (Files, Vec<String>) {
     let mut wanted: BTreeMap<&str, (&Media, BTreeSet<i64>, bool)> = BTreeMap::new();
+    let mut openings: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (clip, media) in footage(view) {
+        if is_broll(clip) {
+            openings
+                .entry(&media.id)
+                .or_default()
+                .insert(opening_key(played(view, clip).0));
+        }
         let entry = wanted
             .entry(&media.id)
             .or_insert_with(|| (media, BTreeSet::new(), false));
@@ -134,8 +146,48 @@ pub fn files(view: &View) -> (Files, Vec<String>) {
             text: edit_engine::screen_text::cached(source).unwrap_or_default(),
             faces: edit_engine::faces::cached(source),
             cuts: kept(source, CUTS_FILE),
+            openings: if broll {
+                kept(source, "opening-cuts-v1.json").unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            },
             censors: kept::<Censors>(source, CENSOR_FILE).map(|found| found.seconds),
         };
+        // Two samples a second cannot detect a flash lasting one frame.
+        // Share the full-rate, half-second scan with cover_cut_in and only
+        // inspect local footage or a preview already on disk.
+        if let (Some(starts), Ok(runtime), Some(dir)) = (
+            openings.get(id),
+            tokio::runtime::Handle::try_current(),
+            edit_engine::util::media_cache(source),
+        ) {
+            let missing: Vec<_> = starts
+                .iter()
+                .filter(|s| !file.openings.contains_key(*s))
+                .filter_map(|s| s.parse::<f64>().ok())
+                .collect();
+            if !missing.is_empty() && (source.is_file() || dir.join("preview-light.mp4").is_file())
+            {
+                let own = media.clone();
+                if super::reading::start(
+                    format!("openings/{}", media.path),
+                    &media.name,
+                    move || {
+                        runtime.block_on(async {
+                            for start in missing {
+                                crate::mcp::tools::cutin::scan(&own, start).await;
+                            }
+                        });
+                        if !dir.join("opening-cuts-v1.json").is_file() {
+                            return Err("could not read opening frames".into());
+                        }
+                        Ok(())
+                    },
+                ) {
+                    pending.push(media.name.clone());
+                }
+            }
+        }
         let text: BTreeSet<i64> = seconds
             .iter()
             .copied()
@@ -561,6 +613,15 @@ pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
                 "source_in": span.0.max(text.from), "source_out": span.1.min(text.to), "text": text.text,
                 "fix": "choose another stretch of this source (or another shot): this one is inside the uploader's own intro, captions or typed lines, which read as the source video rather than evidence",
             }));
+        }
+        if let Some(cut) = file
+            .openings
+            .get(&opening_key(span.0))
+            .copied()
+            .flatten()
+            .filter(|cut| *cut > 0. && *cut <= 0.500001 && span.0 + cut < span.1)
+        {
+            issues.push(json!({"kind":"broll_opening_glimpse","clip":clip.id,"start":clip.start,"source_in":span.0,"seconds":super::view::two(cut),"fix":"start this shot after the opening scene cut"}));
         }
         let cut = lone(file.cuts.as_deref().unwrap_or_default())
             .into_iter()

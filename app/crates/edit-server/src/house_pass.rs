@@ -267,9 +267,50 @@ pub async fn pass(app: &Arc<App>, id: &str) -> Result<Option<Passed>, String> {
     Ok((!passed.nothing()).then_some(passed))
 }
 
+/// An effect's source is controlled by the agent. Report visible house words
+/// without rewriting its JavaScript or touching non-visible implementation text.
+pub fn effect_line(project: &Project, code: &str) -> String {
+    let mut found = std::collections::BTreeSet::new();
+    let extra = starred_words(project);
+    for piece in crate::checks::content::shown_words(code) {
+        if crate::subtitles::is_video_title(&project.name, &piece) {
+            continue;
+        }
+        let words: Vec<_> = piece
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, w)| crate::subtitles::TimedWord {
+                text: w.into(),
+                start_ms: i as f64 * 100.,
+                end_ms: i as f64 * 100. + 50.,
+                speaker: None,
+            })
+            .collect();
+        for hit in suggestions(&words, false, f64::MIN, f64::MAX, &extra) {
+            found.insert(hit.term);
+        }
+    }
+    if found.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Star these visible house words in the effect: {}",
+            found.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effect_house_words_are_reported_and_titles_spared() {
+        let mut project = edit();
+        assert!(!effect_line(&project, "<div>Drug deal gone wrong</div>").is_empty());
+        project.name = "Drug deal gone wrong".into();
+        assert!(effect_line(&project, "<div>Drug deal gone wrong</div>").is_empty());
+    }
 
     /// Footage saying "fucking", a narration take saying "kill", a caption saying "Drug" (house_words_pass.test.ts).
     fn edit() -> Project {

@@ -5,22 +5,17 @@
 //! The agent says when a turn starts and ends (agent/mod.rs). A turn that ends while another of the project's chats
 //! is still going leaves the house words to that one's end.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
-
-use parking_lot::Mutex;
+use std::sync::Arc;
 
 use crate::{diag, App};
 
-/// Each project's revision when the earliest turn not yet gone over began.
-static BEGAN: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Mutex::default);
 /// One project's pass at a time: each reads sound off the disk.
 static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A turn on `project` started.
 pub fn started(app: &App, project: &str) {
     if let Some(live) = app.store.get(project) {
-        BEGAN.lock().entry(project.to_owned()).or_insert(live.rev);
+        app.agent.checks.started(project, live);
     }
 }
 
@@ -48,8 +43,10 @@ async fn run(app: &Arc<App>, project: &str) -> Result<(), String> {
     {
         return Ok(());
     }
-    let from = BEGAN.lock().remove(project);
-    let changed = |live: &crate::store::Live| from.is_some_and(|rev| rev != live.rev);
+    let Some(from) = app.agent.checks.take(project) else {
+        return Ok(());
+    };
+    let changed = |live: &crate::store::Live| from.rev != live.rev;
     if !app.store.get(project).as_ref().is_some_and(changed) {
         return Ok(());
     }
@@ -58,5 +55,7 @@ async fn run(app: &Arc<App>, project: &str) -> Result<(), String> {
         diag::info("house words", &format!("{project}: {said}"));
         crate::agent::note(app, project, &said);
     }
+    crate::effects::render::render_soon(app, project);
+    crate::end_check::launch(app, project, from);
     Ok(())
 }

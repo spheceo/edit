@@ -417,6 +417,39 @@ pub fn format_brief(brief: &J) -> String {
             running.get("since").text()
         ));
     }
+    let lessons = brief.get("memories").arr();
+    if !lessons.is_empty() {
+        lines.extend([String::new(), "## Channel lessons".into()]);
+        for item in lessons {
+            lines.push(format!(
+                "- {} ({}) — {}",
+                item.get("name").text(),
+                item.get("scope").text(),
+                item.get("text").text()
+            ));
+        }
+    }
+    let sounds = brief.get("required_intro_sounds").arr();
+    if !sounds.is_empty() {
+        lines.extend([String::new(), "## Required intro sounds".into()]);
+        for item in sounds {
+            let details = if let Some(error) = item.get("error").str() {
+                error.to_string()
+            } else {
+                format!(
+                    "{} · {} s · {} dB",
+                    item.get("media_id").str().unwrap_or("use_from_library"),
+                    item.get("source_in").cell(),
+                    item.get("volume_db").cell()
+                )
+            };
+            lines.push(format!(
+                "- {} ({}) — {details}",
+                item.get("name").text(),
+                item.get("lesson").text()
+            ));
+        }
+    }
     let notes = brief.get("open_notes").arr();
     if !notes.is_empty() {
         lines.push(String::new());
@@ -839,6 +872,14 @@ pub fn picture_files(content: &[J], to: Option<&str>, home: &Path) -> Res<Vec<J>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brief_includes_automatic_lessons_and_their_sound_defaults() {
+        let brief=J::parse(r#"{"memories":[{"name":"intro","scope":"group","text":"Use a riser."}],"required_intro_sounds":[{"name":"riser","lesson":"intro","source_in":1.5,"volume_db":-12}]}"#).unwrap();
+        let words = format_brief(&brief);
+        assert!(words.contains("Use a riser."));
+        assert!(words.contains("1.5 s · -12 dB"));
+    }
 
     #[test]
     fn knows_its_tools_without_a_server() {

@@ -10,8 +10,7 @@
 //! - `smooth_slow_motion` renders a slowed clip's stretch with new frames between the real ones (S3a's
 //!   `crate::slowed`: VideoToolbox, RIFE, FFmpeg) and swaps it in at 1×, in the background unless asked to wait.
 //!
-//! Not here yet: the Bun server's check for a cut in the footage inside the slowed stretch (seats.ts's scene cuts,
-//! S7's), so a clip played across one is smoothed rather than refused; `wait {for: ["smooth"]}` waits on it (work.rs).
+//! Confirm candidate cuts at frame precision before interpolating a slowed clip.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1096,6 +1095,73 @@ fn display(value: f64) -> String {
     crate::transcribe::js_json_number(value)
 }
 
+// Refine a two-frame-per-second candidate with FFmpeg. On failure we still
+// have the coarse estimate. A successful scan with no strong cut clears it.
+pub(super) async fn exact_cut(source: &str, rough: f64) -> Option<f64> {
+    let from = (rough - 0.6).max(0.);
+    let path = Path::new(source);
+    let mut argv = vec![
+        edit_engine::util::ffmpeg().to_string_lossy().into_owned(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "info".into(),
+    ];
+    if edit_engine::util::is_url(path) {
+        argv.extend([
+            "-protocol_whitelist".into(),
+            edit_engine::util::protocols(path).into(),
+        ]);
+        argv.extend(
+            edit_engine::util::url_args(path)
+                .iter()
+                .map(|s| (*s).to_owned()),
+        );
+    }
+    argv.extend(
+        [
+            "-ss",
+            &fixed(from, 3),
+            "-t",
+            "1.2",
+            "-i",
+            source,
+            "-an",
+            "-vf",
+            "scale=160:-2,select='gte(scene,0.25)',metadata=print",
+            "-f",
+            "null",
+            "-",
+        ]
+        .map(str::to_owned),
+    );
+    let Ok(output) = crate::process::run_async(argv, Duration::from_secs(30)).await else {
+        return Some(rough);
+    };
+    let mut best = 0.;
+    let mut found = None;
+    let mut at = None;
+    for line in output.stderr_text().lines() {
+        let read = |key: &str| {
+            line.split_once(key)?
+                .1
+                .split_whitespace()
+                .next()?
+                .parse::<f64>()
+                .ok()
+        };
+        if let Some(t) = read("pts_time:") {
+            at = Some(t);
+        }
+        if let (Some(t), Some(score)) = (at, read("lavfi.scene_score=")) {
+            if score > best {
+                best = score;
+                found = Some(from + t);
+            }
+        }
+    }
+    found.or_else(|| (!output.status.success()).then_some(rough))
+}
+
 /// Smooths one slowed clip and swaps the render in at 1× (broll.ts `smoothSlowMotion`).
 async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<Value, Unsmoothed> {
     let live = app
@@ -1144,6 +1210,25 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
     // Interpolation loses a few frames at the ends: a little more than the clip plays, so it covers it at 1×.
     #[allow(clippy::cast_precision_loss)]
     let length = (clip.duration as f64 / fps + 0.25) * speed;
+    let played = source_in + length - 0.25 * speed;
+    let cuts = crate::seats::cuts_of(app, &source.path)
+        .await
+        .unwrap_or_default();
+    let mut stop = length;
+    for rough in crate::seats::lone(&cuts)
+        .into_iter()
+        .filter(|t| *t > source_in - 0.6 && *t < source_in + length + 0.6)
+    {
+        if let Some(cut) = exact_cut(&source.path, rough).await {
+            if cut > source_in + 0.02 && cut < played - 0.02 {
+                return Err(format!("{clip_id} plays across a cut in its footage {:.2} s in: split it at the cut before smoothing",cut-source_in).into());
+            }
+            if cut >= played - 0.02 && cut < source_in + length {
+                stop = stop.min((cut - source_in - 0.04).max(0.1));
+            }
+        }
+    }
+    let length = stop;
     let dir = app.store.uploads_dir(project_id).join("smooth");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let stem = Path::new(&source.name).file_stem().map_or_else(
@@ -1375,7 +1460,11 @@ async fn swap_in_smooth(
 
 /// Smooths slowed clips without waiting: each swaps in when its render is done. A clip already being smoothed is
 /// left to it. The clips started.
-fn smooth_in_background(app: &Arc<App>, project_id: &str, clips: &[String]) -> Vec<String> {
+pub(crate) fn smooth_in_background(
+    app: &Arc<App>,
+    project_id: &str,
+    clips: &[String],
+) -> Vec<String> {
     let slot = format!("{}|{project_id}", app.store.home().display());
     let mut started = Vec::new();
     for clip in clips {

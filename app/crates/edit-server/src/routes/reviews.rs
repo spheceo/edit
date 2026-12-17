@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -30,7 +29,7 @@ use serde_json::{json, Map, Value};
 use tokio::task::JoinHandle;
 
 use crate::http::body::Body;
-use crate::http::error::{bad, bad_query, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_query, not_found, ApiResult};
 use crate::http::host::query_param;
 use crate::reviews::{self, Published};
 use crate::App;
@@ -108,46 +107,25 @@ async fn share(
         Some(Value::Null) => Some(None),
         _ => None,
     };
-    if let Some(asked) = value("languages") {
-        let codes: Vec<&str> = asked
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let listed = asked.as_array().map_or(0, Vec::len);
-        let mut unique = codes.clone();
-        unique.dedup();
-        if codes.is_empty()
-            || codes.len() != listed
-            || unique.len() != codes.len()
-            || codes
-                .iter()
-                .any(|code| *code != reviews::ORIGINAL && !crate::in_language::known(code))
-        {
-            return Err(bad(
-                "languages: a list of the languages to share in, each once (en, es, de…)",
-            ));
+    let languages = match value("languages") {
+        None => Vec::new(),
+        Some(asked) => reviews::languages_of(&asked).ok_or_else(|| {
+            bad("languages: a list of the languages to share in, each once (en, es, de…)")
+        })?,
+    };
+    let into = match value("into") {
+        Some(Value::String(into)) if !into.trim().is_empty() => {
+            Some(reviews::review_target(&app, &into).await.map_err(bad)?)
         }
-        if codes.iter().any(|code| *code != reviews::ORIGINAL) {
-            return Err(ApiError::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "sharing in other languages is done by the Bun server until Slice 6",
-            ));
-        }
-    }
-    if let Some(Value::String(into)) =
-        value("into").filter(|into| into.as_str().is_some_and(|text| !text.trim().is_empty()))
-    {
-        let source = reviews::review_target(&app, &into).await.map_err(bad)?;
-        if source != id {
-            return Err(ApiError::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "sharing into another project's review is done by the Bun server until Slice 6",
-            ));
-        }
-    }
-    let started = reviews::export_and_share(&app, &id, options, replace, watermark)
+        _ => None,
+    };
+    let asked = reviews::Asked {
+        replace,
+        watermark,
+        languages,
+        into,
+    };
+    let started = reviews::export_and_share(&app, &id, options, asked)
         .await
         .map_err(bad)?;
     first(started, Duration::from_millis(300)).await

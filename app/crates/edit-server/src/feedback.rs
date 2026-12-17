@@ -17,7 +17,7 @@
 //! left unanswered stay open for the next pull, said in a line in the chat. A summary already written is changed from
 //! outside Edit only with `replace`; what it said is kept (`earlier`).
 //!
-//! Sharing in other languages is not yet supported.
+//! Translated shares start with a fresh export in each requested language.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1333,7 +1333,7 @@ fn numbered(notes: &[Value]) -> HashMap<String, usize> {
 }
 
 /// One line per team note: its [app:id], its moment now, the clip there and the box.
-fn app_lines(project: &Project, notes: &[Value]) -> String {
+fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize>) -> String {
     let fps = project.fps();
     let (width, height) = (
         f64::from(project.settings.width),
@@ -1437,9 +1437,12 @@ fn app_lines(project: &Project, notes: &[Value]) -> String {
                 .get("by")
                 .and_then(|by| str_of(by, "name"))
                 .unwrap_or("the team");
+            let id = str_of(note, "id").unwrap_or_default();
+            let label = numbers
+                .get(id)
+                .map_or_else(String::new, |n| format!("#{n} "));
             format!(
-                "- [{PREFIX}{}] at {span} ({timeline}; {}): {who}: {}",
-                str_of(note, "id").unwrap_or_default(),
+                "- {label}[{PREFIX}{id}] at {span} ({timeline}; {}): {who}: {}",
                 said.join("; "),
                 Value::String(one_line(str_of(note, "text").unwrap_or_default()))
             )
@@ -1448,13 +1451,46 @@ fn app_lines(project: &Project, notes: &[Value]) -> String {
         .join("\n")
 }
 
+/// Only team comments go into ordinary chat. Guest review claims stay in pull_feedback under the review guard.
+/// sendNotes atomically takes queued comments, so another turn or pull cannot take them again.
+pub async fn queued_context(app: &Arc<App>, project: &Project) -> String {
+    if !app.cloud.enabled() {
+        return String::new();
+    }
+    let id = &project.id;
+    let taken = match app_take(app, id, false, "edit").await {
+        Ok(notes) if notes.is_empty() => return String::new(),
+        Ok(notes) => notes,
+        Err(error) => {
+            diag::warn(
+                "notes",
+                &format!("{id}: taking queued notes for the message: {error}"),
+            );
+            return String::new();
+        }
+    };
+    let ids = taken
+        .iter()
+        .filter_map(|note| str_of(note, "id"))
+        .map(str::to_owned)
+        .collect();
+    tokio::spawn(requeue_after_turn(Arc::clone(app), id.clone(), ids));
+    let all = app_notes(app, id).await.ok();
+    let numbers = numbered(all.as_deref().unwrap_or(&taken));
+    format!(
+        "The team's comments, pinned on the picture at these moments ({}): they're asks. Look at each one's moment, do it, then settle it: feedback_done {{note: \"<its id, app: and all>\", summary}}; a question gets feedback_answer {{note, answer}}; one that can't be done, feedback_unfixed {{note, reason}}. Speak of them by number (#3), as the team does. A settled one comes back with feedback_reopen when they ask for it.\n{}",
+        taken.len(),
+        app_lines(project, &taken, &numbers)
+    )
+}
+
 /// The agent's message for the team's own notes.
 pub fn app_message(project: &Project, notes: &[Value]) -> String {
     format!(
         "The team's own notes, left in Edit at these moments: {} note{}. {FIX}\n{}",
         notes.len(),
         if notes.len() == 1 { "" } else { "s" },
-        app_lines(project, notes)
+        app_lines(project, notes, &HashMap::new())
     )
 }
 
@@ -2458,25 +2494,19 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
         .and_then(|version| version.get("n").and_then(Value::as_i64))
         .unwrap_or(0);
     let (_, replace) = reviews::next_share(app, &project);
-    if let Some(asked) = call.args.get("languages").and_then(Value::as_array) {
-        let mut codes: Vec<&str> = Vec::new();
-        for code in asked.iter().filter_map(Value::as_str) {
-            if !codes.contains(&code) {
-                codes.push(code);
-            }
-        }
-        if codes.is_empty()
-            || codes
-                .iter()
-                .any(|code| *code != reviews::ORIGINAL && !crate::in_language::known(code))
-        {
-            return Ok(text(
-                "languages: the languages to share in, the version's own first (en, es, de…)",
-            ));
-        }
-        if codes.iter().any(|code| *code != reviews::ORIGINAL) {
-            return Err("sharing a review in other languages isn't on this Edit server yet: share the edit's own (leave languages out), and say so to the person".into());
-        }
+    let languages = match call.args.get("languages").filter(|asked| asked.is_array()) {
+        None => Vec::new(),
+        Some(asked) => match reviews::languages_of(asked) {
+            Some(codes) => codes,
+            None => return Ok(text(
+                "languages: the languages to share in, each once, the version's own first (en, es, de…)",
+            )),
+        },
+    };
+    if path.is_some() && languages.iter().any(|code| code != reviews::ORIGINAL) {
+        return Err(
+            "languages goes with a fresh share, not an export already made: leave path out".into(),
+        );
     }
     let started = match path {
         None => {
@@ -2484,8 +2514,11 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
                 app,
                 &project,
                 reviews::next_share_options(app, &project),
-                replace,
-                None,
+                reviews::Asked {
+                    replace,
+                    languages,
+                    ..reviews::Asked::default()
+                },
             )
             .await?
         }
@@ -2510,6 +2543,18 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_notes_keep_the_numbers_of_the_full_list() {
+        let project = Project::new("p1-1".into(), "One".into(), edit_core::Settings::default());
+        let notes = [
+            json!({"id":"new","at":2,"frame":30,"text":"Tighten this"}),
+            json!({"id":"old","at":1,"frame":90,"status":"done"}),
+        ];
+        let line = app_lines(&project, &notes[..1], &numbered(&notes));
+        assert!(line.starts_with("- #2 [app:new] at "));
+        assert!(!line.contains("app:old"));
+    }
 
     #[test]
     fn words_are_the_bun_servers() {

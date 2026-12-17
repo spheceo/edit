@@ -663,9 +663,6 @@ async fn run(asked: Asked) -> Result<(), String> {
         "logs" => {
             let mac = sent_from(&signed, rest.first()).await?;
             let given = options(rest.get(1..).unwrap_or_default());
-            if given.contains_key("job") {
-                return Err("job= reads this computer's own timings: for another, use since= and grep= (or live-logs)".to_owned());
-            }
             let since_text = given
                 .get("since")
                 .cloned()
@@ -674,6 +671,22 @@ async fn run(asked: Asked) -> Result<(), String> {
                 .ok_or_else(|| format!("since={since_text} isn't a time: 30m, 2h, 1d"))?;
             let from = now_ms().saturating_sub(since);
             let dir = out.join("logs").join(&mac);
+            let job = if let Some(name) = given.get("job") {
+                let paths = crate::log_ship::pull_from(
+                    &signed.cloud,
+                    crate::log_ship::LOGS,
+                    &mac,
+                    from,
+                    &dir,
+                    ".timings.gz",
+                )
+                .await?;
+                let spans = crate::log_read::sent_spans(&paths)?;
+                Some(crate::log_read::find_job(&spans, name, Some(&mac))?)
+            } else {
+                None
+            };
+            let from = job.as_ref().map_or(from, |j| j.1.from);
             let files = crate::log_ship::pull_from(
                 &signed.cloud,
                 crate::log_ship::LOGS,
@@ -683,40 +696,20 @@ async fn run(asked: Asked) -> Result<(), String> {
                 ".log.gz",
             )
             .await?;
-            let chunks: Vec<crate::log_read::Chunk> = files
-                .iter()
-                .filter_map(|file| crate::log_ship::read_sent(file).ok())
-                .map(|(_, tz, lines)| crate::log_read::Chunk {
-                    tz: tz.unwrap_or(0),
-                    lines,
-                })
-                .collect();
-            let grep = match given.get("grep") {
-                None => None,
-                Some(pattern) => Some(
-                    regex::RegexBuilder::new(pattern)
-                        .case_insensitive(true)
-                        .build()
-                        .map_err(|_| format!("grep={pattern} isn't a pattern"))?,
-                ),
+            let query = crate::log_read::LogQuery {
+                from,
+                level: given.get("level").map(|level| level.to_lowercase()),
+                area: given.get("area").cloned(),
+                grep: given.get("grep").cloned(),
+                job: given.get("job").cloned(),
+                limit: given
+                    .get("lines")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(500)
+                    .max(1),
             };
-            let limit = given
-                .get("lines")
-                .and_then(|lines| lines.parse::<usize>().ok())
-                .unwrap_or(500)
-                .max(1);
-            let (matched, lines) = crate::log_read::pick(
-                &chunks,
-                &crate::log_read::Pick {
-                    from,
-                    to: None,
-                    level: given.get("level").map(|level| level.to_lowercase()),
-                    area: given.get("area").cloned(),
-                    grep,
-                    limit,
-                    test: None,
-                },
-            );
+            let crate::log_read::Picked { matched, lines, .. } =
+                crate::log_read::sent_logs(&files, &query, job)?;
             let kept = out.join(format!("{mac}-log-{}.log", now_ms()));
             let _ = std::fs::write(&kept, format!("{}\n", lines.join("\n")));
             println!("{}", lines.join("\n"));

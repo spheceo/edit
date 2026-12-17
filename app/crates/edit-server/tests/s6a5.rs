@@ -1007,7 +1007,7 @@ async fn the_reviews_notes_are_fixed_left_answered_reopened_and_shared_again() {
         "No notes on this project's review have been fixed yet."
     );
 
-    // Shared in another language: not on this server; shared without an export: refused.
+    // Translations require a fresh export, not an already rendered file.
     let languages = refused_tool(
         &client,
         &id,
@@ -1016,7 +1016,7 @@ async fn the_reviews_notes_are_fixed_left_answered_reopened_and_shared_again() {
     )
     .await;
     assert!(
-        languages.contains("sharing a review in other languages isn't on this Edit server yet"),
+        languages.contains("languages goes with a fresh share"),
         "{languages}"
     );
     let unknown = refused_tool(

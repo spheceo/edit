@@ -870,7 +870,7 @@ async fn render_frame_still_frame_export_and_wait() {
 // ── S6c's effect tools, and what other slices bring ──
 
 #[tokio::test]
-async fn effect_tools_and_pending_tools_answer_through_mcp() {
+async fn effect_tools_and_cut_in_cover_answer_through_mcp() {
     let home = Home::new();
     let client = Client::open(&home);
     let id = client.new_project("Effects").await;
@@ -885,17 +885,14 @@ async fn effect_tools_and_pending_tools_answer_through_mcp() {
     )
     .await
     .contains("signed in"));
-    // B-roll answers for itself now (#nightly-141); only a cut-in's cover still waits.
+    // B-roll answers for itself now (#nightly-141); a cut-in also validates its arguments.
     let search = refused(&client, &id, "search_broll", json!({ "query": "x" })).await;
     assert_eq!(
         search,
         "queries must contain 0–8 specific visual searches (empty lists saved sources and observations)"
     );
-    let cover = refused(&client, &id, "cover_cut_in", json!({})).await;
-    assert!(
-        cover.starts_with("cover_cut_in isn't on this Edit server yet"),
-        "{cover}"
-    );
+    let cover = refused(&client, &id, "cover_cut_in", json!({"cut_in":1,"shots":[]})).await;
+    assert!(cover.contains("at least one shot"), "{cover}");
     // The review's feedback is S6a-5's now: it answers for itself, and needs Edit's cloud.
     let feedback = refused(&client, &id, "pull_feedback", json!({})).await;
     assert_eq!(

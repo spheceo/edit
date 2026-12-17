@@ -649,6 +649,17 @@ pub fn same_speaker(seen: &str, label: &str) -> bool {
     mine.iter().any(|part| theirs.contains(part))
 }
 
+fn original_only<'a>(original: &str, held: &str, people: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = false;
+    for who in people {
+        if same_speaker(who, held) {
+            return false;
+        }
+        seen |= same_speaker(who, original);
+    }
+    seen
+}
+
 fn voice_label(line: &Line) -> String {
     match (&line.voice, &line.name) {
         (Some(voice), Some(name)) => format!("{voice} ({name})"),
@@ -679,6 +690,7 @@ fn free_track(project: &mut Project, start: i64, end: i64) -> String {
 
 /// One line to caption: the line, the sound clip it's heard in, the footage showing it and that footage's media.
 struct Spoken {
+    original: Line,
     line: Line,
     sound: Clip,
     video: Clip,
@@ -750,9 +762,10 @@ pub async fn caption_speakers(
     let mut sound = crate::subtitles::footage_sound(&project, from, to);
     sound.sort_by_key(|clip| clip.start);
     let mut spoken = captions::spoken_lines(app, &project, &sound, from, to).await?;
+    let originals = spoken.clone();
     captions::hold_speaker_flips(&mut spoken);
     let mut lines: Vec<Spoken> = Vec::new();
-    for line in spoken {
+    for (line, original) in spoken.into_iter().zip(originals) {
         if captions::throwaway(&line) || crate::subtitles::hidden_role(&line.role) {
             continue;
         }
@@ -805,6 +818,7 @@ pub async fn caption_speakers(
             continue;
         };
         lines.push(Spoken {
+            original,
             line,
             sound: (*heard).clone(),
             video: video.clone(),
@@ -859,7 +873,10 @@ pub async fn caption_speakers(
             numbers.join(", still ")
         ));
     }
-    let mut voices: Vec<String> = lines.iter().map(|one| voice_label(&one.line)).collect();
+    let mut voices: Vec<String> = lines
+        .iter()
+        .flat_map(|one| [voice_label(&one.line), voice_label(&one.original)])
+        .collect();
     voices.sort();
     voices.dedup();
     let prompt = format!(
@@ -880,6 +897,19 @@ pub async fn caption_speakers(
     let watched = read_watched(&answer)
         .map_err(|error| format!("Claude answered in an unexpected shape: {error}"))?;
 
+    // Keep the continuous speaker unless the original voice alone is seen in the line.
+    for (n, one) in lines.iter_mut().enumerate() {
+        if one.original.voice == one.line.voice {
+            continue;
+        }
+        let people = watched
+            .iter()
+            .filter(|said| stills.get(said.n).is_some_and(|(line, _)| *line == n))
+            .flat_map(|said| said.people.iter().map(|person| person.who.as_str()));
+        if original_only(&voice_label(&one.original), &voice_label(&one.line), people) {
+            one.line = one.original.clone();
+        }
+    }
     // Where each speaker is: the model's boxes, then the face detector's sightings, then the tracker's path.
     struct Plan {
         line: usize,
@@ -2207,6 +2237,15 @@ pub fn routes() -> Router<Arc<App>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_voice_changes_only_on_clear_picture_evidence() {
+        let original = "v1 (Sam)";
+        let held = "v2 (Kim)";
+        assert!(original_only(original, held, ["Sam"].into_iter()));
+        assert!(!original_only(original, held, ["Sam", "v2"].into_iter()));
+        assert!(!original_only(original, held, ["other"].into_iter()));
+    }
 
     #[test]
     fn a_face_is_followed_and_judged_clear() {

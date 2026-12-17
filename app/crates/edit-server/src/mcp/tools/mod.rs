@@ -8,14 +8,15 @@
 //! S7b's script, voice-over, research and `reset_edit` tools (`script`), the review's feedback and sharing
 //! (`feedback`), and watching the footage (`watch`, `camera_clock`).
 //!
-//! A tool whose work isn't on this server yet is named in `PENDING` and answers in words naming what it waits on
-//! (`pending`), so the agent tells the person and goes on: only `cover_cut_in` now. Any other declared tool without a
-//! handler is a bug, and `every_declared_tool_is_answered` fails on it.
+//! Every declared tool has a handler, checked by every_declared_tool_is_answered.
 
 pub mod batch;
 pub mod common;
+pub mod cutin;
 pub mod edit;
 pub mod footage;
+mod frame_picks;
+mod frame_review;
 pub mod hearing;
 pub mod history;
 pub mod look;
@@ -28,6 +29,7 @@ pub mod review;
 pub mod script;
 pub mod shots;
 pub mod stage;
+mod transitions;
 pub mod work;
 
 /// The project brief (MCP's `prompts/get edit_project` and `get_project_brief`).
@@ -64,19 +66,6 @@ async fn effect(call: ToolCall) -> Answer {
     Ok(answer?)
 }
 
-/// The tools declared but not on this server yet, each with what it waits on.
-const PENDING: [(&str, &str); 1] = [(
-    "cover_cut_in",
-    "covering a cut-in with B-roll in one call hasn't been ported from the Bun server yet; place the shots with the editing tools",
-)];
-
-fn waits_on(tool: &str) -> &'static str {
-    PENDING
-        .iter()
-        .find(|(name, _)| *name == tool)
-        .map_or("it hasn't been ported yet", |(_, why)| why)
-}
-
 // "New chat" (reset.ts): the panel has no button for it; the person asks the agent, which calls this, says so, and
 // its turn ends the conversation. The next message starts a fresh one; the edit itself is untouched.
 async fn new_chat(call: ToolCall) -> Answer {
@@ -84,15 +73,6 @@ async fn new_chat(call: ToolCall) -> Answer {
     Ok(crate::mcp::registry::text(
         "This conversation ends when your turn does; the user's next message starts a new one with none of it. Say so in one short line and stop.",
     ))
-}
-
-async fn pending(call: ToolCall) -> Answer {
-    Err(format!(
-        "{} isn't on this Edit server yet ({}): say so to the person and go on without it.",
-        call.tool,
-        waits_on(&call.tool)
-    )
-    .into())
 }
 
 /// Every tool's handler, by name.
@@ -277,10 +257,7 @@ pub fn table() -> HashMap<&'static str, Registered> {
         add(name, *run);
     }
     add("build_edit_stage", handler!(stage::build_edit_stage));
-    // Declared but not ported yet: said so in words (every other declared tool has its handler above).
-    for (name, _) in PENDING {
-        add(name, handler!(pending));
-    }
+    add("cover_cut_in", handler!(cutin::cover));
     add("other_projects", handler!(edit::other_projects));
     table.insert(
         "list_projects",
@@ -296,8 +273,6 @@ pub fn table() -> HashMap<&'static str, Registered> {
 mod tests {
     use super::*;
 
-    /// Every tool tools.json declares has its own handler, but the few named in `PENDING` (#nightly-141: a pasted
-    /// link answered "isn't on this Edit server yet" once the Bun server went), and every handler a declared tool.
     #[test]
     fn every_declared_tool_is_answered() {
         let unanswered = crate::mcp::registry::unregistered();
@@ -305,12 +280,6 @@ mod tests {
             unanswered.is_empty(),
             "declared without a handler: {unanswered:?}"
         );
-        for (name, _) in PENDING {
-            assert!(
-                crate::mcp::registry::is_declared(name),
-                "{name} is pending but not declared"
-            );
-        }
         let table = table();
         for tool in crate::mcp::registry::declared() {
             let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {

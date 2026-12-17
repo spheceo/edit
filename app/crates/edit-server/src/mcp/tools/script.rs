@@ -4,7 +4,6 @@
 //! sped and tightened (`voiceover`), a compilation's case inserted at a boundary, a project's state for recovery, and
 //! the edit reset to the script's first layout once the person accepts it in the chat.
 //!
-//! `read_review` (the review page read by the browser) isn't on this server yet: it says so.
 
 use std::time::Duration;
 
@@ -33,7 +32,7 @@ macro_rules! tool {
 pub const TOOLS: &[(&str, Handler)] = &[
     ("search_web", tool!(search_web)),
     ("read_page", tool!(read_page)),
-    ("read_review", tool!(read_review)),
+    ("read_review", tool!(super::frame_review::read)),
     ("add_article", tool!(add_article)),
     ("case_articles", tool!(case_articles)),
     ("look_at_found", tool!(look_at_found)),
@@ -111,11 +110,6 @@ async fn read_page(call: ToolCall) -> Answer {
     let url = call.string("url").ok_or("url is required")?;
     let limit = clamp(call.int("limit"), 12_000, 500, 60_000);
     Ok(text(crate::research_web::read_page(url, limit).await?))
-}
-
-async fn read_review(call: ToolCall) -> Answer {
-    call.string("url").ok_or("url is required")?;
-    Err("read_review isn't on this Edit server yet (reading a review page's comments needs the review browser): ask the person to paste the comments, and go on.".into())
 }
 
 async fn add_article(call: ToolCall) -> Answer {

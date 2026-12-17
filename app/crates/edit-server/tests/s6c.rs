@@ -524,9 +524,7 @@ async fn a_fast_effect_is_drawn_live_then_rendered_by_edits_compositor() {
         json!({ "name": "title-card", "beside": { "media_id": "x" } }),
     )
     .await;
-    assert!(looked
-        .unwrap_err()
-        .contains("isn't on this Edit server yet"));
+    assert!(looked.unwrap_err().contains("beside.media_id: no media x"));
     let versions = tool(
         &client,
         &id,

@@ -121,7 +121,7 @@ ffmetadata srt ass webvtt hls'
 MUXERS='mp4 mov ipod matroska webm mpegts adts mp3 opus ogg flac wav null rawvideo pcm_s16le pcm_s16be pcm_f32le
 pcm_f32be pcm_s24le image2 image2pipe gif ffmetadata h264 hevc'
 FILTERS='null anull format aformat scale aresample copy split asplit
-setpts asetpts settb asettb trim atrim fps pad crop overlay concat hstack vstack xstack select aselect setsar
+setpts asetpts settb asettb trim atrim fps pad crop overlay concat hstack vstack xstack select aselect metadata setsar
 setdar setparams setrange showinfo ashowinfo tpad apad afade fade adelay aecho aeval aevalsrc anoisesrc
 anullsrc sine asetrate atempo amix amerge pan volume ebur128 loudnorm astats alimiter acompressor agate lowpass
 highpass alphaextract alphamerge premultiply unpremultiply blend bbox color colorchannelmixer colorspace curves

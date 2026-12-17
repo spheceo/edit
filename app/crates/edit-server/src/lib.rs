@@ -45,6 +45,7 @@ pub mod config;
 pub mod diag;
 pub mod drive;
 pub mod drive_import;
+mod earlier_videos;
 pub mod ears;
 pub mod edit_notes;
 pub mod effect_beneath;
@@ -53,6 +54,8 @@ pub mod effect_inputs;
 pub mod effect_sound;
 pub mod effect_tools;
 pub mod effects;
+mod effects_in;
+pub mod end_check;
 pub mod events;
 pub mod export_bar;
 pub mod export_capacity;
@@ -125,6 +128,7 @@ pub mod render;
 pub mod research;
 pub mod research_cloud;
 pub mod research_web;
+pub mod retry_after_update;
 pub mod reviews;
 pub mod routes;
 pub mod run_lease;
@@ -422,6 +426,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         ),
     );
     events::attach(&app);
+    waits::connect(&app);
     waits::attach(&app);
     if config.sign_in_on_terminal {
         app.accounts.sign_in_on_terminal(true);
@@ -473,6 +478,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     // update-when-idle watch (each skips what a trial server or a test's home shouldn't do).
     team_feed::start(&app);
     reviews::start(&app);
+    retry_after_update::start(&app);
     // Lessons a restart left waiting in the teaching queue (teaching_queue.ts `start`).
     teaching::start_queue(&app);
     agent::attach(&app);

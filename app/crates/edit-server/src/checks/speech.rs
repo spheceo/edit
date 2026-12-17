@@ -1217,7 +1217,7 @@ fn narration_in_footage(view: &View, heard: &Heard) -> Vec<Value> {
 }
 
 /// Footage after the intro taken from a script range that only plays later (more than ~45 s on).
-fn footage_ahead(view: &View, intro_end: i64) -> Vec<Value> {
+pub(crate) fn footage_ahead(view: &View, intro_end: i64) -> Vec<Value> {
     let ranges = ranges(view);
     let sounds: Vec<&Clip> = view
         .clips()

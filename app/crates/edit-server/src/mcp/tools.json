@@ -42,6 +42,10 @@
         "project_id": {
           "description": "Defaults to the project open in the UI.",
           "type": "string"
+        },
+        "include_skills": {
+          "description": "Include channel lessons.",
+          "type": "boolean"
         }
       },
       "required": [],
@@ -154,6 +158,10 @@
         },
         "start": {
           "type": "number"
+        },
+        "include_transcript": {
+          "description": "Include the transcript for this span.",
+          "type": "boolean"
         }
       },
       "required": [],
@@ -162,7 +170,7 @@
     "name": "get_edit_context"
   },
   {
-    "description": "NOT HERE YET, refused if sent (do them with add, update and keyframes, or code the graphic): the operations cover_cut_in, transition, evidence_board, film_look, red_quote, annotate, call, both_ears, described below for when they are back. Apply a complete section or a revision in ONE atomic save. Requires base_rev from get_edit_context; a stale revision or invalid operation saves NOTHING. Operations run in memory; intermediate overlaps are allowed if the final project validates. ALL times in a plan are FRAMES (the model's own units; get_edit_context's cut-in words are seconds: multiply by fps). op add takes clip with start and duration (required; omit id and track to choose them; track \"new\" makes one, in update too). A video clip added with sound: true brings its sound, linked, on a free audio track; without it the picture goes alone. A clip's parent (a clip id: footage, a card, a text) makes it move with that clip, as parenting in After Effects: place it as it sits over the parent at rest (the parent's own transform) and the parent's keyframes and shake carry it, its blur's box and leader too. A box blur over a picture that moves (a card sliding in, a push-in) gets that picture as its parent by itself and stops at its edges; a label or arrow riding a moving card takes parent; update/delete/keyframes use select {ids?,track?,label?,media?,type?,name_prefix?,start?,end?} (all filters intersect); update takes patch, and moving or trimming one half of a linked pair moves the other with it, as delete removes both (unlinked: true to touch only the selected); keyframes takes param,keyframes; cover_cut_in takes the same cut_in/shots/look/into/push as cover_cut_in (a shot can be a desktop); transition builds a house transition at a cut in one line: kind drop (the vertical slam, 6 frames straddling at), flash (white, 6 frames, fading; with a shutter), dip (to black and back, frames 12 centred on at), open (the reverse dip that opens the video; no at), light_leak (warm orange light sweeping across and burning to white on the cut, 16 frames straddling at: the courtroom's flash) or burn (the picture burning out warm to near white and back, 12 frames straddling at, named \"Bridge flash\": the interrogation's); its sound goes in the batch; evidence_board builds a whole evidence board from start and end (frames: where the board begins and the next shot starts) and items [{media (an image's id), label (a short handwritten note, e.g. \"zip ties\"), at (the timeline frame of the first word that names it, the start of its phrase: that photo is centred and its shutter clicks then)}] (1\u20138, at increasing; illustrative: true adds a small \"Illustrative images\" in the corner; title: a handwritten heading over the first photo (\"Nevaeh's account\", \"Prior reports\"), written on as the board comes in; older plans' frames/pan per item still work): framed photos on paper and ONE continuous camera glide down them, easing a little as it passes each photo (to ~70% of its average speed) and picking up between (never a hold or a stop), picking up from a slow drift before the first and settling into one after the last, each note writing itself on as its photo arrives; returns end, centred and shutters: each photo's moment gets a \"board photo\" timeline marker and a quiet camera shutter whose click lands on it (shutters: false for none; a shutter already within 8 frames, such as the cut's, stands in) (EVIDENCE BOARD in the cut-ins skill); desktop builds the Windows screen (cut-ins skill), for what footage can't show: start, end (frames, at least 3 s), windows [{app photo_viewer|notepad|video_player|browser, media (a picture for a photo_viewer, footage for a video_player, a page capture for a browser: Internet Explorer on the page, url its address bar, scroll: true to scroll slowly down a capture_evidence full_page one), lines (a notepad's 1\u20136 short notes as the narration says them), at (the frame it opens) or said (the words naming it), x?, y? (centre, a share of the desktop), width?, z?, label? (\"illustrative image\"; never \"actual image\" in a window)}], open? (default true: the camera starts zoomed into a Video Player playing on from the footage before start, zooms out slowly, glides to each window as it opens, and at the end comes back to that same player, whose footage has changed to what plays after end, and zooms into it: the zoom out and in are the transitions), exit? (false: don't zoom back in): windows never overlap and a picture or footage is never in two windows; returns the windows and lines_at, marked \"desktop window opens\"/\"desktop line\" for clicks and typing; file_viewer {media, start, end, x?, y? (centre, px from the frame's centre; leave them out and every viewer opens in the same house place, right of centre: the team wants them \"in roughly the same position\"), width (share of the frame, 0.28), name? (white monospace on its bottom edge: \"LARRY SCOTT\"), source_in? for footage} floats a photo or footage in a thin dark \"File Viewer\" frame over a map or a scene (the team's map references), easing in and drifting slowly; film_look {start, end, tag? (\"actual photo\", \"reenactment\", \"illustrative\": shown as \"[ACTUAL PHOTO]\" bottom left), soft_edges? (tilt-shift blur top and bottom), strength? \"light\"} lays the team's overlay over what plays beneath (a photo full frame, a B-roll shot): grain, faint scan lines, a faded print, a heavy vignette, less colour; fill_frame {clips?, start?, end?} scales every picture with black round it (the audit's letterboxed: a 3:2 tape, a portrait photo, a punch-in moved off its picture) up to fill the frame, each push and punch-in kept, x/y kept inside the picture; ease_vignettes {start?, end?} fades every vignette that snaps on or off (the audit's vignette_snaps) over 12 frames where no other vignette carries on; red_quote {text (their exact words) or lines (2\u20133), start, end, face? [x, y] (a point on the speaker's head, px from the centre; left out, the face found in the footage under it, answered as face_found), at? [x, y], line_at?} the team's quote: red glowing words in curly quotes beside the speaker with a short red line to them, over the footage darkened and greyed with the light kept on them; annotate {start, end, notes [{text, at, point [x, y], from? [x, y]}] (1\u20135), tag?, look? (default true)} red handwritten notes with a line each to what they name in the picture beneath, written on one by one; call {start, end, color blue|red} a 911 call or voicemail: the picture darkened, a glowing waveform across it, the subtitles in the span turned into the caller's words under it (add subtitles first); markers takes add/remove as the markers tool; date_title builds the date cut-in's date from text (\"July 22, 2023\"), start and end: white Geist 600 ~120 centred with only the house drop shadow (no box, no glow), rising letter by letter and fading out, over an adjustment darkening the picture (darken: false leaves that out; the audit flags a boxed or glowing date as date_style); place_label builds the map's place label from text (the street or place only), start (the marker's reveal), end, map (the map's clip id; the building's track comes from the map itself, so building_track or building is only needed for a map rendered on another Mac): the house label (white Geist 600, opaque black box, red border, soft shadow) just above the building, pinned to it, fading in and out; title_collage builds a compilation's title card (a courtroom compilation, its title starting \"When\u2026\") from title (the video's title; shown in capitals), photos (2\u20136 pictures' media ids, one per case: the person each is about; a still_frame of a hearing works), start, end, and optionally backdrop (a courtroom shot: footage, from backdrop_at seconds, or a picture): the photos cropped to one size and framed in white, half in a row above and the rest below, popping in one after another, the title between the rows in big white Geist 900 capitals with a soft glow, over the backdrop darkened and pushing in slowly (a dark wood-brown without one); the interrogation intro's graphics (Red Thread's look; INTERROGATION in your instructions): intro_captions {start, end, emphasis: [subtitle clip ids]} restyles the subtitles starting in the span as the teasers' captions: lines coming up word by word as they're said, flush left, in bodycam's caption look (glowing, on a see-through box with a soft drop shadow) in each speaker's colour, the emphasis lines (the lines that matter) in red words; countdown {start, end (the frame the interrogation tape rolls), label} \"INTERROGATION STARTS IN 01:18\" top left, ticking each second; fast_forward {start, end} over footage you play sped up there: black and white, the picture tearing in bursts, \"FF >>\" top right; pause {start, end, text, from?, side?} the room held still on the frame before (or `from`) with a slow push, greyed, the words typed small lower left (side \"right\" for lower right): a date, the story's turn or a line said over the interrogation, instead of words in the middle of the screen (add a shutter at start); disclaimer {start, end, text} \"DISCLAIMER\" in red over a short house text on black, ending where the tape rolls (only when the user asks for one); text_slam {text, start, end, color, darken} big red capitals coming up word by word as the narration says them over the picture darkened and grey; timeline_bar {from, to, start, end} two years in big red with a line drawing between them; date_title takes position \"bottom\" and place (the city, shown above the date) for the lower-third date over a top-down map; transition kind red_flash floods the picture red for 10 frames straddling at; for a recurring source logo or label, use the separate media_masks tool with measured source boxes and times, preserving any wanted masks. both_ears {select, side?} plays footage heard in one ear only (left or right), or split between them (a voice in each, as a call recorded on two sides), in both ears: the selected sound clips (or the sound linked to selected pictures; select.media takes a whole source) play the side of their source that carries the sound, or both mixed when it's split, found by measuring it, in both ears, in the preview and the export (side \"left\"/\"right\"/\"both\" to say it, \"stereo\" to put the source's own stereo back, kept as said does this by itself after each turn, for sound that says no side); tidy_tracks needs no arguments. An operation's `as` names its result; later arguments use {\"$ref\":\"name\"} (added clip id) or {\"$ref\":\"name/shots/0/clip\"} (cover result). Examples: add as hero, then update select.ids [{\"$ref\":\"hero\"}]. dry_run validates without saving. Optional review_frames renders one contact sheet AFTER the commit; rendering failure is reported separately and never retries the edits. Returns revision, operation results, and mechanical issues. Prefer this over many batch/update calls. transition kind dissolve {at, frames? (12)} is a clean cross-dissolve: the shot starting at at fades in over the outgoing one from its own lead-in (it needs footage before its in-point); use it, or a plain cut, rather than light leaks for most changes.",
+    "description": "Apply a complete section or a revision in ONE atomic save. Requires base_rev from get_edit_context; a stale revision or invalid operation saves NOTHING. Operations run in memory; intermediate overlaps are allowed if the final project validates. Times in a plan are FRAMES except cover_cut_in shot at/source_in in seconds (the model's own units; get_edit_context's cut-in words are seconds: multiply by fps). op add takes clip with start and duration (required; omit id and track to choose them; track \"new\" makes one, in update too). A video clip added with sound: true brings its sound, linked, on a free audio track; without it the picture goes alone. A clip's parent (a clip id: footage, a card, a text) makes it move with that clip, as parenting in After Effects: place it as it sits over the parent at rest (the parent's own transform) and the parent's keyframes and shake carry it, its blur's box and leader too. A box blur over a picture that moves (a card sliding in, a push-in) gets that picture as its parent by itself and stops at its edges; a label or arrow riding a moving card takes parent; update/delete/keyframes use select {ids?,track?,label?,media?,type?,name_prefix?,start?,end?} (all filters intersect); update takes patch, and moving or trimming one half of a linked pair moves the other with it, as delete removes both (unlinked: true to touch only the selected); keyframes takes param,keyframes; cover_cut_in takes the same cut_in/shots/look/into/push as cover_cut_in (video or still-image shots); transition builds a house transition at a cut in one line: kind drop (the vertical slam, 6 frames straddling at), flash (white, 6 frames, fading; with a shutter), dip (to black and back, frames 12 centred on at), open (the reverse dip that opens the video; no at), light_leak (warm orange light sweeping across and burning to white on the cut, 16 frames straddling at: the courtroom's flash) or burn (the picture burning out warm to near white and back, 12 frames straddling at, named \"Bridge flash\": the interrogation's); its sound goes in the batch; evidence_board builds a whole evidence board from start and end (frames: where the board begins and the next shot starts) and items [{media (an image's id), label (a short handwritten note, e.g. \"zip ties\"), at (the timeline frame of the first word that names it, the start of its phrase: that photo is centred and its shutter clicks then)}] (1–8, at increasing; illustrative: true adds a small \"Illustrative images\" in the corner; title: a handwritten heading over the first photo (\"Nevaeh's account\", \"Prior reports\"), written on as the board comes in; older plans' frames/pan per item still work): framed photos on paper and ONE continuous camera glide down them, easing a little as it passes each photo (to ~70% of its average speed) and picking up between (never a hold or a stop), picking up from a slow drift before the first and settling into one after the last, each note writing itself on as its photo arrives; returns end, centred and shutters: each photo's moment gets a \"board photo\" timeline marker and a quiet camera shutter whose click lands on it (shutters: false for none; a shutter already within 8 frames, such as the cut's, stands in) (EVIDENCE BOARD in the cut-ins skill); desktop builds the Windows screen (cut-ins skill), for what footage can't show: start, end (frames, at least 3 s), windows [{app photo_viewer|notepad|video_player|browser, media (a picture for a photo_viewer, footage for a video_player, a page capture for a browser: Internet Explorer on the page, url its address bar, scroll: true to scroll slowly down a capture_evidence full_page one), lines (a notepad's 1–6 short notes as the narration says them), at (the frame it opens) or said (the words naming it), x?, y? (centre, a share of the desktop), width?, z?, label? (\"illustrative image\"; never \"actual image\" in a window)}], open? (default true: the camera starts zoomed into a Video Player playing on from the footage before start, zooms out slowly, glides to each window as it opens, and at the end comes back to that same player, whose footage has changed to what plays after end, and zooms into it: the zoom out and in are the transitions), exit? (false: don't zoom back in): windows never overlap and a picture or footage is never in two windows; returns the windows and lines_at, marked \"desktop window opens\"/\"desktop line\" for clicks and typing; file_viewer {media, start, end, x?, y? (centre, px from the frame's centre; leave them out and every viewer opens in the same house place, right of centre: the team wants them \"in roughly the same position\"), width (share of the frame, 0.28), name? (white monospace on its bottom edge: \"LARRY SCOTT\"), source_in? for footage} floats a photo or footage in a thin dark \"File Viewer\" frame over a map or a scene (the team's map references), easing in and drifting slowly; film_look {start, end, tag? (\"actual photo\", \"reenactment\", \"illustrative\": shown as \"[ACTUAL PHOTO]\" bottom left), soft_edges? (tilt-shift blur top and bottom), strength? \"light\"} lays the team's overlay over what plays beneath (a photo full frame, a B-roll shot): grain, faint scan lines, a faded print, a heavy vignette, less colour; fill_frame {clips?, start?, end?} scales every picture with black round it (the audit's letterboxed: a 3:2 tape, a portrait photo, a punch-in moved off its picture) up to fill the frame, each push and punch-in kept, x/y kept inside the picture; ease_vignettes {start?, end?} fades every vignette that snaps on or off (the audit's vignette_snaps) over 12 frames where no other vignette carries on; red_quote {text (their exact words) or lines (2–3), start, end, face? [x, y] (a point on the speaker's head, px from the centre; left out, the face found in the footage under it, answered as face_found), at? [x, y], line_at?} the team's quote: red glowing words in curly quotes beside the speaker with a short red line to them, over the footage darkened and greyed with the light kept on them; annotate {start, end, notes [{text, at, point [x, y], from? [x, y]}] (1–5), tag?, look? (default true)} red handwritten notes with a line each to what they name in the picture beneath, written on one by one; call {start, end, color blue|red} a 911 call or voicemail: the picture darkened, a glowing waveform across it, the subtitles in the span turned into the caller's words under it (add subtitles first); markers takes add/remove as the markers tool; date_title builds the date cut-in's date from text (\"July 22, 2023\"), start and end: white Geist 600 ~120 centred with only the house drop shadow (no box, no glow), rising letter by letter and fading out, over an adjustment darkening the picture (darken: false leaves that out; the audit flags a boxed or glowing date as date_style); place_label builds the map's place label from text (the street or place only), start (the marker's reveal), end, map (the map's clip id; the building's track comes from the map itself, so building_track or building is only needed for a map rendered on another Mac): the house label (white Geist 600, opaque black box, red border, soft shadow) just above the building, pinned to it, fading in and out; title_collage builds a compilation's title card (a courtroom compilation, its title starting \"When…\") from title (the video's title; shown in capitals), photos (2–6 pictures' media ids, one per case: the person each is about; a still_frame of a hearing works), start, end, and optionally backdrop (a courtroom shot: footage, from backdrop_at seconds, or a picture): the photos cropped to one size and framed in white, half in a row above and the rest below, popping in one after another, the title between the rows in big white Geist 900 capitals with a soft glow, over the backdrop darkened and pushing in slowly (a dark wood-brown without one); the interrogation intro's graphics (Red Thread's look; INTERROGATION in your instructions): intro_captions {start, end, emphasis: [subtitle clip ids]} restyles the subtitles starting in the span as the teasers' captions: lines coming up word by word as they're said, flush left, in bodycam's caption look (glowing, on a see-through box with a soft drop shadow) in each speaker's colour, the emphasis lines (the lines that matter) in red words; countdown {start, end (the frame the interrogation tape rolls), label} \"INTERROGATION STARTS IN 01:18\" top left, ticking each second; fast_forward {start, end} over footage you play sped up there: black and white, the picture tearing in bursts, \"FF >>\" top right; pause {start, end, text, from?, side?} the room held still on the frame before (or `from`) with a slow push, greyed, the words typed small lower left (side \"right\" for lower right): a date, the story's turn or a line said over the interrogation, instead of words in the middle of the screen (add a shutter at start); disclaimer {start, end, text} \"DISCLAIMER\" in red over a short house text on black, ending where the tape rolls (only when the user asks for one); text_slam {text, start, end, color, darken} big red capitals coming up word by word as the narration says them over the picture darkened and grey; timeline_bar {from, to, start, end} two years in big red with a line drawing between them; date_title takes position \"bottom\" and place (the city, shown above the date) for the lower-third date over a top-down map; transition kind red_flash floods the picture red for 10 frames straddling at; for a recurring source logo or label, use the separate media_masks tool with measured source boxes and times, preserving any wanted masks. both_ears {select, side?} plays footage heard in one ear only (left or right), or split between them (a voice in each, as a call recorded on two sides), in both ears: the selected sound clips (or the sound linked to selected pictures; select.media takes a whole source) play the side of their source that carries the sound, or both mixed when it's split, found by measuring it, in both ears, in the preview and the export (side \"left\"/\"right\"/\"both\" to say it, \"stereo\" to put the source's own stereo back, kept as said does this by itself after each turn, for sound that says no side); tidy_tracks needs no arguments. An operation's `as` names its result; later arguments use {\"$ref\":\"name\"} (added clip id) or {\"$ref\":\"name/shots/0/clip\"} (cover result). Examples: add as hero, then update select.ids [{\"$ref\":\"hero\"}]. dry_run validates without saving. Optional review_frames renders one contact sheet AFTER the commit; rendering failure is reported separately and never retries the edits. Returns revision, operation results, and mechanical issues. Prefer this over many batch/update calls. transition kind dissolve {at, frames? (12)} is a clean cross-dissolve: the shot starting at at fades in over the outgoing one from its own lead-in (it needs footage before its in-point); use it, or a plain cut, rather than light leaks for most changes.",
     "inputSchema": {
       "properties": {
         "base_rev": {
@@ -184,7 +192,10 @@
                 "type": "string"
               },
               "at": {
-                "type": "integer"
+                "type": [
+                  "integer",
+                  "array"
+                ]
               },
               "building": {
                 "type": "object"
@@ -264,7 +275,9 @@
                   "dip",
                   "open",
                   "light_leak",
-                  "burn"
+                  "burn",
+                  "red_flash",
+                  "dissolve"
                 ],
                 "type": "string"
               },
@@ -311,7 +324,15 @@
                   "tidy_tracks",
                   "fill_frame",
                   "blur_bars",
-                  "ease_vignettes"
+                  "ease_vignettes",
+                  "transition",
+                  "both_ears",
+                  "cover_cut_in",
+                  "film_look",
+                  "red_quote",
+                  "annotate",
+                  "call",
+                  "evidence_board"
                 ],
                 "type": "string"
               },
@@ -365,6 +386,50 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "side": {
+                "type": "string",
+                "enum": [
+                  "left",
+                  "right",
+                  "both",
+                  "stereo"
+                ]
+              },
+              "strength": {
+                "type": "string"
+              },
+              "soft_edges": {
+                "type": "boolean"
+              },
+              "tag": {
+                "type": "string"
+              },
+              "face": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "color": {
+                "type": "string"
+              },
+              "notes": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "push": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "description": "The footage's scale at the cut-in's first and last frame: one zoom across all its shots (default [1, 1.1])."
+              },
+              "dissolve": {
+                "description": "Dissolve (12 frames) between shots of different moments (default true); cuts within one moment stay hard.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -480,7 +545,7 @@
     "name": "update_clip"
   },
   {
-    "description": "Change many clips with one JSON merge patch (as update_clip) in one step: the same restyle, relabel or move on every clip it picks. Pick them by clip_ids, by label (subtitles and captions whose speaker label text is exactly this, e.g. \"Latricia Crawley:\") or by person (every clip of one person of the cast: one call recolours someone), optionally only on one track and within start/end (timeline seconds). E.g. one person's short name on all their subtitles: {label: \"Latricia Crawley:\", patch: {style: {label: {text: \"Latricia:\"}}}}. A relabel or recolour then gives every person (label) one colour across the video, kept apart from everyone else's (subtitles, intro captions, \"Quote \u00b7 <label>\" clips); the result lists them. With person and role, sets who they are in the story (their colour follows the team's code). A relabel to a label another cast person already has joins the two people into one, and isn't stopped: check the cast's labels first.",
+    "description": "Change many clips with one JSON merge patch (as update_clip) in one step: the same restyle, relabel or move on every clip it picks. Pick them by clip_ids, by label (subtitles and captions whose speaker label text is exactly this, e.g. \"Latricia Crawley:\") or by person (every clip of one person of the cast: one call recolours someone), optionally only on one track and within start/end (timeline seconds). E.g. one person's short name on all their subtitles: {label: \"Latricia Crawley:\", patch: {style: {label: {text: \"Latricia:\"}}}}. A relabel or recolour then gives every person (label) one colour across the video, kept apart from everyone else's (subtitles, intro captions, \"Quote · <label>\" clips); the result lists them. With person and role, sets who they are in the story (their colour follows the team's code). A relabel to a label another cast person already has joins the two people into one, and isn't stopped: check the cast's labels first.",
     "inputSchema": {
       "properties": {
         "clip_ids": {
@@ -529,6 +594,10 @@
             "other"
           ],
           "type": "string"
+        },
+        "merge": {
+          "description": "Allow a relabel to merge two different people only when they are the same person.",
+          "type": "boolean"
         }
       },
       "required": [],
@@ -1131,7 +1200,7 @@
     "name": "smooth_slow_motion"
   },
   {
-    "description": "NOT HERE YET, refused if called: place the shots with apply_edit_plan's add instead. Cover a cut-in in one call, the house way (cut-ins skill): your shots from the cut-in's first frame to its last, each starting at its at (timeline seconds). A footage shot is picture only at its speed (default 0.8; 1 for an interrogation room), with ONE slow zoom across the whole cut-in (push [from, to], default 1 \u2192 1.1: every shot continues it, never restarting), dissolving into the next between different moments, the B-roll look over the footage. A shot can instead be a desktop {windows, open?, exit?} (the desktop op's): the Windows screen for its span, opening zoomed into a Video Player that plays on from the shot before it and closing zoomed back into it on the footage after (the next shot, or the footage after the cut-in): no transition is needed on either side. A picture shot (an image media) goes on such a desktop in a Photo Viewer with its label. No transition into the cut-in unless into \"drop\"; the black card and its words go and the voice-over moves onto A1 in purple. Running it again on the same cut-in replaces what it placed. Returns each shot's clip id and span (a desktop's windows).",
+    "description": "Cover a cut-in in one call, the house way (cut-ins skill): your shots from the cut-in's first frame to its last, each starting at its at (timeline seconds). A footage shot is picture only at its speed (default 0.8; 1 for an interrogation room), with ONE slow zoom across the whole cut-in (push [from, to], default 1 → 1.1: every shot continues it, never restarting), dissolving into the next between different moments, the B-roll look over the footage. Video and still-image shots fill the frame. Give source_in 0 for stills. Code a Windows screen as a separate effect. No transition into the cut-in unless into \"drop\"; the black card and its words go and the voice-over moves onto A1 in purple. Running it again on the same cut-in replaces what it placed. Returns each shot's clip id and span.",
     "inputSchema": {
       "properties": {
         "cut_in": {
@@ -1163,10 +1232,6 @@
               "at": {
                 "description": "Timeline seconds where it starts (the first defaults to the cut-in's start; each later one is required). Each shot runs until the next starts; the last to the cut-in's end.",
                 "type": "number"
-              },
-              "label": {
-                "description": "A picture's label in its Photo Viewer: \"illustrative image\" (never \"actual image\": that's only for a picture filling the screen).",
-                "type": "string"
               },
               "media": {
                 "description": "Media id (video or image).",
@@ -1204,13 +1269,11 @@
               },
               "y": {
                 "type": "number"
-              },
-              "desktop": {
-                "type": "object",
-                "description": "A Windows screen for this shot's span instead of footage: {windows: [...], open?, exit?} as the desktop op's."
               }
             },
-            "required": [],
+            "required": [
+              "media"
+            ],
             "type": "object"
           },
           "type": "array"
@@ -2257,12 +2320,16 @@
     "name": "reset_edit"
   },
   {
-    "description": "Pack clips downward onto free lower tracks and remove empty tracks. It packs the whole edit, clips this turn never touched included, so use it only when that's meant.",
+    "description": "Pack clips downward onto free lower tracks and remove empty tracks, limited to changes this turn unless move_others is true.",
     "inputSchema": {
       "properties": {
         "project_id": {
           "description": "Defaults to the project open in the UI.",
           "type": "string"
+        },
+        "move_others": {
+          "description": "Also move clips and remove empty tracks outside this turn.",
+          "type": "boolean"
         }
       },
       "required": [],

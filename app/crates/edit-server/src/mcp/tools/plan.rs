@@ -7,16 +7,18 @@
 //!
 //! The operations here: `add`, `update` (a linked pair moved together), `delete`, `keyframes`, `markers`,
 //! `tidy_tracks`, and the picture's own (`checks/framing.rs`, `checks/vignettes.rs`): `fill_frame`, `blur_bars`,
-//! `ease_vignettes`. The graphics and sound operations (`cover_cut_in`, `transition`, `evidence_board`, `film_look`,
-//! `red_quote`, `annotate`, `call`, `both_ears`) rest on modules not ported yet and refuse the plan saying so; V1's
-//! hardcoded graphics are refused as retired, as the Bun server does.
+//! `ease_vignettes`. Sound, transitions and graphics are built on the same
+//! copy, and any requested smoothing starts only once a plan lands.
+//! V1 hardcoded graphics are refused as retired, as the Bun server does.
 //!
 //! Every plan is also held to what Edit sets by itself: zooms inside what their source holds, the vignettes it laid
 //! fading in and out, typing sounds exactly as long as their lines type.
 
-use std::collections::{BTreeSet, HashMap};
+#[path = "looks.rs"]
+mod looks;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use edit_core::{Clip, ClipContent, Keyframe, Project, TrackKind};
+use edit_core::{Clip, ClipContent, Keyframe, Project, SoundChannel, TrackKind};
 use serde_json::{json, Map, Value};
 
 use super::common::{clip_from, clip_json, live};
@@ -54,21 +56,10 @@ const RETIRED: [&str; 17] = [
     "place_label",
 ];
 
-/// Operations the Bun server has that rest on modules this server doesn't yet.
-const NOT_HERE: [&str; 8] = [
-    "cover_cut_in",
-    "transition",
-    "evidence_board",
-    "film_look",
-    "red_quote",
-    "annotate",
-    "call",
-    "both_ears",
-];
-
 /// What a plan did.
 pub struct Applied {
     pub results: Vec<Value>,
+    pub smooth: Vec<String>,
     pub separated: Vec<String>,
     pub zoom_capped: Vec<crate::sharpness::ZoomCap>,
     /// Box blurs now moving with the picture they cover.
@@ -278,11 +269,166 @@ fn span_of(args: &Map<String, Value>) -> (Option<i64>, Option<i64>) {
     (frame("start"), frame("end"))
 }
 
-fn operation_on(project: &mut Project, args: &Map<String, Value>) -> Result<Value, String> {
+type Sides = BTreeMap<String, Option<SoundChannel>>;
+fn ears_ids(project: &Project, select: Option<&Value>) -> Result<BTreeSet<String>, String> {
+    let ids = selected(project, select)?;
+    let links: BTreeSet<_> = project
+        .clips
+        .iter()
+        .filter(|c| ids.contains(&c.id))
+        .filter_map(|c| c.link.as_ref())
+        .collect();
+    Ok(project
+        .clips
+        .iter()
+        .filter(|c| {
+            matches!(c.content, ClipContent::Audio { .. })
+                && (ids.contains(&c.id) || c.link.as_ref().is_some_and(|link| links.contains(link)))
+        })
+        .map(|c| c.id.clone())
+        .collect())
+}
+#[allow(clippy::cast_precision_loss)]
+async fn measure(call: &ToolCall, project: &Project, operations: &[Value]) -> Sides {
+    let mut wanted: BTreeMap<String, crate::ears::Spans> = BTreeMap::new();
+    for op in operations.iter().filter(|op| {
+        op.get("op").and_then(Value::as_str) == Some("both_ears")
+            && op.get("side").is_none_or(Value::is_null)
+    }) {
+        let Ok(ids) = ears_ids(project, op.get("select")) else {
+            continue;
+        };
+        for c in project.clips.iter().filter(|c| ids.contains(&c.id)) {
+            if let ClipContent::Audio {
+                media,
+                source_in,
+                speed,
+                ..
+            } = &c.content
+            {
+                wanted
+                    .entry(media.clone())
+                    .or_default()
+                    .push((*source_in, c.duration as f64 / project.fps() * speed));
+            }
+        }
+    }
+    crate::ears::sides(&call.app, project, &wanted).await
+}
+fn both_ears(
+    project: &mut Project,
+    args: &Map<String, Value>,
+    sides: &Sides,
+) -> Result<Value, String> {
+    let ids = ears_ids(project, args.get("select"))?;
+    if ids.is_empty() {
+        return Err("no sound among the selected clips (pick audio clips, or pictures with their sound linked)".into());
+    }
+    let given = args
+        .get("side")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            serde_json::from_value::<SoundChannel>(v.clone())
+                .map_err(|_| "side must be left, right, both, or stereo")
+        })
+        .transpose()?;
+    let mut changed = Vec::new();
+    let mut found = Map::new();
+    let mut already = 0;
+    for clip in project.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+        if let ClipContent::Audio { media, channel, .. } = &mut clip.content {
+            let side = if let Some(side) = given {
+                side
+            } else {
+                let measured = sides
+                    .get(media)
+                    .ok_or_else(|| format!("the sides of {media} weren't measured"))?;
+                found.insert(
+                    media.clone(),
+                    match measured {
+                        None => json!("both sides already"),
+                        Some(SoundChannel::Both) => json!("split between the sides: both mixed"),
+                        _ => json!(measured),
+                    },
+                );
+                let Some(side) = measured else {
+                    already += 1;
+                    continue;
+                };
+                *side
+            };
+            if *channel != Some(side) {
+                *channel = Some(side);
+                changed.push(clip.id.clone());
+            }
+        }
+    }
+    changed.sort();
+    let mut out = Map::new();
+    out.insert("clips".into(), json!(changed));
+    if !found.is_empty() {
+        out.insert("sound_on".into(), Value::Object(found));
+    }
+    if already > 0 {
+        out.insert("already_both".into(), json!(already));
+    }
+    Ok(Value::Object(out))
+}
+#[allow(clippy::cast_possible_truncation)]
+fn keep_left_edge(before: &Clip, after: &mut Clip, patch: &Value) {
+    let (
+        ClipContent::Text { text: old, .. },
+        ClipContent::Text {
+            text,
+            style,
+            transform,
+            ..
+        },
+    ) = (&before.content, &mut after.content)
+    else {
+        return;
+    };
+    if text == old
+        || style.align != edit_core::TextAlign::Left
+        || patch.get("transform").is_some()
+        || patch.pointer("/keyframes/x").is_some()
+    {
+        return;
+    }
+    let grow = ((crate::languages::width_of(text, style) - crate::languages::width_of(old, style))
+        / 2.) as f32;
+    if !grow.is_finite() || grow.abs() < 0.5 {
+        return;
+    }
+    transform.x += grow * transform.scale;
+    let scales = after.keyframes.get("scale").cloned().unwrap_or_default();
+    if let Some(xs) = after.keyframes.get_mut("x") {
+        for key in xs {
+            key.value += grow
+                * scales
+                    .iter()
+                    .find(|s| s.frame == key.frame)
+                    .map_or(transform.scale, |s| s.value);
+        }
+    }
+}
+
+fn operation_on(
+    project: &mut Project,
+    args: &Map<String, Value>,
+    sides: &Sides,
+    smooth: &mut Vec<String>,
+    shutter: Option<&(String, f64)>,
+) -> Result<Value, String> {
     let Some(op) = args.get("op").and_then(Value::as_str) else {
         return Err("op is required".to_owned());
     };
     match op {
+        "evidence_board" => looks::board(project, args, shutter),
+        "cover_cut_in" => super::cutin::operation(project, args, smooth),
+        "film_look" | "red_quote" | "annotate" | "call" => looks::place(project, op, args),
+        "transition" => super::transitions::place(project, args),
+        "both_ears" => both_ears(project, args, sides),
         "add" => {
             let Some(given) = args.get("clip").and_then(Value::as_object) else {
                 return Err("clip must be an object".to_owned());
@@ -384,7 +530,8 @@ fn operation_on(project: &mut Project, args: &Map<String, Value>) -> Result<Valu
                 if let Some(fields) = value.as_object_mut() {
                     fields.insert("id".to_owned(), json!(clip.id));
                 }
-                let next = clip_from(value, "clip: ")?;
+                let mut next = clip_from(value, "clip: ")?;
+                keep_left_edge(&clip, &mut next, &patch);
                 if let Some(compounded) = crate::slowed::compounded_slowdown(project, &next, Some(&clip)) {
                     return Err(compounded);
                 }
@@ -477,9 +624,6 @@ fn operation_on(project: &mut Project, args: &Map<String, Value>) -> Result<Valu
         op if RETIRED.contains(&op) => Err(format!(
             "{op} is retired: V1 hardcoded graphics were removed in favor of V2 coded effects (use make_effect)"
         )),
-        op if NOT_HERE.contains(&op) => Err(format!(
-            "{op} isn't on this Edit server yet: make it with add, update and coded effects instead"
-        )),
         op if ["drop", "flash", "red_flash", "dip", "open", "light_leak", "burn"].contains(&op) => Err(format!(
             "unknown op {op}: it's a transition, {{\"op\": \"transition\", \"kind\": \"{op}\", \"at\": <frame>}}"
         )),
@@ -500,11 +644,21 @@ fn says_who(operation: &Value) -> bool {
 }
 
 /// Applies `operations` to `project` (edit_plan.ts `applyWith`): every one or none.
+#[cfg(test)]
 pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied, String> {
+    apply_measured(project, operations, &Sides::new(), None)
+}
+fn apply_measured(
+    project: &mut Project,
+    operations: &[Value],
+    sides: &Sides,
+    shutter: Option<&(String, f64)>,
+) -> Result<Applied, String> {
     if operations.is_empty() || operations.len() > 2000 {
         return Err("give 1 to 2000 operations".to_owned());
     }
     let mut refs: HashMap<String, Value> = HashMap::new();
+    let mut smooth = Vec::new();
     let mut results = Vec::with_capacity(operations.len());
     let placed: HashMap<String, String> = project
         .clips
@@ -530,7 +684,7 @@ pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied
             let operation = resolve(original.clone(), &refs)?;
             let empty = Map::new();
             let fields = operation.as_object().unwrap_or(&empty);
-            let result = operation_on(project, fields)?;
+            let result = operation_on(project, fields, sides, &mut smooth, shutter)?;
             if let Some(alias) = fields.get("as").and_then(Value::as_str) {
                 if alias.is_empty() || refs.contains_key(alias) {
                     return Err(format!("duplicate or empty alias {alias}"));
@@ -581,6 +735,7 @@ pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied
         return Err(format!("final plan is invalid: {short}; nothing saved"));
     }
     Ok(Applied {
+        smooth,
         results,
         separated,
         zoom_capped,
@@ -589,7 +744,7 @@ pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied
 }
 
 /// Each clip's place and contents, to see what a plan changed.
-fn clip_spans(project: &Project) -> HashMap<String, (i64, i64, String)> {
+pub(crate) fn clip_spans(project: &Project) -> HashMap<String, (i64, i64, String)> {
     project
         .clips
         .iter()
@@ -607,7 +762,7 @@ fn clip_spans(project: &Project) -> HashMap<String, (i64, i64, String)> {
 }
 
 /// The frames a plan touched: every clip added, removed or changed, where it was and where it is.
-fn changed_span(
+pub(crate) fn changed_span(
     before: &HashMap<String, (i64, i64, String)>,
     after: &HashMap<String, (i64, i64, String)>,
 ) -> Option<(i64, i64)> {
@@ -683,7 +838,7 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
         return Err("base_rev is required".into());
     };
     let base = u64::try_from(base).unwrap_or(0);
-    let Some(operations) = call
+    let Some(mut operations) = call
         .args
         .get("operations")
         .and_then(Value::as_array)
@@ -704,7 +859,31 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
     let before = current.project.clone();
     let mut project = (*current.project).clone();
     let spans = clip_spans(&project);
-    let applied = apply_with(&mut project, &operations)?;
+    if operations.len() > 2000 {
+        return Err("give 1 to 2000 operations".into());
+    }
+    for args in operations.iter_mut().filter_map(Value::as_object_mut) {
+        if args.get("op").and_then(Value::as_str) == Some("cover_cut_in") {
+            super::cutin::trim_openings(&project, args).await?;
+        }
+    }
+    let sides = measure(&call, &project, &operations).await;
+    let shutter = if operations.iter().any(|op| {
+        op.get("op").and_then(Value::as_str) == Some("evidence_board")
+            && op.get("shutters") != Some(&Value::Bool(false))
+    }) {
+        let app = call.app.clone();
+        let (prepared, sound) = super::common::blocking(move || {
+            let sound = looks::shutter(&app, &mut project)?;
+            Ok((project, sound))
+        })
+        .await?;
+        project = prepared;
+        Some(sound)
+    } else {
+        None
+    };
+    let applied = apply_measured(&mut project, &operations, &sides, shutter.as_ref())?;
     // The files whose real resolution isn't measured yet are, in the background, for the next plan and the audit.
     {
         let (app, measured) = (std::sync::Arc::clone(&call.app), (*current.project).clone());
@@ -745,12 +924,17 @@ pub async fn apply_edit_plan(call: ToolCall) -> Answer {
         call.app.mcp.show_agent(&landed, false);
         landed
     };
+    let smoothing = if dry_run || applied.smooth.is_empty() {
+        Vec::new()
+    } else {
+        super::footage::smooth_in_background(&call.app, &call.project, &applied.smooth)
+    };
     let mut report = json!({
         "rev": saved.rev,
         "saved": !dry_run,
         "results": applied.results,
         "audit": scoped,
-        "smoothing_started": [],
+        "smoothing_started": smoothing,
     });
     if !applied.zoom_capped.is_empty() {
         if let Some(fields) = report.as_object_mut() {
@@ -865,28 +1049,84 @@ fn review_frames_of(call: &ToolCall) -> Result<Vec<i64>, String> {
 mod tests {
     use super::*;
 
-    /// An operation that isn't here is never offered: not in the plan's list, and said to be refused in its words.
     #[test]
-    fn operations_not_here_are_said_not_offered() {
+    fn restored_plan_operations_are_offered() {
         let declared: Value = serde_json::from_str(include_str!("../tools.json")).unwrap();
-        let tools = declared
+        let plan = declared
             .as_array()
-            .or_else(|| declared["tools"].as_array())
-            .unwrap();
-        let plan = tools
+            .unwrap()
             .iter()
-            .find(|tool| tool["name"] == "apply_edit_plan")
+            .find(|t| t["name"] == "apply_edit_plan")
             .unwrap();
         let offered =
             &plan["inputSchema"]["properties"]["operations"]["items"]["properties"]["op"]["enum"];
-        assert!(offered.as_array().is_some_and(|ops| !ops.is_empty()));
-        assert!(
-            NOT_HERE
-                .iter()
-                .all(|op| !offered.to_string().contains(&format!("\"{op}\""))),
-            "{offered}"
-        );
-        let said = format!("the operations {}, described below", NOT_HERE.join(", "));
-        assert!(plan["description"].as_str().unwrap().contains(&said));
+        for op in [
+            "both_ears",
+            "transition",
+            "cover_cut_in",
+            "film_look",
+            "red_quote",
+            "annotate",
+            "call",
+            "evidence_board",
+        ] {
+            assert!(offered.as_array().unwrap().contains(&json!(op)), "{op}");
+        }
+        assert!(!plan["description"]
+            .as_str()
+            .unwrap()
+            .contains("NOT HERE YET"));
+    }
+    #[test]
+    fn house_looks_and_dips_make_valid_clips() {
+        for op in [
+            json!({"op":"film_look","start":0,"end":60,"soft_edges":true,"tag":"hello"}),
+            json!({"op":"call","start":0,"end":60}),
+            json!({"op":"red_quote","face":[0,20],"text":"hello","start":0,"duration":60}),
+            json!({"op":"annotate","notes":[{"point":[10,20],"text":"hello"}],"start":0,"duration":60}),
+        ] {
+            let mut p = Project::new("p".into(), "one".into(), Default::default());
+            apply_with(&mut p, &[op]).unwrap();
+            assert!(p.clips.len() >= 2);
+        }
+        for kind in [
+            "dip",
+            "open",
+            "flash",
+            "red_flash",
+            "burn",
+            "light_leak",
+            "drop",
+        ] {
+            let mut p = Project::new("p".into(), "one".into(), Default::default());
+            apply_with(&mut p, &[json!({"op":"transition","at":30,"kind":kind})]).unwrap();
+            assert_eq!(p.clips.len(), 1);
+            if kind == "dip" {
+                assert_eq!(p.clips[0].keyframes["opacity"][1].value, 0.92);
+            }
+        }
+    }
+    #[test]
+    fn selected_picture_moves_its_linked_audio_to_the_measured_side_or_stereo() {
+        let mut p = Project::new("p".into(), "paired".into(), Default::default());
+        for (kind, track, id) in [("video", "v1", "picture"), ("audio", "a1", "sound")] {
+            p.clips.push(clip_from(json!({"id":id,"type":kind,"media":"interview","source_in":0,"track":track,"start":0,"duration":60,"link":"pair"}),"clip").unwrap());
+        }
+        let mut args = json!({"select":{"ids":["picture"]}});
+        let sides = Sides::from([("interview".into(), Some(SoundChannel::Right))]);
+        let result = both_ears(&mut p, args.as_object().unwrap(), &sides).unwrap();
+        assert_eq!(result["clips"], json!(["sound"]));
+        assert_eq!(clip_json(p.clip("sound").unwrap())["channel"], "right");
+        args["side"] = json!("stereo");
+        both_ears(&mut p, args.as_object().unwrap(), &Sides::new()).unwrap();
+        assert_eq!(clip_json(p.clip("sound").unwrap())["channel"], "stereo");
+    }
+    #[test]
+    fn board_keeps_centres_and_notes() {
+        let mut p = Project::new("p".into(), "board".into(), Default::default());
+        p.media.push(serde_json::from_value(json!({"id":"photo","name":"face","kind":"image","width":1280,"height":720,"duration":0,"path":"face.jpg"})).unwrap());
+        let result=apply_with(&mut p,&[json!({"op":"evidence_board","items":[{"media":"photo","at":30,"label":"one"},{"media":"photo","at":60,"label":"two"}],"start":10,"end":120,"illustrative":true,"title":"Photos"})]).unwrap();
+        assert_eq!(result.results[0]["centred"], json!([30, 60]));
+        assert_eq!(p.markers.len(), 2);
     }
 }

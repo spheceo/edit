@@ -1024,12 +1024,45 @@ pub async fn remove_time(call: ToolCall) -> Answer {
 
 /// Packs clips down onto lower tracks where they fit and drops the empty ones.
 pub async fn tidy_tracks_tool(call: ToolCall) -> Answer {
-    let (_, (moved, removed)) = save(&call, |project| Ok(tidy_tracks(project, None, None)))?;
-    Ok(text(if moved == 0 && removed == 0 {
-        "tracks already tidy".to_owned()
+    let all = call.flag("move_others") == Some(true);
+    let entries = call.app.store.changes.of(&call.project);
+    let turn = call
+        .app
+        .agent
+        .turn_now(&call.project)
+        .map(|(at, _)| at.saturating_sub(1000));
+    let mut clips = HashSet::new();
+    let mut tracks = HashSet::new();
+    for change in entries.iter().rev() {
+        if turn.is_none() && change.by != "agent" {
+            break;
+        }
+        if change.by != "agent" || turn.is_some_and(|at| change.at < at) {
+            continue;
+        }
+        clips.extend(
+            change
+                .touched
+                .iter()
+                .filter_map(|key| key.strip_prefix("clips:")),
+        );
+        tracks.extend(change.tracks.iter().flatten().map(String::as_str));
+    }
+    let (_, (moved, removed)) = save(&call, |project| {
+        Ok(tidy_tracks(
+            project,
+            Some(&|clip| all || clips.contains(clip.id.as_str())),
+            Some(&|track| all || tracks.contains(track.id.as_str())),
+        ))
+    })?;
+    let scope = if all {
+        ""
     } else {
-        format!("moved {moved} clip(s) down, removed {removed} empty track(s)")
-    }))
+        "; only clips and tracks touched this turn (move_others: true packs the whole edit)"
+    };
+    Ok(text(format!(
+        "moved {moved} clip(s) down, removed {removed} empty track(s){scope}"
+    )))
 }
 
 // ------------------------------------------------------------------ markers (markers.ts)
@@ -1138,7 +1171,7 @@ pub fn marker_listing(project: &Project, span: Option<(i64, i64)>) -> Vec<String
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-fn add_timeline_marker(project: &mut Project, frame: i64, name: &str, note: &str) {
+pub(super) fn add_timeline_marker(project: &mut Project, frame: i64, name: &str, note: &str) {
     project
         .markers
         .retain(|marker| !(same(&marker.name, name) && (marker.frame - frame).abs() <= 1));

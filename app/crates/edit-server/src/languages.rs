@@ -12,15 +12,13 @@
 //!     house voice) as a voice-over project of its own (`<name> (voice-over, es)`, voice.rs), each take played at the
 //!     speed that fits its cut-in (0.85–1.2); a take outside that is translated again tighter or looser and spoken
 //!     once more, and one still outside plays at the speed that fits (within 0.75–1.35, else it stays in English);
+//!   - every coded effect is copied with its words in the language and rendered (effects_in.rs), and every earlier
+//!     video of ours the edit plays is exported in the language (earlier_videos.rs), each the clip's media there;
 //!   - the footage keeps its own sound, and nothing moves on the timeline.
 //!
 //! Only what isn't up to date is done again (`untranslated`), so a revision costs only its own lines, and every export
 //! in a language runs this first (routes/exports.rs). The page reads which languages are being made and why one
 //! failed (`GET /api/projects/{id}/languages`, the `languages` event) and starts one (`POST`, body `{language}`).
-//!
-//! Not here yet (each said in the report's `left`, so the agent tells the person): a coded effect copied with its
-//! words in the language and rendered (effects.ts' copies), and the team's earlier videos the edit plays exported in
-//! the language (their projects found by title or by length on YouTube).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -196,7 +194,8 @@ pub fn state_of(id: &str) -> Value {
     json!({ "running": running, "failed": failed })
 }
 
-fn told(app: &App, id: &str) {
+/// The page told what `state_of` says now.
+pub fn told(app: &App, id: &str) {
     let mut event = state_of(id);
     if let Some(fields) = event.as_object_mut() {
         fields.insert("type".to_owned(), json!("languages"));
@@ -223,6 +222,17 @@ impl Drop for Going {
 /// Makes `code` of project `id`, or brings it up to date with the edit: one at a time per language, the page told as
 /// it goes.
 pub async fn translate(app: &Arc<App>, id: &str, code: &str) -> Result<Translated, String> {
+    translate_until(app, id, code, None).await
+}
+
+/// `translate`, where nothing past frame `until` of the edit is played (an earlier video another edit plays only so
+/// far): its own earlier videos are exported only that far.
+pub async fn translate_until(
+    app: &Arc<App>,
+    id: &str,
+    code: &str,
+    until: Option<i64>,
+) -> Result<Translated, String> {
     let key = format!("{id} {code}");
     let turn = Arc::clone(TURNS.lock().entry(key.clone()).or_default());
     *GOING.lock().entry(key.clone()).or_default() += 1;
@@ -230,8 +240,15 @@ pub async fn translate(app: &Arc<App>, id: &str, code: &str) -> Result<Translate
     FAILURES.lock().remove(&key);
     told(app, id);
     let done = {
-        let _turn = turn.lock().await;
-        translate_now(app, id, code).await
+        // Nested translations may form a cycle (A plays B, B plays A).
+        // Don't wait on a project that is already translating in this language.
+        let _turn = if until.is_some() {
+            turn.try_lock()
+                .map_err(|_| "the earlier video is already being translated")?
+        } else {
+            turn.lock().await
+        };
+        translate_now(app, id, code, until).await
     };
     match &done {
         Ok(report) => {
@@ -254,18 +271,26 @@ pub async fn translate(app: &Arc<App>, id: &str, code: &str) -> Result<Translate
     done
 }
 
-/// Whether the edit is already all in `code` (nothing a translation would do), so an export needn't wait for one.
+/// Whether the edit is already all in `code` (nothing a translation would do), so an export needn't wait for one. An
+/// edit playing what may be an earlier video of ours is always looked at again: that one may have changed since.
 pub fn ready_in(project: &Project, code: &str) -> bool {
-    untranslated(project, code, |clip| {
-        matches!(clip.content, ClipContent::Text { .. })
-    })
-    .is_empty()
+    crate::effects_in::all_in(project, code)
+        && crate::earlier_videos::none_played(project, code)
+        && untranslated(project, code, |clip| {
+            matches!(clip.content, ClipContent::Text { .. })
+        })
+        .is_empty()
         && narration(project)
             .iter()
             .all(|line| untranslated(project, code, |clip| clip.id == line.clip.id).is_empty())
 }
 
-async fn translate_now(app: &Arc<App>, id: &str, code: &str) -> Result<Translated, String> {
+async fn translate_now(
+    app: &Arc<App>,
+    id: &str,
+    code: &str,
+    until: Option<i64>,
+) -> Result<Translated, String> {
     if !known(code) {
         return Err(format!(
             "Edit doesn't make edits in \"{code}\" yet ({})",
@@ -308,31 +333,10 @@ async fn translate_now(app: &Arc<App>, id: &str, code: &str) -> Result<Translate
     report.texts = keep(app, id, code, words)?;
     fitted(app, id, code).await?;
     placed(app, id, code)?;
-    // A coded effect in the language is its own copy, rendered: not on this server yet.
-    let effects = project
-        .clips
-        .iter()
-        .filter(|clip| {
-            let ClipContent::Video { media, .. } = &clip.content else {
-                return false;
-            };
-            let media = project.media(media);
-            media.is_some_and(|media| media.effect.is_some())
-                && !up_to_date(
-                    clip,
-                    project
-                        .languages
-                        .get(code)
-                        .and_then(|language| language.clips.get(&clip.id)),
-                    media,
-                )
-        })
-        .count();
-    if effects > 0 {
-        report.left.push(format!(
-            "{effects} coded effect clip(s) stay in English: this Edit server doesn't make an effect in another language yet"
-        ));
-    }
+    let effects = crate::effects_in::made(app, id, code, &mut report.left).await?;
+    report.effects = keep(app, id, code, effects)?;
+    let earlier = crate::earlier_videos::made(app, id, code, &mut report.left, until).await?;
+    report.earlier = keep(app, id, code, earlier)?;
     spoken(app, &project, code, &all, &lines, &mut report).await?;
     // Voice-overs that aren't the script's cut-ins stay as they are.
     let others = untranslated(&project, code, |clip| match &clip.content {
@@ -408,8 +412,8 @@ fn neutral(code: &str) -> Option<&'static str> {
     }
 }
 
-/// The rules every translation keeps, for the on-screen words and the narration alike.
-fn rules(code: &str) -> String {
+/// The rules every translation keeps, for the on-screen words, the narration and the effects alike.
+pub fn rules(code: &str) -> String {
     let name = language_name(code);
     [
         format!("You translate a finished YouTube true-crime video from English into {name} ({code}), for viewers who speak {name} natively."),

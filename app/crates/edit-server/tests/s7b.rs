@@ -901,7 +901,7 @@ async fn the_script_tools_research_answer_the_import_and_reset_the_edit() {
         json!({ "url": "https://feedback.spheceo.com/r/abc" }),
     )
     .await;
-    assert!(review.contains("isn't on this Edit server yet"), "{review}");
+    assert!(review.contains("Frame.io share link"), "{review}");
 
     // Someone edits, then the agent asks to reset: declined, nothing changes; accepted, the first layout is back.
     app.store

@@ -27,7 +27,11 @@ fn note(jobs: &Jobs, build: &str, now: u64) -> std::io::Result<()> {
     let last = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    if last.as_ref().and_then(|v| v["build"].as_str()) == Some(build) {
+    if last
+        .as_ref()
+        .and_then(|v| v.get("build").and_then(Value::as_str))
+        == Some(build)
+    {
         return Ok(());
     }
     let rows = jobs.list();
@@ -115,19 +119,26 @@ async fn allowed(app: &App, j: &Job) -> Result<(), String> {
             .query("reviews:get", &json!({"sourceId":target}))
             .await
             .map_err(|e| e.message())?;
-        if reviews::approved_version(app, target).is_some() || !review["approved"].is_null() {
+        if reviews::approved_version(app, target).is_some()
+            || review.get("approved").is_some_and(|a| !a.is_null())
+        {
             return Err("review approved".into());
         }
         let own = j
             .args
             .get("languages")
-            .and_then(|v| v[0].as_str())
+            .and_then(|v| v.get(0).and_then(Value::as_str))
             .unwrap_or(crate::in_language::ORIGINAL);
         let listed = app.exports.list(app.store.home(), id);
         let chosen = reviews::shareable(&listed, j.args.get("path").and_then(Value::as_str), own)
             .ok_or("export missing")?;
         let live = app.store.get(id).ok_or("project gone")?;
-        if chosen.timeline.as_deref() != Some(exports::timeline_hash(&live.project).as_str()) {
+        if chosen.timeline.as_deref()
+            != Some(
+                exports::timeline_hash(&crate::in_language::in_language(&live.project, own))
+                    .as_str(),
+            )
+        {
             return Err("edit changed since export".into());
         }
     } else if app

@@ -4,9 +4,7 @@
 //! A sound lands its "hit" marker (else its start) on each time asked, on a free audio track above A1; the same sound
 //! already within half a second of a time gives way to it; a music bed longer than its file is tiled through it.
 //!
-//! Not here yet: matching a sound's loudness (`loudness`, `under_speech`, `set_loudness`, `level_footage`: the
-//! footage's speech measured from its transcripts), `smooth_slow_motion` (B-roll's smoothing queue, S7), `listen`
-//! (listen.ts) and a typing sound fitted to its lines.
+//! Loudness targets use the part that plays and take precedence over manual gain.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -348,9 +346,6 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
     let Some(sound_id) = call.string("id").map(str::to_owned) else {
         return Err("id is required".into());
     };
-    if call.arg("loudness").is_some() || call.arg("under_speech").is_some() {
-        return Err("matching a sound's loudness (loudness, under_speech) isn't on this Edit server yet: give volume_db instead".into());
-    }
     let project = live(&call.app, &call.project)?.project;
     let times = sound_times(&project, &call.args)?;
     let sound = crate::library::find(&call.app, &sound_id).await?;
@@ -360,9 +355,30 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
     let seconds = call.number("seconds").filter(|seconds| *seconds > 0.0);
     let lead = call.number("lead").filter(|lead| *lead >= 0.0);
     let fade_out = call.number("fade_out").unwrap_or(0.0).max(0.0);
+    let loudness = call.number("loudness");
+    let under = call.number("under_speech");
+    let (gain, level) = if loudness.is_some() || under.is_some() {
+        let current = live(&call.app, &call.project)?.project;
+        let id = media_id.clone();
+        blocking(move||{
+        let (target,prefix)=if let Some(value)=loudness{(value,String::new())}else{
+          let speech=super::footage::footage_loudness(&current).map_err(|why|format!("under_speech needs the edit's speech to measure ({why}); give loudness in LUFS instead"))?;
+          (speech-under.unwrap_or_default(),format!("; speech is {speech:.1} LUFS"))
+        };
+        let media=current.media(&id).ok_or("sound media vanished")?;
+        let hit=media.markers.iter().find(|m|m.name==crate::library::HIT).map_or(0.,|m|m.time);
+        let from=seconds.map_or(0.,|n|(hit-lead.unwrap_or(n/2.)).max(0.));
+        let length=seconds.unwrap_or(media.duration).min(media.duration-from);
+        let (measured,_)=super::footage::levels(std::path::Path::new(&media.path),from,length)?;
+        let db=(target-measured).clamp(-40.,12.);
+        Ok((db,format!("{prefix}; it measures {measured:.1} LUFS, so volume {db:+.1} dB puts it at {:.1} LUFS",measured+db)))
+      }).await?
+    } else {
+        (call.number("volume_db").unwrap_or(0.), String::new())
+    };
     #[allow(clippy::cast_possible_truncation)]
     let placing = Placing {
-        volume_db: call.number("volume_db").unwrap_or(0.0) as f32,
+        volume_db: gain as f32,
         seconds,
         lead,
         fade_out,
@@ -376,7 +392,7 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
     let (_, said) = save(&call, |project| {
         place_sound(project, &media_id, &name, &[], &times, &placing)
     })?;
-    Ok(text(said))
+    Ok(text(format!("{said}{level}")))
 }
 
 /// Edit's own sound effects (sfx.ts): the name, the file in assets/sfx and its hit (seconds).
@@ -404,7 +420,7 @@ fn sound_bytes(file: &str) -> Option<&'static [u8]> {
 }
 
 /// The sound's file in `<home>/sfx`, written if missing (sfx.ts `path`).
-fn sound_path(app: &App, file: &str) -> Result<PathBuf, String> {
+pub(super) fn sound_path(app: &App, file: &str) -> Result<PathBuf, String> {
     let data = sound_bytes(file).ok_or_else(|| format!("no sound file {file}"))?;
     let (stem, extension) = file.rsplit_once('.').unwrap_or((file, "wav"));
     let out = app

@@ -961,13 +961,13 @@ async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
         none.json()["error"],
         "export the whole edit first: a review shares an export"
     );
-    let other_language = client
+    let unknown_language = client
         .post(
             &format!("/api/projects/{id}/share"),
-            json!({ "languages": ["es"] }),
+            json!({ "languages": ["no-such-language"] }),
         )
         .await;
-    assert_eq!(other_language.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(unknown_language.status, StatusCode::BAD_REQUEST);
     let bad_language = client
         .post(
             &format!("/api/projects/{id}/share"),
@@ -1006,6 +1006,17 @@ async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
         return;
     };
     remember(&client, &id, &exported, 60);
+    let chunks = edit_server::exports::chunk_folder(&client.app.store.cache_dir(), &id);
+    std::fs::create_dir_all(&chunks).unwrap();
+    std::fs::write(
+        chunks.join("manifest-v1.json"),
+        json!({
+            "output":exported,"fps":30,"size":exported.metadata().unwrap().len(),
+            "chunks":[{"key":"first","frames":30,"at":0},{"key":"second","frames":30,"at":30}]
+        })
+        .to_string(),
+    )
+    .unwrap();
     let started = client
         .post(&format!("/api/projects/{id}/review/share"), json!({}))
         .await;
@@ -1042,6 +1053,11 @@ async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
     assert_eq!(published["posterKey"], format!("{prefix}/poster.jpg"));
     assert_eq!(published["meta"]["timeline"], json!(timeline));
     assert_eq!(published["meta"]["durationMs"], 2000);
+    assert!(published["meta"]["sections"].is_array());
+    if !cfg!(target_os = "macos") {
+        assert!(chunks.join("review/x264/first.mp4").is_file());
+        assert!(chunks.join("review/x264/second.mp4").is_file());
+    }
 
     // The export itself goes up behind it, at full quality, and the review is told.
     until("the full-quality upload is told", || {

@@ -55,6 +55,7 @@ pub async fn transcript_of(
     };
     hearing::transcribe(app, &path, media.has_audio, &names, false, false);
     let started = Instant::now();
+    let mut refined = false;
     let mut revoiced = false;
     let mut reheard = false;
     loop {
@@ -68,6 +69,29 @@ pub async fn transcript_of(
                     .ok()
                     .flatten()
                     .ok_or_else(|| format!("{}'s transcript couldn't be read", media.name))?;
+                // Only the foreground timeline can request paid refinement. A background
+                // scan keeps its rough words until the editor chooses the cuts.
+                if let (Some(project), Some(heard)) = (project, transcript.heard.as_deref()) {
+                    let uses = crate::watch::sound_uses(project, &media.id);
+                    if !refined && !uses.is_empty() {
+                        refined = true;
+                        let missing = !crate::transcribe::hears_all(Some(heard), &uses);
+                        let again = !missing
+                            && !heard.is_empty()
+                            && needs_names(&path, &transcript, &names);
+                        if (missing || again)
+                            && hearing::refine(app, &path, &uses, &names, again).await?
+                        {
+                            if let Err(error) = crate::speakers::name_now(app, &path).await {
+                                diag::warn(
+                                    "speakers",
+                                    &format!("{}: naming the kept voices: {error}", media.name),
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if !revoiced && transcript.voices.as_deref() != Some(crate::voices::MODEL) {
                     revoiced = true;
                     let cloud = media.cloud.as_ref().map(|cloud| cloud.source.clone());
@@ -138,7 +162,11 @@ static REHEARD: parking_lot::Mutex<BTreeSet<(String, Vec<String>)>> =
 
 /// Whether `path`, heard whole without most of `names`, is to be heard again for them now (said once a run).
 fn reheard_for(path: &str, transcript: &Transcript, names: &[String]) -> bool {
-    if transcript.heard.is_some() || crate::names::covers(&transcript.keyterms, names) {
+    transcript.heard.is_none() && needs_names(path, transcript, names)
+}
+
+fn needs_names(path: &str, transcript: &Transcript, names: &[String]) -> bool {
+    if crate::names::covers(&transcript.keyterms, names) {
         return false;
     }
     let mut asked: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();

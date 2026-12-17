@@ -482,10 +482,7 @@ pub fn operation(
     }
     for (i, shot) in args.shots.iter().enumerate() {
         if shot.media.is_none() && shot.desktop.is_none() {
-            return Err(format!(
-                "shot {}: media (footage or a picture) or desktop (a Windows screen)",
-                i + 1
-            ));
+            return Err(format!("shot {}: give footage or a picture", i + 1));
         }
     }
     let drop = match args.into.as_deref() {
@@ -528,12 +525,23 @@ pub fn operation(
         let n = i + 1;
         let id = shot.media.as_deref().unwrap_or_default();
         let media = project.media(id);
-        if shot.desktop.is_some() || media.is_some_and(|m| m.kind == MediaKind::Image) {
-            return Err(format!("shot {n}: the Windows desktop and Photo Viewer are retired; code the graphic as an effect or choose video footage"));
+        if shot.desktop.is_some() {
+            return Err(format!(
+                "shot {n}: use a coded effect for a Windows screen, or supply a picture or video"
+            ));
         }
         let media = media.ok_or_else(|| format!("shot {n}: no media {id}"))?;
         if media.kind == MediaKind::Audio {
             return Err(format!("shot {n}: {id} is audio"));
+        }
+        if media.kind == MediaKind::Image {
+            if shot.source_in != 0. {
+                return Err(format!("shot {n}: a still picture starts at zero"));
+            }
+            if args.dissolve && n < args.shots.len() {
+                extend[i] = DISSOLVE;
+            }
+            continue;
         }
         let (start, end) = spans[i];
         let speed = shot.speed();
@@ -585,7 +593,6 @@ pub fn operation(
         }
         let (start, end) = spans[i];
         let duration = end - start + extend[i];
-        let speed = shot.speed();
         let label = shot
             .name
             .clone()
@@ -594,6 +601,11 @@ pub fn operation(
         let media = project
             .media(shot.media.as_deref().unwrap_or_default())
             .ok_or("media disappeared")?;
+        let speed = if media.kind == MediaKind::Image {
+            1.
+        } else {
+            shot.speed()
+        };
         let (fill, x, y) = framing::fill(
             &View::new(project),
             media,
@@ -756,6 +768,21 @@ mod tests {
         assert!(b.keyframes["scale"][0].value > a.keyframes["scale"][0].value);
         let look = p.clip(result["look"].as_str().unwrap()).unwrap();
         assert_eq!((look.fade_in, look.fade_out), (8, 8));
+    }
+
+    #[test]
+    fn a_photo_covers_the_narration_without_optical_flow() {
+        let mut p = fixture();
+        p.media[0].kind = MediaKind::Image;
+        p.media[0].duration = 0.;
+        let mut smoothing = Vec::new();
+        let args = json!({"cut_in":1,"shots":[{"media":"m1","smooth":true}]});
+        let result = operation(&mut p, args.as_object().unwrap(), &mut smoothing).unwrap();
+        assert!(smoothing.is_empty());
+        let clip = p
+            .clip(result["shots"][0]["clip"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(clip.duration, 300);
     }
 
     #[test]

@@ -2625,7 +2625,7 @@ fn watch_dir(app: &App, source: &str) -> PathBuf {
 }
 
 /// Each stretch of `media` the timeline plays (source seconds), as the transcript must hear it.
-fn sound_uses(project: &Project, media: &str) -> Vec<[f64; 2]> {
+pub(crate) fn sound_uses(project: &Project, media: &str) -> Vec<[f64; 2]> {
     let fps = project.fps();
     project
         .clips

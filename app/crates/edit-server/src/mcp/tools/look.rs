@@ -4,9 +4,7 @@
 //! coded effects drawn live from their code where their renders aren't of it yet (effects/live.rs), and sent as a JPEG
 //! for the model (`encode_for_agent`).
 //!
-//! Not here yet: a look in another language (`language`, languages.ts) or with the channel's watermark
-//! (`watermark`), `look_at_media`'s `zoom` and `pick: "auto"` (frame_picks.ts), and the wait for effects' renders
-//! before drawing (`wait_for_effects`: they're drawn live meanwhile, and the picture says so).
+//! Language and channel marks are applied to a private copy, as in export.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -64,6 +62,58 @@ pub(crate) fn caption_with(caption: String, said: Option<String>) -> String {
     }
 }
 
+// Only renders visible at the requested moments. A failure, cancellation,
+// changed code or the deadline returns control to the live drawing fallback.
+async fn wait_effects(call: &ToolCall, project: &Project, frames: &[i64]) -> Result<(), String> {
+    use crate::effects::render::{start_renders, Trigger};
+    use std::time::Duration;
+    let ids: std::collections::HashSet<_> = project
+        .clips
+        .iter()
+        .filter_map(|clip| match &clip.content {
+            edit_core::ClipContent::Video { media, .. }
+                if frames
+                    .iter()
+                    .any(|f| *f >= clip.start && *f < clip.start + clip.duration) =>
+            {
+                Some(media)
+            }
+            _ => None,
+        })
+        .collect();
+    let app = call.app.clone();
+    let id = call.project.clone();
+    let pending = blocking(move || Ok(app.effects.needed(&app.store, &id))).await?;
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(if call.flag("wait_for_effects") == Some(true) {
+            600
+        } else {
+            20
+        });
+    for need in pending
+        .into_iter()
+        .filter(|n| !n.fresh && ids.contains(&n.media.id))
+    {
+        let Some(effect) = need.current else { continue };
+        let app = &call.app;
+        let task = async {
+            let _ = start_renders(app, &call.project, Some(&need.name), Trigger::Automatic).await;
+            while app
+                .effects
+                .renders
+                .running(&call.project, &need.name, &effect.key)
+                .is_some_and(|r| !r.cancelled())
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, task).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub async fn render_frame(call: ToolCall) -> Answer {
     let found = live(&call.app, &call.project)?;
     let fps = found.project.fps();
@@ -71,14 +121,47 @@ pub async fn render_frame(call: ToolCall) -> Answer {
         .int("frame")
         .or_else(|| call.number("time").map(|time| floor(time * fps)))
         .unwrap_or(0);
-    if call
-        .string("language")
-        .is_some_and(|code| !code.trim().is_empty() && code.trim() != "original")
-    {
-        return Err("render_frame in another language isn't on this Edit server yet: look at the edit as it is".into());
+    let mut found = found;
+    if found.project.media.iter().any(|m| m.effect.is_some()) {
+        wait_effects(&call, &found.project, &[frame]).await?;
+        found = live(&call.app, &call.project)?;
     }
+    let code = call
+        .string("language")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if !code.is_empty() && code != crate::in_language::ORIGINAL {
+        if !found.project.languages.contains_key(&code) {
+            return Err(format!("this edit isn't in {code} yet (translate_edit makes it)").into());
+        }
+        found.project = Arc::new(crate::in_language::in_language(&found.project, &code));
+    }
+    let mut mark_note = "";
     if call.flag("watermark") == Some(true) {
-        return Err("render_frame with the channel's watermark isn't on this Edit server yet: look without it".into());
+        crate::channels::refresh(&call.app).await;
+        let picked = call
+            .app
+            .channels
+            .channel_of(found.project.channel.as_deref())
+            .and_then(|c| crate::channel_marks::mark_for(&c))
+            .ok_or("this project's channel has no watermark set")?;
+        let mark = crate::exports::resolve_mark(&call.app, &picked).await?;
+        let end = found.project.duration().max(frame.saturating_add(1)).max(1);
+        let spans = crate::exports::story_spans(&found.project, 0, end);
+        mark_note = if spans.iter().any(|(a, b)| *a <= frame && frame < *b) {
+            " (with channel watermark)"
+        } else {
+            " (channel watermark outside Story spans)"
+        };
+        found.project = Arc::new(crate::channel_marks::with_watermark(
+            &found.project,
+            0,
+            end,
+            &mark.logo,
+            &spans,
+            &mark.look,
+        )?);
     }
     let max = call
         .int("max_size")
@@ -88,7 +171,10 @@ pub async fn render_frame(call: ToolCall) -> Answer {
     let first = images.into_iter().next().ok_or("nothing was rendered")?;
     #[allow(clippy::cast_precision_loss)]
     let caption = caption_with(
-        format!("frame {frame} ({}s)", fixed(frame as f64 / fps, 2)),
+        format!(
+            "frame {frame} ({}s){mark_note}",
+            fixed(frame as f64 / fps, 2)
+        ),
         said,
     );
     Ok(blocking(move || picture(&first, caption)).await?)
@@ -146,6 +232,14 @@ async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
     let end = call.number("end").unwrap_or(length).min(length.max(start));
     let (times, next) = dense_times(start, end, every);
     let frames: Vec<i64> = times.iter().map(|time| floor(time * fps)).collect();
+    let refreshed;
+    let found = if call.flag("wait_for_effects") == Some(true) {
+        wait_effects(call, &found.project, &frames).await?;
+        refreshed = live(&call.app, &call.project)?;
+        &refreshed
+    } else {
+        found
+    };
     let settings = &found.project.settings;
     let mut content = Vec::new();
     let mut said_effects = None;
@@ -268,6 +362,12 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
                 .collect()
         }
     };
+    let found = if call.flag("wait_for_effects") == Some(true) {
+        wait_effects(&call, &found.project, &frames).await?;
+        live(&call.app, &call.project)?
+    } else {
+        found
+    };
     let count = frames.len();
     let (budget, columns) = sheet_args(&call, count);
     let settings = &found.project.settings;
@@ -325,6 +425,60 @@ const EVERY_FRAME_SHEETS: usize = 10;
 pub const FULL_MOST: usize = 8;
 const FULL_BUDGET: u32 = 4784;
 
+#[derive(Clone, Copy)]
+struct Zoom {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+impl Zoom {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn of(call: &ToolCall, media: &Media) -> Result<Option<Self>, String> {
+        let Some(value) = call.arg("zoom").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        if media.kind == MediaKind::Audio {
+            return Err("nothing to zoom into in audio".into());
+        }
+        let n = |k: &str| {
+            value
+                .get(k)
+                .and_then(Value::as_f64)
+                .map(|v| v.round() as u32)
+                .ok_or("zoom requires x, y, width and height in pixels")
+        };
+        let x = n("x")?.min(media.width.saturating_sub(16));
+        let y = n("y")?.min(media.height.saturating_sub(16));
+        let w = n("width")?.min(media.width - x);
+        let h = n("height")?.min(media.height - y);
+        if w < 16 || h < 16 {
+            return Err("zoom needs at least 16 by 16 pixels".into());
+        }
+        Ok(Some(Self { x, y, w, h }))
+    }
+    fn crop(self, image: RgbaImage) -> Result<RgbaImage, String> {
+        if self.x + self.w > image.width || self.y + self.h > image.height {
+            return Err("the decoded frame is too small for this zoom".into());
+        }
+        let mut pixels = Vec::new();
+        for y in self.y..self.y + self.h {
+            let from = (y as usize * image.width as usize + self.x as usize) * 4;
+            pixels.extend_from_slice(
+                image
+                    .pixels
+                    .get(from..from + self.w as usize * 4)
+                    .ok_or("incomplete frame")?,
+            );
+        }
+        Ok(RgbaImage {
+            width: self.w,
+            height: self.h,
+            pixels,
+        })
+    }
+}
+
 /// A sheet of `media`'s frames at `times` (seconds of the file), budgeted and laid out as asked (blocking).
 fn media_sheet(
     media: &Media,
@@ -332,17 +486,35 @@ fn media_sheet(
     times: &[f64],
     budget: u32,
     columns: Option<u32>,
+    zoom: Option<Zoom>,
 ) -> Result<RgbaImage, String> {
     edit_engine::util::with_below(true, || {
         let plan = sheet::plan(
             times.len().max(1),
-            (media.width.max(2), media.height.max(2)),
+            zoom.map_or((media.width.max(2), media.height.max(2)), |z| (z.w, z.h)),
             budget,
             columns,
             true,
         );
         let side = plan.cell_width.max(plan.cell_height);
-        let images = render::media_frames_at(media, Some(cache), times, side)?;
+        let images = if let Some(z) = zoom {
+            let mut cropped = Vec::new();
+            for time in times {
+                let image = render::media_frames_at(
+                    media,
+                    Some(cache),
+                    &[*time],
+                    media.width.max(media.height),
+                )?
+                .into_iter()
+                .next()
+                .ok_or("no frame decoded")?;
+                cropped.push(render::downscale(&z.crop(image)?, side));
+            }
+            cropped
+        } else {
+            render::media_frames_at(media, Some(cache), times, side)?
+        };
         let labels: Vec<String> = (1..=images.len()).map(|n| n.to_string()).collect();
         Ok(sheet::compose(&images, &labels, Some(times), &plan))
     })
@@ -415,9 +587,7 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
             .clamp(1, 24),
     )
     .unwrap_or(12);
-    if call.arg("zoom").is_some() {
-        return Err("look_at_media's zoom isn't on this Edit server yet: look at the whole frame (detail \"full\" for its own pixels)".into());
-    }
+    let zoom = Zoom::of(&call, &media)?;
     let cache = call.app.store.cache_dir();
     if call.flag("every_frame") == Some(true)
         || call.string("detail") == Some("full")
@@ -446,6 +616,23 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
             }
         })
         .collect();
+    let raw = if call.string("pick") == Some("auto") && media.kind == MediaKind::Video {
+        let path = media.path.clone();
+        let scan_cache = cache.clone();
+        let picks = blocking(move || {
+            let light = edit_engine::media::light_preview(&scan_cache, Path::new(&path));
+            let input = light.as_deref().and_then(Path::to_str).unwrap_or(&path);
+            super::frame_picks::scan(input, start, span_end, count)
+        })
+        .await?;
+        if picks.is_empty() {
+            raw
+        } else {
+            picks
+        }
+    } else {
+        raw
+    };
     let decode: Vec<f64> = if fps > 0.0 {
         raw.iter()
             .map(|time| floor_frame_time(*time, fps, long))
@@ -462,7 +649,7 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
             .join(", ")
     );
     Ok(blocking(move || {
-        let composed = media_sheet(&media, &cache, &decode, budget, columns)?;
+        let composed = media_sheet(&media, &cache, &decode, budget, columns, zoom)?;
         picture(&composed, caption)
     })
     .await?)
@@ -477,6 +664,7 @@ async fn study(
     end: f64,
     count: usize,
 ) -> Answer {
+    let zoom = Zoom::of(call, &media)?;
     let full = call.string("detail") == Some("full");
     let every = call.flag("every_frame") == Some(true);
     let most = if full {
@@ -570,7 +758,7 @@ async fn study(
             let caption = format!("{}: {}, at full size", media.id, said(time));
             out.extend(
                 blocking(move || {
-                    let composed = media_sheet(&media, &cache, &[at], FULL_BUDGET, None)?;
+                    let composed = media_sheet(&media, &cache, &[at], FULL_BUDGET, None, zoom)?;
                     picture(&composed, caption)
                 })
                 .await?,
@@ -613,7 +801,7 @@ async fn study(
             let cache = cache.clone();
             out.extend(
                 blocking(move || {
-                    let composed = media_sheet(&media, &cache, &decoded, budget, columns)?;
+                    let composed = media_sheet(&media, &cache, &decoded, budget, columns, zoom)?;
                     picture(&composed, caption)
                 })
                 .await?,

@@ -92,7 +92,9 @@ async fn the_picker_browses_folders_and_makes_new_ones_inside_home() {
     assert_eq!(listed["path"], json!(path));
     assert_eq!(listed["parent"], json!(mine.to_string_lossy()));
     let places = listed["places"].as_array().unwrap();
-    assert_eq!(places.last().unwrap()["name"], "Home");
+    // Home ends the places; the drives plugged in (none on CI, any here) come after it.
+    let last_local = places.iter().rfind(|one| one["drive"] != true);
+    assert_eq!(last_local.unwrap()["name"], "Home");
     assert!(
         places.iter().any(|one| one["name"] == "Downloads"),
         "{places:?}"

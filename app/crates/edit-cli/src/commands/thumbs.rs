@@ -14,7 +14,7 @@
 //!   idea <id> ["<message>" | stop]             one idea; a message to its Claude, followed; its turn stopped
 //!   overlay <picture> --name "<name>" [--id <id>] [--note "<where it goes>"]
 //!                                              one of the team's overlays, added for everyone (an id it has already:
-//!                                              that overlay changed), then read back and compared
+//!                                              that overlay changed), then looked up in the cloud's list
 //!
 //! A thumbnail or idea is named by its id, a part of it (its start, 3+ letters; any part, 5+), or its title (whole,
 //! else a part only it has). What's saved lands in --out (else a fresh temp folder), its path printed; what Claude is
@@ -403,8 +403,9 @@ fn js_slice(text: &str, units: usize) -> String {
         .collect()
 }
 
-/// `edit overlay <picture>`: one of the team's overlays added (or the one of that id changed), then read back, so it's
-/// said to be there only when the cloud gives the same picture.
+/// `edit overlay <picture>`: one of the team's overlays added (or the one of that id changed), then asked for by its id,
+/// so it's said to be there only when the cloud's list has it. The picture itself comes from this computer's copy
+/// (thumbnails/assets.rs `cached`); that it reached the cloud is the upload's own answer.
 async fn overlay(client: &Client, given: &Flags) -> Res<()> {
     given.check(&["name", "id", "note"], OVERLAY_USAGE)?;
     let (Some(name), [file]) = (given.get("name"), given.rest.as_slice()) else {

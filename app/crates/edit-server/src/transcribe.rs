@@ -20,6 +20,8 @@
 //!
 //! Not here yet: reading a pieced cloud proxy from its original (S5's `analysisInput`).
 
+pub(crate) mod joined;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -281,7 +283,36 @@ impl Transcript {
     pub fn read(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         let value: Value = serde_json::from_slice(&bytes).ok()?;
-        Self::from_json(&value)
+        let transcript = Self::from_json(&value)?;
+        // Older Edit transcripts predate coverage. Script and ideas caches
+        // also use these models and keep their own speaker annotations.
+        if path
+            .file_name()
+            .is_some_and(|name| name == "transcript.json")
+            && transcript.heard.is_none()
+            && matches!(
+                transcript.model.as_str(),
+                "apple-speech" | "youtube-captions"
+            )
+        {
+            return Some(transcript.into_rough());
+        }
+        Some(transcript)
+    }
+
+    pub(crate) fn into_rough(self) -> Self {
+        Self {
+            rough: Some(self.model.clone()),
+            model: self.model,
+            language: self.language,
+            heard: Some(Vec::new()),
+            words: self
+                .words
+                .into_iter()
+                .map(|w| Word::new(w.text, w.start, w.end))
+                .collect(),
+            ..Self::default()
+        }
     }
 
     /// As it's always been written: its fields in order, the maps sorted and left out when empty, each word's speaker

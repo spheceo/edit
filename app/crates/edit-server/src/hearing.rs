@@ -7,11 +7,11 @@
 //! had stands. Sound with its music removed has its source's words on the same clock: taken from there once the
 //! source has them, never paid for twice.
 //!
-//! Not here yet: the free first words of a long file (Apple's recogniser and YouTube's captions, first_hearing.ts:
-//! S7's), words shared by another machine's hearing of a cloud source (`wholeTranscript`, S5), pyannote's voices laid
-//! over Scribe's (voices.rs says whether the relay's flag is on) and the voices named (speakers.ts). A transcript
-//! Scribe heard only part of is heard whole when more of it is asked for (`refine`), rather than only the stretches
-//! kept (S7's joined hearing).
+//! Long imports try timed captions then Apple. Scribe hears only new stretches
+//! in one recording, with independent speaker IDs for each paid hearing.
+
+mod first;
+mod kept;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -192,7 +192,7 @@ pub fn transcribe(
         let keyterms = keyterms_for;
         let target = app.media.paths(&source).transcript;
         let began = std::time::Instant::now();
-        let heard = transcribe::transcribe_file(&app, &source, &target, &keyterms, again).await;
+        let heard = first::run(&app, &source, &target, &keyterms, again, whole).await;
         diag::info(
             "media",
             &format!(
@@ -380,58 +380,7 @@ pub async fn refine(
     let Some(transcript) = Transcript::read(&target) else {
         return Ok(false);
     };
-    if !again && transcribe::hears_all(transcript.heard.as_deref(), kept) {
-        return Ok(false);
-    }
-    let length = transcribe::seconds(Path::new(source)).await;
-    let name = log::label_of(source);
-    let rough = transcript
-        .rough
-        .clone()
-        .unwrap_or_else(|| transcript.model.clone());
-    log::line(&format!(
-        "{name}: Scribe to hear all {} of it{}, replacing {}'s words",
-        log::clock(length),
-        if again {
-            format!(" again, for the case's {} names", keyterms.len())
-        } else {
-            String::new()
-        },
-        log::said(Some(&rough))
-    ));
-    let began = std::time::Instant::now();
-    let work = target.with_file_name("kept");
-    let _ = std::fs::create_dir_all(&work);
-    let whole = work.join("whole.json");
-    let heard = transcribe::transcribe_file(app, source, &whole, keyterms, false).await;
-    if let Err(error) = heard {
-        log::line(&format!(
-            "{name}: Scribe's hearing failed ({error}); what it answered is kept for the next try"
-        ));
-        return Err(error.to_string());
-    }
-    // What naming or the watch wrote meanwhile stays: the new words take the old ones' place.
-    let mut now = Transcript::read(&whole).ok_or("the new words don't read")?;
-    if let Some(before) = Transcript::read(&target) {
-        now.speakers = before.speakers;
-        now.roles = before.roles;
-        now.colors = before.colors;
-        now.looks = before.looks;
-        now.cameras = before.cameras;
-    }
-    crate::files::write_atomic(&target, now.serialize().as_bytes())
-        .map_err(|error| error.to_string())?;
-    let _ = std::fs::remove_dir_all(&work);
-    #[allow(clippy::cast_possible_truncation)]
-    let took = began.elapsed().as_millis() as u64;
-    log::line(&format!(
-        "{name}: now {} for all {}, {} words, in {}",
-        log::said(Some(&now.model)),
-        log::clock(length),
-        log::count(now.words.len()),
-        log::took(took)
-    ));
-    Ok(true)
+    kept::refine(app, source, &target, transcript, kept, keyterms, again).await
 }
 
 /// The transcript kept for `source`, if any.

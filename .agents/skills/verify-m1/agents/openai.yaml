@@ -1,4 +1,0 @@
-interface:
-  display_name: "Verify Edit on M1"
-  short_description: "Test Edit in isolation on the linked M1 and return a recording"
-  default_prompt: "Use $verify-m1 to verify the current Edit changes on the linked Mac and return the recording."

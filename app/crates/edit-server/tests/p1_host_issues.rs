@@ -92,7 +92,9 @@ async fn the_picker_browses_folders_and_makes_new_ones_inside_home() {
     assert_eq!(listed["path"], json!(path));
     assert_eq!(listed["parent"], json!(mine.to_string_lossy()));
     let places = listed["places"].as_array().unwrap();
-    assert_eq!(places.last().unwrap()["name"], "Home");
+    // Home ends the places; the drives plugged in (none on CI, any here) come after it.
+    let home_last = places.iter().filter(|one| one["drive"] != true).last();
+    assert_eq!(home_last.unwrap()["name"], "Home");
     assert!(
         places.iter().any(|one| one["name"] == "Downloads"),
         "{places:?}"
@@ -201,7 +203,7 @@ async fn the_picker_browses_folders_and_makes_new_ones_inside_home() {
     assert_eq!(outside.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         outside.json()["error"],
-        "New folders go inside your home folder"
+        "New folders go inside your home folder or on a drive"
     );
     let missing = client.post("/api/fs/folder", json!({ "path": path })).await;
     assert_eq!(missing.json()["error"], "path and name are required");

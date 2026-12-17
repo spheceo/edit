@@ -273,8 +273,8 @@ async fn a_stop_is_asked_after_the_window_goes() {
     let home = Home::new();
     let client = Client::open(&home);
     let renders = &client.app.effects.renders;
-    let first = renders.begin_beneath("p1").unwrap();
-    let second = renders.begin_beneath("p1").unwrap();
+    let first = renders.begin_preparation("p1").unwrap();
+    let second = renders.begin_preparation("p1").unwrap();
     assert_eq!(
         client.get("/api/health").await.json()["busy"],
         json!(["effects:p1"])
@@ -295,7 +295,7 @@ async fn a_stop_is_asked_after_the_window_goes() {
         .expect("the stop is asked within 300 ms");
     renders.stop();
     assert!(second.cancel.load(std::sync::atomic::Ordering::Acquire));
-    assert!(renders.begin_beneath("p2").is_err());
+    assert!(renders.begin_preparation("p2").is_err());
     drop(second);
     assert!(renders.busy_projects().is_empty());
 }

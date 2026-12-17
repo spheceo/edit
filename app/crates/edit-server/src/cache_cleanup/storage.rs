@@ -174,7 +174,8 @@ mod tests {
         }
     }
 
-    // Free space snapshots in the last Bun storage_machines fixture.
+    // Rust replacement for apps/server/test/storage_machines.test.ts.
+    // Model both RAM floors as well as the separate 15 GB retention target.
     #[test]
     fn historical_disk_profiles_keep_their_recordings_above_the_cache_reserve() {
         let work = [2 * GB, 11 * GB / 2, 12 * GB, 53 * GB];
@@ -184,11 +185,22 @@ mod tests {
             ("Sphe", 17, 1),
             ("kenobi", 24, 2),
         ] {
-            let kept = work
-                .iter()
-                .filter(|&&bytes| targets(bytes, 0, 8 << 30).1 <= free * GB)
-                .count();
-            assert_eq!(kept, count, "{machine}");
+            for (memory, floor) in [(8 << 30, 3 * GB), (16 << 30, 2 * GB)] {
+                let kept = work
+                    .iter()
+                    .filter(|&&bytes| {
+                        let (minimum, wanted) = targets(bytes, 0, memory);
+                        assert_eq!(minimum, bytes + floor, "{machine}");
+                        assert_eq!(
+                            may_fit(free * GB, minimum, Some(0)),
+                            free * GB >= bytes + floor,
+                            "{machine}"
+                        );
+                        wanted <= free * GB
+                    })
+                    .count();
+                assert_eq!(kept, count, "{machine}");
+            }
         }
         for bytes in work {
             for memory in [8 << 30, 16 << 30] {

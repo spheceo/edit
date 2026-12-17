@@ -461,7 +461,14 @@ struct Ready {
 
 /// Refuses a recording this computer has no room to add: `size` still to come down, its piece of the preview, and the
 /// preview copied with it on the end.
-fn check_room(app: &App, dir: &Path, size: f64, ms: f64) -> Result<(), String> {
+async fn check_room(app: &Arc<App>, dir: &Path, size: f64, ms: f64) -> Result<(), String> {
+    let (owner, folder) = (Arc::clone(app), dir.to_owned());
+    tokio::task::spawn_blocking(move || recording_room(&owner, &folder, size, ms))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn recording_room(app: &App, dir: &Path, size: f64, ms: f64) -> Result<(), String> {
     // The preview's bytes a millisecond, and the piece kept beside the copy it's joined into.
     let pieces = if ms > 0.0 { ms * 125.0 } else { size / 5.0 };
     let base = std::fs::metadata(store::proxy_path(dir)).map_or(0.0, |meta| meta.len() as f64);
@@ -608,7 +615,8 @@ async fn prepare(
     names: &[String],
 ) -> Result<Ready, String> {
     job.check()?;
-    check_room(app, dir, 0.0, 0.0)?;
+    check_room(app, dir, 0.0, 0.0).await?;
+    job.check()?;
     job.stage(&format!("Downloading “{}”", piece.named()));
     let got = scripting::or_stopped(job, fetch(app, dir, piece)).await??;
     let title = piece.title.clone().unwrap_or_else(|| title_of(&got.name));
@@ -618,7 +626,8 @@ async fn prepare(
     if found.duration_ms <= 0.0 || (!found.video && !found.audio) {
         return Err(format!("{title} has no length, picture or sound"));
     }
-    check_room(app, dir, 0.0, found.duration_ms)?;
+    check_room(app, dir, 0.0, found.duration_ms).await?;
+    job.check()?;
     let slot = slot_of(&piece.key);
     let segment = dir.join(WORK).join("segments").join(format!("{slot}.mp4"));
     if !media::readable(&segment).await {

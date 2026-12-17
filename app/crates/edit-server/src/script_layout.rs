@@ -28,7 +28,7 @@ fn js_round(value: f64) -> f64 {
     (value + 0.5).floor()
 }
 
-fn frames(value: f64) -> i64 {
+pub(crate) fn frames(value: f64) -> i64 {
     #[allow(clippy::cast_possible_truncation)]
     {
         js_round(value) as i64

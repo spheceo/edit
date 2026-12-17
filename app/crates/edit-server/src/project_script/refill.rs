@@ -26,6 +26,34 @@ fn belongs(block: &ScriptBlock, file: &str) -> bool {
     matches!(block, ScriptBlock::Footage{file: own,..} if own == file) && gone_without(block)
 }
 
+// A solid card has no source offset. After a ripple trim we cannot tell
+// which end changed unless the script itself records the new source range.
+fn check_card_lengths(p: &Project, file: &str) -> Result<(), String> {
+    for block in &p.script.as_ref().ok_or(ABSENT)?.blocks {
+        if !belongs(block, file) {
+            continue;
+        }
+        let ScriptBlock::Footage {
+            start,
+            end,
+            cut,
+            clip: Some(id),
+            ..
+        } = block
+        else {
+            continue;
+        };
+        let Some(card) = p.clip(id) else { continue };
+        let [from, to] = cut.unwrap_or([*start, *end]);
+        if matches!(card.content, ClipContent::Solid { .. })
+            && card.duration != script_layout::frames((to - from) * p.fps())
+        {
+            return Err("A missing footage card changed length. Restore its original length or set its source range before retrying.".into());
+        }
+    }
+    Ok(())
+}
+
 // An answer and a fetch for the same file must not race. Share the
 // import's claim, releasing on early errors, task cancellation and panic.
 struct Claim {
@@ -91,6 +119,7 @@ fn begin(app: &App, id: &str, file: &str, url: Option<&str>) -> Result<Attempt, 
     if !blocks.iter().any(|b| belongs(b, file)) {
         return Err(ABSENT.into());
     }
+    check_card_lengths(p, file)?;
     let (target, project) = if let Some(url) = url.map(str::trim) {
         let replacement = preview::footage_file(url).ok_or(
             "Give a link to one video: a Google Drive file or a YouTube video (not a folder or a Doc).",
@@ -293,6 +322,7 @@ fn fill_cards(
     cut: &[Excerpt],
     added: &[String],
 ) -> Result<(), String> {
+    check_card_lengths(p, file)?;
     let mut blocks = p.script.as_ref().ok_or(ABSENT)?.blocks.clone();
     for block in &mut blocks {
         if !belongs(block, file) {
@@ -454,6 +484,25 @@ mod tests {
             );
         }
         assert_eq!(project_state::unanswered_files(&p).len(), 1);
+    }
+
+    #[test]
+    fn a_trimmed_card_needs_a_known_source_range_for_both_picture_and_sound() {
+        let mut p = layout();
+        let cut = imported(&mut p, "video");
+        let second = script_layout::frames(p.fps());
+        p.clips[0].duration -= second;
+        let before = p.clips.clone();
+        assert!(fill_cards(&mut p, MISSING, std::slice::from_ref(&cut), &["m1".into()]).is_err());
+        assert_eq!(p.clips, before);
+        if let ScriptBlock::Footage { cut, .. } = &mut p.script.as_mut().unwrap().blocks[0] {
+            *cut = Some([13., 15.]);
+        }
+        fill_cards(&mut p, MISSING, &[cut], &["m1".into()]).unwrap();
+        let picture = &p.clips[0];
+        assert!(matches!(picture.content, ClipContent::Video { source_in, .. } if source_in == 3.));
+        assert!(p.clips.iter().any(|c| c.link == picture.link
+            && matches!(c.content, ClipContent::Audio { source_in, .. } if source_in == 3.)));
     }
 
     #[test]

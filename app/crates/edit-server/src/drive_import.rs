@@ -394,17 +394,24 @@ async fn import_now(
         return Err("there's no video in that Drive folder".to_owned());
     }
     let root = app.store.uploads_dir(id).join("drive");
-    let coming = files
-        .iter()
-        .map(|one| {
-            missing(
-                &root.join(&one.id).join(safe(&one.name)),
-                one.size.unwrap_or_default(),
-            )
-        })
-        .fold(0u64, u64::saturating_add);
-    let needed = coming.saturating_add(coming.div_ceil(4));
-    crate::cache_cleanup::admit(app, &root, needed, "This import", "import it again")?;
+    // The size scan and a possible foreground cleanup both do blocking disk I/O.
+    let owner = Arc::clone(app);
+    let (root, files) = tokio::task::spawn_blocking(move || {
+        let coming = files
+            .iter()
+            .map(|one| {
+                missing(
+                    &root.join(&one.id).join(safe(&one.name)),
+                    one.size.unwrap_or_default(),
+                )
+            })
+            .fold(0u64, u64::saturating_add);
+        let needed = coming.saturating_add(coming.div_ceil(4));
+        crate::cache_cleanup::admit(&owner, &root, needed, "This import", "import it again")?;
+        Ok::<_, String>((root, files))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let mut paths = Vec::new();
     let mut fetched = Vec::new();
     for one in &files {

@@ -1777,7 +1777,7 @@ fn stem(name: &str) -> String {
 }
 
 /// A Drive case's recordings, listed once and kept beside them (`drive/manifest.json`), the person's skips left out.
-async fn drive_items(app: &App, dir: &Path, script: &mut Value) -> Result<Vec<Item>, Failure> {
+async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<Vec<Item>, Failure> {
     let path = dir.join("drive").join("manifest.json");
     let manifest = match read_json(&path) {
         Some(kept) => kept,
@@ -1831,8 +1831,18 @@ async fn drive_items(app: &App, dir: &Path, script: &mut Value) -> Result<Vec<It
             "No recordings are left to import from this folder.",
         ));
     }
+    let (owner, folder) = (Arc::clone(app), dir.to_owned());
+    tokio::task::spawn_blocking(move || {
+        drive_room(&owner, &folder, &manifest, &items)?;
+        Ok(items)
+    })
+    .await
+    .map_err(|e| Failure::new(e.to_string()))?
+}
+
+fn drive_room(app: &App, dir: &Path, manifest: &Value, items: &[Item]) -> Result<(), Failure> {
     let mut need = 1_000_000_000u64;
-    for item in &items {
+    for item in items {
         let Some(size) = manifest
             .get("recordings")
             .and_then(|rows| rows.get(item.index))
@@ -1849,13 +1859,10 @@ async fn drive_items(app: &App, dir: &Path, script: &mut Value) -> Result<Vec<It
             .saturating_add(crate::drive_import::missing(&dest, size))
             .saturating_add(size.div_ceil(5).saturating_mul(2));
     }
-    crate::cache_cleanup::admit(app, dir, need, "This import", "retry").map_err(|message| {
-        Failure {
-            message,
-            ..Failure::no_room(need)
-        }
-    })?;
-    Ok(items)
+    crate::cache_cleanup::admit(app, dir, need, "This import", "retry").map_err(|message| Failure {
+        message,
+        ..Failure::no_room(need)
+    })
 }
 
 /// A compilation's videos, looked up once and kept beside them (`compilation/videos.json`), the person's skips left

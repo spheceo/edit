@@ -91,7 +91,7 @@ impl Others for Live {
                 .unwrap_or_default();
             return Outcome::pending(format!("importing {title}{stage}"));
         }
-        if !body["firstBuild"].is_null() {
+        if body.get("firstBuild").is_some_and(|v| !v.is_null()) {
             return Outcome::pending(format!("starting {title}'s build"));
         }
         if let Some(row) = app.jobs.get(&key_of("script", id, "")).filter(Job::live) {
@@ -113,7 +113,7 @@ impl Others for Live {
             ));
         }
         let job = app.script.jobs.status(&data, id).unwrap_or_default();
-        if job["running"] == true {
+        if job.get("running") == Some(&Value::Bool(true)) {
             return Outcome::pending(
                 string(&job, "stage")
                     .filter(|s| !s.is_empty())
@@ -124,17 +124,20 @@ impl Others for Live {
             at.as_u64()
                 .is_some_and(|at| at >= spec.since.saturating_sub(RECENT_MS))
         };
-        let failure = &share["shareFailed"];
+        let failure = share.get("shareFailed").unwrap_or(&Value::Null);
         if recent(&failure["at"]) {
             return Outcome::failed(format!("share failed: {}", text(failure, "error")));
         }
-        let review = &body["review"];
-        if recent(&job["finishedAt"]) {
+        let review = body.get("review").unwrap_or(&Value::Null);
+        if job.get("finishedAt").is_some_and(recent) {
             let error = text(&job, "error");
             if !error.is_empty() {
                 return Outcome::failed(error);
             }
-            let proposals = body["proposals"].as_array().map_or(0, Vec::len);
+            let proposals = body
+                .get("proposals")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
             let mut line = one_line(text(&job, "report"));
             if line.is_empty() {
                 line = format!("{title} done");
@@ -145,10 +148,10 @@ impl Others for Live {
                     ))
                 }
             }
-            return Outcome::done(line).with(json!({"report":job["report"],"proposals":proposals,"revision":body["revision"],"url":review["url"],"version":review["version"]}));
+            return Outcome::done(line).with(json!({"report":job.get("report"),"proposals":proposals,"revision":body.get("revision"),"url":review["url"],"version":review["version"]}));
         }
         if recent(&review["sharedAt"]) {
-            return Outcome::done(format!("{} v{}",text(review,"url"),review["version"])).with(json!({"url":review["url"],"version":review["version"],"revision":body["revision"]}));
+            return Outcome::done(format!("{} v{}",text(review,"url"),review["version"])).with(json!({"url":review["url"],"version":review["version"],"revision":body.get("revision")}));
         }
         Outcome::none(format!(
             "no build, revision, or share of {title} is running or just ended"
@@ -169,7 +172,7 @@ impl Others for Live {
             let data = store::data_dir(app.store.home());
             let body = script(&data, id).ok_or_else(|| Outcome::none(format!("no script {id}")))?;
             (
-                body["review"].clone(),
+                body.get("review").cloned().unwrap_or_default(),
                 crate::script::reviews::notes_of(&data, id)
                     .iter()
                     .filter(|n| n["deleted"] != true)
@@ -180,9 +183,14 @@ impl Others for Live {
             let id = spec.project.as_deref().unwrap_or_default();
             let state = reviews::read(&app);
             (
-                state["shared"][id].clone(),
-                state["notes"]
-                    .as_object()
+                state
+                    .get("shared")
+                    .and_then(|all| all.get(id))
+                    .cloned()
+                    .unwrap_or_default(),
+                state
+                    .get("notes")
+                    .and_then(Value::as_object)
                     .into_iter()
                     .flat_map(|rows| rows.values())
                     .filter(|n| n["project"] == id)
@@ -201,8 +209,11 @@ impl Others for Live {
         let app = self.0.upgrade()?;
         let state = reviews::read(&app);
         Some(Shared {
-            url: string(&state["shared"][project], "url"),
-            newest: reviews::newest_version(&app, project).and_then(|v| v["n"].as_u64()),
+            url: state
+                .get("shared")
+                .and_then(|all| all.get(project))
+                .and_then(|row| string(row, "url")),
+            newest: reviews::newest_version(&app, project).and_then(|v| v.get("n")?.as_u64()),
         })
     }
 
@@ -222,17 +233,20 @@ impl Others for Live {
             .map_err(|e| e.message())?;
         Ok(Some(CloudReview {
             url: string(&review, "url"),
-            versions: review["versions"].as_array().map(|rows| {
-                rows.iter()
-                    .filter_map(|v| {
-                        Some(Version {
-                            n: v["n"].as_u64()?,
-                            deleted: v["deleted"] == true,
-                            meta: v["meta"].as_object().cloned().unwrap_or_default(),
+            versions: review
+                .get("versions")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|v| {
+                            Some(Version {
+                                n: v.get("n")?.as_u64()?,
+                                deleted: v["deleted"] == true,
+                                meta: v["meta"].as_object().cloned().unwrap_or_default(),
+                            })
                         })
-                    })
-                    .collect()
-            }),
+                        .collect()
+                }),
         }))
     }
 

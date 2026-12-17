@@ -203,6 +203,90 @@ fn located(anchor: Option<&Value>, text: &[u16]) -> Option<(usize, usize, String
     Some((at, end, String::from_utf16_lossy(text.get(at..end)?)))
 }
 
+/// Exact hearing can insert words before a producer's note. Move both
+/// endpoints by word ID, using the corrected text and the UI's UTF-16 offsets.
+/// Keep a detached note on the clip instead of guessing between repeated quotes.
+pub(super) fn retime_notes(source: &Clip, clip: &mut Clip, old: &[Word], new: &[Word]) {
+    let Some(notes) = clip.body.get_mut("notes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if notes.is_empty() {
+        return;
+    }
+    let from = spans_of(old, source.start, source.end);
+    let to = spans_of(new, clip.start, clip.end);
+    let text = |spans: &[(usize, usize)], words: &[Word]| {
+        spans
+            .iter()
+            .filter_map(|(i, _)| words.get(*i))
+            .map(|w| w.said.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .encode_utf16()
+            .collect::<Vec<_>>()
+    };
+    let before = text(&from, old);
+    let after = text(&to, new);
+    let offset = |at: usize, end: bool| {
+        let &(i, base) = from.iter().rev().find(|(_, pos)| *pos <= at)?;
+        let word = old.get(i)?;
+        let &(j, now) = to
+            .iter()
+            .find(|(j, _)| new.get(*j).is_some_and(|w| w.id == word.id))?;
+        let replacement = new.get(j)?;
+        let local = at - base;
+        if local == 0 {
+            Some(now)
+        } else if end && local == units(&word.said) {
+            Some(now + units(&replacement.said))
+        } else if word.said == replacement.said {
+            Some(now + local)
+        } else {
+            None
+        }
+    };
+    for note in notes {
+        let Some(anchor) = note.get("anchor") else {
+            continue;
+        };
+        let moved = (|| {
+            let quote = store::text(anchor, "quote")
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            if quote.is_empty() {
+                return None;
+            }
+            let at = usize::try_from(anchor.get("start")?.as_u64()?).ok()?;
+            let at = if before.get(at..at.checked_add(quote.len())?) == Some(&quote[..]) {
+                at
+            } else {
+                let mut hits = before
+                    .windows(quote.len())
+                    .enumerate()
+                    .filter(|(_, w)| *w == quote);
+                let (first, _) = hits.next()?;
+                if hits.next().is_some() {
+                    return None;
+                }
+                first
+            };
+            let start = offset(at, false)?;
+            let end = offset(at + quote.len(), true)?;
+            let quote = String::from_utf16(after.get(start..end)?).ok()?;
+            if quote.is_empty() || quote.chars().count() > 6000 || end > 200_000 {
+                return None;
+            }
+            Some(json!({"start":start,"end":end,"quote":quote}))
+        })();
+        let fields = store::object(note);
+        if let Some(anchor) = moved {
+            fields.insert("anchor".into(), anchor);
+        } else {
+            fields.remove("anchor");
+        }
+    }
+}
+
 /// A split clip's notes, each with the piece that says the word its anchor starts on, its offsets moved into that
 /// piece's text. An unanchored note, or one whose first word was cut, stays on the first piece.
 #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]

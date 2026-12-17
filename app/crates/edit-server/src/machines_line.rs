@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -168,7 +168,7 @@ enum Command {
         on_error: OnError,
     },
     Unwatch(String),
-    Follow(u64, Follower),
+    Follow(u64, Follower, Arc<AtomicBool>),
     Unfollow(u64),
     Read {
         id: String,
@@ -233,6 +233,16 @@ impl Drop for WatchHandle {
 pub struct FollowHandle {
     line: Weak<Line>,
     id: u64,
+    registered: Arc<AtomicBool>,
+}
+
+impl FollowHandle {
+    // Another watch may have opened this socket before the team feed
+    // started. Keep polling until the actor can deliver notices to us.
+    pub fn live(&self) -> bool {
+        self.registered.load(Ordering::Acquire)
+            && self.line.upgrade().is_some_and(|line| line.feed_live())
+    }
 }
 
 impl Drop for FollowHandle {
@@ -316,8 +326,10 @@ impl Line {
     /// Hears the team's feed (topics, or `None` for anything) until the handle is dropped; keeps the line open.
     pub fn follow(self: &Arc<Self>, listener: Follower) -> FollowHandle {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        self.send(Command::Follow(id, listener));
+        let registered = Arc::new(AtomicBool::new(false));
+        self.send(Command::Follow(id, listener, Arc::clone(&registered)));
         FollowHandle {
+            registered,
             line: Arc::downgrade(self),
             id,
         }
@@ -692,8 +704,9 @@ impl Actor {
                     }
                 }
             }
-            Command::Follow(id, listener) => {
+            Command::Follow(id, listener, registered) => {
                 self.followers.insert(id, listener);
+                registered.store(true, Ordering::Release);
                 self.idle_since = None;
                 self.start();
             }

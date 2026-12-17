@@ -1230,6 +1230,34 @@ async fn scripts_on_disk_are_listed_read_renamed_noted_marked_and_deleted_as_bun
 // ── Edits and versions ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn competing_corrections_cannot_both_commit_the_same_revision() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    let dir = put_script(&client, &bun_script(SCRIPT, "Concurrent edit"));
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let change = |text: &'static str| {
+        let app = Arc::clone(&client.app);
+        let ready = Arc::clone(&barrier);
+        tokio::spawn(async move {
+            let data = edit_server::script::data_of(&app);
+            ready.wait().await;
+            edit_server::script::edits::correct_word(&app.script, &data, SCRIPT, 1., "w00002", text)
+                .map(|_| text)
+                .map_err(|e| e.message)
+        })
+    };
+    let a = change("walked");
+    let b = change("ran");
+    let (one, two) = (a.await.unwrap(), b.await.unwrap());
+    let (won, lost) = if one.is_ok() { (one, two) } else { (two, one) };
+    assert_eq!(lost.unwrap_err(), "This script changed. Reload it.");
+    let after = read_json(&dir.join("script.json"));
+    assert_eq!(after["revision"], 2);
+    assert_eq!(after["corrections"]["w00002"], won.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edits_check_the_revision_and_every_save_is_a_version_that_can_be_restored() {
     let _turn = SERIAL.lock().await;
     let home = Home::new();
@@ -1527,7 +1555,11 @@ async fn two_machines_share_a_script_through_the_cloud_under_its_lock() {
             .is_some_and(|script| script["title"] == "Second title")
     })
     .await;
-    assert!(!world.lock().unwrap().objects.contains_key(&body_key));
+    // B can finish pulling before A's separate delete request reaches R2.
+    until("A removes the old body", || {
+        !world.lock().unwrap().objects.contains_key(&body_key)
+    })
+    .await;
 
     // B takes over: B may write, A can't, and B's change comes to A.
     let taken = b

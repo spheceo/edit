@@ -562,6 +562,42 @@ const unapprove: Port = {
   },
 };
 
+function folderOf(key: string): string {
+  return key.slice(0, key.lastIndexOf("/"));
+}
+
+function languageFile(entry: unknown): entry is { code: string; key: string; fullKey?: unknown } {
+  return !!entry && typeof entry === "object"
+    && "code" in entry && typeof entry.code === "string"
+    && "key" in entry && typeof entry.key === "string";
+}
+
+// A version may have been replaced while a Mac was uploading its download.
+// Match against the current row inside the transaction, including on retries.
+function editDownloadPatch(before: Args, patch: Args): Args {
+  if ("share" in patch) return patch;
+  const progress = patch.fullUpload as { folder?: string } | undefined;
+  if (progress && typeof before.fullKey === "string") return {};
+  if (typeof before.downloadFolder === "string") {
+    if (progress && progress.folder !== before.downloadFolder) return {};
+    if (typeof patch.fullKey === "string" && folderOf(patch.fullKey) !== before.downloadFolder) return {};
+  }
+  // Each machine sends the language list it read. Keep only matching
+  // download completions so one machine cannot erase another's changes.
+  if (Object.keys(patch).length !== 1 || !Array.isArray(patch.languages)) return patch;
+  const incoming = (patch.languages as unknown[]).filter(languageFile);
+  if (!incoming.some((entry) => "fullKey" in entry)) return patch;
+  if (!Array.isArray(before.languages)) return {};
+  return {
+    languages: before.languages.map((current: unknown) => {
+      if (!languageFile(current)) return current;
+      const file = incoming.find((entry) => entry.code === current.code && entry.key === current.key);
+      if (typeof file?.fullKey !== "string" || folderOf(file.fullKey) !== folderOf(current.key)) return current;
+      return { ...current, fullKey: file.fullKey };
+    }),
+  };
+}
+
 const setMeta: Port = {
   kind: "mutation",
   async run(ctx, raw) {
@@ -579,7 +615,8 @@ const setMeta: Port = {
       if (!args.meta || typeof args.meta !== "object" || Array.isArray(args.meta)) throw fail("invalid", "meta is an object of the fields to set.");
       if (keyValues(args.meta).some((key) => !reviewKeyAllowed(app, key))) throw fail("invalid", `Every key must sit under ${app}/reviews/.`);
       const before = row.meta && typeof row.meta === "object" && !Array.isArray(row.meta) ? (row.meta as Record<string, unknown>) : {};
-      const meta = { ...before, ...(args.meta as Record<string, unknown>) };
+      const patch = args.meta as Args;
+      const meta = { ...before, ...(app === "edit" ? editDownloadPatch(before, patch) : patch) };
       if (jsonBytes(meta) > REVIEW_LIMITS.metaBytes) throw fail("invalid", "meta would be larger than 512 KB.");
       await docs.patch("reviewVersions", row._id, { meta });
       // A key the merge replaced names a file nothing else may need.

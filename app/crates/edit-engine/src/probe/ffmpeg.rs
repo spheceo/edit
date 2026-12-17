@@ -158,11 +158,42 @@ fn open_error(lines: &[String]) -> String {
         )
 }
 
-/// The demuxer's own log lines (`[in#0/<format> @ 0x…] …`), without the prefix.
+/// FFmpeg 9 names the input (`in#0/wav`), FFmpeg 7 logs just the demuxer
+/// (`wav`). Accept only demuxer records from the older unnumbered prefix,
+/// so filter and network lines still reach their own parsers.
 fn demuxer_line(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("[in#0/")?;
-    let (_, rest) = rest.split_once("] ")?;
-    Some(rest)
+    let (prefix, rest) = line.strip_prefix('[')?.split_once("] ")?;
+    if prefix.starts_with("in#0/") {
+        return Some(rest);
+    }
+    let (name, _) = prefix.split_once(" @ 0x")?;
+    if name.contains(['#', '/']) {
+        return None;
+    }
+    (rest.starts_with("read_frame_internal ")
+        || rest.starts_with("format: start_time: ")
+        || (rest.starts_with("stream ") && rest.contains(": start_time: ")))
+    .then_some(rest)
+}
+
+#[test]
+fn input_timings_survive_both_trace_formats() {
+    for prefix in ["wav", "in#0/wav"] {
+        let lines = [
+            format!("[{prefix} @ 0x123] stream 0: start_time: NOPTS duration: 0.4"),
+            format!("[{prefix} @ 0x123] format: start_time: NOPTS duration: 0.4 (estimate from stream) bitrate=707 kb/s"),
+            "Input #0, wav, from 'boom.wav':".into(),
+            "  Stream #0:0, 5, 1/44100: Audio: pcm_s16le ([1][0][0][0] / 0x0001), 44100 Hz, mono, s16, 705 kb/s".into()
+        ];
+        assert!(lines.iter().all(|line| worth_keeping(line)));
+        let info = parse_dump(&lines).unwrap();
+        assert_eq!(info.format.duration, Some(0.4));
+        assert_eq!(info.streams.first().and_then(|s| s.duration), Some(0.4));
+    }
+    assert!(!worth_keeping(
+        "[in#1/wav @ 0x123] format: start_time: NOPTS duration: 2.0"
+    ));
+    assert!(worth_keeping("[Parsed_showinfo_0 @ 0x123] n:1"));
 }
 
 /// A time as av_ts2timestr writes it (seconds, or NOPTS).
@@ -901,7 +932,7 @@ type Handed = (usize, Option<i64>, Option<i64>, i64, u32);
 /// The packets FFmpeg's demuxer handed on, once each: those read while the
 /// file was opened (before its dump) are handed on again from a buffer
 /// without being logged, unless the demuxer went back and read them again.
-fn packets_logged(lines: &[String]) -> Vec<Handed> {
+fn packets_logged(lines: &[String], info: &Info) -> Vec<Handed> {
     let mut before: Vec<Logged> = Vec::new();
     let mut after: Vec<Logged> = Vec::new();
     let mut opened = false;
@@ -948,6 +979,25 @@ fn packets_logged(lines: &[String]) -> Vec<Handed> {
     before.retain(|packet| !reread.contains(&packet.0));
     for stream in streams {
         fill_reordered_dts(&mut before, stream);
+    }
+    // FFmpeg 7 logs the first Matroska AAC packet before it knows the
+    // frame size. libavformat fills that buffered duration in later. Only
+    // restore it when the next packet confirms the exact timestamp gap.
+    if info.format.name.starts_with("matroska") {
+        for audio in info
+            .streams
+            .iter()
+            .filter(|s| s.codec.as_deref() == Some("aac"))
+        {
+            let mut packets = before.iter_mut().filter(|p| p.0 == audio.index);
+            if let (Some(first), Some(next)) = (packets.next(), packets.next()) {
+                if let (Some(start), Some(end)) = (first.1, next.1) {
+                    if first.3 == 0 && next.3 > 0 && end.checked_sub(start) == Some(next.3) {
+                        first.3 = next.3;
+                    }
+                }
+            }
+        }
     }
     before.extend(after);
     before
@@ -1036,7 +1086,7 @@ pub(super) fn packets(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    let mut logged = packets_logged(&run.lines);
+    let mut logged = packets_logged(&run.lines, &info);
     if seek.is_some() {
         // A seek reads afresh after the dump: those read opening it aren't handed on.
         let opened = run
@@ -1045,7 +1095,7 @@ pub(super) fn packets(
             .position(|line| line.starts_with("Input #0, "))
             .unwrap_or(0);
         let after: Vec<_> = run.lines.get(opened..).unwrap_or_default().to_vec();
-        logged = packets_logged(&after);
+        logged = packets_logged(&after, &info);
     }
     Ok(logged
         .into_iter()
@@ -1090,7 +1140,7 @@ pub(super) fn first_packet(
     };
     let (index, tb) = stream;
     let seconds = |ts: i64| six(ts as f64 * (tb.num as f64 / tb.den as f64));
-    Ok(packets_logged(&run.lines)
+    Ok(packets_logged(&run.lines, &info)
         .into_iter()
         .find(|packet| packet.0 == index)
         .map(|(stream, pts, dts, duration, flags)| Packet {
@@ -1118,7 +1168,7 @@ pub(super) fn count_listed(list: &Path, limit: Duration) -> Result<u64, String> 
         .first()
         .map(|stream| stream.index)
         .ok_or("the join has no picture")?;
-    Ok(packets_logged(&run.lines)
+    Ok(packets_logged(&run.lines, &info)
         .iter()
         .filter(|packet| packet.0 == index)
         .count() as u64)
@@ -1218,7 +1268,7 @@ pub(super) fn keyframes(
     else {
         return Ok(Vec::new());
     };
-    let timed: Vec<f64> = packets_logged(&run.lines)
+    let timed: Vec<f64> = packets_logged(&run.lines, &info)
         .into_iter()
         .filter(|packet| packet.0 == index)
         .filter_map(|packet| packet.1)

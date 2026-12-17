@@ -311,9 +311,15 @@ async fn warm(
         .await
         .unwrap_or_default();
     let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
-    if let Some(playing) = body["playing"].as_bool() {
-        let holding = body["holding"].as_bool().unwrap_or(false);
-        let frame = body["frame"].as_f64().unwrap_or_default();
+    if let Some(playing) = body.get("playing").and_then(Value::as_bool) {
+        let holding = body
+            .get("holding")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let frame = body
+            .get("frame")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
         let blocks = Arc::clone(&app.blocks);
         let soon = blocking({
             let id = id.clone();

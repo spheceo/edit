@@ -967,14 +967,17 @@ fn stop(server: Server) {
     match server {
         Server::Inside(inside, _) => inside.stop(),
         Server::Leftover(pid) => {
+            // Once the leader exits getpgid can no longer identify its group,
+            // even while helpers that inherited the group are still running.
+            let own_group = leads_group(pid);
             signal(pid, false, Signal::Interrupt);
             let started = Instant::now();
             while started.elapsed() < QUIT_GRACE && alive(pid) {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            // A group of its own only when an earlier window started it that way.
-            signal(pid, leads_group(pid), Signal::Kill);
-            signal(pid, false, Signal::Kill);
+            if own_group || alive(pid) {
+                signal(pid, own_group, Signal::Kill);
+            }
         }
     }
 }
@@ -1010,7 +1013,21 @@ fn alive(pid: u32) -> bool {
         return false;
     };
     // SAFETY: signal 0 checks the process exists and sends nothing.
-    unsafe { libc::kill(pid, 0) == 0 }
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    // A Linux container's init can leave exited helpers unreaped. Signal 0
+    // still finds those PIDs even though there is nothing left to stop.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, state)| state.starts_with('Z'))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(not(unix))]
@@ -1039,8 +1056,6 @@ mod tests {
         again_args, alive, ask_focus, same_origin, serve_here, serving, serving_command, stop,
         Answer, Build, Notice, Server,
     };
-    #[cfg(unix)]
-    use super::{signal, Signal};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
@@ -1053,7 +1068,7 @@ mod tests {
     fn quitting_stops_what_the_server_started() {
         let mut command = Command::new("/bin/sh");
         command
-            .args(["-c", "sleep 30 & echo $!; wait"])
+            .args(["-c", "trap 'exit 0' INT; sleep 30 & echo $!; wait"])
             .stdout(Stdio::piped());
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command.spawn().unwrap();
@@ -1067,7 +1082,6 @@ mod tests {
         let leader = child.id();
         std::thread::spawn(move || child.wait());
         stop(Server::Leftover(leader));
-        signal(leader, true, Signal::Kill);
         // Killed, then reaped by launchd once orphaned: give it a moment.
         let started = std::time::Instant::now();
         while alive(left) && started.elapsed() < std::time::Duration::from_secs(5) {

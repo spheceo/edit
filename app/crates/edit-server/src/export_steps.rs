@@ -297,7 +297,9 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
                 });
                 run.graphics.len() - 1
             });
-        let g = &mut run.graphics[idx];
+        let Some(g) = run.graphics.get_mut(idx) else {
+            continue;
+        };
         g.done = false;
         if let Some(render) = e
             .current
@@ -691,8 +693,8 @@ pub fn export_now(app: &App, id: &str) -> Option<Value> {
         steps_of(app, id, &row, now)
     };
     let mut shown = crate::exports::shown(&row);
-    if let Some(steps) = steps {
-        shown["steps"] = json!(steps);
+    if let (Some(steps), Some(fields)) = (steps, shown.as_object_mut()) {
+        fields.insert("steps".into(), json!(steps));
     }
     Some(shown)
 }

@@ -182,8 +182,12 @@ pub fn on(app: &Arc<App>, topic: &str, refresh: Refresh) -> On {
 /// Whether the feed is live now: this Edit's relay sends it and the line is healthy.
 pub fn live(app: &Arc<App>) -> bool {
     connect(app);
-    let followed = app.team_feed.state.lock().followed.clone();
-    followed.is_some_and(|base| crate::machines_line::line(app, &base).feed_live())
+    app.team_feed
+        .state
+        .lock()
+        .following
+        .as_ref()
+        .is_some_and(FollowHandle::live)
 }
 
 /// How often a poller of a topic reads now: `old` without the feed, the reconciliation rate with it.

@@ -1044,18 +1044,26 @@ impl Inner {
         self.wait(key, &Failure::new(why), None)
     }
 
-    /// One job hands over to the next in one write, so no crash falls between them: `from` crossed off (or kept as
-    /// done when `keep` says so), the next begun.
-    pub fn hand_off(
+    /// Persist every successor in the same write as the completed job. A crash
+    /// before any worker starts must leave all language uploads resumable.
+    pub fn hand_off<'a>(
         &self,
         from: &str,
-        next: (&str, &str, Map<String, Value>, &str, Option<&str>),
+        kind: &str,
+        project: &str,
+        parts: impl IntoIterator<Item = (&'a str, Map<String, Value>)>,
+        step: Option<&str>,
         keep: Option<Settled>,
-    ) -> String {
-        let (kind, project, args, part, step) = next;
-        let key = key_of(kind, project, part);
+    ) {
         self.disown(from);
-        self.own(&key);
+        let parts = parts
+            .into_iter()
+            .map(|(part, args)| {
+                let key = key_of(kind, project, part);
+                self.own(&key);
+                (key, part, args)
+            })
+            .collect::<Vec<_>>();
         self.change(|jobs| {
             if let Some(at) = jobs.iter().position(|job| job.key == from) {
                 match keep {
@@ -1069,22 +1077,23 @@ impl Inner {
                     }
                 }
             }
-            let listed = jobs.iter().position(|job| job.key == key);
-            let job = fresh(
-                kind,
-                project,
-                args,
-                part,
-                listed.and_then(|at| jobs.get(at)),
-                step,
-            );
-            match listed.and_then(|at| jobs.get_mut(at)) {
-                Some(slot) => *slot = job,
-                None => jobs.push(job),
+            for (key, part, args) in parts {
+                let listed = jobs.iter().position(|job| job.key == key);
+                let job = fresh(
+                    kind,
+                    project,
+                    args,
+                    part,
+                    listed.and_then(|at| jobs.get(at)),
+                    step,
+                );
+                match listed.and_then(|at| jobs.get_mut(at)) {
+                    Some(slot) => *slot = job,
+                    None => jobs.push(job),
+                }
             }
             (true, ())
         });
-        key
     }
 
     /// A job that got further this run than the last: its restarts so far don't count against it.

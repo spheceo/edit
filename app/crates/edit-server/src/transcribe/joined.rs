@@ -4,7 +4,7 @@ use super::*;
 use std::io::Write;
 
 const RATE: u64 = 32_000; // bytes/sec of mono 16 kHz s16le
-const QUIET: [u8; RATE as usize] = [0; RATE as usize];
+static QUIET: [u8; RATE as usize] = [0; RATE as usize];
 
 fn cut(source: &str, [from, to]: [f64; 2], out: &Path) -> Result<(), String> {
     let path = Path::new(source);

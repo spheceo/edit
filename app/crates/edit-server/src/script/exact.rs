@@ -234,8 +234,16 @@ fn apply(
         .iter()
         .map(|w| w.id.as_str())
         .collect::<std::collections::HashSet<_>>();
+    let parts = store::parts(&script);
     let mut clips = tidy::clips_of(store::clips(&script));
     for clip in clips.iter_mut().filter(|clip| !clip.cut_in) {
+        if !spans
+            .iter()
+            .any(|[start, end]| clip.start < *end && clip.end > *start)
+        {
+            continue;
+        }
+        let original = clip.clone();
         let words_in = old
             .iter()
             .filter(|w| w.start >= clip.start && w.end <= clip.end)
@@ -247,8 +255,11 @@ fn apply(
             continue;
         };
         let (mut a, mut b) = (mut_a, mut_b);
-        let joined =
-            |x: &tidy::Word, y: &tidy::Word| y.start - x.end <= 300. && !tidy::finished(&x.text);
+        let joined = |x: &tidy::Word, y: &tidy::Word| {
+            tidy::part_at(parts, x.start) == tidy::part_at(parts, y.start)
+                && y.start - x.end <= 300.
+                && !tidy::finished(&x.text)
+        };
         while let (Some(x), Some(y)) = (a.checked_sub(1).and_then(|i| words.get(i)), words.get(a)) {
             if known.contains(x.id.as_str()) || tidy::hesitant(&x.text) || !joined(x, y) {
                 break;
@@ -264,6 +275,13 @@ fn apply(
         if let (Some(x), Some(y)) = (words.get(a), words.get(b)) {
             (clip.start, clip.end) =
                 tidy::breathe(&words, x.start, y.end, num(&script, "durationMs"));
+            if let Some(first) = parts.get(tidy::part_at(parts, x.start)) {
+                clip.start = clip.start.max(num(first, "startMs"));
+            }
+            if let Some(last) = parts.get(tidy::part_at(parts, y.start)) {
+                clip.end = clip.end.min(num(last, "startMs") + num(last, "durationMs"));
+            }
+            tidy::retime_notes(&original, clip, &old, &words);
         }
     }
     store::object(&mut script).insert("clips".into(), json!(tidy::values_of(&clips)));
@@ -410,6 +428,9 @@ async fn run(app: &App, dir: &Path) -> Result<(), String> {
             .partial_cmp(&b.get(0).and_then(Value::as_f64))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    // Hold only for local persistence. Never block a correction on transcription.
+    let gate = app.script.save_lock(dir);
+    let _save = gate.lock();
     let fresh = store::read(dir).map_err(|e| e.message)?;
     if fresh.get("revision") != revision.as_ref() {
         return Err("The script changed while the selected lines were being heard.".into());
@@ -469,4 +490,37 @@ fn retime_keeps_ids_and_restores_a_dropped_word() {
     assert_eq!(fixed.first().map(|w| store::text(w, "id")), Some("a"));
     assert_eq!(fixed.last().map(|w| store::text(w, "id")), Some("b"));
     assert_eq!(fixed.last().map(|w| num(w, "startMs")), Some(750.));
+}
+
+#[test]
+fn refinement_follows_corrected_words_without_crossing_recordings() {
+    let script = json!({"rough":true,"durationMs":2000,
+        "parts":[{"startMs":0,"durationMs":1000},{"startMs":1000,"durationMs":1000}],
+        "corrections":{"b":"Jane"},
+        "words":[{"id":"a","text":"I","startMs":100,"endMs":200},{"id":"b","text":"Jean","startMs":800,"endMs":990},{"id":"c","text":"next","startMs":1300,"endMs":1500}],
+        "clips":[{"id":"one","startMs":0,"endMs":1000,"notes":[
+            {"id":"n","text":"check","anchor":{"start":2,"end":6,"quote":"Jane"}},
+            {"id":"gap","text":"keep this"}]},
+            {"id":"two","startMs":1200,"endMs":1600}]
+    });
+    let heard = transcribe::Transcript {
+        words: vec![
+            transcribe::Word::new("I", 0.1, 0.2),
+            transcribe::Word::new("saw", 0.3, 0.4),
+            transcribe::Word::new("Jean", 0.8, 0.99),
+        ],
+        ..Default::default()
+    };
+    let refined = apply(script, &[[0., 1000.]], &[1.], heard).unwrap();
+    assert_eq!(refined.pointer("/clips/0/endMs"), Some(&json!(1000)));
+    assert_eq!(
+        refined.pointer("/clips/0/notes/0/anchor"),
+        Some(&json!({"start":6,"end":10,"quote":"Jane"}))
+    );
+    assert_eq!(
+        refined.pointer("/clips/0/notes/1/text"),
+        Some(&json!("keep this"))
+    );
+    assert_eq!(refined.pointer("/clips/1/startMs"), Some(&json!(1200)));
+    assert_eq!(refined.pointer("/words/2/id"), Some(&json!("b")));
 }

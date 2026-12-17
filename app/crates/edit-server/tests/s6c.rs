@@ -589,6 +589,63 @@ async fn export_in(client: &Client, id: &str, states: &[&str]) -> Value {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_waiting_on_disk_keeps_its_slot_and_resumes_once() {
+    if !gpu() || common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let output = home.path().join("saved.mp4");
+    let client = Client::open(&home);
+    let id = project(&client, "Restart", 320, 180, false).await;
+    let dir = folder(&client, &id, "title-card");
+    std::fs::write(dir.join("scene.json"), FAST_SCENE).unwrap();
+    placed(&client, &id, "title-card", 30).await;
+    let args = json!({"graphics":true,"options":{"format":"h264"},"output":output,"extra":{}});
+    let key = client.app.jobs.begin(
+        "export",
+        &id,
+        args.as_object().unwrap().clone(),
+        "",
+        Some("waiting for its graphics"),
+    );
+    let old = client.app.jobs.get(&key).unwrap();
+    drop(client);
+
+    let client = Client::open(&home);
+    let api = format!("/api/projects/{id}/export");
+    let second = client
+        .post(&api, json!({"path":home.path().join("wrong.mp4")}))
+        .await;
+    assert_eq!(second.status, StatusCode::BAD_REQUEST, "{}", second.text());
+    assert!(
+        second.text().contains("waiting for its graphics"),
+        "{}",
+        second.text()
+    );
+    assert_eq!(client.app.jobs.get(&key).unwrap().args, old.args);
+    client
+        .app
+        .jobs
+        .resume(edit_server::exports::resumers(&client.app))
+        .await;
+    let result = export_in(&client, &id, &["done", "failed"]).await;
+    assert_eq!(result["state"], "done", "{result}");
+    assert_eq!(result["path"], json!(output));
+    assert!(output.is_file());
+    assert!(client.app.jobs.get(&key).is_none());
+    let resume = edit_server::exports::resumers(&client.app)
+        .remove("export")
+        .unwrap();
+    assert!(resume(old).await.is_ok());
+    assert!(client.app.jobs.get(&key).is_none());
+    assert_eq!(
+        client.app.exports.list(client.app.store.home(), &id).len(),
+        1
+    );
+    client.app.jobs.stop();
+}
+
 /// An export never goes out with a clear picture where a graphic is: it waits for the render, saying so, and takes the
 /// edit the render landed in; one that can't be made fails in words; Cancel ends the wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -598,7 +655,6 @@ async fn an_export_waits_for_its_graphics_and_fails_in_words_when_one_cant_be_ma
     }
     let home = Home::new();
     let client = Client::open(&home);
-    let options = json!({ "options": { "format": "h264" } });
     let mut made = Vec::new();
     for name in ["Waits", "Elsewhere", "Cancelled"] {
         let id = project(&client, name, 320, 180, false).await;
@@ -608,7 +664,9 @@ async fn an_export_waits_for_its_graphics_and_fails_in_words_when_one_cant_be_ma
         made.push((id, dir));
     }
     let export = |id: &str| {
-        let (path, options) = (format!("/api/projects/{id}/export"), options.clone());
+        let path = format!("/api/projects/{id}/export");
+        let options =
+            json!({"options":{"format":"h264"}, "path":home.path().join(format!("{id}.mp4"))});
         let client = &client;
         async move { client.post(&path, options).await }
     };
@@ -657,6 +715,10 @@ async fn an_export_waits_for_its_graphics_and_fails_in_words_when_one_cant_be_ma
         waits["waiting"],
         "waiting for a graphic to render: title-card"
     );
+    let key = edit_server::jobs::key_of("export", id, "");
+    let held = client.app.jobs.get(&key).unwrap();
+    assert!(edit_server::exports::graphics_wait(&held));
+    assert_eq!(held.args["output"], waits["path"]);
     let second = export(id).await;
     assert_eq!(second.status, StatusCode::BAD_REQUEST);
     assert!(
@@ -669,6 +731,12 @@ async fn an_export_waits_for_its_graphics_and_fails_in_words_when_one_cant_be_ma
         .await;
     assert_eq!(cancelled.json(), json!({ "cancelled": true }));
     export_in(&client, id, &["cancelled"]).await;
+    assert!(client.app.jobs.get(&key).is_none());
+    let resume = edit_server::exports::resumers(&client.app)
+        .remove("export")
+        .unwrap();
+    assert!(resume(held).await.is_ok());
+    assert!(client.app.jobs.get(&key).is_none());
 }
 
 /// A mock edit-webkit: the helper's protocol (JSON lines) with every frame a solid colour, and each op it was asked

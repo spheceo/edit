@@ -1400,27 +1400,55 @@ pub async fn start_ready(
     extra: Extra,
     mark: Option<Mark>,
 ) -> Result<Asked, String> {
-    let preparing = {
-        let mut all = app.exports.preparing.lock();
-        if all.contains_key(id) {
-            return Err("this project already has an export waiting for its graphics: cancel it first to start another".to_owned());
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        all.insert(id.to_owned(), Arc::clone(&stop));
-        Preparing {
-            app: Arc::clone(app),
-            id: id.to_owned(),
-            stop,
-        }
-    };
+    let preparing =
+        claim_preparation(app, id, None)?.ok_or("this project's export is already starting")?;
+    prepare(preparing, options, output, extra, mark).await
+}
+
+// The saved request still owns the slot between startup and its resumer.
+// A late resumer must never start an old output over a newer request.
+fn claim_preparation(
+    app: &Arc<App>,
+    id: &str,
+    resume: Option<&Job>,
+) -> Result<Option<Preparing>, String> {
+    let mut all = app.exports.preparing.lock();
     let key = key_of("export", id, "");
-    if app
-        .jobs
-        .get(&key)
-        .is_some_and(|j| j.live() && !graphics_wait(&j))
-    {
+    let current = app.jobs.get(&key).filter(Job::live);
+    if let Some(saved) = resume {
+        if current.as_ref() != Some(saved) || all.contains_key(id) {
+            return Ok(None);
+        }
+    } else if all.contains_key(id) || current.as_ref().is_some_and(graphics_wait) {
+        return Err("this project already has an export waiting for its graphics: cancel it first to start another".to_owned());
+    }
+    if let Some((into, _, _)) = app.exports.running_for(id) {
+        return Err(format!("this project already has an export running (into {into}): wait for it (wait {{for: [\"export\"]}}) or cancel it"));
+    }
+    if current.is_some() && resume.is_none() {
         return Err("this project already has an export in the queue".to_owned());
     }
+    let stop = Arc::new(AtomicBool::new(false));
+    all.insert(id.to_owned(), Arc::clone(&stop));
+    Ok(Some(Preparing {
+        app: Arc::clone(app),
+        id: id.to_owned(),
+        stop,
+    }))
+}
+
+async fn prepare(
+    preparing: Preparing,
+    options: ExportOptions,
+    output: PathBuf,
+    extra: Extra,
+    mark: Option<Mark>,
+) -> Result<Asked, String> {
+    let owner = Arc::clone(&preparing.app);
+    let app = &owner;
+    let project_id = preparing.id.clone();
+    let id = project_id.as_str();
+    let key = key_of("export", id, "");
     let live = app.store.get(id).ok_or("no such project")?;
     let language = extra
         .language
@@ -1459,9 +1487,6 @@ pub async fn start_ready(
         }
         return Ok(Asked { path, waits: None });
     };
-    if let Some((into, _, _)) = app.exports.running_for(id) {
-        return Err(format!("this project already has an export running (into {into}): wait for it (wait {{for: [\"export\"]}}) or cancel it"));
-    }
     app.exports.reg.lock().held.insert(
         id.to_owned(),
         Held {
@@ -3124,14 +3149,12 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                         Some(name) => Some(resolve_mark(&app, name).await.map_err(Resume::from)?),
                         None => None,
                     };
-                    if !app
-                        .jobs
-                        .get(&job.key)
-                        .is_some_and(|j| j.live() && graphics_wait(&j))
-                    {
+                    let Some(preparing) =
+                        claim_preparation(&app, &job.project, Some(&job)).map_err(Resume::from)?
+                    else {
                         return Ok(());
-                    }
-                    return start_ready(&app, &job.project, options, output, extra, mark)
+                    };
+                    return prepare(preparing, options, output, extra, mark)
                         .await
                         .map(|_| ())
                         .map_err(Resume::from);

@@ -153,6 +153,8 @@ fn edit(
     author: Author,
 ) -> ApiResult<Value> {
     let dir = store::script_dir(data, id)?;
+    let gate = mode.save_lock(&dir);
+    let _save = gate.lock();
     let mut script = store::read(&dir)?;
     if revision.is_some_and(|revision| revision_of(&script) != revision) {
         return Err(bad(CHANGED));

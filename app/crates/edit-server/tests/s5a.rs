@@ -757,7 +757,9 @@ async fn a_headless_export_places_the_graphic_before_encoding() {
     )
     .unwrap();
     let route = format!("/api/projects/{id}/export");
-    let started = client.post(&route, json!({})).await;
+    let started = client
+        .post(&route, json!({"path": home.path().join("ck21.mp4")}))
+        .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
     until_async("export finished", || async {
         let state = client.get(&route).await.json()["export"].clone();

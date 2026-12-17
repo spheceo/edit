@@ -277,7 +277,10 @@ mod tests {
         {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("Sam's reel: [1],two")
+            .tempdir()
+            .unwrap();
         let pixels = RgbaImage {
             width: 320,
             height: 180,

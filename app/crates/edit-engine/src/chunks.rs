@@ -1071,7 +1071,7 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "086fbad0edf24e2b";
+    const RENDER_SOURCE_SEEN: &str = "1d46f2e8cbe44327";
     const SOUND_SOURCE_SEEN: &str = "0e8bc0c9ca7567bf";
 
     #[test]

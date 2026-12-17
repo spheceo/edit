@@ -79,6 +79,8 @@ type ShareState = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 type SharedKeys = Arc<dyn Fn(&Path, Value) -> Value + Send + Sync>;
 type EditProject = Arc<dyn Fn(&App, &str) -> Value + Send + Sync>;
 
+type SaveLock = parking_lot::ReentrantMutex<()>;
+
 /// Script mode's state on this server.
 pub struct ScriptMode {
     projects: Arc<CloudProjects>,
@@ -86,6 +88,7 @@ pub struct ScriptMode {
     pub locks: locks::Locks,
     pub sync: cloud::Sync,
     pub jobs: jobs::Jobs,
+    saves: Mutex<HashMap<PathBuf, std::sync::Weak<SaveLock>>>,
     exact: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub imports: imports::Imports,
     pub reviews: reviews::Reviews,
@@ -107,6 +110,7 @@ impl ScriptMode {
             locks: locks::Locks::default(),
             sync: cloud::Sync::default(),
             jobs: jobs::Jobs::default(),
+            saves: Mutex::default(),
             exact: Mutex::default(),
             imports: imports::Imports::default(),
             reviews: reviews::Reviews::default(),
@@ -134,8 +138,23 @@ impl ScriptMode {
         self.imports.importing(id)
     }
 
+    // Serialize the revision check, read and write on this machine. The cloud
+    // lock protects against other computers. An update calls write on this thread.
+    fn save_lock(&self, dir: &Path) -> Arc<SaveLock> {
+        let mut locks = self.saves.lock();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let gate = locks
+            .get(dir)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_default();
+        locks.insert(dir.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
     /// Saves a script's body: refused while another computer holds its lock; every listener told.
     pub fn write(&self, dir: &Path, script: &Value) -> ApiResult<()> {
+        let gate = self.save_lock(dir);
+        let _save = gate.lock();
         let id = store::text(script, "id").to_owned();
         self.locks.may_write(&id, &self.timing())?;
         std::fs::create_dir_all(dir).map_err(|error| failed(error.to_string()))?;
@@ -162,6 +181,8 @@ impl ScriptMode {
         change: impl FnOnce(&mut Value),
         keep_revision: bool,
     ) -> ApiResult<Value> {
+        let gate = self.save_lock(dir);
+        let _save = gate.lock();
         let mut script = store::read(dir)?;
         change(&mut script);
         let fields = store::object(&mut script);
@@ -179,6 +200,8 @@ impl ScriptMode {
 
     /// Relabels the saved body's channel without normalizing it.
     pub fn assign_channel(&self, dir: &Path, channel: &str) -> ApiResult<()> {
+        let gate = self.save_lock(dir);
+        let _save = gate.lock();
         let text = std::fs::read_to_string(dir.join("script.json"))
             .map_err(|_| not_found("That script is missing."))?;
         let mut script: Value =

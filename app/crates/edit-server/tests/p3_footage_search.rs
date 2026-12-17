@@ -269,7 +269,7 @@ fn claude_answers(app: &App) -> Arc<StdMutex<Vec<String>>> {
     let kept = Arc::clone(&asked);
     app.asks.stand_in(Arc::new(move |question: &edit_server::ask_claude::Question| {
         // Who speaks, what the case calls things and its research are asked of every script: not the search's.
-        if ["haiku", "names", "which project"]
+        if ["haiku", "names", "which project", "reading who says each line"]
             .iter()
             .any(|one| question.label.contains(one))
         {

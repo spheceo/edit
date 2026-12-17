@@ -582,11 +582,15 @@ fn label_font(dir: &Path) -> Result<String, String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    // Escape drawtext's option value, then the enclosing quoted filter
+    // graph. A single backslash cannot quote an apostrophe inside FFmpeg's
+    // single quotes. Close, emit the literal quote and open again.
     Ok(path
         .to_string_lossy()
-        .replace('\\', "/")
+        .replace('\\', r"\\")
         .replace(':', r"\:")
-        .replace('\'', "\\\'"))
+        .replace('\'', r"\'")
+        .replace('\'', r"'\''"))
 }
 /// `count` numbered JPEGs in `dir` (f000.jpg…) tiled four across into `out`.
 fn tile(dir: &Path, count: usize, out: &Path, first: u64) -> Result<(), String> {

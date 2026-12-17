@@ -1271,7 +1271,7 @@ async fn footage_still_on_its_way_holds_the_build_until_it_comes_or_is_gone_with
         json!({ "note": "Write it" })
     );
 
-    // It comes on its next try: the import runs again with it, and the build starts as it ends ready.
+    // It comes on its next try: it is joined to the first recording before the build starts.
     world.lock().unwrap().failing.remove(late);
     let dir = script_dir(&client, &held);
     client
@@ -1789,6 +1789,13 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
         .app
         .asks
         .stand_in(Arc::new(|question: &edit_server::ask_claude::Question| {
+            if question
+                .prompt
+                .contains("Lines (number [time] speaker: text)")
+            {
+                assert!(question.prompt.contains("Jane Doe (Detective)"));
+                return Ok(json!({"cuts": []}).to_string());
+            }
             assert!(question.prompt.contains("speaker_0"), "{}", question.prompt);
             Ok(json!({"speakers": [
                 {"id": "speaker_0", "name": "Jane Doe", "title": "Detective", "role": "leader"},

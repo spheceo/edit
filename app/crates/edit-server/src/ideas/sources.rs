@@ -3,8 +3,7 @@
 //! from its captions (youtube.rs: through the YouTube proxy first), and an article read as a page is read. Nothing
 //! here crawls.
 //!
-//! An article is read plainly here (its title, its site, its paragraphs) until Slice 7 brings Firecrawl Local's
-//! reader, which Script mode's research shares.
+//! Articles share the public page reader with Script mode.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +16,7 @@ use super::types::Source;
 use super::youtube::{self, NoWords};
 use crate::team_turn::Stop;
 use crate::transcribe::Transcript;
-use crate::{diag, re, App};
+use crate::{diag, App};
 
 /// How much of a transcript goes to Claude.
 pub const TRANSCRIPT_CHARS: usize = 60_000;
@@ -132,7 +131,7 @@ pub async fn article(app: &Arc<App>, url: &str) -> Result<(Source, String), Stri
     let hook = app.ideas.hooks.lock().article.clone();
     let read = match hook {
         Some(hook) => hook(url.to_owned()).await,
-        None => read_page(app, url).await,
+        None => read_page(url).await,
     };
     let page = read.map_err(|error| format!("Couldn't read that article: {error}"))?;
     let Some((title, outlet, text)) = page else {
@@ -154,96 +153,15 @@ pub async fn article(app: &Arc<App>, url: &str) -> Result<(Source, String), Stri
 const PAGE_CHARS: usize = 12_000;
 
 /// A public page read plainly: `(title, outlet, text)`, None when it has too little text to be an article.
-async fn read_page(app: &App, url: &str) -> Result<Option<(String, String, String)>, String> {
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let private = host == "localhost"
-        || host.ends_with(".local")
-        || host.ends_with(".localhost")
-        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-            std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-            std::net::IpAddr::V6(ip) => ip.is_loopback(),
-        });
-    if !(url.starts_with("https://") || url.starts_with("http://")) || host.is_empty() || private {
-        return Err("only a public web page can be read".to_owned());
-    }
-    let answer = app
-        .relay
-        .http()
-        .get(url)
-        .header(
-            "user-agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+async fn read_page(url: &str) -> Result<Option<(String, String, String)>, String> {
+    let page = crate::research_web::read(url).await?;
+    Ok((page.text.chars().count() >= 400).then(|| {
+        (
+            page.title,
+            page.outlet,
+            page.text.chars().take(PAGE_CHARS).collect(),
         )
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !answer.status().is_success() {
-        return Err(format!("the page answered {}", answer.status().as_u16()));
-    }
-    let html = answer.text().await.map_err(|error| error.to_string())?;
-    let meta = |name: &str| {
-        regex::Regex::new(&format!(
-            r#"(?is)<meta[^>]+(?:property|name)=["']{name}["'][^>]+content=["']([^"']*)["']"#
-        ))
-        .ok()
-        .and_then(|re| re.captures(&html))
-        .and_then(|found| found.get(1))
-        .map(|one| decode_entities(one.as_str().trim()))
-    };
-    let title = meta("og:title")
-        .or_else(|| {
-            re!(r"(?is)<title[^>]*>(.*?)</title>")
-                .and_then(|re| re.captures(&html))
-                .and_then(|found| found.get(1))
-                .map(|one| decode_entities(one.as_str().trim()))
-        })
-        .unwrap_or_default();
-    let outlet = meta("og:site_name").unwrap_or_else(|| host.trim_start_matches("www.").to_owned());
-    let mut paragraphs = Vec::new();
-    if let Some(re) = re!(r"(?is)<(p|h[1-3]|li)[^>]*>(.*?)</(?:p|h[1-3]|li)>") {
-        for found in re.captures_iter(&html) {
-            let inner = found.get(2).map_or("", |one| one.as_str());
-            let words = crate::team_docs::replaced(re!(r"(?s)<[^>]+>"), inner, " ");
-            let words = decode_entities(&words.split_whitespace().collect::<Vec<_>>().join(" "));
-            if !words.is_empty() {
-                paragraphs.push(words);
-            }
-        }
-    }
-    let text = paragraphs.join("\n");
-    if text.chars().count() < 400 {
-        return Ok(None);
-    }
-    Ok(Some((
-        title,
-        outlet,
-        text.chars().take(PAGE_CHARS).collect(),
-    )))
-}
-
-fn decode_entities(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
+    }))
 }
 
 /// A picture's bytes into `path`: a YouTube thumbnail (its CDN), or a Trello attachment (through the relay, which

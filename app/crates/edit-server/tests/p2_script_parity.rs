@@ -1145,6 +1145,11 @@ async fn built(client: &Client, id: &str) -> Value {
     let data = data_of(client);
     let mut last = Value::Null;
     until("its build has run", || {
+        // The preceding missing-footage job also publishes running=false. The
+        // build consumes firstBuild only after publishing its own running row.
+        if on_disk(client, id).get("firstBuild").is_some() {
+            return false;
+        }
         last = client
             .app
             .script

@@ -73,12 +73,20 @@ pub fn view_url(file_id: &str) -> String {
 /// A Drive folder's id from a link (`drive.google.com/drive/folders/<id>`) or given bare.
 pub fn folder_id(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    let link = regex::Regex::new(r"/folders/([A-Za-z0-9_-]{10,200})").ok()?;
-    if let Some(found) = link.captures(trimmed).and_then(|found| found.get(1)) {
-        return Some(found.as_str().to_owned());
+    fn valid(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
     }
-    let bare = regex::Regex::new(r"^[-\w]{10,200}$").ok()?;
-    bare.is_match(trimmed).then(|| trimmed.to_owned())
+    if let Some(id) = trimmed
+        .match_indices("/folders/")
+        .find_map(|(start, marker)| {
+            let tail = trimmed.get(start + marker.len()..)?;
+            let len = tail.bytes().take(200).take_while(|b| valid(*b)).count();
+            (len >= 10).then(|| tail.get(..len)).flatten()
+        })
+    {
+        return Some(id.to_owned());
+    }
+    ((10..=200).contains(&trimmed.len()) && trimmed.bytes().all(valid)).then(|| trimmed.to_owned())
 }
 
 fn uploaded_key(project: &str, folder: &str, name: &str) -> String {
@@ -183,9 +191,13 @@ fn location(app: &App, headers: &reqwest::header::HeaderMap) -> Option<String> {
 /// How many bytes Drive has, from a 308's `Range: bytes=0-<last>` (none: nothing yet).
 pub fn received(range: Option<&str>) -> u64 {
     range
-        .and_then(|range| range.trim().strip_prefix("bytes=0-"))
-        .and_then(|last| last.trim().parse::<u64>().ok())
-        .map_or(0, |last| last + 1)
+        .and_then(|range| range.trim().split_once('='))
+        .filter(|(unit, _)| unit.eq_ignore_ascii_case("bytes"))
+        .and_then(|(_, bytes)| bytes.strip_prefix("0-"))
+        .filter(|last| last.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|last| last.parse::<u64>().ok())
+        .and_then(|last| last.checked_add(1))
+        .unwrap_or(0)
 }
 
 /// A resumable upload session, kept with its job so a restart carries it on: for this file as it was.
@@ -770,6 +782,11 @@ mod tests {
         assert_eq!(folder_id("1AbCdEfGhIjK").as_deref(), Some("1AbCdEfGhIjK"));
         assert_eq!(folder_id("not a folder"), None);
         assert_eq!(received(Some("bytes=0-1023")), 1024);
+        assert_eq!(folder_id("漢字漢字漢字漢字漢字"), None);
+        assert_eq!(received(Some(" ByTeS=0-4294967296 ")), 4_294_967_297);
+        for invalid in ["bytes=0- 1", "bytes=0-+22", "bytes=0-18446744073709551615"] {
+            assert_eq!(received(Some(invalid)), 0);
+        }
         assert_eq!(received(None), 0);
         assert_eq!(answer_exists(200, r#"{"trashed":true}"#), Ok(false));
         assert_eq!(answer_exists(404, ""), Ok(false));

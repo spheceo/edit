@@ -2,9 +2,8 @@
 //! (`/v1/speech`), kept as takes to listen to and choose between. Each lives in `<home>/voice/<id>/` (project.json,
 //! takes/<take>.mp3), written as the Bun server writes it, so either server reads the other's.
 //!
-//! Here for what speaks a line for the edit: an edit in another language's cut-ins (languages.rs). Not here yet: the
-//! voice-over page's own edits (`update`, `delete`, `delete_take`, `full`), which no route asks for, and script mode's
-//! voice-overs (voiceover.ts, Slice 7).
+//! Line edits are matched by stable IDs, so a reorder keeps its chosen takes. The
+//! saved project is replaced before any audio it no longer references is removed.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -136,6 +135,25 @@ pub fn speak_in(project: &mut VoiceProject, voice_id: &str) -> bool {
     true
 }
 
+#[derive(Deserialize)]
+struct Changes {
+    name: String,
+    voice: VoiceSettings,
+    lines: Vec<LineChange>,
+}
+
+#[derive(Deserialize)]
+struct LineChange {
+    id: Option<String>,
+    text: String,
+    label: Option<String>,
+    chosen: Option<String>,
+}
+
+// Protect short read/modify/write operations across Voices instances. Never
+// hold this lock during a relay request or while decoding sound.
+static EDIT: Mutex<()> = Mutex::new(());
+
 /// The voice-overs kept under a home.
 pub struct Voices {
     home: PathBuf,
@@ -214,6 +232,7 @@ impl Voices {
         lines: &[(String, Option<String>)],
         voice_id: Option<&str>,
     ) -> Result<VoiceProject, String> {
+        let _edit = EDIT.lock();
         let now = now_ms();
         let mut voice = VoiceSettings::default();
         if let Some(voice_id) = voice_id {
@@ -258,6 +277,177 @@ impl Voices {
             ),
         );
         Ok(project)
+    }
+
+    /// Apply a voice-over edit. A supplied take must belong to that line.
+    pub fn update(&self, id: &str, changes: Value) -> Result<VoiceProject, String> {
+        let changes: Changes = serde_json::from_value(changes).map_err(|e| e.to_string())?;
+        let _edit = EDIT.lock();
+        let mut project = self.get(id)?;
+        if !changes.name.trim().is_empty() {
+            project.name = changes.name.trim().to_owned();
+        }
+        let mut voice = changes.voice;
+        voice.stability = voice.stability.clamp(0., 1.);
+        voice.similarity_boost = voice.similarity_boost.clamp(0., 1.);
+        voice.style = voice.style.clamp(0., 1.);
+        voice.speed = voice.speed.clamp(0.7, 1.2);
+        project.voice = voice;
+        let mut old = std::mem::take(&mut project.lines);
+        // Older projects may not yet have the counter.
+        for line in &old {
+            if let Some(n) = line
+                .id
+                .strip_prefix('l')
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                project.next_id = project.next_id.max(n);
+            }
+        }
+        for change in changes.lines {
+            let found = old
+                .iter()
+                .position(|line| Some(&line.id) == change.id.as_ref());
+            let mut line = if let Some(at) = found {
+                old.swap_remove(at)
+            } else {
+                project.next_id = project.next_id.checked_add(1).ok_or("too many lines")?;
+                Line {
+                    id: format!("l{}", project.next_id),
+                    text: String::new(),
+                    label: None,
+                    takes: vec![],
+                    chosen: None,
+                }
+            };
+            line.text = within_line(&change.text);
+            line.label = change.label;
+            line.chosen = change
+                .chosen
+                .filter(|chosen| line.takes.iter().any(|take| &take.id == chosen));
+            project.lines.push(line);
+        }
+        self.save(&mut project)?;
+        for take in old.into_iter().flat_map(|line| line.takes) {
+            self.remove_unused(&project, &take.id)?;
+        }
+        Ok(project)
+    }
+
+    fn remove_unused(&self, project: &VoiceProject, take: &str) -> Result<(), String> {
+        if project
+            .lines
+            .iter()
+            .flat_map(|line| &line.takes)
+            .any(|one| one.id == take)
+        {
+            return Ok(());
+        }
+        match std::fs::remove_file(self.take_path(&project.id, take)?) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn delete_take(&self, id: &str, line_id: &str, take: &str) -> Result<VoiceProject, String> {
+        let _edit = EDIT.lock();
+        let mut project = self.get(id)?;
+        let line = project
+            .lines
+            .iter_mut()
+            .find(|line| line.id == line_id)
+            .ok_or("no such line")?;
+        let at = line
+            .takes
+            .iter()
+            .position(|own| own.id == take)
+            .ok_or("no such take")?;
+        line.takes.remove(at);
+        if line.chosen.as_deref() == Some(take) {
+            line.chosen = line.takes.last().map(|one| one.id.clone());
+        }
+        self.save(&mut project)?;
+        self.remove_unused(&project, take)?;
+        Ok(project)
+    }
+
+    /// Keep a voice-over aside so an accidental deletion is recoverable.
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        let _edit = EDIT.lock();
+        self.get(id)?;
+        let bin = self.home.join("deleted");
+        std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+        std::fs::rename(self.dir(id)?, bin.join(format!("{id}-{}", now_ms())))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn chosen_takes(&self, id: &str) -> Result<Vec<(usize, Option<String>, PathBuf)>, String> {
+        Ok(self
+            .get(id)?
+            .lines
+            .into_iter()
+            .enumerate()
+            .filter_map(|(n, line)| {
+                let take = line.chosen?;
+                let path = self.take_path(id, &take).ok()?;
+                path.is_file().then_some((n + 1, line.label, path))
+            })
+            .collect())
+    }
+
+    /// Combine chosen takes in line order. Concat reads relative paths made
+    /// only from valid take IDs, independent of quotes in the home directory.
+    pub async fn full(&self, id: &str) -> Result<PathBuf, String> {
+        let takes = self.chosen_takes(id)?;
+        if takes.is_empty() {
+            return Err("No lines have been spoken yet.".into());
+        }
+        let dir = self.dir(id)?;
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut list = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+            for (_, _, path) in takes {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or("no such take")?;
+                writeln!(list, "file 'takes/{name}'").map_err(|e| e.to_string())?;
+            }
+            let tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+            let done = crate::process::run(
+                &[
+                    edit_engine::util::ffmpeg().to_string_lossy().into_owned(),
+                    "-v".into(),
+                    "error".into(),
+                    "-nostdin".into(),
+                    "-y".into(),
+                    "-f".into(),
+                    "concat".into(),
+                    "-i".into(),
+                    list.path().to_string_lossy().into_owned(),
+                    "-c:a".into(),
+                    "libmp3lame".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                    "-f".into(),
+                    "mp3".into(),
+                    tmp.path().to_string_lossy().into_owned(),
+                ],
+                Duration::from_secs(3600),
+            )
+            .map_err(|e| e.to_string())?;
+            if !done.status.success() {
+                return Err(crate::process::last_line(
+                    &done.stderr_text(),
+                    "Could not join voice-over takes",
+                ));
+            }
+            let output = dir.join("full.mp3");
+            tmp.persist(&output).map_err(|e| e.to_string())?;
+            Ok(output)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// Speaks a line with the project's voice: a new take, chosen.
@@ -324,7 +514,13 @@ impl Voices {
                 "use_speaker_boost": settings.use_speaker_boost,
             },
         });
-        let take_id = format!("t{}", now_ms());
+        // Distinct files even when two lines start within the same millisecond.
+        static LAST: Mutex<u64> = Mutex::new(0);
+        let take_id = {
+            let mut last = LAST.lock();
+            *last = now_ms().max(last.saturating_add(1));
+            format!("t{}", *last)
+        };
         let path = self.take_path(id, &take_id)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -349,6 +545,7 @@ impl Voices {
                 .map(|probe| probe.duration)
         };
         // Read again: the words or other lines may have changed while it spoke.
+        let _edit = EDIT.lock();
         let mut now = self.get(id)?;
         let Some(spoken) = now.lines.iter_mut().find(|line| line.id == line_id) else {
             let _ = std::fs::remove_file(&path);
@@ -453,6 +650,60 @@ pub fn within_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reordered_lines_keep_only_their_own_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let voices = Voices::new(dir.path());
+        let mut project = voices
+            .create(
+                "test",
+                None,
+                &[("One".into(), None), ("Two".into(), None)],
+                None,
+            )
+            .unwrap();
+        let id = project.id.clone();
+        for take in ["t1", "t2"] {
+            project.lines[1].takes.push(
+                serde_json::from_value(
+                    json!({"id":take,"created_ms":0,"text":"Two","settings":{}}),
+                )
+                .unwrap(),
+            );
+            std::fs::write(voices.take_path(&id, take).unwrap(), "mp3").unwrap();
+        }
+        voices.save(&mut project).unwrap();
+        let updated = voices.update(&id,json!({"name":" New ","voice":{"speed":5},"lines":[{"id":"l2","text":"Two!","chosen":"t2"},{"id":"l1","text":"One","chosen":"t1"},{"text":"Three"}]})).unwrap();
+        assert_eq!(updated.name, "New");
+        assert_eq!(updated.voice.speed, 1.2);
+        assert_eq!(updated.lines[0].chosen.as_deref(), Some("t2"));
+        assert_eq!(updated.lines[1].chosen, None);
+        assert_eq!(updated.lines[2].id, "l3");
+        assert!(voices.delete_take(&id, "l1", "t2").is_err());
+        let kept = voices.delete_take(&id, "l2", "t2").unwrap();
+        assert_eq!(kept.lines[0].chosen.as_deref(), Some("t1"));
+        assert_eq!(voices.chosen_takes(&id).unwrap().len(), 1);
+        voices
+            .update(
+                &id,
+                json!({"name":"New","voice":{},"lines":[{"id":"l1","text":"One"}]}),
+            )
+            .unwrap();
+        assert!(!voices.take_path(&id, "t1").unwrap().exists());
+        assert!(voices
+            .update(&id, json!({"voice":{},"lines":[]}))
+            .unwrap_err()
+            .contains("missing field `name`"));
+        voices.delete(&id).unwrap();
+        assert!(voices.list().is_empty());
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("voice/deleted"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn a_voice_over_reads_as_the_bun_server_wrote_it() {

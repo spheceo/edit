@@ -2,9 +2,8 @@
 //! preview, else the footage itself; a cloud preview's whole copy here, else the footage when that's here, else this
 //! server's loopback stream of it. With the media cache, where the waveforms' levels are.
 //!
-//! `GET /api/projects/{id}/native-sources` → `{cache, sources, sounds, excerpts, of, coming}`. Fetching a cloud
-//! preview's whole copy behind the stream (and `coming` saying so) is S5's, with the cloud's media: until then a
-//! streamed one stays streamed and `coming` is false.
+//! `GET /api/projects/{id}/native-sources` → `{cache, sources, sounds, excerpts, of, coming}`. Streamed sources in use are
+//! fetched in playhead order. The window asks again as their whole copies land.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -33,6 +32,7 @@ fn encode(text: &str) -> String {
 pub fn native_sources(app: &App, project: &Project) -> Value {
     let cache = app.store.cache_dir();
     let mut sources = Map::new();
+    let mut streamed = HashSet::new();
     let mut sounds = Map::new();
     let mut of = Map::new();
     let mut first_use: HashMap<&str, i64> = HashMap::new();
@@ -70,6 +70,12 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
             } else if is_file(Path::new(&media.path)) {
                 media.path.clone()
             } else {
+                if first_use.contains_key(media.id.as_str())
+                    && app.cloud.enabled()
+                    && !crate::cloud_media::preview_stopped(app, &key)
+                {
+                    streamed.insert(key.clone());
+                }
                 format!(
                     "http://127.0.0.1:{}{PLAYBACK_ROUTE}?key={}",
                     app.port(),
@@ -111,12 +117,20 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
         .map(str::to_owned)
         .collect();
     app.media.hand(&project.id, files);
+    let coming = !streamed.is_empty();
+    app.media.mark_native(&project.id, streamed.clone());
+    // Close the race with another project finishing the same download during source selection.
+    for key in streamed {
+        if is_file(&cloud_local_path(&cache, &key)) {
+            app.media.preview_landed(&key);
+        }
+    }
     json!({
         "cache": cache.to_string_lossy(),
         "sources": sources,
         "sounds": sounds,
         "excerpts": {},
         "of": of,
-        "coming": false,
+        "coming": coming,
     })
 }

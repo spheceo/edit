@@ -289,7 +289,7 @@ const POST_SITES: [&str; 14] = [
     "kick.com",
 ];
 
-fn post_site(url: &str) -> Option<&'static str> {
+pub(super) fn post_site(url: &str) -> Option<&'static str> {
     let parsed = parsed_url(url)?;
     if parsed.scheme() != "https" {
         return None;
@@ -307,7 +307,7 @@ fn post_site(url: &str) -> Option<&'static str> {
 }
 
 /// A post's link without its tracking, else `None` when it isn't a post.
-fn post_canonical(url: &str) -> Option<String> {
+pub(super) fn post_canonical(url: &str) -> Option<String> {
     post_site(url)?;
     let mut parsed = parsed_url(url)?;
     let keep = parsed

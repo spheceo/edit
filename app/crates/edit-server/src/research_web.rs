@@ -3,10 +3,11 @@
 //! title, outlet, date, paragraphs and pictures), an article saved to the project with its photos put up for review,
 //! and whether a found picture is this case's (its page names the case's people).
 //!
-//! Pages are read over plain HTTP from public addresses only (research.rs `fetch`). Not here (yet): Claude's own web
-//! search when DuckDuckGo shows its bot check, and Firecrawl's reading of pages drawn by script and of PDFs.
+//! The local page reader handles PDFs and pages drawn by script. Without it, read public HTML directly.
 //!
 //! `use_web` points the search at a test's own server.
+
+mod reader;
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -125,17 +126,25 @@ pub fn results(page: &str) -> Vec<Found> {
 }
 
 async fn html(url: &str) -> Result<String, String> {
-    let answer = research::fetch(url, None, Duration::from_secs(20)).await?;
+    let mut answer = research::fetch(url, None, Duration::from_secs(20)).await?;
     if !answer.status().is_success() {
         return Err(format!(
             "the site answered {}; use another source",
             answer.status().as_u16()
         ));
     }
-    answer
-        .text()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = answer
+        .chunk()
         .await
-        .map_err(|error| crate::service::words(&error))
+        .map_err(|error| crate::service::words(&error))?
+    {
+        if chunk.len() > 16 * 1024 * 1024 - bytes.len() {
+            return Err("that page is too large to read".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The web's results for `query`.
@@ -269,7 +278,7 @@ pub async fn read(url: &str) -> Result<Page, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("give a web address (http or https)".to_owned());
     }
-    page_of(url, &html(url).await?)
+    reader::read(url).await
 }
 
 /// A page's words, cut at `limit` characters.

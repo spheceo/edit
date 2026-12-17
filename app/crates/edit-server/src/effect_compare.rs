@@ -16,6 +16,9 @@ use std::path::Path;
 use std::time::Duration;
 
 fn filters(grid: bool, zoom: Option<&Value>, w: u32, h: u32, size: u32) -> Result<String, String> {
+    if w == 0 || h == 0 {
+        return Err("comparison needs positive frame dimensions".into());
+    }
     let mut filters = vec![format!("scale={w}:{h},setsar=1")];
     if grid {
         let rows = ((12. * f64::from(h) / f64::from(w)).round() as u32).clamp(1, 36);
@@ -49,6 +52,13 @@ fn filters(grid: bool, zoom: Option<&Value>, w: u32, h: u32, size: u32) -> Resul
         };
         let x = n("x")?.min(w.saturating_sub(16));
         let y = n("y")?.min(h.saturating_sub(16));
+        // Check the requested size before rounding, just as regionOf did.
+        if ["width", "height"]
+            .iter()
+            .any(|key| z.get(*key).and_then(Value::as_f64).is_some_and(|v| v < 16.))
+        {
+            return Err("zoom needs at least 16 by 16 pixels".into());
+        }
         let cw = n("width")?.min(w - x);
         let ch = n("height")?.min(h - y);
         if cw < 16 || ch < 16 {
@@ -107,6 +117,16 @@ fn sheet(
     }
     Ok(done.stdout)
 }
+/// A cloud range request can fail halfway through reading the picture. The
+/// decoder discards its failed reader, so one new attempt reopens the stream.
+/// Local file errors and an empty result are not transient range errors.
+fn read_reference<T>(path: &str, mut read: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    match read() {
+        Err(_) if edit_engine::util::is_url(Path::new(path)) => read(),
+        result => result,
+    }
+}
+
 pub(super) async fn compare(call: &Call, name: &str) -> Answer {
     let live = call.app.store.get(&call.project).ok_or("no such project")?;
     let p = &live.project;
@@ -118,9 +138,17 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
                 .get("media_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            p.media(id).cloned().ok_or_else(|| {
+            let mut media = p.media(id).cloned().ok_or_else(|| {
                 format!("beside.media_id: no media {id} (the reference's, from look_at_media)")
-            })
+            })?;
+            // Prefer the full-resolution original. A cloud-only media may have
+            // a complete local copy or need this server's playback URL.
+            if !Path::new(&media.path).is_file() {
+                media.path =
+                    crate::timeline_media::picture_input(&call.app.media, call.app.port(), &media)
+                        .ok_or_else(|| format!("beside.media_id: no picture available for {id}"))?;
+            }
+            Ok::<_, String>(media)
         })
         .transpose()?;
     let offset = beside
@@ -213,10 +241,12 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
                         }
                     } else {
                         label.push_str(&format!(" (ref {t:.2}s)"));
-                        render::media_frames_at(media, Some(&cache), &[t], w.max(h))?
-                            .into_iter()
-                            .next()
-                            .ok_or("reference has no picture")?
+                        read_reference(&media.path, || {
+                            render::media_frames_at(media, Some(&cache), &[t], w.max(h))
+                        })?
+                        .into_iter()
+                        .next()
+                        .ok_or("reference has no picture")?
                     };
                     std::fs::write(
                         dir.join(format!("ref{i:03}.png")),
@@ -268,6 +298,41 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dropped_reference_reads_reopen_the_stream_once() {
+        let stream = "http://127.0.0.1:8383/api/cloud/preview?key=test";
+        let mut attempts = 0;
+        let result = read_reference(stream, || {
+            attempts += 1;
+            if attempts == 1 {
+                Err("decoder failed".into())
+            } else {
+                Ok(23)
+            }
+        });
+        assert_eq!(result, Ok(23));
+        for (path, count) in [(stream, 2), ("reference.mp4", 1)] {
+            let mut reads = 0;
+            let result: Result<(), String> = read_reference(path, || {
+                reads += 1;
+                Err("decoder failed".into())
+            });
+            assert!(result.is_err());
+            assert_eq!(reads, count);
+        }
+    }
+
+    #[test]
+    fn zoom_bounds_are_checked_before_rounding_and_clipped_to_the_picture() {
+        let mut zoom = serde_json::json!({"x":301,"y":200,"width":15.9,"height":32});
+        assert!(filters(false, Some(&zoom), 320, 180, 320).is_err());
+        zoom["width"] = 32.into();
+        assert!(filters(false, Some(&zoom), 320, 180, 320)
+            .unwrap()
+            .contains("crop=19:16:301:164"));
+        assert!(filters(true, None, 0, 180, 320).is_err());
+    }
+
     #[test]
     fn comparison_tiles_use_the_same_pixels_and_grid_on_both_sides() {
         if std::process::Command::new(crate::config::tool("ffmpeg"))

@@ -1,4 +1,4 @@
-//! A link read as words (script/commentary.ts `fetchSource`): a Google Doc or a Drive file with the person's sign-in
+//! A link read as words (script/fetch_source.ts `fetchSource`): a Google Doc or a Drive file with the person's sign-in
 //! when it needs one, a text file, or any public web page. What a build's note points at, a style's references and a
 //! reused case's script are read here.
 
@@ -11,7 +11,8 @@ use super::preview;
 use crate::App;
 
 /// The most text one source may be.
-const MOST_BYTES: usize = 5_000_000;
+const MOST_BYTES: usize = 2_000_000;
+const OVER: &str = "That's over 2 MB of text. Trim it first.";
 const NOT_TEXT: &str =
     "Edit reads text: Google Docs, .txt and .md files, and web pages. Save that one as text first.";
 const NOT_SHARED: &str = "That file isn't shared publicly or with your Google account. Set it to \"Anyone with the link\", then add it again.";
@@ -40,8 +41,16 @@ pub async fn fetch_source(app: &App, url: &str) -> Result<(String, String), Stri
     match parsed.host_str() {
         Some("docs.google.com") if url.contains("/document/d/") => {
             let id = after(url, "/document/d/").ok_or("That Google Docs link is not complete.")?;
-            let (html, title) = preview::fetch_doc(app, id).await?;
-            return Ok((no_ending(&title), doc_text(&html)));
+            let public = format!("https://docs.google.com/document/d/{id}/export?format=html");
+            if let Ok(Text {
+                name: Some(title),
+                text,
+                html: true,
+            }) = text_at(&public).await
+            {
+                return Ok((no_ending(&title), doc_text(&text)));
+            }
+            return drive_file(app, id, true).await;
         }
         Some("drive.google.com") => {
             if url.contains("/folders/") {
@@ -54,6 +63,13 @@ pub async fn fetch_source(app: &App, url: &str) -> Result<(String, String), Stri
             let id = after(url, "/file/d/")
                 .map(str::to_owned)
                 .or(query)
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 200
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                })
                 .ok_or("Paste a Drive link to one file.")?;
             let public = format!("https://drive.google.com/uc?export=download&id={id}");
             return match text_at(&public).await {
@@ -61,8 +77,8 @@ pub async fn fetch_source(app: &App, url: &str) -> Result<(String, String), Stri
                     found.name.unwrap_or_else(|| "Drive file".to_owned()),
                     found.text,
                 )),
-                Err(error) if error == NOT_TEXT => Err(error),
-                _ => drive_file(app, &id).await,
+                Err(error) if error == NOT_TEXT || error == OVER => Err(error),
+                _ => drive_file(app, &id, false).await,
             };
         }
         _ => {}
@@ -99,22 +115,25 @@ struct Text {
     html: bool,
 }
 
-async fn words_in(answer: reqwest::Response) -> Result<String, String> {
-    let over = || "That's over 5 MB of text. Trim it first.".to_owned();
+async fn words_in(mut answer: reqwest::Response) -> Result<String, String> {
     if answer
         .content_length()
         .is_some_and(|length| length > MOST_BYTES as u64)
     {
-        return Err(over());
+        return Err(OVER.to_owned());
     }
-    let bytes = answer
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = answer
+        .chunk()
         .await
-        .map_err(|error| crate::service::words(&error))?;
-    if bytes.len() > MOST_BYTES {
-        return Err(over());
+        .map_err(|error| crate::service::words(&error))?
+    {
+        if chunk.len() > MOST_BYTES - bytes.len() {
+            return Err(OVER.to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    String::from_utf8(bytes.to_vec())
+    String::from_utf8(bytes)
         .ok()
         .filter(|text| !text.contains('\0'))
         .ok_or_else(|| NOT_TEXT.to_owned())
@@ -145,7 +164,7 @@ async fn text_at(url: &str) -> Result<Text, String> {
 }
 
 /// A file shared with the person's Google account rather than publicly.
-async fn drive_file(app: &App, id: &str) -> Result<(String, String), String> {
+async fn drive_file(app: &App, id: &str, doc: bool) -> Result<(String, String), String> {
     let encoded = super::encode(id);
     let about = preview::google(
         app,
@@ -159,7 +178,8 @@ async fn drive_file(app: &App, id: &str) -> Result<(String, String), String> {
         "" => "Drive file",
         name => name,
     };
-    let doc = super::store::text(&about, "mimeType") == "application/vnd.google-apps.document";
+    let doc =
+        doc || super::store::text(&about, "mimeType") == "application/vnd.google-apps.document";
     let path = if doc {
         format!("drive/v3/files/{encoded}/export?mimeType=text/html")
     } else {
@@ -291,6 +311,18 @@ pub fn doc_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn chunked_sources_are_limited_before_their_whole_body_is_collected() {
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(vec![b'x'; MOST_BYTES]),
+            Ok(vec![b'y']),
+        ]);
+        let response = axum::http::Response::new(reqwest::Body::wrap_stream(chunks));
+        assert_eq!(words_in(response.into()).await.unwrap_err(), OVER);
+        let binary = axum::http::Response::new(reqwest::Body::from(vec![0, 1]));
+        assert_eq!(words_in(binary.into()).await.unwrap_err(), NOT_TEXT);
+    }
 
     #[test]
     fn a_doc_reads_as_lines_with_its_links() {

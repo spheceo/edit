@@ -21,8 +21,7 @@
 //!   GET    /api/storage/exports                 {exports, free}
 //!   POST   /api/storage/exports/delete          {paths} → {files, bytes, refused}
 //!
-//! An export's cloud copy, a share's export and Drive uploads are Slice 5's: a file only the cloud has answers 404
-//! here, and a share's retry is refused.
+//! Only listed exports may redirect to their own signed cloud copy.
 
 use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
@@ -89,6 +88,11 @@ pub fn routes() -> Router<Arc<App>> {
 
 /// A folder a path given is in reached first (a drive, Desktop: macOS may ask), as folder_access.rs does a route's.
 async fn reach(app: &App, paths: &[&str]) -> ApiResult<()> {
+    for path in paths {
+        crate::drives::require(FilePath::new(path))
+            .await
+            .map_err(bad)?;
+    }
     let access = Arc::clone(&app.platform.access);
     let roots: Vec<String> = paths
         .iter()
@@ -233,18 +237,52 @@ fn required_query(query: Option<&str>, name: &str) -> ApiResult<String> {
         .ok_or_else(|| bad_query(&format!("missing field `{name}`")))
 }
 
-/// An export's file with byte ranges, named for the browser; one gone from here is 404 (its cloud copy is Slice 5's).
+/// Local byte ranges or a short-lived URL for the exact listed version.
+/// Never sign a key supplied by the request.
 async fn file_response(
+    app: &App,
     method: &Method,
     headers: &axum::http::HeaderMap,
     path: &str,
     disposition: &str,
+    archive: Option<(String, String)>,
 ) -> ApiResult<Response> {
-    let there = {
+    let available = crate::drives::settled(path).await;
+    let there = available && {
         let path = PathBuf::from(path);
         blocking(move || is_file(&path)).await?
     };
     if !there {
+        if let Some((id, key)) = archive {
+            let own_archive = key.starts_with(&format!("edit/exports/{id}/"));
+            let own_full = key.starts_with(&format!("edit/reviews/{id}/"))
+                && key
+                    .rsplit_once('/')
+                    .is_some_and(|(prefix, _)| crate::reviews::full_key_of(prefix, path) == key);
+            if crate::cloud::valid_key(&key) && (own_archive || own_full) {
+                let url = app
+                    .cloud
+                    .presign(&key, crate::cloud::Verb::Get, Some(3600), false)
+                    .await
+                    .map_err(|_| bad("could not reach this export's cloud copy"))?;
+                let location =
+                    HeaderValue::from_str(&url).map_err(|_| bad("invalid export URL"))?;
+                return Ok((
+                    axum::http::StatusCode::FOUND,
+                    [
+                        (header::LOCATION, location),
+                        (
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("private, no-store"),
+                        ),
+                    ],
+                )
+                    .into_response());
+            }
+        }
+        if !available {
+            return Err(bad("the export drive is unavailable"));
+        }
         return Err(not_found(
             "its file isn't on this computer, and it has no cloud copy",
         ));
@@ -276,14 +314,21 @@ async fn project_export_file(
             app.exports
                 .list(app.store.home(), &id)
                 .into_iter()
-                .any(|(record, _)| record.path == path)
+                .find(|(record, _)| record.path == path)
+                .map(|(record, _)| (id, record.cloud_key))
         })
         .await?
     };
-    if !listed {
-        return Err(not_found("not one of this project's exports"));
-    }
-    file_response(request.method(), request.headers(), &path, "inline").await
+    let (project, key) = listed.ok_or_else(|| not_found("not one of this project's exports"))?;
+    file_response(
+        &app,
+        request.method(),
+        request.headers(),
+        &path,
+        "inline",
+        key.map(|key| (project, key)),
+    )
+    .await
 }
 
 async fn delete_project_export(
@@ -439,15 +484,30 @@ async fn exported_file(
     request: Request,
 ) -> ApiResult<Response> {
     let path = required_query(query.as_deref(), "path")?;
-    let known = {
+    let (known, archive) = {
         let app = Arc::clone(&app);
         let path = path.clone();
-        blocking(move || app.exports.exported(app.store.home(), &path)).await?
+        blocking(move || {
+            let rec = app.exports.record_of(app.store.home(), &path);
+            (
+                rec.is_some() || app.exports.exported(app.store.home(), &path),
+                rec.and_then(|(id, r)| r.cloud_key.map(|key| (id, key))),
+            )
+        })
+        .await?
     };
     if !known {
         return Err(not_found("not one of Edit's exports"));
     }
-    file_response(request.method(), request.headers(), &path, "attachment").await
+    file_response(
+        &app,
+        request.method(),
+        request.headers(),
+        &path,
+        "attachment",
+        archive,
+    )
+    .await
 }
 
 /// When Home's Exports view was last opened; the first ask starts it now.
@@ -487,6 +547,9 @@ fn exports_here(app: &App) -> Vec<Value> {
             let Some(path) = record.get("path").and_then(Value::as_str) else {
                 continue;
             };
+            if !crate::drives::answering(path) {
+                continue;
+            }
             let Ok(meta) = std::fs::metadata(path) else {
                 continue;
             };
@@ -554,6 +617,7 @@ async fn copy_export(State(app): State<Arc<App>>, request: Request) -> ApiResult
         if !folder.is_dir() {
             return Err(bad("pick a folder"));
         }
+        crate::drives::require_blocking(FilePath::new(&path)).map_err(bad)?;
         if !is_file(FilePath::new(&path)) {
             return Err(bad(format!("that export isn't on {THIS_MACHINE} any more")));
         }
@@ -622,6 +686,9 @@ fn stored_exports(app: &App) -> Vec<Stored> {
             let Some(path) = record.get("path").and_then(Value::as_str) else {
                 continue;
             };
+            if !crate::drives::answering(path) {
+                continue;
+            }
             let Ok(meta) = std::fs::metadata(path) else {
                 continue;
             };
@@ -749,7 +816,7 @@ async fn delete_stored(State(app): State<Arc<App>>, request: Request) -> ApiResu
                 ));
                 continue;
             }
-            match std::fs::remove_file(path) {
+            match crate::drives::remove_blocking(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -800,6 +867,7 @@ async fn start_now(
     extra: Extra,
     mark: Option<exports::Mark>,
 ) -> ApiResult<Response> {
+    crate::drives::require(&output).await.map_err(bad)?;
     let asked = exports::start_ready(&app, &id, options, output, extra, mark)
         .await
         .map_err(bad)?;

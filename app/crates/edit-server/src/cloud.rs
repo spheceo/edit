@@ -266,7 +266,7 @@ pub fn parse_head(answer: &Map<String, Value>) -> Option<Head> {
     })
 }
 
-const CONTENT_TYPES: [(&str, &str); 38] = [
+const CONTENT_TYPES: [(&str, &str); 37] = [
     ("3gp", "video/3gpp"),
     ("aac", "audio/aac"),
     ("aif", "audio/aiff"),
@@ -304,13 +304,11 @@ const CONTENT_TYPES: [(&str, &str); 38] = [
     ("webm", "video/webm"),
     ("webp", "image/webp"),
     ("wma", "audio/x-ms-wma"),
-    ("svg", "image/svg+xml"),
 ];
 
 /// The content type R2 keeps for `key`, by its extension.
 pub fn content_type(key: &str) -> &'static str {
-    let name = key.rsplit('/').next().unwrap_or(key);
-    let Some((_, ext)) = name.rsplit_once('.') else {
+    let Some(ext) = Path::new(key).extension().and_then(|ext| ext.to_str()) else {
         return "application/octet-stream";
     };
     let ext = ext.to_ascii_lowercase();
@@ -1140,6 +1138,7 @@ impl Cloud {
         let sent = watched(
             async {
                 let response = asked.await?;
+                self.relay.outages.answered(crate::outages::Destination::R2);
                 let status = response.status().as_u16();
                 let headers = response.headers().clone();
                 let text = response.text().await.unwrap_or_default();
@@ -1155,11 +1154,14 @@ impl Cloud {
         let (status, headers, text) = match sent {
             Ok(Ok(answer)) => answer,
             Ok(Err(error)) => {
+                self.relay
+                    .outages
+                    .failed(crate::outages::Destination::R2, &service::words(&error));
                 return Err(ServiceError::Unreachable {
                     service: "R2".to_owned(),
                     message: format!("could not reach R2: {}", service::words(&error)),
                 }
-                .into())
+                .into());
             }
             Err(stalled) => return Err(stalled.into()),
         };
@@ -1736,12 +1738,18 @@ impl Cloud {
             }
         };
         let response = match self.http.get(&url).headers(headers).send().await {
-            Ok(response) => response,
+            Ok(response) => {
+                self.relay.outages.answered(crate::outages::Destination::R2);
+                response
+            }
             Err(error) => {
+                self.relay
+                    .outages
+                    .failed(crate::outages::Destination::R2, &service::words(&error));
                 return Err(unreached(
                     format!("downloading {key} (000): {}", service::words(&error)),
                     false,
-                ))
+                ));
             }
         };
         let status = response.status().as_u16();
@@ -2001,6 +2009,8 @@ mod tests {
     fn content_types_by_extension() {
         assert_eq!(content_type("edit/a/b.MP4"), "video/mp4");
         assert_eq!(content_type("edit/a/b"), "application/octet-stream");
+        assert_eq!(content_type("edit/a/.mov"), "application/octet-stream");
+        assert_eq!(content_type("edit/a/b.svg"), "application/octet-stream");
     }
 
     #[test]

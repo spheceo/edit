@@ -39,7 +39,7 @@ fn broll_file(app: &App, project: &str) -> PathBuf {
 }
 
 /// What's kept in broll.json (an empty object before the first search).
-fn kept(app: &App, project: &str) -> Fields {
+pub(crate) fn kept(app: &App, project: &str) -> Fields {
     std::fs::read(broll_file(app, project))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())

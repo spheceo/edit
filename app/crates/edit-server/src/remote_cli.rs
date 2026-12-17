@@ -20,8 +20,8 @@ pub const HELP: &str = "edit remote — the team's computers: live through their
 
   devices                                   every computer: online, build, tunnel hostname, latest report
   latest [mac]                              offline latest report (\"needs attention\"), or one computer's whole
-  logs <mac> [since=2h] [grep=re] [level=warn|error] [area=x] [lines=500]
-                                            its log as it went to the cloud (works with the computer off)
+  logs <mac> [since=2h] [grep=re] [level=warn|error] [area=x] [job=id] [lines=500]
+                                            shipped log, also offline (job=id looks back 30d unless since is given)
   crashes <mac> [days=7]                    macOS crash reports and unexpected stops
   reports [days]                            problem reports agents filed
   diagnostics <mac>                         live diagnostics over its tunnel
@@ -172,7 +172,9 @@ async fn sign_in(asked: &Asked) -> Result<Signed, String> {
         .access_token()
         .ok_or("no access token after renewing the sign-in")?;
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs((asked.seconds + 15).max(30)))
+        .timeout(Duration::from_secs(
+            asked.seconds.saturating_add(15).max(30),
+        ))
         .build()
         .map_err(|error| error.to_string())?;
     Ok(Signed {
@@ -322,29 +324,20 @@ async fn sent_from(signed: &Signed, name: Option<&String>) -> Result<String, Str
         .await
         .map_err(|error| error.message().to_owned())?
         .into_iter()
-        .map(|one| {
-            one.key
-                .trim_start_matches(prefix)
-                .trim_end_matches(".txt")
-                .to_owned()
-        })
+        .filter_map(|one| crate::log_read::report_machine(&one.key))
         .collect();
-    let wanted = slug(name);
-    if macs.contains(&wanted) {
-        return Ok(wanted);
-    }
-    let found: Vec<&String> = macs.iter().filter(|mac| mac.contains(&wanted)).collect();
-    match found.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] => Ok(wanted),
-        many => Err(format!(
-            "{name} could be {}",
-            many.iter()
-                .map(|one| one.as_str())
-                .collect::<Vec<_>>()
-                .join(" or ")
-        )),
-    }
+    crate::log_read::named_mac(name, &macs)
+}
+
+fn log_lookback(options: &std::collections::HashMap<String, String>) -> Result<u64, String> {
+    let default = if options.contains_key("job") {
+        "30d"
+    } else {
+        "2h"
+    };
+    let since = options.get("since").map_or(default, String::as_str);
+    crate::log_read::duration(since)
+        .ok_or_else(|| format!("since={since} isn't a time: 30m, 2h, 1d"))
 }
 
 /// A macOS crash report's gist: the exception, why, and the crashing thread's first frames past the signal handler
@@ -537,19 +530,12 @@ async fn run(asked: Asked) -> Result<(), String> {
                     }
                 }
                 Some(name) => {
+                    let names: Vec<String> = reports.iter().map(|one| slug(&one.mac)).collect();
+                    let mac = crate::log_read::named_mac(name, &names)?;
                     let one = reports
                         .iter()
-                        .find(|one| slug(&one.mac).contains(&slug(name)))
-                        .ok_or_else(|| {
-                            format!(
-                                "no latest report from {name}: {}",
-                                reports
-                                    .iter()
-                                    .map(|one| slug(&one.mac))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        })?;
+                        .find(|one| slug(&one.mac) == mac)
+                        .ok_or_else(|| format!("no latest report from {name}"))?;
                     println!("(sent {}, {})\n", ago(iso_ms(&one.sent)), one.sent);
                     println!("{}", std::fs::read_to_string(&one.path).unwrap_or_default());
                 }
@@ -663,12 +649,7 @@ async fn run(asked: Asked) -> Result<(), String> {
         "logs" => {
             let mac = sent_from(&signed, rest.first()).await?;
             let given = options(rest.get(1..).unwrap_or_default());
-            let since_text = given
-                .get("since")
-                .cloned()
-                .unwrap_or_else(|| "2h".to_owned());
-            let since = crate::log_read::duration(&since_text)
-                .ok_or_else(|| format!("since={since_text} isn't a time: 30m, 2h, 1d"))?;
+            let since = log_lookback(&given)?;
             let from = now_ms().saturating_sub(since);
             let dir = out.join("logs").join(&mac);
             let job = if let Some(name) = given.get("job") {
@@ -696,6 +677,7 @@ async fn run(asked: Asked) -> Result<(), String> {
                 ".log.gz",
             )
             .await?;
+            crate::log_read::require_logs(&files, &mac, from)?;
             let query = crate::log_read::LogQuery {
                 from,
                 level: given.get("level").map(|level| level.to_lowercase()),
@@ -708,13 +690,22 @@ async fn run(asked: Asked) -> Result<(), String> {
                     .unwrap_or(500)
                     .max(1),
             };
-            let crate::log_read::Picked { matched, lines, .. } =
-                crate::log_read::sent_logs(&files, &query, job)?;
+            let crate::log_read::Picked {
+                matched,
+                lines,
+                notes,
+                job,
+            } = crate::log_read::sent_logs(&files, &query, job)?;
             let kept = out.join(format!("{mac}-log-{}.log", now_ms()));
-            let _ = std::fs::write(&kept, format!("{}\n", lines.join("\n")));
+            std::fs::write(&kept, format!("{}\n", lines.join("\n")))
+                .map_err(|error| format!("{}: {error}", kept.display()))?;
+            for note in notes {
+                eprintln!("remote: {note}");
+            }
+            let about = job.map_or_else(String::new, |job| format!(" (job {})", job.id));
             println!("{}", lines.join("\n"));
             eprintln!(
-                "remote: {matched} line(s) matched; kept in {}",
+                "remote: {matched} line(s) matched{about}; kept in {}",
                 kept.display()
             );
         }
@@ -730,7 +721,7 @@ async fn run(asked: Asked) -> Result<(), String> {
                 &signed.cloud,
                 crate::log_ship::CRASHES,
                 &mac,
-                now_ms().saturating_sub(days * 86_400_000),
+                now_ms().saturating_sub(days.saturating_mul(86_400_000)),
                 &dir,
                 "",
             )
@@ -850,6 +841,16 @@ mod tests {
             (iso_ms(&crate::jobs::iso(1_765_800_000_000)) - 1_765_800_000_000.0).abs() < 1000.0
         );
         assert_eq!(iso_ms("not a time"), 0.0);
+    }
+
+    #[test]
+    fn job_logs_search_all_retained_timings_unless_given_a_range() {
+        assert_eq!(log_lookback(&options(&[])), Ok(7_200_000));
+        let mut args = vec!["job=1234".to_owned()];
+        assert_eq!(log_lookback(&options(&args)), Ok(30 * 86_400_000));
+        args.push("since=5m".to_owned());
+        assert_eq!(log_lookback(&options(&args)), Ok(300_000));
+        assert!(log_lookback(&options(&["since=never".to_owned()])).is_err());
     }
 
     #[test]

@@ -247,6 +247,7 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
         let here = archive::archived(&home);
         let open = crate::reviews::open_counts(&app);
         let running = app.agent.running_projects();
+        let queued = crate::cloud_media::previews_coming(&app);
         let at = crate::files::now_ms();
         let mut out = Map::new();
         for summary in app.store.visible() {
@@ -283,7 +284,7 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
                     "exported": exported,
                     "exported_new": false,
                     "feedback": open.get(&summary.id).copied().unwrap_or(0),
-                    "footage": null,
+                    "footage": crate::routes::media::readiness::coming(&app,&live.project,&queued),
                     "imported_ms": null,
                     "importing": null,
                     "sharing": crate::reviews::share_now(&app, &summary.id, None).0,

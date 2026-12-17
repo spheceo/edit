@@ -51,7 +51,9 @@ fn run(
     mut keep: impl FnMut(&str) -> bool,
 ) -> Result<Run, String> {
     let mut command = crate::util::ffmpeg_command();
-    command.args(["-hide_banner", "-nostdin"]);
+    // A periodic frame counter ends with a carriage return, so the next
+    // showinfo packet can otherwise share its line and disappear from a probe.
+    command.args(["-hide_banner", "-nostdin", "-nostats"]);
     command.args(before_input);
     command.args(["-protocol_whitelist", crate::util::protocols(path)]);
     command.args(crate::util::url_args(path));

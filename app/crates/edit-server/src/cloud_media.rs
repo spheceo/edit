@@ -29,10 +29,12 @@
 //!   it lost again from where it came from (refetch.rs, `put_back`), on the one
 //!   Mac that may write the project (the others wait for it).
 //!
-//! Not here yet (later slices): imports going to the cloud as they come in
-//! (masters, local-first working copies: imports stay on this machine and the
-//! backfill after the push puts them up), proxies and excerpts cut from Drive,
-//! YouTube and posts, review copies' keys, and the reader's index-aware windows.
+//! Local-first video imports keep their source and a verified master or the
+//! original here. The upload queue sends the original and working copy after
+//! the project has accepted its new footage.
+
+pub(crate) mod local_first;
+mod masters;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -119,6 +121,9 @@ struct Uploading {
 
 /// The cloud media's work under way on this server.
 pub struct CloudMedia {
+    pub(crate) owner: std::sync::Weak<App>,
+    making: Mutex<()>,
+    pub(crate) stopping: AtomicBool,
     uploading: Mutex<HashMap<String, Uploading>>,
     upload_slots: Arc<tokio::sync::Semaphore>,
     backfill_queued: Mutex<HashSet<String>>,
@@ -134,6 +139,7 @@ pub struct CloudMedia {
     hashes: Mutex<()>,
     queue: Mutex<VecDeque<String>>,
     queue_running: AtomicBool,
+    previews: Mutex<HashMap<String, PreviewState>>,
     /// Bytes the whole copies coming down leave free at least (tests set 0).
     pub keep_free: AtomicU64,
 }
@@ -162,6 +168,9 @@ impl CloudMedia {
             .into();
         }
         Self {
+            owner: std::sync::Weak::new(),
+            making: Mutex::default(),
+            stopping: AtomicBool::new(false),
             uploading: Mutex::default(),
             upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             backfill_queued: Mutex::default(),
@@ -177,6 +186,7 @@ impl CloudMedia {
             hashes: Mutex::new(()),
             queue: Mutex::default(),
             queue_running: AtomicBool::new(false),
+            previews: Mutex::default(),
             keep_free: AtomicU64::new(crate::cache_cleanup::KEEP_FREE_BYTES),
         }
     }
@@ -274,8 +284,7 @@ pub fn proxy_key(source: &str) -> Option<String> {
 
 /// A file name's extension (after its last dot, not a leading one), as written.
 fn extension(name: &str) -> Option<&str> {
-    let at = name.rfind('.')?;
-    (at > 0).then(|| name.get(at + 1..)).flatten()
+    Path::new(name).extension()?.to_str()
 }
 
 /// A file name fit for a key's last segment (and a file here): no control characters or slashes, 120 characters at
@@ -758,6 +767,18 @@ fn args_of(upload: &Upload) -> Map<String, Value> {
     }
 }
 
+fn upload_part(upload: &Upload) -> String {
+    if upload
+        .proxy
+        .as_ref()
+        .is_some_and(|key| key.starts_with(local_first::WORKING))
+    {
+        format!("{}#working-up", upload.source)
+    } else {
+        upload.source.clone()
+    }
+}
+
 /// Sends `upload` up in the background, as a job started again after a restart.
 pub fn upload_later(app: &Arc<App>, upload: Upload) {
     {
@@ -773,7 +794,7 @@ pub fn upload_later(app: &Arc<App>, upload: Upload) {
     }
     let key = app
         .jobs
-        .begin("upload", "-", args_of(&upload), &upload.source, None);
+        .begin("upload", "-", args_of(&upload), &upload_part(&upload), None);
     if upload.upload_original {
         app.cloud.going_up(&upload.original_key);
     }
@@ -918,11 +939,20 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                 Path::new(&upload.file),
                 &upload.original_key,
                 Some(report),
-                None,
+                Some(&app.cloud_media.stopping),
             );
             keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
                 .await
                 .map_err(|error| error.message().to_owned())?;
+            if !app
+                .cloud
+                .head(&upload.original_key)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some_and(|head| head.size == upload.size)
+            {
+                return Err("the cloud did not confirm the original's size".to_owned());
+            }
         }
         let ready = json!({
             "source": upload.source,
@@ -962,28 +992,57 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
         app.cloud.up_ended(&upload.original_key, true);
     }
     if let (Some(proxy), Some(local)) = (&upload.proxy, &upload.local) {
-        let sent = app.cloud.upload_file(Path::new(local), proxy, None, None);
-        keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
+        let size = tokio::fs::metadata(local)
             .await
-            .map_err(|error| error.message().to_owned())?;
-        put_record(
-            app,
-            json!({ "source": upload.source, "proxyKey": proxy, "proxyReady": true }),
-        )
-        .await?;
+            .map_err(|e| e.to_string())?
+            .len();
+        if size == 0 {
+            return Err("the working copy is empty".to_owned());
+        }
+        let found = || async {
+            app.cloud
+                .head(proxy)
+                .await
+                .map(|h| h.is_some_and(|head| head.size == size))
+                .map_err(|e| e.to_string())
+        };
+        if !found().await? {
+            let (jobs, key) = (app.jobs.shared(), job.to_owned());
+            let report: crate::cloud::Report = Arc::new(move |_, _| jobs.progressed(&key));
+            let sent = app.cloud.upload_file(
+                Path::new(local),
+                proxy,
+                Some(report),
+                Some(&app.cloud_media.stopping),
+            );
+            keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
+                .await
+                .map_err(|error| error.message().to_owned())?;
+            if !found().await? {
+                return Err("the cloud did not confirm the working copy's size".to_owned());
+            }
+        }
+        // The shared proxy belongs to legacy projects. A local-first
+        // working copy is named only by the project which chose it.
+        if !proxy.starts_with(local_first::WORKING) {
+            put_record(
+                app,
+                json!({ "source": upload.source, "proxyKey": proxy, "proxyReady": true }),
+            )
+            .await?;
+        }
     }
     Ok(())
 }
 
 /// Starts an upload job again after a restart.
-fn resume_upload(app: &Arc<App>, args: &Map<String, Value>) -> Result<(), Resume> {
+fn resume_upload(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
+    let args = &job.args;
     if args.get("pieces").is_some_and(Value::is_string) {
         return Err(Resume::Gone("pieced proxies retired".to_owned()));
     }
     if args.get("working").is_some_and(Value::is_string) {
-        return Err(Resume::from(
-            "a local-first working copy's upload isn't sent from this server yet".to_owned(),
-        ));
+        return local_first::resume(app, job);
     }
     let upload: Upload = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|_| Resume::Gone("not an upload".to_owned()))?;
@@ -1017,7 +1076,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 let Some(app) = weak.upgrade() else {
                     return Err(Resume::Gone("Edit is stopping".to_owned()));
                 };
-                resume_upload(&app, &job.args)
+                resume_upload(&app, &job)
             })
         }),
     );
@@ -1453,11 +1512,28 @@ pub async fn upload_render(
     probe: &Probe,
     name: &str,
 ) -> Result<Made, String> {
+    upload_render_version(app, project, path, probe, name, false).await
+}
+
+/// A forced repair gets an independent cloud object. Even if saving the
+/// project fails or ownership changes mid-upload, its old bytes stay intact.
+pub(crate) async fn upload_render_version(
+    app: &Arc<App>,
+    project: &str,
+    path: &Path,
+    probe: &Probe,
+    name: &str,
+    replacing: bool,
+) -> Result<Made, String> {
     let file = path
         .file_name()
         .map(|file| file.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let key = crate::effect_cloud::key_of(project, &file);
+    let key = if replacing {
+        crate::effect_cloud::repair_key(project, &file)?
+    } else {
+        crate::effect_cloud::key_of(project, &file)
+    };
     let size = size_of(path);
     let hex = {
         let (app, path) = (Arc::clone(app), path.to_path_buf());
@@ -1465,12 +1541,15 @@ pub async fn upload_render(
             .await
             .map_err(|error| error.to_string())??
     };
-    let there = app
+    let exists = app
         .cloud
         .has(&key)
         .await
-        .map_err(|error| error.message().to_owned())?;
-    if !there {
+        .map_err(|e| e.message().to_owned())?;
+    if exists && replacing {
+        return Err("the replacement render's object key is already taken".into());
+    }
+    if !exists {
         upload_now(app, path, &key).await?;
     }
     let cache = app.store.cache_dir();
@@ -1844,8 +1923,77 @@ fn footage_in_order(project: &Project) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum PreviewState {
+    Fetching,
+    Retry { at: u64, tries: usize },
+    Stopped(u64),
+}
+
+fn preview_retry(error: &str, tries: usize) -> Option<u64> {
+    // A missing or forbidden object must not be requested on every frame.
+    // Timeouts, rate limits and connection drops recover much sooner.
+    let status = error
+        .split_ascii_whitespace()
+        .find_map(|s| s.parse::<u16>().ok());
+    match status {
+        Some(400..=499) if !matches!(status, Some(408 | 429)) => None,
+        _ => Some([2, 5, 15, 30].get(tries).copied().unwrap_or(60)),
+    }
+}
+
+pub(crate) fn preview_stopped(app: &App, key: &str) -> bool {
+    matches!(state(app).previews.lock().get(key),Some(PreviewState::Stopped(until)) if *until > now_ms())
+}
+
+pub(crate) fn previews_coming(app: &App) -> HashSet<String> {
+    let mut keys: HashSet<String> = state(app).queue.lock().iter().cloned().collect();
+    for (key, status) in state(app).previews.lock().iter() {
+        if matches!(status, PreviewState::Fetching | PreviewState::Retry { .. }) {
+            keys.insert(key.clone());
+        }
+    }
+    keys
+}
+
+fn retry_preview(app: &Arc<App>, key: String, tries: usize, after: u64) {
+    let at = now_ms().saturating_add(after * 1000);
+    state(app)
+        .previews
+        .lock()
+        .insert(key.clone(), PreviewState::Retry { at, tries });
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(after)).await;
+        let Some(app) = weak.upgrade() else { return };
+        {
+            let mut queue = state(&app).queue.lock();
+            let mut previews = state(&app).previews.lock();
+            if !matches!(previews.get(&key),Some(PreviewState::Retry{at:when,..}) if *when==at) {
+                return;
+            }
+            if !app.cloud.enabled() {
+                previews.remove(&key);
+                return;
+            }
+            if !queue.contains(&key) {
+                queue.push_back(key);
+            }
+        }
+        run_queue(&app);
+    });
+}
+
 /// The footage project `id`'s timeline plays, brought here whole in the order it plays, as the disk has room.
 pub async fn prefetch_project(app: &Arc<App>, id: &str) -> Result<(), String> {
+    prefetch(app, id, false).await
+}
+
+pub(crate) async fn prefetch_native(app: &Arc<App>, id: &str) -> Result<(), String> {
+    prefetch(app, id, true).await
+}
+
+async fn prefetch(app: &Arc<App>, id: &str, native: bool) -> Result<(), String> {
     if !app.cloud.enabled() {
         return Ok(());
     }
@@ -1859,11 +2007,31 @@ pub async fn prefetch_project(app: &Arc<App>, id: &str) -> Result<(), String> {
         return Ok(());
     };
     let cache = app.store.cache_dir();
+    let used = native.then(|| {
+        project
+            .clips
+            .iter()
+            .filter_map(|clip| clip.media_id())
+            .filter_map(|id| project.media(id))
+            .filter(|m| !is_file(Path::new(&m.path)))
+            .filter_map(|m| stream_key(m.cloud.as_ref(), "proxy"))
+            .collect::<HashSet<_>>()
+    });
     let mut added = 0;
     {
         let mut queue = state(app).queue.lock();
+        let mut previews = state(app).previews.lock();
+        let now = now_ms();
+        previews
+            .retain(|_, status| !matches!(status,PreviewState::Stopped(until) if *until <= now));
         for key in footage_in_order(&project) {
-            if !is_file(&local_path(&cache, &key)) && !queue.contains(&key) {
+            if used.as_ref().is_some_and(|keys| !keys.contains(&key)) {
+                continue;
+            }
+            if !previews.contains_key(&key)
+                && !is_file(&local_path(&cache, &key))
+                && !queue.contains(&key)
+            {
                 queue.push_back(key);
                 added += 1;
             }
@@ -1888,31 +2056,57 @@ fn run_queue(app: &Arc<App>) {
     let app = Arc::clone(app);
     tokio::spawn(async move {
         loop {
-            let next = state(&app).queue.lock().pop_front();
-            let Some(key) = next else {
-                break;
+            let (key, tries) = {
+                let mut queue = state(&app).queue.lock();
+                let Some(key) = queue.pop_front() else { break };
+                let tries = match state(&app)
+                    .previews
+                    .lock()
+                    .insert(key.clone(), PreviewState::Fetching)
+                {
+                    Some(PreviewState::Retry { tries, .. }) => tries,
+                    _ => 0,
+                };
+                (key, tries)
             };
             if !app.cloud.enabled() {
                 state(&app).queue.lock().clear();
+                state(&app).previews.lock().clear();
                 break;
             }
             match fetch_whole_copy(&app, &key).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    state(&app).previews.lock().remove(&key);
+                    app.media.preview_landed(&key);
+                }
                 Err(crate::cloud_blocks::FetchError::NoRoom) => {
                     diag::info(
                         "cloud",
                         "the disk is short of room: footage stops coming down whole",
                     );
-                    state(&app).queue.lock().clear();
-                    break;
+                    // A smaller file later in the queue may still fit.
+                    state(&app)
+                        .previews
+                        .lock()
+                        .insert(key, PreviewState::Stopped(now_ms() + 30_000));
                 }
-                Err(error) => diag::warn(
-                    "cloud",
-                    &format!(
-                        "bringing {key} here whole: {}",
-                        diag::scrub(&error.message())
-                    ),
-                ),
+                Err(error) => {
+                    diag::warn(
+                        "cloud",
+                        &format!(
+                            "bringing {key} here whole: {}",
+                            diag::scrub(&error.message())
+                        ),
+                    );
+                    if let Some(wait) = preview_retry(&error.message(), tries) {
+                        retry_preview(&app, key, tries.saturating_add(1), wait);
+                    } else {
+                        state(&app)
+                            .previews
+                            .lock()
+                            .insert(key, PreviewState::Stopped(now_ms() + 600_000));
+                    }
+                }
             }
         }
         state(&app).queue_running.store(false, Ordering::SeqCst);
@@ -3270,6 +3464,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_retries_distinguish_missing_objects_and_outages() {
+        assert_eq!(preview_retry("R2 answered 404 to a block read", 0), None);
+        assert_eq!(preview_retry("R2 answered 429 to a block read", 0), Some(2));
+        assert_eq!(preview_retry("R2 answered 503 to a block read", 1), Some(5));
+        assert_eq!(preview_retry("connection reset", 5), Some(60));
+    }
+
+    #[test]
     fn a_proxy_made_again_goes_beside_the_old_and_reads_as_its_source() {
         let hex = "a".repeat(64);
         let old = format!("edit/proxies/sha256/{hex}.mp4");
@@ -3356,6 +3558,7 @@ mod tests {
         assert_eq!(segment(&long), format!("{}.mp4", "x".repeat(110)));
         assert_eq!(extension_of("A.MOV"), "mov");
         assert_eq!(extension_of("noext"), "mp4");
+        assert_eq!(extension_of("edit/path/.mov"), "mp4");
         assert_eq!(
             playback_path("edit/proxies/sha256/x y.mp4", 7700),
             "http://127.0.0.1:7700/api/cloud/preview?key=edit%2Fproxies%2Fsha256%2Fx%20y.mp4"

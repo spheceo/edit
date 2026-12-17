@@ -3,8 +3,7 @@
 //! two times (`media_transcript`, phrases with who says them or word by word), the words on the timeline
 //! (`read_transcript`), where phrases are said across all of a project's footage (`find_in_footage`), and what's
 //! heard over a stretch of a file from its loudness and transcript (`listen`).
-//!
-//! Not here yet: the uploader's own text on screen marked on a `find_in_footage` hit (onscreen.ts's screen text).
+//! A transcript hit also carries a warning when the cached picture shows the uploader's own text.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,17 +49,9 @@ pub async fn transcribe(call: ToolCall) -> Answer {
         )
         .into());
     }
-    let status = hearing::transcribe(&call.app, &media.path, media.has_audio, &[], false, false);
-    if status.transcript != Stage::Ready {
-        return Ok(text(format!(
-            "transcript for {}: {}",
-            media.name,
-            serde_json::to_string(&status.transcript).unwrap_or_default()
-        )));
+    if !media.has_audio {
+        return Err(format!("{} has no audio to transcribe", media.name).into());
     }
-    let Some(kept) = hearing::transcript_of(&call.app, &media.path) else {
-        return Ok(text(format!("transcript for {}: \"ready\"", media.name)));
-    };
     let from = number(&call, "start").unwrap_or(0.0).max(0.0);
     let to = number(&call, "end")
         .unwrap_or(f64::MAX)
@@ -77,6 +68,20 @@ pub async fn transcribe(call: ToolCall) -> Answer {
             to
         },
     ];
+    if asked[1] <= asked[0] {
+        return Err("the requested stretch contains no audio".into());
+    }
+    let status = hearing::transcribe(&call.app, &media.path, true, &[], false, false);
+    if status.transcript != Stage::Ready {
+        return Ok(text(format!(
+            "transcript for {}: {}",
+            media.name,
+            serde_json::to_string(&status.transcript).unwrap_or_default()
+        )));
+    }
+    let Some(kept) = hearing::transcript_of(&call.app, &media.path) else {
+        return Ok(text(format!("transcript for {}: \"ready\"", media.name)));
+    };
     let whole = number(&call, "start").is_none() && number(&call, "end").is_none();
     let place = if whole {
         "all of it".to_owned()
@@ -103,6 +108,12 @@ pub async fn transcribe(call: ToolCall) -> Answer {
             "transcript for {}: \"ready\", nothing of {place} left for Scribe to hear",
             media.name
         )));
+    }
+    if let Err(error) = crate::speakers::name_now(&call.app, &media.path).await {
+        crate::diag::warn(
+            "speakers",
+            &format!("{}: naming the voices Scribe heard: {error}", media.name),
+        );
     }
     Ok(text(format!(
         "transcript for {}: \"ready\", Scribe heard {place}, replacing {} there; read it with media_transcript",
@@ -418,6 +429,24 @@ pub fn search(words: &[String], phrase: &str) -> Vec<(usize, usize, f64)> {
     found
 }
 
+fn creator_warning(
+    ranges: &[crate::checks::onscreen::CreatorText],
+    start: f64,
+    end: f64,
+) -> Option<String> {
+    let hit = ranges
+        .iter()
+        .find(|range| range.from < end && start < range.to)?;
+    let quote = if hit.text.is_empty() {
+        String::new()
+    } else {
+        format!(" (“{}”)", hit.text)
+    };
+    Some(format!(
+        "the uploader's own text is on screen here{quote}: do not use this stretch as B-roll"
+    ))
+}
+
 /// Where each phrase is said across the project's footage, from the transcripts already made (blocking).
 pub fn find(
     app: &App,
@@ -431,6 +460,8 @@ pub fn find(
         name: String,
         transcript: Transcript,
         words: Vec<String>,
+        path: PathBuf,
+        creator_text: std::cell::OnceCell<Vec<crate::checks::onscreen::CreatorText>>,
     }
     let mut sources: Vec<Source> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
@@ -453,6 +484,8 @@ pub fn find(
             name: media.name.clone(),
             transcript,
             words,
+            path: PathBuf::from(&media.path),
+            creator_text: std::cell::OnceCell::new(),
         });
     }
     let results: Vec<Value> = phrases
@@ -485,7 +518,7 @@ pub fn find(
                         .iter()
                         .map(|one| one.text.trim())
                         .collect();
-                    Some(json!({
+                    let mut hit = json!({
                         "media": source.id,
                         "name": source.name,
                         "at": (start * 100.0).round() / 100.0,
@@ -493,7 +526,18 @@ pub fn find(
                         "speaker": speaker_of(&source.transcript, word),
                         "exact": *score >= 1.0,
                         "said": said.join(" "),
-                    }))
+                    });
+                    let ranges = source.creator_text.get_or_init(|| {
+                        edit_engine::screen_text::cached(&source.path)
+                            .map(|text| crate::checks::onscreen::creator_text_ranges(&text))
+                            .unwrap_or_default()
+                    });
+                    if let Some(warning) = creator_warning(ranges, *start, *end) {
+                        if let Some(hit) = hit.as_object_mut() {
+                            hit.insert("creator_text".to_owned(), Value::String(warning));
+                        }
+                    }
+                    Some(hit)
                 })
                 .collect();
             json!({ "phrase": phrase, "hits": shown })
@@ -893,6 +937,23 @@ pub async fn listen(call: ToolCall) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creator_warnings_only_cover_hits_overlapping_the_caption() {
+        use edit_engine::screen_text::{Seen, Texts};
+        let samples = Texts::from([(
+            3,
+            vec![Seen {
+                b: [0.1, 0.4, 0.9, 0.6],
+                t: "Subscribe".into(),
+            }],
+        )]);
+        let ranges = crate::checks::onscreen::creator_text_ranges(&samples);
+        assert!(creator_warning(&ranges, 2., 3.).is_none());
+        assert!(creator_warning(&ranges, 4., 5.).is_none());
+        assert_eq!(creator_warning(&ranges, 2.9, 3.1).as_deref(),
+            Some("the uploader's own text is on screen here (“Subscribe”): do not use this stretch as B-roll"));
+    }
 
     #[test]
     fn phrases_are_found_in_words() {

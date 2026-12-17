@@ -9,8 +9,8 @@
 //! start and hourly: a render replaced by one in the cloud, of an effect no longer on the timeline, or of a deleted
 //! project; and what a render that stopped left (its frames, a join cut short), an hour on.
 //!
-//! Left for S6c: the renders themselves (effects.ts calls `in_use`, `replaced`, `fetch_render`, `link_into` and
-//! `bring_back`), what a project sends in place of a clear still (`forCloud`), and whether a render is under way.
+//! Repairs keep their source version in the media's effect_key but use a new
+//! cloud object. A rejected project save cannot damage a previously shared render.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,22 @@ fn file_of(home: &Path) -> PathBuf {
 /// Where a project's render `file` (`<name>-<key>.mp4`) is kept in R2.
 pub fn key_of(project: &str, file: &str) -> String {
     format!("edit/exports/{project}/effect-{file}")
+}
+
+/// Repair objects must match the relay sweeper's `effect-<name>-<12 hex>.mp4`
+/// convention. The caller checks for an existing object before publishing.
+pub(crate) fn repair_key(project: &str, file: &str) -> Result<String, String> {
+    let name = render_effect(file)
+        .filter(|name| !name.contains(['/', '\\']))
+        .ok_or_else(|| "invalid render filename".to_owned())?;
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|error| format!("naming the repair: {error}"))?;
+    let revision = u64::from_be_bytes(bytes) >> 16;
+    let repaired = format!("{name}-{revision:012x}.mp4");
+    if repaired == file {
+        return Err("the replacement needs a different object key".to_owned());
+    }
+    Ok(key_of(project, &repaired))
 }
 
 /// Whether `key` is one of `project`'s effect renders.
@@ -458,6 +474,17 @@ pub fn start(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repair_is_a_separate_playable_render_of_the_same_effect() {
+        let file = "title-card-0123456789ab.mp4";
+        let key = repair_key("p1", file).unwrap();
+        assert_ne!(key, key_of("p1", file));
+        assert!(is_render("p1", &key));
+        assert!(crate::cloud_media::previewable(&key));
+        assert_eq!(effect_of(&key).as_deref(), Some("title-card"));
+        assert!(repair_key("p1", "../title-card-0123456789ab.mp4").is_err());
+    }
 
     #[test]
     fn render_keys_are_read_as_the_bun_server_reads_them() {

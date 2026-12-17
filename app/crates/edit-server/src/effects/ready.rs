@@ -49,11 +49,20 @@ pub async fn renders(
     let began = Instant::now();
     let mut first = true;
     let mut _request = None;
+    let mut _waiting = None;
     loop {
         let todo = unready(app, project, only).await?;
         if todo.is_empty() {
             return Ok(());
         }
+        // Exports and reviews boost only their outstanding effects. Dropping
+        // the wait (including timeout or cancellation) removes the boost.
+        _waiting = Some(
+            app.effects
+                .renders
+                .turns
+                .waiting(project, todo.iter().map(|one| one.name.clone()).collect()),
+        );
         let mut idle = false;
         for one in &todo {
             let Some(current) = &one.current else {

@@ -1,0 +1,421 @@
+//! Browser render checkpoints. Only complete, independently decodable MP4s
+//! survive a turn. A fresh page seeks to the next absolute project frame.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use super::{turns::Ticket, video_rate, Frame, Page, Running, WAITS};
+use crate::browser::capture;
+use crate::App;
+
+/// About 200 MB of PNGs, at least one whole keyframe interval.
+fn chunk_frames(frame: Frame) -> u64 {
+    let gop = video_rate(frame, false).1;
+    let pixels = u64::from(frame.width) * u64::from(frame.height);
+    let fit = 400_000_000 / pixels.saturating_mul(3).max(1);
+    gop * (fit / gop).max(1)
+}
+
+/// Only Chrome pages which can stay off the graphics card qualify for
+/// a simultaneous software turn. Fail closed on unreadable sources.
+pub(super) fn software(dir: &Path) -> bool {
+    if !cfg!(target_os = "linux") || !dir.join(super::ENTRY).is_file() || super::webkit_draws(dir) {
+        return false;
+    }
+    let Ok(files) = super::super::files_in(dir) else {
+        return false;
+    };
+    files.iter().all(|(name, size, _)| {
+        let lower = name.to_ascii_lowercase();
+        if ![".html", ".htm", ".js", ".mjs", ".css"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            return true;
+        }
+        *size <= 2 << 20
+            && std::fs::read_to_string(dir.join(name)).is_ok_and(|code| {
+                let code = code.to_ascii_lowercase();
+                ![
+                    "webgl",
+                    "webgpu",
+                    "edit-map/map.js",
+                    "three.min.js",
+                    "three.js",
+                ]
+                .iter()
+                .any(|item| code.contains(item))
+            })
+    })
+}
+
+struct Pieces {
+    dir: PathBuf,
+    frames: u64,
+    per: u64,
+}
+
+impl Pieces {
+    fn path(&self, index: u64) -> PathBuf {
+        self.dir.join(format!("chunk-{index:05}.mp4"))
+    }
+
+    fn count(&self) -> u64 {
+        self.frames.div_ceil(self.per)
+    }
+
+    fn range(&self, index: u64) -> std::ops::Range<u64> {
+        let start = index * self.per;
+        start..start.saturating_add(self.per).min(self.frames)
+    }
+
+    /// A .partial file is never a checkpoint. Reject a truncated cache entry
+    /// too, even if its name and code key match.
+    fn kept(&self, index: u64) -> bool {
+        let path = self.path(index);
+        let range = self.range(index);
+        complete(&path, range.end - range.start)
+    }
+
+    fn join(&self, output: &Path) -> Result<(), String> {
+        let partial = output.with_extension("partial.mp4");
+        if self.count() == 1 {
+            return std::fs::rename(self.path(0), output).map_err(|e| e.to_string());
+        }
+        let mut list = String::new();
+        let mut setup = None;
+        for i in 0..self.count() {
+            let now = edit_engine::probe::picture_setup(&self.path(i))?
+                .ok_or("missing chunk encoder setup")?;
+            if setup.get_or_insert_with(|| now.clone()) != &now {
+                // Do not feed different SPS/PPS to a stream-copy join.
+                return Err("render chunks used different encoder setups".into());
+            }
+            list.push_str(&format!("file 'chunk-{i:05}.mp4'\n"));
+        }
+        let manifest = self.dir.join("chunks.txt");
+        std::fs::write(&manifest, list).map_err(|e| e.to_string())?;
+        let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
+        argv.extend(["-v", "error", "-y", "-f", "concat", "-i"].map(str::to_owned));
+        argv.push(manifest.to_string_lossy().into_owned());
+        argv.extend(["-c", "copy", "-an", "-movflags", "+faststart"].map(str::to_owned));
+        argv.push(partial.to_string_lossy().into_owned());
+        let done =
+            crate::process::run(&argv, Duration::from_secs(3600)).map_err(|e| e.to_string())?;
+        if !done.status.success() || !complete(&partial, self.frames) {
+            return Err(format!(
+                "its frames didn't join into a video: {}",
+                done.stderr_text()
+            ));
+        }
+        std::fs::rename(partial, output).map_err(|e| e.to_string())
+    }
+}
+
+fn complete(path: &Path, frames: u64) -> bool {
+    path.is_file()
+        && edit_engine::probe::info(path).is_ok_and(|info| {
+            info.selected("v:0")
+                .and_then(|video| video.nb_frames)
+                .and_then(|n| u64::try_from(n).ok())
+                == Some(frames)
+        })
+}
+
+pub(super) struct Capture<'a> {
+    pub app: &'a App,
+    pub render: &'a Running,
+    pub turn: &'a Ticket,
+    pub frame: Frame,
+    pub page: &'a Page,
+    pub out: &'a Path,
+    pub count: u64,
+    pub rate: String,
+}
+
+pub(super) enum Outcome {
+    Ready,
+    Yield,
+}
+
+impl Capture<'_> {
+    pub fn run(&self) -> Result<Outcome, String> {
+        // The output already names the effect and its code+settings hash.
+        let root = self.out.with_extension("chunks");
+        let per = chunk_frames(self.frame);
+        let helper = self.page.webkit().filter(|_| cfg!(target_os = "macos"));
+        let fallback = root.join("software");
+        let (hardware, _slot) =
+            if helper.is_some() || fallback.exists() || self.turn.software_only() {
+                (None, None)
+            } else {
+                super::hardware(&format!("rendering {}", self.render.name))
+            };
+        let encoder = if helper.is_some() {
+            "helper"
+        } else if hardware.is_some() {
+            "hardware"
+        } else {
+            // Keep the same encoder when an extra turn yields and resumes
+            // in the primary slot. Different SPS/PPS cannot be concatenated.
+            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            std::fs::write(&fallback, []).map_err(|e| e.to_string())?;
+            "x264"
+        };
+        let variant = format!(
+            "{}-{encoder}-{}-{per}",
+            if self.page.webkit().is_some() {
+                "webkit"
+            } else {
+                "chrome"
+            },
+            self.count
+        );
+        let result = self.draw(&root, &variant, per, hardware.as_deref());
+        match result {
+            Ok(Outcome::Ready) => {
+                let _ = std::fs::remove_dir_all(&root);
+                Ok(Outcome::Ready)
+            }
+            Err(error)
+                if hardware.is_some()
+                    && error.starts_with("ffmpeg:")
+                    && !self.render.cancelled() =>
+            {
+                crate::diag::warn(
+                    "effects",
+                    &format!("{error}, retrying all chunks on libx264"),
+                );
+                std::fs::write(fallback, []).map_err(|e| e.to_string())?;
+                Ok(Outcome::Yield)
+            }
+            other => other,
+        }
+    }
+
+    fn draw(
+        &self,
+        root: &Path,
+        variant: &str,
+        per: u64,
+        hardware: Option<&[String]>,
+    ) -> Result<Outcome, String> {
+        let marker = root.join("stacked");
+        let mut stacked = marker.exists();
+        'format: loop {
+            let dir = root.join(format!(
+                "{variant}-{}",
+                if stacked { "alpha" } else { "plain" }
+            ));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let pieces = Pieces {
+                dir,
+                per,
+                frames: self.count,
+            };
+            let mut index = 0;
+            while index < pieces.count() {
+                if self.render.cancelled() {
+                    return Err("cancelled".into());
+                }
+                let range = pieces.range(index);
+                self.render.drawn.store(range.start, Ordering::Release);
+                if !pieces.kept(index) {
+                    let mut play = super::turns::PlayFirst::default();
+                    while play.waiting(self.app, self.render) {
+                        if self.render.cancelled() {
+                            return Err("cancelled".into());
+                        }
+                        if self.turn.should_yield(self.app) {
+                            return Ok(Outcome::Yield);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let partial = pieces.dir.join("piece.partial.mp4");
+                    // AVAssetWriter will not replace a partial file left by
+                    // a stopped helper. Only the atomic chunk path is final.
+                    let _ = std::fs::remove_file(&partial);
+                    let indexes: Vec<_> = range.clone().collect();
+                    let restack = self.piece(&indexes, &partial, stacked, hardware)?;
+                    if self.render.cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    if restack {
+                        if stacked {
+                            return Err("unexpected restack of a stacked render".into());
+                        }
+                        std::fs::write(&marker, []).map_err(|e| e.to_string())?;
+                        stacked = true;
+                        // Every piece must have the same picture format,
+                        // including opaque frames preceding the first alpha.
+                        let _ = std::fs::remove_dir_all(&pieces.dir);
+                        continue 'format;
+                    }
+                    if !complete(&partial, range.end - range.start) {
+                        return Err("ffmpeg: a render chunk is incomplete".into());
+                    }
+                    std::fs::rename(partial, pieces.path(index)).map_err(|e| e.to_string())?;
+                    if index + 1 < pieces.count() && self.turn.should_yield(self.app) {
+                        return Ok(Outcome::Yield);
+                    }
+                }
+                self.render.drawn.store(range.end, Ordering::Release);
+                index += 1;
+            }
+            if let Err(error) = pieces.join(self.out) {
+                if error == "render chunks used different encoder setups" {
+                    let _ = std::fs::remove_dir_all(&pieces.dir);
+                    return Err(format!("ffmpeg: {error}"));
+                }
+                return Err(error);
+            }
+            return Ok(Outcome::Ready);
+        }
+    }
+
+    /// Returns true on first discovering transparency in a plain render.
+    fn piece(
+        &self,
+        indexes: &[u64],
+        out: &Path,
+        stacked: bool,
+        hardware: Option<&[String]>,
+    ) -> Result<bool, String> {
+        let page = self.page;
+        let frame = self.frame;
+        let render = self.render;
+        if let Some(helper) = page.webkit().filter(|_| cfg!(target_os = "macos")) {
+            let (bitrate, gop) = video_rate(frame, stacked);
+            return helper.encode(
+                indexes,
+                frame.fps,
+                &self.rate,
+                out,
+                stacked,
+                bitrate,
+                gop,
+                WAITS.seek,
+                |_| {
+                    render.drawn.fetch_add(1, Ordering::AcqRel);
+                    if render.cancelled() {
+                        helper.close();
+                    }
+                },
+            );
+        }
+        let scratch = super::super::Scratch::new(&self.app.store.cache_dir(), "effect-chunk-")
+            .map_err(|e| e.to_string())?;
+        let dir = scratch.path();
+        let mut alpha = false;
+        match page.webkit() {
+            Some(helper) => helper.frames(indexes, frame.fps, dir, WAITS.seek, |landed| {
+                render.drawn.fetch_add(1, Ordering::AcqRel);
+                alpha |= landed.alpha.unwrap_or(false);
+                if render.cancelled() {
+                    helper.close();
+                }
+            })?,
+            None => capture::frames(
+                page,
+                indexes,
+                frame.fps,
+                frame.width,
+                frame.height,
+                dir,
+                WAITS,
+                &|| render.cancelled(),
+                |drawn, _| {
+                    render.drawn.fetch_add(1, Ordering::AcqRel);
+                    alpha |= drawn.alpha;
+                },
+            )?,
+        }
+        if render.cancelled() {
+            return Err("cancelled".into());
+        }
+        if !stacked
+            && (alpha
+                || indexes.iter().any(|index| {
+                    std::fs::read(dir.join(capture::frame_name(*index)))
+                        .is_ok_and(|png| capture::png_has_alpha(&png))
+                }))
+        {
+            return Ok(true);
+        }
+        super::encode_pngs(dir, frame, &self.rate, stacked, out, indexes, hardware)?;
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_end_at_keyframes_even_at_4k_and_keep_a_short_tail() {
+        let frame = Frame {
+            width: 1920,
+            height: 1080,
+            fps: 30.,
+        };
+        assert_eq!(chunk_frames(frame), 60);
+        assert_eq!(
+            chunk_frames(Frame {
+                width: 3840,
+                height: 2160,
+                ..frame
+            }),
+            15
+        );
+        let pieces = Pieces {
+            dir: PathBuf::new(),
+            frames: 123,
+            per: 60,
+        };
+        assert_eq!(pieces.count(), 3);
+        assert_eq!(pieces.range(2), 120..123);
+    }
+
+    #[test]
+    fn restart_keeps_finished_chunks_and_rebuilds_only_the_missing_tail() {
+        if std::process::Command::new(crate::config::tool("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let frame = Frame {
+            width: 64,
+            height: 48,
+            fps: 30.,
+        };
+        let png = edit_engine::render::encode_png(&edit_engine::render::RgbaImage {
+            width: 64,
+            height: 48,
+            pixels: vec![255; 64 * 48 * 4],
+        })
+        .unwrap();
+        for i in 0..4 {
+            std::fs::write(dir.join(capture::frame_name(i)), &png).unwrap();
+        }
+        let fresh = || Pieces {
+            dir: dir.to_owned(),
+            frames: 4,
+            per: 3,
+        };
+        super::super::encode_pngs(dir, frame, "30", false, &fresh().path(0), &[0, 1, 2], None)
+            .unwrap();
+        std::fs::write(dir.join("piece.partial.mp4"), b"stopped").unwrap();
+        let resumed = fresh();
+        assert!(resumed.kept(0));
+        assert!(!resumed.kept(1));
+        super::super::encode_pngs(dir, frame, "30", false, &resumed.path(1), &[3], None).unwrap();
+        let out = dir.join("render.mp4");
+        resumed.join(&out).unwrap();
+        assert!(complete(&out, 4));
+    }
+}

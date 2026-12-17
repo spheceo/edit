@@ -412,7 +412,7 @@ async fn build_once(
         .map_err(|error| failed(job, dir, error.message, Some(built.cost)))?;
     job.stage("Saving");
     let mut muted = 0;
-    save(app, dir, |script| {
+    let (_, saved) = save(app, dir, |script| {
         let fields = store::object(script);
         fields.insert("clips".to_owned(), json!(clips));
         fields.insert("proposals".to_owned(), json!([]));
@@ -424,7 +424,14 @@ async fn build_once(
     })
     .map_err(|error| failed(job, dir, error, Some(built.cost)))?;
     let mut report = Vec::new();
-    if let Err(error) = or_stopped(job, super::exact::refine(app, dir)).await? {
+    // Preserve the accepted plan's positions only for the transcript it named.
+    let recut =
+        (store::words(&brief.script) == store::words(&saved)).then_some(super::exact::Build {
+            plan: built.plan,
+            revision: saved.get("revision").cloned().unwrap_or_default(),
+            peaks: brief.peaks,
+        });
+    if let Err(error) = or_stopped(job, super::exact::refine_with(app, dir, recut)).await? {
         report.push(format!(
             "The chosen footage still has rough timings: {error}"
         ));

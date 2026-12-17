@@ -1,0 +1,434 @@
+//! One GPU turn and, on larger machines, extra turns restricted to software
+//! drawing. A project keeps its place in line across chunks. Another project's
+//! export can interrupt it at the next chunk boundary, never halfway through
+//! committing a chunk.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+
+const SLICE: Duration = Duration::from_secs(5 * 60);
+
+/// Let foreground playback finish before drawing a chunk or changing the
+/// timeline. When an export starts waiting, ignore buffering and give play
+/// only five more seconds at this boundary.
+#[derive(Default)]
+pub(super) struct PlayFirst(Option<Instant>);
+
+impl PlayFirst {
+    pub(super) fn waiting(&mut self, app: &crate::App, render: &super::Running) -> bool {
+        let playing = app.blocks.playing();
+        let busy = app.blocks.viewer_busy();
+        if !playing && !busy {
+            return false;
+        }
+        let urgent = app
+            .effects
+            .renders
+            .turns
+            .line
+            .lock()
+            .waited
+            .get(&render.project)
+            .is_some_and(|names| names.contains_key(&render.name));
+        self.defer(playing, busy, urgent, Instant::now())
+    }
+
+    fn defer(&mut self, playing: bool, busy: bool, urgent: bool, now: Instant) -> bool {
+        if !urgent {
+            self.0 = None;
+            return playing || busy;
+        }
+        playing
+            && now.saturating_duration_since(*self.0.get_or_insert(now)) < Duration::from_secs(5)
+    }
+}
+
+fn software_slots(cores: usize, ram: u64) -> usize {
+    if cores >= 24 && ram >= 32 << 30 {
+        2
+    } else if cores >= 12 && ram >= 16 << 30 {
+        1
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    at: Instant,
+    base: u8,
+    software: bool,
+}
+
+struct Request {
+    project: String,
+    effect: String,
+    software: bool,
+    since: Instant,
+    held: Option<Held>,
+}
+
+#[derive(Default)]
+struct Line {
+    requests: HashMap<u64, Request>,
+    waited: HashMap<String, HashMap<String, usize>>,
+    served: HashMap<String, (u64, Instant)>,
+    count: u64,
+    next: u64,
+    extra: usize,
+}
+
+impl Line {
+    fn add(&mut self, project: &str, effect: &str, software: bool, now: Instant) -> u64 {
+        self.next += 1;
+        self.requests.insert(
+            self.next,
+            Request {
+                project: project.to_owned(),
+                effect: effect.to_owned(),
+                software,
+                since: now,
+                held: None,
+            },
+        );
+        self.next
+    }
+
+    fn urgent(&self, request: &Request) -> bool {
+        self.waited
+            .get(&request.project)
+            .is_some_and(|items| items.contains_key(&request.effect))
+    }
+
+    fn standing(&self, request: &Request, now: Instant, active: &[String]) -> u8 {
+        let since = self
+            .served
+            .get(&request.project)
+            .map_or(request.since, |(_, at)| request.since.max(*at));
+        let waited = now.saturating_duration_since(since);
+        if waited >= SLICE * 6 {
+            0
+        } else if active.contains(&request.project) {
+            1
+        } else if waited >= SLICE {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn priority(&self, request: &Request, now: Instant, active: &[String]) -> u8 {
+        if self.urgent(request) {
+            0
+        } else {
+            self.standing(request, now, active)
+        }
+    }
+
+    fn admit(&mut self, id: u64, now: Instant, active: &[String]) -> bool {
+        let held = self.requests.values().filter_map(|r| r.held);
+        let software = held.clone().any(|h| !h.software);
+        if software && held.filter(|h| h.software).count() >= self.extra {
+            return false;
+        }
+        let best = self
+            .requests
+            .iter()
+            .filter(|(_, r)| r.held.is_none() && (!software || r.software))
+            .min_by_key(|(key, r)| {
+                (
+                    self.priority(r, now, active),
+                    self.served.get(&r.project).map_or(0, |s| s.0),
+                    **key,
+                )
+            });
+        let Some((&winner, request)) = best else {
+            return false;
+        };
+        if winner != id {
+            return false;
+        }
+        let base = self
+            .standing(request, now, active)
+            .min(if self.urgent(request) { 2 } else { 3 });
+        self.count += 1;
+        self.served
+            .insert(request.project.clone(), (self.count, now));
+        if let Some(request) = self.requests.get_mut(&id) {
+            request.held = Some(Held {
+                at: now,
+                base,
+                software,
+            });
+        }
+        true
+    }
+
+    fn yield_now(&self, id: u64, now: Instant, active: &[String]) -> bool {
+        let Some(r) = self.requests.get(&id) else {
+            return false;
+        };
+        let Some(held) = r.held else { return false };
+        let mine = if self.urgent(r) {
+            0
+        } else if active.contains(&r.project) {
+            held.base.min(1)
+        } else {
+            held.base
+        };
+        self.requests
+            .values()
+            .filter(|other| other.held.is_none())
+            .any(|other| {
+                if other.project == r.project {
+                    return !self.urgent(r) && self.urgent(other);
+                }
+                if held.software && !other.software {
+                    return false;
+                }
+                let theirs = self.priority(other, now, active);
+                theirs < mine || (theirs == mine && now.saturating_duration_since(held.at) >= SLICE)
+            })
+    }
+
+    fn release(&mut self, id: u64, now: Instant) {
+        if let Some(r) = self.requests.get_mut(&id) {
+            if r.held.take().is_some() {
+                r.since = now;
+                if let Some((_, last)) = self.served.get_mut(&r.project) {
+                    *last = now;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct Turns {
+    line: Mutex<Line>,
+    updated: Notify,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let extra = software_slots(cores, crate::browser::slots::total_memory());
+        Self {
+            line: Mutex::new(Line {
+                extra,
+                ..Line::default()
+            }),
+            updated: Notify::new(),
+        }
+    }
+}
+
+impl Turns {
+    pub(super) fn wake(&self) {
+        self.updated.notify_waiters();
+    }
+
+    pub(super) fn register(
+        self: &Arc<Self>,
+        project: &str,
+        effect: &str,
+        software: bool,
+    ) -> Ticket {
+        let id = self
+            .line
+            .lock()
+            .add(project, effect, software, Instant::now());
+        self.wake();
+        Ticket {
+            turns: Arc::clone(self),
+            id,
+        }
+    }
+
+    pub(crate) fn waiting(self: &Arc<Self>, project: &str, names: HashSet<String>) -> Interest {
+        let mut line = self.line.lock();
+        let items = line.waited.entry(project.to_owned()).or_default();
+        for name in &names {
+            *items.entry(name.clone()).or_default() += 1;
+        }
+        drop(line);
+        self.wake();
+        Interest {
+            turns: Arc::clone(self),
+            project: project.to_owned(),
+            names,
+        }
+    }
+}
+
+/// One waiter's boost only lasts until it finishes, times out or is dropped.
+pub(crate) struct Interest {
+    turns: Arc<Turns>,
+    project: String,
+    names: HashSet<String>,
+}
+impl Drop for Interest {
+    fn drop(&mut self) {
+        let mut line = self.turns.line.lock();
+        if let Some(items) = line.waited.get_mut(&self.project) {
+            for name in &self.names {
+                if let Some(count) = items.get_mut(name) {
+                    *count -= 1;
+                    if *count == 0 {
+                        items.remove(name);
+                    }
+                }
+            }
+            if items.is_empty() {
+                line.waited.remove(&self.project);
+            }
+        }
+        drop(line);
+        self.turns.wake();
+    }
+}
+
+pub(super) struct Ticket {
+    turns: Arc<Turns>,
+    id: u64,
+}
+
+impl Ticket {
+    pub(super) async fn take(&self, app: &crate::App, render: &super::Running) -> bool {
+        while !render.cancelled() {
+            let changed = self.turns.updated.notified();
+            let active = app.agent.running_projects();
+            if self
+                .turns
+                .line
+                .lock()
+                .admit(self.id, Instant::now(), &active)
+            {
+                self.turns.wake();
+                return true;
+            }
+            // Age and foreground activity can change without a queue event.
+            let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;
+        }
+        false
+    }
+
+    /// Extra browser slots cannot also claim the primary hardware encoder.
+    pub(super) fn software_only(&self) -> bool {
+        self.turns
+            .line
+            .lock()
+            .requests
+            .get(&self.id)
+            .and_then(|request| request.held)
+            .is_some_and(|held| held.software)
+    }
+
+    pub(super) fn should_yield(&self, app: &crate::App) -> bool {
+        let active = app.agent.running_projects();
+        self.turns
+            .line
+            .lock()
+            .yield_now(self.id, Instant::now(), &active)
+    }
+
+    pub(super) fn release(&self) {
+        self.turns.line.lock().release(self.id, Instant::now());
+        self.turns.wake();
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut line = self.turns.line.lock();
+        line.release(self.id, Instant::now());
+        line.requests.remove(&self.id);
+        drop(line);
+        self.turns.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_blocks_background_work_but_only_briefly_delays_an_export() {
+        let now = Instant::now();
+        let mut hold = PlayFirst::default();
+        assert!(hold.defer(false, true, false, now));
+        assert!(!hold.defer(false, true, true, now));
+        assert!(hold.defer(true, false, false, now));
+        let waited = now + SLICE;
+        assert!(hold.defer(true, false, true, waited));
+        assert!(hold.defer(true, false, true, waited + Duration::from_secs(4)));
+        assert!(!hold.defer(true, true, true, waited + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn projects_rotate_at_a_chunk_boundary_and_resume_the_first_request() {
+        let mut line = Line::default();
+        let now = Instant::now();
+        let a = line.add("a", "wide", false, now);
+        let b = line.add("b", "intro", false, now);
+        let c = line.add("a", "next", false, now);
+        assert!(!line.admit(b, now, &[]));
+        assert!(line.admit(a, now, &[]));
+        assert!(!line.yield_now(a, now, &[]));
+        assert!(line.yield_now(a, now + SLICE, &[]));
+        line.release(a, now + SLICE);
+        assert!(line.admit(b, now + SLICE, &[]));
+        line.release(b, now + SLICE);
+        assert!(!line.admit(c, now + SLICE, &[]));
+        assert!(line.admit(a, now + SLICE, &[]));
+    }
+
+    #[test]
+    fn export_priority_is_scoped_and_does_not_starve_another_project() {
+        let turns = Arc::new(Turns::default());
+        let now = Instant::now();
+        let mut line = turns.line.lock();
+        let a = line.add("a", "wide", false, now);
+        assert!(line.admit(a, now, &[]));
+        let b = line.add("a", "intro", false, now);
+        let c = line.add("b", "old", false, now);
+        drop(line);
+        let first = turns.waiting("a", HashSet::from(["intro".to_owned()]));
+        let second = turns.waiting("a", HashSet::from(["intro".to_owned()]));
+        drop(first);
+        let mut line = turns.line.lock();
+        assert!(line.yield_now(a, now, &[]));
+        line.release(a, now);
+        assert!(line.admit(b, now, &[]));
+        assert!(!line.yield_now(b, now + SLICE * 2, &[]));
+        assert!(line.yield_now(b, now + SLICE * 6, &[]));
+        line.release(b, now + SLICE * 6);
+        assert!(line.admit(c, now + SLICE * 6, &[]));
+        drop(line);
+        drop(second);
+        assert!(turns.line.lock().waited.is_empty());
+    }
+
+    #[test]
+    fn a_software_slot_never_admits_another_gpu_render() {
+        assert_eq!(software_slots(8, 64 << 30), 0);
+        assert_eq!(software_slots(12, 16 << 30), 1);
+        assert_eq!(software_slots(24, 32 << 30), 2);
+        let mut line = Line {
+            extra: 1,
+            ..Line::default()
+        };
+        let now = Instant::now();
+        let a = line.add("a", "map", false, now);
+        let b = line.add("b", "map", false, now);
+        let c = line.add("c", "canvas", true, now);
+        assert!(line.admit(a, now, &[]));
+        assert!(!line.admit(b, now, &[]));
+        assert!(line.admit(c, now, &[]));
+        assert!(line.yield_now(a, now, &["b".to_owned()]));
+        assert!(!line.yield_now(c, now, &["b".to_owned()]));
+    }
+}

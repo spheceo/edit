@@ -8,6 +8,71 @@ use crate::{
 
 pub(super) struct Live(pub(super) Weak<App>);
 
+/// Estimate from work observed in this attempt, excluding bytes recovered from
+/// disk. Concurrent part callbacks may arrive out of order.
+pub(super) struct UploadMeter {
+    first_ms: u64,
+    from: u64,
+    latest_ms: u64,
+    done: u64,
+    total: u64,
+}
+
+impl UploadMeter {
+    fn progress(&self, now: u64) -> Upload {
+        let elapsed = now.saturating_sub(self.first_ms);
+        let sent = self.done.saturating_sub(self.from);
+        let left_ms = (elapsed >= 1_000
+            && sent > 0
+            && self.done < self.total
+            && now.saturating_sub(self.latest_ms) < 60_000)
+            .then(|| {
+                (((self.total - self.done) as f64 / sent as f64 * elapsed as f64) as u64).max(1_000)
+            });
+        Upload {
+            done: self.done,
+            total: self.total,
+            left_ms,
+        }
+    }
+}
+
+impl Waits {
+    pub(crate) fn note_upload(&self, job: &str, done: u64, total: u64) {
+        self.note_upload_at(job, done, total, now_ms());
+    }
+
+    fn note_upload_at(&self, job: &str, done: u64, total: u64, now: u64) {
+        if total == 0 {
+            return;
+        }
+        let done = done.min(total);
+        let mut uploads = self.uploads.lock();
+        if let Some(meter) = uploads.get_mut(job).filter(|meter| meter.total == total) {
+            if done > meter.done {
+                meter.done = done;
+                meter.latest_ms = now;
+            }
+            return;
+        }
+        uploads.retain(|_, meter| now.saturating_sub(meter.latest_ms) < 3_600_000);
+        uploads.insert(
+            job.to_owned(),
+            UploadMeter {
+                first_ms: now,
+                from: done,
+                latest_ms: now,
+                done,
+                total,
+            },
+        );
+    }
+
+    pub(crate) fn clear_upload(&self, job: &str) {
+        self.uploads.lock().remove(job);
+    }
+}
+
 fn script(data: &Path, id: &str) -> Option<Value> {
     store::read(&store::script_dir(data, id).ok()?).ok()
 }
@@ -253,19 +318,37 @@ impl Others for Live {
     fn upload(&self, project: &str) -> Option<Upload> {
         let app = self.0.upgrade()?;
         let jobs = app.jobs.list_kind("full");
-        let mut journals = app.cloud.upload_journals();
-        journals.retain(|j| {
-            jobs.iter().any(|job| {
-                job.project == project
-                    && job.live()
-                    && job.args.get("key").and_then(Value::as_str) == Some(j.key.as_str())
-            })
-        });
-        (!journals.is_empty()).then(|| Upload {
-            done: journals.iter().map(|j| j.up).sum(),
-            total: journals.iter().map(|j| j.size).sum(),
-            left_ms: None,
-        })
+        let mut result = Upload::default();
+        let mut missing = HashSet::new();
+        {
+            let uploads = app.waits.uploads.lock();
+            let now = now_ms();
+            for job in jobs
+                .iter()
+                .filter(|job| job.project == project && job.live())
+            {
+                if let Some(meter) = uploads.get(&job.key) {
+                    let upload = meter.progress(now);
+                    result.done = result.done.saturating_add(upload.done);
+                    result.total = result.total.saturating_add(upload.total);
+                    // Files for multiple languages upload in parallel.
+                    result.left_ms = result.left_ms.max(upload.left_ms);
+                } else if let Some(key) = job.args.get("key").and_then(Value::as_str) {
+                    missing.insert(key);
+                }
+            }
+        }
+        // Until the first progress callback after a restart, show the bytes
+        // already acknowledged by storage. Never count one file twice.
+        if !missing.is_empty() {
+            for journal in app.cloud.upload_journals() {
+                if missing.remove(journal.key.as_str()) {
+                    result.done = result.done.saturating_add(journal.up.min(journal.size));
+                    result.total = result.total.saturating_add(journal.size);
+                }
+            }
+        }
+        (result.total > 0).then_some(result)
     }
 
     fn render_states(&self, project: &str) -> Vec<RenderState> {
@@ -515,6 +598,52 @@ mod tests {
                 .line,
             "imported: 1 file in and laid out"
         );
+    }
+
+    #[test]
+    fn resumed_bytes_do_not_inflate_the_transfer_rate() {
+        let waits = Waits::default();
+        waits.note_upload_at("job", 500, 1_000, 1_000);
+        waits.note_upload_at("job", 600, 1_000, 3_000);
+        waits.note_upload_at("job", 550, 1_000, 3_001);
+        let uploads = waits.uploads.lock();
+        let meter = uploads.get("job").unwrap();
+        assert_eq!(meter.progress(3_000).left_ms, Some(8_000));
+        assert_eq!(meter.progress(70_000).left_ms, None);
+        assert_eq!(meter.progress(3_000).done, 600);
+    }
+
+    #[tokio::test]
+    async fn full_wait_follows_the_projects_live_uploads_and_their_failures() {
+        let (_home, app) = app();
+        let spec = Spec {
+            what: "full".into(),
+            project: Some("p".into()),
+            since: now_ms(),
+            ..Default::default()
+        };
+        let args = Map::from_iter([("version".to_owned(), json!(7))]);
+        let en = app
+            .jobs
+            .begin("full", "p", args.clone(), "en", Some("uploading"));
+        let fr = app.jobs.begin("full", "p", args, "fr", Some("uploading"));
+        app.waits.note_upload(&en, 30, 100);
+        app.waits.note_upload(&fr, 70, 100);
+        app.waits.note_upload("other", 999, 1_000);
+        let pending = check(&app, &spec).unwrap();
+        assert_eq!(pending.state, OutcomeState::Pending);
+        assert_eq!(pending.data.unwrap()["progress"], 0.5);
+        app.jobs.settle(&fr, State::Done, None, None);
+        assert_eq!(check(&app, &spec).unwrap().data.unwrap()["progress"], 0.3);
+        app.waits.clear_upload(&en);
+        assert_eq!(
+            check(&app, &spec).unwrap().line,
+            "the full-quality file going up"
+        );
+        app.jobs.settle(&en, State::Failed, Some("broken"), None);
+        let failed = check(&app, &spec).unwrap();
+        assert_eq!(failed.state, OutcomeState::Failed);
+        assert!(failed.line.contains("broken"));
     }
 
     #[tokio::test]

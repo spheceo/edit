@@ -627,9 +627,113 @@ pub fn blocks_for(index: &Mp4Index, from: f64, to: f64, block: u64) -> Vec<u64> 
     out
 }
 
+/// Seconds playable from the cached blocks. Test decode dependencies in
+/// decode order, then combine the gaps on the presentation clock (B frames).
+/// A track is silent outside its own duration, so it holds nothing back there.
+pub fn seconds_here(index: &Mp4Index, here: impl Fn(u64) -> bool, block: u64) -> Vec<(f64, f64)> {
+    if block == 0 || !(0..index.head.div_ceil(block)).all(&here) {
+        return vec![];
+    }
+    let mut gaps: Vec<(f64, f64)> = Vec::new();
+    for track in &index.tracks {
+        let mut ok = Vec::with_capacity(track.count());
+        let mut chain = false;
+        let mut sync = track.sync.iter().flatten().peekable();
+        for (n, (&offset, &size)) in track.offset.iter().zip(&track.size).enumerate() {
+            let last = offset.saturating_add(u64::from(size.saturating_sub(1)));
+            let has = (offset / block..=last / block).all(&here);
+            while sync.peek().is_some_and(|v| (**v as usize) < n) {
+                sync.next();
+            }
+            let key =
+                track.sync.is_none() || n == 0 || sync.peek().is_some_and(|v| **v as usize == n);
+            chain = has && (key || chain);
+            ok.push(chain);
+        }
+        let decode = |p: usize| {
+            track
+                .order
+                .as_ref()
+                .and_then(|order| order.get(p))
+                .map_or(p, |n| *n as usize)
+        };
+        let first_gap = gaps.len();
+        for p in 0..track.count() {
+            let n = decode(p);
+            if ok.get(n) == Some(&true) {
+                continue;
+            }
+            let a = track.start_at(n);
+            let b = if p + 1 == track.count() {
+                track.end
+            } else {
+                track.start_at(decode(p + 1))
+            };
+            if b > a {
+                if let Some((_, end)) = gaps
+                    .get_mut(first_gap..)
+                    .and_then(|spans| spans.last_mut())
+                    .filter(|(_, end)| a <= *end + 1e-9)
+                {
+                    *end = end.max(b);
+                } else {
+                    gaps.push((a, b));
+                }
+            }
+        }
+    }
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut result = vec![];
+    let mut start = f64::NEG_INFINITY;
+    for (a, b) in gaps {
+        if a > start {
+            result.push((start, a));
+        }
+        start = start.max(b);
+    }
+    result.push((start, f64::INFINITY));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playable_seconds_require_the_head_and_every_frame_since_a_key() {
+        let video = Track {
+            video: true,
+            start: vec![0., 2., 1., 3., 4.],
+            order: Some(vec![0, 2, 1, 3, 4]),
+            offset: vec![10, 20, 30, 40, 50],
+            size: vec![10; 5],
+            sync: Some(vec![0, 4]),
+            end: 5.,
+        };
+        let audio = Track {
+            video: false,
+            start: vec![4., 5.],
+            order: None,
+            offset: vec![60, 70],
+            size: vec![10; 2],
+            sync: None,
+            end: 6.,
+        };
+        let index = Mp4Index {
+            head: 10,
+            bytes: 0,
+            tracks: vec![video, audio],
+        };
+        assert!(seconds_here(&index, |n| n != 0, 10).is_empty());
+        assert_eq!(
+            seconds_here(&index, |n| n != 2, 10),
+            [(f64::NEG_INFINITY, 1.), (4., f64::INFINITY)]
+        );
+        assert_eq!(
+            seconds_here(&index, |n| n != 3 && n != 6, 10),
+            [(f64::NEG_INFINITY, 1.), (2., 3.), (5., f64::INFINITY)]
+        );
+    }
 
     fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = u32::try_from(body.len() + 8)

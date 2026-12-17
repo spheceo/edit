@@ -1372,6 +1372,16 @@ fn footage_of(project: &Project, clip: &Clip) -> Option<String> {
 static WATCHING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Mutex::default);
 
+/// A dropped watch future releases the lock, even if its map entry
+/// remains. Check the lock itself before asking a caller to wait.
+pub(crate) fn watching(app: &App, project: &str) -> bool {
+    let key = format!("{}\u{0}{project}", app.store.home().display());
+    WATCHING
+        .lock()
+        .get(&key)
+        .is_some_and(|lock| lock.try_lock().is_err())
+}
+
 /// Watches the project's footage: corrects who says each line in the transcripts and sets the segments.
 pub async fn watch_footage(
     app: &Arc<App>,
@@ -1381,7 +1391,19 @@ pub async fn watch_footage(
     let key = format!("{}\u{0}{project}", app.store.home().display());
     let lock = Arc::clone(WATCHING.lock().entry(key.clone()).or_default());
     let held = lock.lock().await;
+    // The job belongs to the active watcher, never to a queued request.
+    // Cancellation drops the guard and removes the persisted row too.
+    struct Background<'a>(&'a App, String);
+    impl Drop for Background<'_> {
+        fn drop(&mut self) {
+            self.0.jobs.end(&self.1);
+        }
+    }
+    let job = options
+        .background
+        .then(|| Background(app, app.jobs.begin("watch", project, Map::new(), "", None)));
     let out = diag_timed(watch_now(app, project, options)).await;
+    drop(job);
     drop(held);
     let mut watching = WATCHING.lock();
     if watching
@@ -1435,23 +1457,56 @@ fn timeline_of(project: &Project) -> String {
     let rows: Vec<Value> = project
         .clips
         .iter()
-        .filter_map(|clip| match &clip.content {
-            ClipContent::Video {
-                media, source_in, ..
-            }
-            | ClipContent::Audio {
-                media, source_in, ..
-            } => Some(json!([
+        .filter_map(|clip| {
+            let track = project.track(&clip.track);
+            let (media, source_in, speed, state) = match &clip.content {
+                ClipContent::Video {
+                    media,
+                    source_in,
+                    speed,
+                    ..
+                } => (
+                    media,
+                    source_in,
+                    speed,
+                    json!(["video", track.is_some_and(|t| t.hidden)]),
+                ),
+                ClipContent::Audio {
+                    media,
+                    source_in,
+                    speed,
+                    volume_db,
+                    mutes,
+                    channel,
+                    ..
+                } => (
+                    media,
+                    source_in,
+                    speed,
+                    json!([
+                        "audio",
+                        track.is_some_and(|t| t.muted),
+                        volume_db,
+                        mutes,
+                        channel
+                    ]),
+                ),
+                _ => return None,
+            };
+            Some(json!([
                 clip.id,
+                clip.track,
                 clip.start,
                 clip.duration,
                 media,
-                source_in
-            ])),
-            _ => None,
+                project.media(media).map(|m| &m.path),
+                source_in,
+                speed,
+                state
+            ]))
         })
         .collect();
-    Value::Array(rows).to_string()
+    json!([project.fps(), rows]).to_string()
 }
 
 fn segments_text(project: &Project) -> String {
@@ -1656,13 +1711,28 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         .iter()
         .filter_map(|id| project.media(id).cloned())
         .collect();
-    let fetched = {
-        use futures_util::StreamExt;
-        let given = if options.background {
-            None
-        } else {
-            Some(&*project)
+    let fetched = if options.background {
+        // A project can grow while its first words are coming in. Never start
+        // a paid transcription, refinement or revoicing from this read.
+        let paths: Vec<_> = medias
+            .iter()
+            .map(|m| app.media.paths(&m.path).transcript)
+            .collect();
+        let cached = tokio::task::spawn_blocking(move || {
+            paths
+                .iter()
+                .map(|p| Transcript::read(p))
+                .collect::<Option<Vec<_>>>()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some(cached) = cached else {
+            return Ok(json!({"watched":false,"pending":true}));
         };
+        cached.into_iter().map(Ok).collect()
+    } else {
+        use futures_util::StreamExt;
+        let given = Some(&*project);
         // Made before they're streamed: a closure inside the stream makes its future's `Send` too general to prove.
         let asks: Vec<_> = medias
             .iter()
@@ -2703,6 +2773,26 @@ mod tests {
 
     fn line(start: f64, end: f64) -> (f64, f64) {
         (start, end)
+    }
+
+    #[test]
+    fn a_watch_cannot_replace_segments_after_a_retime_or_mute() {
+        let mut project = Project::new("p".into(), "test".into(), Default::default());
+        let track = project.tracks.last().unwrap().id.clone();
+        project.clips.push(
+            serde_json::from_value(
+                json!({"id":"a","track":track,"type":"audio","start":0,"duration":60,"media":"m"}),
+            )
+            .unwrap(),
+        );
+        let before = timeline_of(&project);
+        if let ClipContent::Audio { speed, .. } = &mut project.clips[0].content {
+            *speed = 2.;
+        }
+        let retimed = timeline_of(&project);
+        assert_ne!(before, retimed);
+        project.tracks.last_mut().unwrap().muted = true;
+        assert_ne!(retimed, timeline_of(&project));
     }
 
     #[test]

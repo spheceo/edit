@@ -53,7 +53,13 @@ pub async fn transcript_of(
         }
         _ => Vec::new(),
     };
-    hearing::transcribe(app, &path, media.has_audio, &names, false, false);
+    if !media.has_audio {
+        // No job can start for a silent file. An imported script may still
+        // supply an existing transcript.
+        return cached_transcript(app, &media)
+            .ok_or_else(|| format!("{} has no audio to transcribe", media.name));
+    }
+    hearing::transcribe(app, &path, true, &names, false, false);
     let started = Instant::now();
     let mut refined = false;
     let mut revoiced = false;
@@ -75,13 +81,13 @@ pub async fn transcript_of(
                     let uses = crate::watch::sound_uses(project, &media.id);
                     if !refined && !uses.is_empty() {
                         refined = true;
-                        let missing = !crate::transcribe::hears_all(Some(heard), &uses);
-                        let again = !missing
-                            && !heard.is_empty()
-                            && needs_names(&path, &transcript, &names);
-                        if (missing || again)
-                            && hearing::refine(app, &path, &uses, &names, again).await?
-                        {
+                        let changed = match refinement(&path, &transcript, heard, &uses, &names) {
+                            Some(again) => {
+                                hearing::refine(app, &path, &uses, &names, again).await?
+                            }
+                            None => false,
+                        };
+                        if changed {
                             if let Err(error) = crate::speakers::name_now(app, &path).await {
                                 diag::warn(
                                     "speakers",
@@ -159,6 +165,23 @@ pub async fn transcript_of(
 /// Files heard again for a set of names in this run: a failed one isn't asked again and again.
 static REHEARD: parking_lot::Mutex<BTreeSet<(String, Vec<String>)>> =
     parking_lot::Mutex::new(BTreeSet::new());
+
+/// A later edit can add both new stretches and names at once. Ask once for
+/// all the kept audio with those names, so the already-heard part is also
+/// corrected and the new part isn't paid for twice.
+fn refinement(
+    path: &str,
+    transcript: &Transcript,
+    heard: &[[f64; 2]],
+    uses: &[[f64; 2]],
+    names: &[String],
+) -> Option<bool> {
+    if uses.is_empty() {
+        return None;
+    }
+    let again = !heard.is_empty() && needs_names(path, transcript, names);
+    (again || !crate::transcribe::hears_all(Some(heard), uses)).then_some(again)
+}
 
 /// Whether `path`, heard whole without most of `names`, is to be heard again for them now (said once a run).
 fn reheard_for(path: &str, transcript: &Transcript, names: &[String]) -> bool {
@@ -271,6 +294,20 @@ pub fn caption_size(text: &str, style: &TextStyle) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_names_and_new_cuts_get_one_hearing() {
+        let path = "/test/new-names-and-cuts";
+        let names = ["Mel".to_owned()];
+        let first = Transcript::default();
+        let heard = [[0., 20.]];
+        let uses = [[5., 15.], [50., 60.]];
+        assert_eq!(refinement(path, &first, &heard, &[], &names), None);
+        assert_eq!(refinement(path, &first, &[], &uses, &names), Some(false));
+        assert_eq!(refinement(path, &first, &heard, &uses, &names), Some(true));
+        assert_eq!(refinement(path, &first, &heard, &uses, &names), Some(false));
+        assert_eq!(refinement(path, &first, &heard, &uses[..1], &names), None);
+    }
 
     #[test]
     fn a_speakers_short_name() {

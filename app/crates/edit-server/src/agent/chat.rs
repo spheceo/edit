@@ -548,21 +548,40 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
         let list = entries
             .as_array()
             .ok_or_else(|| "entries: invalid type, expected a sequence".to_owned())?;
-        for item in list {
+        let mut used: std::collections::HashSet<String> = list
+            .iter()
+            .filter_map(|one| one.get("id")?.as_str().map(str::to_owned))
+            .collect();
+        for (index, item) in list.iter().enumerate() {
             let fields = item
                 .as_object()
                 .ok_or_else(|| "entries: invalid type, expected struct Entry".to_owned())?;
-            let id = fields
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing field `id`".to_owned())?;
+            // A legacy synced transcript can contain just the speaker and text.
+            // Preserve its messages with stable IDs without loosening validation for tool calls.
+            let id = match fields.get("id") {
+                Some(Value::String(id)) => id.clone(),
+                None if given.get("savedAt").is_some_and(Value::is_number)
+                    && matches!(
+                        fields.get("kind").and_then(Value::as_str),
+                        Some("user" | "assistant")
+                    )
+                    && fields.get("text").is_some_and(Value::is_string) =>
+                {
+                    let mut id = format!("legacy-{index}");
+                    while !used.insert(id.clone()) {
+                        id.push('_');
+                    }
+                    id
+                }
+                _ => return Err("missing field `id`".to_owned()),
+            };
             let kind = fields
                 .get("kind")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing field `kind`".to_owned())?;
             let text_of = |name: &str| fields.get(name).and_then(Value::as_str).map(str::to_owned);
             chat.entries.push(Entry {
-                id: id.to_owned(),
+                id,
                 kind: kind.to_owned(),
                 text: text_of("text").unwrap_or_default(),
                 tool: text_of("tool"),
@@ -906,6 +925,15 @@ mod tests {
         assert_eq!(back.entries, chat.entries);
         assert_eq!(back.queue, chat.queue);
         assert_eq!(back.thread.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn legacy_chat_entries_survive_cloud_pull_with_stable_unique_ids() {
+        let legacy = r#"{"savedAt":5,"entries":[{"kind":"user","text":"first"},{"kind":"assistant","text":"second","id":"legacy-0"}]}"#;
+        let chat = read_chat(legacy).unwrap();
+        assert_eq!(chat.entries.first().unwrap().id, "legacy-0_");
+        assert_eq!(chat.entries, read_chat(legacy).unwrap().entries);
+        assert!(read_chat(r#"{"savedAt":5,"entries":[{"kind":"tool","text":"bad"}]}"#).is_err());
     }
 
     #[test]

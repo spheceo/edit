@@ -70,7 +70,9 @@ pub fn read_export_folder(home: &Path) -> ExportFolder {
     let suggested = default_exports_dir();
     let saved = saved_export_folder(home)
         .map(PathBuf::from)
-        .filter(|path| path.is_dir());
+        // Keep a saved choice while its drive is silent. Redirecting an
+        // export to a different disk could overwrite a file there.
+        .filter(|path| !crate::drives::answering(path) || path.is_dir());
     let chosen = saved.is_some();
     let path = saved.unwrap_or_else(|| suggested.clone());
     ExportFolder {
@@ -118,7 +120,7 @@ pub fn export_roots(home: &Path) -> Vec<PathBuf> {
     roots.dedup();
     let mut out: Vec<PathBuf> = Vec::new();
     for root in roots {
-        if !out.contains(&root) {
+        if crate::drives::answering(&root) && !out.contains(&root) {
             out.push(root);
         }
     }
@@ -133,6 +135,7 @@ pub fn save_export_folder(home: &Path, given: &str) -> Result<ExportFolder, Stri
         return Err("pick a folder".to_owned());
     }
     let path = expanded;
+    crate::drives::require_blocking(&path)?;
     if !path.is_dir() {
         if path.exists() {
             return Err("that isn't a folder".to_owned());

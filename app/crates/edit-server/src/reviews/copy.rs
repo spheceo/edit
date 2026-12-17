@@ -1,6 +1,8 @@
 // Cache video-only pieces by the exporter's frame hash. Join them with the
 // current export's audio so a sound-only fix never reuses an old soundtrack.
 use super::{ffmpeg, run_tool, Arc, Path, Stop, TOOL_MOST};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 async fn encode(
@@ -79,6 +81,75 @@ pub(super) async fn whole(
     encode(args, dest, false, stop).await
 }
 
+/// Concatenating without re-encoding uses the first piece's SPS/PPS for
+/// every frame. Even two hardware encodes can differ after a system update.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Setup {
+    codec: Option<String>,
+    profile: Option<String>,
+    level: Option<i64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    pixels: Option<String>,
+    extra: Vec<u8>,
+}
+
+fn setup_of(path: &Path) -> Result<Setup, String> {
+    let info = edit_engine::probe::info(path)?;
+    let video = info
+        .selected("v:0")
+        .ok_or("a review piece has no picture")?;
+    let extra =
+        edit_engine::probe::picture_setup(path)?.ok_or("a review piece has no codec setup")?;
+    Ok(Setup {
+        codec: video.codec.clone(),
+        profile: video.profile.clone(),
+        level: video.level,
+        width: video.width,
+        height: video.height,
+        pixels: video.pix_fmt.clone(),
+        extra,
+    })
+}
+
+/// Keep the common setup, preferring the first on ties.
+fn odd_pieces(setups: &[Setup]) -> Vec<usize> {
+    let mut counts = HashMap::new();
+    for setup in setups {
+        *counts.entry(setup).or_insert(0usize) += 1;
+    }
+    let common = setups.iter().rev().max_by_key(|setup| counts.get(*setup));
+    setups
+        .iter()
+        .enumerate()
+        .filter_map(|(i, setup)| (Some(setup) != common).then_some(i))
+        .collect()
+}
+
+fn check_pieces(paths: &[PathBuf], stop: &Stop) -> Result<(), String> {
+    let mut setups = Vec::with_capacity(paths.len());
+    for piece in paths {
+        if stop.flag.load(Ordering::Acquire) {
+            return Err("the share was cancelled".into());
+        }
+        setups.push(setup_of(piece)?);
+    }
+    let odd = odd_pieces(&setups);
+    if odd.is_empty() {
+        return Ok(());
+    }
+    // A whole copy is made now. Only incompatible cached pieces need to
+    // be regenerated on a later share.
+    for path in odd.iter().filter_map(|index| paths.get(*index)) {
+        let _ = std::fs::remove_file(path);
+    }
+    Err(format!(
+        "{} of {} pieces were encoded unlike the rest",
+        odd.len(),
+        paths.len()
+    ))
+}
+
 pub(super) async fn pieces(
     folder: &Path,
     source: &Path,
@@ -89,7 +160,8 @@ pub(super) async fn pieces(
         return Ok(false);
     };
     if last.output != source
-        || source.metadata().map(|m| m.len()).ok() != Some(last.size)
+        || !crate::drives::settled(source).await
+        || tokio::fs::metadata(source).await.map(|m| m.len()).ok() != Some(last.size)
         || last.fps <= 0.0
     {
         return Ok(false);
@@ -101,6 +173,7 @@ pub(super) async fn pieces(
         .join(if hardware { "vt" } else { "x264" });
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut list = String::new();
+    let mut pieces = Vec::new();
     let mut at = 0i64;
     let mut keep = std::collections::HashSet::new();
     for (key, start, frames) in last.chunks {
@@ -141,7 +214,15 @@ pub(super) async fn pieces(
         }
         list.push_str(&format!("file '{name}'\n"));
         keep.insert(name);
+        pieces.push(piece);
     }
+    if pieces.is_empty() {
+        return Ok(false);
+    }
+    let stopping = Arc::clone(stop);
+    tokio::task::spawn_blocking(move || check_pieces(&pieces, &stopping))
+        .await
+        .map_err(|error| error.to_string())??;
     let manifest = dir.join("pieces.txt");
     std::fs::write(&manifest, list).map_err(|e| e.to_string())?;
     let mut args = command();
@@ -181,4 +262,33 @@ pub(super) async fn pieces(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_must_match_codec_setup_even_with_identical_dimensions() {
+        let piece = Setup {
+            codec: Some("h264".into()),
+            profile: Some("High".into()),
+            level: Some(31),
+            width: Some(1280),
+            height: Some(720),
+            pixels: Some("yuv420p".into()),
+            extra: vec![1, 100, 0, 31],
+        };
+        let other = Setup {
+            extra: vec![1, 100, 12, 31],
+            ..piece.clone()
+        };
+        assert!(odd_pieces(&[]).is_empty());
+        assert_eq!(
+            odd_pieces(&[other.clone(), piece.clone(), piece.clone()]),
+            vec![0]
+        );
+        assert_eq!(odd_pieces(&[piece.clone(), other]), vec![1]);
+        assert!(odd_pieces(&[piece.clone(), piece]).is_empty());
+    }
 }

@@ -852,6 +852,56 @@ async fn a_page_is_rendered_in_webkit() {
         "{:?}",
         middle(&frame.bytes)
     );
+    // #147. A replacement that failed its probe must not erase the
+    // render already playing. A finished replacement can then be placed
+    // from staging without asking the helper to draw again.
+    let ops = std::fs::read_to_string(helper_dir.path().join("ops.log")).unwrap();
+    let current = std::path::Path::new(&done.path);
+    let before = std::fs::read(current).unwrap();
+    let key = done.effect_key.as_deref().unwrap();
+    let staged = current
+        .parent()
+        .unwrap()
+        .join(format!(".green-card-{key}.replacing"));
+    std::fs::create_dir_all(&staged).unwrap();
+    let replacement = staged.join(current.file_name().unwrap());
+    for valid in [false, true] {
+        std::fs::write(
+            &replacement,
+            if valid {
+                before.as_slice()
+            } else {
+                b"broken video"
+            },
+        )
+        .unwrap();
+        let answer = client
+            .post(
+                &format!("/api/projects/{id}/effects/render"),
+                json!({"name":"green-card","force":true}),
+            )
+            .await;
+        assert_eq!(answer.json()["started"], json!(["green-card"]));
+        let started = Instant::now();
+        while client
+            .app
+            .effects
+            .renders
+            .running(&id, "green-card", key)
+            .is_some()
+        {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(std::fs::read(current).unwrap(), before);
+        assert_eq!(media_of(&client, &id, "green-card").path, done.path);
+        assert_eq!(staged.exists(), !valid);
+        assert!(!replacement.exists());
+    }
+    assert_eq!(
+        std::fs::read_to_string(helper_dir.path().join("ops.log")).unwrap(),
+        ops
+    );
     // Nothing left of its frames beside the render.
     let renders = home.path().join("uploads");
     let leftovers: Vec<PathBuf> = walk(&renders)

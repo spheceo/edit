@@ -27,22 +27,29 @@ impl Drop for Paid {
 
 /// A paid request about to go: held while a restart is under way (that wait ends when the process does).
 pub async fn enter() -> Paid {
-    while HOLDING.load(Ordering::Acquire) {
+    loop {
+        // A restart may begin between the first check and reservation. In
+        // that case undo it before any request can leave the process.
+        if !HOLDING.load(Ordering::SeqCst) {
+            IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+            let reservation = Paid(());
+            if !HOLDING.load(Ordering::SeqCst) {
+                return reservation;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-    Paid(())
 }
 
 /// Requests sent and not yet saved.
 pub fn count() -> usize {
-    IN_FLIGHT.load(Ordering::Acquire)
+    IN_FLIGHT.load(Ordering::SeqCst)
 }
 
 /// Before a restart: no new paid request goes out, and the ones in flight get up to `within` to answer and be saved.
 /// Whether they all did. This wait ends when none is in flight or `within` has passed.
 pub async fn settle(within: Duration) -> bool {
-    HOLDING.store(true, Ordering::Release);
+    HOLDING.store(true, Ordering::SeqCst);
     let until = Instant::now() + within;
     while count() > 0 {
         if Instant::now() >= until {

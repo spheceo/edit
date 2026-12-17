@@ -25,7 +25,8 @@
 //! What this server doesn't do yet, as it can't reach R2 (S4/S5): an original
 //! (tier 2) never goes, nor a whole unused media folder (both need R2's word
 //! that it holds them), nor Script mode's recordings; Drive downloads,
-//! exports' retention and the farm's chunk cache are left to the Bun server.
+//! and the farm's chunk cache are outside this pass. Platform runs local
+//! export retention separately after a successful scheduled clean.
 //!
 //! Counted 30 s after the start, cleaned 10 minutes after, then hourly; one
 //! pass at a time, on the blocking pool.
@@ -111,6 +112,15 @@ fn writer_gone(pid: u64) -> bool {
     {
         let _ = pid;
         false
+    }
+}
+
+/// A failed statvfs also reports zero. Never use an unknown reading to
+/// accelerate export retention.
+pub(crate) fn export_shortage(home: &Path) -> u64 {
+    match free_bytes(home) {
+        0 => 0,
+        free => KEEP_FREE_BYTES.saturating_sub(free),
     }
 }
 
@@ -1260,6 +1270,20 @@ impl Cleaner {
         let pending = pending_uploads(&ctx.home);
         let used = used(&ctx.home, pending.as_ref());
         pass.leftovers(&names, used.as_ref(), now);
+        #[cfg(unix)]
+        {
+            let freed = crate::research::prune_pool(&ctx.home, now);
+            if freed > 0 {
+                pass.report.files += 1;
+                pass.report.bytes += freed;
+                *pass.report.kinds.entry("research".to_owned()).or_default() += freed;
+                if pass.report.removed.len() < 50 {
+                    pass.report
+                        .removed
+                        .push(text(&ctx.home.join("research/.images")));
+                }
+            }
+        }
         if let Some(used) = used.as_ref() {
             pass.by_state(&mut entries, used, now);
         }

@@ -287,7 +287,7 @@ const KEEP_DAYS: usize = 30;
 const SESSIONS_KEPT: usize = 500;
 
 /// The local day, as the log writes it.
-fn day_of(at: u64) -> String {
+pub(super) fn day_of(at: u64) -> String {
     let offset = diag::zone_minutes(at) * 60_000;
     let wall = i64::try_from(at).unwrap_or(0) + offset;
     let (year, month, day, _) = civil_from_days(wall.div_euclid(86_400_000));
@@ -330,9 +330,72 @@ pub fn spent_now(sessions: &mut Vec<(String, f64)>, session: Option<&str>, total
     }
 }
 
+// Different chats and script jobs finish on separate blocking threads. Atomic
+// replacement alone doesn't protect a read-modify-write of either tally.
+static USAGE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(super) fn read_usage(home: &Path) -> Map<String, Value> {
+    std::fs::read_to_string(home.join("claude-usage.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Edit's API-price spend in (from, to]. A call straddling the interval
+/// contributes only the share of its duration inside it.
+pub fn spent_between(home: &Path, from: u64, to: u64) -> f64 {
+    interval(&read_usage(home), from, to)
+}
+
+pub(super) fn interval(days: &Map<String, Value>, from: u64, to: u64) -> f64 {
+    if to <= from {
+        return 0.;
+    }
+    let mut total = 0.;
+    for day in days.values() {
+        for sample in day
+            .get("times")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(end), Some(cost)) = (
+                sample.get(0).and_then(Value::as_u64),
+                sample.get(1).and_then(Value::as_f64),
+            ) else {
+                continue;
+            };
+            let ms = sample.get(2).and_then(Value::as_u64).unwrap_or_default();
+            if ms == 0 {
+                if end > from && end <= to {
+                    total += cost;
+                }
+            } else {
+                let overlap = end.min(to).saturating_sub(from.max(end.saturating_sub(ms)));
+                total += cost * overlap as f64 / ms as f64;
+            }
+        }
+    }
+    total
+}
+
+/// Retained days, oldest first, with the most expensive labels first.
+pub fn days_kept(home: &Path) -> Vec<Value> {
+    let mut days: Vec<_> = read_usage(home).into_iter().collect();
+    days.sort_by(|a, b| a.0.cmp(&b.0));
+    days.into_iter().map(|(day,data)| {
+        let mut rows: Vec<_>=data.get("calls").and_then(Value::as_object).into_iter().flatten()
+            .filter_map(|(key,value)|Some((key,value.get(0)?.as_f64()?,value.get(1)?.as_u64()?)))
+            .collect();
+        rows.sort_by(|a,b| b.1.total_cmp(&a.1));
+        json!({"day":day,"rows":rows,"limits":data.get("limits").and_then(Value::as_u64).unwrap_or_default()})
+    }).collect()
+}
+
 /// Records one Claude call's cost (dollars at API prices) under `label` (blocking: two small files in `home`).
 /// Answers the dollars counted.
 pub fn record(home: &Path, label: &str, usd: f64, now: u64, ms: u64, session: Option<&str>) -> f64 {
+    let _held = USAGE.lock();
     let sessions_file = home.join("claude-sessions.json");
     let mut sessions: Vec<(String, f64)> = std::fs::read_to_string(&sessions_file)
         .ok()
@@ -355,14 +418,11 @@ pub fn record(home: &Path, label: &str, usd: f64, now: u64, ms: u64, session: Op
             );
             spent
         }
-        None => usd,
+        None if usd.is_finite() => usd,
+        None => 0.,
     };
     let usage_file = home.join("claude-usage.json");
-    let mut days: Map<String, Value> = std::fs::read_to_string(&usage_file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
+    let mut days = read_usage(home);
     let key = day_of(now);
     let day = days
         .entry(key)
@@ -399,12 +459,9 @@ pub fn record(home: &Path, label: &str, usd: f64, now: u64, ms: u64, session: Op
 
 /// Notes a time the plan was used up (blocking).
 pub fn limit_hit(home: &Path, now: u64) {
+    let _held = USAGE.lock();
     let usage_file = home.join("claude-usage.json");
-    let mut days: Map<String, Value> = std::fs::read_to_string(&usage_file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
+    let mut days = read_usage(home);
     let day = days
         .entry(day_of(now))
         .or_insert_with(|| json!({ "calls": {}, "limits": 0 }));
@@ -505,6 +562,32 @@ mod tests {
         assert_eq!(today["calls"]["edit chat opus"], json!([2, 2]));
         assert_eq!(today["limits"], 1);
         assert_eq!(today["times"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn overlapping_calls_contribute_proportionally_and_no_tallies_are_lost() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let now = now_ms();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    record(root, "build", 1., now, 1000, None);
+                });
+            }
+            scope.spawn(|| {
+                limit_hit(root, now);
+            });
+            scope.spawn(|| {
+                record(root, "chat", 3., now - 500, 0, None);
+            });
+        });
+        assert_eq!(spent_between(root, now - 500, now), 4.);
+        assert_eq!(spent_between(root, now - 1000, now - 500), 7.);
+        let kept = days_kept(root);
+        let latest = kept.last().unwrap();
+        assert_eq!(latest["limits"], 1);
+        assert_eq!(latest["rows"][0], json!(["build", 8., 8]));
     }
 
     #[test]

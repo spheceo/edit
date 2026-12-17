@@ -226,6 +226,8 @@ struct Shared {
     warmed: Mutex<HashSet<String>>,
     /// The local files each project's native window was last told to read (native_sources.rs).
     handed: Mutex<HashMap<String, HashSet<String>>>,
+    // A key remains after the last stream lands. The window draws that project for this session.
+    native: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 /// Every file's background work and status (media.ts `Processor`).
@@ -247,6 +249,7 @@ impl Processor {
                 images: Lane::new("media-pictures"),
                 warmed: Mutex::new(HashSet::new()),
                 handed: Mutex::new(HashMap::new()),
+                native: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -290,6 +293,29 @@ impl Processor {
     /// Notes the files project `id`'s native window was told to read.
     pub fn hand(&self, id: &str, files: HashSet<String>) {
         self.shared.handed.lock().insert(id.to_owned(), files);
+    }
+
+    pub(crate) fn mark_native(&self, id: &str, streams: HashSet<String>) {
+        self.shared.native.lock().insert(id.to_owned(), streams);
+    }
+
+    pub(crate) fn is_native(&self, id: &str) -> bool {
+        self.shared.native.lock().contains_key(id)
+    }
+
+    pub(crate) fn preview_landed(&self, key: &str) {
+        let told: Vec<_> = self
+            .shared
+            .native
+            .lock()
+            .iter_mut()
+            .filter_map(|(id, keys)| keys.remove(key).then(|| id.clone()))
+            .collect();
+        for id in told {
+            self.shared
+                .events
+                .emit_value(&json!({"type":"native-sources","id":id}));
+        }
     }
 
     /// The cache's cleaner took `path` (a file or a folder): each project whose window was told to read something
@@ -754,6 +780,26 @@ pub fn statuses_of(processor: &Processor, project: &Project) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_playback_lasts_for_the_session_and_each_stream_lands_once() {
+        let events = Events::default();
+        let mut updates = events.subscribe();
+        let media = Processor::new(PathBuf::new(), events);
+        assert!(!media.is_native("a"));
+        media.mark_native("a", HashSet::from(["first".to_owned()]));
+        media.mark_native("b", HashSet::from(["second".to_owned()]));
+        media.preview_landed("first");
+        media.preview_landed("first");
+        assert!(updates.try_recv().is_ok_and(
+            |event| event.text.contains("native-sources") && event.text.contains("\"a\"")
+        ));
+        assert!(updates.try_recv().is_err());
+        assert!(media.is_native("a"));
+        media.mark_native("b", HashSet::new());
+        media.preview_landed("second");
+        assert!(updates.try_recv().is_err());
+    }
 
     #[test]
     fn streamed_previews_are_known_by_their_key() {

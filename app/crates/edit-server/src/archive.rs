@@ -242,9 +242,16 @@ pub fn start(app: &Arc<App>) {
             let Some(app) = weak.upgrade() else {
                 return;
             };
-            if app.cloud.enabled() {
+            if let Some(round) = app
+                .cloud
+                .enabled()
+                .then(|| app.relay.outages.relay_poll())
+                .flatten()
+            {
                 if let Err(why) = poll(&app).await {
-                    diag::warn("cloud", &format!("following archives: {why}"));
+                    if !round.quiet(&why) {
+                        diag::warn("cloud", &format!("following archives: {why}"));
+                    }
                 }
             }
             drop(app);

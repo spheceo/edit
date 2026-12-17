@@ -6,7 +6,7 @@
 //! A pasted link coming in and a B-roll import (`link`, `import`: coming.rs) are waited on too, a link a minute at a
 //! time so the person hears how far it is between waits.
 //!
-//! Not here yet: waiting on map shots and the watcher.
+//! The footage watcher is reported while it holds this project’s watch lock.
 
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,9 @@ use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::App;
 
 /// The kinds of work `wait` knows (`for`): what this server runs.
-const WORK: [&str; 6] = ["smooth", "export", "clean", "render", "link", "import"];
+const WORK: [&str; 7] = [
+    "watch", "smooth", "export", "clean", "render", "link", "import",
+];
 /// The longest one wait (below the prompt cache's five minutes).
 const MOST_S: u64 = 240;
 
@@ -182,6 +184,56 @@ fn rendering(app: &App, project: &str) -> Option<String> {
     (!names.is_empty()).then(|| format!("rendering {}", names.join(", ")))
 }
 
+fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<String> {
+    let mut said = Vec::new();
+    if kinds.contains(&"watch") && crate::watch::watching(app, project) {
+        said.push("the watcher".to_owned());
+    }
+    if kinds.contains(&"smooth") {
+        let smoothing = super::footage::smoothing_count(app, project);
+        if smoothing > 0 {
+            said.push(format!(
+                "smoothing {smoothing} slowed clip{}",
+                if smoothing == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    if kinds.contains(&"export") {
+        said.extend(exporting(app, project));
+    }
+    if kinds.contains(&"render") {
+        said.extend(rendering(app, project));
+    }
+    if kinds.contains(&"clean") {
+        said.extend(cleaning(app, project).map(|(line, _)| line));
+    }
+    let coming: Vec<crate::coming::Kind> = kinds
+        .iter()
+        .filter_map(|kind| crate::coming::Kind::of(kind))
+        .collect();
+    said.extend(crate::coming::lines(app, project, &coming));
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// Keep project reads and plan/review responses aligned with what wait
+/// actually observes, including the shorter polling interval for links.
+pub(super) fn report_background(app: &App, project: &str, report: &mut Value) {
+    let Some(line) = running_line(app, project, &WORK) else {
+        return;
+    };
+    let next = if crate::coming::linking(app, project) {
+        crate::coming::LINK_WAIT
+    } else {
+        "Go on with other work. When you need it done, use wait once."
+    };
+    if let Some(fields) = report.as_object_mut() {
+        fields.insert(
+            "background".into(),
+            Value::String(format!("{line}. {next}")),
+        );
+    }
+}
+
 pub async fn wait(call: ToolCall) -> Answer {
     live(&call.app, &call.project)?;
     let named: Vec<String> = call
@@ -205,33 +257,7 @@ pub async fn wait(call: ToolCall) -> Answer {
             .collect()
     };
     let (app, project) = (&call.app, call.project.as_str());
-    let running = || -> Option<String> {
-        let mut said = Vec::new();
-        if kinds.contains(&"smooth") {
-            let smoothing = super::footage::smoothing_count(app, project);
-            if smoothing > 0 {
-                said.push(format!(
-                    "smoothing {smoothing} slowed clip{}",
-                    if smoothing == 1 { "" } else { "s" }
-                ));
-            }
-        }
-        if kinds.contains(&"export") {
-            said.extend(exporting(app, project));
-        }
-        if kinds.contains(&"render") {
-            said.extend(rendering(app, project));
-        }
-        if kinds.contains(&"clean") {
-            said.extend(cleaning(app, project).map(|(line, _)| line));
-        }
-        let coming: Vec<crate::coming::Kind> = kinds
-            .iter()
-            .filter_map(|kind| crate::coming::Kind::of(kind))
-            .collect();
-        said.extend(crate::coming::lines(app, project, &coming));
-        (!said.is_empty()).then(|| said.join("; "))
-    };
+    let running = || running_line(app, project, &kinds);
     let Some(before) = running() else {
         return Ok(text("nothing of that is running: go on"));
     };

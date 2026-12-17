@@ -63,7 +63,7 @@ fn object(value: &Value, label: &str) -> Result<Map<String, Value>, String> {
 
 fn list(value: Option<&Value>, label: &str) -> Result<Vec<Map<String, Value>>, String> {
     match value {
-        None | Some(Value::Null) => Ok(Vec::new()),
+        None => Ok(Vec::new()),
         Some(Value::Array(items)) => items
             .iter()
             .enumerate()
@@ -179,6 +179,23 @@ async fn prepare_sounds(call: &ToolCall, ids: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// Stage input uses JavaScript's Number.isSafeInteger. A JSON 1.0 is a
+// whole number, but an integer beyond the caller's exact range is unsafe.
+fn safe_index(value: &Value) -> Option<u64> {
+    let n = crate::mcp::registry::int_of(value)?;
+    u64::try_from(n)
+        .ok()
+        .filter(|n| *n <= 9_007_199_254_740_991)
+}
+
+fn review_frames(value: Option<&Value>) -> Result<Vec<u64>, String> {
+    value
+        .and_then(Value::as_array)
+        .filter(|frames| (1..=24).contains(&frames.len()))
+        .and_then(|frames| frames.iter().map(safe_index).collect())
+        .ok_or_else(|| "Choose 1–24 review_frames in the resulting timeline".to_owned())
+}
+
 pub async fn build_edit_stage(call: ToolCall) -> Answer {
     for key in call
         .args
@@ -195,7 +212,7 @@ pub async fn build_edit_stage(call: ToolCall) -> Answer {
         .args
         .as_object()
         .is_some_and(|fields| fields.keys().all(|key| REVIEW_ONLY.contains(&key.as_str())));
-    let base_rev = call.arg("base_rev").and_then(Value::as_u64);
+    let base_rev = call.arg("base_rev").and_then(safe_index);
     let before = rev_of(&call);
     let Some(before) =
         before.filter(|rev| base_rev.is_some() && (review_only || Some(*rev) == base_rev))
@@ -206,9 +223,9 @@ pub async fn build_edit_stage(call: ToolCall) -> Answer {
         )
         .into());
     };
-    let operations = list(call.arg("operations"), "operations")?;
-    let masks = list(call.arg("masks"), "masks")?;
-    let sounds = list(call.arg("sounds"), "sounds")?;
+    let operations = list(call.args.get("operations"), "operations")?;
+    let masks = list(call.args.get("masks"), "masks")?;
+    let sounds = list(call.args.get("sounds"), "sounds")?;
     let mut ids = Vec::new();
     for sound in &sounds {
         match sound
@@ -233,14 +250,9 @@ pub async fn build_edit_stage(call: ToolCall) -> Answer {
     if sources.len() != masks.len() {
         return Err("Combine masks for each source into one list".into());
     }
-    let frames: Vec<u64> = match call.arg("review_frames").and_then(Value::as_array) {
-        Some(frames) if (1..=24).contains(&frames.len()) && frames.iter().all(Value::is_u64) => {
-            frames.iter().filter_map(Value::as_u64).collect()
-        }
-        _ => return Err("Choose 1–24 review_frames in the resulting timeline".into()),
-    };
-    let finish = match call.arg("finish") {
-        None | Some(Value::Null) => false,
+    let frames = review_frames(call.arg("review_frames"))?;
+    let finish = match call.args.get("finish") {
+        None => false,
         Some(Value::Bool(finish)) => *finish,
         Some(_) => return Err("finish must be a boolean".into()),
     };
@@ -254,12 +266,12 @@ pub async fn build_edit_stage(call: ToolCall) -> Answer {
     for mask in masks {
         steps.push(("media_masks", Value::Object(mask)));
     }
-    if let Some(subtitles) = call.arg("subtitles").filter(|value| !value.is_null()) {
+    if let Some(subtitles) = call.args.get("subtitles") {
         let mut subtitles = object(subtitles, "subtitles")?;
         subtitles.insert("missing_only".into(), Value::Bool(true));
         steps.push(("add_subtitles", Value::Object(subtitles)));
     }
-    if let Some(levels) = call.arg("levels").filter(|value| !value.is_null()) {
+    if let Some(levels) = call.args.get("levels") {
         let mut levels = object(levels, "levels")?;
         levels.insert("only_untouched".into(), Value::Bool(true));
         steps.push(("level_footage", Value::Object(levels)));
@@ -387,6 +399,23 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_stage_inputs_are_refused_before_running_any_pass() {
+        assert!(list(None, "operations").unwrap().is_empty());
+        assert!(list(Some(&Value::Null), "operations").is_err());
+        assert!(list(Some(&json!([{"project_id": "other"}])), "masks").is_err());
+        assert_eq!(review_frames(Some(&json!([0, 1.0, 2]))), Ok(vec![0, 1, 2]));
+        for invalid in [
+            json!([]),
+            json!([-1]),
+            json!([0.5]),
+            json!([9007199254740992_u64]),
+            json!(vec![1; 25]),
+        ] {
+            assert!(review_frames(Some(&invalid)).is_err());
+        }
+    }
 
     #[test]
     fn repeated_audit_issues_are_said_once_per_group() {

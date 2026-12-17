@@ -467,7 +467,8 @@ async fn generate_voiceover(call: ToolCall) -> Answer {
             .get("drafted_turn")
             .and_then(Value::as_u64)
             .and_then(|turn| usize::try_from(turn).ok());
-        if drafted.is_none_or(|drafted| turn <= drafted) {
+        if drafted.is_none_or(|drafted| turn <= drafted) || hold.get("lines") != Some(&json!(lines))
+        {
             crate::project_script::drafted(&home, &call.project, turn, &lines)?;
             let listed: Vec<String> = lines
                 .iter()
@@ -479,7 +480,13 @@ async fn generate_voiceover(call: ToolCall) -> Answer {
                 listed.join("\n")
             )));
         }
-        crate::project_script::approve(&home, &call.project)?;
+        let current = live(&call.app, &call.project)?.project;
+        if current.script != project.script || current.channel != project.channel {
+            return Err(
+                "The narration draft changed. Review the new lines before generating voice.".into(),
+            );
+        }
+        crate::project_script::approve_draft(&home, &call.project, Some(&hold))?;
     }
     let done = crate::voiceover::generate(&call.app, &call.project, true).await?;
     Ok(text(stable_stringify(&done)))

@@ -696,6 +696,12 @@ impl Blocks {
             >= self.floor.load(Ordering::Relaxed)
     }
 
+    /// Bytes a read-ahead can keep without crossing the cache floor.
+    pub(crate) fn available_room(&self) -> u64 {
+        crate::cache_cleanup::free_bytes(self.root.parent().unwrap_or(&self.root))
+            .saturating_sub(self.floor.load(Ordering::Relaxed))
+    }
+
     /// Whether blocks are being kept on this disk (false at its floor, where a play waits for nothing).
     pub fn keeping(&self) -> bool {
         crate::cache_cleanup::free_bytes(self.root.parent().unwrap_or(&self.root))

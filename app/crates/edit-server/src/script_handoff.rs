@@ -139,7 +139,7 @@ pub fn style_of(kind: &str) -> Style {
     }
 }
 
-fn mmss(seconds: f64) -> String {
+pub(crate) fn mmss(seconds: f64) -> String {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let whole = seconds.round().max(0.0) as u64;
     format!("{:02}:{:02}", whole / 60, whole % 60)
@@ -315,7 +315,7 @@ fn append_reuse(
 }
 
 /// A script as Edit's script blocks, or why it can't come over. `cases`: what `read_cases` read.
-fn to_parsed(given: &Value, cases: &Cases) -> Result<Parsed, String> {
+pub(crate) fn to_parsed(given: &Value, cases: &Cases) -> Result<Parsed, String> {
     let files = recordings(given)?;
     let mut blocks = Vec::new();
     let mut reused: Vec<String> = Vec::new();
@@ -782,6 +782,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     let count = parsed.blocks.len();
     let title = text(&given, "title").to_owned();
     let compilation = asked.get("compilation").and_then(Value::as_bool);
+    let hold = asked.get("hold") == Some(&Value::Bool(true));
     let (maker, name, script) = (Arc::clone(app), title.clone(), id.to_owned());
     let project = crate::routes::blocking(move || -> Result<String, String> {
         let live = maker.store.create_as(&name, style, frame, false)?;
@@ -799,6 +800,13 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
             .map(|_| ())
         });
         let made = made.and_then(|()| {
+            // A queued edit may import only once its requested hold is durable.
+            // Install it before attaching the script or publishing that change.
+            if hold {
+                crate::project_script::hold(maker.store.home(), &project).map_err(|error| {
+                    format!("Couldn't hold the narration for approval: {error}")
+                })?;
+            }
             maker
                 .store
                 .update(&project, "script", |made| {
@@ -821,15 +829,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     })
     .await
     .map_err(|error| error.message)??;
-    // `hold` (a queued edit's, script_auto_edit.rs): the narration is held before the import starts on it, never after.
-    if asked.get("hold") == Some(&Value::Bool(true)) {
-        if let Err(error) = crate::project_script::hold(app.store.home(), &project) {
-            diag::warn(
-                "script",
-                &format!("{project}: holding its narration: {error}"),
-            );
-        }
-    }
+    crate::script::sync::link(app, id, &project, &given);
     crate::project_script::start(app, &project, false);
     let mut made = imports(app.store.home());
     made.insert(id.to_owned(), json!(project));

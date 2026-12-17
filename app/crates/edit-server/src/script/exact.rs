@@ -74,6 +74,7 @@ fn retime(
     heard: &[transcribe::Word],
     lo: f64,
     hi: f64,
+    voices: &mut turns::Voices,
 ) -> Result<Vec<Value>, String> {
     let own = rough
         .iter()
@@ -108,7 +109,11 @@ fn retime(
             {
                 matched.extend((0..run).map(|k| (x + k, y + k)));
                 for h in heard.get(y + run..j).unwrap_or_default() {
-                    extra.push(json!({"id":format!("w-{}",transcribe::uuid()),"text":h.text,"startMs":(h.start*1000.).round().max(lo),"endMs":(h.end*1000.).round().min(hi),"speaker":rough.get(i.saturating_sub(1)).and_then(|w|w.get("speaker"))}));
+                    let id = format!("w-{}", transcribe::uuid());
+                    if let Some(voice) = &h.speaker {
+                        voices.insert(id.clone(), voice.clone());
+                    }
+                    extra.push(json!({"id":id,"text":h.text,"startMs":(h.start*1000.).round().max(lo),"endMs":(h.end*1000.).round().min(hi),"speaker":rough.get(i.saturating_sub(1)).and_then(|w|w.get("speaker"))}));
                 }
             }
         }
@@ -126,6 +131,7 @@ fn retime(
                         .entry(voice.into())
                         .or_default() += 1;
                 }
+                voices.insert(store::text(word, "id").to_owned(), heard.clone());
                 spoken.push((a, heard));
             }
             let fields = store::object(word);
@@ -186,11 +192,116 @@ fn retime(
     Ok(words)
 }
 
+// The plan addresses positions ("w12"), the script saves persistent IDs. Resolve
+// both ends against the old transcript before growing either end over insertions.
+struct Mapping<'a> {
+    old: &'a [tidy::Word],
+    words: &'a [tidy::Word],
+    parts: &'a [Value],
+    by_id: std::collections::HashMap<&'a str, usize>,
+    known: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> Mapping<'a> {
+    fn new(old: &'a [tidy::Word], words: &'a [tidy::Word], parts: &'a [Value]) -> Self {
+        Self {
+            old,
+            words,
+            parts,
+            by_id: words
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (w.id.as_str(), i))
+                .collect(),
+            known: old.iter().map(|w| w.id.as_str()).collect(),
+        }
+    }
+
+    fn grown(&self, first: usize, last: usize) -> Option<(usize, usize)> {
+        let at = |i: usize| self.by_id.get(self.old.get(i)?.id.as_str()).copied();
+        let (mut a, mut b) = (at(first)?, at(last)?);
+        if b < a {
+            return None;
+        }
+        let joined = |x: &tidy::Word, y: &tidy::Word| {
+            tidy::part_at(self.parts, x.start) == tidy::part_at(self.parts, y.start)
+                && y.start - x.end <= 300.
+                && !tidy::finished(&x.text)
+        };
+        let added = |word: &tidy::Word| {
+            !self.known.contains(word.id.as_str()) && !tidy::hesitant(&word.text)
+        };
+        while let (Some(x), Some(y)) = (
+            a.checked_sub(1).and_then(|i| self.words.get(i)),
+            self.words.get(a),
+        ) {
+            if !added(x) || !joined(x, y) {
+                break;
+            }
+            a -= 1;
+        }
+        while let (Some(x), Some(y)) = (self.words.get(b), self.words.get(b + 1)) {
+            if !added(y) || !joined(x, y) {
+                break;
+            }
+            b += 1;
+        }
+        Some((a, b))
+    }
+
+    fn replan(&self, mut plan: Value) -> Option<Value> {
+        for item in plan.get_mut("items")?.as_array_mut()? {
+            if store::text(item, "kind") != "clip" {
+                continue;
+            }
+            let pos = |key: &str| super::plan::word_at(self.old.len(), item.get(key)?.as_str());
+            let (a, b) = self.grown(pos("firstWordId")?, pos("lastWordId")?)?;
+            let fields = store::object(item);
+            fields.insert("firstWordId".into(), json!(format!("w{a}")));
+            fields.insert("lastWordId".into(), json!(format!("w{b}")));
+        }
+        Some(plan)
+    }
+}
+
+fn touches(clip: &tidy::Clip, spans: &[[f64; 2]]) -> bool {
+    !clip.cut_in
+        && spans
+            .iter()
+            .any(|[start, end]| clip.start < *end && clip.end > *start)
+}
+
+// Relative to the locally spoken level (90th percentile over the surrounding
+// minute). Never trim a partial or damaged waveform as though it were silence.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn silent(clip: &tidy::Clip, peaks: &[f32]) -> bool {
+    let index = |at: f64| (at / tidy::PEAK_MS) as usize;
+    let Some(inside) = peaks.get(index(clip.start)..index(clip.end)) else {
+        return false;
+    };
+    if clip.cut_in || inside.is_empty() {
+        return false;
+    }
+    let mut around = peaks
+        .get(index(clip.start - 30_000.)..index(clip.end + 30_000.).min(peaks.len()))
+        .unwrap_or_default()
+        .to_vec();
+    if around.is_empty() || around.iter().any(|v| !v.is_finite() || *v < 0.) {
+        return false;
+    }
+    let rank = around.len() * 9 / 10;
+    let (_, level, _) = around.select_nth_unstable_by(rank, f32::total_cmp);
+    inside.iter().all(|peak| *peak <= *level * 0.2)
+}
+
 fn apply(
     mut script: Value,
     spans: &[[f64; 2]],
     lengths: &[f64],
     heard: transcribe::Transcript,
+    plan: Option<Value>,
+    peaks: &[f32],
+    voices: &mut turns::Voices,
 ) -> Result<Value, String> {
     let old = tidy::words_of(&script);
     let raw = store::words(&script);
@@ -218,6 +329,7 @@ fn apply(
             &words,
             lo,
             hi,
+            voices,
         )?);
         previous = last;
         cursor = end + 1.;
@@ -225,64 +337,61 @@ fn apply(
     updated.extend_from_slice(raw.get(previous..).unwrap_or_default());
     store::object(&mut script).insert("words".into(), Value::Array(updated));
     let words = tidy::words_of(&script);
-    let by_id = words
-        .iter()
-        .enumerate()
-        .map(|(i, w)| (w.id.as_str(), i))
-        .collect::<std::collections::HashMap<_, _>>();
-    let known = old
-        .iter()
-        .map(|w| w.id.as_str())
-        .collect::<std::collections::HashSet<_>>();
     let parts = store::parts(&script);
+    let map = Mapping::new(&old, &words, parts);
+    // Only a fresh build may be recompiled. A revision can contain intentional
+    // hand trims or silent shots. If the accepted plan no longer compiles,
+    // keep the accepted clips and move them by word ID as for a revision.
+    let recut = plan
+        .and_then(|plan| map.replan(plan))
+        .and_then(|plan| super::plan::compile(&script, &plan, peaks, false).ok());
     let mut clips = tidy::clips_of(store::clips(&script));
-    for clip in clips.iter_mut().filter(|clip| !clip.cut_in) {
-        if !spans
-            .iter()
-            .any(|[start, end]| clip.start < *end && clip.end > *start)
-        {
-            continue;
-        }
-        let original = clip.clone();
-        let words_in = old
-            .iter()
-            .filter(|w| w.start >= clip.start && w.end <= clip.end)
-            .collect::<Vec<_>>();
-        let (Some(&mut_a), Some(&mut_b)) = (
-            words_in.first().and_then(|w| by_id.get(w.id.as_str())),
-            words_in.last().and_then(|w| by_id.get(w.id.as_str())),
-        ) else {
-            continue;
-        };
-        let (mut a, mut b) = (mut_a, mut_b);
-        let joined = |x: &tidy::Word, y: &tidy::Word| {
-            tidy::part_at(parts, x.start) == tidy::part_at(parts, y.start)
-                && y.start - x.end <= 300.
-                && !tidy::finished(&x.text)
-        };
-        while let (Some(x), Some(y)) = (a.checked_sub(1).and_then(|i| words.get(i)), words.get(a)) {
-            if known.contains(x.id.as_str()) || tidy::hesitant(&x.text) || !joined(x, y) {
-                break;
+    let mut drop = Vec::new();
+    if let Some(done) = recut {
+        clips = tidy::clips_of(&done.clips);
+        drop.extend(clips.iter().map(|clip| silent(clip, peaks)));
+    } else {
+        for clip in &mut clips {
+            if !touches(clip, spans) {
+                drop.push(false);
+                continue;
             }
-            a -= 1;
-        }
-        while let (Some(x), Some(y)) = (words.get(b), words.get(b + 1)) {
-            if known.contains(y.id.as_str()) || tidy::hesitant(&y.text) || !joined(x, y) {
-                break;
+            let original = clip.clone();
+            let first = old.partition_point(|w| w.start < clip.start);
+            let last = old.partition_point(|w| w.start <= clip.end);
+            let Some((a, b)) = old
+                .get(first..last)
+                .and_then(|range| range.iter().rposition(|w| w.end <= clip.end))
+                .and_then(|i| map.grown(first, first + i))
+            else {
+                drop.push(silent(clip, peaks));
+                continue;
+            };
+            if let (Some(x), Some(y)) = (words.get(a), words.get(b)) {
+                (clip.start, clip.end) =
+                    tidy::breathe(&words, x.start, y.end, num(&script, "durationMs"));
+                if let Some(first) = parts.get(tidy::part_at(parts, x.start)) {
+                    clip.start = clip.start.max(num(first, "startMs"));
+                }
+                if let Some(last) = parts.get(tidy::part_at(parts, y.start)) {
+                    clip.end = clip.end.min(num(last, "startMs") + num(last, "durationMs"));
+                }
+                tidy::retime_notes(&original, clip, &old, &words);
             }
-            b += 1;
+            drop.push(silent(clip, peaks));
         }
-        if let (Some(x), Some(y)) = (words.get(a), words.get(b)) {
-            (clip.start, clip.end) =
-                tidy::breathe(&words, x.start, y.end, num(&script, "durationMs"));
-            if let Some(first) = parts.get(tidy::part_at(parts, x.start)) {
-                clip.start = clip.start.max(num(first, "startMs"));
-            }
-            if let Some(last) = parts.get(tidy::part_at(parts, y.start)) {
-                clip.end = clip.end.min(num(last, "startMs") + num(last, "durationMs"));
-            }
-            tidy::retime_notes(&original, clip, &old, &words);
-        }
+    }
+    // A broken, all-zero waveform must never erase the whole cut.
+    if clips
+        .iter()
+        .zip(&drop)
+        .any(|(clip, dropped)| !clip.cut_in && !dropped)
+    {
+        clips = clips
+            .into_iter()
+            .zip(drop)
+            .filter_map(|(clip, dropped)| (!dropped).then_some(clip))
+            .collect();
     }
     store::object(&mut script).insert("clips".into(), json!(tidy::values_of(&clips)));
     Ok(script)
@@ -293,10 +402,22 @@ fn credit_key(id: &str) -> String {
 }
 
 pub(crate) fn waits(app: &App, id: &str) -> bool {
-    app.jobs.get(&credit_key(id)).is_some()
+    app.jobs
+        .get(&credit_key(id))
+        .is_some_and(|job| job.state == crate::jobs::State::Waiting)
 }
 
 pub(crate) async fn refine(app: &App, dir: &Path) -> Result<(), String> {
+    refine_with(app, dir, None).await
+}
+
+pub(super) struct Build {
+    pub plan: Value,
+    pub revision: Value,
+    pub peaks: Vec<f32>,
+}
+
+pub(super) async fn refine_with(app: &App, dir: &Path, build: Option<Build>) -> Result<(), String> {
     let id = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -312,24 +433,38 @@ pub(crate) async fn refine(app: &App, dir: &Path) -> Result<(), String> {
         gate
     };
     let _turn = gate.lock().await;
-    let result = run(app, dir).await;
+    let script = store::read(dir).map_err(|e| e.message)?;
+    if build
+        .as_ref()
+        .is_some_and(|b| script.get("revision") != Some(&b.revision))
+    {
+        return Err(CHANGED.into());
+    }
+    let spans = stretches(&script);
+    if spans.is_empty() {
+        if waits(app, id) {
+            app.jobs.end(&credit_key(id));
+        }
+        return Ok(());
+    }
+    // Like a credit wait, a pass interrupted by an update must resume.
+    let mut args = serde_json::Map::new();
+    args.insert("waiting_on".into(), json!("exact"));
+    let key = app
+        .jobs
+        .begin(super::imports::KIND, id, args, "exact", Some("hearing"));
+    let result = run(app, dir, script, spans, build)
+        .await
+        .map_err(|error| unsigned(&error));
     if let Err(error) = &result {
         if crate::failure::kind_of(&crate::failure::Failure::new(error.as_str()))
             == crate::failure::Kind::Quota
         {
-            let mut args = serde_json::Map::new();
-            args.insert("waiting_on".into(), json!("exact"));
-            let key = app.jobs.begin(
-                super::imports::KIND,
-                id,
-                args,
-                "exact",
-                Some("waiting for transcription credit"),
-            );
             app.jobs.settle_with(
                 &key,
                 crate::jobs::State::Waiting,
                 crate::jobs::Settled {
+                    step: Some("waiting for transcription credit".to_owned()),
                     retry_at: Some(
                         crate::files::now_ms()
                             + crate::failure::scaled(crate::failure::QUOTA_EVERY_MS),
@@ -337,37 +472,79 @@ pub(crate) async fn refine(app: &App, dir: &Path) -> Result<(), String> {
                     ..Default::default()
                 },
             );
+            return result;
         }
-    } else if waits(app, id) {
-        app.jobs.end(&credit_key(id));
     }
+    app.jobs.end(&key);
     result
 }
 
 pub(super) fn after_revision(app: &std::sync::Arc<App>, id: &str, dir: &Path) {
     let (app, id, dir) = (std::sync::Arc::clone(app), id.to_owned(), dir.to_owned());
     tokio::spawn(async move {
-        if tokio::time::timeout(
-            std::time::Duration::from_secs(7200),
-            app.script.jobs.finished(&id),
-        )
-        .await
-        .is_err()
-        {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(7200);
+        loop {
+            if tokio::time::timeout_at(until, app.script.jobs.finished(&id))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if app.script.importing(&id) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if tokio::time::Instant::now() >= until {
+                    return;
+                }
+                continue;
+            }
+            match refine(&app, &dir).await {
+                Err(error) if error == CHANGED && tokio::time::Instant::now() < until => continue,
+                Err(error) => {
+                    crate::diag::warn("script", &format!("{id}: hearing revised footage: {error}"))
+                }
+                Ok(()) => {}
+            }
             return;
-        }
-        if let Err(error) = refine(&app, &dir).await {
-            crate::diag::warn("script", &format!("{id}: hearing revised footage: {error}"));
         }
     });
 }
 
-async fn run(app: &App, dir: &Path) -> Result<(), String> {
-    let script = store::read(dir).map_err(|e| e.message)?;
-    let spans = stretches(&script);
-    if spans.is_empty() {
-        return Ok(());
+const CHANGED: &str = "The script changed while the selected lines were being heard.";
+fn unsigned(error: &str) -> String {
+    static URL: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    match URL.get_or_init(|| regex::Regex::new(r"(?i)https?://\S+").ok()) {
+        Some(url) => url.replace_all(error, "the cloud preview").into_owned(),
+        None => "The cloud preview could not be heard.".into(),
     }
+}
+// A cloud pull can replace words or clips without moving the local
+// revision number. Never apply a cached alignment to a different input.
+fn stamp(script: &Value) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for key in [
+        "words",
+        "clips",
+        "corrections",
+        "parts",
+        "sourceUrl",
+        "durationMs",
+        "exact",
+    ] {
+        if let Some(v) = script.get(key) {
+            hash.update(key);
+            hash.update(v.to_string());
+        }
+    }
+    hash.finalize().into()
+}
+
+async fn run(
+    app: &App,
+    dir: &Path,
+    script: Value,
+    spans: Vec<[f64; 2]>,
+    build: Option<Build>,
+) -> Result<(), String> {
     let source = scripting::footage_path(dir, &script);
     let source = if source.is_file() {
         source.to_string_lossy().into_owned()
@@ -377,6 +554,7 @@ async fn run(app: &App, dir: &Path) -> Result<(), String> {
             .ok_or("The preview is missing here and in the cloud.")?
     };
     let revision = script.get("revision").cloned();
+    let signature = stamp(&script);
     let terms = turns::names_of(app, dir, &script).await;
     let key = json!([
         script.get("sourceUrl"),
@@ -398,9 +576,28 @@ async fn run(app: &App, dir: &Path) -> Result<(), String> {
         return Err("The selected footage could not be heard.".into());
     }
     let ranges = spans.clone();
-    let mut changed = tokio::task::spawn_blocking(move || apply(script, &ranges, &lengths, heard))
-        .await
-        .map_err(|e| e.to_string())??;
+    let is_build = build.is_some();
+    let folder = dir.to_owned();
+    let (mut changed, voices) = tokio::task::spawn_blocking(move || {
+        let (plan, peaks) = match build {
+            Some(b) => (Some(b.plan), b.peaks),
+            None => (None, tidy::read_peaks(&folder).unwrap_or_default()),
+        };
+        let mut voices = turns::Voices::new();
+        apply(script, &ranges, &lengths, heard, plan, &peaks, &mut voices)
+            .map(|changed| (changed, voices))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if let Err(error) = turns::exact_cast(app, dir, &mut changed, &spans, &voices, &terms).await {
+        crate::diag::warn(
+            "script",
+            &format!(
+                "Keeping the existing speakers for unread lines: {}",
+                unsigned(&error)
+            ),
+        );
+    }
     turns::fix_spills(app, dir, &mut changed, Some(&spans)).await;
     let clips =
         super::edits::check_clips(store::clips(&changed).to_vec(), num(&changed, "durationMs"))
@@ -432,8 +629,8 @@ async fn run(app: &App, dir: &Path) -> Result<(), String> {
     let gate = app.script.save_lock(dir);
     let _save = gate.lock();
     let fresh = store::read(dir).map_err(|e| e.message)?;
-    if fresh.get("revision") != revision.as_ref() {
-        return Err("The script changed while the selected lines were being heard.".into());
+    if fresh.get("revision") != revision.as_ref() || stamp(&fresh) != signature {
+        return Err(CHANGED.into());
     }
     let saved = app
         .script
@@ -445,6 +642,17 @@ async fn run(app: &App, dir: &Path) -> Result<(), String> {
                 fields.insert("exactKeyterms".into(), json!(shared));
                 fields.insert("words".into(), json!(store::words(&changed)));
                 fields.insert("clips".into(), Value::Array(clips));
+                if let Some(labels) = changed.get("speakers").and_then(Value::as_object) {
+                    let saved = fields.entry("speakers").or_insert_with(|| json!({}));
+                    for (id, label) in labels {
+                        store::object(saved)
+                            .entry(id.clone())
+                            .or_insert_with(|| label.clone());
+                    }
+                }
+                if is_build {
+                    super::audit::with_mute_notes(kept);
+                }
             },
             false,
         )
@@ -479,7 +687,7 @@ fn retime_keeps_ids_and_restores_a_dropped_word() {
             confidence: None,
         })
         .collect::<Vec<_>>();
-    let fixed = retime(&rough, &heard, 0., 1000.).unwrap();
+    let fixed = retime(&rough, &heard, 0., 1000., &mut Default::default()).unwrap();
     assert_eq!(
         fixed
             .iter()
@@ -511,7 +719,16 @@ fn refinement_follows_corrected_words_without_crossing_recordings() {
         ],
         ..Default::default()
     };
-    let refined = apply(script, &[[0., 1000.]], &[1.], heard).unwrap();
+    let refined = apply(
+        script,
+        &[[0., 1000.]],
+        &[1.],
+        heard,
+        None,
+        &[],
+        &mut Default::default(),
+    )
+    .unwrap();
     assert_eq!(refined.pointer("/clips/0/endMs"), Some(&json!(1000)));
     assert_eq!(
         refined.pointer("/clips/0/notes/0/anchor"),
@@ -523,4 +740,117 @@ fn refinement_follows_corrected_words_without_crossing_recordings() {
     );
     assert_eq!(refined.pointer("/clips/1/startMs"), Some(&json!(1200)));
     assert_eq!(refined.pointer("/words/2/id"), Some(&json!("b")));
+}
+
+#[test]
+fn plan_positions_follow_ids_and_grow_only_over_the_new_line() {
+    let old = tidy::words_of(&json!({"words":[
+        {"id":"w-31","text":"Okay.","startMs":100,"endMs":150},
+        {"id":"caption-b","text":"were","startMs":500,"endMs":620},
+        {"id":"caption-c","text":"out.","startMs":700,"endMs":750}
+    ]}));
+    let after = tidy::words_of(&json!({"words":[
+        {"id":"w-31","text":"Okay.","startMs":100,"endMs":150},
+        {"id":"new-a","text":"um","startMs":200,"endMs":250},
+        {"id":"new-b","text":"We","startMs":300,"endMs":430},
+        {"id":"caption-b","text":"were","startMs":500,"endMs":620},
+        {"id":"caption-c","text":"out.","startMs":700,"endMs":750},
+        {"id":"new-c","text":"Next","startMs":800,"endMs":960}
+    ]}));
+    let map = Mapping::new(&old, &after, &[]);
+    let plan = json!({"items":[
+        {"kind":"clip","firstWordId":"w1","lastWordId":"w2"},
+        {"kind":"cut-in","narration":"The end.","notes":[{"text":"credit"}]}
+    ]});
+    let moved = map.replan(plan.clone()).unwrap();
+    assert_eq!(moved.pointer("/items/0/firstWordId"), Some(&json!("w2")));
+    assert_eq!(moved.pointer("/items/0/lastWordId"), Some(&json!("w4")));
+    assert_eq!(moved.pointer("/items/1"), plan.pointer("/items/1"));
+}
+
+#[test]
+fn silent_pieces_are_checked_only_on_the_new_footage() {
+    let peaks = (0..500)
+        .map(|i| {
+            if (100..150).contains(&i) || (300..350).contains(&i) {
+                0.01
+            } else {
+                0.5
+            }
+        })
+        .collect::<Vec<_>>();
+    let script = json!({"words":[],"clips":[
+        {"id":"silent","startMs":2100,"endMs":2900},
+        {"id":"loud","startMs":3000,"endMs":4000},
+        {"id":"card","kind":"cut-in","startMs":2100,"endMs":2900,"narration":"Hello."},
+        {"id":"untouched","startMs":6100,"endMs":6900}
+    ]});
+    let changed = apply(
+        script,
+        &[[0., 5000.]],
+        &[5.],
+        Default::default(),
+        None,
+        &peaks,
+        &mut Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        store::clips(&changed)
+            .iter()
+            .map(|clip| store::text(clip, "id"))
+            .collect::<Vec<_>>(),
+        ["loud", "card", "untouched"]
+    );
+    assert!(!silent(&tidy::Clip::footage(6100., 12000.), &peaks));
+}
+
+#[test]
+fn hearing_errors_hide_signed_urls() {
+    assert_eq!(
+        unsigned("ffmpeg: https://example.invalid/a?key=secret timed out\nHTTP://host/other"),
+        "ffmpeg: the cloud preview timed out\nthe cloud preview"
+    );
+}
+
+#[test]
+fn joined_stretches_use_their_measured_lengths_and_discard_separator_words() {
+    let script = json!({"durationMs":44000,"words":[
+        {"id":"a","text":"first","startMs":10100,"endMs":11000},
+        {"id":"b","text":"edge","startMs":11400,"endMs":11700},
+        {"id":"c","text":"second","startMs":40200,"endMs":40600},
+        {"id":"d","text":"last","startMs":42000,"endMs":42400}
+    ]});
+    let heard = transcribe::Transcript {
+        words: vec![
+            transcribe::Word::new("first", 0.2, 0.6),
+            transcribe::Word::new("edge", 2.3, 2.7),
+            transcribe::Word::new("skip", 2.7, 3.2),
+            transcribe::Word::new("second", 3.6, 4.),
+            transcribe::Word::new("last", 7.2, 7.6),
+        ],
+        ..Default::default()
+    };
+    let changed = apply(
+        script,
+        &[[10000., 12500.], [40000., 44000.]],
+        &[2.5, 4.],
+        heard,
+        None,
+        &[],
+        &mut Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        store::words(&changed)
+            .iter()
+            .map(|w| [num(w, "startMs"), num(w, "endMs")])
+            .collect::<Vec<_>>(),
+        [
+            [10200., 10600.],
+            [12300., 12500.],
+            [40100., 40500.],
+            [43700., 44000.]
+        ]
+    );
 }

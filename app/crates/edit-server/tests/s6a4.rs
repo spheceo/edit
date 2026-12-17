@@ -778,6 +778,27 @@ async fn a_cut_that_clips_a_word_gets_its_time_back() {
 // ── Waiting on smoothing ──
 
 #[tokio::test]
+async fn project_reads_and_review_only_report_active_background_work() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Background").await;
+    let download =
+        edit_server::coming::begin(&client.app, edit_server::coming::Kind::Link, &id, "source");
+    download.say("downloading a source, 35%");
+    for name in ["get_project", "get_edit_context", "review_edit"] {
+        let report = json_after(&ok(&client, &id, name, json!({})).await);
+        let line = report["background"].as_str().unwrap();
+        assert!(line.contains("35%") && line.contains("60 s"), "{line}");
+        if name == "review_edit" {
+            assert_eq!(report["subtitle_coverage"]["checked_words"], 0);
+        }
+    }
+    drop(download);
+    let report = json_after(&ok(&client, &id, "get_project", json!({})).await);
+    assert!(report.get("background").is_none());
+}
+
+#[tokio::test]
 async fn wait_knows_smoothing() {
     let home = Home::new();
     let client = Client::open(&home);

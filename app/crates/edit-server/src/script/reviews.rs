@@ -610,8 +610,13 @@ pub(super) fn start(app: &Arc<App>) {
             if app.relay.cloud_enabled()
                 && (notified || crate::team_feed::due(&app, 45_000, last, now_ms()))
             {
+                let Some(round) = app.relay.outages.relay_poll() else {
+                    continue;
+                };
                 if let Err(error) = poll(&app, &super::data_of(&app)).await {
-                    diag::warn("script", &format!("review notes: {error}"));
+                    if !round.quiet(&error) {
+                        diag::warn("script", &format!("review notes: {error}"));
+                    }
                 }
             }
         }

@@ -48,6 +48,7 @@ pub struct Platform {
     stop: tokio::sync::watch::Sender<bool>,
     closing: tokio::sync::watch::Sender<bool>,
     loops: Mutex<Vec<JoinHandle<()>>>,
+    pub(crate) replacing: std::sync::atomic::AtomicBool,
 }
 
 impl Platform {
@@ -68,6 +69,7 @@ impl Platform {
             stop: tokio::sync::watch::channel(false).0,
             closing: tokio::sync::watch::channel(false).0,
             loops: Mutex::new(Vec::new()),
+            replacing: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -115,6 +117,7 @@ impl Platform {
             move || Some(used_at.load(Ordering::Relaxed)).filter(|at| *at > 0),
             move |sample| record.on_sample(sample, now_ms()),
         )));
+        loops.push(tokio::spawn(watch_wake(Arc::downgrade(app))));
         loops.push(tokio::spawn(keep_awake(Arc::downgrade(app))));
         loops.push(tokio::spawn(clean_cache(Arc::downgrade(app))));
     }
@@ -128,12 +131,90 @@ impl Platform {
     }
 }
 
+/// Waiting work protects its own source footage for a day. A stale job
+/// must not pin an otherwise unused project forever.
+fn holds_footage(job: &crate::jobs::Job, now: u64) -> bool {
+    job.live()
+        && (job.state != crate::jobs::State::Waiting
+            || now.saturating_sub(job.updated_ms) < 86_400_000)
+}
+
+pub(crate) fn wire_recovery(app: &Arc<App>) {
+    let cache = app.store.cache_dir();
+    let reserve = if crate::memory::total_memory() <= 8 << 30 {
+        3_000_000_000
+    } else {
+        2_000_000_000
+    };
+    app.jobs.use_room_check(move |bytes| {
+        let free = crate::cache_cleanup::free_bytes(&cache);
+        bytes == 0 || free == 0 || free.saturating_sub(reserve) >= bytes
+    });
+    app.jobs.note_awake(now_ms());
+}
+
+/// Wall time includes suspend on platforms whose monotonic clock pauses.
+/// The runner checks the same heartbeat before claiming an overdue job.
+async fn watch_wake(app: Weak<App>) {
+    use std::time::Duration;
+    let mut last = now_ms();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(app) = app.upgrade() else { return };
+        let now = now_ms();
+        let gap = now.saturating_sub(last);
+        if gap > crate::jobs::WAKE_GAP_MS {
+            let _ = tokio::time::timeout(Duration::from_secs(120), async {
+                while app.accounts.has_session()
+                    && app.accounts.token_left_ms() < crate::accounts::WAKE_RENEW_UNDER_MS
+                {
+                    // Timing out the wake barrier must not cancel a renewal
+                    // after it consumed a refresh token.
+                    let accounts = Arc::clone(&app.accounts);
+                    let _ = tokio::spawn(async move { accounts.renew().await }).await;
+                    if app.accounts.access_token().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            })
+            .await;
+            app.jobs.note_awake(now_ms());
+            let jobs = app.jobs.shared();
+            let _ = tokio::task::spawn_blocking(move || {
+                jobs.wake_passing(&format!(
+                    "the machine woke after {}",
+                    crate::diag::human(gap as f64)
+                ));
+            })
+            .await;
+            let jobs = app.jobs.shared();
+            tokio::spawn(async move {
+                jobs.wake(None).await;
+            });
+        }
+        last = now_ms();
+        app.jobs.note_awake(last);
+    }
+}
+
 /// What a cache pass needs of the server (blocking: the projects are listed).
 pub fn cache_context(app: &App) -> Context {
+    let mut busy: std::collections::HashSet<String> = app.exports.running().into_iter().collect();
+    busy.extend(app.agent.running_projects());
+    busy.extend(app.effects.renders.busy_projects());
+    let now = now_ms();
+    busy.extend(
+        app.jobs
+            .list()
+            .into_iter()
+            .filter(|job| holds_footage(job, now))
+            .map(|job| job.project),
+    );
     Context {
         home: app.store.home().to_path_buf(),
         cache: app.store.cache_dir(),
-        busy: app.exports.running().into_iter().collect(),
+        busy,
         names: app
             .store
             .list()
@@ -168,11 +249,7 @@ async fn keep_awake(app: Weak<App>) {
             return;
         };
         let looked = tokio::task::spawn_blocking(move || {
-            let working = strong
-                .exports
-                .running()
-                .first()
-                .map(|id| format!("export:{id}"));
+            let working = crate::remote_actions::busy_with(&strong).into_iter().next();
             let reachable = host_on(strong.store.home());
             strong.platform.awake.look(working.as_deref(), reachable);
         })
@@ -217,7 +294,14 @@ async fn cache_pass(app: &Weak<App>, clean: bool) {
     })
     .await;
     match done {
-        Ok(Ok(line)) => crate::diag::info("cache", &line),
+        Ok(Ok(line)) => {
+            crate::diag::info("cache", &line);
+            if clean {
+                if let Some(app) = app.upgrade() {
+                    crate::exports::retention::run(app, false).await;
+                }
+            }
+        }
         Ok(Err(open)) => {
             tokio::spawn(async move { access.reach_roots(&open).await });
         }
@@ -299,4 +383,22 @@ pub fn host_on(home: &Path) -> bool {
         )
         .is_ok()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jobs_protect_working_footage_and_only_recent_waits() {
+        let mut job: crate::jobs::Job = serde_json::from_value(serde_json::json!({
+            "key":"clean:p", "state":"running", "kind":"clean","project":"p", "updated_ms":1, "started_ms":1
+        })).unwrap();
+        assert!(holds_footage(&job, 86_400_001));
+        job.state = crate::jobs::State::Waiting;
+        assert!(holds_footage(&job, 86_400_000));
+        assert!(!holds_footage(&job, 86_400_001));
+        job.state = crate::jobs::State::Done;
+        assert!(!holds_footage(&job, 2));
+    }
 }

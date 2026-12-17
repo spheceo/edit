@@ -30,6 +30,11 @@ const FOLLOW_MOST: Duration = Duration::from_secs(15 * 60);
 /// The files waiting to be heard again, and the refinements running, by file.
 #[derive(Default)]
 pub struct Hearing {
+    // Tokio can call into the synchronous status check on multiple workers.
+    // Hold only through the transition to Working, never while transcribing.
+    // Values are the names requested by a whole-file caller that arrived
+    // while the first pass was still in flight.
+    starting: Mutex<HashMap<String, Vec<String>>>,
     timing: Mutex<Option<Timing>>,
     /// How often a tool waiting for a file's words looks again (tests make it short).
     poll: Mutex<Option<Duration>>,
@@ -134,6 +139,75 @@ fn cleaned_from(app: &App, source: &str) -> Option<String> {
     None
 }
 
+/// New unscripted footage can be heard in advance. A script, link or
+/// narration import has its own hearing. Wait for research before paying
+/// for a first pass so Scribe has the case names on its first request.
+pub(crate) fn after_import(app: &Arc<App>, id: &str, added: &[String], origin: &str) {
+    if matches!(origin, "voice" | "script" | "link") {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(live) = app.store.cached(id) else {
+        return;
+    };
+    if live.project.script.is_some() {
+        return;
+    }
+    let names = crate::names::known(app, id);
+    let sources: std::collections::BTreeSet<_> = added
+        .iter()
+        .filter_map(|id| live.project.media(id))
+        .filter(|media| {
+            media.kind == edit_core::MediaKind::Video
+                && media.has_audio
+                && !media.is_sound_effect()
+                && (!names.is_empty() || live.project.local_media || media.duration > 300.)
+        })
+        .map(|media| media.path.clone())
+        .collect();
+    if sources.is_empty() {
+        return;
+    }
+    let (app, id) = (Arc::clone(app), id.to_owned());
+    runtime.spawn(async move {
+        for source in &sources {
+            if names.is_empty() {
+                if let Err(error) = first::free_only(&app, source).await {
+                    diag::warn("media", &format!("Could not keep the first words: {error}"));
+                }
+            } else {
+                transcribe(&app, source, true, &names, false, false);
+            }
+        }
+        let started = std::time::Instant::now();
+        while sources
+            .iter()
+            .any(|s| app.media.status(s).transcript == Stage::Working)
+        {
+            if started.elapsed() >= Duration::from_secs(3600) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        if !sources
+            .iter()
+            .all(|s| app.media.status(s).transcript == Stage::Ready)
+        {
+            return;
+        }
+        let options = crate::watch::Options {
+            force: false,
+            segments: None,
+            background: true,
+        };
+        if let Err(error) = crate::watch::watch_footage(&app, &id, options).await {
+            diag::warn("watch", &format!("Background watch of {id}: {error}"));
+        }
+    });
+}
+
 /// Transcribes `source` through the relay unless already done or running, listening for `keyterms` (the case's
 /// names). `again` hears a finished one again (with names it wasn't given): the old transcript stays until the new one
 /// is in. `whole`: Scribe hears all of it now. Answers the status at once; the hearing goes on in the background.
@@ -145,29 +219,71 @@ pub fn transcribe(
     again: bool,
     whole: bool,
 ) -> Status {
+    let mut requests = app.hearing.starting.lock();
+    let current = app.media.status(source);
+    if current.transcript == Stage::Working {
+        if has_audio && whole {
+            requests.insert(source.to_owned(), keyterms.to_vec());
+        }
+        return current;
+    }
+    requests.remove(source);
+    start(app, source, has_audio, keyterms, again, whole)
+}
+
+/// A waiter polls the status only. Do not publish Ready between an
+/// in-flight rough pass and a request for exact words over the whole file.
+fn complete(app: &Arc<App>, source: &str, target: &Path) {
+    let mut requests = app.hearing.starting.lock();
+    if let Some(names) = requests.remove(source) {
+        if !usable(target, true) {
+            start(app, source, true, &names, false, true);
+            return;
+        }
+    }
+    app.media.set(source, |s| s.transcript = Stage::Ready);
+    drop(requests);
+    crate::speakers::ensure(app, source);
+}
+
+fn usable(target: &Path, whole: bool) -> bool {
+    if whole {
+        // A rough or partially refined transcript cannot satisfy an explicit
+        // request for exact words across the entire recording.
+        Transcript::read(target).is_some_and(|t| t.heard.is_none())
+    } else {
+        is_file(target)
+    }
+}
+
+// Called only while holding the start lock, including by retranscribe.
+fn start(
+    app: &Arc<App>,
+    source: &str,
+    has_audio: bool,
+    keyterms: &[String],
+    again: bool,
+    whole: bool,
+) -> Status {
     let target = app.media.paths(source).transcript;
     let current = app.media.status(source);
-    if !again
-        && current.transcript != Stage::Working
-        && is_file(&target)
-        && current.transcript != Stage::Ready
-    {
+    if !has_audio {
+        return current;
+    }
+    if !again && usable(&target, whole) {
+        if current.transcript == Stage::Ready {
+            return current;
+        }
         app.media.set(source, |status| {
             status.transcript = Stage::Ready;
             status.transcript_error = None;
             status.transcript_retry_at = None;
         });
-    }
-    let current = app.media.status(source);
-    if !has_audio
-        || current.transcript == Stage::Working
-        || (current.transcript == Stage::Ready && !again)
-    {
-        return current;
+        return app.media.status(source);
     }
     if !again {
         if let Some(original) = cleaned_from(app, source) {
-            follow_words(app, source, &original, keyterms);
+            follow_words(app, source, &original, keyterms, whole);
             return app.media.status(source);
         }
     }
@@ -203,10 +319,7 @@ pub fn transcribe(
         );
         match heard {
             Ok(()) => {
-                app.media
-                    .set(&source, |status| status.transcript = Stage::Ready);
-                // Its voices named in the background (speakers.rs), as each transcript comes in.
-                crate::speakers::ensure(&app, &source);
+                complete(&app, &source, &target);
             }
             Err(error) if again && is_file(&target) => {
                 diag::warn(
@@ -215,10 +328,13 @@ pub fn transcribe(
                         "{source}: hearing it again with the case's names: {error}; the transcript it had stands"
                     ),
                 );
-                app.media
-                    .set(&source, |status| status.transcript = Stage::Ready);
+                complete(&app, &source, &target);
             }
             Err(error) => {
+                let mut requests = app.hearing.starting.lock();
+                let upgrade = requests.remove(&source);
+                let whole = whole || upgrade.is_some();
+                let keyterms = upgrade.unwrap_or(keyterms);
                 let words = error.message().to_owned();
                 let kind = failure::kind_of(&failure::Failure::new(words.clone()));
                 if kind == failure::Kind::Quota || matches!(error, AskError::Allowance(_)) {
@@ -254,9 +370,11 @@ pub fn transcribe(
 
 /// Transcribes `source` again, its transcript dropped first: for one the transcriber garbled.
 pub fn retranscribe(app: &Arc<App>, source: &str, has_audio: bool, whole: bool) -> Status {
-    if app.media.status(source).transcript == Stage::Working {
+    let mut requests = app.hearing.starting.lock();
+    if !has_audio || app.media.status(source).transcript == Stage::Working {
         return app.media.status(source);
     }
+    requests.remove(source);
     let _ = std::fs::remove_file(app.media.paths(source).transcript);
     app.hearing.stop_waiting(source);
     app.media.set(source, |status| {
@@ -264,7 +382,7 @@ pub fn retranscribe(app: &Arc<App>, source: &str, has_audio: bool, whole: bool) 
         status.transcript_error = None;
         status.transcript_retry_at = None;
     });
-    transcribe(app, source, has_audio, &[], false, whole)
+    start(app, source, has_audio, &[], false, whole)
 }
 
 /// Hears `source` again at `at`, by itself, if it's still waiting then (the wait ends at `at`, or when it's asked
@@ -299,7 +417,7 @@ fn wait_then_hear(
 }
 
 /// A music-removed sound's words: its source's, once the source has them.
-fn follow_words(app: &Arc<App>, source: &str, original: &str, keyterms: &[String]) {
+fn follow_words(app: &Arc<App>, source: &str, original: &str, keyterms: &[String], whole: bool) {
     app.hearing.stop_waiting(source);
     app.media.set(source, |status| {
         status.transcript = Stage::Working;
@@ -313,10 +431,10 @@ fn follow_words(app: &Arc<App>, source: &str, original: &str, keyterms: &[String
         keyterms.to_vec(),
     );
     tokio::spawn(async move {
-        transcribe(&app, &original, true, &keyterms, false, false);
+        transcribe(&app, &original, true, &keyterms, false, whole);
         let started = std::time::Instant::now();
         let from = app.media.paths(&original).transcript;
-        while !is_file(&from) {
+        while !usable(&from, whole) {
             let known = app.media.status(&original);
             if known.transcript == Stage::Waiting {
                 let at = known
@@ -327,8 +445,12 @@ fn follow_words(app: &Arc<App>, source: &str, original: &str, keyterms: &[String
                     status.transcript_retry_at = Some(at);
                     status.transcript_error = known.transcript_error.clone();
                 });
-                wait_then_hear(&app, &source, at, true, keyterms, false, false);
+                wait_then_hear(&app, &source, at, true, keyterms, false, whole);
                 return;
+            }
+            if whole && known.transcript == Stage::Ready {
+                // The free pass was still in flight when the request arrived.
+                transcribe(&app, &original, true, &keyterms, false, true);
             }
             if known.transcript == Stage::Failed || started.elapsed() > FOLLOW_MOST {
                 let said = known
@@ -346,10 +468,8 @@ fn follow_words(app: &Arc<App>, source: &str, original: &str, keyterms: &[String
         if let Some(folder) = target.parent() {
             let _ = std::fs::create_dir_all(folder);
         }
-        match std::fs::copy(&from, &target) {
-            Ok(_) => app
-                .media
-                .set(&source, |status| status.transcript = Stage::Ready),
+        match std::fs::read(&from).and_then(|bytes| crate::files::write_atomic(&target, &bytes)) {
+            Ok(_) => complete(&app, &source, &target),
             Err(error) => app.media.set(&source, |status| {
                 status.transcript = Stage::Failed;
                 status.transcript_error = Some(error.to_string());
@@ -391,6 +511,26 @@ pub fn transcript_of(app: &App, source: &str) -> Option<Transcript> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_hearing_requires_complete_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("transcript.json");
+        assert!(!usable(&file, false));
+        for model in ["apple-speech", "youtube-captions"] {
+            std::fs::write(
+                &file,
+                serde_json::json!({"model": model, "words":[]}).to_string(),
+            )
+            .unwrap();
+            assert!(usable(&file, false));
+            assert!(!usable(&file, true));
+        }
+        std::fs::write(&file, r#"{"model":"scribe","words":[],"heard":[[0,17]]}"#).unwrap();
+        assert!(!usable(&file, true));
+        std::fs::write(&file, r#"{"model":"scribe","words":[]}"#).unwrap();
+        assert!(usable(&file, true));
+    }
 
     #[test]
     fn waits_are_said_plainly() {

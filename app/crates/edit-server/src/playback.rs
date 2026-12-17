@@ -23,6 +23,7 @@
 //! Cloud edits first check R2 for the exact picture. Stream a hit through the shared block cache and fill its
 //! local copy after the preview rests. A miss waits for playback to stop before taking an export slot.
 
+pub(crate) mod cut;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -106,6 +107,7 @@ struct State {
 
 /// Smooth playback's renders.
 pub struct Playback {
+    cuts: Mutex<HashMap<String, cut::Prepared>>,
     state: Mutex<State>,
     runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// How long an agent's turn has been over before its edit is made smooth (tests shorten it).
@@ -116,6 +118,7 @@ impl Default for Playback {
     fn default() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            cuts: Mutex::default(),
             runtime: Default::default(),
             after_turn_ms: AtomicU64::new(45_000),
         }
@@ -279,7 +282,7 @@ fn record(app: &App, state: &mut State, id: &str) -> Option<Made> {
 fn present(app: &App, id: &str, done: Option<&Made>) -> bool {
     done.is_some_and(|done| match &done.key {
         Some(key) => {
-            crate::cloud_media::cloud_project(app, id)
+            (cut::script_id(id).is_none() && crate::cloud_media::cloud_project(app, id))
                 || is_file(&crate::cloud_media::local_path(&app.store.cache_dir(), key))
         }
         None => is_file(&file(app, id)),
@@ -325,9 +328,21 @@ fn watching_other(state: &State, current: &str, viewer: Option<Viewer>, now: u64
 }
 
 fn status_in(app: &App, state: &mut State, id: &str) -> Status {
-    let live = app.store.get(id);
+    let live = cut::live(app, id);
     let done = record(app, state, id);
     let mut ready = done.filter(|done| present(app, id, Some(done)));
+    // Replacing a script's proxy can invalidate a render without moving
+    // the script's revision. Do not announce that stale file as ready.
+    if cut::script_id(id).is_some()
+        && ready
+            .as_ref()
+            .zip(live.as_ref())
+            .is_some_and(|(made, live)| {
+                made.rev == live.rev && made.hash != picture_hash(&live.project)
+            })
+    {
+        ready = None;
+    }
     // A save that changed nothing seen keeps the render.
     if let (Some(live), Some(made)) = (&live, ready.as_mut()) {
         if made.rev != live.rev && same_picture(made, &live.project, &picture_hash(&live.project)) {
@@ -437,9 +452,10 @@ fn publish(app: &App, id: &str) {
         .lock()
         .said_at
         .insert(id.to_owned(), now_ms());
+    let (kind, id) = cut::script_id(id).map_or(("playback", id), |id| ("script-playback", id));
     app.store
         .events
-        .emit_value(&json!({ "type": "playback", "id": id, "status": status }));
+        .emit_value(&json!({ "type": kind, "id": id, "status": status }));
 }
 
 /// Progress at most twice a second.
@@ -465,7 +481,7 @@ pub fn request(
     frame: Option<f64>,
     viewer: Option<Viewer>,
 ) -> Option<Status> {
-    let live = app.store.get(id)?;
+    let live = cut::live(app, id)?;
     let hash = picture_hash(&live.project);
     let start_next;
     {
@@ -554,7 +570,11 @@ pub fn request(
 
 /// Asked in the background (an agent's turn over): queued behind what's asked, never stopping a render.
 pub fn request_quietly(app: &Arc<App>, id: &str) {
-    let Some(live) = app.store.get(id) else {
+    // Only the automatic post-turn request is suppressed. A browser or phone can still request a render.
+    if app.media.is_native(id) {
+        return;
+    }
+    let Some(live) = cut::live(app, id) else {
         return;
     };
     let seconds = live.project.duration() as f64 / live.project.fps().max(1.0);
@@ -607,7 +627,7 @@ fn next(app: &Arc<App>) {
                 return;
             };
             state.askers.remove(&id);
-            match app.store.get(&id) {
+            match cut::live(app, &id) {
                 Some(live) => break (id, rev.max(live.rev), (*live.project).clone()),
                 None => continue,
             }
@@ -621,7 +641,8 @@ fn next(app: &Arc<App>) {
             cancel: Arc::new(AtomicBool::new(false)),
             started: now_ms(),
             heard: None,
-            waiting: crate::cloud_media::cloud_project(app, &id).then_some("preview"),
+            waiting: (cut::script_id(&id).is_none() && crate::cloud_media::cloud_project(app, &id))
+                .then_some("preview"),
             preparing: false,
             hls_start: None,
             hls_looked: 0,
@@ -664,88 +685,86 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
     };
     let hash = picture_hash(&project);
     let mut found = None;
-    let outcome = (|| -> Result<bool, String> {
-        std::fs::create_dir_all(app.store.cache_dir().join("playback"))
-            .map_err(|error| error.to_string())?;
-        if let Some(runtime) = app
-            .playback
-            .runtime
-            .get()
-            .filter(|_| crate::cloud_media::cloud_project(app, id))
-        {
-            let nightly = nightly_hash(&project).filter(|other| *other != hash);
-            found = runtime.block_on(async {
-                let lookup = |candidate: String| async move {
-                    let key = cloud_key(id, &candidate);
-                    let head = app.cloud.head(&key).await.ok()??;
-                    (head.size > 0).then_some((candidate, key))
-                };
-                let check = async {
-                    let old = async { lookup(nightly?).await };
-                    let (current, previous) = tokio::join!(lookup(hash.clone()), old);
-                    current.or(previous)
-                };
-                tokio::time::timeout(Duration::from_secs(5), check)
-                    .await
-                    .ok()
-                    .flatten()
-            });
-        }
-        let place = if found.is_none() {
-            if app.blocks.viewer_busy() || app.blocks.playing() {
-                update(app, &cancel, |running| running.waiting = Some("preview"));
-                publish(app, id);
-                while app.blocks.viewer_busy() || app.blocks.playing() {
-                    if cancel.load(Ordering::Acquire) {
-                        return Ok(false);
+    let outcome =
+        (|| -> Result<bool, String> {
+            std::fs::create_dir_all(app.store.cache_dir().join("playback"))
+                .map_err(|error| error.to_string())?;
+            if let Some(runtime) = app.playback.runtime.get().filter(|_| {
+                cut::script_id(id).is_none() && crate::cloud_media::cloud_project(app, id)
+            }) {
+                let nightly = nightly_hash(&project).filter(|other| *other != hash);
+                found = runtime.block_on(async {
+                    let lookup = |candidate: String| async move {
+                        let key = cloud_key(id, &candidate);
+                        let head = app.cloud.head(&key).await.ok()??;
+                        (head.size > 0).then_some((candidate, key))
+                    };
+                    let check = async {
+                        let old = async { lookup(nightly?).await };
+                        let (current, previous) = tokio::join!(lookup(hash.clone()), old);
+                        current.or(previous)
+                    };
+                    tokio::time::timeout(Duration::from_secs(5), check)
+                        .await
+                        .ok()
+                        .flatten()
+                });
+            }
+            let place = if found.is_none() {
+                if app.blocks.viewer_busy() || app.blocks.playing() {
+                    update(app, &cancel, |running| running.waiting = Some("preview"));
+                    publish(app, id);
+                    while app.blocks.viewer_busy() || app.blocks.playing() {
+                        if cancel.load(Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                }
+                set_waiting(app, &cancel, false);
+                let Some(place) = turn(app, id, rev, &cancel) else {
+                    return Ok(false);
+                };
+                Some(place)
+            } else {
+                None
+            };
+            if cancel.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            // The render this one replaces stays playable for a viewer still on it.
+            let before = record(app, &mut app.playback.state.lock(), id);
+            let kept = if is_file(&previous_file(app, id)) {
+                previous_record(app, id).map(|made| made.rev)
+            } else {
+                None
+            };
+            if let Some(before) = before {
+                let watched = app.playback.state.lock().watched.get(id).cloned();
+                if before.key.is_none()
+                    && before.rev != rev
+                    && replaces_kept(before.rev, kept, watched.as_ref(), now_ms())
+                    && playback_stream::keep_previous(
+                        &app.store.cache_dir(),
+                        id,
+                        &file(app, id),
+                        &previous_file(app, id),
+                    )
+                {
+                    let _ = write_atomic(
+                        &record_file(&previous_file(app, id)),
+                        &serde_json::to_vec(&before).unwrap_or_default(),
+                    );
                 }
             }
-            set_waiting(app, &cancel, false);
-            let Some(place) = turn(app, id, rev, &cancel) else {
-                return Ok(false);
-            };
-            Some(place)
-        } else {
-            None
-        };
-        if cancel.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        // The render this one replaces stays playable for a viewer still on it.
-        let before = record(app, &mut app.playback.state.lock(), id);
-        let kept = if is_file(&previous_file(app, id)) {
-            previous_record(app, id).map(|made| made.rev)
-        } else {
-            None
-        };
-        if let Some(before) = before {
-            let watched = app.playback.state.lock().watched.get(id).cloned();
-            if before.key.is_none()
-                && before.rev != rev
-                && replaces_kept(before.rev, kept, watched.as_ref(), now_ms())
-                && playback_stream::keep_previous(
-                    &app.store.cache_dir(),
-                    id,
-                    &file(app, id),
-                    &previous_file(app, id),
-                )
-            {
-                let _ = write_atomic(
-                    &record_file(&previous_file(app, id)),
-                    &serde_json::to_vec(&before).unwrap_or_default(),
-                );
+            if found.is_some() {
+                return Ok(!cancel.load(Ordering::Acquire));
             }
-        }
-        if found.is_some() {
-            return Ok(!cancel.load(Ordering::Acquire));
-        }
-        let rendered = render(app, &project, &cancel);
-        drop(place);
-        rendered?;
-        Ok(!cancel.load(Ordering::Acquire))
-    })();
+            let rendered = render(app, &project, &cancel);
+            drop(place);
+            rendered?;
+            Ok(!cancel.load(Ordering::Acquire))
+        })();
     match outcome {
         Ok(true) => {
             let heard = app
@@ -1100,7 +1119,7 @@ fn find_playable(app: &App, id: &str, cancel: &Arc<AtomicBool>, from: i64) {
     let found = Found {
         output: file(app, id),
         heard,
-        fps: app.store.get(id).map_or(30.0, |live| live.project.fps()),
+        fps: cut::live(app, id).map_or(30.0, |live| live.project.fps()),
         since: Some(since),
         previous: false,
     };
@@ -1175,7 +1194,7 @@ pub fn lookup(app: &App, id: &str, rev: u64, viewer: Option<Viewer>) -> Option<F
 }
 
 fn served(app: &App, id: &str, rev: u64) -> Option<Found> {
-    let live = app.store.get(id);
+    let live = cut::live(app, id);
     let fps = live.as_ref().map_or(30.0, |live| live.project.fps());
     let mut state = app.playback.state.lock();
     if let Some(running) = state
@@ -1273,6 +1292,7 @@ pub fn stop(app: &App) {
 /// again), and the agent's turns (a short edit made smooth by itself once one is over).
 pub fn attach(app: &Arc<App>) {
     let _ = app.playback.runtime.set(tokio::runtime::Handle::current());
+    cut::attach(app);
     let mut events = app.store.events.subscribe();
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {

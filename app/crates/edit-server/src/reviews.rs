@@ -1644,6 +1644,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let full_key = full_key_of(&assets, &chosen.path);
     let seconds = chosen.frames as f64 / fps;
     let exported = PathBuf::from(&chosen.path);
+    crate::drives::require(&exported).await?;
     let made = copy.exists() && poster.exists();
     if !(args.get("checked") == Some(&Value::Bool(true)) && made) {
         app.reviews.say(project, "making the review copy");
@@ -2026,7 +2027,10 @@ async fn already_up(app: &App, key: &str, file: &Path) -> bool {
     let Ok(Some(head)) = app.cloud.head(key).await else {
         return false;
     };
-    std::fs::metadata(file).is_ok_and(|meta| meta.len() == head.size)
+    crate::drives::settled(file).await
+        && tokio::fs::metadata(file)
+            .await
+            .is_ok_and(|meta| meta.len() == head.size)
 }
 
 /// The version this share (`id`) already published, when the restart came between the cloud taking it and this
@@ -2055,25 +2059,54 @@ async fn published_before(app: &App, project: &str, id: &str) -> Option<(String,
 
 // ── The review copy and its check ──
 
-/// An export only the cloud still has, brought back to its path: kept only when it's the size its record says.
-async fn fetch_back(app: &App, project: &str, record: &ExportRecord) -> Result<(), String> {
-    let path = PathBuf::from(&record.path);
-    let Some(key) = record.cloud_key.clone() else {
-        return Err("export the whole edit first: a review shares an export".to_owned());
-    };
-    until_cancelled(app, project, app.cloud.download(&key, &path, None))
-        .await?
-        .map_err(|error| error.to_string())?;
-    let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-    match record.bytes {
-        Some(bytes) if bytes != size => {
-            let _ = std::fs::remove_file(&path);
-            Err(format!(
-                "the archived export came back {size} bytes, not {bytes}"
-            ))
-        }
-        _ => Ok(()),
+/// Restore into an isolated staging folder. The download verifies its own
+/// object size, but the export record must agree too. A render finishing
+/// at this address during the download must not be overwritten or removed.
+async fn restore_export(app: &App, record: &ExportRecord, path: &Path) -> Result<u64, String> {
+    crate::drives::require(path).await?;
+    let key = record
+        .cloud_key
+        .as_deref()
+        .ok_or("export the whole edit first: a review shares an export")?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or("the export has no destination folder")?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|e| e.to_string())?;
+    let dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let temp = tempfile::NamedTempFile::new_in(dir.path())
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    app.cloud
+        .download(key, &temp, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let size = tokio::fs::metadata(&temp)
+        .await
+        .map_err(|e| e.to_string())?
+        .len();
+    if size == 0 {
+        return Err("the archived export was empty".to_owned());
     }
+    if let Some(bytes) = record.bytes.filter(|bytes| *bytes != size) {
+        return Err(format!(
+            "the archived export came back {size} bytes, not {bytes}"
+        ));
+    }
+    temp.persist_noclobber(path)
+        .map_err(|e| format!("could not restore {}: {e}", path.display()))?;
+    Ok(size)
+}
+async fn fetch_back(app: &App, project: &str, record: &ExportRecord) -> Result<(), String> {
+    until_cancelled(
+        app,
+        project,
+        restore_export(app, record, Path::new(&record.path)),
+    )
+    .await??;
+    Ok(())
 }
 
 /// The review copy of `exported` at `copy`, made unless one is kept, and never shared unless it plays as the export
@@ -2171,6 +2204,7 @@ async fn language_up(
         return Ok((path, entry));
     }
     let exported = PathBuf::from(&path);
+    crate::drives::require(&exported).await?;
     if !exported.exists() {
         let listed = app.exports.list(app.store.home(), project);
         let record = listed.into_iter().find(|(record, _)| record.path == path);
@@ -2765,36 +2799,82 @@ pub async fn full_behind(
         }
     };
     let file = PathBuf::from(path);
-    let total = std::fs::metadata(&file).map_or(0, |meta| meta.len());
+    let archived = app
+        .exports
+        .list(app.store.home(), project)
+        .into_iter()
+        .map(|(record, _)| record)
+        .find(|record| record.path == *path);
+    // A cloud copy can serve the review while the original drive is away.
+    let local = if crate::drives::settled(&file).await {
+        tokio::fs::metadata(&file).await.ok().map(|meta| meta.len())
+    } else {
+        None
+    };
+    let total = local
+        .or_else(|| archived.as_ref().and_then(|record| record.bytes))
+        .unwrap_or(0);
     let _ = tell(json!({ "fullUpload": { "folder": key.rsplit_once('/').map(|(folder, _)| folder), "sent": 0, "total": total, "at": now_ms(), "since": now_ms(), "from": 0 } })).await;
     let (tries, wait_ms) = {
         let timing = app.reviews.timing.read();
         (timing.full_tries.max(1), timing.full_wait_ms)
     };
     for attempt in 1..=tries {
+        app.waits.clear_upload(&job);
         let sent: Result<(), String> = async {
-            if !file.exists() {
-                // Not on this computer any more: its cloud copy, when it has one, is copied in the cloud instead.
-                let archived = app
-                    .exports
-                    .list(app.store.home(), project)
-                    .into_iter()
-                    .find(|(record, _)| record.path == *path)
-                    .and_then(|(record, _)| record.cloud_key);
-                let Some(archived) = archived else {
-                    return Err("nowhere".to_owned());
-                };
-                app.cloud
-                    .copy(&archived, key)
+            if total > 0
+                && app
+                    .cloud
+                    .head(key)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .ok()
+                    .flatten()
+                    .is_some_and(|head| head.size == total)
+            {
                 return Ok(());
             }
-            let there = app.cloud.head(key).await.ok().flatten();
-            if there.is_none_or(|there| there.size != total || total == 0) {
+            let available = crate::drives::require(&file).await;
+            let here = available.is_ok()
+                && tokio::fs::try_exists(&file)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            // An archive already holds the export. A refused copy (Ok(None))
+            // does not make a download available. Fall back to the file here.
+            if let Some(record) = &archived {
+                if let Some(from) = record
+                    .cloud_key
+                    .as_deref()
+                    .filter(|from| *from != key && (record.bytes == Some(total) || !here))
+                {
+                    match app.cloud.copy(from, key).await {
+                        Ok(Some(size)) if size > 0 && (total == 0 || size == total) => {
+                            return Ok(())
+                        }
+                        Ok(None) if !here => {
+                            return Err("the cloud could not copy the archived export".to_owned())
+                        }
+                        Ok(Some(_)) if !here => {
+                            return Err(
+                                "the cloud copy did not match the archived export".to_owned()
+                            )
+                        }
+                        Err(error) if !here => return Err(error.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            if !here {
+                available?;
+                return Err("nowhere".to_owned());
+            }
+            if total == 0 {
+                return Err("the full-quality file is empty".to_owned());
+            }
+            {
                 let (weak, job) = (Arc::downgrade(app), job.clone());
-                let report: crate::cloud::Report = Arc::new(move |_, _| {
+                let report: crate::cloud::Report = Arc::new(move |done, total| {
                     if let Some(app) = weak.upgrade() {
+                        app.waits.note_upload(&job, done, total);
                         app.jobs.beat(&job);
                     }
                 });
@@ -2803,9 +2883,19 @@ pub async fn full_behind(
                     .await
                     .map_err(|error| error.to_string())?;
             }
+            if !app
+                .cloud
+                .head(key)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some_and(|head| head.size == total)
+            {
+                return Err("the cloud did not confirm the full-quality export's size".to_owned());
+            }
             Ok(())
         }
         .await;
+        app.waits.clear_upload(&job);
         match sent {
             Ok(()) => {
                 if let (Some(version), Err(error)) = (
@@ -2821,6 +2911,25 @@ pub async fn full_behind(
                         ),
                     );
                     return;
+                }
+                // A share's export already lives in the cloud as the
+                // Download object. Remember it without replacing a separate
+                // archive, or following a share onto a different project.
+                if project == source && key.starts_with(&format!("edit/reviews/{project}/")) {
+                    if let Some(record) = archived
+                        .as_ref()
+                        .filter(|r| r.cloud_key.is_none() && r.bytes == Some(total))
+                    {
+                        if let Err(error) =
+                            app.exports
+                                .repoint(app.store.home(), project, record, key.clone())
+                        {
+                            crate::diag::warn(
+                                "review",
+                                &format!("keeping the full-quality copy: {error}"),
+                            );
+                        }
+                    }
                 }
                 crate::diag::info(
                     "review",
@@ -3345,6 +3454,10 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
 /// The safety net under `poll`: every shared review read whole and compared with the notes Edit has. An open note
 /// from a reviewer Edit never heard is taken in now and said loudly. The projects it found notes for.
 pub async fn reconcile(app: &Arc<App>) -> Vec<String> {
+    reconcile_round(app, None).await
+}
+
+async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_>>) -> Vec<String> {
     let projects: HashSet<String> = app
         .store
         .visible()
@@ -3373,6 +3486,9 @@ pub async fn reconcile(app: &Arc<App>) -> Vec<String> {
         {
             Ok(review) => review,
             Err(error) => {
+                if round.is_some_and(|probe| probe.quiet(&error.message())) {
+                    break;
+                }
                 crate::diag::warn(
                     "review",
                     &format!("checking {project}'s review: {}", error.message()),
@@ -3474,14 +3590,22 @@ pub fn start(app: &Arc<App>) {
             if !woken && !crate::team_feed::due(&app, POLL_MS, last, now_ms()) {
                 continue;
             }
+            let Some(round) = app.relay.outages.relay_poll() else {
+                continue;
+            };
             app.reviews.last_poll.store(now_ms(), Ordering::Release);
             if let Err(error) = poll(&app).await {
-                crate::diag::warn("review", &format!("following the reviews: {error}"));
+                if !round.quiet(&error) {
+                    crate::diag::warn("review", &format!("following the reviews: {error}"));
+                }
                 continue;
             }
             if now_ms().saturating_sub(last_reconcile) >= RECONCILE_MS {
                 last_reconcile = now_ms();
-                reconcile(&app).await;
+                reconcile_round(&app, Some(&round)).await;
+                if app.relay.outages.down(crate::outages::Destination::Relay) {
+                    last_reconcile = 0;
+                }
             }
         }
     });
@@ -3490,9 +3614,19 @@ pub fn start(app: &Arc<App>) {
         tokio::time::sleep(Duration::from_millis(6_000)).await;
         loop {
             let Some(app) = weak.upgrade() else { return };
-            if app.cloud.enabled() {
+            if let Some(round) = app
+                .cloud
+                .enabled()
+                .then(|| app.relay.outages.relay_poll())
+                .flatten()
+            {
                 if let Err(error) = check_in(&app).await {
-                    crate::diag::warn("review", &format!("checking in as this computer: {error}"));
+                    if !round.quiet(&error) {
+                        crate::diag::warn(
+                            "review",
+                            &format!("checking in as this computer: {error}"),
+                        );
+                    }
                 }
             }
             drop(app);
@@ -3531,6 +3665,115 @@ pub async fn approve(app: &Arc<App>, project: &str) -> Result<Value, String> {
     Ok(json!({ "version": version, "deleted": deleted }))
 }
 
+/// Older servers kept a local export's sole cloud copy as a review download.
+/// Its record must point at an independent, verified archive before the
+/// remote mutation is allowed to schedule deletion of that download.
+async fn rescue_exports(
+    app: &Arc<App>,
+    project: &str,
+    prefix: &str,
+    shared: &Value,
+) -> Result<(), String> {
+    let listed = app.exports.list(app.store.home(), project);
+    for (record, _) in &listed {
+        let Some(from) = record
+            .cloud_key
+            .as_deref()
+            .filter(|key| key.starts_with(prefix))
+        else {
+            continue;
+        };
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|error| error.to_string())?;
+        let name = file_name(&record.path).unwrap_or_else(|| "export.mp4".to_owned());
+        let key = format!(
+            "edit/exports/{project}/{:032x}/{name}",
+            u128::from_le_bytes(nonce)
+        );
+        let saved = app
+            .cloud
+            .copy(from, &key)
+            .await
+            .map_err(|e| e.to_string())?;
+        let size = match saved {
+            Some(bytes) => bytes,
+            None => {
+                let path = Path::new(&record.path);
+                crate::drives::require(path).await?;
+                let meta = tokio::fs::symlink_metadata(path)
+                    .await
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() > 0 && record.bytes == Some(m.len()));
+                let Some(meta) = meta else {
+                    return Err(format!("This link may be the only copy of {}. Its cloud backup could not be made, so the link was kept.",record.name));
+                };
+                app.cloud
+                    .upload_file(path, &key, None, Some(&app.cloud_media.stopping))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                meta.len()
+            }
+        };
+        if size == 0
+            || record.bytes.is_some_and(|bytes| bytes != size)
+            || !app
+                .cloud
+                .head(&key)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some_and(|head| head.size == size)
+        {
+            return Err(format!(
+                "The backup of {} was not verified, so the link was kept.",
+                record.name
+            ));
+        }
+        app.exports
+            .repoint(app.store.home(), project, record, key)?;
+    }
+    // A different computer's legacy records use the original basename.
+    // Never overwrite an existing archive at that address.
+    for version in versions_of(Some(shared)) {
+        let (Some(path), Some(timeline)) =
+            (text_of(&version, "path"), text_of(&version, "timeline"))
+        else {
+            continue;
+        };
+        if listed.iter().any(|(record, _)| record.path == path) {
+            continue;
+        }
+        let Some(name) = file_name(path) else {
+            continue;
+        };
+        let full = full_key_of(&format!("{prefix}{timeline}"), path);
+        let archive = format!("edit/exports/{project}/{name}");
+        if app
+            .cloud
+            .head(&archive)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            continue;
+        }
+        let Some(source) = app.cloud.head(&full).await.map_err(|e| e.to_string())? else {
+            continue;
+        };
+        if app
+            .cloud
+            .copy(&full, &archive)
+            .await
+            .map_err(|e| e.to_string())?
+            != Some(source.size)
+        {
+            return Err(format!(
+                "Could not preserve {name} for the computer that exported it. The link was kept."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Deletes the project's review link for good: the review, every version, note and reply, its files under
 /// `edit/reviews/<project>/`, and what this computer kept of it. The exports here stay.
 pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String> {
@@ -3539,15 +3782,22 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
             "this project is being shared now: delete the link once that's done".to_owned(),
         );
     }
-    if app.reviews.removing.lock().contains(project) {
-        return Err("this project's review link is already being deleted".to_owned());
-    }
     let Some(shared) = shared_of(&read(app), project).cloned() else {
         return Err("this project has no review link to delete".to_owned());
     };
-    app.reviews.removing.lock().insert(project.to_owned());
-    let done = async {
+    if !app.reviews.removing.lock().insert(project.to_owned()) {
+        return Err("this project's review link is already being deleted".to_owned());
+    }
+    struct Removing<'a>(&'a App, &'a str);
+    impl Drop for Removing<'_> {
+        fn drop(&mut self) {
+            self.0.reviews.removing.lock().remove(self.1);
+        }
+    }
+    let _guard = Removing(app, project);
+    async {
         let prefix = format!("edit/reviews/{project}/");
+        rescue_exports(app, project, &prefix, &shared).await?;
         let answer = app
             .cloud
             .mutation("reviews:remove", &json!({ "sourceId": project }))
@@ -3596,9 +3846,7 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
         );
         Ok(json!({ "removed": removed, "versions": count("versions"), "notes": count("notes"), "files": files }))
     }
-    .await;
-    app.reviews.removing.lock().remove(project);
-    done
+    .await
 }
 
 fn file_name(path: &str) -> Option<String> {
@@ -3620,6 +3868,7 @@ pub async fn pull_review_file(app: &Arc<App>, project: &str) -> Result<Value, St
     );
     let path = text_of(&newest, "path").unwrap_or_default();
     let exported = Path::new(path);
+    crate::drives::require(exported).await?;
     let folder = exported
         .parent()
         .filter(|folder| !path.is_empty() && folder.is_dir());
@@ -3654,7 +3903,11 @@ pub async fn fetch_export(app: &Arc<App>, project: &str) -> Result<Value, String
         .list(app.store.home(), project)
         .into_iter()
         .map(|(record, _)| record)
-        .filter(|record| record.cloud_key.is_some() && !Path::new(&record.path).exists())
+        .filter(|record| {
+            record.cloud_key.is_some()
+                && crate::drives::answering(&record.path)
+                && !Path::new(&record.path).exists()
+        })
         .max_by_key(|record| record.finished_ms);
     let Some(newest) = newest else {
         return Err("every export of this project is on this computer already, or none is kept in the cloud".to_owned());
@@ -3668,15 +3921,7 @@ pub async fn fetch_export(app: &Arc<App>, project: &str) -> Result<Value, String
             .join("exports")
             .join(file_name(&newest.path).unwrap_or_else(|| format!("{project}.mp4"))),
     };
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let key = newest.cloud_key.unwrap_or_default();
-    app.cloud
-        .download(&key, &dest, None)
-        .await
-        .map_err(|error| error.to_string())?;
-    let bytes = std::fs::metadata(&dest).map_or(0, |meta| meta.len());
+    let bytes = restore_export(app, &newest, &dest).await?;
     Ok(json!({ "path": dest.to_string_lossy(), "bytes": bytes }))
 }
 

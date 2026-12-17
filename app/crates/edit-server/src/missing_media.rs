@@ -8,7 +8,7 @@
 //!   POST /api/projects/{id}/missing/{media}/without  the same, `media` gone on without
 //!
 //! Footage streamed from the cloud whose files the cloud lost is fetched again from where it came from by refetch.rs
-//! (`heal`), not here. Not here yet: a script's files laid out without (the script's import, S6).
+//! (`heal`). Script placeholders are filled in place by project_script::refill.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -229,13 +229,33 @@ pub fn keep_trying(app: &App, id: &str) {
     wait_to_try(app, id, 0);
 }
 
+/// Start recovery even when nobody has the project open to poll the top bar.
+pub(crate) fn follow_unanswered(app: &App, id: &str) {
+    if app.store.get(id).is_some_and(|live| {
+        crate::project_state::unanswered_files(&live.project)
+            .iter()
+            .any(|(_, _, why)| !broken(why))
+    }) {
+        keep_trying(app, id);
+    }
+}
+
+fn broken(why: &str) -> bool {
+    failure::kind_of(&failure::Failure::new(why)) == Kind::Broken
+}
+
 /// Where `id`'s footage stands, as the top bar's cloud shows it (keys sorted, as stableStringify writes them); with
 /// `follow`, missing footage is tried again by itself. `None`: no such project.
 pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
     let live = app.store.get(id)?;
     let home = app.store.home();
     let (used, missing) = missing_of(home, &live.project, false);
-    if follow && (!missing.is_empty() || !missing_of(home, &live.project, true).1.is_empty()) {
+    let files = crate::project_state::unanswered_files(&live.project);
+    if follow
+        && (!missing.is_empty()
+            || files.iter().any(|(_, _, why)| !broken(why))
+            || !missing_of(home, &live.project, true).1.is_empty())
+    {
         keep_trying(app, id);
     }
     // A file gone from this machine with no cloud copy is the person's to put back.
@@ -243,7 +263,7 @@ pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
         .iter()
         .map(|media| media.id.as_str())
         .collect();
-    let rows: Vec<Value> = missing
+    let mut rows: Vec<Value> = missing
         .iter()
         .map(|media| {
             let mut row = json!({"id": media.id, "name": media.name, "path": media.path});
@@ -253,11 +273,38 @@ pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
             row
         })
         .collect();
+    for (file, name, why) in files {
+        let mut row = json!({"id":format!("file:{file}"),"name":name,"path":file,"asked":true,"link":true,"why":why});
+        if let (true, Some(fields)) = (broken(&why), row.as_object_mut()) {
+            fields.insert("same".into(), json!(true));
+        }
+        rows.push(row);
+    }
     Some(json!({ "used": used, "missing": rows }))
 }
 
 /// Tries `id`'s missing footage again: asked again, and tried later if anything is still missing.
-pub fn try_again(app: &App, id: &str) -> Option<Value> {
+pub async fn try_again(app: &Arc<App>, id: &str) -> Option<Value> {
+    let live = app.store.get(id)?;
+    for (file, name, why) in crate::project_state::unanswered_files(&live.project) {
+        if broken(&why) {
+            continue;
+        }
+        if let Err(error) = crate::project_script::refill::retry(app, id, &file).await {
+            diag::warn(
+                "cloud",
+                &format!("{id}: {name} wasn't tried again: {error}"),
+            );
+        }
+    }
+    let (app, id) = (app.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || after_retry(&app, &id))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn after_retry(app: &App, id: &str) -> Option<Value> {
     let live = app.store.get(id)?;
     let before = app
         .jobs
@@ -269,13 +316,18 @@ pub fn try_again(app: &App, id: &str) -> Option<Value> {
         .get(id)
         .map_or_else(|| Arc::clone(&live.project), |live| live.project);
     let (_, still) = missing_of(app.store.home(), &project, true);
-    if still.is_empty() {
+    let gone = crate::project_state::unanswered_files(&project);
+    if still.is_empty() && gone.iter().all(|(_, _, why)| broken(why)) {
         app.jobs.end(&key_of(id));
         return Some(now);
     }
     let tries = before.map_or(0, |tries| tries + 1);
     let at = wait_to_try(app, id, tries);
-    let names: Vec<&str> = still.iter().map(|media| media.name.as_str()).collect();
+    let names: Vec<&str> = still
+        .iter()
+        .map(|media| media.name.as_str())
+        .chain(gone.iter().map(|(_, name, _)| name.as_str()))
+        .collect();
     diag::info(
         "cloud",
         &format!(
@@ -300,6 +352,12 @@ pub enum Without {
 /// Exports `id` with `media`'s parts black (the person's answer): the export stops waiting for it.
 pub fn go_without(app: &App, id: &str, media: &str) -> Result<(), Without> {
     let live = app.store.get(id).ok_or(Without::NoProject)?;
+    if let Some(file) = media.strip_prefix("file:") {
+        if file == "*" {
+            return Err(Without::NoMedia);
+        }
+        return crate::project_script::refill::keep_black(app, id, file).map_err(Without::Failed);
+    }
     let Some(found) = live.project.media(media) else {
         return Err(Without::NoMedia);
     };
@@ -340,15 +398,13 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                     return Err(Resume::Gone("Edit is stopping".to_owned()));
                 };
                 let project = job.project.clone();
-                let looked = tokio::task::spawn_blocking(move || {
-                    if app.store.get(&project).is_none() {
-                        return Err(Resume::Gone("the project is gone".to_owned()));
-                    }
-                    try_again(&app, &project);
-                    Ok(())
-                })
-                .await;
-                looked.map_err(|error| Resume::from(format!("its try crashed ({error})")))?
+                if app.store.get(&project).is_none() {
+                    return Err(Resume::Gone("the project is gone".into()));
+                }
+                try_again(&app, &project).await.ok_or_else(|| {
+                    Resume::from("Couldn't check the project's missing media.".to_owned())
+                })?;
+                Ok(())
             })
         }),
     );

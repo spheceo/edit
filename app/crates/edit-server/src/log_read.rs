@@ -34,6 +34,52 @@ pub fn duration(text: &str) -> Option<u64> {
 /// Shown before listing any reports when Edit is signed out.
 pub const NOT_SIGNED_IN: &str = "reading another Mac's log needs Edit signed in (edit login)";
 
+/// A machine name from the reports index becomes a directory on this computer.
+pub(crate) fn report_machine(key: &str) -> Option<String> {
+    let mac = key
+        .strip_prefix("edit/reports/latest/")?
+        .strip_suffix(".txt")?;
+    (!mac.is_empty()
+        && mac
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    .then(|| mac.to_owned())
+}
+
+pub(crate) fn require_logs(paths: &[PathBuf], mac: &str, from: u64) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err(format!(
+            "{mac} sent no log since {}: Edit wasn't open there",
+            crate::jobs::iso(from)
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn named_mac(name: &str, macs: &[String]) -> Result<String, String> {
+    let wanted = crate::problem_reports::slug(name);
+    if macs.contains(&wanted) {
+        return Ok(wanted);
+    }
+    let found: Vec<_> = macs
+        .iter()
+        .filter(|mac| mac.contains(&wanted))
+        .map(String::as_str)
+        .collect();
+    match found.as_slice() {
+        [one] => Ok((*one).to_owned()),
+        [] => {
+            let names = if macs.is_empty() {
+                "none have".to_owned()
+            } else {
+                macs.join(", ")
+            };
+            Err(format!("no Mac called {name} has sent a report: {names}"))
+        }
+        _ => Err(format!("{name} could be {}", found.join(" or "))),
+    }
+}
+
 /// A log's lines and their time zone (minutes east of UTC).
 pub struct Chunk {
     pub tz: i64,
@@ -252,7 +298,9 @@ pub fn job_lines(line: &Timeline) -> JobLines {
     let start = line.job.start.max(0.0) as u64;
     JobLines {
         from: start.saturating_sub(2000),
-        to: start + line.job.ms.max(0.0) as u64 + 2000,
+        to: start
+            .saturating_add(line.job.ms.max(0.0) as u64)
+            .saturating_add(2000),
         words,
     }
 }
@@ -394,6 +442,65 @@ pub fn spans(home: &Path, from: u64) -> Vec<SpanRecord> {
     )
 }
 
+/// Read only this home's recorded spans for the slim CLI. Do not open the
+/// app or acquire the home lock when all the operator needs is diagnostics.
+pub(crate) fn offline(args: &[String]) -> Result<Value, String> {
+    let [home, route, options] = args else {
+        return Err("read-trace needs a home, a route and its options".to_owned());
+    };
+    let home = Path::new(home);
+    let options: std::collections::HashMap<String, String> =
+        serde_json::from_str(options).map_err(|e| e.to_string())?;
+    if options.contains_key("mac") {
+        return Err(NOT_SIGNED_IN.to_owned());
+    }
+    let from = match options.get("since") {
+        Some(text) => crate::files::now_ms().saturating_sub(
+            duration(text).ok_or_else(|| format!("since={text} isn't a time: 30m, 2h, 1d, 1w"))?,
+        ),
+        None if route == "/api/trace/timings" => crate::files::now_ms().saturating_sub(86_400_000),
+        None => 0,
+    };
+    let read = || trace_read::read(&home.join("logs"), from);
+    match route.as_str() {
+        "/api/trace/timeline" => {
+            let id = options.get("id").ok_or("timeline needs an id")?;
+            let width = options
+                .get("width")
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|width| *width >= 40)
+                .unwrap_or(100);
+            Ok(trace_read::timeline(&read(), id).map_or_else(
+                || json!({"job": null}),
+                |line| timeline_answer(&line, width),
+            ))
+        }
+        "/api/trace/timings" => Ok(json!(trace_read::stats(
+            &read(),
+            &trace_read::Filter {
+                since: Some(from),
+                category: options.get("category").cloned(),
+                name: options.get("name").cloned(),
+            }
+        ))),
+        "/api/host/logs" => {
+            let query = LogQuery {
+                from,
+                level: options.get("level").cloned(),
+                area: options.get("area").cloned(),
+                grep: options.get("grep").cloned(),
+                job: Some(options.get("job").ok_or("logs needs a job")?.clone()),
+                limit: options
+                    .get("lines")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(500),
+            };
+            Ok(json!(logs(home, &query)?))
+        }
+        _ => Err("unknown trace operation".to_owned()),
+    }
+}
+
 /// A timeline's answer: the job, its rows, where the time went, and its text at `width`.
 pub fn timeline_answer(line: &Timeline, width: usize) -> Value {
     json!({
@@ -415,6 +522,70 @@ pub fn timeline_answer(line: &Timeline, width: usize) -> Value {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_edit_reads_job_timeline_stats_and_logs_without_opening_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        let at = crate::files::now_ms().saturating_sub(5_000);
+        let span = json!({"id":"export-1234","job":"export-1234","kind":"export","start":at,"ms":500,"outcome":"ok"});
+        std::fs::write(logs.join("timings.jsonl"), format!("{span}\n")).unwrap();
+        let stamp = crate::diag::stamp(at);
+        std::fs::write(logs.join("edit.log"), format!("{stamp} WARN [export] export-1234 slow\n  detail\n{stamp} INFO [export] another job\n")).unwrap();
+        let read = |route: &str, options: Value| {
+            offline(&[
+                dir.path().display().to_string(),
+                route.into(),
+                options.to_string(),
+            ])
+        };
+        let timeline = read("/api/trace/timeline", json!({"id":"1234"})).unwrap();
+        assert_eq!(timeline.pointer("/job/id").unwrap(), "export-1234");
+        assert!(read("/api/trace/timeline", json!({"id":"unknown"})).unwrap()["job"].is_null());
+        let stats = read(
+            "/api/trace/timings",
+            json!({"since":"1h","category":"export"}),
+        )
+        .unwrap();
+        assert_eq!(stats["jobs"].as_array().unwrap().len(), 1);
+        let lines = read("/api/host/logs", json!({"job":"1234"})).unwrap();
+        assert_eq!(lines["matched"], 1);
+        assert_eq!(
+            lines["lines"].as_array().unwrap().last().unwrap(),
+            "  detail"
+        );
+        assert_eq!(
+            read("/api/host/logs", json!({"mac":"other","job":"1234"})).unwrap_err(),
+            NOT_SIGNED_IN
+        );
+    }
+
+    #[test]
+    fn invalid_report_keys_missing_logs_and_bad_patterns_are_distinct() {
+        assert_eq!(
+            report_machine("edit/reports/latest/mac-1.txt").as_deref(),
+            Some("mac-1")
+        );
+        for name in ["../outside", "/tmp", "a/b", "", "wrong.json", ".."] {
+            assert!(report_machine(&format!("edit/reports/latest/{name}.txt")).is_none());
+        }
+        assert!(require_logs(&[], "studio", 0)
+            .unwrap_err()
+            .starts_with("studio sent no log since "));
+        let query = LogQuery {
+            grep: Some("[".to_owned()),
+            ..LogQuery::default()
+        };
+        assert_eq!(
+            sent_logs(&[], &query, None).unwrap_err(),
+            "grep=[ isn't a pattern"
+        );
+        assert_eq!(
+            sent_logs(&[], &LogQuery::default(), None).unwrap().matched,
+            0
+        );
+    }
 
     #[test]
     fn shipped_job_uses_its_own_timings_time_zone_and_chunk_notes() {

@@ -891,6 +891,29 @@ fn a_word_the_transcriber_squeezed_is_still_heard_for_a_moment() {
 }
 
 #[test]
+fn review_counts_speech_covered_by_visible_captions_and_reports_missing_transcripts() {
+    use super::speech::subtitle_coverage;
+    let mut edit = footage();
+    let missing = subtitle_coverage(&edit.project(), &Heard::new());
+    assert_eq!(missing["missing_transcripts"], json!(["m7"]));
+    let bare = subtitle_coverage(&edit.project(), &edit.heard);
+    assert_ne!(bare["checked_words"], 0);
+    assert_eq!(bare["checked_words"], bare["uncovered_words"]);
+    assert_eq!(bare["examples_seconds"][0]["clip"], "c25");
+    edit.clip(
+        "text",
+        "all",
+        "v2",
+        (0, 150),
+        json!({ "name": "Caption · Officer", "text":"everything" }),
+    );
+    let covered = subtitle_coverage(&edit.project(), &edit.heard);
+    assert_eq!(covered["checked_words"], bare["checked_words"]);
+    assert_eq!(covered["uncovered_words"], 0);
+    assert_eq!(covered["uncovered_spans"], 0);
+}
+
+#[test]
 fn speech_with_nothing_on_screen_is_unsubtitled() {
     let mut edit = footage();
     let found = edit.kinds("unsubtitled_speech");

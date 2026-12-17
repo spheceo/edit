@@ -3,7 +3,9 @@
 //! frame at the project's size and made into a video, which takes its still's place under the same media id
 //! (`Media::effect_key` its code's version), so the engine plays and exports it as footage.
 //!
-//! One render draws at a time, the rest wait their turn in the order asked. Each is drawn the first way that applies:
+//! A render has a GPU turn or a software-only turn. Browser renders yield
+//! between complete chunks, keeping each one across interruptions. Each is
+//! drawn the first way that applies:
 //! - **Edit's compositor** (`edit_engine::fast_effect`): a folder of `scene.json` (text and solids) and no page, drawn
 //!   on the GPU and streamed straight into FFmpeg;
 //! - **WebKit** (`browser::webkit`): never a map, and on Linux never a page that plays footage (WebKitGTK plays no
@@ -19,9 +21,11 @@
 //! Explicit renders and exports confirm the cloud lease before preparing graphics. Preparation and queued
 //! renders keep that lease until placement. Watchers can use an existing lease but never claim one.
 //!
-//! Not here yet (Bun's render pipeline did these; see the slice's notes): chunked renders that give way between
-//! projects and go on from their chunks, renders brought from or sent up to the cloud, the library's versions kept,
-//! and the render's job rows and traces. What's beneath an effect is made from the timeline first (effect_beneath.rs).
+//! What's beneath an effect is made from the timeline first (effect_beneath.rs).
+
+mod chunks;
+mod replace;
+mod turns;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -51,6 +55,7 @@ pub struct Running {
     pub project: String,
     pub name: String,
     pub key: String,
+    replacing: bool,
     cancelled: AtomicBool,
     pub drawn: AtomicU64,
     pub frames: AtomicU64,
@@ -74,7 +79,7 @@ pub struct Renders {
     untold: Mutex<HashMap<String, HashMap<String, String>>>,
     preparing: Mutex<Vec<(String, Arc<AtomicBool>)>>,
     settling: Mutex<HashMap<String, tokio::task::AbortHandle>>,
-    slot: Arc<tokio::sync::Semaphore>,
+    pub(super) turns: Arc<turns::Turns>,
     stopped: AtomicBool,
 }
 
@@ -86,7 +91,7 @@ impl Default for Renders {
             untold: Mutex::default(),
             preparing: Mutex::default(),
             settling: Mutex::new(HashMap::new()),
-            slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            turns: Arc::default(),
             stopped: AtomicBool::new(false),
         }
     }
@@ -212,7 +217,7 @@ impl Renders {
         for (_, waiting) in self.settling.lock().drain() {
             waiting.abort();
         }
-        self.slot.close();
+        self.turns.wake();
     }
 
     /// `project`'s renders (only `name`'s when given) cancelled; how many. All of a project's also drops its settle.
@@ -228,6 +233,7 @@ impl Renders {
             running.cancelled.store(true, Ordering::Release);
             count += 1;
         }
+        self.turns.wake();
         if name.is_none() {
             if let Some(waiting) = self.settling.lock().remove(project) {
                 waiting.abort();
@@ -407,8 +413,8 @@ pub async fn start_renders(
                 .failed
                 .lock()
                 .remove(&id(project, &one.name, &current.key));
-            let out = renders_dir(app, project).join(format!("{}-{}.mp4", one.name, current.key));
-            let _ = std::fs::remove_file(out);
+            // Keep the current file playable until a replacement passes the
+            // same checks as any other render.
             forced.push(one.name.clone());
         }
     }
@@ -454,7 +460,7 @@ pub async fn start_renders(
                 continue;
             }
         }
-        render_now(app, project, &one.name, &current.key);
+        queue_render(app, project, &one.name, &current.key, force);
         started.push(one.name.clone());
     }
     let mut answer =
@@ -500,6 +506,16 @@ pub fn renders_dir(app: &App, project: &str) -> PathBuf {
 
 /// Starts effect `name`'s render of code `key` (one at a time: it waits its turn), unless one is under way.
 pub fn render_now(app: &Arc<App>, project: &str, name: &str, key: &str) -> Option<Arc<Running>> {
+    queue_render(app, project, name, key, false)
+}
+
+fn queue_render(
+    app: &Arc<App>,
+    project: &str,
+    name: &str,
+    key: &str,
+    replacing: bool,
+) -> Option<Arc<Running>> {
     let renders = &app.effects.renders;
     if renders.stopped() {
         return None;
@@ -516,6 +532,7 @@ pub fn render_now(app: &Arc<App>, project: &str, name: &str, key: &str) -> Optio
             project: project.to_owned(),
             name: name.to_owned(),
             key: key.to_owned(),
+            replacing,
             cancelled: AtomicBool::new(false),
             drawn: AtomicU64::new(0),
             frames: AtomicU64::new(0),
@@ -584,8 +601,82 @@ enum Ended {
 }
 
 async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
-    let slot = Arc::clone(&app.effects.renders.slot);
-    let _turn = slot.acquire_owned().await.map_err(|_| Ended::Cancelled)?;
+    // Another machine may already have rendered this exact code and
+    // project size. Fetching it needs no turn on the graphics card.
+    if !render.replacing && crate::cloud_media::cloud_project(app, &render.project) {
+        let file = format!("{}-{}.mp4", render.name, render.key);
+        let out = renders_dir(app, &render.project).join(&file);
+        if !out.exists()
+            && !crate::effect_cloud::bring_back(
+                &app.store.cache_dir(),
+                &render.project,
+                &file,
+                &out,
+            )
+        {
+            crate::effect_cloud::fetch_render(
+                app,
+                &render.project,
+                &render.name,
+                &render.key,
+                &[],
+                &out,
+            )
+            .await;
+        }
+    }
+    let software = {
+        let app = Arc::clone(app);
+        let render = Arc::clone(render);
+        tokio::task::spawn_blocking(move || {
+            folder(&app.store, &render.project, &render.name)
+                .is_ok_and(|dir| chunks::software(&dir))
+        })
+        .await
+        .unwrap_or(false)
+    };
+    let ticket = Arc::new(app.effects.renders.turns.register(
+        &render.project,
+        &render.name,
+        software,
+    ));
+    loop {
+        if !ticket.take(app, render).await {
+            return Err(Ended::Cancelled);
+        }
+        let outcome = draw_turn(app, render, &ticket, software).await;
+        match outcome {
+            Ok(None) => {
+                render.started.store(false, Ordering::Release);
+                ticket.release();
+            }
+            Ok(Some(out)) => {
+                if render.cancelled() {
+                    return Err(Ended::Cancelled);
+                }
+                render.placing.store(true, Ordering::Release);
+                drop(ticket);
+                let mut play = turns::PlayFirst::default();
+                while play.waiting(app, render) {
+                    if render.cancelled() {
+                        return Err(Ended::Cancelled);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                return place(app, render, out).await;
+            }
+            Err(why) => return Err(why),
+        }
+    }
+}
+
+/// A turn ends with a completed render or a checkpoint when a rival needs the slot.
+async fn draw_turn(
+    app: &Arc<App>,
+    render: &Arc<Running>,
+    ticket: &Arc<turns::Ticket>,
+    software: bool,
+) -> Result<Option<PathBuf>, Ended> {
     if render.cancelled() {
         return Err(Ended::Cancelled);
     }
@@ -601,9 +692,20 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
     let drawn = {
         let app = Arc::clone(app);
         let render = Arc::clone(render);
-        tokio::task::spawn_blocking(move || draw(&app, &render))
-            .await
-            .map_err(|error| Ended::Failed(format!("its render crashed ({error})")))?
+        let ticket = Arc::clone(ticket);
+        tokio::task::spawn_blocking(move || {
+            if app
+                .effects
+                .code_now(&app.store, &render.project, &render.name, true)
+                .as_deref()
+                != Some(render.key.as_str())
+            {
+                return Err(Ended::Outdated);
+            }
+            Ok(draw(&app, &render, &ticket, software))
+        })
+        .await
+        .map_err(|error| Ended::Failed(format!("its render crashed ({error})")))??
     };
     let out = match drawn {
         Ok(out) => out,
@@ -633,15 +735,7 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
             return Err(Ended::Failed(said));
         }
     };
-    if render.cancelled() {
-        return Err(Ended::Cancelled);
-    }
-    render.placing.store(true, Ordering::Release);
-    let app = Arc::clone(app);
-    let render = Arc::clone(render);
-    tokio::task::spawn_blocking(move || place(&app, &render, &out))
-        .await
-        .map_err(|error| Ended::Failed(format!("putting its render in crashed ({error})")))?
+    Ok(out)
 }
 
 /// Whether WebKit draws effect folder `dir` here: everywhere but Linux, and there never a page whose code plays one of
@@ -852,19 +946,27 @@ pub fn fast_frames(
 }
 
 /// Draws `render` into its video (blocking): its path.
-fn draw(app: &Arc<App>, render: &Running) -> Result<PathBuf, String> {
+fn draw(
+    app: &Arc<App>,
+    render: &Running,
+    ticket: &turns::Ticket,
+    software: bool,
+) -> Result<Option<PathBuf>, String> {
     let dir = folder(&app.store, &render.project, &render.name)?;
     let live = app
         .store
         .get(&render.project)
         .ok_or("the project is gone")?;
     let frame = Frame::of(&live.project);
-    let renders = renders_dir(app, &render.project);
+    let mut renders = renders_dir(app, &render.project);
+    if render.replacing {
+        renders = renders.join(format!(".{}-{}.replacing", render.name, render.key));
+    }
     std::fs::create_dir_all(&renders).map_err(|error| error.to_string())?;
     let out = renders.join(format!("{}-{}.mp4", render.name, render.key));
     // Made already (drawn here before, the same code at the same size).
     if out.exists() {
-        return Ok(out);
+        return Ok(Some(out));
     }
     let started = Instant::now();
     if let (Ok(scene), false) = (
@@ -901,13 +1003,13 @@ fn draw(app: &Arc<App>, render: &Running) -> Result<PathBuf, String> {
                 started.elapsed().as_secs_f64()
             ),
         );
-        return Ok(out);
+        return Ok(Some(out));
     }
     let map = look::is_map(&dir);
     let webkit = webkit_draws(&dir) && !map && app.effects.browsers.webkit_helper().is_some();
     let drawn = if webkit {
-        match in_browser(app, render, frame, &out, true) {
-            Ok(()) => Ok(()),
+        match in_browser(app, render, frame, &out, true, ticket, software) {
+            Ok(outcome) => Ok(outcome),
             Err(_) if render.cancelled() => return Err("cancelled".to_owned()),
             Err(error) => {
                 crate::diag::warn(
@@ -917,13 +1019,15 @@ fn draw(app: &Arc<App>, render: &Running) -> Result<PathBuf, String> {
                         render.project, render.name
                     ),
                 );
-                in_browser(app, render, frame, &out, false)
+                in_browser(app, render, frame, &out, false, ticket, software)
             }
         }
     } else {
-        in_browser(app, render, frame, &out, false)
+        in_browser(app, render, frame, &out, false, ticket, software)
     };
-    drawn?;
+    if matches!(drawn?, chunks::Outcome::Yield) {
+        return Ok(None);
+    }
     crate::diag::info(
         "effects",
         &format!(
@@ -935,7 +1039,7 @@ fn draw(app: &Arc<App>, render: &Running) -> Result<PathBuf, String> {
             started.elapsed().as_secs_f64()
         ),
     );
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Draws the render's page in WebKit (`webkit`) or Chrome and makes its video at `out`.
@@ -945,12 +1049,14 @@ fn in_browser(
     frame: Frame,
     out: &Path,
     webkit: bool,
-) -> Result<(), String> {
+    turn: &turns::Ticket,
+    software: bool,
+) -> Result<chunks::Outcome, String> {
     let opening = Opening {
         profile: PROFILE,
         width: frame.width,
         height: frame.height,
-        gpu: true,
+        gpu: !software,
         what: format!("Rendering the {} effect", render.name),
         webkit,
         spare: false,
@@ -1000,84 +1106,17 @@ fn in_browser(
     let count = (loaded.duration * frame.fps - 1e-6).ceil().max(1.0) as u64;
     render.frames.store(count, Ordering::Release);
     render.drawn.store(0, Ordering::Release);
-    let indexes: Vec<u64> = (0..count).collect();
-    let partial = out.with_extension("partial.mp4");
-    let rate = rate_arg(app, &render.project);
-    // A Mac's WebKit makes the video itself: plain first, stacked once a frame comes out see-through.
-    if let Some(helper) = page.webkit().filter(|_| cfg!(target_os = "macos")) {
-        let (bitrate, gop) = video_rate(frame, false);
-        let landed = |_: crate::browser::webkit::Landed| {
-            render.drawn.fetch_add(1, Ordering::AcqRel);
-        };
-        let restack = helper.encode(
-            &indexes, frame.fps, &rate, &partial, false, bitrate, gop, WAITS.seek, landed,
-        )?;
-        if restack {
-            render.drawn.store(0, Ordering::Release);
-            let (bitrate, gop) = video_rate(frame, true);
-            let landed = |_: crate::browser::webkit::Landed| {
-                render.drawn.fetch_add(1, Ordering::AcqRel);
-            };
-            helper.encode(
-                &indexes, frame.fps, &rate, &partial, true, bitrate, gop, WAITS.seek, landed,
-            )?;
-        }
-        return std::fs::rename(&partial, out).map_err(|error| error.to_string());
+    chunks::Capture {
+        app,
+        render,
+        turn,
+        frame,
+        page: &page,
+        out,
+        count,
+        rate: rate_arg(app, &render.project),
     }
-    let frames_dir = out.with_extension("frames");
-    let _ = std::fs::remove_dir_all(&frames_dir);
-    std::fs::create_dir_all(&frames_dir).map_err(|error| error.to_string())?;
-    let mut alpha = false;
-    let result = (|| {
-        match page.webkit() {
-            Some(helper) => {
-                helper.frames(&indexes, frame.fps, &frames_dir, WAITS.seek, |landed| {
-                    render.drawn.fetch_add(1, Ordering::AcqRel);
-                    alpha |= landed.alpha.unwrap_or(false);
-                    if render.cancelled() {
-                        helper.close();
-                    }
-                })?
-            }
-            None => crate::browser::capture::frames(
-                &page,
-                &indexes,
-                frame.fps,
-                frame.width,
-                frame.height,
-                &frames_dir,
-                WAITS,
-                &|| render.cancelled(),
-                |drawn, _| {
-                    render.drawn.fetch_add(1, Ordering::AcqRel);
-                    alpha |= drawn.alpha;
-                },
-            )?,
-        }
-        drop(page);
-        if render.cancelled() {
-            return Err("cancelled".to_owned());
-        }
-        // A helper that says nothing of alpha: read from the frames.
-        if !alpha {
-            alpha = indexes.iter().any(|index| {
-                std::fs::read(frames_dir.join(crate::browser::capture::frame_name(*index)))
-                    .is_ok_and(|png| crate::browser::capture::png_has_alpha(&png))
-            });
-        }
-        encode_pngs(
-            &frames_dir,
-            frame,
-            &rate,
-            alpha,
-            &partial,
-            count,
-            &render.name,
-        )?;
-        std::fs::rename(&partial, out).map_err(|error| error.to_string())
-    })();
-    let _ = std::fs::remove_dir_all(&frames_dir);
-    result
+    .run()
 }
 
 /// The project's rate as FFmpeg reads it.
@@ -1094,17 +1133,21 @@ fn encode_pngs(
     rate: &str,
     stacked: bool,
     out: &Path,
-    count: u64,
-    name: &str,
+    indexes: &[u64],
+    hardware: Option<&[String]>,
 ) -> Result<(), String> {
-    let (hardware, _slot) = hardware(&format!("rendering {name}"));
+    let first = indexes.first().ok_or("no frames in a chunk")?;
     let mut argv: Vec<String> = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
     argv.extend(["-hide_banner", "-loglevel", "error", "-y", "-framerate"].map(str::to_owned));
     argv.push(rate.to_owned());
-    argv.extend(["-start_number".to_owned(), "0".to_owned(), "-i".to_owned()]);
+    argv.extend([
+        "-start_number".to_owned(),
+        first.to_string(),
+        "-i".to_owned(),
+    ]);
     argv.push(dir.join("frame-%05d.png").to_string_lossy().into_owned());
-    argv.extend(["-frames:v".to_owned(), count.to_string()]);
-    argv.extend(encode_args(frame, stacked, hardware.as_deref()));
+    argv.extend(["-frames:v".to_owned(), indexes.len().to_string()]);
+    argv.extend(encode_args(frame, stacked, hardware));
     argv.extend(["-an", "-movflags", "+faststart", "-f", "mp4"].map(str::to_owned));
     argv.push(out.to_string_lossy().into_owned());
     let done = crate::process::run(
@@ -1164,14 +1207,46 @@ pub fn sees_nothing(path: &Path) -> bool {
     }
 }
 
-/// The render put in the edit (blocking): its media's path, size and key the render's, its previews made, and said.
-fn place(app: &Arc<App>, render: &Running, out: &Path) -> Result<(), Ended> {
+fn current(app: &App, render: &Running) -> Result<(), Ended> {
+    if render.cancelled() {
+        return Err(Ended::Cancelled);
+    }
+    if let Some(why) = app
+        .cloud_projects
+        .background_refusal(&render.project, false)
+    {
+        return Err(Ended::Failed(why));
+    }
+    if app
+        .effects
+        .code_now(&app.store, &render.project, &render.name, true)
+        .as_deref()
+        != Some(render.key.as_str())
+    {
+        return Err(Ended::Outdated);
+    }
+    Ok(())
+}
+
+struct Checked {
+    frame: Frame,
+    probe: edit_engine::media::Probe,
+    stacked: bool,
+}
+
+/// Validate before any upload. Check ownership and the code again after the upload.
+fn check(app: &App, render: &Running, out: &Path) -> Result<Checked, Ended> {
     let live = app
         .store
         .get(&render.project)
         .ok_or_else(|| Ended::Failed("the project is gone".to_owned()))?;
     let frame = Frame::of(&live.project);
     let probe = edit_engine::media::probe(out).map_err(|error| {
+        // A retry can resume a valid staged file. A broken one would
+        // otherwise be picked up repeatedly without drawing again.
+        if render.replacing {
+            let _ = std::fs::remove_file(out);
+        }
         Ended::Failed(format!("its render isn't a video Edit can read ({error})"))
     })?;
     if probe.kind != edit_core::MediaKind::Video || probe.duration <= 0.0 {
@@ -1193,21 +1268,94 @@ fn place(app: &Arc<App>, render: &Running, out: &Path) -> Result<(), Ended> {
             render.frames.load(Ordering::Acquire)
         )));
     }
-    // Code changed while the video was made: the next render takes over.
-    if app
-        .effects
-        .code_now(&app.store, &render.project, &render.name, true)
-        .as_deref()
-        != Some(render.key.as_str())
+    if !live
+        .project
+        .media
+        .iter()
+        .any(|media| media.effect.as_deref() == Some(render.name.as_str()))
     {
-        return Err(Ended::Outdated);
+        return Err(Ended::Cancelled);
     }
-    let path = out.to_string_lossy().into_owned();
+    current(app, render)?;
+    Ok(Checked {
+        frame,
+        probe,
+        stacked,
+    })
+}
+
+async fn place(app: &Arc<App>, render: &Arc<Running>, out: PathBuf) -> Result<(), Ended> {
+    let checked = {
+        let (app, render, out) = (Arc::clone(app), Arc::clone(render), out.clone());
+        tokio::task::spawn_blocking(move || check(&app, &render, &out))
+            .await
+            .map_err(|error| Ended::Failed(format!("checking the render: {error}")))??
+    };
+    let made = if crate::cloud_media::cloud_project(app, &render.project) {
+        Some(
+            crate::cloud_media::upload_render_version(
+                app,
+                &render.project,
+                &out,
+                &checked.probe,
+                &render.name,
+                render.replacing,
+            )
+            .await
+            .map_err(Ended::Failed)?,
+        )
+    } else {
+        None
+    };
+    let cloud_key = made
+        .as_ref()
+        .and_then(|made| made.cloud.as_ref())
+        .map(|cloud| cloud.original.clone());
+    let placed = {
+        let (app, render) = (Arc::clone(app), Arc::clone(render));
+        tokio::task::spawn_blocking(move || place_checked(&app, &render, &out, checked, made))
+            .await
+            .map_err(|error| Ended::Failed(format!("putting its render in crashed ({error})")))?
+    };
+    if let Some(key) = cloud_key {
+        if matches!(placed, Ok(true)) {
+            crate::effect_cloud::in_use(app, &render.project, &render.name, &key).await;
+        } else {
+            crate::effect_cloud::replaced(app.store.home(), &render.project, &render.name, &key);
+        }
+    }
+    placed.map(|_| ())
+}
+
+fn place_checked(
+    app: &Arc<App>,
+    render: &Running,
+    out: &Path,
+    checked: Checked,
+    made: Option<crate::cloud_media::Made>,
+) -> Result<bool, Ended> {
+    current(app, render)?;
+    let Checked {
+        frame,
+        probe,
+        stacked,
+    } = checked;
+    let target =
+        renders_dir(app, &render.project).join(format!("{}-{}.mp4", render.name, render.key));
+    let (path, cloud) = made.map_or_else(
+        || (target.to_string_lossy().into_owned(), None),
+        |made| (made.path, made.cloud),
+    );
+    let mut swap = None;
+    let mut previous = None;
     let name = render.name.clone();
     let key = render.key.clone();
     let placed = app
         .store
         .update(&render.project, "effects", |edited| {
+            if Frame::of(edited) != frame || render.cancelled() {
+                return Err("the edit changed while rendering".to_owned());
+            }
             let mut placed = false;
             for media in edited
                 .media
@@ -1223,17 +1371,29 @@ fn place(app: &Arc<App>, render: &Running, out: &Path) -> Result<(), Ended> {
                 media.has_audio = probe.has_audio;
                 media.effect_key = Some(key.clone());
                 media.stacked_alpha = stacked;
-                media.cloud = None;
+                if let Some(copy) = &media.cloud {
+                    previous = Some(copy.original.clone());
+                }
+                media.cloud.clone_from(&cloud);
                 placed = true;
+            }
+            if placed && render.replacing {
+                swap = Some(replace::Swap::begin(out, &target)?);
             }
             Ok(placed)
         })
         .map_err(Ended::Failed)?
         .1;
     if !placed {
-        return Ok(());
+        return Ok(false);
     }
-    prune(app, &render.project, &render.name, out);
+    if let Some(swap) = swap {
+        swap.finish();
+    }
+    if let Some(previous) = previous {
+        crate::effect_cloud::replaced(app.store.home(), &render.project, &render.name, &previous);
+    }
+    prune(app, &render.project, &render.name, &target);
     app.media.ensure(&path, &probe, true);
     app.feed.publish_about(
         "render",
@@ -1246,7 +1406,7 @@ fn place(app: &Arc<App>, render: &Running, out: &Path) -> Result<(), Ended> {
         Severity::Info,
         Some(json!({ "effect": render.name, "done": true })),
     );
-    Ok(())
+    Ok(true)
 }
 
 /// The effect's older renders here go once a new one is placed.
@@ -1257,6 +1417,18 @@ fn prune(app: &App, project: &str, name: &str, kept: &Path) {
     let prefix = format!("{name}-");
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some(key) = file
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".chunks"))
+        {
+            if !key.is_empty()
+                && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && app.effects.renders.running(project, name, key).is_none()
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+            continue;
+        }
         let Some(key) = file
             .strip_prefix(&prefix)
             .and_then(|rest| rest.strip_suffix(".mp4"))
@@ -1265,6 +1437,7 @@ fn prune(app: &App, project: &str, name: &str, kept: &Path) {
         };
         if key.ends_with(".partial")
             || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || app.effects.renders.running(project, name, key).is_some()
             || entry.path() == kept
         {
             continue;

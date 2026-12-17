@@ -45,6 +45,7 @@ pub mod config;
 pub mod diag;
 pub mod drive;
 pub mod drive_import;
+pub mod drives;
 mod earlier_videos;
 pub mod ears;
 pub mod edit_notes;
@@ -108,6 +109,7 @@ pub mod names;
 pub mod native_sources;
 pub mod old_copies;
 pub mod other_projects;
+pub mod outages;
 pub mod paid;
 pub mod patch;
 pub mod people;
@@ -283,7 +285,7 @@ impl App {
         let allowed = config::allowed_hosts(config.host.as_deref(), Some(&machine));
         let (accounts, relay, cloud) = accounts::open(&home, &store);
         let cloud_projects = Arc::new(cloud_projects::CloudProjects::open(&home, &machine));
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|weak| Self {
             accounts,
             relay,
             cloud,
@@ -296,7 +298,11 @@ impl App {
             project_scripts: project_script::ProjectScripts::default(),
             research: research::Research::default(),
             cloud_projects,
-            cloud_media: cloud_media::CloudMedia::new(),
+            cloud_media: {
+                let mut media = cloud_media::CloudMedia::new();
+                media.owner = weak.clone();
+                media
+            },
             blocks: Arc::new(cloud_blocks::Blocks::new(&store.cache_dir())),
             archive: archive::Archive::default(),
             footage: footage_map::Footage::default(),
@@ -351,17 +357,51 @@ pub struct Server {
 impl Server {
     /// Stops taking requests, lets those in flight finish (a few seconds at most), and stops the work it started.
     pub async fn stop(mut self) {
+        self.app.cloud_media.stopping.store(true, Ordering::Release);
+        let replacing = self.app.platform.replacing.load(Ordering::Acquire);
+        let why = if replacing { "update" } else { "quit" };
+        self.app.feed.publish_about(
+            "server",
+            &format!("stopping: {why}"),
+            None,
+            events::Severity::Warn,
+            Some(serde_json::json!({"pid":std::process::id(),"why":why})),
+        );
         self.app.platform.close();
-        self.app.effects.renders.stop();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        self.app.jobs.stop();
+        if replacing && !paid::settle(Duration::from_secs(120)).await {
+            diag::warn(
+                "update",
+                &format!(
+                    "{} paid requests still unanswered at restart",
+                    paid::count()
+                ),
+            );
+        }
+        agent::shutdown(
+            &self.app,
+            replacing.then_some("Edit is updating. This turn carries on by itself once it's back."),
+        );
+        // Remove the queue before dropping running tasks, whose completion
+        // watchers would otherwise start the next import during shutdown.
+        let imports = self.app.script.progress();
+        for import in imports.iter().rev() {
+            if let Some(id) = import.get("id").and_then(serde_json::Value::as_str) {
+                self.app.script.imports_stop(id);
+            }
+        }
+        if replacing {
+            self.app.jobs.freeze(true);
+        }
+        self.app.effects.renders.stop();
         let task = &mut self.task;
         if tokio::time::timeout(STOP_WAIT, &mut *task).await.is_err() {
             // Streams that never end (a page's socket, `edit events --follow`): let go of them.
             task.abort();
         }
-        agent::shutdown(&self.app, None);
         ideas::stop(&self.app);
         thumbnails::stop(&self.app);
         teaching::stop_queue(&self.app);
@@ -369,7 +409,10 @@ impl Server {
         team_feed::stop(&self.app);
         self.app.machines.close_all();
         tokio::join!(
-            log_ship::finish(&self.app),
+            async {
+                let _ = tokio::task::spawn_blocking(trace::flush).await;
+                log_ship::finish(&self.app).await;
+            },
             cloud_projects::shutdown(&self.app),
             script::shutdown(&self.app)
         );
@@ -382,11 +425,13 @@ impl Server {
         let _ = tokio::task::spawn_blocking(move || app.frames.stop()).await;
         self.app.media.stop();
         self.app.hearing.stop();
-        self.app.jobs.stop();
         self.app.platform.stop();
         let _ = tokio::task::spawn_blocking(trace::flush).await;
         let app = Arc::clone(&self.app);
         let _ = tokio::task::spawn_blocking(move || app.agent.flush()).await;
+        if replacing {
+            self.app.jobs.planned_restart();
+        }
         if self.app.api_token.is_some() {
             config::mark_quit(self.app.store.home());
         }
@@ -426,7 +471,9 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         ),
     );
     events::attach(&app);
+    outages::attach(&app);
     waits::connect(&app);
+    platform::wire_recovery(&app);
     waits::attach(&app);
     if config.sign_in_on_terminal {
         app.accounts.sign_in_on_terminal(true);
@@ -438,6 +485,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     tokio::spawn({
         let app = Arc::clone(&app);
         async move {
+            drives::warm().await;
             let mut resumers = exports::resumers(&app);
             resumers.extend(missing_media::resumers(&app));
             resumers.extend(clean::resumers(&app));

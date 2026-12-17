@@ -22,6 +22,7 @@ pub mod can;
 mod casefiles;
 pub mod chat;
 pub mod cloud;
+pub(crate) mod comments;
 pub mod docs;
 pub mod edits;
 pub mod exact;
@@ -37,6 +38,7 @@ pub mod missing;
 pub mod names;
 pub mod naming;
 pub mod plan;
+pub mod posts;
 pub mod preview;
 pub mod reading;
 pub mod research;
@@ -53,6 +55,7 @@ pub mod store;
 pub mod streamed;
 pub mod style_learn;
 pub mod styles;
+pub(crate) mod sync;
 pub mod tidy;
 pub mod trello;
 pub mod turn_tools;
@@ -469,13 +472,16 @@ pub fn start(app: &Arc<App>) {
     let _ = std::fs::create_dir_all(store::scripts_root(&data));
     app.script.locks.start(&data);
     for id in store::ids(&data) {
-        if !scripting::resume(app, &data, &id) {
+        if !crate::script_agent::resume_revision(app, &data, &id)
+            && !scripting::resume(app, &data, &id)
+        {
             app.script.jobs.mark_interrupted(&data, &id);
         }
     }
     // Imports a restart cut off before they had a row of their own carry on (a stopped one never does).
     imports::adopt_cut(app, &data);
     cloud::start(app);
+    sync::start(app);
     storage::start(app);
     reviews::start(app);
     let weak = Arc::downgrade(app);

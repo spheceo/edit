@@ -393,8 +393,16 @@ struct Gap<'a> {
     words: Vec<&'a Word>,
 }
 
+struct Coverage<'a> {
+    gaps: Vec<Gap<'a>>,
+    checked: usize,
+    unavailable: BTreeSet<String>,
+}
+
 /// Footage speech under no subtitle or caption, in runs.
-fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<Gap<'a>> {
+fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
+    let mut unavailable = BTreeSet::new();
+    let mut checked = 0;
     // Stacked lines (people talking over each other) sit on tracks of their own.
     let captioned = joined(
         view.shown()
@@ -412,7 +420,11 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<Gap<'a>> {
     let reused = joined(view.reused(), 0);
     let mut missing: Vec<(f64, f64, &Clip, String, &Word)> = Vec::new();
     for clip in view.footage_sound() {
-        let Some(transcript) = clip.media_id().and_then(|id| heard.get(id)) else {
+        let Some(media) = clip.media_id() else {
+            continue;
+        };
+        let Some(transcript) = heard.get(media) else {
+            unavailable.insert(media.to_owned());
             continue;
         };
         let (from, to, speed) = span(view, clip);
@@ -428,7 +440,7 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<Gap<'a>> {
                 segment.start <= frame
                     && frame < segment.end
                     && segment.kind != edit_core::SegmentKind::Footage
-            }) || covered(&captioned, frame)
+            }) || frame < 0
                 || covered(&reused, frame)
             {
                 continue;
@@ -439,6 +451,10 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<Gap<'a>> {
                 .map_or("Speaker", String::as_str);
             let role = voice.and_then(|voice| transcript.roles.get(voice));
             if hidden_role(&role_of(role, called)) {
+                continue;
+            }
+            checked += 1;
+            if covered(&captioned, frame) {
                 continue;
             }
             missing.push((
@@ -477,13 +493,39 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<Gap<'a>> {
             }),
         }
     }
-    gaps
+    Coverage {
+        gaps,
+        checked,
+        unavailable,
+    }
+}
+
+/// Report every uncovered word, including a one-word gap too short for an
+/// audit issue. Times refer to the edit, not the original recording.
+pub fn subtitle_coverage(project: &edit_core::Project, heard: &Heard) -> Value {
+    let coverage = uncaptioned(&View::new(project), heard);
+    let examples: Vec<_> = coverage.gaps.iter().take(20).map(|gap| json!({
+        "start": gap.start,
+        "end": gap.end,
+        "clip": gap.clip.id,
+        "media": gap.clip.media_id(),
+        "speaker": gap.speaker,
+        "words": gap.words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "),
+    })).collect();
+    json!({
+        "checked_words": coverage.checked,
+        "uncovered_words": coverage.gaps.iter().map(|gap| gap.words.len()).sum::<usize>(),
+        "uncovered_spans": coverage.gaps.len(),
+        "examples_seconds": examples,
+        "missing_transcripts": coverage.unavailable,
+        "scope": "Temporal coverage of cached, visible footage speech, the intro's captions included. Does not verify subtitle wording or speaker correctness."
+    })
 }
 
 /// Footage speech heard with nothing on screen: runs of at least two real words.
 fn unsubtitled(view: &View, heard: &Heard) -> Vec<Value> {
     let mut issues = Vec::new();
-    for gap in uncaptioned(view, heard) {
+    for gap in uncaptioned(view, heard).gaps {
         let real = gap
             .words
             .iter()
@@ -723,7 +765,9 @@ fn cut_mid_word(view: &View, heard: &Heard) -> Vec<Value> {
             MARGIN
         };
         for word in &transcript.words {
-            if word.end - word.start > LONGEST_WORD {
+            // Most of a long transcript belongs to other clips. Reject those
+            // before measuring the letters of a squeezed word at a cut.
+            if word.end <= from || word.start >= to || word.end - word.start > LONGEST_WORD {
                 continue;
             }
             let over = ends(word);

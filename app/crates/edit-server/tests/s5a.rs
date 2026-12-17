@@ -2793,3 +2793,102 @@ async fn a_sweeps_archive_takes_here_only_what_the_cloud_lost_and_one_video_come
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn local_first_video_import_retains_the_source_and_publishes_verified_copies() {
+    let _turn = SERIAL.lock().await;
+    if common::ffmpeg().is_none() {
+        eprintln!("no FFmpeg: no local-first encode");
+        return;
+    }
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, true);
+    let id = client.new_project("Local first").await;
+    let _page = view(&client, &id, "watch");
+    until("cloud project created", || {
+        world.lock().unwrap().projects.contains_key(&id)
+    })
+    .await;
+    let input = home.path().join("untouched.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=60:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let bytes = std::fs::read(&input).unwrap();
+    let hash = hex_of(&bytes);
+    let worker = Arc::clone(&client.app);
+    let project = id.clone();
+    let path = input.to_string_lossy().into_owned();
+    let imported = tokio::task::spawn_blocking(move || {
+        edit_server::import::import_paths(&worker, &project, &[path], true, "import")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(imported.errors.is_empty(), "{:?}", imported.errors);
+    assert_eq!(imported.added.len(), 1);
+    let project = project_of(&client, &id).unwrap();
+    assert!(project.local_media);
+    let media = &project.media[0];
+    assert_ne!(media.path, input.to_string_lossy());
+    assert_eq!(imported.by_input.get(&input), Some(&media.id));
+    let cloud = media.cloud.as_ref().unwrap();
+    let proxy = format!("edit/proxies/v720/sha256/{hash}.mp4");
+    let source = format!("edit/originals/sha256/{hash}/source/untouched.mp4");
+    assert_eq!(cloud.source, format!("sha256:{hash}"));
+    assert_eq!(
+        cloud.original,
+        format!("edit/originals/sha256/{hash}/untouched.master.mp4")
+    );
+    assert_eq!(cloud.proxy.as_deref(), Some(proxy.as_str()));
+    assert_eq!(
+        media.path,
+        cloud_media::playback_path(&proxy, client.app.port())
+    );
+    assert_eq!(media.fps, 30.);
+    let to_export = cloud_media::for_export(&client.app, &project);
+    assert_eq!(
+        to_export.media[0].path,
+        cloud_media::local_path(&client.app.store.cache_dir(), &cloud.original).to_string_lossy()
+    );
+    until("verified originals and preview", || {
+        let remote = world.lock().unwrap();
+        remote.objects.contains_key(&source)
+            && remote.objects.contains_key(&cloud.original)
+            && remote.objects.contains_key(&proxy)
+            && remote
+                .media
+                .get(&cloud.source)
+                .is_some_and(|m| m["originalReady"] == true)
+    })
+    .await;
+    // Working copies must not replace the shared proxy of older projects.
+    assert!(world.lock().unwrap().media[&cloud.source]["proxyKey"].is_null());
+    assert_eq!(world.lock().unwrap().objects[&source], bytes);
+    assert_eq!(std::fs::read(input).unwrap(), bytes);
+    client.app.cloud_projects.stop();
+}

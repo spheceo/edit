@@ -1472,3 +1472,96 @@ fn urlencode(text: &str) -> String {
         })
         .collect()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writer_cut_uses_cumulative_frames_and_serves_a_private_phone_playlist() {
+    if common::ffmpeg().is_none() {
+        eprintln!("no FFmpeg here: cannot prepare a writer proxy");
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home).await;
+    let id = "01234567-1234-1234-1234-123456789abc";
+    let data = edit_server::script::data_of(&live.server.app);
+    let dir = edit_server::script::store::script_dir(&data, id).unwrap();
+    let base = format!("/api/writer/scripts/{id}");
+    test_picture(&dir.join("proxy.mp4"), 2);
+    let script = json!({"id":id,"revision":7,"clips":[
+        {"id":"a","kind":"footage","startMs":0,"endMs":450},
+        {"id":"b","kind":"cut-in","startMs":0,"endMs":450},
+        {"id":"c","kind":"footage","startMs":1000,"endMs":1500}
+    ]});
+    std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    let clock = live
+        .ok(reqwest::Method::GET, &format!("{base}/cut"), None)
+        .await;
+    assert_eq!(clock["frames"], 42);
+    assert_eq!(clock["clips"][0]["end_frame"], 14);
+    assert_eq!(clock["clips"][1]["end_frame"], 27);
+    assert!(clock["clips"][1]["source_start_ms"].is_null());
+    assert_eq!(clock["clips"][2]["source_start_ms"].as_f64(), Some(1000.));
+    assert_eq!(live.get(&format!("{base}/cut?rev=7")).await.json(), clock);
+    assert_eq!(live.get(&format!("{base}/cut?rev=6")).await.status, 410);
+    assert_eq!(
+        live.get(&format!("{base}/playback/live.m3u8?rev=6"))
+            .await
+            .status,
+        410
+    );
+    let asked = live
+        .ok(
+            reqwest::Method::POST,
+            &format!("{base}/playback"),
+            Some(json!({"frame":10})),
+        )
+        .await;
+    assert_eq!(asked["project_rev"], 7);
+    assert!(live.server.app.store.get(id).is_none());
+    assert_eq!(
+        live.get(&format!("/api/projects/script-{id}/playback"))
+            .await
+            .status,
+        404
+    );
+    let started = std::time::Instant::now();
+    loop {
+        let state = live.get(&format!("{base}/playback")).await.json();
+        if state["state"] == "failed" {
+            assert!(
+                state["error"].as_str().unwrap_or_default().contains("GPU"),
+                "{state}"
+            );
+            eprintln!("no GPU here: cannot render the writer playlist");
+            return;
+        }
+        if state["state"] == "ready" {
+            let url = state["url"].as_str().unwrap();
+            assert!(
+                url.starts_with(&format!("{base}/playback/file?v=")),
+                "{url}"
+            );
+            assert_eq!(live.get(url).await.status, 200);
+            break;
+        }
+        assert!(started.elapsed() < PATIENCE, "{state}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let playlist = live
+        .get(&format!("{base}/playback/live.m3u8?rev=7"))
+        .await
+        .text();
+    assert!(playlist.ends_with("#EXT-X-ENDLIST\n"), "{playlist}");
+    let chunk = playlist
+        .lines()
+        .find(|line| line.starts_with("hls/7/"))
+        .unwrap();
+    assert_eq!(
+        live.get(&format!("{base}/playback/{chunk}")).await.status,
+        200
+    );
+    std::fs::remove_file(dir.join("script.json")).unwrap();
+    assert_eq!(
+        live.get(&format!("{base}/playback/{chunk}")).await.status,
+        404
+    );
+}

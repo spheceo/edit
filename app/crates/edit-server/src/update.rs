@@ -65,7 +65,6 @@ struct Answered {
 struct State {
     latest: Option<Release>,
     checked: Option<Instant>,
-    checking: bool,
     phase: &'static str,
     progress: f64,
     error: Option<String>,
@@ -95,6 +94,9 @@ impl Default for Sources {
 }
 
 pub struct Updater {
+    // Drop releases the guard even if a request disappears mid-check.
+    checking: tokio::sync::Mutex<()>,
+    pub(crate) watching_idle: AtomicBool,
     state: Mutex<State>,
     sources: RwLock<Sources>,
     answered: Mutex<HashMap<String, Answered>>,
@@ -103,10 +105,11 @@ pub struct Updater {
 impl Default for Updater {
     fn default() -> Self {
         Self {
+            checking: tokio::sync::Mutex::new(()),
+            watching_idle: AtomicBool::new(false),
             state: Mutex::new(State {
                 latest: None,
                 checked: None,
-                checking: false,
                 phase: "idle",
                 progress: 0.0,
                 error: None,
@@ -198,7 +201,12 @@ pub fn read_channel(home: &Path) -> String {
 pub fn write_channel(home: &Path, channel: &str) -> Result<(), String> {
     let path = home.join("update.json");
     std::fs::create_dir_all(home)
-        .and_then(|()| std::fs::write(&path, format!("{}\n", json!({ "channel": channel }))))
+        .and_then(|()| {
+            crate::files::write_atomic(
+                &path,
+                format!("{}\n", json!({ "channel": channel })).as_bytes(),
+            )
+        })
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -538,30 +546,34 @@ fn snapshot(app: &App) -> Value {
     })
 }
 
-/// The current state, asking GitHub first if it's been a while.
-pub async fn status(app: &App) -> Value {
+/// Read through the cache. An idle update intent needs to distinguish "already
+/// current" from "cannot reach the release server right now".
+pub(crate) async fn refreshed(app: &App) -> Result<Value, String> {
     let updater = &app.updater;
+    let _check = updater.checking.lock().await;
     let due = updater.enabled() && {
-        let mut state = updater.state.lock();
-        let due = !state.checking
-            && state.phase == "idle"
-            && state.checked.is_none_or(|at| at.elapsed() >= CHECK_EVERY);
-        if due {
-            state.checking = true;
-        }
-        due
+        let state = updater.state.lock();
+        state.phase == "idle" && state.checked.is_none_or(|at| at.elapsed() >= CHECK_EVERY)
     };
     if due {
-        // Offline or a GitHub hiccup just means no update to offer; asked again next time.
-        let found = check(updater, &channel_of(app)).await;
+        let channel = channel_of(app);
+        let found = check(updater, &channel).await?;
         let mut state = updater.state.lock();
-        state.checking = false;
-        if let Ok(found) = found {
-            state.latest = found;
-            state.checked = Some(Instant::now());
+        // Settings may have changed while the network request was in flight.
+        // Never install an answer from another channel.
+        if state.channel.as_deref() != Some(channel.as_str()) {
+            return Err("the update channel changed during the check".to_owned());
         }
+        state.latest = found;
+        state.checked = Some(Instant::now());
     }
-    snapshot(app)
+    Ok(snapshot(app))
+}
+
+/// The current state, asking GitHub first if it's been a while. A temporary
+/// outage leaves the last known state visible to the UI.
+pub async fn status(app: &App) -> Value {
+    refreshed(app).await.unwrap_or_else(|_| snapshot(app))
 }
 
 /// Switches channel and asks GitHub again.
@@ -569,9 +581,9 @@ pub async fn set_channel(app: &App, channel: &str) -> Result<Value, String> {
     if channel != "nightly" && channel != "stable" {
         return Err(format!("no such channel: {channel} (nightly or stable)"));
     }
-    write_channel(app.store.home(), channel)?;
     {
         let mut state = app.updater.state.lock();
+        write_channel(app.store.home(), channel)?;
         if state.channel.as_deref() != Some(channel) {
             state.channel = Some(channel.to_owned());
             state.latest = None;
@@ -1057,7 +1069,42 @@ static RESTARTING: AtomicBool = AtomicBool::new(false);
 pub fn restart_into(app: &App, exe: PathBuf) {
     *RESTART_INTO.lock() = Some(exe);
     RESTARTING.store(true, Ordering::Release);
+    app.platform.replacing.store(true, Ordering::Release);
     app.platform.ask_stop();
+}
+
+/// On Linux /proc/self/exe follows the old inode after an atomic upgrade.
+/// Restart the installed file, never the now-unlinked image.
+pub(crate) fn restart_program() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    let exe = installed_program(exe)?;
+    Ok(exe)
+}
+
+#[cfg(target_os = "linux")]
+fn installed_program(exe: PathBuf) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") else {
+        return Ok(exe);
+    };
+    let installed = Path::new(std::ffi::OsStr::from_bytes(path));
+    if installed.is_file() {
+        return Ok(installed.to_owned());
+    }
+    // A downgrade to a single-program release removes edit-server.
+    let legacy = installed.with_file_name("edit");
+    if installed
+        .file_name()
+        .is_some_and(|name| name == "edit-server")
+        && legacy.is_file()
+    {
+        return Ok(legacy);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("no installed program at {}", installed.display()),
+    ))
 }
 
 /// Starts this Edit again where it runs, after `after` (remote support's restart).
@@ -1066,7 +1113,7 @@ pub fn restart_soon(app: &Arc<App>, after: Duration) {
     tokio::spawn(async move {
         tokio::time::sleep(after).await;
         let Some(app) = weak.upgrade() else { return };
-        match std::env::current_exe() {
+        match restart_program() {
             Ok(exe) => restart_into(&app, exe),
             Err(error) => diag::error("update", &format!("could not restart: {error}")),
         }
@@ -1134,6 +1181,46 @@ mod tests {
             app_bundle(Path::new("/x/Edit.app/Contents/Frameworks/y")),
             None
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_program_restarts_into_the_new_file() {
+        let bin = tempfile::tempdir().unwrap();
+        let server = bin.path().join("edit-server");
+        let old = bin.path().join("edit-server (deleted)");
+        assert!(installed_program(old.clone()).is_err());
+        let legacy = bin.path().join("edit");
+        std::fs::write(&legacy, "legacy").unwrap();
+        assert_eq!(installed_program(old.clone()).unwrap(), legacy);
+        std::fs::write(&server, "new").unwrap();
+        assert_eq!(installed_program(old).unwrap(), server);
+        assert_eq!(installed_program(server.clone()).unwrap(), server);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_check_can_be_retried_without_losing_the_idle_request() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path().to_owned())).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        app.updater.use_sources(|sources| {
+            sources.api = format!("http://{}/releases", listener.local_addr().unwrap());
+            sources.feed = None;
+            sources.enabled = Some(true);
+        });
+        let other = app.clone();
+        let request = tokio::spawn(async move { status(&other).await });
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        request.abort();
+        let _ = request.await;
+        drop(socket);
+        drop(listener);
+        assert!(app.updater.checking.try_lock().is_ok());
+        assert!(refreshed(&app).await.is_err());
+        assert!(app.updater.state.lock().checked.is_none());
     }
 
     #[test]

@@ -14,9 +14,10 @@
 //! waits there by what its failure is (the person gives another link or goes on without it: `replace_footage`,
 //! `skip_footage`) and is tried again by itself. The first prompt waits for it (`agent/first_prompt.rs`).
 //!
-//! Not here (yet): a cloud-mode import (excerpts cut from R2, proxies only on this computer), posts and finished
-//! videos as footage, the narration recording linked in a Doc, the quietest-instant cut from peaks, and giving up on
-//! a file after its third failed try.
+//! Script downloads run in three lanes. Per-file retries survive a restart, and a permanent gap is recorded
+//! as a question only when other footage can actually play.
+
+mod reuse_cases;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,12 +25,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use edit_core::{Project, ScriptBlock, Style};
+use futures_util::{stream, StreamExt};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use crate::failure::Failure;
 use crate::files::now_ms;
-use crate::jobs::{Job, Resume, Resumers, State};
+use crate::jobs::{Job, Resume, Resumers, Settled, State, Until};
 use crate::project_script::{laid_out, missing_files, pending_case, placed};
 use crate::script::preview;
 use crate::transcribe::Word;
@@ -170,6 +172,7 @@ fn finish(app: &App, id: &str) {
         job.remove("error");
         job.remove("retry_at");
     });
+    crate::missing_media::follow_unanswered(app, id);
 }
 
 fn fail(app: &App, id: &str, error: &str) {
@@ -206,6 +209,11 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
     let began = Instant::now();
     let mut args = Map::new();
     args.insert("recut".to_owned(), json!(recut));
+    if let Some(previous) = app.jobs.get(&crate::jobs::key_of(KIND, &id, "")) {
+        if let Some(tries) = previous.args.get("file_tries") {
+            args.insert("file_tries".into(), tries.clone());
+        }
+    }
     let key = app.jobs.begin(KIND, &id, args, "", Some("downloading"));
     match import(&app, &key, &id, recut).await {
         Ok(None) => {
@@ -220,8 +228,9 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
                 ),
             );
         }
-        Ok(Some(failure)) => {
-            let at = app.jobs.wait(&key, &failure, Some("waiting for footage"));
+        Ok(Some(wait)) => {
+            let at = wait.retry_at;
+            app.jobs.settle_with(&key, State::Waiting, wait);
             change(&app, &id, |job| {
                 if let Some(at) = at {
                     job.insert("retry_at".to_owned(), json!(at));
@@ -243,80 +252,227 @@ async fn import(
     key: &str,
     id: &str,
     recut: bool,
-) -> Result<Option<Failure>, String> {
+) -> Result<Option<Settled>, String> {
     let live = app.store.get(id).ok_or("the project is gone")?;
     let project = Arc::clone(&live.project);
     let files = missing_files(&project);
     let mut done: Vec<(String, Vec<Excerpt>)> = Vec::new();
     let mut origins: HashMap<PathBuf, String> = HashMap::new();
-    let mut failed: Vec<(String, String)> = Vec::new();
-    for file in &files {
-        file_row(app, id, file, |row| {
-            row.insert("state".to_owned(), json!("downloading"));
-            row.remove("error");
-            row.remove("why");
-        });
-        match fetch(app, key, id, &project, file).await {
-            Ok(path) => {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-                file_row(app, id, file, |row| {
-                    row.insert("state".to_owned(), json!("cutting"));
-                    row.insert("name".to_owned(), json!(name));
-                    row.insert("bytes".to_owned(), json!(bytes));
-                    row.insert("total".to_owned(), json!(bytes));
-                });
-                let ranges = crate::script_layout::file_ranges(&project, file);
-                match excerpts(&path, &ranges).await {
-                    Ok(cut) => {
-                        file_row(app, id, file, |row| {
-                            row.insert("state".to_owned(), json!("done"));
-                        });
-                        if let Some(from) = origin_of(file) {
-                            for excerpt in &cut {
-                                origins.insert(
-                                    excerpt.path.clone(),
-                                    excerpt_origin(&from, excerpt, &path),
-                                );
-                            }
-                        }
-                        done.push((file.clone(), cut));
+    let mut failed: Vec<(String, Failure)> = Vec::new();
+    let previous = app
+        .jobs
+        .get(key)
+        .and_then(|job| job.args.get("file_tries").cloned())
+        .unwrap_or_default();
+    let mut attempts = Map::new();
+    // Poll at most three downloads at a time. Collect errors and successful excerpts in script order.
+    let downloads = stream::iter(files.iter().cloned().enumerate()).map(|(index, file)| {
+        let project = Arc::clone(&project);
+        async move {
+            let outcome = download_file(app, key, id, &project, &file).await;
+            (index, file, outcome)
+        }
+    });
+    let mut results = downloads.buffer_unordered(3).collect::<Vec<_>>().await;
+    results.sort_by_key(|(index, _, _)| *index);
+    let mut all_lost = true;
+    let now = now_ms();
+    let mut retry_at: Option<u64> = None;
+    let mut person = false;
+    for (_, file, outcome) in results {
+        match outcome {
+            Ok((path, cut)) => {
+                if let Some(from) = origin_of(&file) {
+                    for excerpt in &cut {
+                        origins.insert(excerpt.path.clone(), excerpt_origin(&from, excerpt, &path));
                     }
-                    Err(error) => failed.push((file.clone(), error)),
                 }
+                done.push((file, cut));
             }
-            Err(error) => failed.push((file.clone(), error)),
-        }
-        if let Some((_, error)) = failed.last().filter(|(one, _)| one == file) {
-            let why = crate::failure::kind_of(&Failure::new(error.clone())).name();
-            diag::warn(
-                "script",
-                &format!("{id}: footage {file} didn't come in: {error}"),
-            );
-            file_row(app, id, file, |row| {
-                row.insert("state".to_owned(), json!("failed"));
-                row.insert("error".to_owned(), json!(error));
-                row.insert("why".to_owned(), json!(why));
-            });
+            Err(error) => {
+                let tries = previous
+                    .get(&file)
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default()
+                    .saturating_add(1);
+                attempts.insert(file.clone(), json!(tries));
+                let failure = if preview::post_url(&file).is_some()
+                    && crate::script::posts::needs_person(&error)
+                {
+                    Failure::of(crate::failure::Kind::Person, diag::scrub(&error))
+                } else {
+                    Failure::new(diag::scrub(&error))
+                };
+                let kind = crate::failure::kind_of(&failure);
+                let lost = give_up(kind, tries);
+                all_lost &= lost;
+                let automatic = crate::failure::waits_by_itself(kind);
+                person |= !automatic;
+                let next = crate::failure::next_try(
+                    kind,
+                    tries - 1,
+                    now,
+                    Some(&failure),
+                    app.jobs.encoder_is_busy(),
+                );
+                if let Some(next) = next {
+                    retry_at = Some(retry_at.map_or(next, |at| at.min(next)));
+                }
+                diag::warn(
+                    "script",
+                    &format!("{id}: footage {file} didn't come in: {}", failure.message),
+                );
+                file_row(app, id, &file, |row| {
+                    if let Some(at) = next {
+                        row.insert("retry_at".into(), json!(at));
+                    } else {
+                        row.remove("retry_at");
+                    }
+                    row.insert("tries".into(), json!(tries));
+                    row.insert(
+                        "state".into(),
+                        json!(if automatic { "waiting" } else { "failed" }),
+                    );
+                    row.insert("error".into(), json!(failure.message));
+                    row.insert("why".into(), json!(kind.name()));
+                });
+                failed.push((file, failure));
+            }
         }
     }
-    if let Some((_, first)) = failed.first() {
-        let line = format!(
-            "{} of {} files couldn't be downloaded: {first}",
-            failed.len(),
-            files.len()
-        );
-        change(app, id, |job| {
-            job.insert("state".to_owned(), json!("waiting"));
-            job.insert("error".to_owned(), json!(line));
+    app.jobs.patch(
+        key,
+        Map::from_iter([("file_tries".into(), Value::Object(attempts))]),
+    );
+    if !failed.is_empty() && all_lost && !pending_case(&project) {
+        let lost: HashMap<_, _> = failed
+            .iter()
+            .map(|(file, failure)| {
+                (
+                    file.clone(),
+                    (
+                        crate::project_state::footage_label(&project, file),
+                        &failure.message,
+                    ),
+                )
+            })
+            .collect();
+        let rest = project.script.iter().flat_map(|script| &script.blocks).any(|block| {
+            matches!(block, ScriptBlock::Footage { file, .. } if !lost.contains_key(file) && !crate::project_script::gone_without(block))
         });
-        return Ok(Some(Failure::new(first.clone())));
+        if rest {
+            app.store.update(id, "script", |edited| {
+                if pending_case(edited) || missing_files(edited) != files {
+                    return Err("The script changed while its footage was downloading. Try the import again.".into());
+                }
+                let available: HashSet<_> = edited.media.iter().map(|item| item.id.as_str()).collect();
+                for block in edited.script.iter_mut().flat_map(|script| &mut script.blocks) {
+                    if crate::project_script::gone_without(block) { continue; }
+                    if let ScriptBlock::Footage { file, notes, media, media_start, .. } = block {
+                        if media.as_deref().is_some_and(|key| available.contains(key)) {continue;}
+                        if let Some((name, why)) = lost.get(file) {
+                            *media = None;
+                            *media_start = None;
+                            notes.push(format!("{}{name}", crate::project_script::GONE_WITHOUT_NOTE));
+                            notes.push(format!("{}{why}", crate::project_state::UNANSWERED_NOTE));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            failed.clear();
+        }
     }
-    place(app, id, &done, &origins, recut).await?;
-    Ok(None)
+    if !failed.is_empty() {
+        let count = failed.len();
+        failed.sort_by_key(|(_, f)| crate::failure::waits_by_itself(crate::failure::kind_of(f)));
+        if let Some((_, first)) = failed.into_iter().next() {
+            let line = format!(
+                "{count} of {} files couldn't be downloaded: {}",
+                files.len(),
+                first.message
+            );
+            change(app, id, |job| {
+                job.insert("state".into(), json!("waiting"));
+                job.insert("error".into(), json!(line));
+            });
+            return Ok(Some(Settled {
+                retry_at,
+                until: retry_at.is_none().then_some(if person {
+                    Until::Person
+                } else {
+                    Until::Encoder
+                }),
+                step: Some(
+                    if person {
+                        "waiting for the person"
+                    } else if retry_at.is_none() {
+                        "waiting for the encoder"
+                    } else {
+                        "waiting for footage"
+                    }
+                    .into(),
+                ),
+                ..Settled::default()
+            }));
+        }
+    }
+    match place(app, id, &done, &origins, recut).await {
+        Err(error) if crate::failure::CREDIT.is_match(&error) => {
+            change(app, id, |job| {
+                job.insert("state".into(), json!("waiting"));
+                job.insert("error".into(), json!(error));
+            });
+            Ok(Some(Settled {
+                retry_at: crate::failure::next_try(
+                    crate::failure::Kind::Quota,
+                    0,
+                    now_ms(),
+                    None,
+                    false,
+                ),
+                step: Some("waiting for credit".to_owned()),
+                ..Settled::default()
+            }))
+        }
+        result => result.map(|()| None),
+    }
+}
+
+fn give_up(kind: crate::failure::Kind, tries: u64) -> bool {
+    !crate::failure::waits_by_itself(kind) || (kind == crate::failure::Kind::Passing && tries >= 3)
+}
+
+async fn download_file(
+    app: &Arc<App>,
+    key: &str,
+    id: &str,
+    project: &Project,
+    file: &str,
+) -> Result<(PathBuf, Vec<Excerpt>), String> {
+    file_row(app, id, file, |row| {
+        row.insert("state".to_owned(), json!("downloading"));
+        row.remove("error");
+        row.remove("why");
+    });
+    let path = fetch(app, key, id, project, file).await?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+    file_row(app, id, file, |row| {
+        row.insert("state".to_owned(), json!("cutting"));
+        row.insert("name".to_owned(), json!(name));
+        row.insert("bytes".to_owned(), json!(bytes));
+        row.insert("total".to_owned(), json!(bytes));
+    });
+    let ranges = crate::script_layout::file_ranges(project, file);
+    let cut = excerpts(&path, &ranges).await?;
+    file_row(app, id, file, |row| {
+        row.insert("state".into(), json!("done"));
+    });
+    Ok((path, cut))
 }
 
 /// Where a script's footage file is fetched from, as a media's `origin`: a YouTube video or a Drive file. None for a
@@ -361,6 +517,10 @@ fn relative_escapes(dir: &Path, path: &Path) -> bool {
     path.components()
         .any(|part| matches!(part, std::path::Component::ParentDir))
         || !path.starts_with(dir)
+        || match (dir.canonicalize(), path.canonicalize()) {
+            (Ok(root), Ok(actual)) => !actual.starts_with(root),
+            _ => true,
+        }
 }
 
 /// The shared original's key a block's notes name ("Shared original: <key>").
@@ -382,8 +542,15 @@ fn shared_key(project: &Project, file: &str) -> Option<String> {
         })
 }
 
+fn source_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
+}
+
 /// Brings footage file `file` to this computer.
-async fn fetch(
+pub(crate) async fn fetch(
     app: &Arc<App>,
     key: &str,
     id: &str,
@@ -393,7 +560,13 @@ async fn fetch(
     if let Some(path) = script_copy(app, project, file) {
         return Ok(path);
     }
+    if let Some(url) = preview::post_url(file) {
+        return crate::script::posts::download(app, &url, &drive_dir(app).join("posts")).await;
+    }
     if let Some(video) = file.strip_prefix("youtube:") {
+        if !source_id(video) {
+            return Err("Invalid YouTube file id".into());
+        }
         let dest = drive_dir(app)
             .join("youtube")
             .join(video)
@@ -403,6 +576,9 @@ async fn fetch(
         return Ok(dest);
     }
     if let Some(hex) = file.strip_prefix("sha256:") {
+        if !source_id(hex) {
+            return Err("Invalid shared file id".into());
+        }
         let original = shared_key(project, file)
             .filter(|original| {
                 original.starts_with(&format!("edit/originals/sha256/{hex}/"))
@@ -419,7 +595,7 @@ async fn fetch(
         )
         .await;
     }
-    if preview::post_url(file).is_some() || file.contains(':') {
+    if !source_id(file) {
         return Err(format!(
             "Footage from {file} can't be brought in on this version of Edit's server yet: give a Drive or YouTube link for it."
         ));
@@ -870,6 +1046,18 @@ pub fn align(
     end: f64,
     pads: (f64, f64),
 ) -> (Option<f64>, Option<f64>) {
+    align_waveform(words, &[], cue, start, end, pads)
+}
+
+fn align_waveform(
+    words: &[Word],
+    peaks: &[u8],
+    cue: &[String; 2],
+    start: f64,
+    end: f64,
+    pads: (f64, f64),
+) -> (Option<f64>, Option<f64>) {
+    const SETTLE: f64 = 0.06;
     let nearest = |wanted: Option<String>, time: f64, at: &dyn Fn(&Word) -> f64| -> Option<usize> {
         let wanted = wanted?;
         let mut best: Option<(u8, f64, usize)> = None;
@@ -900,7 +1088,12 @@ pub fn align(
             .filter(|previous| previous.end <= word.start)
             .map(|previous| previous.end);
         let cut = match before {
-            Some(before) if word.start - before < RUN_ON => word.start,
+            Some(before) if word.start - before < RUN_ON => reuse_cases::quiet(
+                peaks,
+                (word.start - SETTLE).max(before),
+                word.start + SETTLE.min((word.end - word.start).max(0.0)) / 2.,
+                word.start,
+            ),
             Some(before) => (word.start - pads.0).max((before + NEIGHBOUR_GAP).min(word.start)),
             None => word.start - pads.0,
         };
@@ -913,7 +1106,12 @@ pub fn align(
             .filter(|next| next.start >= word.end)
             .map(|next| next.start);
         let cut = match after {
-            Some(after) if after - word.end < RUN_ON => word.end,
+            Some(after) if after - word.end < RUN_ON => reuse_cases::quiet(
+                peaks,
+                word.end - SETTLE.min((word.end - word.start).max(0.0)) / 2.,
+                (word.end + SETTLE).min(after),
+                word.end,
+            ),
             Some(after) => (word.end + pads.1).min((after - NEIGHBOUR_GAP).max(word.end)),
             None => word.end + pads.1,
         };
@@ -952,6 +1150,13 @@ async fn words_for(app: &Arc<App>, path: &str, has_audio: bool) -> Option<Vec<Wo
             return Some(found.words);
         }
         let status = app.media.status(path);
+        if status
+            .transcript_error
+            .as_deref()
+            .is_some_and(|error| crate::failure::CREDIT.is_match(error))
+        {
+            return None;
+        }
         if matches!(
             status.transcript,
             crate::media::Stage::Failed | crate::media::Stage::Skipped
@@ -984,7 +1189,7 @@ async fn place(
             )
         })
         .collect();
-    if !paths.is_empty() {
+    let by_input = if !paths.is_empty() {
         let imported = {
             let (app, id) = (Arc::clone(app), id.to_owned());
             tokio::task::spawn_blocking(move || {
@@ -997,7 +1202,10 @@ async fn place(
             return Err(error.clone());
         }
         crate::import::remember_added(app, id, &imported.added);
-    }
+        imported.by_input
+    } else {
+        HashMap::new()
+    };
     let files: HashMap<String, Vec<Excerpt>> = done.iter().cloned().collect();
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1048,8 +1256,15 @@ async fn place(
             {
                 *end = found.to;
             }
-            let Some(media_id) = by_path.get(&canonical(&found.path)) else {
-                continue;
+            let Some(media_id) = by_input
+                .get(&found.path)
+                .filter(|id| project.media.iter().any(|item| &item.id == *id))
+                .or_else(|| by_path.get(&canonical(&found.path)))
+            else {
+                return Err(
+                    "The imported footage is no longer in the project. Retry the import."
+                        .to_owned(),
+                );
             };
             *media = Some(media_id.clone());
             *media_start = (found.from > 0.0).then_some(found.from);
@@ -1059,17 +1274,20 @@ async fn place(
     // The words that time each cut.
     set_state(app, id, "transcribing");
     let mut heard: HashMap<String, Vec<Word>> = HashMap::new();
+    let mut waveforms = HashMap::new();
     let wanted: HashSet<String> = live
         .project
         .script
         .iter()
         .flat_map(|script| &script.blocks)
+        .filter(|block| !pending_case(&live.project) || !placed(&live.project, block))
         .filter_map(|block| match block {
             ScriptBlock::Footage {
                 media: Some(media),
-                words: Some(_),
+                words,
+                label,
                 ..
-            } => Some(media.clone()),
+            } if words.is_some() || preview::reuse_case_of(label).is_some() => Some(media.clone()),
             _ => None,
         })
         .collect();
@@ -1080,13 +1298,73 @@ async fn place(
         };
         match words_for(app, &media.path, media.has_audio).await {
             Some(words) => {
+                if let Ok(peaks) = std::fs::read(app.media.paths(&media.path).peaks) {
+                    waveforms.insert(media_id.clone(), peaks);
+                }
                 heard.insert(media_id.clone(), words);
             }
-            None => late += 1,
+            None => {
+                if let Some(error) = app
+                    .media
+                    .status(&media.path)
+                    .transcript_error
+                    .filter(|message| crate::failure::CREDIT.is_match(message))
+                {
+                    return Err(error);
+                }
+                late += 1;
+            }
         }
     }
     if late > 0 {
         after_line(app, id, "words", "failed", Some(&format!("{late} of {} files' words didn't come in time: their ranges are cut on the script's times", wanted.len())));
+    }
+    // Find the requested case before taking the store lock. A block may have moved while we waited.
+    let mut cases = HashMap::new();
+    let mut problems = Vec::new();
+    for block in live.project.script.iter().flat_map(|script| &script.blocks) {
+        let ScriptBlock::Footage {
+            file,
+            label,
+            media: Some(media_id),
+            media_start,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        let Some(number) = preview::reuse_case_of(label) else {
+            continue;
+        };
+        if pending_case(&live.project) && placed(&live.project, block) {
+            continue;
+        }
+        let Some(media) = live.project.media(media_id) else {
+            continue;
+        };
+        let key = (media_id.clone(), number);
+        if cases.contains_key(&key) {
+            continue;
+        }
+        let result = if media_start.unwrap_or_default() != 0.0 {
+            Err("only part of the video was downloaded".to_owned())
+        } else {
+            let words = heard.get(media_id).map_or(&[][..], Vec::as_slice);
+            reuse_cases::find(app, file, number, media, words).await
+        };
+        let span = result.unwrap_or_else(|why| {
+            problems.push(format!("Case {number} of “{}” wasn't found: {why}. The whole available video plays there. Trim it to the case on the timeline.", media.name));
+            let offset=media_start.unwrap_or_default();
+            [offset, offset+media.duration]
+        });
+        cases.insert(key, span);
+    }
+    if !cases.is_empty() {
+        if problems.is_empty() {
+            after_line(app, id, "reuse", "done", None);
+        } else {
+            after_line(app, id, "reuse", "failed", Some(&problems.join(" ")));
+        }
     }
     set_state(app, id, "placing");
     app.store.update(id, "script", |project| {
@@ -1104,6 +1382,13 @@ async fn place(
             if inserting && placed_before.get(index).copied().unwrap_or(false) {
                 continue;
             }
+            if let ScriptBlock::Footage { start, end, label, media: Some(media), cut, .. } = block {
+                if let Some(span) = preview::reuse_case_of(label).and_then(|number| cases.get(&(media.clone(),number))) {
+                    [*start, *end] = *span;
+                    *cut = None;
+                    continue;
+                }
+            }
             let ScriptBlock::Footage { start, end, label, media: Some(media), media_start, words: Some(cue), cut, .. } = block else {
                 continue;
             };
@@ -1112,7 +1397,7 @@ async fn place(
             }
             let Some(words) = heard.get(media.as_str()) else { continue };
             let offset = media_start.unwrap_or(0.0);
-            let (cut_in, cut_out) = align(words, cue, *start - offset, *end - offset, pads_of(&shapes, index));
+            let (cut_in, cut_out) = align_waveform(words,waveforms.get(media.as_str()).map_or(&[][..],Vec::as_slice), cue, *start - offset, *end - offset, pads_of(&shapes, index));
             *cut = if cut_in.is_some() || cut_out.is_some() {
                 Some([cut_in.map_or(*start, |at| at + offset), cut_out.map_or(*end, |at| at + offset)])
             } else {
@@ -1138,6 +1423,7 @@ async fn place(
 pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
     let live = app.store.get(id).ok_or("no such project")?;
     let mut heard: HashMap<String, Vec<Word>> = HashMap::new();
+    let mut waveforms = HashMap::new();
     for block in live.project.script.iter().flat_map(|script| &script.blocks) {
         if let ScriptBlock::Footage {
             media: Some(media),
@@ -1154,6 +1440,13 @@ pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
                 .media(media)
                 .and_then(|media| crate::hearing::transcript_of(app, &media.path))
             {
+                if let Some(peaks) = live
+                    .project
+                    .media(media)
+                    .and_then(|item| std::fs::read(app.media.paths(&item.path).peaks).ok())
+                {
+                    waveforms.insert(media.clone(), peaks);
+                }
                 heard.insert(media.clone(), found.words);
             }
         }
@@ -1184,8 +1477,9 @@ pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
                 continue;
             };
             let offset = media_start.unwrap_or(0.0);
-            let (cut_in, cut_out) = align(
+            let (cut_in, cut_out) = align_waveform(
                 words,
+                waveforms.get(media).map_or(&[][..], Vec::as_slice),
                 cue,
                 start - offset,
                 end - offset,
@@ -1429,5 +1723,44 @@ mod tests {
         assert!((cut_out.unwrap() - 12.4).abs() < 1e-9);
         assert_eq!(likeness("Priuses", "prius"), Some(1));
         assert_eq!(likeness("he", "she"), None);
+    }
+    #[test]
+    fn close_words_use_a_quiet_frame_without_trimming_speech() {
+        let words = [
+            word("before", 0.5, 0.9),
+            word("next", 1., 1.3),
+            word("now", 1.4, 2.),
+            word("after", 2.1, 2.4),
+        ];
+        let mut peaks = vec![180; 250];
+        *peaks.get_mut(97).unwrap() = 0;
+        *peaks.get_mut(205).unwrap() = 0;
+        let cue = ["next".to_owned(), "now".to_owned()];
+        let pads = (WORD_PAD, WORD_PAD);
+        assert_eq!(
+            align_waveform(&words, &peaks, &cue, 1., 2., pads),
+            (Some(0.97), Some(2.05))
+        );
+        assert_eq!(align(&words, &cue, 1., 2., pads), (Some(1.), Some(2.)));
+    }
+
+    #[test]
+    fn only_missing_and_repeated_transient_files_are_offered_for_replacement() {
+        use crate::failure::Kind;
+        assert!(!give_up(Kind::Passing, 2));
+        assert!(give_up(Kind::Passing, 3));
+        assert!(give_up(Kind::Person, 1));
+        for kind in [
+            Kind::Quota,
+            Kind::Encoder,
+            Kind::Room,
+            Kind::Signin,
+            Kind::Limit,
+        ] {
+            assert!(!give_up(kind, 100));
+        }
+        assert!(!source_id("../dir"));
+        assert!(!source_id("/absolute"));
+        assert!(source_id("file_4-a"));
     }
 }

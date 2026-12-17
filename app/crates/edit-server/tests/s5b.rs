@@ -148,7 +148,7 @@ async fn r2(
                 Some(bytes) => {
                     let size = bytes.len();
                     world.objects.insert(to, bytes);
-                    json!({ "size": size })
+                    json!({ "ok": true, "size": size })
                 }
                 None => return refused(StatusCode::NOT_FOUND, "NoSuchKey"),
             }
@@ -2250,4 +2250,190 @@ fn a_single_program_rollback_replaces_the_cli_and_retires_the_server() {
         std::fs::read_to_string(bin.path().join("edit-server.prev")).unwrap(),
         "server"
     );
+}
+#[tokio::test]
+async fn archive_restarts_verify_the_file_and_never_replace_a_newer_export() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    let id = "movie";
+    let path = home.path().join("movie.mp4");
+    let remote = "edit/exports/movie/movie.mp4";
+    let bytes = noise(4096, 11);
+    std::fs::write(&path, &bytes).unwrap();
+    remember(&client, id, &path, 30);
+    let record = app.exports.list(app.store.home(), id).remove(0).0;
+    let args = json!({"output":path,"key":remote,"record":record});
+    let resume = edit_server::exports::resumers(app)
+        .remove("archive")
+        .unwrap();
+    let run = || {
+        app.jobs.begin(
+            "archive",
+            id,
+            args.as_object().unwrap().clone(),
+            "",
+            Some("uploading"),
+        )
+    };
+    let job = run();
+    assert!(resume(app.jobs.get(&job).unwrap()).await.is_ok());
+    until("archive confirmed", || app.jobs.get(&job).is_none()).await;
+    let saved = app.exports.list(app.store.home(), id).remove(0).0;
+    assert_eq!(saved.cloud_key.as_deref(), Some(remote));
+    assert_eq!(mock.world.lock().unwrap().objects[remote], bytes);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // Killed after verification but before exports.json was updated. The
+    // already uploaded version is rediscovered even if the file has gone.
+    app.exports.remember(app.store.home(), id, record.clone());
+    std::fs::remove_file(&path).unwrap();
+    let job = run();
+    assert!(resume(app.jobs.get(&job).unwrap()).await.is_ok());
+    until("archive rediscovered", || app.jobs.get(&job).is_none()).await;
+    assert_eq!(app.exports.list(app.store.home(), id).remove(0).0, saved);
+    for endpoint in ["/api/projects/movie/exports/file", "/api/exports/file"] {
+        let response = client
+            .get(&format!("{endpoint}?path={}", path.display()))
+            .await;
+        assert_eq!(response.status, StatusCode::FOUND);
+    }
+    let mut wrong = saved.clone();
+    wrong.cloud_key = Some("edit/exports/someone-else/movie.mp4".to_owned());
+    app.exports.remember(app.store.home(), id, wrong);
+    assert_eq!(
+        client
+            .get(&format!(
+                "/api/projects/movie/exports/file?path={}",
+                path.display()
+            ))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    app.exports.remember(app.store.home(), id, saved.clone());
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(remote.to_owned(), vec![1, 2, 3]);
+    assert!(reviews::fetch_export(app, id).await.is_err());
+    assert!(!path.exists());
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(remote.to_owned(), bytes.clone());
+    let fetched = reviews::fetch_export(app, id).await.unwrap();
+    assert_eq!(fetched["path"], path.to_string_lossy().as_ref());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    let mut replacement = record;
+    replacement.finished_ms += 1;
+    app.exports
+        .remember(app.store.home(), id, replacement.clone());
+    let job = run();
+    assert!(resume(app.jobs.get(&job).unwrap()).await.is_ok());
+    until("superseded archive crossed off", || {
+        app.jobs.get(&job).is_none()
+    })
+    .await;
+    assert_eq!(
+        app.exports.list(app.store.home(), id).remove(0).0,
+        replacement
+    );
+}
+
+#[tokio::test]
+async fn a_refused_cloud_copy_never_promises_a_missing_review_download() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    app.reviews.set_timing(|timing| timing.full_tries = 1);
+    let id = "video";
+    let remote = "edit/exports/video/missing.mp4";
+    let path = home.path().join("missing.mp4");
+    let record: ExportRecord = serde_json::from_value(json!({
+        "path":path,"name":"missing.mp4","finished_ms":1,"seconds":1,"bytes":4,
+        "frames":30,"whole":true,"format":"mp4","cloudKey":remote
+    }))
+    .unwrap();
+    app.exports.remember(app.store.home(), id, record);
+    let full = reviews::Full {
+        language: None,
+        name: "Video".to_owned(),
+        path: path.to_string_lossy().into_owned(),
+        key: "edit/reviews/video/test/full.mp4".to_owned(),
+    };
+    reviews::full_behind(app, id, &full, Some(1), id).await;
+    let calls = called(&mock, "reviews:setMeta");
+    assert!(!calls.is_empty());
+    assert!(calls
+        .iter()
+        .all(|args| !args["meta"]["fullKey"].is_string()));
+    assert!(app
+        .jobs
+        .list()
+        .iter()
+        .any(|job| job.kind == "full" && job.live()));
+
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(remote.to_owned(), vec![1, 2, 3, 4]);
+    reviews::full_behind(app, id, &full, Some(1), id).await;
+    assert_eq!(
+        mock.world.lock().unwrap().objects[&full.key],
+        vec![1, 2, 3, 4]
+    );
+    assert!(called(&mock, "reviews:setMeta")
+        .iter()
+        .any(|args| args["meta"]["fullKey"] == full.key));
+}
+
+#[tokio::test]
+async fn deleting_a_review_preserves_a_legacy_exports_last_copy() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    let id = "legacy";
+    let old = "edit/reviews/legacy/old/full.mp4";
+    let path = home.path().join("video.mp4");
+    let record: ExportRecord = serde_json::from_value(json!({
+        "path":path,"name":"video.mp4","finished_ms":1,"seconds":1,
+        "bytes":4,"frames":30,"whole":true,"format":"mp4","cloudKey":old
+    }))
+    .unwrap();
+    app.exports.remember(app.store.home(), id, record);
+    reviews::update(app, |state| {
+        state.insert(
+            "shared".into(),
+            json!({"legacy":{"url":"https://review.local/r/old","reviewId":"old","versions":[]}}),
+        );
+    });
+    assert!(reviews::remove_link(app, id).await.is_err());
+    assert!(called(&mock, "reviews:remove").is_empty());
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(old.to_owned(), vec![3, 4, 5, 6]);
+    reviews::remove_link(app, id).await.unwrap();
+    let key = app
+        .exports
+        .list(app.store.home(), id)
+        .remove(0)
+        .0
+        .cloud_key
+        .unwrap();
+    assert!(key.starts_with("edit/exports/legacy/"));
+    assert_eq!(mock.world.lock().unwrap().objects[&key], vec![3, 4, 5, 6]);
+    assert!(!mock.world.lock().unwrap().objects.contains_key(old));
 }

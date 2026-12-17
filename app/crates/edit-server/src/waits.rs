@@ -319,6 +319,7 @@ pub struct Waits {
     /// When this run started: a table row running from before it is its resumer's (`idle`).
     started_ms: u64,
     versions_seen: Mutex<HashMap<String, (u64, CloudReview)>>,
+    uploads: Mutex<HashMap<String, live::UploadMeter>>,
     /// Watches being looked at now, and each one's first moment it couldn't tell.
     looking: Mutex<HashSet<String>>,
     untellable: Mutex<HashMap<String, Option<u64>>>,
@@ -331,6 +332,7 @@ impl Default for Waits {
             others: RwLock::new(Arc::new(Nothing)),
             started_ms: now_ms(),
             versions_seen: Mutex::new(HashMap::new()),
+            uploads: Mutex::default(),
             looking: Mutex::new(HashSet::new()),
             untellable: Mutex::new(HashMap::new()),
             timing: Timing::default(),
@@ -526,6 +528,15 @@ fn stalled(app: &App, job: Option<&Job>, what: &str) -> Option<Outcome> {
                 .with(json!({ "job": job.key, "why": job.why })),
         );
     }
+    if job.state == State::GivenUp {
+        return Some(
+            Outcome::failed(format!(
+                "{what} was given up: {}",
+                job.given_up.as_deref().unwrap_or("?")
+            ))
+            .with(json!({"job":job.key})),
+        );
+    }
     if job.state == State::Failed {
         return Some(
             Outcome::failed(format!(
@@ -556,7 +567,8 @@ fn stalled(app: &App, job: Option<&Job>, what: &str) -> Option<Outcome> {
 fn stalled_since(app: &App, job: Option<&Job>, what: &str, since: u64) -> Option<Outcome> {
     let stop = stalled(app, job, what)?;
     let old_failure = job.is_some_and(|job| {
-        job.state == State::Failed && job.updated_ms < since.saturating_sub(RECENT_MS)
+        matches!(job.state, State::Failed | State::GivenUp)
+            && job.updated_ms < since.saturating_sub(RECENT_MS)
     });
     (!old_failure).then_some(stop)
 }
@@ -1029,6 +1041,9 @@ fn check_full(app: &App, spec: &Spec, project: &str) -> Result<Outcome, String> 
     let others = app.waits.others();
     let recent = spec.since.saturating_sub(RECENT_MS);
     let share = app.jobs.get(&key_of("share", project, ""));
+    if let Some(stop) = stalled_since(app, share.as_ref(), "the share", spec.since) {
+        return Ok(stop);
+    }
     if let Some(share) = share
         .as_ref()
         .filter(|job| job.live() && job.state != State::Waiting)
@@ -1038,14 +1053,6 @@ fn check_full(app: &App, spec: &Spec, project: &str) -> Result<Outcome, String> 
             .or_else(|| share.step.clone())
             .unwrap_or_else(|| "sharing".to_owned());
         return Ok(Outcome::pending(format!("the review isn't up yet: {line}")));
-    }
-    if let Some(share) = share
-        .as_ref()
-        .filter(|job| job.state == State::Failed && job.updated_ms >= recent)
-    {
-        if let Some(stop) = stalled(app, Some(share), "the share") {
-            return Ok(stop);
-        }
     }
     // Every language's file is its own row: one still going is what's waited on.
     let mut fulls: Vec<Job> = app
@@ -1060,15 +1067,24 @@ fn check_full(app: &App, spec: &Spec, project: &str) -> Result<Outcome, String> 
         .find(|one| one.live())
         .or_else(|| fulls.first())
         .cloned();
-    let waiting_share = share.as_ref().filter(|job| job.state == State::Waiting);
-    let stop = stalled(app, full.as_ref(), "the full-quality upload")
-        .or_else(|| stalled(app, waiting_share, "the share"));
-    if let Some(stop) = stop {
-        let old_failure = full
-            .as_ref()
-            .is_some_and(|full| full.state == State::Failed && full.updated_ms < recent);
-        if !old_failure {
-            return Ok(stop);
+    // A newer language finishing must not hide another file failing or
+    // stalling in the same review. Ignore failures from older versions.
+    let version = full.as_ref().and_then(|job| job.args.get("version"));
+    let source = full.as_ref().and_then(|job| job.args.get("sourceId"));
+    for job in &fulls {
+        let sibling = version.is_some()
+            && job.args.get("version") == version
+            && job.args.get("sourceId") == source;
+        if job.live()
+            || sibling
+            || full
+                .as_ref()
+                .is_some_and(|selected| selected.key == job.key)
+        {
+            if let Some(stop) = stalled_since(app, Some(job), "the full-quality upload", spec.since)
+            {
+                return Ok(stop);
+            }
         }
     }
     if full.as_ref().is_some_and(Job::live) {
@@ -1645,6 +1661,7 @@ pub fn remove_watch(app: &App, id: &str) -> Result<String, String> {
             .cloned()
             .collect::<Vec<_>>(),
     );
+    app.waits.untellable.lock().remove(&removed);
     Ok(removed)
 }
 
@@ -1666,34 +1683,32 @@ pub fn look_at_watches(app: &App, only: Option<&HashSet<String>>) {
             .copied()
             .flatten();
         let mut outcome = checked(app, &watch.spec, &mut untold);
-        app.waits.untellable.lock().insert(watch.id.clone(), untold);
         if outcome.state == OutcomeState::Pending
             && watch.until.is_some_and(|until| now_ms() > until)
         {
             outcome = Outcome::failed(format!("timed out; still {}", outcome.line));
         }
         let title = watch_title(app, &watch.spec);
-        if outcome.state == OutcomeState::Pending {
-            if watch.line.as_deref() != Some(outcome.line.as_str()) {
-                let _file = WATCHES_FILE.lock();
-                let mut kept = read_watches(home);
-                if let Some(one) = kept.iter_mut().find(|other| other.id == watch.id) {
+        {
+            let _file = WATCHES_FILE.lock();
+            let mut kept = read_watches(home);
+            // The owner may have removed this watch while we checked the
+            // cloud. In that case neither resurrect it nor notify them.
+            let Some(one) = kept.iter_mut().find(|other| other.id == watch.id) else {
+                app.waits.looking.lock().remove(&watch.id);
+                continue;
+            };
+            if outcome.state == OutcomeState::Pending {
+                app.waits.untellable.lock().insert(watch.id.clone(), untold);
+                if one.line.as_deref() != Some(outcome.line.as_str()) {
                     one.line = Some(outcome.line.clone());
                     write_watches(home, &kept);
                 }
+                app.waits.looking.lock().remove(&watch.id);
+                continue;
             }
-            app.waits.looking.lock().remove(&watch.id);
-            continue;
-        }
-        {
-            let _file = WATCHES_FILE.lock();
-            write_watches(
-                home,
-                &read_watches(home)
-                    .into_iter()
-                    .filter(|other| other.id != watch.id)
-                    .collect::<Vec<_>>(),
-            );
+            kept.retain(|other| other.id != watch.id);
+            write_watches(home, &kept);
         }
         app.waits.untellable.lock().remove(&watch.id);
         let ok = outcome.state == OutcomeState::Done;

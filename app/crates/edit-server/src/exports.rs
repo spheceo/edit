@@ -62,6 +62,8 @@ use crate::jobs::{key_of, Job, Resume, Resumers, Settled, State};
 use crate::trace::Span;
 use crate::App;
 
+pub(crate) mod retention;
+
 pub use crate::export_folder::{default_export_path, default_exports_dir, exports_dir};
 
 /// Whole exports a project keeps listed, and parts of it (spans, stretches), apart.
@@ -570,7 +572,9 @@ impl Exports {
         own.reverse();
         own.into_iter()
             .map(|record| {
-                let missing = !Path::new(&record.path).exists() && record.cloud_key.is_none();
+                let missing = record.cloud_key.is_none()
+                    && crate::drives::answering(&record.path)
+                    && !Path::new(&record.path).exists();
                 (record, missing)
             })
             .collect()
@@ -590,6 +594,25 @@ impl Exports {
     pub fn all_listed(&self, home: &Path) -> std::collections::BTreeMap<String, Vec<ExportRecord>> {
         let _held = self.records.lock();
         read_records(home)
+    }
+
+    /// Redirect precisely one legacy record. A newer render may have
+    /// claimed the same pathname while the previous one was copied.
+    pub(crate) fn repoint(
+        &self,
+        home: &Path,
+        project: &str,
+        expected: &ExportRecord,
+        key: String,
+    ) -> Result<(), String> {
+        let _held = self.records.lock();
+        let mut records = read_records(home);
+        let record = records
+            .get_mut(project)
+            .and_then(|own| own.iter_mut().find(|r| **r == *expected))
+            .ok_or("the exports changed during backup, please try again")?;
+        record.cloud_key = Some(key);
+        write_records(home, &records)
     }
 
     /// Whether `path` is one of the listed exports (of any project).
@@ -649,23 +672,27 @@ impl Exports {
     /// Deletes one of project `id`'s listed exports: its file and its place on the list. Only a listed export's file
     /// is ever deleted.
     pub fn delete(&self, home: &Path, id: &str, path: &str) -> Result<(), String> {
-        let _held = self.records.lock();
-        let mut records = read_records(home);
-        let own = records.get(id).cloned().unwrap_or_default();
-        if !own.iter().any(|record| record.path == path) {
-            return Err("not one of this project's exports".to_owned());
-        }
-        match std::fs::remove_file(path) {
+        let expected = {
+            let _held = self.records.lock();
+            read_records(home)
+                .remove(id)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|r| r.path == path)
+                .ok_or_else(|| "not one of this project's exports".to_owned())?
+        };
+        // A mounted drive can take seconds to answer. Other projects
+        // must be able to list finished renders while this one waits.
+        match crate::drives::remove_blocking(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("{path}: {error}")),
         }
-        records.insert(
-            id.to_owned(),
-            own.into_iter()
-                .filter(|record| record.path != path)
-                .collect(),
-        );
+        let _held = self.records.lock();
+        let mut records = read_records(home);
+        if let Some(own) = records.get_mut(id) {
+            own.retain(|r| r != &expected);
+        }
         write_records(home, &records)?;
         crate::diag::info("export", &format!("{id}: deleted the export {path}"));
         Ok(())
@@ -676,6 +703,9 @@ impl Exports {
 fn with_place(job: &Activity) -> Activity {
     let mut out = job.clone();
     if job.state != "done" || job.path.is_empty() {
+        return out;
+    }
+    if !crate::drives::answering(&job.path) {
         return out;
     }
     if is_file(Path::new(&job.path)) {
@@ -806,7 +836,8 @@ fn content_of(media: &Media) -> Option<String> {
     let is_it = if media.path.contains("://") {
         media.path.contains(&cloud.original)
     } else {
-        std::fs::metadata(&media.path).is_ok_and(|meta| meta.len() == cloud.size)
+        crate::drives::answering(&media.path)
+            && std::fs::metadata(&media.path).is_ok_and(|meta| meta.len() == cloud.size)
     };
     is_it.then(|| format!("cloud:{}:{}:{picture}", cloud.source, cloud.size))
 }
@@ -1192,6 +1223,9 @@ fn make_room(app: &App, wanted: u64) {
 }
 
 fn free_on(path: &Path) -> u64 {
+    if !crate::drives::answering(path) {
+        return u64::MAX;
+    }
     crate::cache_cleanup::free_bytes(path)
 }
 
@@ -2300,6 +2334,7 @@ fn begin(
         span,
         whole,
         drive,
+        keep_local: extra.keep_local,
     };
     {
         let mut reg = app.exports.reg.lock();
@@ -2367,6 +2402,7 @@ struct Render {
     span: Span,
     whole: bool,
     drive: bool,
+    keep_local: bool,
 }
 
 /// How an engine job ended (`watch_engine`).
@@ -2389,6 +2425,7 @@ fn run(app: &Arc<App>, job: Render) {
         span,
         whole,
         drive,
+        keep_local,
     } = job;
     let home = app.store.home().to_path_buf();
     let cache = app.store.cache_dir();
@@ -2466,6 +2503,7 @@ fn run(app: &Arc<App>, job: Render) {
             None => return,
         }
     };
+    let mut archive = None;
     let mut waits = false;
     match result {
         Ok(()) if !cancelled => {
@@ -2521,32 +2559,34 @@ fn run(app: &Arc<App>, job: Render) {
             span.set(attrs);
             let listing = span.child("list the file", crate::trace::Options::default());
             let subtitles = fresh && frames >= SPEED_FRAMES;
-            app.exports.remember(
-                &home,
-                &id,
-                ExportRecord {
-                    path: shown_path.clone(),
-                    name: output.file_name().map_or_else(
-                        || shown_path.clone(),
-                        |name| name.to_string_lossy().into_owned(),
-                    ),
-                    finished_ms: now_ms(),
-                    seconds: took,
-                    bytes,
-                    frames,
-                    whole: plan.start == 0 && plan.end >= project.duration(),
-                    start: Some(plan.start),
-                    format: format_name(&options),
-                    fresh_fps: subtitles
-                        .then(|| (frames as f64 / took.max(1e-3) * 10.0).round() / 10.0),
-                    subtitles: subtitles.then(|| subtitle_video(&project)),
-                    timeline: Some(timeline.clone()),
-                    cloud_key: None,
-                    rev,
-                    language,
-                    rest: Map::new(),
-                },
-            );
+            let record = ExportRecord {
+                path: shown_path.clone(),
+                name: output.file_name().map_or_else(
+                    || shown_path.clone(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+                finished_ms: now_ms(),
+                seconds: took,
+                bytes,
+                frames,
+                whole: plan.start == 0 && plan.end >= project.duration(),
+                start: Some(plan.start),
+                format: format_name(&options),
+                fresh_fps: subtitles
+                    .then(|| (frames as f64 / took.max(1e-3) * 10.0).round() / 10.0),
+                subtitles: subtitles.then(|| subtitle_video(&project)),
+                timeline: Some(timeline.clone()),
+                cloud_key: None,
+                rev,
+                language,
+                rest: retention::identity(&output, keep_local || share || drive || stretch),
+            };
+            app.exports.remember(&home, &id, record.clone());
+            // Shares have their own durable full-quality upload. Stretches
+            // belong to the batch, which must keep its export row.
+            if !drive && !share && !stretch && !keep_local && app.cloud.enabled() {
+                archive = archive_handoff(app, &key, &id, record);
+            }
             let map = serde_json::to_vec(&clips).unwrap_or_default();
             let mapped = std::fs::create_dir_all(home.join("export-maps"))
                 .and_then(|()| write_atomic(&map_file(&home, &timeline), &map));
@@ -2663,7 +2703,7 @@ fn run(app: &Arc<App>, job: Render) {
             .jobs
             .get(&key)
             .is_some_and(|row| matches!(row.state, State::Failed | State::Waiting));
-    if !stretch && !failed_kept {
+    if !stretch && !failed_kept && archive.is_none() {
         app.jobs.end(&key);
     }
     // The timeline it was started with stays for an export that waits to go again.
@@ -2671,6 +2711,9 @@ fn run(app: &Arc<App>, job: Render) {
         let _ = std::fs::remove_file(snapshot);
     }
     drain(app);
+    if let Some(job) = archive {
+        start_archive(Arc::clone(app), job);
+    }
 }
 
 /// Whether a project is a subtitle video (drive.ts `subtitleVideo`): its edit is captioned footage, no script.
@@ -3089,6 +3132,7 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
         .get("output")
         .and_then(Value::as_str)
         .map_or_else(|| default_export_path(home, &live.project), PathBuf::from);
+    crate::drives::require_blocking(&output).map_err(Resume::from)?;
     let text = |name: &str| {
         job.args
             .get(name)
@@ -3127,11 +3171,200 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
         .map_err(|error| Resume::Failed(Failure::new(error)))
 }
 
+/// Archive jobs retain the Bun output/key/record shape. Each new export gets
+/// its own object, so two renders to the same path can finish in either order.
+#[derive(Serialize, Deserialize)]
+struct ArchiveFile {
+    output: String,
+    key: String,
+    record: ExportRecord,
+    #[serde(default)]
+    modified_ns: Option<u64>,
+}
+
+fn file_stamp(path: &Path, bytes: u64) -> Option<u64> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() != bytes {
+        return None;
+    }
+    let elapsed = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(elapsed.as_nanos()).ok()
+}
+
+fn archive_handoff(app: &App, from: &str, id: &str, record: ExportRecord) -> Option<Job> {
+    let bytes = record.bytes.filter(|size| *size > 0)?;
+    let modified_ns = Some(file_stamp(Path::new(&record.path), bytes)?);
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).ok()?;
+    let part = format!("{:032x}", u128::from_le_bytes(nonce));
+    let key = format!("edit/exports/{id}/{part}/{}", record.name);
+    if !crate::cloud::valid_key(&key) {
+        return None;
+    }
+    let args = ArchiveFile {
+        output: record.path.clone(),
+        key,
+        record,
+        modified_ns,
+    };
+    let Value::Object(args) = serde_json::to_value(args).ok()? else {
+        return None;
+    };
+    app.jobs.hand_off(
+        from,
+        "archive",
+        id,
+        [(part.as_str(), args)],
+        Some("uploading"),
+        None,
+    );
+    app.jobs.get(&key_of("archive", id, &part))
+}
+
+impl ArchiveFile {
+    fn matches(&self, listed: &ExportRecord) -> bool {
+        self.output == self.record.path
+            && self.output == listed.path
+            && listed.cloud_key.is_none()
+            && listed.bytes == self.record.bytes
+            && listed.timeline == self.record.timeline
+            && listed.frames == self.record.frames
+            && (listed.finished_ms == self.record.finished_ms
+                // Bun called nowMs twice, once for the list and once for the job.
+                || (self.modified_ns.is_none() && listed.finished_ms < self.record.finished_ms
+                    && listed.seconds == self.record.seconds))
+    }
+}
+
+async fn send_archive(app: &Arc<App>, job: &Job) -> Result<(), Failure> {
+    let Ok(file) = serde_json::from_value::<ArchiveFile>(Value::Object(job.args.clone())) else {
+        return Err(Failure::of(
+            Kind::Broken,
+            "the export archive job is missing its record",
+        ));
+    };
+    let Some(bytes) = file.record.bytes.filter(|size| *size > 0) else {
+        return Ok(());
+    };
+    let home = app.store.home();
+    let id = &job.project;
+    if !file.key.starts_with(&format!("edit/exports/{id}/")) || !crate::cloud::valid_key(&file.key)
+    {
+        return Err(Failure::of(Kind::Broken, "invalid export archive key"));
+    }
+    if !app
+        .exports
+        .list(home, id)
+        .iter()
+        .any(|(record, _)| file.matches(record))
+    {
+        return Ok(()); // Replaced, already archived or forgotten while the job waited.
+    }
+    if !app.cloud.enabled() {
+        return Err(Failure::of(Kind::Signin, "sign in to archive the export"));
+    }
+    let path = Path::new(&file.output);
+    // A crash between upload and listing must not send the file again.
+    let verified = || async {
+        app.cloud
+            .head(&file.key)
+            .await
+            .map(|head| head.is_some_and(|head| head.size == bytes))
+            .map_err(|error| Failure::new(error.to_string()))
+    };
+    if !verified().await? {
+        if !crate::drives::settled(path).await {
+            return Err(Failure::of(
+                Kind::Passing,
+                "the export drive is unavailable",
+            ));
+        }
+        let Some(stamp) = file_stamp(path, bytes) else {
+            return Err(Failure::of(
+                Kind::Person,
+                "the original export is missing or has changed",
+            ));
+        };
+        if file.modified_ns.is_some_and(|saved| saved != stamp) {
+            return Ok(());
+        }
+        let (weak, row) = (Arc::downgrade(app), job.key.clone());
+        let report: crate::cloud::Report = Arc::new(move |_, _| {
+            if let Some(app) = weak.upgrade() {
+                app.jobs.beat(&row);
+            }
+        });
+        app.cloud
+            .upload_file(
+                path,
+                &file.key,
+                Some(report),
+                Some(&app.cloud_media.stopping),
+            )
+            .await
+            .map_err(|error| Failure::new(error.to_string()))?;
+        if !verified().await? {
+            return Err(Failure::new(
+                "the cloud did not confirm the size of the export",
+            ));
+        }
+    }
+    // Only update the matching version in place. Never let a late upload
+    // resurrect a deleted record or move an older export to the front.
+    let _held = app.exports.records.lock();
+    let mut records = read_records(home);
+    if let Some(record) = records
+        .get_mut(id)
+        .and_then(|own| own.iter_mut().find(|r| file.matches(r)))
+    {
+        record.cloud_key = Some(file.key);
+        write_records(home, &records).map_err(Failure::new)?;
+    }
+    Ok(())
+}
+
+fn start_archive(app: Arc<App>, job: Job) {
+    let Some(runtime) = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| app.effects.runtime())
+    else {
+        app.jobs
+            .put_off(&job.key, "waiting for the cloud upload worker");
+        return;
+    };
+    runtime.spawn(async move {
+        match send_archive(&app, &job).await {
+            Ok(()) => app.jobs.end(&job.key),
+            Err(error) => {
+                app.jobs.wait(&job.key, &error, None);
+            }
+        }
+    });
+}
+
 /// What starts exports (and batches of marked stretches) again after a restart or a wait (`Jobs::resume`). Holds the
 /// app weakly: the table it's kept in is the app's.
 pub fn resumers(app: &Arc<App>) -> Resumers {
     let weak = Arc::downgrade(app);
     let mut out: Resumers = HashMap::new();
+    let archives = weak.clone();
+    out.insert(
+        "archive".to_owned(),
+        Arc::new(move |job: Job| {
+            let weak = archives.clone();
+            Box::pin(async move {
+                let app = weak
+                    .upgrade()
+                    .ok_or_else(|| Resume::Gone("Edit is stopping".to_owned()))?;
+                start_archive(app, job);
+                Ok(())
+            })
+        }),
+    );
     out.insert(
         "export".to_owned(),
         Arc::new(move |job: Job| {
@@ -3179,7 +3412,9 @@ pub fn exports_of(app: &App, id: &str) -> Vec<Value> {
         .list(app.store.home(), id)
         .into_iter()
         .map(|(record, missing)| {
-            let on_disk = !missing && is_file(Path::new(&record.path));
+            let on_disk = !missing
+                && crate::drives::answering(&record.path)
+                && is_file(Path::new(&record.path));
             let place = if on_disk {
                 "local"
             } else if record.cloud_key.is_some() {

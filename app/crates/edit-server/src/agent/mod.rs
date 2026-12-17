@@ -16,10 +16,7 @@
 //! the team's cloud (chat_sync.rs); every change is an `agent` event on `/api/ws` (`entry`, `delta`, `status`,
 //! `model`, `queue`, `thinking`, `reset`, `claude`).
 //!
-//! Left for later slices: the channel's lessons, memories and skills in the instructions and the teaching gate
-//! (agent_library, S6a-2's), a turn driven by review notes (review_guard: its tighter limits), the teaching draft and
-//! the team's queued notes read with each message (and a capped turn's "Left undone" from them), transcripts in the
-//! playhead's context, each turn's span in the timings, and laying an edit out again (`reset_edit`, S7).
+//! Review fixes and their automatic follow-ups use tighter tool, call and spending limits (review_guard).
 
 pub mod chat;
 pub mod context;
@@ -30,6 +27,7 @@ pub mod instructions;
 pub mod models;
 pub mod pictures;
 pub mod plan;
+pub mod plan_use;
 pub mod sessions;
 pub mod slots;
 pub mod support;
@@ -213,6 +211,8 @@ pub struct Catalog {
 #[derive(Default)]
 struct State {
     chats: HashMap<String, Chat>,
+    /// Immutable chat picture keys already confirmed in this app's cloud.
+    shared_pictures: HashSet<String>,
     /// Messages waiting for Claude, by chat, in the order they were held.
     pending: Vec<(String, Pending)>,
     auth_retried: HashSet<String>,
@@ -1520,8 +1520,18 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
     if key == project_of(key) && turn.generation.is_none() && !turn.replay {
         app.mcp.review_guard.start(key, &turn.text);
     }
-    // Queued review notes may be carried only in the invisible context.
-    if turn.context.contains(crate::feedback::UNTRUSTED_OPEN) {
+    // A retry after a restart may only carry the instruction to continue.
+    if turn.replay || turn.text.starts_with("(Edit,") || key != project_of(key) {
+        let mut state = app.agent.state.lock();
+        let project = project_of(key);
+        app.mcp
+            .review_guard
+            .restore(project, &chat_mut(&mut state, app, project).entries);
+    }
+    // A saved replay may have the invisible context appended to its text.
+    if turn.context.contains(crate::feedback::UNTRUSTED_OPEN)
+        || turn.text.contains(crate::feedback::UNTRUSTED_OPEN)
+    {
         app.mcp.review_guard.restrict(project_of(key));
     }
     crate::turn_end::started(app, project_of(key));
@@ -1700,8 +1710,9 @@ async fn claude_turn(
     tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
     options.system_prompt = Some(instructions::agent_instructions(app, &live.project));
     options.include_partial_messages = true;
-    options.max_turns = Some(MAX_TURNS);
-    options.max_budget_usd = budget;
+    let (max_turns, cap) = app.mcp.review_guard.limits(&project, budget);
+    options.max_turns = Some(max_turns);
+    options.max_budget_usd = cap;
     // Compact at Claude Code's 400k window, and non-core MCP schemas deferred behind ToolSearch.
     options.set_env(
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
@@ -1719,7 +1730,7 @@ async fn claude_turn(
                 project: project.clone(),
                 model: model.clone(),
                 effort: options.effort.clone(),
-                budget_usd: budget,
+                budget_usd: cap,
                 spent_usd: None,
                 started: now_ms(),
                 ended: None,
@@ -1782,7 +1793,7 @@ async fn claude_turn(
         }
     }
     // A capped turn is told its cap (#145).
-    if let Some(budget) = budget {
+    if let Some(budget) = budget.and(cap) {
         prompt.push_str(&format!("\n\n(Edit, automatically) This turn may spend at most ${}. Plan for that. Before you reach it, end with a final report whose \"Left undone\" list names every requested change, review note or lesson not applied (or says nothing is left).", claude::number_text(budget)));
     }
     let pictures: Vec<(String, String)> = given
@@ -3080,6 +3091,7 @@ pub fn attach(app: &Arc<App>) {
     crate::end_check::attach(app);
     freshen_models(app);
     first_prompt::start(app);
+    pictures::start_pruning(app);
     sessions::start(app);
 }
 

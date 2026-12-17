@@ -87,15 +87,17 @@ async function main() {
     const titleInput = (name) => editor.locator('header input').and(page.getByTitle(name, { exact: true }));
     // Apply privacy filters to the capture only. Keep layout and hit targets intact.
     const style = `
-      aside > div > div:first-child, header img, [title^="Started by "] { visibility:hidden !important }
-      [role="row"], form div:has(> label input[placeholder="Search the scripts"]) > div button,
-      form [class*="max-h-[248px]"] > button { filter:blur(9px) !important }
+      aside > div > div:first-child, header img, [title^="Started by "],
+      [aria-label="Your account"] { visibility:hidden !important }
+      [role="row"] > *, form div:has(> label input[placeholder="Search the scripts"]) > div button > *,
+      form [class*="max-h-[248px]"] > button > *,
+      form :is([data-option], [data-group], [data-back]) > * { visibility:hidden !important }
     `;
     async function capture() {
       while (!finished && new URL(page.url()).origin === origin) {
         try {
           const file = path.join(frames, times.length + '.jpg');
-          await page.screenshot({ path: file, quality: 94, style, timeout: 2000 });
+          await page.screenshot({ path: file, type: 'jpeg', quality: 94, style, timeout: 5000 });
           times.push(performance.now());
         } catch {
           if (page.isClosed()) break;
@@ -125,8 +127,11 @@ async function main() {
     await page.goto(origin, { waitUntil: 'domcontentloaded' });
     await edits();
     recording = capture();
-    await delay(800);
+    step = 'capture opening frames';
+    const openingDeadline = performance.now() + 12000;
+    while (!times.length && performance.now() < openingDeadline) await delay(100);
     assert(times.length, "Missing opening frames");
+    await delay(800);
     await click(button('New edit'));
     const form = page.locator('form').filter({ has: page.getByRole('heading', { name: 'New edit', exact: true }) });
     step = 'choose existing channel';

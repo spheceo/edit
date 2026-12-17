@@ -5,12 +5,8 @@
 //! - `search_broll`: up to eight searches, two at a time; with none, what's been gathered so far.
 //! - `read_broll_source`: a video's details, English captions (each line at its second) and top comments, read once
 //!   into `research/<project>/youtube/<id>/source.json`.
-//! - `import_broll`: 1–12 ranges. A YouTube video is downloaded whole once (where a script's import and refetch.rs
-//!   keep it, `<home>/media/drive/youtube/<id>/`), the ranges cut from it as a script's footage is (script_import.rs
-//!   `excerpts`: at a keyframe before each, nearby ones merged, a video mostly used kept whole), each excerpt imported
-//!   with its origin (`youtube:<id>#from-to`) so the footage sweep can fetch it again. The Bun server cut ranges from
-//!   YouTube straight into the cloud and needed cloud storage; here any project can, and a cloud project's excerpts go
-//!   up as any import's do. A post (an Instagram reel, an X or TikTok video, a Reddit clip) or a Drive file is brought
+//! - `import_broll`: 1–12 ranges. YouTube excerpts are shared through the cloud registry (ranges.rs).
+//!   A post (an Instagram reel, an X or TikTok video, a Reddit clip) or a Drive file is brought
 //!   in whole (links.rs `fetch`), a picture placed as one. Two videos and three posts at a time; `wait {for:
 //!   ["import"]}` says what's coming meanwhile (coming.rs).
 //! - `record_broll_observations`: what the agent saw in an imported range, kept beside it.
@@ -545,22 +541,13 @@ async fn import_post(app: &Arc<App>, project: &str, pick: &Range) -> Value {
     got.unwrap_or_else(|error| json!({ "url": pick.url, "error": error }))
 }
 
-/// A YouTube video's ranges: the video downloaded whole once, each range cut and imported with its origin.
+mod ranges;
+
 async fn import_video(app: &Arc<App>, project: &str, id: &str, picks: &[Range]) -> Vec<Value> {
     let url = format!("https://www.youtube.com/watch?v={id}");
     let got = async {
-        let link = crate::links::Link::YouTube {
-            id: id.to_owned(),
-            url: url.clone(),
-        };
-        let fetched = crate::links::fetch(app, &link, None).await?;
-        let ranges: Vec<(f64, f64)> = picks.iter().map(|pick| (pick.start, pick.end)).collect();
-        let cut = crate::script_import::excerpts(&fetched.path, &ranges).await?;
-        let mut ids = Vec::new();
-        for excerpt in &cut {
-            let origin = crate::script_import::excerpt_origin(&format!("youtube:{id}"), excerpt, &fetched.path);
-            ids.push(import_one(app, project, excerpt.path.clone(), Some(origin)).await?);
-        }
+        let ranges: Vec<_> = picks.iter().map(|pick| (pick.start, pick.end)).collect();
+        let (cut, ids) = ranges::import(app, project, id, &ranges).await?;
         let mut out = Vec::new();
         for pick in picks {
             let index = excerpt_for(&cut, pick.start);

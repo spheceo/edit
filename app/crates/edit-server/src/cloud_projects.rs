@@ -2573,7 +2573,6 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
             return Err(Refused::new(403, why));
         }
     }
-    projects.viewing(id, client);
     {
         let (app, id) = (Arc::clone(app), id.to_owned());
         let after = projects.timing().prefetch_after;
@@ -2587,8 +2586,14 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
             }
         });
     }
+    // Register the viewer and reserve the lock check together. Waking the
+    // worker first let it claim Acquire before open could wait for its result,
+    // briefly reporting a teammate's locked project as writable.
+    let now = projects.now();
     let step = projects
         .with(id, |entry| {
+            entry.viewers.insert(client.to_owned(), now);
+            entry.closing = false;
             entry.note = None;
             if entry.busy.is_some() {
                 return None;
@@ -2603,6 +2608,7 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
             next
         })
         .flatten();
+    projects.wake();
     if let Some(step) = step {
         run_step(app, id, step).await;
         projects.with(id, |entry| entry.busy = None);

@@ -653,6 +653,7 @@ async fn shutdown_waits_for_the_in_flight_save_before_deciding_to_push() {
     let id = a.new_project("Closing").await;
     let projects = &a.app.cloud_projects;
     projects.adopt(&id);
+    cloud_projects::start(&a.app);
     projects.with(&id, |entry| {
         entry.saved.token = Some("held".into());
         entry.saved.dirty = true;

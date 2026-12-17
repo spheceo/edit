@@ -1365,6 +1365,37 @@ async fn edits_check_the_revision_and_every_save_is_a_version_that_can_be_restor
 
 // ── Two machines ──
 
+#[tokio::test]
+async fn missing_script_body_waits_but_a_replacement_is_read_immediately() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let key = format!("{SCRIPT_KEYS}scripts/{SCRIPT}/body/missing");
+    world.lock().unwrap().scripts.insert(
+        SCRIPT.to_owned(),
+        json!({"scriptId": SCRIPT, "rev": 1, "title": "Interview", "bodyKey": key}),
+    );
+    let checks = || {
+        world.lock().unwrap().calls.iter()
+            .filter(|(name, _)| name == "scripts:getScript")
+            .count()
+    };
+    script_cloud::sync_round(&client.app, true).await;
+    assert_eq!(checks(), 1);
+    script_cloud::sync_round(&client.app, true).await;
+    assert_eq!(checks(), 1);
+    {
+        let mut world = world.lock().unwrap();
+        let key = format!("{SCRIPT_KEYS}scripts/{SCRIPT}/body/restored");
+        world.scripts.get_mut(SCRIPT).unwrap()["bodyKey"] = json!(key);
+        let body = serde_json::to_vec(&bun_script(SCRIPT, "Interview")).unwrap();
+        world.objects.insert(key, body);
+    }
+    script_cloud::sync_round(&client.app, true).await;
+    assert!(script_dir(&client, SCRIPT).join("script.json").is_file());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_machines_share_a_script_through_the_cloud_under_its_lock() {
     let _turn = SERIAL.lock().await;

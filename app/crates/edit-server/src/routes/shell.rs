@@ -31,18 +31,6 @@ use crate::App;
 /// How long a setup check's command may take.
 const CHECK_TIME: Duration = Duration::from_secs(10);
 
-/// Chrome where its installers put it (broll.ts `CHROMES`; never Ubuntu's snap Chromium).
-const CHROMES: [&str; 8] = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/opt/google/chrome/chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/microsoft-edge",
-];
-
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/fonts/{file}", get(font))
@@ -84,11 +72,9 @@ async fn setup(State(app): State<Arc<App>>) -> ApiResult<Response> {
         let tool = crate::config::tool("ffmpeg").to_string_lossy().into_owned();
         runs(&[&tool, "-version"])
     });
-    let chrome = tokio::task::spawn_blocking(|| {
-        CHROMES
-            .iter()
-            .any(|path| crate::files::is_file(std::path::Path::new(path)))
-    });
+    // Research and map shots can also use Edit's signed Headless Shell on macOS.
+    let browsers = Arc::clone(&app.effects.browsers);
+    let chrome = tokio::task::spawn_blocking(move || browsers.has_chrome());
     let ffmpeg = ffmpeg.await.unwrap_or(false);
     let chrome = chrome.await.unwrap_or(false);
     // Claude Code as the agent panel sees it (agent.rs `status`, claude.rs).

@@ -85,19 +85,37 @@ async function main() {
     const row = (name) => page.getByRole('row').filter({ has: page.getByText(name, { exact: true }) });
     const editor = page.locator('.editor-root');
     const titleInput = (name) => editor.locator('header input').and(page.getByTitle(name, { exact: true }));
-    // Apply privacy filters to the capture only. Keep layout and hit targets intact.
+    // Keep the masks in this disposable page between captures. Reapplying them
+    // on every frame can stall Chrome and make clicks appear early.
     const style = `
       aside > div > div:first-child, header img, [title^="Started by "],
       [aria-label="Your account"] { visibility:hidden !important }
-      [role="row"] > *, form div:has(> label input[placeholder="Search the scripts"]) > div button > *,
-      form [class*="max-h-[248px]"] > button > *,
+      [role="row"] > *, form [class*="max-h-[248px]"] > button > *,
+      form div:has(> label input[placeholder="Search the scripts"]) > div:first-child > span:last-child,
       form :is([data-option], [data-group], [data-back]) > * { visibility:hidden !important }
+      form { counter-reset: channel }
+      form :is([data-option], [data-group]) { position:relative; counter-increment:channel }
+      form :is([data-option], [data-group])::after {
+        content:"Channel " counter(channel, decimal-leading-zero);
+        position:absolute; left:16px; font-weight:500; font-size:13px
+      }
+      form [class*="max-h-[248px]"] > button { position:relative }
+      form [class*="max-h-[248px]"] > button::after {
+        content:""; position:absolute; left:14px; width:42%; height:8px; border-radius:6px; background:#27272a
+      }
     `;
+    await page.addInitScript(css => {
+      document.addEventListener('DOMContentLoaded', () => {
+        const mask = document.createElement('style');
+        mask.textContent = css;
+        document.head.append(mask);
+      }, { once: true });
+    }, style);
     async function capture() {
       while (!finished && new URL(page.url()).origin === origin) {
         try {
           const file = path.join(frames, times.length + '.jpg');
-          await page.screenshot({ path: file, type: 'jpeg', quality: 94, style, timeout: 5000 });
+          await page.screenshot({ path: file, type: 'jpeg', quality: 94, timeout: 5000 });
           times.push(performance.now());
         } catch {
           if (page.isClosed()) break;
@@ -126,6 +144,8 @@ async function main() {
     step = 'open Edits and New edit';
     await page.goto(origin, { waitUntil: 'domcontentloaded' });
     await edits();
+    const setup = await page.evaluate(async () => (await fetch('/api/setup')).json());
+    assert(setup.checks.find(check => check.id === 'chrome')?.ok, 'Chrome unavailable for research');
     recording = capture();
     step = 'capture opening frames';
     const openingDeadline = performance.now() + 12000;

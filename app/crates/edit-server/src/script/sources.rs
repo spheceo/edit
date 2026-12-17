@@ -162,8 +162,9 @@ fn base_args() -> Vec<String> {
         .collect()
 }
 
-// Keep sign-in local and limited to explicit content restrictions. A refusal
-// or an unavailable proxy must never cause a request with personal cookies.
+// Keep sign-in local (never through the proxy) and to what needs it: an explicit content restriction at once, a bot
+// check only once every other route met it too (`fetch_video`). A refusal or an unavailable proxy alone must never
+// cause a request with personal cookies.
 fn restricted(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     !lower.contains("not a bot")
@@ -178,6 +179,18 @@ fn restricted(error: &str) -> bool {
         ]
         .iter()
         .any(|s| lower.contains(s))
+}
+
+/// YouTube's "Sign in to confirm you're not a bot".
+fn bot_check(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("not a bot")
+}
+
+/// Whether this computer's Chrome has a YouTube sign-in to use.
+async fn signed_in() -> bool {
+    tokio::task::spawn_blocking(crate::youtube_auth::cookie_args)
+        .await
+        .is_ok_and(|args| !args.is_empty())
 }
 
 async fn sign_in() -> Result<Vec<String>, String> {
@@ -394,9 +407,12 @@ async fn pause(ms: u64, stop: Option<&AtomicBool>) -> Result<(), String> {
     }
 }
 
-/// Downloads the YouTube video at `url` to `dest` once per destination.
-/// A wave retry is only for a refusal on every route. Never use personal
-/// cookies for a bot check, a missing format or a network error.
+/// Downloads the YouTube video at `url` to `dest` once per destination: through the proxy (a fresh address each
+/// try), then straight. A wave retry is only for a refusal on every route. When every route met YouTube's bot check,
+/// one try with this computer's Chrome sign-in, straight: Dec 18, the proxy's addresses met it 3 times in 3 for
+/// "When Cops Made Unforgivable Mistakes!"'s footage (six of its eight videos) and the sign-in got through. Only then,
+/// so a person's account is used for the videos nothing else gets, never through the proxy, and never for a missing
+/// format, a network error or a rate limit.
 pub async fn fetch_video(
     app: &App,
     url: &str,
@@ -418,6 +434,7 @@ pub async fn fetch_video(
         youtube::PROXY_TRIES
     };
     let mut last = "YouTube turned this computer away a few minutes ago".to_owned();
+    let mut signed_in_tried = false;
     for pass in 0..=4 {
         let mut all_refused = true;
         for attempt in 0..=attempts {
@@ -441,6 +458,29 @@ pub async fn fetch_video(
                         all_refused = false;
                     } else if proxy.is_none() {
                         youtube::turned_away();
+                    }
+                }
+            }
+        }
+        if all_refused && !signed_in_tried && bot_check(&last) && signed_in().await {
+            signed_in_tried = true;
+            let route = Route::SignedIn;
+            match fetch_through(app, &url, dest, on_percent.clone(), stop.clone(), route).await {
+                Ok(()) => {
+                    crate::diag::info(
+                        "youtube",
+                        &format!("{id}: every route met YouTube's bot check; it came in with Chrome's sign-in"),
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    let said = crate::links::scrubbed(&error);
+                    crate::diag::warn(
+                        "youtube",
+                        &format!("{id}: Chrome's sign-in didn't get it either: {said}"),
+                    );
+                    if said == super::jobs::STOPPED {
+                        return Err(said);
                     }
                 }
             }
@@ -730,6 +770,22 @@ mod tests {
             youtube::error_line("ERROR: Private video\nWARNING: HTTP Error 403"),
             "Private video"
         );
+    }
+
+    #[test]
+    fn only_a_bot_check_is_one_for_chromes_sign_in_once_every_route_met_it() {
+        assert!(super::bot_check(
+            "ERROR: [youtube] hZcmyiGRzl8: Sign in to confirm you’re not a bot. This helps protect our community."
+        ));
+        for error in [
+            "HTTP Error 429: Too Many Requests",
+            "HTTP Error 403: Forbidden",
+            "Sign in to confirm your age",
+            "Requested format is not available",
+            "YouTube took too long",
+        ] {
+            assert!(!super::bot_check(error), "{error}");
+        }
     }
 
     #[test]

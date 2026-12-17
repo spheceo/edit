@@ -20,7 +20,7 @@
 //! quit Edit). Its bar is `export_bar::ExportBar`'s, never going back. A failure that passes (the disk's room, the
 //! cloud's allowance, Drive's limit, a sign-in, the encoder, a dropped connection) waits in the job table and goes
 //! again by itself (`resumers`: the same resumer a restart uses, from the timeline kept); anything else fails with
-//! Retry (`replay`); trying it once by itself after an update isn't here yet (TODO.md).
+//! Retry (`replay`); retry_after_update tries eligible failures once on a new build.
 //!
 //! A finished file is listed in `<home>/exports.json` (the Bun server's file too: 30 whole exports a project and 200
 //! parts), with its timeline's fingerprint, revision and language, its clip map in `<home>/export-maps/`, and this
@@ -35,7 +35,7 @@
 //! made first: the edit in a language not made yet (languages.rs), its graphics' renders and its slowed shots
 //! (effects/ready.rs). It's in the queue from the start, saying what it waits for; Cancel, a graphic that can't be
 //! made or 20 minutes ends the wait, said in words with Retry, and the edit as it is by then is what's exported. The
-//! wait isn't in the job table: a restart during it forgets the export. `begin` itself refuses an edit with a graphic
+//! wait keeps the request in jobs.json until the rendered timeline replaces it. `begin` itself refuses an edit with a graphic
 //! never rendered (`undrawn`), so none goes out with a clear picture in its place whoever starts it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -179,7 +179,8 @@ pub struct Activity {
 }
 
 /// How an export is started beyond its options (exports.ts `StartExtra`); a restart passes back what it was.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Extra {
     /// The project revision this export was asked from.
     pub rev: Option<u64>,
@@ -199,6 +200,8 @@ pub struct Extra {
     pub stretch: bool,
     /// A stretch's batch's row, noted as moving as the stretch's render moves.
     pub beats: Option<String>,
+    /// An update retry of a broken render starts without its old chunks.
+    pub fresh_chunks: bool,
     /// The edit in this language (in_language.rs); its own when absent.
     pub language: Option<String>,
 }
@@ -437,10 +440,23 @@ impl Exports {
 
     /// Stops project `id`'s export, or takes it out of the line; false when there's none.
     pub fn cancel(&self, id: &str) -> bool {
-        if let Some(stop) = self.preparing.lock().get(id) {
+        let preparing = self.preparing.lock();
+        if let Some(stop) = preparing.get(id) {
             stop.store(true, Ordering::Release);
+            drop(preparing);
+            if let Some(app) = self.app.get().and_then(Weak::upgrade) {
+                let key = key_of("export", id, "");
+                if app
+                    .jobs
+                    .get(&key)
+                    .is_some_and(|j| j.live() && graphics_wait(&j))
+                {
+                    app.jobs.end(&key);
+                }
+            }
             return true;
         }
+        drop(preparing);
         let queued = {
             let mut reg = self.reg.lock();
             let Some(running) = reg.jobs.get_mut(id) else {
@@ -1348,8 +1364,34 @@ pub struct Asked {
     pub waits: Option<String>,
 }
 
-/// Starts an export of project `id`'s edit once what it shows is made (see the top): at once when it all is, else in
-/// the background, the queue saying what it waits for.
+/// A request saved before its timeline could be taken.
+pub fn graphics_wait(job: &Job) -> bool {
+    job.kind == "export"
+        && job.args.get("graphics") == Some(&Value::Bool(true))
+        && job.args.get("options").is_some_and(Value::is_object)
+        && job.args.get("output").is_some_and(Value::is_string)
+}
+
+/// Both the pending request (extra nested, including nightly-137) and the render (flat).
+pub fn request(job: &Job) -> Result<(ExportOptions, PathBuf, Extra), String> {
+    let options = options_of(job.args.get("options"))?;
+    let output = job
+        .args
+        .get("output")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing export path")?;
+    let mut extra: Extra = serde_json::from_value(
+        job.args
+            .get("extra")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(job.args.clone())),
+    )
+    .map_err(|e| e.to_string())?;
+    extra.rev = None;
+    Ok((options, PathBuf::from(output), extra))
+}
+
 pub async fn start_ready(
     app: &Arc<App>,
     id: &str,
@@ -1358,38 +1400,6 @@ pub async fn start_ready(
     extra: Extra,
     mark: Option<Mark>,
 ) -> Result<Asked, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
-    let language = extra
-        .language
-        .clone()
-        .filter(|code| code != crate::in_language::ORIGINAL)
-        .filter(|code| !crate::languages::ready_in(&live.project, code));
-    let only = graphics_in(&live.project, options.range);
-    let mut waits: Vec<String> = Vec::new();
-    if let Some(code) = &language {
-        let name = crate::in_language::language_name(code);
-        waits.push(format!("making it in {name}"));
-    }
-    let undrawn = ready::unready(app, id, only.as_ref()).await?;
-    if !undrawn.is_empty() {
-        waits.push(undrawn_line(&undrawn));
-    }
-    if ready::smoothing_now(app, id) {
-        waits.push("waiting for slowed shots to smooth".to_owned());
-    }
-    let expected = edit_engine::export::with_extension(&output, options.format);
-    let Some(first) = waits.first().cloned() else {
-        let (app, id) = (Arc::clone(app), id.to_owned());
-        let path = tokio::task::spawn_blocking(move || {
-            start_live(&app, &id, options, &output, extra, mark)
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-        return Ok(Asked { path, waits: None });
-    };
-    if let Some((into, _, _)) = app.exports.running_for(id) {
-        return Err(format!("this project already has an export running (into {into}): wait for it (wait {{for: [\"export\"]}}) or cancel it"));
-    }
     let preparing = {
         let mut all = app.exports.preparing.lock();
         if all.contains_key(id) {
@@ -1403,6 +1413,55 @@ pub async fn start_ready(
             stop,
         }
     };
+    let key = key_of("export", id, "");
+    if app
+        .jobs
+        .get(&key)
+        .is_some_and(|j| j.live() && !graphics_wait(&j))
+    {
+        return Err("this project already has an export in the queue".to_owned());
+    }
+    let live = app.store.get(id).ok_or("no such project")?;
+    let language = extra
+        .language
+        .clone()
+        .filter(|code| code != crate::in_language::ORIGINAL)
+        .filter(|code| !crate::languages::ready_in(&live.project, code));
+    let only = graphics_in(&live.project, options.range);
+    let mut waits: Vec<String> = Vec::new();
+    if let Some(code) = &language {
+        let name = crate::in_language::language_name(code);
+        waits.push(format!("making it in {name}"));
+    }
+    let undrawn = ready::unready(app, id, only.as_ref()).await?;
+    if preparing.stop.load(Ordering::Acquire) {
+        return Err(WAIT_CANCELLED.to_owned());
+    }
+    if !undrawn.is_empty() {
+        waits.push(undrawn_line(&undrawn));
+    }
+    if ready::smoothing_now(app, id) {
+        waits.push("waiting for slowed shots to smooth".to_owned());
+    }
+    let expected = edit_engine::export::with_extension(&output, options.format);
+    let Some(first) = waits.first().cloned() else {
+        let (worker, own) = (Arc::clone(app), id.to_owned());
+        let path = tokio::task::spawn_blocking(move || {
+            start_live(&worker, &own, options, &output, extra, mark)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let stop = Arc::clone(&preparing.stop);
+        drop(preparing);
+        let cancelled = stop.load(Ordering::Acquire);
+        if cancelled {
+            app.exports.cancel(id);
+        }
+        return Ok(Asked { path, waits: None });
+    };
+    if let Some((into, _, _)) = app.exports.running_for(id) {
+        return Err(format!("this project already has an export running (into {into}): wait for it (wait {{for: [\"export\"]}}) or cancel it"));
+    }
     app.exports.reg.lock().held.insert(
         id.to_owned(),
         Held {
@@ -1414,6 +1473,16 @@ pub async fn start_ready(
             },
         },
     );
+    let mut args = Map::new();
+    args.insert("graphics".into(), json!(true));
+    args.insert("options".into(), json!(options));
+    args.insert("output".into(), json!(expected));
+    args.insert("extra".into(), json!(extra));
+    if let Some(note) = &extra.note {
+        args.insert("note".into(), json!(note));
+    }
+    app.jobs
+        .begin("export", id, args, "", Some("waiting for its graphics"));
     say_unstarted(app, id, &expected, "queued", Some(first));
     let shown = expected.clone();
     tokio::spawn(async move {
@@ -1426,7 +1495,25 @@ pub async fn start_ready(
             let undrawn = ready::unready(&app, &id, only.as_ref()).await?;
             if !undrawn.is_empty() {
                 say_unstarted(&app, &id, &shown, "queued", Some(undrawn_line(&undrawn)));
-                ready::renders(&app, &id, only.as_ref(), ready::MOST, stop).await?;
+                let drawing = ready::renders(&app, &id, only.as_ref(), ready::MOST, stop);
+                tokio::pin!(drawing);
+                let mut previous = Vec::new();
+                loop {
+                    tokio::select! {
+                        result = &mut drawing => { result?; break; }
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                            let frames: Vec<_> = undrawn.iter().filter_map(|e| {
+                                let current = e.current.as_ref()?;
+                                let render = app.effects.renders.running(&id, &e.name, &current.key)?;
+                                Some(render.drawn.load(Ordering::Relaxed))
+                            }).collect();
+                            if frames != previous {
+                                app.jobs.beat(&key);
+                                previous = frames;
+                            }
+                        }
+                    }
+                }
             }
             if ready::smoothing_now(&app, &id) {
                 let line = "waiting for slowed shots to smooth".to_owned();
@@ -1447,7 +1534,19 @@ pub async fn start_ready(
         }
         .await;
         let cancelled = preparing.stop.load(Ordering::Acquire);
+        if let Err(why) = &made {
+            if app.jobs.get(&key).is_some_and(|j| graphics_wait(&j)) {
+                if cancelled {
+                    app.jobs.end(&key);
+                } else {
+                    app.jobs
+                        .settle(&key, State::Failed, Some(why), Some(crate::config::BUILD));
+                }
+            }
+        }
+        let stop = Arc::clone(&preparing.stop);
         drop(preparing);
+        let cancelled = stop.load(Ordering::Acquire);
         match made {
             // Cancelled as it started: stopped now it's there.
             Ok(_) if cancelled => {
@@ -2053,6 +2152,15 @@ fn begin(
         }
         if reg.jobs.values().any(|one| one.output == shown_path) {
             return Err("another export is writing this output path".to_owned());
+        }
+    }
+    if extra.fresh_chunks {
+        if let Err(error) = std::fs::remove_dir_all(chunk_folder(&cache, &own_chunks)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "couldn't clear the failed render's chunks: {error}"
+                ));
+            }
         }
     }
     // The timeline it's started with (the edit, not its language or the watermark over it: a restart lays those on
@@ -3010,6 +3118,24 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 if crate::ranges::is_batch(&job) {
                     return crate::ranges::carry_on(&app, job).await;
                 }
+                if graphics_wait(&job) {
+                    let (options, output, extra) = request(&job).map_err(Resume::from)?;
+                    let mark = match &extra.watermark {
+                        Some(name) => Some(resolve_mark(&app, name).await.map_err(Resume::from)?),
+                        None => None,
+                    };
+                    if !app
+                        .jobs
+                        .get(&job.key)
+                        .is_some_and(|j| j.live() && graphics_wait(&j))
+                    {
+                        return Ok(());
+                    }
+                    return start_ready(&app, &job.project, options, output, extra, mark)
+                        .await
+                        .map(|_| ())
+                        .map_err(Resume::from);
+                }
                 let mark = match job.args.get("watermark").and_then(Value::as_str) {
                     Some(mark) => Some(resolve_mark(&app, mark).await.map_err(Resume::from)?),
                     None => None,
@@ -3086,6 +3212,35 @@ pub fn encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_request_survives_restart_until_the_timeline_is_taken() {
+        let home = tempfile::tempdir().unwrap();
+        let jobs = crate::jobs::Jobs::new(home.path());
+        let args = json!({"graphics":true,"output":"edit.mp4","options":{"range":[10,99]},
+            "extra":{"drive":false,"keepLocal":true,"watermark":"channel","language":"es","rev":7}});
+        let key = jobs.begin(
+            "export",
+            "one",
+            args.as_object().unwrap().clone(),
+            "",
+            Some("waiting for its graphics"),
+        );
+        drop(jobs);
+        let jobs = crate::jobs::Jobs::new(home.path());
+        let row = jobs.get(&key).unwrap();
+        assert!(graphics_wait(&row));
+        let (options, path, extra) = request(&row).unwrap();
+        assert_eq!(options.range, Some([10, 99]));
+        assert_eq!(path, PathBuf::from("edit.mp4"));
+        assert_eq!(extra.drive, Some(false));
+        assert!(extra.keep_local);
+        assert_eq!(extra.rev, None);
+        assert_eq!(extra.watermark.as_deref(), Some("channel"));
+        assert_eq!(extra.language.as_deref(), Some("es"));
+        jobs.begin("export", "one", Map::new(), "", None);
+        assert!(!graphics_wait(&jobs.get(&key).unwrap()));
+    }
 
     #[test]
     fn an_export_keeps_its_graphics_when_sync_removes_the_original() {

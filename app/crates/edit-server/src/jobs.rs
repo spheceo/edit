@@ -1157,6 +1157,29 @@ impl Inner {
         });
     }
 
+    /// Consume only the failure we examined. A manual retry or a replacement while
+    /// checking the cloud must never be overwritten. A share resumes its saved step.
+    pub(crate) fn take_retry(&self, expected: &Job, resume_share: bool) -> bool {
+        self.change(|jobs| {
+            let Some(row) = jobs
+                .iter_mut()
+                .find(|j| *j == expected && j.state == State::Failed && j.retry.is_some())
+            else {
+                return (false, false);
+            };
+            row.retry = None;
+            if resume_share {
+                row.state = State::Running;
+                row.error = None;
+                row.build = None;
+                row.attempts = row.attempts.saturating_add(1);
+                row.updated_ms = now_ms();
+                self.own(&row.key);
+            }
+            (true, true)
+        })
+    }
+
     /// Marks or clears a failed job's retry on `build` (retry_after_update.ts).
     pub fn queue_retry(&self, key: &str, build: Option<&str>) {
         self.change(|jobs| {

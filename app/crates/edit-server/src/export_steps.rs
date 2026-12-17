@@ -11,8 +11,7 @@
 //! (`STILL_MS`): the bar stops where it is and its step says so. Never back within a run; an ended run's steps are kept
 //! done, with their times, for ten minutes (the dialog's Done).
 //!
-//! Left for later slices: a share's review copy and upload steps (S5), and the graphics an export waits for first
-//! (S6c's renders).
+//! A pending request lists its graphics in timeline order. Frame counters give each render its own pace.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -64,6 +63,7 @@ pub struct Steps {
 
 #[derive(Default)]
 struct Run {
+    graphics: Vec<Graphic>,
     since: u64,
     seen: u64,
     prev: Option<u64>,
@@ -141,9 +141,97 @@ fn own_pace(
     smooth(run, key, Some(own), now)
 }
 
+#[derive(Default)]
+struct Graphic {
+    name: String,
+    label: String,
+    first: Option<(u64, u64)>,
+    frames: u64,
+    drawn: u64,
+    active: bool,
+    done: bool,
+}
+
+impl Graphic {
+    fn observe(&mut self, now: u64, drawn: u64, frames: u64) {
+        if drawn < self.drawn {
+            self.first = None;
+        }
+        self.first.get_or_insert((now, drawn));
+        self.frames = frames.max(1);
+        self.drawn = drawn.min(self.frames);
+    }
+
+    fn rate(&self, now: u64) -> Option<f64> {
+        let (at, was) = self.first?;
+        let elapsed = now.saturating_sub(at);
+        (elapsed >= 1000 && self.drawn > was)
+            .then(|| (self.drawn - was) as f64 * 1000.0 / elapsed as f64)
+    }
+}
+
+fn graphic_steps(run: &Run, now: u64, measured: Option<f64>) -> Vec<Step> {
+    let rate = run
+        .graphics
+        .iter()
+        .filter(|g| g.active)
+        .find_map(|g| g.rate(now))
+        .or(measured)
+        .filter(|r| *r > 0.0);
+    let mut current = run.graphics.iter().any(|g| g.active && !g.done);
+    run.graphics
+        .iter()
+        .map(|g| {
+            let state = if g.done {
+                "done"
+            } else if g.active || !current {
+                current = true;
+                "current"
+            } else {
+                "waiting"
+            };
+            Step {
+                kind: "graphic",
+                state,
+                label: g.label.clone(),
+                progress: (state == "current").then(|| g.drawn as f64 / g.frames.max(1) as f64),
+                left_s: if g.done {
+                    Some(0.0)
+                } else {
+                    g.rate(now)
+                        .or(rate)
+                        .map(|fps| g.frames.saturating_sub(g.drawn) as f64 / fps)
+                },
+                note: None,
+                took_s: None,
+                elapsed_s: None,
+            }
+        })
+        .collect()
+}
+
 /// The steps of project `id`'s export under way here, or `None` when none is. `job`: its row in the registry.
 pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> {
     let live = app.store.get(id)?;
+    // Reading effect code may touch disk. Do it on the route's blocking worker, outside the runs lock.
+    let wait = (job.state == "queued")
+        .then(|| app.jobs.get(&crate::jobs::key_of("export", id, "")))
+        .flatten()
+        .filter(|j| j.live() && crate::exports::graphics_wait(j));
+    let needed = wait
+        .as_ref()
+        .map(|j| {
+            let range = crate::exports::options_of(j.args.get("options"))
+                .ok()
+                .and_then(|o| o.range);
+            let only = crate::exports::graphics_in(&live.project, range);
+            app.effects
+                .needed(&app.store, id)
+                .into_iter()
+                .filter(|e| !e.fresh && only.as_ref().is_none_or(|names| names.contains(&e.name)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let mut all = runs().lock();
     let exporting = job.state == "queued" || job.state == "running";
     if !exporting {
@@ -156,7 +244,10 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
         .seconds
         .unwrap_or_else(|| project.duration() as f64 / fps);
     let frames = (seconds * fps).round();
-    let since = job.started_ms.unwrap_or(now);
+    let since = job
+        .started_ms
+        .or_else(|| wait.as_ref().map(|j| j.started_ms))
+        .unwrap_or(now);
     let fresh = all
         .going
         .get(id)
@@ -176,8 +267,58 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
     run.since = run.since.min(since);
     let gap = now.saturating_sub(run.prev.unwrap_or(run.since));
     run.prev = Some(now);
-    let queued = job.state == "queued";
-    if !queued && run.started.is_none() && gap <= LOOK_MS {
+    for g in &mut run.graphics {
+        g.done = true;
+        g.active = false;
+    }
+    for e in needed {
+        let idx = run
+            .graphics
+            .iter()
+            .position(|g| g.name == e.name)
+            .unwrap_or_else(|| {
+                let at = project
+                    .clips
+                    .iter()
+                    .filter_map(|clip| {
+                        let edit_core::ClipContent::Video { media, .. } = &clip.content else {
+                            return None;
+                        };
+                        (project.media(media)?.effect.as_ref() == Some(&e.name))
+                            .then_some(clip.start)
+                    })
+                    .min()
+                    .unwrap_or_default();
+                run.graphics.push(Graphic {
+                    name: e.name.clone(),
+                    label: clock_of(at as f64 / fps),
+                    frames: (e.media.duration * fps).ceil().max(1.0) as u64,
+                    ..Graphic::default()
+                });
+                run.graphics.len() - 1
+            });
+        let g = &mut run.graphics[idx];
+        g.done = false;
+        if let Some(render) = e
+            .current
+            .and_then(|c| app.effects.renders.running(id, &e.name, &c.key))
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let frames = render.frames.load(Relaxed);
+            if frames > 0 {
+                g.active = true;
+                g.observe(now, render.drawn.load(Relaxed), frames);
+            }
+        }
+    }
+    let graphics = graphic_steps(
+        run,
+        now,
+        crate::export_speeds::figure(app.store.home(), "graphic_fps"),
+    );
+    let drawing = graphics.iter().any(|g| g.state == "current");
+    let queued = job.state == "queued" && !drawing;
+    if job.state == "running" && run.started.is_none() && gap <= LOOK_MS {
         run.started = Some(now);
     }
     let spf = crate::export_speeds::export_spf(app.store.home());
@@ -219,9 +360,13 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
     let grounded = video_own.is_some();
     let mut video = Step {
         kind: "video",
-        state: if queued { "waiting" } else { "current" },
+        state: if job.state == "queued" {
+            "waiting"
+        } else {
+            "current"
+        },
         label: clock_of(seconds),
-        progress: (!queued).then_some(p),
+        progress: (job.state == "running").then_some(p),
         left_s: own_pace(run, "video", video_own, video_guess, now),
         note: None,
         took_s: None,
@@ -248,6 +393,14 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
             elapsed_s: None,
         },
     ];
+    let video_left = steps.first().and_then(|v| v.left_s);
+    steps.splice(0..0, graphics);
+    let grounded = grounded
+        || (drawing
+            && run
+                .graphics
+                .iter()
+                .any(|g| g.active && g.rate(now).is_some()));
     let mut left = steps
         .iter()
         .try_fold(0.0, |sum, step| step.left_s.map(|left| sum + left));
@@ -261,11 +414,26 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
     };
     // Carried on (a restart, a stall): the video made before is time already spent, at this run's pace.
     let made = job.made.unwrap_or(0.0).clamp(0.0, 1.0);
-    let credit = match steps.first().and_then(|video| video.left_s) {
+    let credit = match video_left {
         Some(left) if made > 0.0 && p < 0.999 => made * (left / (1.0 - p)),
         _ => 0.0,
     };
-    let by_steps = if queued { 0.0 } else { p };
+    let by_steps = if queued {
+        0.0
+    } else {
+        (p + steps
+            .iter()
+            .filter(|s| s.kind == "graphic")
+            .map(|g| {
+                if g.state == "done" {
+                    1.0
+                } else {
+                    g.progress.unwrap_or_default()
+                }
+            })
+            .sum::<f64>())
+            / (run.graphics.len() + 1) as f64
+    };
     let mut progress = if queued {
         0.0
     } else {
@@ -280,7 +448,12 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
         progress = progress.min(by_steps);
     }
     // Standing still: held where it is, no time said, and its step says for how long and what ends it.
-    let real = json!([job.progress, job.phase]).to_string();
+    let real = json!([
+        job.progress,
+        job.phase,
+        run.graphics.iter().map(|g| g.drawn).collect::<Vec<_>>()
+    ])
+    .to_string();
     if run.real != real {
         run.real = real;
         run.real_at = Some(now);
@@ -291,7 +464,10 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
         let held = *run.held.get_or_insert(run.last.unwrap_or(progress));
         progress = held;
         left = None;
-        if let Some(current) = steps.first_mut().filter(|step| step.note.is_none()) {
+        if let Some(current) = steps
+            .iter_mut()
+            .find(|step| step.state == "current" && step.note.is_none())
+        {
             let minutes = still / 60_000;
             let by = (app
                 .exports
@@ -308,12 +484,12 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
             });
         }
     }
-    if !queued {
-        progress = progress.max(run.top);
-    }
+    progress = progress.max(run.top);
     run.top = progress;
     run.last = Some(progress);
-    if let (Some(video), Some(started)) = (steps.first_mut(), run.started) {
+    if let (Some(video), Some(started)) =
+        (steps.iter_mut().find(|s| s.kind == "video"), run.started)
+    {
         if !queued {
             video.elapsed_s = Some(now.saturating_sub(started) / 1000);
         }
@@ -397,7 +573,8 @@ fn table_rows(app: &App) -> HashMap<String, Activity> {
     for job in app.jobs.list_kind("export") {
         if job.args.get("share") == Some(&Value::Bool(true))
             || crate::ranges::is_batch(&job)
-            || !matches!(job.state, State::Waiting | State::Failed)
+            || !(matches!(job.state, State::Waiting | State::Failed)
+                || (job.live() && crate::exports::graphics_wait(&job)))
         {
             continue;
         }
@@ -431,7 +608,11 @@ fn table_rows(app: &App) -> HashMap<String, Activity> {
             );
         } else {
             row.state = "queued";
-            row.waiting = Some(waiting_line(&job));
+            row.waiting = Some(if job.state == State::Running {
+                "waiting for its graphics".into()
+            } else {
+                waiting_line(&job)
+            });
         }
         rows.insert(job.project.clone(), row);
     }
@@ -503,12 +684,48 @@ pub fn activity(app: &App, visible: &HashSet<String>, now: u64) -> Vec<Value> {
 pub fn export_now(app: &App, id: &str) -> Option<Value> {
     let registry = app.exports.now(id);
     let row = newer_in_table(&table_rows(app), id, registry.as_ref()).or(registry)?;
-    Some(crate::exports::shown(&row))
+    let now = crate::files::now_ms();
+    let steps = if row.state == "done" {
+        done_steps(id, row.updated_ms, now)
+    } else {
+        steps_of(app, id, &row, now)
+    };
+    let mut shown = crate::exports::shown(&row);
+    if let Some(steps) = steps {
+        shown["steps"] = json!(steps);
+    }
+    Some(shown)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_time_left_uses_drawn_frames_and_counts_finished_steps() {
+        let mut run = Run::default();
+        let mut first = Graphic {
+            active: true,
+            ..Graphic::default()
+        };
+        first.observe(1000, 10, 100);
+        first.observe(3000, 30, 100);
+        run.graphics.push(first);
+        run.graphics.push(Graphic {
+            frames: 50,
+            ..Graphic::default()
+        });
+        let steps = graphic_steps(&run, 3000, None);
+        assert_eq!(steps[0].state, "current");
+        assert_eq!(steps[0].progress, Some(0.3));
+        assert_eq!(steps[0].left_s, Some(7.0));
+        assert_eq!(steps[1].state, "waiting");
+        assert_eq!(steps[1].left_s, Some(5.0));
+        run.graphics[0].done = true;
+        let steps = graphic_steps(&run, 4000, None);
+        assert_eq!(steps[0].left_s, Some(0.0));
+        assert_eq!(steps[1].state, "current");
+    }
 
     #[test]
     fn times_are_said_as_a_clock() {

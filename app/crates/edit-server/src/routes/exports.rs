@@ -3,7 +3,7 @@
 //! batches of marked stretches (ranges.rs), and frames drawn into a folder.
 //!
 //!   POST   /api/projects/{id}/export            {path?, options?, drive?, keepLocal?, watermark?, language?} → {path}
-//!   GET    /api/projects/{id}/export            {export: {state, progress, path, error?, waiting?, phase?} | null}
+//!   GET    /api/projects/{id}/export            {export: {state, progress, path, error?, waiting?, phase?, steps?} | null}
 //!   POST   /api/projects/{id}/export/cancel     {cancelled}
 //!   POST   /api/projects/{id}/export/retry      {path}; 400 "nothing to retry"
 //!   GET    /api/projects/{id}/exports           [record + missing, on_disk, place, file_url, version, upload, revision, stale]
@@ -179,7 +179,20 @@ async fn export_now(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiR
 }
 
 async fn cancel_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
-    Json(json!({ "cancelled": app.exports.cancel(&id) })).into_response()
+    let cancelled = app.exports.cancel(&id) || {
+        let key = crate::jobs::key_of("export", &id, "");
+        if app
+            .jobs
+            .get(&key)
+            .is_some_and(|job| job.live() && exports::graphics_wait(&job))
+        {
+            app.jobs.end(&key);
+            true
+        } else {
+            false
+        }
+    };
+    Json(json!({ "cancelled": cancelled })).into_response()
 }
 
 /// Runs a failed or cancelled export again, the way it was started, with the edit as it is now.
@@ -189,13 +202,16 @@ async fn retry_export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Ap
         let id = id.clone();
         blocking(move || live_or_404(&app, &id)).await??
     };
-    let Some((options, output, extra)) = app.exports.replay(&id) else {
+    let Some((options, output, extra)) = app.exports.replay(&id).or_else(|| {
+        let job = app.jobs.get(&crate::jobs::key_of("export", &id, ""))?;
+        (job.state == crate::jobs::State::Failed && !ranges::is_batch(&job))
+            .then(|| exports::request(&job).ok())
+            .flatten()
+    }) else {
         return Err(bad("nothing to retry"));
     };
     if extra.share {
-        return Err(bad(
-            "a share is shared again by the Bun server until Slice 5",
-        ));
+        return Err(bad("retry this export from Share"));
     }
     let (watermark, mark) = mark_of(&app, &live.project, extra.watermark.as_deref()).await?;
     let extra = Extra { watermark, ..extra };

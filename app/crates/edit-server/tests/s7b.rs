@@ -1151,6 +1151,69 @@ impl Edit {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_follow_up_keeps_legacy_feedback_and_a_long_transcript() {
+    let _turn = SERIAL.lock().await;
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let mut script = written_script(SCRIPT, "Interview");
+    script["clips"][0]["notes"][0]["anchor"] =
+        json!({"quote": "Monday", "start": 17, "end": 23});
+    let words = script["words"].as_array_mut().unwrap();
+    for i in 8..50_000 {
+        let start = 6000 + i as u64 * 300;
+        words.push(word(i, "interview", start, start + 280, "Jane"));
+    }
+    words.push(word(50_000, "Goodbye.", 15_006_000, 15_006_300, "Jane"));
+    script["durationMs"] = json!(15_007_000);
+    let dir = put_script(&edit.app, &script, false);
+    std::fs::write(
+        dir.join("chat.json"),
+        json!([
+            {"role":"user","text":"Open on the first answer.","at":1},
+            {"role":"assistant","text":"Move the first cut-in after it?","at":2}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    edit.phases(&json!([{
+        "when": "The producer asks: Do so", "calls": [], "answer": "",
+        "structured": { "answer": "Moved the opening.", "edits": [
+            { "op": "move", "ids": ["i1"], "afterId": "i2" }
+        ] }
+    }]));
+    let (status, started) = edit
+        .send(
+            Method::POST,
+            &format!("/api/script/scripts/{SCRIPT}/revise"),
+            Some(json!({"request":"Do so"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{started}");
+    let job = edit.job_ended(SCRIPT).await;
+    assert!(job["error"].is_null(), "{job}");
+    let prompts = edit.prompts();
+    let prompt = prompts
+        .iter()
+        .find_map(|entry| {
+            entry["prompt"]
+                .as_str()
+                .filter(|text| text.contains("The producer asks: Do so"))
+        })
+        .unwrap();
+    assert!(prompt.len() > 500_000 && prompt.contains("Goodbye."));
+    assert!(prompt.contains("Producer: Open on the first answer."));
+    assert!(prompt.contains("Editor: Move the first cut-in after it?"));
+    assert_eq!(read_json(&dir.join("script.json"))["clips"][0]["id"], "f1");
+    let chat = read_json(&dir.join("chat.json"));
+    assert_eq!(chat[0]["role"], "producer");
+    assert_eq!(chat[1]["role"], "editor");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_queued_edit_follows(
 ) {
     let _turn = SERIAL.lock().await;

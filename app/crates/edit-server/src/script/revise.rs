@@ -6,8 +6,8 @@
 //! - A rewrite of narration already saved becomes a proposal for the producer to accept or decline, never a silent
 //!   change, unless the pass is `direct` (fresh eyes, a review's notes).
 //! - Clips the producer marked for the message are the only items it may change, unless their words name more.
-//! - The evidence closes the system prompt, so one revision after another reads it from Claude's cache; only the
-//!   script as it stands is in the message.
+//! - Evidence leads the stdin message so a long transcript stays out of both command-line arguments
+//!   and size-limited tool results. The changing timeline and conversation follow it.
 //! - A compilation stays inside its pages. Starting over waits for the producer to confirm it.
 //! - A lasting lesson: a channel's script keeps it with its lane's tools; one with no tools or no channel sends it
 //!   beside its edits (`keep_lesson`).
@@ -1271,11 +1271,8 @@ pub async fn revise(
     if !store::text(script, "channel").is_empty() {
         lanes::refresh(app).await;
     }
-    let system = format!(
-        "{}\n\nTHE EVIDENCE\n\n{}",
-        system_prompt(app, script, ask.tools.is_some()),
-        plan::evidence(script, ask.research, ask.names)
-    );
+    let system = system_prompt(app, script, ask.tools.is_some());
+    let evidence = plan::evidence(script, ask.research, ask.names);
     let earlier = match ask.chat.trim() {
         "" => String::new(),
         _ => format!("THE CONVERSATION SO FAR\n{}\n\n", ask.chat),
@@ -1292,7 +1289,7 @@ pub async fn revise(
         effort: choice.effort,
         system,
         prompt: format!(
-            "{}\n\n{earlier}{}The producer asks: {asked}{writes}",
+            "THE EVIDENCE\n\n{evidence}\n\n{}\n\n{earlier}{}The producer asks: {asked}{writes}",
             current(script, &format, Words::Ends),
             seen(script, ask.focus)
         ),

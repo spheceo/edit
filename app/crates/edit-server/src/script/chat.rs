@@ -35,7 +35,18 @@ pub fn read(dir: &Path) -> Vec<Value> {
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| match value {
-            Value::Array(turns) => Some(turns),
+            Value::Array(mut turns) => {
+                // Nightly 143 used user/assistant. Both the chat UI and the
+                // next revision must recognize who made each request.
+                for turn in &mut turns {
+                    match role_of(turn) {
+                        "user" => turn["role"] = json!("producer"),
+                        "assistant" => turn["role"] = json!("editor"),
+                        _ => {}
+                    }
+                }
+                Some(turns)
+            }
             _ => None,
         })
         .unwrap_or_default()

@@ -169,14 +169,12 @@ async function main() {
       if (error.name !== 'TimeoutError') throw error;
       return false;
     });
-    if (foundOnHome) console.log('Home search listed the disposable edit');
-    else console.warn('Finding: Home search did not list the disposable edit within five seconds.');
+    // byPerson() omits the person flag under WebDriver. TestProjects hides those edits.
+    if (foundOnHome) console.warn('Unexpected: Home listed an automated test edit');
+    else console.log('Test edit hidden on Home as expected');
 
     if (process.argv.includes('--cleanup') && foundOnHome) {
       step = 'delete verified disposable project from this dev home';
-      await button('All projects').click();
-      await edits();
-      await search.fill(runId);
       await row(renamed).click({ button: 'right' });
       await page.getByRole('menuitem', { name: 'Delete…', exact: true }).click();
       await page.getByText('Delete “' + renamed + '”?', { exact: true }).waitFor();
@@ -190,6 +188,7 @@ async function main() {
       }
     }
 
+    assert(!foundOnHome, 'Automated edits should stay hidden on Home');
     assert.equal(diagnostics.pageErrors, 0, 'Uncaught UI exceptions');
   } finally {
     finished = true;

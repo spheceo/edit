@@ -447,8 +447,10 @@ impl Options {
         self.env.push((key.to_owned(), value.into()));
     }
 
-    /// The flags after the binary.
-    pub fn argv(&self) -> Vec<String> {
+    /// A script's evidence can exceed the OS argument limit before Claude even starts.
+    /// Let the CLI load large prompts itself, without giving the model file access.
+    fn argv(&self) -> std::io::Result<(Vec<String>, Option<tempfile::TempPath>)> {
+        let mut prompt_file = None;
         let mut out: Vec<String> = [
             "-p",
             "--input-format",
@@ -465,7 +467,14 @@ impl Options {
             out.push(value);
         };
         if let Some(prompt) = &self.system_prompt {
-            flag("--system-prompt", prompt.clone());
+            if prompt.len() >= 64 * 1024 || prompt.contains('\0') {
+                let mut file = tempfile::NamedTempFile::new()?;
+                std::io::Write::write_all(&mut file, prompt.as_bytes())?;
+                flag("--system-prompt-file", file.path().display().to_string());
+                prompt_file = Some(file.into_temp_path());
+            } else {
+                flag("--system-prompt", prompt.clone());
+            }
         }
         if let Some(turns) = self.max_turns {
             flag("--max-turns", turns.to_string());
@@ -514,7 +523,7 @@ impl Options {
             out.push("--json-schema".to_owned());
             out.push(schema.to_string());
         }
-        out
+        Ok((out, prompt_file))
     }
 }
 
@@ -556,6 +565,8 @@ type Waiting = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
 
 /// One running Claude Code process: messages in on its stdin, out on its stdout.
 pub struct Session {
+    // Keep the private file until the child has finished reading it, including on slow starts.
+    _prompt_file: Option<tempfile::TempPath>,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     messages: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     waiting: Waiting,
@@ -571,8 +582,9 @@ impl Session {
     pub fn start(options: &Options) -> std::io::Result<Arc<Self>> {
         let _ = std::fs::create_dir_all(&options.cwd);
         let mut command = tokio::process::Command::new(&options.binary);
+        let (argv, prompt_file) = options.argv()?;
         command
-            .args(options.argv())
+            .args(argv)
             .current_dir(&options.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -626,6 +638,7 @@ impl Session {
             });
         }
         Ok(Arc::new(Self {
+            _prompt_file: prompt_file,
             stdin,
             messages: tokio::sync::Mutex::new(receiver),
             waiting,
@@ -1049,7 +1062,38 @@ mod tests {
     }
 
     #[test]
-    fn flags_say_every_option() {
+    fn long_script_reaches_the_child_intact() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut options = base(Path::new("/bin/sh"), dir.path());
+        let evidence = "w1234: transcript – ".repeat(30_000);
+        options.system_prompt = Some(evidence.clone());
+        let (argv, file) = options.argv()?;
+        let output = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"while [ "$#" -gt 0 ]; do
+                if [ "$1" = --system-prompt-file ]; then exec cat "$2"; fi
+                shift
+            done
+            exit 1"#,
+                "claude",
+            ])
+            .args(argv)
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), evidence.len());
+        assert!(output.stdout == evidence.as_bytes());
+        let path = file
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("no prompt file"))?
+            .to_owned();
+        drop(file);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn flags_say_every_option() -> std::io::Result<()> {
         let mut options = base(Path::new("/bin/claude"), Path::new("/tmp"));
         options.model = Some("opus".into());
         options.resume = Some("abc".into());
@@ -1058,7 +1102,9 @@ mod tests {
         options.allowed_tools = vec!["mcp__edit".into(), "ToolSearch".into()];
         options.permission_mode = Some("dontAsk".into());
         options.include_partial_messages = true;
-        let argv = options.argv();
+        options.system_prompt = Some("short".into());
+        let (argv, file) = options.argv()?;
+        assert!(file.is_none());
         let after = |flag: &str| {
             argv.iter()
                 .position(|one| one == flag)
@@ -1066,6 +1112,7 @@ mod tests {
                 .cloned()
         };
         assert_eq!(argv.first().map(String::as_str), Some("-p"));
+        assert_eq!(after("--system-prompt").as_deref(), Some("short"));
         assert_eq!(after("--input-format").as_deref(), Some("stream-json"));
         assert_eq!(after("--output-format").as_deref(), Some("stream-json"));
         assert!(argv.contains(&"--verbose".to_owned()));
@@ -1081,6 +1128,7 @@ mod tests {
         assert!(argv.contains(&"--strict-mcp-config".to_owned()));
         assert!(argv.contains(&"--include-partial-messages".to_owned()));
         assert!(!argv.contains(&"--no-session-persistence".to_owned()));
+        Ok(())
     }
 
     #[test]

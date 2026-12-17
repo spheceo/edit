@@ -233,15 +233,15 @@ fn select(audit: &Value, scope: &Value, prior: &Value) -> Vec<Value> {
         .cloned()
         .collect()
 }
-pub fn launch(app: &Arc<App>, id: &str, before: Live) {
+pub fn launch(app: &Arc<App>, id: &str, before: Live) -> bool {
     let Some(generation) = agent::check_generation(app, id) else {
-        return;
+        return false;
     };
     let Some(live) = app.store.get(id) else {
-        return;
+        return false;
     };
     if live.rev == before.rev || !crate::addons::has(&live.project, "end-check") {
-        return;
+        return false;
     }
     let token = Arc::new(());
     let line = Line {
@@ -254,7 +254,7 @@ pub fn launch(app: &Arc<App>, id: &str, before: Live) {
     {
         let mut entries = app.agent.checks.0.lock();
         if entries.contains_key(id) {
-            return;
+            return false;
         }
         entries.insert(
             id.into(),
@@ -281,6 +281,8 @@ pub fn launch(app: &Arc<App>, id: &str, before: Live) {
                 {
                     entries.remove(&id);
                 }
+                drop(entries);
+                agent::settle_later(&app, &id);
                 return;
             }
         }
@@ -294,10 +296,13 @@ pub fn launch(app: &Arc<App>, id: &str, before: Live) {
             }
             entries.remove(&id);
         }
+        // Do not announce completion between this audit and its fix turn.
+        // A new running turn also prevents the delayed notice from firing.
         let rows = match result {
             Ok(rows) => rows,
             Err(error) => {
                 crate::diag::warn("end check", &error);
+                agent::settle_later(&app, &id);
                 return;
             }
         };
@@ -306,6 +311,7 @@ pub fn launch(app: &Arc<App>, id: &str, before: Live) {
             || app.agent.paused(&id)
             || app.store.get(&id).is_none_or(|l| l.rev != live.rev)
         {
+            agent::settle_later(&app, &id);
             return;
         }
         let mut context=String::from(" Edit checked where your turn changed the video. Fix these findings where possible. Tell the person briefly what you changed and why, or why one could not be fixed.");
@@ -328,8 +334,10 @@ pub fn launch(app: &Arc<App>, id: &str, before: Live) {
         .await
         {
             crate::diag::warn("end check", &error);
+            agent::settle_later(&app, &id);
         }
     });
+    true
 }
 async fn check(
     app: &Arc<App>,
@@ -440,4 +448,25 @@ fn changed_span_or_new_whole_edit_findings_only() {
             .collect::<Vec<_>>(),
         vec!["text_on_face", "intro_uncaptioned"]
     );
+}
+
+#[test]
+fn stop_forgets_the_snapshot_and_a_new_turn_keeps_the_earliest_one() {
+    let live = |rev| Live {
+        rev,
+        project: Arc::new(edit_core::Project::new(
+            "p".into(),
+            "test".into(),
+            Default::default(),
+        )),
+        json: "{}".into(),
+    };
+    let checks = Checks::default();
+    checks.started("p", live(2));
+    checks.started("p", live(3));
+    assert_eq!(checks.take("p").map(|l| l.rev), Some(2));
+    checks.started("p", live(4));
+    checks.stop("p");
+    assert!(!checks.under_way("p"));
+    assert!(checks.take("p").is_none());
 }

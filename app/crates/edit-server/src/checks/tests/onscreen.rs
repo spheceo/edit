@@ -510,3 +510,32 @@ fn a_caption_checks_the_face_at_its_midpoint_only() {
     edit.set("caption", json!({"start":60}));
     assert!(edit.seen(&file, "text_on_face").is_empty());
 }
+
+#[test]
+fn an_intro_punch_in_checks_the_largest_visible_face() {
+    let mut edit = Edit::new("bodycam");
+    edit.shot("first", (0, 60), 0., json!({"transform":{"scale":1.5}}))
+        .clip("solid", "date", "v1", (60, 30), json!({}))
+        .shot("story", (90, 1800), 20., json!({"transform":{"scale":1.5}}));
+    edit.value["script"] = json!({"blocks":[
+        {"kind":"footage","url":"","file":"f","start":0.0,"end":2.0,"label":"","clip":"first"},
+        {"kind":"narration","text":"On July 13, 2024, police were called","clip":"date"},
+        {"kind":"footage","url":"","file":"f","start":20.0,"end":80.0,"label":"","clip":"story"}
+    ]});
+    let mut file = read();
+    for sample in [2, 100] {
+        file.faces
+            .as_mut()
+            .unwrap()
+            .insert(sample, vec![[0.05, 0.4, 0.16, 0.6]]);
+    }
+    assert_eq!(
+        of(&edit.seen(&file, "punch_in_off_face"), "clip"),
+        ["first"]
+    );
+    file.faces
+        .as_mut()
+        .unwrap()
+        .insert(2, vec![[0.35, 0.4, 0.65, 0.6], [0.05, 0.4, 0.16, 0.6]]);
+    assert!(edit.seen(&file, "punch_in_off_face").is_empty());
+}

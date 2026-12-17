@@ -785,6 +785,7 @@ pub fn new_conversation(app: &Arc<App>, project: &str) -> Result<(), String> {
 
 /// A new chat: the turn running stopped, the chat and its file gone.
 pub fn reset(app: &Arc<App>, key: &str) {
+    app.agent.checks.cancel(project_of(key));
     let running = {
         let mut state = app.agent.state.lock();
         state.reset_after.remove(key);
@@ -2196,7 +2197,6 @@ fn finish(app: &Arc<App>, key: &str, error: Option<&str>, detail: Option<&str>) 
     if !quitting {
         crate::turn_end::ended(app, project_of(key));
     }
-    settle_later(app, key);
 }
 
 /// A turn ended (`error` `None` when it finished): a busy model's turn is picked up again a few times, else done.
@@ -2344,7 +2344,7 @@ fn busy(state: &State, root: &str) -> bool {
 }
 
 /// A turn ended: once its project's agent has nothing more coming, the person is told how it went.
-fn settle_later(app: &Arc<App>, key: &str) {
+pub(crate) fn settle_later(app: &Arc<App>, key: &str) {
     if app.agent.state.lock().quitting {
         return;
     }
@@ -2370,6 +2370,9 @@ fn notice_line(text: &str) -> String {
 
 /// The project's agent is done with the person's last message: they hear the changes are done, or why it stopped.
 fn settled(app: &Arc<App>, root: &str) {
+    if crate::local::Kind::under_way(app.agent.checks.as_ref(), root) {
+        return;
+    }
     let notice = {
         let mut state = app.agent.state.lock();
         if state.quitting || busy(&state, root) {
@@ -3265,8 +3268,7 @@ pub(crate) fn check_generation(app: &App, id: &str) -> Option<u64> {
     let state = app.agent.state.lock();
     let chat = state.chats.get(id)?;
     if state.quitting
-        || state.queued.contains(id)
-        || chat.running
+        || busy(&state, id)
         || chat.halted
         || !chat.queue.is_empty()
         || chat
@@ -3279,4 +3281,14 @@ pub(crate) fn check_generation(app: &App, id: &str) -> Option<u64> {
     let user = chat.entries.iter().rev().find(|e| e.kind == "user")?;
     (user.by.as_deref() != Some("edit") && !user.text.starts_with(EDIT_EVENT))
         .then_some(chat.generation)
+}
+
+/// A queued turn continues the same changes, so keep the original snapshot.
+pub(crate) fn work_continues(app: &App, id: &str) -> bool {
+    let state = app.agent.state.lock();
+    busy(&state, id)
+        || state
+            .chats
+            .get(id)
+            .is_some_and(|chat| !chat.queue.is_empty() && !chat.halted)
 }

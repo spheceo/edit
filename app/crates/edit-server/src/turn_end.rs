@@ -27,28 +27,26 @@ pub fn ended(app: &Arc<App>, project: &str) {
     let (app, project) = (Arc::clone(app), project.to_owned());
     runtime.spawn(async move {
         let _turn = ONE.lock().await;
-        if let Err(error) = run(&app, &project).await {
-            diag::warn("turn end", &format!("{project}: {error}"));
+        match run(&app, &project).await {
+            Ok(true) => return, // The background check owns the completion notice.
+            Ok(false) => {}
+            Err(error) => diag::warn("turn end", &format!("{project}: {error}")),
         }
+        crate::agent::settle_later(&app, &project);
     });
 }
 
-async fn run(app: &Arc<App>, project: &str) -> Result<(), String> {
+async fn run(app: &Arc<App>, project: &str) -> Result<bool, String> {
     crate::ears::fix(app, project).await?;
-    if app
-        .agent
-        .running_projects()
-        .iter()
-        .any(|one| one == project)
-    {
-        return Ok(());
+    if crate::agent::work_continues(app, project) {
+        return Ok(false);
     }
     let Some(from) = app.agent.checks.take(project) else {
-        return Ok(());
+        return Ok(false);
     };
     let changed = |live: &crate::store::Live| from.rev != live.rev;
     if !app.store.get(project).as_ref().is_some_and(changed) {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(passed) = crate::house_pass::pass(app, project).await? {
         let said = passed.line();
@@ -56,6 +54,5 @@ async fn run(app: &Arc<App>, project: &str) -> Result<(), String> {
         crate::agent::note(app, project, &said);
     }
     crate::effects::render::render_soon(app, project);
-    crate::end_check::launch(app, project, from);
-    Ok(())
+    Ok(crate::end_check::launch(app, project, from))
 }

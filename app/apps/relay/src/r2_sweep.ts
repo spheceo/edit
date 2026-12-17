@@ -57,7 +57,7 @@
 // while frozen; `scripts/r2-sweep.ts` runs the same plan, read only, against prod from a terminal.
 
 import { stringify } from "./db/cjson";
-import { identities as namedIn, lastActive } from "./db/ports/footage-plan";
+import { identities as namedIn, lastActive, UNTOUCHED_DAYS } from "./db/ports/footage-plan";
 import { SCRIPTS_TABLE } from "./script_names";
 
 /** Each class's switch: off, it's a dry run (the plan logged, nothing queued). On Dec 6 after the dry run against prod (footage 36.7 GB, effects 8.0, reviews 7.0, exports 1.7; Sphe: "do what you think is best"): all but bodies, which waits for Dec 20 whatever its switch. Versions on by Sphe's decision that day; full on Dec 16. */
@@ -171,9 +171,14 @@ export interface Activity {
   lockedUntil: number | null;
 }
 
-/** Whether a project has been Done and untouched (no commit, open or Done) for `days`, nobody holding it, cleared or archived alike. */
+/**
+ * Whether a project has been Done and untouched (no commit, open or Done) for `days`, or not Done and untouched for
+ * UNTOUCHED_DAYS (footage-plan.ts, the footage sweep's own rule: Sphe, Dec 18, "projects we haven't touched in over 2
+ * weeks"; reviews of projects nobody marked Done kept every version and full-quality file for good), nobody holding
+ * it, cleared or archived alike.
+ */
 export const doneFor = (days: number, activity: Activity, now: number): boolean =>
-  activity.doneAt !== null && !(activity.lockedUntil !== null && activity.lockedUntil > now) && now - lastActive(activity) >= days * DAY;
+  !(activity.lockedUntil !== null && activity.lockedUntil > now) && now - lastActive(activity) >= (activity.doneAt !== null ? days : UNTOUCHED_DAYS) * DAY;
 
 export interface SweepInput {
   now: number;
@@ -226,6 +231,13 @@ export interface SweepPlan {
 }
 
 const FOOTAGE = ["edit/originals/", "edit/excerpts/", "edit/proxies/", "edit/pieces/", "edit/sound/"];
+/**
+ * What the sweep lists: only where a class can take something (Dec 18: all of `edit/` was 126,631 objects, and with
+ * every body and table the plan held ~300 MB where a Worker has 128, so the nightly run stopped after its first
+ * batches and never retired a review version; these are ~45,000). The reports, research, analysis, library and the
+ * rest of `edit/` are never swept, so never listed.
+ */
+export const LISTED = [...FOOTAGE, "edit/exports/", "edit/reviews/", "edit/projects/uploads/"];
 const CLEANED = / \(cleaned [a-z0-9]+\)\.[A-Za-z0-9]+$/;
 const EFFECT = /^edit\/exports\/([A-Za-z0-9_-]+)\/effect-(.+)-([0-9a-f]{12})\.mp4$/;
 const ARCHIVE = /^edit\/exports\/([A-Za-z0-9_-]+)\/([^/]+)$/;

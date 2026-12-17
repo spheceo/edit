@@ -8,6 +8,9 @@ preview_urls = false
 # The edge cache (src/media.ts, Nov 3): proxies are read on the team's zone, where the Cache API
 # works (it does nothing on workers.dev). Deploying makes the custom domain and its DNS record.
 routes = [{ pattern = "media.spheceo.com", custom_domain = true }]
+# Logs kept in the dashboard (Workers → edit-relay → Logs), so a night's crons can be read the next morning.
+[observability]
+enabled = true
 
 # Secrets: in Infisical (the platform's project "Platform", dev, folder /edit-relay; CONVEX_* reference /mamagi),
 # pushed with `bun scripts/push-secrets.ts --yes` (dry run without --yes; values on wrangler's

@@ -12,7 +12,7 @@ import { join } from "node:path";
 
 import { S3Client } from "bun";
 
-import { gather, plan, planLines, type Obj } from "../apps/relay/src/r2_sweep.ts";
+import { gather, LISTED, plan, planLines, type Obj } from "../apps/relay/src/r2_sweep.ts";
 
 const arg = (name: string): string | undefined => {
   const at = process.argv.indexOf(name);
@@ -30,12 +30,14 @@ const relay = join(import.meta.dir, "..", "apps", "relay");
 
 async function objects(): Promise<Obj[]> {
   const found: Obj[] = [];
-  let token: string | undefined;
-  do {
-    const page = await s3.list({ prefix: "edit/", maxKeys: 1000, ...(token !== undefined ? { continuationToken: token } : {}) });
-    for (const one of page.contents ?? []) found.push({ key: one.key, size: one.size ?? 0, at: Date.parse(String(one.lastModified ?? "")) || Date.now() });
-    token = page.isTruncated === true ? page.nextContinuationToken : undefined;
-  } while (token !== undefined);
+  for (const prefix of LISTED) {
+    let token: string | undefined;
+    do {
+      const page = await s3.list({ prefix, maxKeys: 1000, ...(token !== undefined ? { continuationToken: token } : {}) });
+      for (const one of page.contents ?? []) found.push({ key: one.key, size: one.size ?? 0, at: Date.parse(String(one.lastModified ?? "")) || Date.now() });
+      token = page.isTruncated === true ? page.nextContinuationToken : undefined;
+    } while (token !== undefined);
+  }
   return found;
 }
 

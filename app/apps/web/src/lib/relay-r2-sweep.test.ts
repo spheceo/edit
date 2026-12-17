@@ -139,11 +139,12 @@ describe("the R2 sweep's plan", () => {
     expect(swept.retire).toEqual([]);
   });
 
-  it("done for a week: Done, then no commit, open or Done for 7 days, and nobody holding it", () => {
+  it("done for a week: Done, then no commit, open or Done for 7 days; never Done but untouched 15 days counts too; nobody holding it", () => {
     const at = (days: number) => NOW - days * DAY;
     expect(doneFor(7, { updatedAt: at(40), openedAt: at(9), doneAt: at(8), lockedUntil: null }, NOW)).toBe(true);
     expect(doneFor(7, { updatedAt: at(40), openedAt: at(3), doneAt: at(8), lockedUntil: null }, NOW)).toBe(false);
-    expect(doneFor(7, { updatedAt: at(40), openedAt: null, doneAt: null, lockedUntil: null }, NOW)).toBe(false);
+    expect(doneFor(7, { updatedAt: at(40), openedAt: null, doneAt: null, lockedUntil: null }, NOW)).toBe(true);
+    expect(doneFor(7, { updatedAt: at(40), openedAt: at(10), doneAt: null, lockedUntil: null }, NOW)).toBe(false);
     expect(doneFor(7, { updatedAt: at(40), openedAt: null, doneAt: at(8), lockedUntil: NOW + 60_000 }, NOW)).toBe(false);
   });
 

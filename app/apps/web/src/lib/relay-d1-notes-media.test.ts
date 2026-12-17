@@ -332,11 +332,11 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     const now = Date.now();
     await d1.db.prepare('DELETE FROM "cleanup"').run();
     const media = await put(d1.db, "editMedia", { source: "drive:goneFile123", name: "gone.mp4", originalKey: "edit/originals/drive/goneFile123/gone.mp4", originalReady: true, proxyKey: "edit/proxies/drive/goneFile123.mp4", proxyReady: true, size: 9, createdAt: now - 60 * day, updatedAt: now - 60 * day });
-    const listing = `<ListBucketResult><IsTruncated>false</IsTruncated>${["edit/originals/drive/goneFile123/gone.mp4", "edit/proxies/drive/goneFile123.mp4"].map((key) => `<Contents><Key>${key}</Key><Size>9</Size><LastModified>${new Date(now - 60 * day).toISOString()}</LastModified></Contents>`).join("")}</ListBucketResult>`;
+    const listing = (prefix: string) => `<ListBucketResult><IsTruncated>false</IsTruncated>${["edit/originals/drive/goneFile123/gone.mp4", "edit/proxies/drive/goneFile123.mp4"].filter((key) => key.startsWith(prefix)).map((key) => `<Contents><Key>${key}</Key><Size>9</Size><LastModified>${new Date(now - 60 * day).toISOString()}</LastModified></Contents>`).join("")}</ListBucketResult>`;
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       if (!url.hostname.endsWith("r2.cloudflarestorage.com") || (init?.method ?? "GET") !== "GET") throw new Error(`unexpected ${init?.method} ${url}`);
-      if (url.searchParams.get("list-type") === "2") return new Response(listing);
+      if (url.searchParams.get("list-type") === "2") return new Response(listing(url.searchParams.get("prefix") ?? ""));
       return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
     }));
     const switched = SWEEP_ON.footage;
@@ -369,11 +369,11 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     const files = (n: number) => [`edit/reviews/${project}/v${n}/video.mp4`, `edit/reviews/${project}/v${n}/poster.jpg`];
     const versions = await Promise.all([1, 2, 3].map((n) => put(d1.db, "reviewVersions", { reviewId: review, n, kind: "video", key: files(n)[0], posterKey: files(n)[1], meta: { fps: 30 }, createdBy: "edit", createdAt: now - (60 - n) * DAY })));
     const note = await put(d1.db, "reviewNotes", { reviewId: review, app: "edit", sourceId: project, version: 1, text: "Louder", author: "Ana", fromApp: false, status: "open", seq: 1, createdAt: now - 58 * DAY, updatedAt: now - 58 * DAY });
-    const listing = `<ListBucketResult><IsTruncated>false</IsTruncated>${[1, 2, 3].flatMap(files).map((key) => `<Contents><Key>${key}</Key><Size>9</Size><LastModified>${new Date(now - 45 * DAY).toISOString()}</LastModified></Contents>`).join("")}</ListBucketResult>`;
+    const listing = (prefix: string) => `<ListBucketResult><IsTruncated>false</IsTruncated>${[1, 2, 3].flatMap(files).filter((key) => key.startsWith(prefix)).map((key) => `<Contents><Key>${key}</Key><Size>9</Size><LastModified>${new Date(now - 45 * DAY).toISOString()}</LastModified></Contents>`).join("")}</ListBucketResult>`;
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       if (!url.hostname.endsWith("r2.cloudflarestorage.com") || (init?.method ?? "GET") !== "GET") throw new Error(`unexpected ${init?.method} ${url}`);
-      if (url.searchParams.get("list-type") === "2") return new Response(listing);
+      if (url.searchParams.get("list-type") === "2") return new Response(listing(url.searchParams.get("prefix") ?? ""));
       return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
     }));
     // v2 is approved between the plan and its retirement (v3 retired by that approval): v2 is the newest live then, so it stays whole.

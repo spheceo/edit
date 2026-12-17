@@ -50,7 +50,7 @@ import { stringify } from "./db/cjson";
 import { queueCleanup } from "./db/ports/cleanup";
 import { SCRIPT_CLEANUP_KIND, scriptFootageTarget } from "./db/ports/script-archive-plan";
 import { guard } from "./db/ports/rows";
-import { deletes, FRESH_MS, gather, isSweepKind, kindOf, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
+import { deletes, FRESH_MS, gather, isSweepKind, kindOf, LISTED, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
 import { tellChanged } from "./changes";
 import { BadRequest, Forbidden, isObject, json, Upstream } from "./http";
 import { encodePath, fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
@@ -733,19 +733,23 @@ async function writtenLately(r2: R2, key: string): Promise<boolean> {
   return !Number.isFinite(at) || Date.now() - at < FRESH_MS;
 }
 
-/** Everything under `edit/` with when it was written, a listing page at a time. */
+/** What the sweep may take under `edit/` (r2_sweep.ts `LISTED`) with when it was written, a listing page at a time. */
 async function listEdit(r2: R2): Promise<Obj[]> {
   const out: Obj[] = [];
-  for (let cursor: string | undefined, pages = 0; pages < 600; pages++) {
-    const query: Record<string, string> = { "list-type": "2", prefix: "edit/", "max-keys": "1000", ...(cursor === undefined ? {} : { "continuation-token": cursor }) };
-    const text = await (await r2Fetch(r2, "GET", "", query)).text();
-    for (const [, item] of text.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
-      out.push({ key: unescapeXml(xmlValue(item!, "Key") ?? ""), size: Number(xmlValue(item!, "Size") ?? 0), at: Date.parse(xmlValue(item!, "LastModified") ?? "") || Date.now() });
+  let pages = 0;
+  for (const prefix of LISTED) {
+    for (let cursor: string | undefined; ; pages++) {
+      if (pages >= 600) throw new Error("edit/ listed past 600 pages: stopped, nothing planned");
+      const query: Record<string, string> = { "list-type": "2", prefix, "max-keys": "1000", ...(cursor === undefined ? {} : { "continuation-token": cursor }) };
+      const text = await (await r2Fetch(r2, "GET", "", query)).text();
+      for (const [, item] of text.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+        out.push({ key: unescapeXml(xmlValue(item!, "Key") ?? ""), size: Number(xmlValue(item!, "Size") ?? 0), at: Date.parse(xmlValue(item!, "LastModified") ?? "") || Date.now() });
+      }
+      if (xmlValue(text, "IsTruncated") !== "true") break;
+      cursor = unescapeXml(xmlValue(text, "NextContinuationToken") ?? "");
     }
-    if (xmlValue(text, "IsTruncated") !== "true") return out;
-    cursor = unescapeXml(xmlValue(text, "NextContinuationToken") ?? "");
   }
-  throw new Error("edit/ listed past 600 pages: stopped, nothing planned");
+  return out;
 }
 
 /** Targets and registry marks queued a batch. */

@@ -7,6 +7,18 @@ scripts="$(cd "$(dirname "$0")" && pwd)"
 cd "$scripts/../../../../app"
 [[ "$(uname -s)" == Darwin && "$(sysctl -n machdep.cpu.brand_string)" == 'Apple M1' ]] || { echo 'Run on the verification M1.' >&2; exit 1; }
 revision=${1:?Pass the full git revision}
+mode=${2:---browser}
+check_session() {
+  [[ "$(id -un)" == editverify && "$(stat -f %u /dev/console)" == "$(id -u)" ]] || {
+    echo 'Switch to the dedicated editverify desktop and run from that account.' >&2
+    exit 1
+  }
+}
+case "$mode" in
+  --native) check_session ;;
+  --browser) ;;
+  *) echo 'Expected --native or --browser' >&2; exit 2 ;;
+esac
 check_revision() {
   [[ "$(git rev-parse HEAD)" == "$revision" ]] && git diff --quiet HEAD -- . ../.agents/skills/verify-m1 || {
     echo 'The checkout differs from the requested build.' >&2; exit 1;
@@ -23,14 +35,33 @@ if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null; then
   exit 1
 fi
 just web
-cargo build --locked -p edit-server -p edit-cli
+if [[ "$mode" == --native ]]; then
+  cargo build --locked -p edit-window -p edit-cli
+  binary=edit-window
+  check_session
+  # The native host must own the listener. Don't adopt a server from another trial.
+  if [[ -f "$EDIT_HOME/logs/running.json" ]] && node -e '
+    const {pid} = require(process.env.EDIT_HOME + "/logs/running.json");
+    if (!(pid > 0)) process.exit(1);
+    process.kill(pid, 0)' 2>/dev/null; then
+    echo "An Edit process is still using the verification home." >&2
+    exit 1
+  fi
+else
+  cargo build --locked -p edit-server -p edit-cli
+  binary=edit-server
+fi
 check_revision
-for name in edit-server edit; do
+for name in "$binary" edit; do
   cp "${CARGO_TARGET_DIR:-target}/debug/$name" "$EDIT_HOME/bin/$name.next"
   mv "$EDIT_HOME/bin/$name.next" "$EDIT_HOME/bin/$name"
 done
 log="$EDIT_HOME/logs/verification.log"
-"$EDIT_HOME/bin/edit-server" serve --home "$EDIT_HOME" --port "$port" --web "$PWD/apps/web/dist" >"$log" 2>&1 &
+if [[ "$mode" == --native ]]; then
+  "$EDIT_HOME/bin/edit-window" --home "$EDIT_HOME" --port "$port" >"$log" 2>&1 &
+else
+  "$EDIT_HOME/bin/edit-server" serve --home "$EDIT_HOME" --port "$port" --web "$PWD/apps/web/dist" >"$log" 2>&1 &
+fi
 pid=$!
 stop_verifier() {
   kill -TERM "$pid" 2>/dev/null || true
@@ -58,7 +89,7 @@ for ((i=0; i<20; i++)); do
   sleep 1
 done
 if ! signed_in; then
-  echo "Approval needed. Check $log for the current device code. Waiting up to 10 minutes."
+  echo "Sign in through the native window or check $log for a device code. Waiting up to 10 minutes."
   for ((i=0; i<120; i++)); do
     owns_port || exit 1
     if signed_in; then break; fi
@@ -67,5 +98,12 @@ if ! signed_in; then
 fi
 owns_port && signed_in || { echo 'Verification blocked before recording.' >&2; exit 1; }
 echo "Testing $revision on port $port"
-node "$scripts/smoke.cjs"
+if [[ "$mode" == --native ]]; then
+  check_session
+  echo "Native Edit PID $pid at $EDIT_HOME/bin/edit-window. Quit Edit to end verification."
+  wait "$pid"
+  trap - EXIT
+else
+  node "$scripts/smoke.cjs"
+fi
 check_revision

@@ -8,7 +8,7 @@
 
 import { ChevronDown, FileText, Film, Image as ImageIcon, Lightbulb, type LucideIcon } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { useChannels, type Channel, type Lane } from "../lib/channels";
 import { ChannelPicker, ChannelsFailed } from "./Channels";
@@ -95,16 +95,25 @@ export function Field({ label, hint, children, className }: { label: string; hin
   );
 }
 
-/** Pick the channel and show the formats it offers. */
+/**
+ * Pick the channel and show the formats it offers. Someone with one channel has it picked for them, and it can't be
+ * taken off: there's nothing to choose (Dec 17: a teammate on The Fear Factory alone read its unpicked tile as a label,
+ * and Start the edit stayed off).
+ */
 export function ChannelField({ kind, channels, value, onChange, also }: { kind: WorkKind; channels: Channel[]; value: string | null; onChange: (key: string | null) => void; also?: ReactNode }) {
   const loaded = useChannels((state) => state.channels !== null);
   const failed = useChannels((state) => state.failed !== null);
   const teacher = useChannels((state) => state.teacher);
+  const only = channels.length === 1 ? channels[0]!.key : null;
+  // After every render: a dialog clears its channel as it opens, after this field's first effect has run.
+  useEffect(() => {
+    if (only !== null && value !== only) onChange(only);
+  });
   return (
     <Field label="Channel">
       {channels.length > 0 ? (
         <>
-          <ChannelPicker channels={channels} value={value} lane={KINDS[kind].lane} onChange={onChange} />
+          <ChannelPicker channels={channels} value={value} lane={KINDS[kind].lane} onChange={(key) => (only === null || key !== null) && onChange(key)} />
           {also !== undefined && <div className="mt-2">{also}</div>}
         </>
       ) : failed ? (

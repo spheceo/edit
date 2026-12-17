@@ -346,7 +346,23 @@ describe("NewProject auto-start after import", () => {
     expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test");
   });
 
+  // Dec 17: a teammate on one channel read its unpicked tile as a label, and Start the edit stayed off.
+  it("starts on the only channel, so a pasted Doc is ready to edit without picking it", async () => {
+    mocks.scriptRows.mockResolvedValue({ scripts: [] });
+    await renderDialog({ work: "edit" });
+    expect(findButton(/Test Channel/).getAttribute("aria-pressed")).toBe("true");
+    await act(async () => {
+      setInputValue(document.querySelector("textarea")!, "https://docs.google.com/document/d/abc123/edit");
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+    });
+    await flush();
+    expect(findButton("Start the edit").disabled).toBe(false);
+  });
+
   it("picks a pasted Trello card's channel when none is picked yet (#104)", async () => {
+    useChannels.setState({ channels: [channel, { ...channel, key: "ch-other", title: "Other Channel" } as Channel] });
     mocks.trelloCard.mockResolvedValue({ name: "Teacher Lies to Detectives", lines: ["https://youtu.be/abc123"], channel: "ch-test" });
     mocks.checkVideos.mockResolvedValue([{ url: "https://youtu.be/abc123", title: "Teacher Interview", durationMs: 600_000, reuse: false, problem: null, warning: null }]);
     await renderDialog({ work: "script" });

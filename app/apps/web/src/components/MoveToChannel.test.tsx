@@ -92,6 +92,7 @@ describe("Move to a channel", () => {
     mocks.request.mockResolvedValue({ project: { id: "p1", channel: "ch-cuffed", rev: 4 } });
     const onMoved = vi.fn();
     const onClose = vi.fn();
+    useChannels.setState({ channels: [CHANNEL, { ...CHANNEL, key: "ch-ted", title: "Inspector Ted" }] });
     render(<MoveToChannel project={V1} open onClose={onClose} onMoved={onMoved} />);
     expect(button("Move").disabled).toBe(true);
     act(() => button("Cuffed & Caught").click());
@@ -106,6 +107,15 @@ describe("Move to a channel", () => {
     expect(container!.textContent).toBe("Courtroom");
     act(() => root!.render(<Category style="courtroom" channel="ch-cuffed" />));
     expect(container!.querySelector('[role="cell"]')!.getAttribute("title")).toBe("Cuffed & Caught");
+  });
+
+  // Dec 17: a teammate on one channel read its unpicked tile as a label, and the dialog's button stayed off.
+  it("picks the only channel by itself, and it stays picked when clicked", () => {
+    render(<MoveToChannel project={V1} open onClose={() => {}} onMoved={() => {}} />);
+    expect(button("Move").disabled).toBe(false);
+    expect(button("Cuffed & Caught").getAttribute("aria-pressed")).toBe("true");
+    act(() => button("Cuffed & Caught").click());
+    expect(button("Move").disabled).toBe(false);
   });
 
   it("says why when the server refuses, and leaves it as it was", async () => {

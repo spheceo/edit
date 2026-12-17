@@ -33,8 +33,10 @@
 //! original here. The upload queue sends the original and working copy after
 //! the project has accepted its new footage.
 
+pub(crate) mod drive_copy;
 pub(crate) mod local_first;
 mod masters;
+mod reader;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -123,7 +125,11 @@ struct Uploading {
 pub struct CloudMedia {
     pub(crate) owner: std::sync::Weak<App>,
     making: Mutex<()>,
+    working_slot: tokio::sync::Mutex<()>,
+    pub(crate) importing: std::sync::atomic::AtomicUsize,
+    pub(crate) sounds: Mutex<HashMap<String, u64>>,
     pub(crate) stopping: AtomicBool,
+    registering: Mutex<()>,
     uploading: Mutex<HashMap<String, Uploading>>,
     upload_slots: Arc<tokio::sync::Semaphore>,
     backfill_queued: Mutex<HashSet<String>>,
@@ -134,18 +140,20 @@ pub struct CloudMedia {
     ensuring: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     signed: Mutex<HashMap<String, (String, u64)>>,
     readers: Mutex<HashMap<String, Reader>>,
+    read_indexes: Mutex<VecDeque<(String, u64, Arc<crate::mp4_index::Mp4Index>)>>,
     sizes: Mutex<HashMap<String, u64>>,
     secret: String,
     hashes: Mutex<()>,
-    queue: Mutex<VecDeque<String>>,
-    queue_running: AtomicBool,
-    previews: Mutex<HashMap<String, PreviewState>>,
+    previews: Mutex<PreviewQueue>,
+    pub(crate) readiness: crate::routes::media::readiness::Progress,
     /// Bytes the whole copies coming down leave free at least (tests set 0).
     pub keep_free: AtomicU64,
 }
 
 struct Reader {
     key: String,
+    next: u64,
+    layout: Arc<reader::Layout>,
     piece: u64,
 }
 
@@ -170,7 +178,11 @@ impl CloudMedia {
         Self {
             owner: std::sync::Weak::new(),
             making: Mutex::default(),
+            working_slot: Default::default(),
+            importing: Default::default(),
+            sounds: Mutex::default(),
             stopping: AtomicBool::new(false),
+            registering: Mutex::default(),
             uploading: Mutex::default(),
             upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             backfill_queued: Mutex::default(),
@@ -181,12 +193,13 @@ impl CloudMedia {
             ensuring: Mutex::default(),
             signed: Mutex::default(),
             readers: Mutex::default(),
+            read_indexes: Default::default(),
             sizes: Mutex::default(),
             secret: hex(&seed),
             hashes: Mutex::new(()),
-            queue: Mutex::default(),
-            queue_running: AtomicBool::new(false),
+
             previews: Mutex::default(),
+            readiness: Default::default(),
             keep_free: AtomicU64::new(crate::cache_cleanup::KEEP_FREE_BYTES),
         }
     }
@@ -591,6 +604,9 @@ pub fn remember_local_original(cache: &Path, key: &str, path: &Path) {
 pub fn local_original(cache: &Path, key: &str, used: bool) -> Option<PathBuf> {
     let mut known = read_local_originals(cache);
     let entry = known.get_mut(key)?;
+    if !crate::drives::answering(&entry.path) {
+        return None;
+    }
     let meta = std::fs::metadata(&entry.path).ok()?;
     if !(meta.is_file()
         && meta.len() > 0
@@ -730,7 +746,12 @@ pub async fn fetch_key(app: &App, key: &str, local: &Path) -> Result<(), String>
     }
     .await;
     drop(held);
-    state(app).fetching.lock().remove(local);
+    {
+        let mut fetching = state(app).fetching.lock();
+        if Arc::strong_count(&gate) == 2 {
+            fetching.remove(local);
+        }
+    }
     result
 }
 
@@ -762,7 +783,12 @@ pub struct Upload {
 
 fn args_of(upload: &Upload) -> Map<String, Value> {
     match serde_json::to_value(upload) {
-        Ok(Value::Object(map)) => map,
+        Ok(Value::Object(mut map)) => {
+            if let Some(stamp) = drive_copy::identity(upload) {
+                map.insert("driveFile".into(), stamp);
+            }
+            map
+        }
         _ => Map::new(),
     }
 }
@@ -781,8 +807,21 @@ fn upload_part(upload: &Upload) -> String {
 
 /// Sends `upload` up in the background, as a job started again after a restart.
 pub fn upload_later(app: &Arc<App>, upload: Upload) {
+    launch_upload(app, upload, None);
+}
+
+fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Value>>) {
+    let _begin = state(app).registering.lock();
     {
         let uploading = state(app).uploading.lock();
+        if upload.upload_original
+            && upload.source.starts_with("drive:")
+            && uploading
+                .values()
+                .any(|one| one.upload.upload_original && one.upload.source == upload.source)
+        {
+            return;
+        }
         if let Some(running) = uploading.get(&upload.file) {
             let same = running.upload.original_key == upload.original_key
                 && running.upload.upload_original == upload.upload_original
@@ -792,9 +831,17 @@ pub fn upload_later(app: &Arc<App>, upload: Upload) {
             }
         }
     }
+    let mut args = args_of(&upload);
+    if let Some(resumed) = resumed {
+        for field in ["driveJob", "driveFile"] {
+            if let Some(value) = resumed.get(field) {
+                args.insert(field.into(), value.clone());
+            }
+        }
+    }
     let key = app
         .jobs
-        .begin("upload", "-", args_of(&upload), &upload_part(&upload), None);
+        .begin("upload", "-", args, &upload_part(&upload), None);
     if upload.upload_original {
         app.cloud.going_up(&upload.original_key);
     }
@@ -818,12 +865,26 @@ pub fn upload_later(app: &Arc<App>, upload: Upload) {
             .lock()
             .get(&upload.file)
             .is_some_and(|one| one.landed);
-        let remove_after = state(&app)
+        // Only the current owner of this journal slot may settle it.
+        let _finish = state(&app).registering.lock();
+        if !state(&app)
             .uploading
             .lock()
             .get(&upload.file)
-            .and_then(|one| one.upload.remove_after)
-            .unwrap_or(false);
+            .is_some_and(|one| one.key == key && one.upload == upload)
+        {
+            return;
+        }
+        // Historical Bun jobs requested deletion after upload. Never remove
+        // a user path (even a same-size replacement) on that flag alone.
+        let remove_after = upload.remove_after == Some(true)
+            && upload.upload_original
+            && Path::new(&upload.file) == local_path(&app.store.cache_dir(), &upload.original_key)
+            && upload.original_key.starts_with("edit/originals/")
+            && valid_key(&upload.original_key)
+            && upload.size > 0
+            && std::fs::symlink_metadata(&upload.file)
+                .is_ok_and(|m| m.is_file() && m.len() == upload.size);
         match result {
             Ok(()) => {
                 app.jobs.end(&key);
@@ -916,34 +977,67 @@ pub async fn touching<T>(
 
 async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), String> {
     if upload.upload_original {
-        let there = match app.cloud.head(&upload.original_key).await {
-            Ok(there) => there,
-            Err(error) => {
-                diag::warn(
-                    "cloud",
-                    &format!(
-                        "{}: couldn't ask R2 whether it's up already, so it's sent: {}",
-                        upload.original_key,
-                        error.message()
-                    ),
-                );
-                None
+        // A failed HEAD is not proof of absence. Never replace a different
+        // cloud original because a check timed out during an outage.
+        let there = app
+            .cloud
+            .head(&upload.original_key)
+            .await
+            .map_err(|e| e.to_string())?;
+        if upload.size == 0 {
+            return Err("the original is empty".into());
+        }
+        if let Some(head) = there {
+            if head.size != upload.size {
+                return Err("another original already occupies that cloud key".into());
             }
-        };
-        if there.is_some_and(|there| there.size == upload.size) {
             app.cloud.forget_upload(&upload.original_key).await;
         } else {
-            let (jobs, key) = (app.jobs.shared(), job.to_owned());
-            let report: crate::cloud::Report = Arc::new(move |_, _| jobs.progressed(&key));
-            let sent = app.cloud.upload_file(
-                Path::new(&upload.file),
-                &upload.original_key,
-                Some(report),
-                Some(&app.cloud_media.stopping),
-            );
-            keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
+            let file = PathBuf::from(&upload.file);
+            crate::drives::require(&file).await?;
+            if tokio::fs::metadata(&file)
                 .await
-                .map_err(|error| error.message().to_owned())?;
+                .map_err(|e| e.to_string())?
+                .len()
+                != upload.size
+            {
+                return Err("the original changed before upload".into());
+            }
+            if let Some(hash) = upload
+                .source
+                .strip_prefix("sha256:")
+                .and_then(|s| s.split('#').next())
+                .filter(|h| h.len() == 64 && !upload.original_key.ends_with(".master.mp4"))
+            {
+                let app = Arc::clone(app);
+                let actual = tokio::task::spawn_blocking(move || sha256_file(&app, &file))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                if actual != hash {
+                    return Err("the original changed before upload".into());
+                }
+            }
+            if !drive_copy::attempt(app, upload, job).await? {
+                if upload.source.starts_with("drive:")
+                    && app
+                        .jobs
+                        .get(job)
+                        .is_none_or(|row| drive_copy::changed(upload, &row.args))
+                {
+                    return Err("the Drive recording changed before upload".into());
+                }
+                let (jobs, key) = (app.jobs.shared(), job.to_owned());
+                let report: crate::cloud::Report = Arc::new(move |_, _| jobs.progressed(&key));
+                let sent = app.cloud.upload_behind(
+                    Path::new(&upload.file),
+                    &upload.original_key,
+                    Some(report),
+                    Some(&app.cloud_media.stopping),
+                );
+                keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
+                    .await
+                    .map_err(|error| error.message().to_owned())?;
+            }
             if !app
                 .cloud
                 .head(&upload.original_key)
@@ -989,9 +1083,16 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
         let mut patch = Map::new();
         patch.insert("uploadOriginal".to_owned(), Value::Bool(false));
         app.jobs.patch(job, patch);
+        app.media.uploaded(&upload.original_key);
         app.cloud.up_ended(&upload.original_key, true);
     }
     if let (Some(proxy), Some(local)) = (&upload.proxy, &upload.local) {
+        if proxy.starts_with(local_first::WORKING) {
+            let original = local_path(&app.store.cache_dir(), &upload.original_key);
+            if local_first::stand_in(Path::new(local), &original) {
+                return Err("the working copy is still being made".into());
+            }
+        }
         let size = tokio::fs::metadata(local)
             .await
             .map_err(|e| e.to_string())?
@@ -999,17 +1100,13 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
         if size == 0 {
             return Err("the working copy is empty".to_owned());
         }
-        let found = || async {
-            app.cloud
-                .head(proxy)
-                .await
-                .map(|h| h.is_some_and(|head| head.size == size))
-                .map_err(|e| e.to_string())
-        };
-        if !found().await? {
+        let present = app.cloud.head(proxy).await.map_err(|e| e.to_string())?;
+        // Another device may have encoded these frames at a different
+        // bitrate. Replacing an existing key would corrupt cached ranges.
+        if !present.is_some_and(|head| head.size > 0) {
             let (jobs, key) = (app.jobs.shared(), job.to_owned());
             let report: crate::cloud::Report = Arc::new(move |_, _| jobs.progressed(&key));
-            let sent = app.cloud.upload_file(
+            let sent = app.cloud.upload_behind(
                 Path::new(local),
                 proxy,
                 Some(report),
@@ -1018,10 +1115,17 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
             keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
                 .await
                 .map_err(|error| error.message().to_owned())?;
-            if !found().await? {
+            if !app
+                .cloud
+                .head(proxy)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some_and(|head| head.size == size)
+            {
                 return Err("the cloud did not confirm the working copy's size".to_owned());
             }
         }
+        app.media.uploaded(proxy);
         // The shared proxy belongs to legacy projects. A local-first
         // working copy is named only by the project which chose it.
         if !proxy.starts_with(local_first::WORKING) {
@@ -1046,6 +1150,16 @@ fn resume_upload(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     }
     let upload: Upload = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|_| Resume::Gone("not an upload".to_owned()))?;
+    if !crate::drives::answering(&upload.file)
+        || upload
+            .local
+            .as_ref()
+            .is_some_and(|p| !crate::drives::answering(p))
+    {
+        return Err(Resume::from(
+            "the upload drive is unavailable, try again".to_owned(),
+        ));
+    }
     let gone = if upload.upload_original && !is_file(Path::new(&upload.file)) {
         Some(upload.file.clone())
     } else {
@@ -1060,7 +1174,11 @@ fn resume_upload(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
         }
         return Err(Resume::Gone(format!("{gone} is gone")));
     }
-    upload_later(app, upload);
+    if drive_copy::changed(&upload, args) {
+        app.cloud.up_ended(&upload.original_key, false);
+        return Err(Resume::Gone("the Drive recording was replaced".into()));
+    }
+    launch_upload(app, upload, Some(args));
     Ok(())
 }
 
@@ -1666,6 +1784,7 @@ pub async fn stream_key_from_cloud(
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    hurry(app, key);
     let source = block_source(app, key);
     if let Some(served) = app.blocks.serve(key, range.as_deref(), &source).await {
         return Some(served);
@@ -1751,7 +1870,9 @@ pub fn reader_url(app: &App, key: &str, name: &str) -> String {
         .entry(id.clone())
         .or_insert_with(|| Reader {
             key: key.to_owned(),
-            piece: READ_PIECE_FIRST,
+            piece: READ_PIECE_FIRST / 2,
+            next: 0,
+            layout: Default::default(),
         });
     format!(
         "http://127.0.0.1:{}{READER_PREFIX}{id}/{}",
@@ -1803,6 +1924,14 @@ fn read_range(asked: &str) -> Option<(u64, Option<u64>)> {
 
 /// `GET /api/cloud/reader/<id>/<name>`: a range of the reader's key, from R2; an open-ended read answered in a piece.
 pub async fn answer_read(app: &Arc<App>, id: &str, headers: &HeaderMap) -> Response {
+    answer_window(app, id, headers, None).await
+}
+pub(crate) async fn answer_window(
+    app: &Arc<App>,
+    id: &str,
+    headers: &HeaderMap,
+    window: Option<(f64, f64)>,
+) -> Response {
     let key = state(app)
         .readers
         .lock()
@@ -1839,14 +1968,20 @@ pub async fn answer_read(app: &Arc<App>, id: &str, headers: &HeaderMap) -> Respo
     let end = match to {
         Some(to) => to.min(last),
         None => {
-            let mut readers = state(app).readers.lock();
-            let piece = readers
+            let layout = state(app)
+                .readers
+                .lock()
                 .get(id)
-                .map_or(READ_PIECE_FIRST, |reader| reader.piece);
-            if let Some(reader) = readers.get_mut(id) {
-                reader.piece = (reader.piece * 2).min(READ_PIECE_MOST);
-            }
-            from.saturating_add(piece - 1).min(last)
+                .map(|r| Arc::clone(&r.layout));
+            let Some(layout) = layout else {
+                return plain(StatusCode::NOT_FOUND, "no such read");
+            };
+            let ranges = reader::ranges(app, &key, size, &layout, window).await;
+            let mut readers = state(app).readers.lock();
+            let Some(file) = readers.get_mut(id) else {
+                return plain(StatusCode::NOT_FOUND, "no such read");
+            };
+            reader::reach(file, from, size, &ranges)
         }
     };
     if end < from {
@@ -1855,6 +1990,13 @@ pub async fn answer_read(app: &Arc<App>, id: &str, headers: &HeaderMap) -> Respo
     let answer = straight(app, &key, Some(&format!("bytes={from}-{end}")), false).await;
     if !answer.status().is_success() {
         return answer;
+    }
+    if !reader::exact(&answer, from, end, size) {
+        state(app).sizes.lock().remove(&key);
+        return plain(
+            StatusCode::BAD_GATEWAY,
+            "the cloud answered with a different byte range",
+        );
     }
     let (_, body) = answer.into_parts();
     Response::builder()
@@ -1899,35 +2041,203 @@ pub fn for_export(app: &App, project: &Project) -> Project {
 // ---------------------------------------------------------------------------
 // Whole copies ahead of the viewer.
 
-/// Each stream key `project`'s timeline reads, in the order it plays, then the rest.
-fn footage_in_order(project: &Project) -> Vec<String> {
-    let mut clips: Vec<_> = project.clips.iter().collect();
-    clips.sort_by_key(|clip| clip.start);
-    let mut ids: Vec<&str> = clips.iter().filter_map(|clip| clip.media_id()).collect();
-    ids.extend(project.media.iter().map(|media| media.id.as_str()));
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for id in ids {
-        let Some(media) = project.media.iter().find(|media| media.id == id) else {
-            continue;
-        };
-        if !matches!(media.kind, MediaKind::Video | MediaKind::Audio) {
-            continue;
+/// Files a play needs next, then the start, section jumps, later and earlier footage.
+/// While opening, keep the first minutes in order and move later graphics to the back.
+fn play_rank(
+    start: f64,
+    end: f64,
+    at: f64,
+    sections: &[f64],
+    head: Option<f64>,
+    graphic: bool,
+) -> u8 {
+    let overlaps = |frame: f64, seconds: f64| start < frame + seconds && end > frame;
+    if let Some(head) = head {
+        if start < head {
+            0
+        } else if graphic {
+            2
+        } else {
+            1
         }
-        if let Some(key) = stream_key(media.cloud.as_ref(), "proxy") {
-            if seen.insert(key.clone()) {
-                out.push(key);
-            }
-        }
+    } else if overlaps(at, 30.) {
+        0
+    } else if overlaps(0., 30.) {
+        1
+    } else if sections.iter().any(|&part| overlaps(part, 15.)) {
+        2
+    } else if end > at {
+        3
+    } else {
+        4
     }
-    out
+}
+
+fn footage_in_order(project: &Project, frame: f64, head: Option<f64>) -> Vec<String> {
+    let fps = project.fps();
+    let sections: Vec<_> = edit_core::sections(project)
+        .parts
+        .into_iter()
+        .map(|part| part.start as f64 / fps)
+        .collect();
+    let media: HashMap<_, _> = project.media.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut clips: Vec<_> = project
+        .clips
+        .iter()
+        .filter_map(|clip| {
+            let m = media.get(clip.media_id()?)?;
+            let rank = play_rank(
+                clip.start as f64 / fps,
+                clip.start.saturating_add(clip.duration) as f64 / fps,
+                frame / fps,
+                &sections,
+                head,
+                m.effect.as_ref().is_some_and(|x| !x.is_empty()),
+            );
+            Some((rank, clip.start, *m))
+        })
+        .collect();
+    clips.sort_by_key(|(rank, start, _)| (*rank, *start));
+    let mut seen = HashSet::new();
+    clips
+        .into_iter()
+        .filter_map(|(_, _, m)| {
+            if !matches!(m.kind, MediaKind::Audio | MediaKind::Video) || is_file(Path::new(&m.path))
+            {
+                return None;
+            }
+            stream_key(m.cloud.as_ref(), "proxy").filter(|key| seen.insert(key.clone()))
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
 enum PreviewState {
-    Fetching,
+    Fetching { reserved: u64 },
     Retry { at: u64, tries: usize },
+    Short(u64),
     Stopped(u64),
+}
+
+#[derive(Default)]
+struct PreviewQueue {
+    opened: HashMap<String, (u64, HashSet<String>)>,
+    waiting: VecDeque<String>,
+    states: HashMap<String, PreviewState>,
+    frames: HashMap<String, f64>,
+}
+
+impl PreviewQueue {
+    fn open(&mut self, key: &str, now: u64) -> bool {
+        self.opened
+            .retain(|_, (at, _)| now.saturating_sub(*at) < 86_400_000);
+        self.opened
+            .values()
+            .any(|(at, keys)| now.saturating_sub(*at) < 600_000 && keys.contains(key))
+    }
+
+    fn heartbeat(&mut self, id: &str, now: u64) {
+        if let Some((at, _)) = self.opened.get_mut(id) {
+            *at = now;
+        }
+    }
+
+    fn claims(&self, except: Option<&str>) -> u64 {
+        self.states
+            .iter()
+            .filter_map(|(id, status)| match status {
+                PreviewState::Fetching { reserved } if Some(id.as_str()) != except => {
+                    Some(*reserved)
+                }
+                _ => None,
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    fn prioritize(&mut self, keys: Vec<String>, now: u64) {
+        self.states.retain(|_, status| !matches!(status,PreviewState::Stopped(until)|PreviewState::Short(until) if *until <= now));
+        let wanted: HashSet<_> = keys.iter().collect();
+        self.waiting
+            .retain(|key| !wanted.contains(key) || self.states.contains_key(key));
+        for key in keys.into_iter().rev() {
+            if !self.states.contains_key(&key) {
+                self.waiting.push_front(key);
+            }
+        }
+    }
+
+    fn claim(
+        &mut self,
+        urgent: Option<&str>,
+        soon: impl Fn(&str) -> bool,
+    ) -> Option<(String, usize)> {
+        let active = self
+            .states
+            .values()
+            .filter(|status| matches!(status, PreviewState::Fetching { .. }))
+            .count();
+        if active >= 6 {
+            return None;
+        }
+        let at = match urgent {
+            Some(key) => self.waiting.iter().position(|k| k == key)?,
+            None if active >= 4 => self.waiting.iter().position(|k| soon(k))?,
+            None => 0,
+        };
+        let key = self.waiting.remove(at)?;
+        let tries = match self
+            .states
+            .insert(key.clone(), PreviewState::Fetching { reserved: 0 })
+        {
+            Some(PreviewState::Retry { tries, .. }) => tries,
+            _ => 0,
+        };
+        Some((key, tries))
+    }
+
+    /// Reserve only unwritten blocks. Other fills cannot claim the same free bytes.
+    fn reserve(&mut self, key: &str, left: u64, room: u64) -> bool {
+        let other = self.claims(Some(key));
+        if left > room.saturating_sub(other) {
+            return false;
+        }
+        if let Some(PreviewState::Fetching { reserved }) = self.states.get_mut(key) {
+            *reserved = left;
+        }
+        true
+    }
+}
+
+pub(crate) fn claimed_bytes(app: &App) -> u64 {
+    state(app).previews.lock().claims(None)
+}
+
+pub(crate) fn note_open_footage(app: &App, project: &Project) {
+    let keys = project
+        .media
+        .iter()
+        .filter_map(|m| stream_key(m.cloud.as_ref(), "proxy"))
+        .collect();
+    state(app)
+        .previews
+        .lock()
+        .opened
+        .insert(project.id.clone(), (now_ms(), keys));
+}
+
+pub(crate) fn open_heartbeat(app: &App, id: &str, now: u64) {
+    state(app).previews.lock().heartbeat(id, now);
+}
+
+fn preview_floor(app: &App, key: &str) -> u64 {
+    let floor = state(app).keep_free.load(Ordering::Relaxed);
+    if floor == crate::cache_cleanup::KEEP_FREE_BYTES
+        && state(app).previews.lock().open(key, now_ms())
+    {
+        crate::cache_cleanup::cache_floor()
+    } else {
+        floor
+    }
 }
 
 fn preview_retry(error: &str, tries: usize) -> Option<u64> {
@@ -1942,18 +2252,46 @@ fn preview_retry(error: &str, tries: usize) -> Option<u64> {
     }
 }
 
+pub(crate) fn preview_failed(app: &App, key: &str) -> bool {
+    matches!(state(app).previews.lock().states.get(key),Some(PreviewState::Stopped(until)) if *until > now_ms())
+}
+
 pub(crate) fn preview_stopped(app: &App, key: &str) -> bool {
-    matches!(state(app).previews.lock().get(key),Some(PreviewState::Stopped(until)) if *until > now_ms())
+    matches!(state(app).previews.lock().states.get(key),Some(PreviewState::Stopped(until)|PreviewState::Short(until)) if *until > now_ms())
 }
 
 pub(crate) fn previews_coming(app: &App) -> HashSet<String> {
-    let mut keys: HashSet<String> = state(app).queue.lock().iter().cloned().collect();
-    for (key, status) in state(app).previews.lock().iter() {
-        if matches!(status, PreviewState::Fetching | PreviewState::Retry { .. }) {
+    let queue = state(app).previews.lock();
+    let mut keys: HashSet<String> = queue.waiting.iter().cloned().collect();
+    for (key, status) in &queue.states {
+        if matches!(
+            status,
+            PreviewState::Fetching { .. } | PreviewState::Retry { .. }
+        ) {
             keys.insert(key.clone());
         }
     }
     keys
+}
+
+impl PreviewQueue {
+    fn retry_on_reconnect(&mut self) {
+        for (key, status) in &self.states {
+            if matches!(status, PreviewState::Retry { .. }) && !self.waiting.contains(key) {
+                self.waiting.push_back(key.clone());
+            }
+        }
+    }
+}
+
+/// Bypass an in-flight delay once per outage. Timers check ownership, so
+/// an old wake cannot overwrite a new retry, a download or an eviction.
+pub(crate) fn previews_reconnected(app: &Arc<App>) {
+    if state(app).stopping.load(Ordering::Acquire) || !app.cloud.enabled() {
+        return;
+    }
+    state(app).previews.lock().retry_on_reconnect();
+    run_queue(app, None);
 }
 
 fn retry_preview(app: &Arc<App>, key: String, tries: usize, after: u64) {
@@ -1961,159 +2299,218 @@ fn retry_preview(app: &Arc<App>, key: String, tries: usize, after: u64) {
     state(app)
         .previews
         .lock()
+        .states
         .insert(key.clone(), PreviewState::Retry { at, tries });
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(after)).await;
         let Some(app) = weak.upgrade() else { return };
         {
-            let mut queue = state(&app).queue.lock();
-            let mut previews = state(&app).previews.lock();
-            if !matches!(previews.get(&key),Some(PreviewState::Retry{at:when,..}) if *when==at) {
+            let mut queue = state(&app).previews.lock();
+            if !matches!(queue.states.get(&key),Some(PreviewState::Retry{at:when,..}) if *when==at)
+            {
                 return;
             }
             if !app.cloud.enabled() {
-                previews.remove(&key);
+                queue.states.remove(&key);
                 return;
             }
-            if !queue.contains(&key) {
-                queue.push_back(key);
+            if !queue.waiting.contains(&key) {
+                queue.waiting.push_back(key);
             }
         }
-        run_queue(&app);
+        run_queue(&app, None);
     });
 }
 
-/// The footage project `id`'s timeline plays, brought here whole in the order it plays, as the disk has room.
 pub async fn prefetch_project(app: &Arc<App>, id: &str) -> Result<(), String> {
-    prefetch(app, id, false).await
+    prefetch(app, id, None, None).await
 }
 
 pub(crate) async fn prefetch_native(app: &Arc<App>, id: &str) -> Result<(), String> {
-    prefetch(app, id, true).await
+    prefetch_project(app, id).await
 }
 
-async fn prefetch(app: &Arc<App>, id: &str, native: bool) -> Result<(), String> {
+pub(crate) async fn prefetch(
+    app: &Arc<App>,
+    id: &str,
+    frame: Option<f64>,
+    head: Option<f64>,
+) -> Result<(), String> {
     if !app.cloud.enabled() {
         return Ok(());
     }
-    let project = {
-        let (app, id) = (Arc::clone(app), id.to_owned());
-        tokio::task::spawn_blocking(move || app.store.get(&id).map(|live| live.project))
-            .await
-            .map_err(|error| error.to_string())?
-    };
-    let Some(project) = project else {
-        return Ok(());
-    };
-    let cache = app.store.cache_dir();
-    let used = native.then(|| {
-        project
-            .clips
-            .iter()
-            .filter_map(|clip| clip.media_id())
-            .filter_map(|id| project.media(id))
-            .filter(|m| !is_file(Path::new(&m.path)))
-            .filter_map(|m| stream_key(m.cloud.as_ref(), "proxy"))
-            .collect::<HashSet<_>>()
-    });
-    let mut added = 0;
-    {
-        let mut queue = state(app).queue.lock();
-        let mut previews = state(app).previews.lock();
-        let now = now_ms();
-        previews
-            .retain(|_, status| !matches!(status,PreviewState::Stopped(until) if *until <= now));
-        for key in footage_in_order(&project) {
-            if used.as_ref().is_some_and(|keys| !keys.contains(&key)) {
-                continue;
+    let (worker, project) = (Arc::clone(app), id.to_owned());
+    let keys = tokio::task::spawn_blocking(move || {
+        let Some(live) = worker.store.get(&project) else {
+            return vec![];
+        };
+        let at = {
+            let mut queue = state(&worker).previews.lock();
+            let at = queue.frames.entry(project).or_default();
+            if let Some(frame) = frame {
+                *at = frame;
             }
-            if !previews.contains_key(&key)
-                && !is_file(&local_path(&cache, &key))
-                && !queue.contains(&key)
-            {
-                queue.push_back(key);
-                added += 1;
-            }
-        }
-    }
-    if added > 0 {
-        diag::info(
-            "cloud",
-            &format!(
-                "{id}: {added} files of its footage queued to come down whole as the disk has room"
-            ),
-        );
-    }
-    run_queue(app);
+            *at
+        };
+        note_open_footage(&worker, &live.project);
+        let cache = worker.store.cache_dir();
+        footage_in_order(&live.project, at, head)
+            .into_iter()
+            .filter(|key| !is_file(&local_path(&cache, key)))
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    state(app).previews.lock().prioritize(keys, now_ms());
+    run_queue(app, None);
     Ok(())
 }
 
-fn run_queue(app: &Arc<App>) {
-    if state(app).queue_running.swap(true, Ordering::SeqCst) {
+/// A confirmed sound or smooth playback copy uses the same slots and reservations.
+pub(crate) fn queue_sound(app: &Arc<App>, key: String) {
+    if !app.cloud.enabled() || is_file(&local_path(&app.store.cache_dir(), &key)) {
         return;
     }
-    let app = Arc::clone(app);
-    tokio::spawn(async move {
-        loop {
-            let (key, tries) = {
-                let mut queue = state(&app).queue.lock();
-                let Some(key) = queue.pop_front() else { break };
-                let tries = match state(&app)
-                    .previews
-                    .lock()
-                    .insert(key.clone(), PreviewState::Fetching)
-                {
-                    Some(PreviewState::Retry { tries, .. }) => tries,
-                    _ => 0,
-                };
-                (key, tries)
-            };
-            if !app.cloud.enabled() {
-                state(&app).queue.lock().clear();
-                state(&app).previews.lock().clear();
-                break;
+    state(app).previews.lock().prioritize(vec![key], now_ms());
+    run_queue(app, None);
+}
+
+/// A jump into a waiting file gets one of two additional slots beside the four ordinary fills.
+fn hurry(app: &Arc<App>, key: &str) {
+    {
+        let mut queue = state(app).previews.lock();
+        if let Some(index) = queue.waiting.iter().position(|item| item == key) {
+            if let Some(item) = queue.waiting.remove(index) {
+                queue.waiting.push_front(item);
             }
+        } else if !matches!(queue.states.get(key), Some(PreviewState::Fetching { .. })) {
+            return;
+        }
+    }
+    app.blocks.hurry_copy(key);
+    run_queue(app, Some(key));
+}
+
+fn wait_for_room(app: &Arc<App>, key: String) {
+    let at = now_ms().saturating_add(30_000);
+    state(app)
+        .previews
+        .lock()
+        .states
+        .insert(key.clone(), PreviewState::Short(at));
+    let need = app
+        .blocks
+        .size_of(&key)
+        .unwrap_or(crate::cloud_blocks::BLOCK)
+        .saturating_sub(app.blocks.bytes_here(&key));
+    let wanted = preview_floor(app, &key)
+        .saturating_add(need)
+        .saturating_add(claimed_bytes(app));
+    crate::cache_cleanup::ask_for_room(app, wanted);
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        let mut at = at;
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if !app.cloud.enabled() || state(&app).stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let now = now_ms();
+            let missing = app
+                .blocks
+                .size_of(&key)
+                .unwrap_or(crate::cloud_blocks::BLOCK)
+                .saturating_sub(app.blocks.bytes_here(&key));
+            let target = preview_floor(&app, &key)
+                .saturating_add(missing)
+                .saturating_add(claimed_bytes(&app));
+            let cache = app.store.cache_dir();
+            let Ok(free) =
+                tokio::task::spawn_blocking(move || crate::cache_cleanup::free_bytes(&cache)).await
+            else {
+                return;
+            };
+            {
+                let mut queue = state(&app).previews.lock();
+                if !matches!(queue.states.get(&key),Some(PreviewState::Short(until)) if *until==at)
+                {
+                    return;
+                }
+                if free < target {
+                    if !queue.open(&key, now) {
+                        return;
+                    }
+                    at = now.saturating_add(30_000);
+                    queue.states.insert(key.clone(), PreviewState::Short(at));
+                    continue;
+                }
+                queue.states.remove(&key);
+                if !queue.waiting.contains(&key) {
+                    queue.waiting.push_back(key);
+                }
+            }
+            run_queue(&app, None);
+            return;
+        }
+    });
+}
+
+fn run_queue(app: &Arc<App>, urgent: Option<&str>) {
+    while app.cloud.enabled() {
+        let Some((key, tries)) = state(app)
+            .previews
+            .lock()
+            .claim(urgent, |key| app.blocks.is_soon(key))
+        else {
+            break;
+        };
+        let app = Arc::clone(app);
+        tokio::spawn(async move {
             match fetch_whole_copy(&app, &key).await {
                 Ok(()) => {
-                    state(&app).previews.lock().remove(&key);
+                    state(&app).previews.lock().states.remove(&key);
                     app.media.preview_landed(&key);
                 }
                 Err(crate::cloud_blocks::FetchError::NoRoom) => {
-                    diag::info(
-                        "cloud",
-                        "the disk is short of room: footage stops coming down whole",
-                    );
-                    // A smaller file later in the queue may still fit.
-                    state(&app)
-                        .previews
-                        .lock()
-                        .insert(key, PreviewState::Stopped(now_ms() + 30_000));
+                    wait_for_room(&app, key);
                 }
                 Err(error) => {
-                    diag::warn(
-                        "cloud",
-                        &format!(
-                            "bringing {key} here whole: {}",
-                            diag::scrub(&error.message())
-                        ),
+                    let message = error.message();
+                    let wait = preview_retry(
+                        if key.starts_with(local_first::WORKING) {
+                            ""
+                        } else {
+                            &message
+                        },
+                        tries,
                     );
-                    if let Some(wait) = preview_retry(&error.message(), tries) {
+                    if tries == 0 || (tries + 1).is_multiple_of(10) {
+                        diag::warn(
+                            "cloud",
+                            &format!("bringing {key} here whole: {}", diag::scrub(&message)),
+                        );
+                    }
+                    if let Some(wait) = wait {
                         retry_preview(&app, key, tries.saturating_add(1), wait);
                     } else {
                         state(&app)
                             .previews
                             .lock()
+                            .states
                             .insert(key, PreviewState::Stopped(now_ms() + 600_000));
                     }
                 }
             }
+            run_queue(&app, None);
+        });
+        if urgent.is_some() {
+            break;
         }
-        state(&app).queue_running.store(false, Ordering::SeqCst);
-        if !state(&app).queue.lock().is_empty() {
-            run_queue(&app);
-        }
-    });
+    }
 }
 
 /// A cloud preview's whole copy here, through its 2 MiB blocks in the fill's lane.
@@ -2126,9 +2523,10 @@ pub async fn fetch_whole_copy(
     if is_file(&local) {
         return Ok(());
     }
-    let floor = state(app).keep_free.load(Ordering::Relaxed);
+    let floor = preview_floor(app, key);
     let room = move |left: u64, _size: u64| {
-        crate::cache_cleanup::free_bytes(&cache) >= left.saturating_add(floor)
+        let available = crate::cache_cleanup::free_bytes(&cache).saturating_sub(floor);
+        state(app).previews.lock().reserve(key, left, available)
     };
     app.blocks
         .fetch_whole(key, &local, &block_source(app, key), &room)
@@ -2569,6 +2967,17 @@ async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Va
     let mut uploaded = Vec::new();
     let mut failed = Vec::new();
     for one in todo {
+        if !app
+            .blocks
+            .when_idle(|| {
+                app.cloud_media
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+            .await
+        {
+            return Err(Backfill::Failed("the server is stopping".to_owned()));
+        }
         let path = PathBuf::from(&one.path);
         let made = match &one.render {
             Some(_) => upload_render(app, id, &path, &one.probe, &one.name).await,
@@ -3462,6 +3871,61 @@ pub async fn unfetchable(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String>
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn open_footage_follows_project_heartbeats_only() {
+        let mut queue = PreviewQueue::default();
+        queue
+            .opened
+            .insert("project".into(), (0, HashSet::from(["a".into()])));
+        assert!(queue.open("a", 599_999));
+        assert!(!queue.open("b", 599_999));
+        assert!(!queue.open("a", 600_000));
+        queue.heartbeat("project", 660_000);
+        assert!(queue.open("a", 660_000));
+        assert!(!queue.open("a", 90_000_000));
+        assert!(queue.opened.is_empty());
+    }
+
+    #[test]
+    fn preview_queue_promotes_jumps_reserves_disk_and_limits_extra_slots() {
+        let mut queue = PreviewQueue::default();
+        queue.prioritize("abcdefgh".chars().map(|c| c.to_string()).collect(), 0);
+        queue.prioritize(vec!["c".into(), "a".into()], 0);
+        for expected in ["c", "a", "b", "d"] {
+            assert_eq!(queue.claim(None, |_| false), Some((expected.to_owned(), 0)));
+        }
+        assert_eq!(queue.claim(None, |_| false), None);
+        assert_eq!(queue.claim(Some("g"), |_| false), Some(("g".into(), 0)));
+        assert_eq!(queue.claim(None, |k| k == "h"), Some(("h".into(), 0)));
+        assert_eq!(queue.claim(Some("e"), |_| true), None);
+        assert!(queue.reserve("c", 75, 100));
+        assert!(!queue.reserve("a", 30, 100));
+        assert!(queue.reserve("c", 65, 100));
+        assert!(queue.reserve("a", 30, 100));
+        assert_eq!(queue.claims(None), 95);
+        assert_eq!(queue.claims(Some("a")), 65);
+        assert_eq!(play_rank(90., 100., 98., &[], None, false), 0);
+        assert_eq!(play_rank(0., 10., 98., &[], None, false), 1);
+        assert_eq!(play_rank(55., 60., 98., &[54.], None, false), 2);
+        assert_eq!(play_rank(55., 60., 0., &[], Some(30.), true), 2);
+    }
+
+    #[test]
+    fn a_reconnected_preview_skips_only_transient_waits_once() {
+        let mut q = PreviewQueue::default();
+        q.states.insert(
+            "connection".into(),
+            PreviewState::Retry { at: 4000, tries: 3 },
+        );
+        q.states.insert("disk".into(), PreviewState::Short(5000));
+        q.states.insert("gone".into(), PreviewState::Stopped(5000));
+        q.retry_on_reconnect();
+        q.retry_on_reconnect();
+        assert_eq!(q.claim(None, |_| false), Some(("connection".into(), 3)));
+        q.retry_on_reconnect();
+        assert!(q.waiting.is_empty());
+    }
 
     #[test]
     fn preview_retries_distinguish_missing_objects_and_outages() {

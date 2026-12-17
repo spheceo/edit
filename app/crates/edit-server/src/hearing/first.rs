@@ -157,7 +157,13 @@ async fn free(app: &App, source: &str, target: &Path, local: bool) -> Option<Tra
     }
     speech::helper()?;
     let apple = target.with_file_name(format!("first-apple-{}.json", crate::files::next_file_id()));
-    let heard = speech::hear(Path::new(source), &apple, seconds * 1000., None).await;
+    let limit = std::time::Duration::from_secs_f64((seconds / 8.).clamp(600., 86_400.));
+    let heard = tokio::time::timeout(
+        limit,
+        speech::hear(Path::new(source), &apple, seconds * 1000., None),
+    )
+    .await
+    .unwrap_or_else(|_| Err("on-device recognition timed out".into()));
     let _ = std::fs::remove_file(apple);
     match heard {
         Ok(words) => (!words.words.is_empty()).then_some(words),

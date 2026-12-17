@@ -3,7 +3,7 @@
 //! (`build.json`: `{running, stage, startedAt, finishedAt, report, costUsd, error}`), so one that finished while no
 //! page watched still says how it went, and one the server closed on says so instead of vanishing.
 //!
-//! Direct revisions save their restart data alongside the running status. Only the public
+//! Script jobs save their restart data alongside the running status. Only the public
 //! status is returned to clients. Stopping or finishing a job removes the restart data.
 
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ use crate::diag;
 use crate::files::{now_ms, write_atomic};
 
 pub const STOPPED: &str = "Stopped by you. Completed work is saved.";
-const INTERRUPTED: &str =
+pub(super) const INTERRUPTED: &str =
     "Edit closed while Claude was working on this script, so it stopped. What it saved is kept; start it again.";
 
 /// What a job does: its kind (the first stage it shows) and what the log says it's doing.
@@ -74,6 +74,7 @@ pub type Outcome = Result<(String, f64), String>;
 struct Running {
     data: PathBuf,
     status: Value,
+    recovery: Option<Value>,
     title: String,
     stop: Arc<AtomicBool>,
     stopped: Arc<Notify>,
@@ -116,6 +117,28 @@ pub struct Job {
 }
 
 impl Job {
+    // Serialize progress with stop and completion. A cancelled or stale
+    // worker must never write a new running record over either one.
+    pub(super) fn checkpoint(&self, edit: impl FnOnce(&mut Value)) {
+        let mut jobs = self.jobs.lock();
+        let Some(job) = jobs.get_mut(&self.id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&job.stop, &self.stop)
+            || self.is_stopped()
+            || job.status.get("running") != Some(&Value::Bool(true))
+        {
+            return;
+        }
+        let Some(recovery) = job.recovery.as_mut() else {
+            return;
+        };
+        edit(recovery);
+        let mut saved = job.status.clone();
+        store::object(&mut saved).insert("resume".into(), recovery.clone());
+        keep(&job.data, &self.id, &saved);
+    }
+
     /// What Claude says and the tools it runs, for the chat's live turn.
     pub fn hear(&self, message: &Value) {
         self.turn.lock().hear(message);
@@ -183,6 +206,7 @@ type Ended = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Default)]
 pub struct Jobs {
+    pub(super) owner: std::sync::OnceLock<std::sync::Weak<crate::App>>,
     jobs: Arc<Mutex<HashMap<String, Running>>>,
     ended: Mutex<Vec<Ended>>,
 }
@@ -245,16 +269,55 @@ impl Jobs {
         if let Some(job) = self.jobs.lock().get(id) {
             return Some(job.shown());
         }
-        let kept: Value =
+        let mut kept: Value =
             serde_json::from_str(&std::fs::read_to_string(file(data, id)?).ok()?).ok()?;
+        if let Some(fields) = kept.as_object_mut() {
+            fields.remove("resume");
+        }
         if kept.get("running") != Some(&json!(true)) {
             return Some(kept);
         }
         Some(interrupted(&kept))
     }
 
+    // A retired job cannot run safely on a new version. Keep its inputs
+    // private with the stopped status, until the person's next request.
+    pub(super) fn hold_legacy(&self, data: &Path, listed: &crate::jobs::Job, error: &str) {
+        let id = &listed.project;
+        let jobs = self.jobs.lock();
+        if jobs.contains_key(id) {
+            return;
+        }
+        let Some(path) = file(data, id) else { return };
+        if let Ok(raw) = std::fs::read(&path) {
+            let Ok(status) = serde_json::from_slice::<Value>(&raw) else {
+                return;
+            };
+            if status.get("resume").is_some()
+                || status
+                    .get("startedAt")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|at| at > listed.started_ms)
+                || (status.get("running") != Some(&Value::Bool(true))
+                    && store::text(&status, "error") != INTERRUPTED)
+            {
+                return;
+            }
+        }
+        keep(
+            data,
+            id,
+            &json!({"running":false,"stage":"Interrupted","startedAt":listed.started_ms,
+            "finishedAt":now_ms(),"error":error,"resume":{"legacy":listed.args}}),
+        );
+    }
+
     /// A job that died with the server isn't still running: run at startup.
     pub fn mark_interrupted(&self, data: &Path, id: &str) {
+        let jobs = self.jobs.lock();
+        if jobs.contains_key(id) {
+            return;
+        }
         let Some(path) = file(data, id) else {
             return;
         };
@@ -381,8 +444,8 @@ impl Jobs {
                 return Err("Claude is already writing this script.".to_owned());
             }
             let mut saved = status.clone();
-            if let Some(recovery) = recovery {
-                store::object(&mut saved).insert("resume".into(), recovery);
+            if let Some(recovery) = &recovery {
+                store::object(&mut saved).insert("resume".into(), recovery.clone());
             }
             keep(data, id, &saved);
             all.insert(
@@ -390,6 +453,7 @@ impl Jobs {
                 Running {
                     data: data.to_path_buf(),
                     status: status.clone(),
+                    recovery,
                     title: title.to_owned(),
                     stop: Arc::clone(&stop),
                     stopped: Arc::clone(&stopped),
@@ -411,6 +475,8 @@ impl Jobs {
         let jobs = Arc::clone(&self.jobs);
         let listeners: Vec<Ended> = self.ended.lock().clone();
         let (data, id) = (data.to_path_buf(), id.to_owned());
+        let owner = self.owner.get().cloned();
+        let title = title.to_owned();
         let began = now_ms();
         tokio::spawn(async move {
             // On a task of its own, so work that panics ends as a failure rather than running for good.
@@ -427,6 +493,7 @@ impl Jobs {
                     outcome
                 };
                 if let Some(job) = all.get_mut(&id) {
+                    job.recovery = None;
                     let fields = store::object(&mut job.status);
                     match &outcome {
                         Ok((report, cost)) => {
@@ -464,6 +531,11 @@ impl Jobs {
                     &format!("{name}: stopped after {seconds} s ({}): {error}", work.what),
                 ),
             }
+            if let Some(app) = owner.and_then(|owner| owner.upgrade()) {
+                if let Some(notice) = completion(&id, &title, work.kind, began, &outcome) {
+                    app.platform.window.notify(notice);
+                }
+            }
             for listener in listeners {
                 listener(&id);
             }
@@ -473,8 +545,60 @@ impl Jobs {
     }
 }
 
+fn completion(
+    id: &str,
+    title: &str,
+    kind: &str,
+    began: u64,
+    outcome: &Outcome,
+) -> Option<crate::window::Notice> {
+    let done = match kind {
+        "build" => "First draft is ready",
+        "revise" => "Revision is done",
+        "link" => "The footage is in",
+        "review" => "Review notes are fixed",
+        "reuse" => "Reused cases are in",
+        "find" => "Clips are found",
+        "learn" => "Feedback is learnt",
+        "restore" => "Footage is back",
+        _ => return None,
+    };
+    let (heading, detail) = match outcome {
+        Err(error) if error == STOPPED => return None,
+        Err(error) => ("Claude stopped on the script", error.as_str()),
+        Ok((report, _)) if matches!(kind, "revise" | "link" | "review") => (done, report.as_str()),
+        Ok(_) => (done, ""),
+    };
+    let name = if title.is_empty() {
+        "Untitled script"
+    } else {
+        title
+    };
+    let body = if detail.trim().is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}: {}", crate::window::notices::line(detail))
+    };
+    Some(crate::window::Notice {
+        key: format!("script:{id}:{began}"),
+        title: heading.to_owned(),
+        body,
+        path: format!("/scripts/{id}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_person_started_jobs_tell_their_result() {
+        let report = Ok(("**Two** cuts".to_owned(), 0.0));
+        let tell = |kind, outcome: &Outcome| completion("a", "Story", kind, 42, outcome);
+        assert!(tell("transcribe", &report).is_none());
+        assert!(tell("build", &Err(STOPPED.to_owned())).is_none());
+        assert_eq!(tell("revise", &report).unwrap().body, "Story: Two cuts");
+        assert_eq!(tell("build", &report).unwrap().body, "Story");
+    }
+
     use super::*;
 
     #[tokio::test]

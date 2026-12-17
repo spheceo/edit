@@ -56,6 +56,7 @@ pub fn routes() -> Router<Arc<App>> {
             "/api/script/scripts/{id}/speakers/retry",
             post(speakers_retry),
         )
+        .route("/api/script/scripts/{id}/exact", post(exact))
         .route("/api/script/scripts/{id}/stop", post(stop))
         .route("/api/script/scripts/{id}/reuses", post(reuses))
         .route("/api/script/scripts/{id}/upload", post(upload))
@@ -749,7 +750,7 @@ async fn build(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Res
 
 async fn build_stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
     on_script(app, id, |app, _, id| {
-        plain(app.script.jobs.stop(id))?;
+        plain(script::recovery::stop(app, id))?;
         Ok(json!({"ok": true}))
     })
     .await
@@ -1105,6 +1106,10 @@ async fn complete_transcription(
     UrlPath(id): UrlPath<String>,
 ) -> Response {
     job_on(app, id, script::work::complete).await
+}
+
+async fn exact(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {
+    job_on(app, id, script::exact::start).await
 }
 
 async fn speakers_retry(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Response {

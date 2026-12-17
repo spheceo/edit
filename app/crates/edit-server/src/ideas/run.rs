@@ -1184,11 +1184,13 @@ async fn prepare(cx: &Ctx<'_>, idea: &Idea) -> Result<Prep, String> {
                         shown.get(..5).unwrap_or(&shown)
                     ))
                     .await?;
+                    let parked = app.ideas.downloads.park(u64::try_from(at).unwrap_or(0));
                     cx.running
                         .stop
                         .rest(wait)
                         .await
                         .map_err(|_| "Stopped.".to_owned())?;
+                    drop(parked);
                     cx.step("Reading the video's words").await?;
                     words = sources::transcript(app, video_id, &cx.running.stop).await;
                 }
@@ -1766,9 +1768,16 @@ async fn begin(
     asked: Value,
     also: impl Fn(&mut Idea) + Send + Sync + 'static,
 ) -> Result<(), Failure> {
-    // The last run's ending first, if it hasn't landed: the new run would take its place.
-    run_lease::land(app, &job_of(id), save_for(app, id, None), "ideas", 1).await;
     let started_at = now();
+    let running = Arc::new(Running::new(started_at));
+    let reserved = run_lease::Reservation::take(&app.ideas.runs, id, &running)
+        .ok_or_else(|| Failure::Said("Claude is already working on this idea.".to_owned()))?;
+    // The last run's ending first, if it hasn't landed: the new run would take its place.
+    if !run_lease::land(app, &job_of(id), save_for(app, id, None), "ideas", 1).await {
+        return Err(Failure::Said(
+            "The last run is still saving. Try again once it finishes.".to_owned(),
+        ));
+    }
     let (me, who) = (holder.to_owned(), by.to_owned());
     app.ideas
         .docs
@@ -1815,11 +1824,7 @@ async fn begin(
     args.insert("options".to_owned(), options);
     args.insert("asked".to_owned(), asked);
     app.jobs.begin("idea", id, args, "", Some("queued"));
-    let running = Arc::new(Running::new(started_at));
-    app.ideas
-        .runs
-        .lock()
-        .insert(id.to_owned(), Arc::clone(&running));
+    reserved.hand_off();
     // Asked as Edit stops: left for the next start to carry on.
     if app.ideas.restarting.load(Ordering::Acquire) {
         running.stop.stop();
@@ -1905,6 +1910,7 @@ async fn save_ending(
     let saved = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&saved);
     let by = text_of(&ending, "by");
+    let signed = app.store.signed.clone();
     let changed = app
         .ideas
         .docs
@@ -1912,6 +1918,16 @@ async fn save_ending(
             id,
             &by,
             Arc::new(move |idea: &mut Idea| {
+                // Rechecked on every optimistic retry: channel grants or the
+                // document itself may have changed while the job was parked.
+                noted.store(false, Ordering::Release);
+                if !crate::ideas::may_idea(
+                    &idea.workspace,
+                    idea.channel.as_deref(),
+                    signed.granted().as_deref(),
+                ) {
+                    return Ok(false);
+                }
                 let holder = text_of(&ending, "holder");
                 let state = text_of(&ending, "state");
                 let started_at = ending
@@ -1929,6 +1945,9 @@ async fn save_ending(
                     // Saved already: the run that ended landed it just before Edit stopped.
                     if run.ended_at == Some(ended_at) && run.state == state {
                         noted.store(true, Ordering::Release);
+                        return Ok(false);
+                    }
+                    if !run_lease::going(&run.state) {
                         return Ok(false);
                     }
                 }
@@ -2010,7 +2029,13 @@ pub async fn resume_run(app: &Arc<App>, job: Job) {
             );
             false
         });
-        if carried || is_running(app, &id) {
+        if carried
+            || is_running(app, &id)
+            || app
+                .jobs
+                .get(&job.key)
+                .is_none_or(|now| now.started_ms != job.started_ms || now.args != job.args)
+        {
             return;
         }
         let text = "Edit restarted before Claude finished. Ask again.";
@@ -2056,10 +2081,18 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
         .unwrap_or(0);
     let options = Options::of(options);
     let asked = asked.as_str().map(str::to_owned);
+    if !run_lease::can_resume(app, job, &holder, started_at) {
+        return Ok(false);
+    }
+    let running = Arc::new(Running::new(started_at));
+    let Some(reserved) = run_lease::Reservation::take(&app.ideas.runs, &id, &running) else {
+        return Ok(false);
+    };
     // The lease renewed as it's taken back, so the page shows it going, and another Mac never takes it meanwhile.
     let ours = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&ours);
     let me = holder.clone();
+    let signed = app.store.signed.clone();
     app.ideas
         .docs
         .change(
@@ -2067,7 +2100,11 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
             &by,
             Arc::new(move |idea: &mut Idea| match &mut idea.run {
                 Some(run)
-                    if run.holder == me
+                    if crate::ideas::may_idea(
+                        &idea.workspace,
+                        idea.channel.as_deref(),
+                        signed.granted().as_deref(),
+                    ) && run.holder == me
                         && run.started_at == started_at
                         && run_lease::going(&run.state) =>
                 {
@@ -2086,15 +2123,10 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
         )
         .await
         .map_err(|error| error.message())?;
-    if !ours.load(Ordering::Acquire) || is_running(app, &id) {
+    if !ours.load(Ordering::Acquire) || !run_lease::can_resume(app, job, &holder, started_at) {
         return Ok(false);
     }
-    // The same run: its start kept, so its lease and its ending still match it.
-    let running = Arc::new(Running::new(started_at));
-    app.ideas
-        .runs
-        .lock()
-        .insert(id.clone(), Arc::clone(&running));
+    reserved.hand_off();
     if app.ideas.restarting.load(Ordering::Acquire) {
         running.stop.stop();
     }

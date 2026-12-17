@@ -14,12 +14,13 @@
 //! `edit:saveLibraryVersion`, `edit:setLibraryCurrent`, `edit:archiveLibrary`), the files R2's, each once by its
 //! content (`edit/library/sha256/<hex>`), all through the relay. Nothing here happens signed out.
 //!
-//! Not here yet (S6a): what's held of versions already read (agent_library.ts "what's held"), the skills read for a
-//! turn (`refreshSkills`, places and add-ons), and the project a version was kept from (`keptFrom`).
+//! Turn scopes carry the source project through an async tool call. The
+//! lessons and add-ons read for a turn are held in skills.rs.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::Arc;
 
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -41,6 +42,32 @@ pub struct File {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct By {
     pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeptFrom {
+    pub id: String,
+    pub name: String,
+}
+impl KeptFrom {
+    pub fn new(id: &str, name: &str) -> Self {
+        Self {
+            id: id.chars().take(80).collect(),
+            name: name.chars().take(200).collect(),
+        }
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static KEPT_FROM: Option<KeptFrom>;
+}
+
+pub(crate) fn note_project(args: &mut Value) {
+    if let (Some(fields), Ok(Some(project))) =
+        (args.as_object_mut(), KEPT_FROM.try_with(Clone::clone))
+    {
+        fields.insert("project".into(), json!(project));
+    }
 }
 
 /// An item in the library.
@@ -66,6 +93,8 @@ pub struct Item {
     pub at: f64,
     #[serde(default)]
     pub by: Option<By>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<KeptFrom>,
 }
 
 /// Where a version came from (another item's version).
@@ -94,6 +123,8 @@ pub struct Version {
     pub at: f64,
     #[serde(default)]
     pub by: Option<By>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<KeptFrom>,
 }
 
 /// A version and its item (`edit:libraryVersion`).
@@ -221,20 +252,28 @@ pub async fn version(app: &App, key: &str, n: Option<u64>) -> Result<Option<Foun
 }
 
 pub async fn set_current(app: &App, key: &str, n: u64) -> Result<(), String> {
-    mutation(app, "edit:setLibraryCurrent", json!({ "key": key, "n": n }))
-        .await
-        .map(|_| ())
+    mutation(app, "edit:setLibraryCurrent", json!({ "key": key, "n": n })).await?;
+    if !key.starts_with("effect:") {
+        crate::skills::forget(app);
+    }
+    Ok(())
 }
 
 /// Every file in a folder, however deep, by its path inside it (what's made again from the timeline left out).
 pub fn walk(dir: &Path) -> Vec<String> {
-    let mut found: Vec<String> = crate::effects::files_in(dir)
-        .map(|files| files.into_iter().map(|file| file.0).collect())
-        .unwrap_or_default();
-    found.retain(|path| !path.ends_with(".partial.mp4") && !REMADE.contains(&path.as_str()));
-    found.sort();
-    found
+    checked_walk(dir).unwrap_or_default()
 }
+
+// Never turn a failed directory read into a new, empty library version.
+fn checked_walk(dir: &Path) -> std::io::Result<Vec<String>> {
+    Ok(crate::effects::files_in(dir)?
+        .into_iter()
+        .map(|file| file.0)
+        .filter(|path| !path.ends_with(".partial.mp4") && !REMADE.contains(&path.as_str()))
+        .collect())
+}
+
+const FILES_AT_ONCE: usize = 8;
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
@@ -250,41 +289,78 @@ pub async fn put_files(
     dir: &Path,
     only: Option<&[String]>,
 ) -> Result<Vec<File>, String> {
-    let files: Vec<String> = walk(dir)
+    let folder = dir.to_owned();
+    let files: Vec<String> = tokio::task::spawn_blocking(move || checked_walk(&folder))
+        .await
+        .map_err(failed)?
+        .map_err(failed)?
         .into_iter()
         .filter(|path| only.is_none_or(|only| only.contains(path)))
         .collect();
     let copies =
         crate::effects::Scratch::new(&app.store.cache_dir(), "edit-put-").map_err(failed)?;
-    let mut put = Vec::with_capacity(files.len());
-    for (at, path) in files.into_iter().enumerate() {
-        let copy = copies.path().join(at.to_string());
-        let from = dir.join(&path);
-        let (sha256, size) = {
-            let copy = copy.clone();
-            tokio::task::spawn_blocking(move || -> std::io::Result<(String, u64)> {
-                std::fs::copy(&from, &copy)?;
-                Ok((sha256_file(&copy)?, std::fs::metadata(&copy)?.len()))
-            })
-            .await
-            .map_err(failed)?
-            .map_err(failed)?
-        };
-        let key = file_key(&sha256);
-        if !app
-            .cloud
-            .has(&key)
-            .await
-            .map_err(|error| error.message().to_owned())?
-        {
-            app.cloud
-                .upload_file(&copy, &key, None, None)
+    let manifest: Vec<(File, std::path::PathBuf)> = stream::iter(files.into_iter().enumerate())
+        .map(|(at, path)| {
+            let copy = copies.path().join(at.to_string());
+            let from = dir.join(&path);
+            async move {
+                tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                    let size = std::fs::copy(from, &copy)?;
+                    let sha256 = sha256_file(&copy)?;
+                    Ok((File { path, sha256, size }, copy))
+                })
                 .await
-                .map_err(|error| error.message().to_owned())?;
-        }
-        put.push(File { path, sha256, size });
-    }
-    Ok(put)
+                .map_err(failed)?
+                .map_err(failed)
+            }
+        })
+        .buffered(FILES_AT_ONCE)
+        .try_collect()
+        .await?;
+    let mut seen = std::collections::HashSet::new();
+    let transfers = manifest
+        .iter()
+        .filter(|(file, _)| seen.insert(&file.sha256))
+        .map(|(file, path)| (file_key(&file.sha256), path.clone()))
+        .collect::<Vec<_>>();
+    stream::iter(transfers)
+        .map(|(key, copy)| {
+            let app = Arc::clone(app);
+            async move {
+                if !app
+                    .cloud
+                    .has(&key)
+                    .await
+                    .map_err(|error| error.message().to_owned())?
+                {
+                    app.cloud
+                        .upload_file(&copy, &key, None, None)
+                        .await
+                        .map_err(|error| error.message().to_owned())?;
+                }
+                Ok::<_, String>(())
+            }
+        })
+        .buffer_unordered(FILES_AT_ONCE)
+        .try_collect::<Vec<()>>()
+        .await?;
+    Ok(manifest.into_iter().map(|(file, _)| file).collect())
+}
+
+type SaveGate = tokio::sync::Mutex<()>;
+fn save_gate(home: &Path, key: &str) -> Arc<SaveGate> {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Weak},
+    };
+    type Locks = HashMap<(std::path::PathBuf, String), Weak<SaveGate>>;
+    static SAVES: LazyLock<parking_lot::Mutex<Locks>> = LazyLock::new(Default::default);
+    let mut saves = SAVES.lock();
+    saves.retain(|_, lock| lock.strong_count() > 0);
+    let item = (home.to_owned(), key.to_owned());
+    let gate = saves.get(&item).and_then(Weak::upgrade).unwrap_or_default();
+    saves.insert(item, Arc::downgrade(&gate));
+    gate
 }
 
 /// Saving a version: why, where from, and what it's of.
@@ -308,10 +384,32 @@ pub async fn save(
     saving: Saving,
     only: Option<&[String]>,
 ) -> Result<(u64, bool), String> {
+    save_if(app, key, name, dir, saving, only, |_| true)
+        .await?
+        .ok_or_else(|| "The library item changed while saving.".into())
+}
+
+/// Recheck the exact manifest uploaded after reading the current version,
+/// immediately before publishing a new version. A moved source publishes nothing.
+pub async fn save_if(
+    app: &Arc<App>,
+    key: &str,
+    name: &str,
+    dir: &Path,
+    saving: Saving,
+    only: Option<&[String]>,
+    still: impl FnOnce(&[File]) -> bool,
+) -> Result<Option<(u64, bool)>, String> {
+    let gate = save_gate(app.store.home(), key);
+    let _saving = gate.lock().await;
     let files = put_files(app, dir, only).await?;
-    if let Ok(Some(now)) = version(app, key, None).await {
+    let current = version(app, key, None).await?;
+    if !still(&files) {
+        return Ok(None);
+    }
+    if let Some(now) = current {
         if now.version.files.as_deref() == Some(files.as_slice()) {
-            return Ok((now.version.n, false));
+            return Ok(Some((now.version.n, false)));
         }
     }
     let mut args = json!({ "key": key, "name": name, "files": files });
@@ -333,20 +431,26 @@ pub async fn save(
         put("brief", saving.brief.map(Value::String));
         put("category", saving.category.map(Value::String));
     }
+    note_project(&mut args);
     let saved = mutation(app, "edit:saveLibraryVersion", args).await?;
+    if !key.starts_with("effect:") {
+        crate::skills::forget(app);
+    }
     let n = saved
         .get("n")
         .and_then(Value::as_u64)
         .ok_or("edit:saveLibraryVersion said no version")?;
-    Ok((
+    Ok(Some((
         n,
         saved.get("made").and_then(Value::as_bool).unwrap_or(true),
-    ))
+    )))
 }
 
 /// Whether a version's file path stays inside its folder.
 fn inside(path: &str) -> bool {
     !path.is_empty()
+        && !path.contains('\\')
+        && !path.split('/').any(|p| p.is_empty() || p == ".")
         && Path::new(path)
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
@@ -355,59 +459,122 @@ fn inside(path: &str) -> bool {
 /// A version's files into `dir`, which then holds them and nothing else: built beside it and swapped in, so a page
 /// is never half the old and half the new. What Edit makes again from the timeline stays as it was.
 pub async fn get_files(app: &Arc<App>, files: &[File], dir: &Path) -> Result<(), String> {
-    if let Some(outside) = files.iter().find(|file| !inside(&file.path)) {
-        return Err(format!("a file outside the folder: {}", outside.path));
-    }
-    let call = format!("{}-{}", std::process::id(), crate::files::now_ms());
-    let fresh = PathBuf::from(format!("{}.incoming-{call}", dir.display()));
-    let _ = std::fs::remove_dir_all(&fresh);
-    std::fs::create_dir_all(&fresh).map_err(failed)?;
-    let fetched = async {
-        for file in files {
-            let target = fresh.join(&file.path);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(failed)?;
-            }
-            // The same content already here (most of a revision is): copied, not fetched.
-            let here = dir.join(&file.path);
-            let same = {
-                let here = here.clone();
-                tokio::task::spawn_blocking(move || sha256_file(&here).ok())
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|sha256| sha256 == file.sha256)
-            };
-            if same {
-                std::fs::copy(&here, &target).map_err(failed)?;
-            } else {
-                app.cloud
-                    .download(&file_key(&file.sha256), &target, None)
-                    .await
-                    .map_err(|error| error.message().to_owned())?;
-            }
+    get_files_if(app, files, dir, || true).await.map(|_| ())
+}
+
+/// Download into a private sibling directory and recheck the caller's
+/// condition at publication. Cancellation leaves the previous version alone.
+pub async fn get_files_if(
+    app: &Arc<App>,
+    files: &[File],
+    dir: &Path,
+    still: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let mut seen = std::collections::HashSet::new();
+    for file in files {
+        if !inside(&file.path) {
+            return Err(format!("a file outside the folder: {}", file.path));
         }
-        Ok::<(), String>(())
+        if !seen.insert(&file.path)
+            || file.sha256.len() != 64
+            || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!("invalid or duplicate library file: {}", file.path));
+        }
     }
-    .await;
-    if let Err(error) = fetched {
-        let _ = std::fs::remove_dir_all(&fresh);
-        return Err(error);
+    let parent = dir.parent().ok_or("the library folder needs a parent")?;
+    std::fs::create_dir_all(parent).map_err(failed)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".library-")
+        .tempdir_in(parent)
+        .map_err(failed)?;
+    let fresh = stage.path().join("next");
+    std::fs::create_dir(&fresh).map_err(failed)?;
+    let downloads = files
+        .iter()
+        .map(|file| (file.clone(), fresh.join(&file.path), dir.join(&file.path)))
+        .collect::<Vec<_>>();
+    stream::iter(downloads)
+        .map(|(file, target, here)| {
+            let app = Arc::clone(app);
+            async move {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(failed)?;
+                }
+                let expected = file.clone();
+                let copy = target.clone();
+                // Verify the bytes copied, not a path that can change between hash and copy.
+                let same = tokio::task::spawn_blocking(move || {
+                    std::fs::symlink_metadata(&here)
+                        .is_ok_and(|m| m.is_file() && m.len() == expected.size)
+                        && std::fs::copy(&here, &copy).is_ok()
+                        && matches_file(&copy, &expected)
+                })
+                .await
+                .map_err(failed)?;
+                if !same {
+                    if target.exists() {
+                        std::fs::remove_file(&target).map_err(failed)?;
+                    }
+                    app.cloud
+                        .download(&file_key(&file.sha256), &target, None)
+                        .await
+                        .map_err(|e| e.message().to_owned())?;
+                    let expected = file.clone();
+                    if !tokio::task::spawn_blocking(move || matches_file(&target, &expected))
+                        .await
+                        .map_err(failed)?
+                    {
+                        return Err(format!(
+                            "the library copy of {} doesn't match the version",
+                            file.path
+                        ));
+                    }
+                }
+
+                Ok::<_, String>(())
+            }
+        })
+        .buffer_unordered(FILES_AT_ONCE)
+        .try_collect::<Vec<()>>()
+        .await?;
+    // Only the final local exchange is serialized. Parallel downloads remain independent.
+    static EXCHANGE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = EXCHANGE.lock();
+    if !still() {
+        return Ok(false);
     }
     for path in REMADE {
-        if files.iter().any(|file| file.path == path) || !dir.join(path).exists() {
+        let source = dir.join(path);
+        if files.iter().any(|file| file.path == path)
+            || !std::fs::symlink_metadata(&source).is_ok_and(|m| m.is_file())
+        {
             continue;
         }
-        let _ = std::fs::hard_link(dir.join(path), fresh.join(path));
+        let _ = std::fs::hard_link(&source, fresh.join(path));
     }
-    let old = PathBuf::from(format!("{}.outgoing-{call}", dir.display()));
-    let _ = std::fs::remove_dir_all(&old);
-    if dir.exists() {
+    let old = stage.path().join("previous");
+    let had = dir.exists();
+    if had {
         std::fs::rename(dir, &old).map_err(failed)?;
     }
-    std::fs::rename(&fresh, dir).map_err(failed)?;
-    let _ = std::fs::remove_dir_all(&old);
-    Ok(())
+    if let Err(error) = std::fs::rename(&fresh, dir) {
+        if had && std::fs::rename(&old, dir).is_err() {
+            let _ = stage.keep();
+            return Err(format!(
+                "{error}; the previous version is safe at {}",
+                old.display()
+            ));
+        }
+        return Err(failed(error));
+    }
+    drop(_guard);
+    Ok(true)
+}
+
+fn matches_file(path: &Path, expected: &File) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == expected.size)
+        && sha256_file(path).is_ok_and(|hash| hash.eq_ignore_ascii_case(&expected.sha256))
 }
 
 /// An item's version `n` (else the one in use) put in `dir`; None when the item has none.
@@ -435,6 +602,68 @@ pub fn who_is(by: Option<&By>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unpublished_files_never_replace_later_work() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        assert!(put_files(&app, &home.path().join("missing-library"), None)
+            .await
+            .is_err());
+        let folder = home.path().join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("index.html"), b"v1").unwrap();
+        std::fs::write(folder.join("edits"), b"later").unwrap();
+        let file = File {
+            path: "index.html".into(),
+            sha256: sha256_file(&folder.join("index.html")).unwrap(),
+            size: 2,
+        };
+        assert!(
+            !get_files_if(&app, std::slice::from_ref(&file), &folder, || false)
+                .await
+                .unwrap()
+        );
+        assert!(folder.join("edits").exists());
+        assert!(get_files(&app, &[file.clone(), file.clone()], &folder)
+            .await
+            .is_err());
+        get_files(&app, std::slice::from_ref(&file), &folder)
+            .await
+            .unwrap();
+        assert!(!folder.join("edits").exists());
+        assert!(matches_file(&folder.join("index.html"), &file));
+        std::fs::write(folder.join("index.html"), b"v2").unwrap();
+        assert!(!matches_file(&folder.join("index.html"), &file));
+    }
+
+    #[tokio::test]
+    async fn saves_share_a_gate_per_item_and_provenance_is_scoped_to_the_tool() {
+        let home = Path::new("fixture");
+        let first = save_gate(home, "a");
+        let held = first.lock().await;
+        assert!(save_gate(home, "a").try_lock().is_err());
+        assert!(save_gate(home, "b").try_lock().is_ok());
+        drop(held);
+        let mut args = json!({});
+        KEPT_FROM
+            .scope(Some(KeptFrom::new("p", &"X".repeat(250))), async {
+                note_project(&mut args);
+            })
+            .await;
+        assert_eq!(args.pointer("/project/id"), Some(&json!("p")));
+        assert_eq!(
+            args.pointer("/project/name")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .len(),
+            200
+        );
+        let mut other = json!({});
+        note_project(&mut other);
+        assert_eq!(other, json!({}));
+    }
 
     #[test]
     fn keys_are_agent_librarys() {

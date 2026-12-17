@@ -453,8 +453,78 @@ struct Guard {
 /// `/api/memory`'s side: the judged pressure, read as the pages ask.
 #[derive(Default)]
 pub struct Memory {
+    questions: Questions,
     guard: Mutex<Guard>,
     reading: tokio::sync::Mutex<()>,
+}
+
+// Standalone questions share one limit while the system is short of memory.
+// Interactive edit-agent turns have their own schedule and never wait here.
+#[derive(Default)]
+struct Questions {
+    running: Mutex<usize>,
+    changed: tokio::sync::Notify,
+}
+
+pub(crate) struct QuestionSlot<'a>(&'a Questions);
+impl Drop for QuestionSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock() -= 1;
+        self.0.changed.notify_waiters();
+    }
+}
+impl Questions {
+    fn take(&self, normal: bool) -> Option<QuestionSlot<'_>> {
+        let mut active = self.running.lock();
+        if !normal && *active >= 3 {
+            return None;
+        }
+        *active += 1;
+        Some(QuestionSlot(self))
+    }
+    async fn acquire<F: std::future::Future<Output = Pressure>>(
+        &self,
+        label: &str,
+        read: impl Fn() -> F,
+    ) -> QuestionSlot<'_> {
+        let mut told = false;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(place) = self.take(false) {
+                return place;
+            }
+            if let Some(place) = self.take(read().await == Pressure::Normal) {
+                return place;
+            }
+            if !told {
+                crate::diag::info(
+                    "memory",
+                    &format!("{label}: waiting for memory while other Claude questions finish"),
+                );
+                told = true;
+            }
+            tokio::select! {
+                ()=notified=>{},
+                ()=tokio::time::sleep(std::time::Duration::from_secs(5))=>{},
+            }
+        }
+    }
+}
+
+impl Memory {
+    pub(crate) async fn claude_turn(&self, label: &str) -> QuestionSlot<'_> {
+        self.questions
+            .acquire(label, || async {
+                tokio::task::spawn_blocking(read_memory)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or(Pressure::Normal, |r| r.pressure)
+            })
+            .await
+    }
 }
 
 impl Memory {
@@ -581,5 +651,42 @@ mod tests {
             biggest_mac_app(top, paths, Some("/Applications/Edit.app")).map(|app| app.name),
             Some("Slack".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_waiter_can_stop_or_take_one_released_place_while_memory_is_short() {
+        let gate = Questions::default();
+        let short = || async { Pressure::Critical };
+        let a = gate.acquire("a", short).await;
+        let b = gate.acquire("b", short).await;
+        let c = gate.acquire("c", short).await;
+        let wide = gate.acquire("d", || async { Pressure::Normal }).await;
+        drop(wide);
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            gate.acquire("cancelled", short)
+        )
+        .await
+        .is_err());
+        assert_eq!(*gate.running.lock(), 3);
+        let waiter = gate.acquire("next", short);
+        tokio::pin!(waiter);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiter)
+                .await
+                .is_err()
+        );
+        drop(a);
+        let next = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .unwrap();
+        assert_eq!(*gate.running.lock(), 3);
+        drop((b, c, next));
+        assert_eq!(*gate.running.lock(), 0);
     }
 }

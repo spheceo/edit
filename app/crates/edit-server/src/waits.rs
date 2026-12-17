@@ -884,6 +884,14 @@ fn renders_everywhere(app: &App, now: u64) -> Outcome {
 /// What runs on this computer now, in a word each (busy.ts `runningNow`).
 pub fn running_now(app: &App) -> Vec<String> {
     let mut said: Vec<String> = Vec::new();
+    if app
+        .cloud_media
+        .importing
+        .load(std::sync::atomic::Ordering::Acquire)
+        > 0
+    {
+        said.push("an import".to_owned());
+    }
     if !app.exports.running().is_empty() {
         said.push("an export".to_owned());
     }

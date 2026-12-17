@@ -34,7 +34,14 @@ pub struct Resets {
 impl Resets {
     /// A reset waiting on the person's answer: since when (ms).
     pub fn pending(&self, project: &str) -> Option<u64> {
-        self.asked.lock().get(project).map(|(at, _)| *at)
+        let mut asked = self.asked.lock();
+        if asked
+            .get(project)
+            .is_some_and(|(_, sender)| sender.is_closed())
+        {
+            asked.remove(project);
+        }
+        asked.get(project).map(|(at, _)| *at)
     }
 
     /// The person's answer; false when nothing was asking.
@@ -42,17 +49,19 @@ impl Resets {
         let Some((_, answer)) = self.asked.lock().remove(project) else {
             return false;
         };
-        let _ = answer.send(accepted);
-        true
+        answer.send(accepted).is_ok()
     }
 
     /// Asks the person (an ask before it is declined); the answer comes on the receiver.
     pub fn ask(&self, project: &str) -> oneshot::Receiver<bool> {
-        self.answer(project, false);
         let (answer, answered) = oneshot::channel();
-        self.asked
+        if let Some((_, old)) = self
+            .asked
             .lock()
-            .insert(project.to_owned(), (now_ms(), answer));
+            .insert(project.to_owned(), (now_ms(), answer))
+        {
+            let _ = old.send(false);
+        }
         answered
     }
 }
@@ -295,6 +304,20 @@ mod tests {
         assert!(resets.answer("p1", true));
         assert!(answered.try_recv().unwrap());
         assert!(resets.pending("p1").is_none());
+    }
+
+    #[test]
+    fn only_the_current_reset_can_be_answered() {
+        let resets = Resets::default();
+        let mut old = resets.ask("p");
+        let mut new = resets.ask("p");
+        assert!(!old.try_recv().unwrap());
+        assert!(resets.pending("p").is_some());
+        assert!(resets.answer("p", true));
+        assert!(new.try_recv().unwrap());
+        drop(resets.ask("p"));
+        assert!(resets.pending("p").is_none());
+        assert!(!resets.answer("p", true));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Estimate whether the timeline can start before every cloud preview lands.
 //! A file may play several times, or as picture and sound on different tracks.
 //! Count each missing source interval only at its first use.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use edit_core::{ClipContent, Media, MediaKind};
@@ -11,6 +11,89 @@ use crate::cloud_blocks::{Priority, BLOCK};
 use crate::http::error::ApiResult;
 use crate::routes::blocking;
 use crate::{cloud_media, media::stream_key, mp4_index, App};
+
+#[derive(Default)]
+pub(crate) struct Progress {
+    projects: parking_lot::Mutex<HashMap<String, Measure>>,
+}
+
+#[derive(Default)]
+struct Measure {
+    samples: VecDeque<(u64, u64)>,
+    kept: Option<(u64, u64)>,
+    bps: Option<u64>,
+    wait: Option<Wait>,
+}
+
+struct Wait {
+    signature: (u64, usize),
+    since: u64,
+    last: u64,
+    warned: bool,
+}
+
+impl Measure {
+    // Only network traffic counts. Assembling a file already here from blocks
+    // must never tell the player it can stream several GB per second.
+    fn measure(&mut self, home: &std::path::Path, now: u64, bytes: u64) -> Option<u64> {
+        self.samples.push_back((now, bytes));
+        while self.samples.len() > 2
+            && self
+                .samples
+                .get(1)
+                .is_some_and(|&(at, _)| now.saturating_sub(at) >= 30_000)
+        {
+            self.samples.pop_front();
+        }
+        if let Some(&(at, was)) = self.samples.front() {
+            let ms = now.saturating_sub(at);
+            if ms >= 1500 && bytes > was {
+                self.bps = Some(((bytes - was).saturating_mul(1000) / ms).max(1));
+            }
+        }
+        let (at, was) = *self.kept.get_or_insert((now, bytes));
+        if now.saturating_sub(at) >= 15_000 {
+            crate::export_speeds::note_download(
+                home,
+                bytes.saturating_sub(was),
+                now.saturating_sub(at) as f64 / 1000.,
+            );
+            self.kept = Some((now, bytes));
+        }
+        self.bps.or_else(|| {
+            crate::export_speeds::figure(home, "download_bps").map(|n| (n as u64).max(1))
+        })
+    }
+
+    fn stalled(&mut self, now: u64, waiting: bool, signature: (u64, usize)) -> bool {
+        if !waiting {
+            self.wait = None;
+            return false;
+        }
+        if self
+            .wait
+            .as_ref()
+            .is_none_or(|w| w.signature != signature || now.saturating_sub(w.last) > 60_000)
+        {
+            self.wait = Some(Wait {
+                signature,
+                since: now,
+                last: now,
+                warned: false,
+            });
+            return false;
+        }
+        let Some(wait) = self.wait.as_mut() else {
+            return false;
+        };
+        wait.last = now;
+        if wait.warned || now.saturating_sub(wait.since) < 300_000 {
+            return false;
+        }
+        wait.warned = true;
+        true
+    }
+}
 
 #[derive(Debug)]
 struct Need {
@@ -60,6 +143,8 @@ struct Preview {
     done: u64,
     graphic: bool,
     stopped: bool,
+    refused: bool,
+    here: bool,
     duration: f64,
     blocks: HashSet<u64>,
     spans: Vec<Span>,
@@ -83,17 +168,17 @@ fn guess_bytes(media: &Media, key: &str) -> u64 {
 
 fn preview(app: &App, media: &Media, key: &str) -> Preview {
     let local = cloud_media::local_path(&app.store.cache_dir(), key);
-    let (size, done, blocks) =
+    let (size, done, blocks, here) =
         if let Some(meta) = std::fs::metadata(&local).ok().filter(|m| m.is_file()) {
-            (meta.len(), meta.len(), HashSet::new())
+            (meta.len(), meta.len(), HashSet::new(), true)
         } else if let Some((size, blocks)) = app.blocks.blocks_here(key) {
             let done = blocks
                 .iter()
                 .map(|n| size.saturating_sub(n.saturating_mul(BLOCK)).min(BLOCK))
                 .sum();
-            (size, done, blocks)
+            (size, done, blocks, false)
         } else {
-            (guess_bytes(media, key), 0, HashSet::new())
+            (guess_bytes(media, key), 0, HashSet::new(), false)
         };
     Preview {
         size,
@@ -101,6 +186,8 @@ fn preview(app: &App, media: &Media, key: &str) -> Preview {
         blocks,
         duration: media.duration,
         stopped: cloud_media::preview_stopped(app, key),
+        refused: cloud_media::preview_failed(app, key),
+        here,
         graphic: media.effect.as_deref().is_some_and(|name| !name.is_empty()),
         spans: vec![],
         clips: vec![],
@@ -138,7 +225,7 @@ fn even_spans(file: &Preview) -> Vec<Span> {
 }
 
 fn add_needs(file: &mut Preview, needs: &mut Vec<Need>) {
-    if file.done == file.size || file.duration <= 0. || file.stopped {
+    if file.done == file.size || file.duration <= 0. || file.refused {
         return;
     }
     let mut fresh = file.done == 0;
@@ -245,11 +332,22 @@ pub(crate) fn coming(
     if pending == 0 {
         return None;
     }
+    let speed = app
+        .cloud_media
+        .readiness
+        .projects
+        .lock()
+        .get(&project.id)
+        .and_then(|m| m.bps)
+        .or_else(|| {
+            crate::export_speeds::figure(app.store.home(), "download_bps")
+                .map(|n| (n as u64).max(1))
+        });
     Some(json!({
-        "files_done":files.values().filter(|f|f.done==f.size).count(),"files_total":files.len(),
+        "files_done":files.values().filter(|f|f.here).count(),"files_total":files.len(),
         "bytes_done":files.values().map(|f|f.done).fold(0_u64,u64::saturating_add),
         "bytes_total":files.values().map(|f|f.size).fold(0_u64,u64::saturating_add),
-        "left_s":app.blocks.measured_bytes_per_second().map(|bps| pending as f64 / bps as f64)
+        "left_s":speed.map(|bps| pending as f64 / bps as f64)
     }))
 }
 
@@ -260,6 +358,7 @@ async fn available(app: &Arc<App>, id: &str) -> ApiResult<(f64, f64, BTreeMap<St
             let Some(live) = app.store.get(&id) else {
                 return (0., 0., BTreeMap::new());
             };
+            crate::cloud_media::note_open_footage(&app, &live.project);
             let (length, files) = inventory(&app, &live.project);
             (length, live.project.fps(), files)
         })
@@ -366,7 +465,7 @@ pub(crate) fn warm(app: &Arc<App>, id: String, frame: f64) {
                 };
                 if std::path::Path::new(&media.path).is_file()
                     || cloud_media::local_path(&worker.store.cache_dir(), &key).is_file()
-                    || cloud_media::preview_stopped(&worker, &key)
+                    || cloud_media::preview_failed(&worker, &key)
                 {
                     continue;
                 }
@@ -405,6 +504,7 @@ pub(crate) fn warm(app: &Arc<App>, id: String, frame: f64) {
 pub(super) async fn readiness(app: &Arc<App>, id: &str, waiting: bool) -> ApiResult<Value> {
     let (length, fps, mut files) = available(app, id).await?;
     if files.is_empty() {
+        app.cloud_media.readiness.projects.lock().remove(id);
         return Ok(
             json!({"ready":true,"done":true,"made_on":null,"head_s":0,"length_s":length,"bytes_done":0,"bytes_total":0,"files_done":0,"files_total":0,"speed_bps":null,"ready_in_s":0,"left_s":0,"steps":[],"room":null,"cant":null}),
         );
@@ -414,7 +514,15 @@ pub(super) async fn readiness(app: &Arc<App>, id: &str, waiting: bool) -> ApiRes
         add_needs(file, &mut needs);
     }
     needs.sort_by(|a, b| a.at.total_cmp(&b.at));
-    let bps = app.blocks.measured_bytes_per_second();
+    let now = crate::files::now_ms();
+    let bps = app
+        .cloud_media
+        .readiness
+        .projects
+        .lock()
+        .entry(id.to_owned())
+        .or_default()
+        .measure(app.store.home(), now, app.blocks.received_bytes());
     let head = head_for(&needs, bps, length);
     let head_bytes: f64 = needs
         .iter()
@@ -430,10 +538,15 @@ pub(super) async fn readiness(app: &Arc<App>, id: &str, waiting: bool) -> ApiRes
         .map(|f| f.done)
         .fold(0_u64, u64::saturating_add);
     let left = total.saturating_sub(bytes);
-    let count = files.values().filter(|f| f.done == f.size).count();
+    let count = files.values().filter(|f| f.here).count();
+    let pending = files
+        .values()
+        .filter(|f| !f.stopped)
+        .map(|f| f.size.saturating_sub(f.done))
+        .fold(0u64, u64::saturating_add);
     let keeping = app.blocks.keeping();
     let ready = !keeping || smooth(&needs, bps);
-    let done = files.values().all(|f| f.done == f.size || f.stopped) || !keeping;
+    let done = files.values().all(|f| f.here || f.stopped) || !keeping;
     let time = |bytes: f64| {
         if bytes <= 0. {
             Some(0.)
@@ -480,20 +593,31 @@ pub(super) async fn readiness(app: &Arc<App>, id: &str, waiting: bool) -> ApiRes
         crate::footage_map::pull_floor_warning(app, &app.store.cache_dir(), left)
     };
     let cant = !ready && bps.is_some() && head_bytes > app.blocks.available_room() as f64;
-    if waiting && !done {
-        if !ready {
-            if let Some(need) = needs.first() {
-                warm(app, id.to_owned(), need.at * fps);
-            }
+    if app
+        .cloud_media
+        .readiness
+        .projects
+        .lock()
+        .entry(id.to_owned())
+        .or_default()
+        .stalled(now, waiting && !ready, (bytes, count))
+    {
+        crate::diag::warn("footage",&format!("{id}: no progress in the footage dialog for five minutes ({count} of {} files, {bytes} of {total} bytes)",files.len()));
+    }
+    if waiting && !ready {
+        if let Some(need) = needs.first() {
+            warm(app, id.to_owned(), need.at * fps);
         }
-        cloud_media::prefetch_project(app, id)
+    }
+    if waiting && !done {
+        cloud_media::prefetch(app, id, Some(0.), Some(head))
             .await
             .unwrap_or_else(|error| crate::diag::warn("cloud", &error));
     }
     Ok(json!({
         "ready":ready,"done":done,"made_on":crate::cloud_projects::made_on(app,id),
         "head_s":head,"length_s":length,"bytes_done":bytes,"bytes_total":total,"files_done":count,"files_total":files.len(),
-        "speed_bps":bps,"ready_in_s":time(if ready {0.} else {head_bytes}),"left_s":time(if done {0.} else {left as f64}),
+        "speed_bps":bps,"ready_in_s":time(if ready {0.} else {head_bytes}),"left_s":time(if done {0.} else {pending as f64}),
         "steps":steps,"room":if cant {None} else {room},
         "cant":cant.then_some("This disk cannot hold enough footage for smooth playback at the current speed. Opening now may pause.")
     }))
@@ -527,12 +651,34 @@ mod tests {
     }
 
     #[test]
+    fn waits_restart_after_progress_or_close_and_speed_counts_downloads() {
+        let home = tempfile::tempdir().unwrap();
+        let mut m = Measure::default();
+        assert_eq!(m.measure(home.path(), 0, 0), None);
+        assert_eq!(m.measure(home.path(), 1000, 1_000_000), None);
+        assert_eq!(m.measure(home.path(), 15_000, 15_000_000), Some(1_000_000));
+        assert_eq!(
+            Measure::default().measure(home.path(), 100_000, 0),
+            Some(1_000_000)
+        );
+        for n in 0..=6 {
+            assert_eq!(m.stalled(n * 60_000, true, (0, 0)), n == 5);
+        }
+        assert!(!m.stalled(361_000, true, (1, 0)));
+        assert!(!m.stalled(500_000, true, (1, 0)));
+        assert!(!m.stalled(500_001, false, (1, 0)));
+        assert!(m.wait.is_none());
+    }
+
+    #[test]
     fn picture_and_sound_pay_for_one_read_and_skip_cached_parts() {
         let mut file = Preview {
             size: 1000,
             done: 100,
             graphic: false,
             stopped: false,
+            here: false,
+            refused: false,
             duration: 10.,
             blocks: HashSet::new(),
             spans: vec![(1., 2.)],

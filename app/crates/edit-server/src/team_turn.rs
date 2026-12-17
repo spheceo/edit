@@ -341,6 +341,11 @@ pub async fn ask(
     live: &Arc<Mutex<Live>>,
     stop: &Stop,
 ) -> Result<Answer, Trouble> {
+    let slot = tokio::select! {
+        biased;
+        () = stop.wait()=>return Err(Trouble::new(STOPPED,false)),
+        slot = crate::ask_claude::room(app,&question.label)=>slot.map_err(|message|Trouble::new(message,false))?,
+    };
     let Some(binary) = crate::agent::binary(app).await else {
         return Err(Trouble::new(claude::NOT_INSTALLED, false));
     };
@@ -390,7 +395,10 @@ pub async fn ask(
         ran = claude::run_turn(&options, &message, question.time, move |message| noted.lock().note(message)) => ran,
         () = stop.wait() => return Err(Trouble::new(STOPPED, false)),
     };
-    let seconds = (crate::team_docs::now() - began) / 1000;
+    drop(slot);
+    let elapsed = crate::team_docs::now().saturating_sub(began);
+    crate::ask_claude::record(app, &question.label, elapsed.max(0) as u64, &ran).await;
+    let seconds = elapsed / 1000;
     if let Some(error) = ran.error {
         diag::warn(
             "script",
@@ -430,11 +438,23 @@ pub async fn ask_patiently(
     stop: &Stop,
 ) -> Result<Answer, String> {
     let waits = *AGAIN_MS.lock();
-    let mut attempt = 0;
+    let (mut attempt, mut resets) = (0, 0);
     loop {
         match ask(app, question, live, stop).await {
             Ok(answer) => return Ok(answer),
             Err(trouble) => {
+                // The tools may have modified the document or charged for a picture.
+                // Retrying a fresh session after a tool call risks doing it twice.
+                if !live.lock().calls.is_empty() || stop.stopped() {
+                    return Err(trouble.message);
+                }
+                if resets < 2
+                    && app.agent.limit.until(crate::files::now_ms()).is_some()
+                    && crate::agent::plan::is_limit(&trouble.message)
+                {
+                    resets += 1;
+                    continue;
+                }
                 let Some(wait) = waits.get(attempt).copied().filter(|_| trouble.again) else {
                     return Err(trouble.message);
                 };

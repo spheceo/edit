@@ -5,6 +5,8 @@
 //! every track, its time and its bytes. A file that isn't a faststart MP4, or whose index doesn't parse, has none
 //! (`parse` says so) and its reader falls back on an even spread.
 
+pub(crate) mod original;
+
 /// One track's samples, in decode order.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -289,6 +291,12 @@ fn track_of(bytes: &[u8], trak: &Box_, movie_scale: u32) -> Result<Option<Track>
     let sizes: Vec<u32> = if let Some(stsz) = table(b"stsz")? {
         let fixed = u32_at(bytes, stsz.body + 4)?;
         let count = u32_at(bytes, stsz.body + 8)? as usize;
+        // A fixed-size stsz table is tiny even when its declared count
+        // would allocate gigabytes. Fall back to the decoder in that case.
+        if count > 8_000_000 || (fixed == 0 && count > stsz.end.saturating_sub(stsz.body + 12) / 4)
+        {
+            return Err("invalid or oversized sample table".into());
+        }
         if fixed != 0 {
             vec![fixed; count]
         } else {
@@ -300,6 +308,12 @@ fn track_of(bytes: &[u8], trak: &Box_, movie_scale: u32) -> Result<Option<Track>
         let field = u8_at(bytes, stz2.body + 7)?;
         let count = u32_at(bytes, stz2.body + 8)? as usize;
         let at = stz2.body + 12;
+        if count > 8_000_000
+            || !matches!(field, 4 | 8 | 16)
+            || count * usize::from(field) > stz2.end.saturating_sub(at) * 8
+        {
+            return Err("invalid or oversized compact sample table".into());
+        }
         (0..count)
             .map(|n| -> Result<u32, String> {
                 Ok(match field {
@@ -359,7 +373,9 @@ fn track_of(bytes: &[u8], trak: &Box_, movie_scale: u32) -> Result<Option<Track>
                 if let Some(slot) = offset.get_mut(sample) {
                     *slot = at;
                 }
-                at += u64::from(sizes.get(sample).copied().unwrap_or(0));
+                at = at
+                    .checked_add(u64::from(sizes.get(sample).copied().unwrap_or(0)))
+                    .ok_or("invalid sample offset")?;
                 sample += 1;
             }
             chunk += 1;
@@ -787,6 +803,30 @@ mod tests {
         let moov = build(base);
         let mdat = boxed(b"mdat", &vec![7_u8; (count * 100) as usize]);
         [ftyp, moov, mdat].concat()
+    }
+
+    #[tokio::test]
+    async fn a_tail_index_skips_the_movie_and_invalid_counts_fall_back() {
+        let file = sample_file(10);
+        let Parsed::Index(index) = parse(&file, file.len() as u64) else {
+            panic!("no index")
+        };
+        let mut tail = [
+            &file[..16],
+            &file[index.head as usize..],
+            &file[16..index.head as usize],
+        ]
+        .concat();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.mov");
+        std::fs::write(&path, &tail).unwrap();
+        assert_eq!(original::before(&path, 5.1).await, Some(4.));
+        assert_eq!(original::before(&path, 8.).await, Some(8.));
+        let n = tail.windows(4).position(|s| s == b"stsz").unwrap() + 12;
+        tail[n..n + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let bad = dir.path().join("bad.mov");
+        std::fs::write(&bad, &tail).unwrap();
+        assert_eq!(original::before(&bad, 8.).await, None);
     }
 
     #[test]

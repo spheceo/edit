@@ -42,6 +42,8 @@ pub fn routes() -> Router<Arc<App>> {
 /// Script mode's "which project did this script become" answers from the handoff's record.
 pub fn register(app: &Arc<App>) {
     app.script
+        .set_shared_keys(crate::script::streamed::with_shared_keys);
+    app.script
         .set_edit_project(|app, id| project_for(app, id).map_or(Value::Null, Value::String));
 }
 
@@ -625,8 +627,10 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
             )
             .await?;
         }
-        crate::script::streamed::keep_shared(dir, Some(&file), &source, &key);
-        if crate::cloud_media::ready_original(record.as_ref()).is_none() {
+        let pending =
+            crate::cloud_media::ready_original(record.as_ref()).as_deref() != Some(key.as_str());
+        crate::script::streamed::remember(dir, Some(&file), &source, &key, pending);
+        if pending {
             crate::cloud_media::upload_later(
                 app,
                 crate::cloud_media::Upload {
@@ -660,25 +664,7 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
                                 == Some(key.as_str())
                         })
                     {
-                        let _ = app.script.update(
-                            &dir,
-                            |kept| {
-                                if let Some(current) = kept
-                                    .get_mut("parts")
-                                    .and_then(Value::as_array_mut)
-                                    .and_then(|p| {
-                                        p.iter_mut().find(|p| {
-                                            text(p, "url") == url && p.get("mediaSource").is_none()
-                                        })
-                                    })
-                                {
-                                    let fields = store::object(current);
-                                    fields.insert("mediaSource".into(), json!(source));
-                                    fields.insert("originalKey".into(), json!(key));
-                                }
-                            },
-                            false,
-                        );
+                        crate::script::streamed::landed(&app, &dir, &source, &key);
                     }
                     break;
                 }

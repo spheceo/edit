@@ -705,6 +705,16 @@ fn context_for(
                 }
             }
         }
+        if let Some(app) = app {
+            let uploads = crate::uploads::for_context(
+                &app.store.uploads_dir(&project.id),
+                project,
+                crate::files::now_ms(),
+            );
+            if !uploads.is_empty() {
+                fields.insert("uploads".into(), json!(uploads));
+            }
+        }
         if !comments.is_empty() {
             fields.insert("script_comments".to_owned(), Value::Array(comments));
         }

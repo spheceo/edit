@@ -569,30 +569,18 @@ pub fn drive_error(code: u16, body: &str) -> String {
     }
 }
 
-/// A Google API URL as this server reaches it: through the relay's Google gateway.
-fn google(app: &App, url: &str) -> String {
-    let rest = url.strip_prefix("https://").unwrap_or(url);
-    format!("{}/v1/google/{rest}", app.relay.url())
-}
-
-/// One GET to Google's API through the relay, with the person's sign-in: the answer's bytes.
+/// One Google API read via the same route and credentials as library downloads.
 pub(crate) async fn drive_get(app: &App, url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-    let headers = app.relay.signed_headers().await?;
-    if headers.is_empty() {
-        if app.accounts.has_session() {
-            return Err(format!(
-                "{}: {}",
-                crate::relay::UNREACHABLE,
-                app.accounts.renewal_words()
-            ));
-        }
-        return Err("The sound library and Google Drive need you signed in to Edit.".to_owned());
-    }
+    let headers = crate::google::headers(
+        app,
+        "The sound library and Google Drive need you signed in to Edit.",
+    )
+    .await?;
     let answer = crate::service::request(
-        app.relay.http(),
+        app.google.http(),
         "Google Drive",
         reqwest::Method::GET,
-        &google(app, url),
+        &crate::google::through(app, url),
         headers,
         None,
         timeout,

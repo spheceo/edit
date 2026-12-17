@@ -71,15 +71,31 @@ pub fn starts_server(command: Option<&str>, rest: &[String]) -> Option<bool> {
     }
 }
 
-/// The value after `name` anywhere in `args`.
-fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    let at = args.iter().position(|one| one == name)?;
-    args.get(at + 1).map(String::as_str)
+/// Read global flags in the same two forms as the individual command parsers.
+/// A missing target must never silently route a write to the installed app.
+fn flag<'a>(args: &'a [String], name: &str) -> Res<Option<&'a str>> {
+    for (at, arg) in args.iter().enumerate() {
+        let value = if arg == name {
+            args.get(at + 1)
+                .map(String::as_str)
+                .filter(|s| !s.starts_with("--"))
+        } else if let Some(value) = arg.strip_prefix(name).and_then(|s| s.strip_prefix('=')) {
+            Some(value)
+        } else {
+            continue;
+        };
+        return value
+            .filter(|s| !s.is_empty())
+            .map(Some)
+            .ok_or_else(|| Fail::new(format!("{name} requires a value")));
+    }
+    Ok(None)
 }
 
 /// Where Edit is: `--port` (else 7700), `--home` (else `--dev`'s `~/.edit-dev`, else `EDIT_HOME`, else `~/.edit`).
 pub fn target(args: &[String]) -> Res<(u16, String)> {
-    let port = match flag(args, "--port") {
+    let explicit_port = flag(args, "--port")?;
+    let port = match explicit_port {
         None => DEFAULT_PORT,
         Some(given) => {
             let digits = given.strip_prefix('+').unwrap_or(given);
@@ -95,7 +111,7 @@ pub fn target(args: &[String]) -> Res<(u16, String)> {
             }
         }
     };
-    let home = if let Some(home) = flag(args, "--home") {
+    let home = if let Some(home) = flag(args, "--home")? {
         home.to_owned()
     } else if args.iter().any(|one| one == "--dev") {
         dev_home()
@@ -105,7 +121,7 @@ pub fn target(args: &[String]) -> Res<(u16, String)> {
             Err(_) => default_home(),
         }
     };
-    let port = if flag(args, "--port").is_none() {
+    let port = if explicit_port.is_none() {
         Client::home_mark(&home)
             .and_then(|mark| mark.port)
             .unwrap_or(port)
@@ -123,6 +139,7 @@ pub fn command_of(args: &[String]) -> (Option<&str>, Vec<String>) {
         match arg.as_str() {
             "--port" | "--home" => at += 2,
             "--dev" => at += 1,
+            option if option.starts_with("--port=") || option.starts_with("--home=") => at += 1,
             _ => break,
         }
     }
@@ -301,6 +318,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn inline_and_missing_targets_never_fall_through_to_the_default_server() {
+        let args = words(&["--home=/tmp/dev", "--port=7777", "clean", "remove", "p"]);
+        assert_eq!(target(&args).unwrap(), (7777, "/tmp/dev".into()));
+        assert_eq!(command_of(&args).0, Some("clean"));
+        for flag in ["--port", "--home", "--home=", "--port="] {
+            assert!(target(&words(&["clean", "remove", "p", flag])).is_err());
+        }
+    }
     #[test]
     fn finds_where_edit_is_and_the_command() {
         let (port, home) =

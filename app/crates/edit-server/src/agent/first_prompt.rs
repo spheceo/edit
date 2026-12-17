@@ -42,6 +42,7 @@ pub fn waiting_all(app: &App) -> Vec<(String, u64, Option<String>)> {
 }
 
 fn forget(app: &App, project: &str) {
+    app.scheduler.memory_wait(project, false);
     app.agent.state.lock().first_held.remove(project);
     let home = app.store.home();
     let mut now = read(home);
@@ -124,6 +125,7 @@ pub async fn send_ready(app: &Arc<App>) {
             let _ = tokio::task::spawn_blocking(move || forget(&app, &project)).await;
             continue;
         };
+        crate::clean::prepare::voicing(app, &live.project);
         if importing(app, &project) {
             continue;
         }

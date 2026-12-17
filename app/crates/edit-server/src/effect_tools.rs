@@ -646,6 +646,12 @@ async fn fetch_font(call: Call) -> Answer {
         .unwrap_or_default();
     let font =
         effects::fonts::fetch_google(&call.app.store, &call.project, family, &weights).await?;
+    if let Err(why) = effects::fonts::project::send(&call.app, &call.project, &font).await {
+        crate::diag::warn(
+            "effects",
+            &format!("keeping {} in the cloud: {why}", font.family),
+        );
+    }
     let faces: Vec<String> = font
         .faces
         .iter()
@@ -799,6 +805,81 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+/// Validate the entire request before removing anything. A reference
+/// that no longer exists must also disappear from the library's handoff.
+fn remove_files(dir: &Path, paths: &[String]) -> Result<Vec<String>, String> {
+    use crate::library_tools::{GIVEN, SOUND_ENTRY, SOURCES};
+    let all: std::collections::HashMap<_, _> = effects::files_in(dir)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(name, size, _)| (name, size))
+        .collect();
+    let mut selected = Vec::new();
+    for one in paths {
+        let mut parts = Vec::new();
+        for part in one.split('/') {
+            match part {
+                "." | "" => {}
+                ".." => {
+                    parts
+                        .pop()
+                        .ok_or_else(|| format!("{one} is outside the effect's folder"))?;
+                }
+                _ => parts.push(part),
+            }
+        }
+        let path = parts.join("/");
+        if path == effects::ENTRY
+            || path == effects::FAST_ENTRY
+            || (path == SOUND_ENTRY && !all.contains_key(effects::ENTRY))
+        {
+            return Err(format!(
+                "{path} is the effect itself: it stays (archive_in_library puts a kept one away)"
+            ));
+        }
+        if one.starts_with('/') || !all.contains_key(&path) {
+            return Err(format!(
+                "there's no {one} in the effect's folder: nothing was taken out"
+            ));
+        }
+        if !selected.contains(&path) {
+            selected.push(path);
+        }
+    }
+    let mut gone = Vec::new();
+    for path in &selected {
+        std::fs::remove_file(dir.join(path)).map_err(|e| e.to_string())?;
+        let size = all.get(path).copied().unwrap_or_default();
+        gone.push(format!("{path} ({})", size_text(size)));
+    }
+    for name in [GIVEN, SOURCES] {
+        if !all.contains_key(name) {
+            continue;
+        }
+        let note = dir.join(name);
+        let Some(mut entries) = std::fs::read(&note).ok().and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes).ok()
+        }) else {
+            continue;
+        };
+        let before = entries.len();
+        entries.retain(|path, _| !selected.contains(path));
+        if entries.len() == before {
+            continue;
+        }
+        if entries.is_empty() {
+            std::fs::remove_file(note).map_err(|e| e.to_string())?;
+        } else {
+            crate::files::write_atomic(
+                &note,
+                &serde_json::to_vec_pretty(&entries).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(gone)
+}
+
 async fn remove_effect_files(call: Call) -> Answer {
     let name = call.named()?;
     let paths: Vec<String> = match call.args.get("paths").and_then(Value::as_array) {
@@ -817,27 +898,11 @@ async fn remove_effect_files(call: Call) -> Answer {
     let gone = blocking(move || {
         let dir = effects::folder(&app.store, &project, &effect)?;
         if !dir.is_dir() {
-            return Err(format!("there's no effect {effect} in this project (effects/{effect}/)"));
+            return Err(format!(
+                "there's no effect {effect} in this project (effects/{effect}/)"
+            ));
         }
-        let all: Vec<String> = effects::files_in(&dir).map_err(|error| error.to_string())?.into_iter().map(|file| file.0).collect();
-        let normal = |path: &str| path.trim_start_matches("./").to_owned();
-        for one in &paths {
-            let path = normal(one);
-            if path == effects::ENTRY || path == effects::FAST_ENTRY {
-                return Err(format!("{path} is the effect itself: it stays (archive_in_library puts a kept one away)"));
-            }
-            if !all.contains(&path) {
-                return Err(format!("there's no {one} in the effect's folder: nothing was taken out"));
-            }
-        }
-        let mut gone = Vec::new();
-        for one in &paths {
-            let path = normal(one);
-            let size = std::fs::metadata(dir.join(&path)).map(|meta| meta.len()).unwrap_or(0);
-            std::fs::remove_file(dir.join(&path)).map_err(|error| error.to_string())?;
-            gone.push(format!("{path} ({})", size_text(size)));
-        }
-        Ok(gone)
+        remove_files(&dir, &paths)
     })
     .await?;
     Ok(text(format!(
@@ -975,6 +1040,70 @@ Play it in the page (a <video> you seek to t and wait for, as effect_footage's) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeping_and_removing_files_keeps_only_current_handoffs() {
+        use crate::library_tools::{needed, note_given, note_source, GIVEN, SOUND_ENTRY, SOURCES};
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        std::fs::create_dir_all(dir.join("img")).unwrap();
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        for (name, body) in [
+            (
+                "scene.html",
+                r#"<link href="style.css"><video src="footage.mp4"><script src="bars.js">"#,
+            ),
+            (
+                "style.css",
+                "@font-face { font-family: X; src: url(fonts/x.woff2) }",
+            ),
+            ("bars.js", "for (let n=1; n<=2; n++) load(`img/${n}.png`);"),
+            ("img/1.png", "x"),
+            ("img/2.png", "y"),
+            ("fonts/x.woff2", "z"),
+            ("ref-1.png", "reference"),
+            ("footage.mp4", "picture"),
+            ("test.html", "test"),
+        ] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        note_given(dir, Some("footage.mp4"), None, None, 4.0, (1920, 1080)).unwrap();
+        note_source(dir, "footage.mp4", "m2", 0.0, 4.0).unwrap();
+        let files = needed(dir, "scene.html", &[]).unwrap();
+        assert_eq!(
+            files.keep,
+            vec![
+                ".given.json",
+                "bars.js",
+                "fonts/x.woff2",
+                "img/1.png",
+                "img/2.png",
+                "scene.html",
+                "style.css"
+            ]
+        );
+        assert!(needed(dir, "scene.html", &["ref-1.png".to_owned()])
+            .unwrap()
+            .keep
+            .contains(&"ref-1.png".to_owned()));
+        assert!(remove_files(dir, &["footage.mp4".into(), "scene.html".into()]).is_err());
+        assert!(dir.join("footage.mp4").exists());
+        let gone = remove_files(
+            dir,
+            &[
+                "img/../footage.mp4".into(),
+                "footage.mp4".into(),
+                "ref-1.png".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(gone.len(), 2);
+        assert!(!dir.join(GIVEN).exists() && !dir.join(SOURCES).exists());
+        assert_eq!(needed(dir, "scene.html", &[]).unwrap().keep.len(), 6);
+        std::fs::remove_file(dir.join("scene.html")).unwrap();
+        std::fs::write(dir.join(SOUND_ENTRY), "sound").unwrap();
+        assert!(remove_files(dir, &[SOUND_ENTRY.into()]).is_err());
+    }
 
     #[test]
     fn motion_reader_clamps_selected_frames_and_requires_complete_observations() {

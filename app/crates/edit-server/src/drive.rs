@@ -5,7 +5,7 @@
 //! Drive: the UI asks for it (`checked`), which clears a link to a file deleted or trashed. Edit never deletes a file
 //! on Drive.
 //!
-//! Every request goes through the relay's Google gateway (`<relay>/v1/google/www.googleapis.com/…`, the person's own
+//! By default requests go through the relay's Google gateway (`<relay>/v1/google/www.googleapis.com/…`, the person's own
 //! Edit sign-in), as the sound library's do (library.rs). The upload is Drive's resumable one: a session, kept with
 //! its `drive` job as soon as Drive gives it, asked first after a cut (a restart, a dropped line), so an upload Drive
 //! finished isn't sent again nor made a second file, and one part-way carries on from what Drive has.
@@ -39,6 +39,8 @@ const UPLOADS_FILE: &str = "drive-uploads.json";
 /// when each file was last found on Drive.
 #[derive(Default)]
 pub struct Drive {
+    // Order project-row ownership changes and late progress callbacks.
+    journal: Mutex<()>,
     uploads: Mutex<HashMap<String, u64>>,
     next: Mutex<u64>,
     checked_at: Mutex<HashMap<String, u64>>,
@@ -141,19 +143,7 @@ pub fn mime(path: &Path) -> &'static str {
     }
 }
 
-/// A Google address as the relay's gateway takes it.
-fn through(app: &App, url: &str) -> String {
-    let rest = url.strip_prefix("https://").unwrap_or(url);
-    format!("{}/v1/google/{rest}", app.relay.url())
-}
-
-async fn signed(app: &App) -> Result<reqwest::header::HeaderMap, String> {
-    let headers = app.relay.signed_headers().await?;
-    if headers.is_empty() {
-        return Err("Google Drive needs you signed in to Edit.".to_owned());
-    }
-    Ok(headers)
-}
+use crate::google::{signed, through};
 
 fn drive_error(code: u16, body: &str) -> String {
     let message = serde_json::from_str::<Value>(body)
@@ -183,10 +173,12 @@ fn location(app: &App, headers: &reqwest::header::HeaderMap) -> Option<String> {
         .ok()?
         .trim()
         .to_owned();
-    let gateway = through(app, "https://www.googleapis.com/upload/");
-    (url.starts_with("https://www.googleapis.com/upload/") || url.starts_with(&gateway))
-        .then_some(url)
+    session_address(app, &url).then_some(url)
 }
+
+// Persisted rows can outlive an account or relay change. Validate them
+// exactly as a new Location header before sending any file bytes.
+use crate::google::session_address;
 
 /// How many bytes Drive has, from a 308's `Range: bytes=0-<last>` (none: nothing yet).
 pub fn received(range: Option<&str>) -> u64 {
@@ -219,7 +211,11 @@ impl Session {
         Some(Self {
             uri: value.get("uri")?.as_str()?.to_owned(),
             size: value.get("size")?.as_u64()?,
-            mtime_ms: value.get("mtime_ms")?.as_u64()?,
+            // Bun's fs.statSync.mtimeMs includes fractional milliseconds.
+            mtime_ms: value
+                .get("mtime_ms")?
+                .as_f64()
+                .filter(|ms| *ms >= 0. && ms.is_finite())? as u64,
             replacing: value
                 .get("replacing")
                 .and_then(Value::as_str)
@@ -241,7 +237,7 @@ enum Asked {
 
 async fn ask(app: &App, uri: &str, size: u64) -> Result<Asked, String> {
     let answer = app
-        .relay
+        .google
         .http()
         .put(uri)
         .header(reqwest::header::CONTENT_RANGE, format!("bytes */{size}"))
@@ -277,8 +273,13 @@ pub async fn upload(
     progress: Option<Progress>,
     keep: Option<(Option<Session>, Keep)>,
 ) -> Result<DriveFile, String> {
-    let meta = std::fs::metadata(path)
+    crate::drives::require(path).await?;
+    let meta = tokio::fs::metadata(path)
+        .await
         .map_err(|error| format!("can't read {}: {error}", path.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("the Drive export is empty or not a file".into());
+    }
     let size = meta.len();
     let mtime = meta
         .modified()
@@ -296,7 +297,12 @@ pub async fn upload(
         }
     };
     let mut replaced = replacing.is_some();
-    let mut current = saved.filter(|saved| saved.size == size && saved.mtime_ms == mtime);
+    let mut current = saved.filter(|saved| {
+        saved.size == size
+            && saved.mtime_ms == mtime
+            && (saved.replacing.is_none() || saved.replacing == replacing)
+            && session_address(app, &saved.uri)
+    });
     let mut tries = 0;
     let (code, body) = loop {
         tries += 1;
@@ -359,6 +365,10 @@ pub async fn upload(
                     "drive",
                     &format!("uploading {name}: carrying on from {from} of {size} bytes"),
                 );
+            }
+            let current_file = tokio::fs::metadata(path).await.map_err(|e| e.to_string())?;
+            if current_file.len() != size || current_file.modified().ok() != meta.modified().ok() {
+                return Err("fatal:the export changed while sending it to Drive".into());
             }
             put(app, &address, path, kind, size, from, progress.clone()).await
         }
@@ -445,7 +455,7 @@ async fn start_session(
         ),
     };
     let answer = app
-        .relay
+        .google
         .http()
         .request(method, through(app, &url))
         .headers(signed(app).await?)
@@ -513,7 +523,7 @@ async fn put(
         piece
     });
     let mut request = app
-        .relay
+        .google
         .http()
         .put(session)
         .header(reqwest::header::CONTENT_TYPE, kind)
@@ -556,7 +566,7 @@ async fn share(app: &App, file_id: &str) -> Result<(), String> {
         crate::library::encode(file_id)
     );
     let answer = app
-        .relay
+        .google
         .http()
         .post(through(app, &url))
         .headers(signed(app).await?)
@@ -594,6 +604,7 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
     let name = upload_name(&project.name, &ext);
     let replacing = project.drive.as_ref().map(|file| file.file_id.clone());
     let into = folder(crate::exports::subtitle_video(project)).to_owned();
+    let _begin = DRIVE.journal.lock();
     let number = {
         let mut next = DRIVE.next.lock();
         *next += 1;
@@ -629,12 +640,16 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
             let beat_key = beat_key.clone();
             Arc::new(move |share: f64| {
                 if let Some(app) = weak.upgrade() {
+                    if DRIVE.uploads.lock().get(&id)!=Some(&number){return;}
                     app.jobs.beat(&beat_key);
                     app.store.events.emit_value(&json!({ "type": "drive", "id": id, "state": "uploading", "name": name, "progress": share }));
                 }
             }) as Progress
         };
+        let project_id=id.clone();
         let keep: Keep = Arc::new(move |session: Option<&Session>| {
+            let _patch=DRIVE.journal.lock();
+            if DRIVE.uploads.lock().get(&project_id)!=Some(&number){return;}
             if let Some(app) = weak.upgrade() {
                 app.jobs.patch(&beat_key, {
                     let mut args = Map::new();
@@ -644,13 +659,17 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
             }
         });
         let done = upload(&app, Path::new(&path), &name, &into, replacing, Some(told), Some((saved, keep))).await;
-        let newest = DRIVE.uploads.lock().get(&id) == Some(&number);
-        if newest {
-            DRIVE.uploads.lock().remove(&id);
+        let _finish=DRIVE.journal.lock();
+        // The same project has one journal row across retries and re-exports.
+        // A late completion must not clear a replacement's session or job.
+        {
+            let mut uploads=DRIVE.uploads.lock();
+            if uploads.get(&id)!=Some(&number) {return;}
+            uploads.remove(&id);
         }
         match done {
             Ok(file) => {
-                if newest {
+                {
                     let made = file.clone();
                     let saved = app.store.update(&id, "drive", move |project| {
                         project.drive = Some(made);
@@ -658,6 +677,11 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
                     });
                     if let Err(error) = saved {
                         crate::diag::warn("drive", &format!("linking {id} to its Drive file: {error}"));
+                        // Keep the completed session. A retry asks Drive for its
+                        // existing id, never resends the file just to link it.
+                        let retry=app.jobs.wait(&key,&crate::failure::Failure::new(error),None);
+                        emit("waiting",json!({"retry_at":retry}));
+                        return;
                     }
                 }
                 crate::diag::info("drive", &format!("uploaded {path} to Drive"));
@@ -668,7 +692,7 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
             Err(error) => {
                 let failure = crate::failure::Failure::new(error.clone());
                 let waits = crate::failure::surely(&failure).is_some_and(crate::failure::waits_by_itself);
-                if newest && waits {
+                if waits {
                     let at = app.jobs.wait(&key, &failure, None);
                     emit("waiting", json!({ "retry_at": at }));
                     return;
@@ -678,6 +702,65 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
             }
         }
     });
+}
+
+/// Resume only the listed export: a path from the old journal alone
+/// must not authorize uploading a different file that replaced it.
+pub fn resumers(app: &Arc<App>) -> crate::jobs::Resumers {
+    use crate::jobs::{Job, Resume, Resumers};
+    let weak = Arc::downgrade(app);
+    let mut out = Resumers::new();
+    out.insert(
+        "drive".to_owned(),
+        Arc::new(move |job: Job| {
+            let app = weak.upgrade();
+            Box::pin(async move {
+                let app = app.ok_or_else(|| Resume::Gone("Edit is stopping".into()))?;
+                let path = job
+                    .args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Resume::Gone("the Drive job has no path".into()))?;
+                if uploading(Some(&job.project)) {
+                    return Ok(());
+                }
+                crate::drives::require(Path::new(path))
+                    .await
+                    .map_err(Resume::from)?;
+                let live = app
+                    .store
+                    .get(&job.project)
+                    .ok_or_else(|| Resume::Gone("the project is gone".into()))?;
+                let meta = tokio::fs::symlink_metadata(path)
+                    .await
+                    .map_err(|e| Resume::from(e.to_string()))?;
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|t| t.as_millis() as u64);
+                if !meta.is_file()
+                    || meta.len() == 0
+                    || !app.exports.list(app.store.home(), &job.project).iter().any(
+                        |(record, _)| {
+                            record.path == path
+                                && record.bytes == Some(meta.len())
+                                && modified.is_some_and(|at| {
+                                    at <= record.finished_ms.saturating_add(60_000)
+                                })
+                        },
+                    )
+                    || Session::of(job.args.get("session"))
+                        .is_some_and(|s| s.size != meta.len() || Some(s.mtime_ms) != modified)
+                {
+                    return Err(Resume::Gone("the export was replaced or removed".into()));
+                }
+                start(&app, &live.project, path);
+                Ok(())
+            })
+        }),
+    );
+    out
 }
 
 /// Whether the file is still on Drive (not deleted or trashed). An error: it couldn't be told.
@@ -698,7 +781,7 @@ async fn exists(app: &App, file_id: &str) -> Result<bool, String> {
         crate::library::encode(file_id)
     );
     let answer = app
-        .relay
+        .google
         .http()
         .get(through(app, &url))
         .headers(signed(app).await?)
@@ -770,6 +853,12 @@ pub fn forget() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bun_session_retains_submillisecond_metadata_at_file_precision() {
+        let raw = json!({"uri":"https://www.googleapis.com/upload/drive/v3/files?upload_id=old","size":42,"mtime_ms":1234.987,"replacing":null});
+        assert_eq!(Session::of(Some(&raw)).unwrap().mtime_ms, 1234);
+    }
 
     #[test]
     fn names_and_folders_read_as_drive_ts_reads_them() {

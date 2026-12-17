@@ -73,6 +73,12 @@ impl ProjectScripts {
         self.jobs.lock().insert(id.to_owned(), job);
     }
 
+    pub(super) fn change(&self, id: &str, change: impl FnOnce(&mut Value)) {
+        let mut jobs = self.jobs.lock();
+        let job = jobs.entry(id.to_owned()).or_insert(Value::Null);
+        change(job);
+    }
+
     /// Forgets project `id`'s import (its script detached, `edit script detach`).
     pub fn forget(&self, id: &str) {
         self.jobs.lock().remove(id);
@@ -176,6 +182,13 @@ pub fn attach(project: &mut Project, source: &str, parsed: Parsed) {
 
 /// Starts project `id`'s import (or carries it on), unless it works here already.
 pub fn start(app: &Arc<App>, id: &str, recut: bool) {
+    start_with(app, id, recut, None)
+}
+
+// Automatic wakeups retain each file's own deadline. An explicit retry
+// through start() intentionally bypasses those waits.
+pub(crate) fn start_with(app: &Arc<App>, id: &str, recut: bool, prior: Option<&Value>) {
+    let saved = prior.and_then(|v| v.get("files")).and_then(Value::as_array);
     let scripts = &app.project_scripts;
     if !scripts.working.lock().insert(id.to_owned()) {
         return;
@@ -186,7 +199,20 @@ pub fn start(app: &Arc<App>, id: &str, recut: bool) {
         .map(|live| missing_files(&live.project))
         .unwrap_or_default()
         .into_iter()
-        .map(|file| json!({"file": file, "bytes": 0, "state": "queued"}))
+        .map(|file| {
+            saved
+                .and_then(|rows| {
+                    rows.iter().find(|row| {
+                        row.get("file").and_then(Value::as_str) == Some(file.as_str())
+                            && matches!(
+                                row.get("state").and_then(Value::as_str),
+                                Some("waiting" | "failed")
+                            )
+                    })
+                })
+                .cloned()
+                .unwrap_or_else(|| json!({"file": file, "bytes": 0, "state": "queued"}))
+        })
         .collect();
     scripts.set(
         id,

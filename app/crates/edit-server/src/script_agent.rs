@@ -196,7 +196,7 @@ fn brings(script: &Value, urls: &[String], asked: &Message) -> bool {
 /// first (script/style_learn.rs), then builds in it; a note that may ask for more footage starts
 /// the footage search, which builds after (script/finder.rs). Reads and writes the script's JSON.
 pub fn start_build(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, NotStarted> {
-    let (data, dir, script) = script_of(app, id).map_err(NotStarted::Refused)?;
+    let (_, dir, script) = script_of(app, id).map_err(NotStarted::Refused)?;
     let note = asked.text.as_str();
     if let Some(kind) = &asked.kind {
         can::require_kind(&script, kind, app.store.signed.granted().as_deref())
@@ -268,21 +268,15 @@ pub fn start_build(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, N
         first_build_taken(app, &dir, &script);
         return Ok(started);
     }
-    let title = store::text(&script, "title").to_owned();
-    let work = Work {
-        kind: "build",
-        what: "writing the script".to_owned(),
-    };
-    let said = scripting::said_of(note, true);
-    let (app_run, asked, id_run, dir_run) =
-        (Arc::clone(app), asked.clone(), id.to_owned(), dir.clone());
-    let started = app
-        .script
-        .jobs
-        .start(&data, id, &title, work, move |job| async move {
-            scripting::build(&app_run, &job, &id_run, &dir_run, &asked, Some(&said)).await
-        })
-        .map_err(NotStarted::Refused)?;
+    let started = crate::script::recovery::start(
+        app,
+        id,
+        crate::script::recovery::Task::Build {
+            asked: asked.clone(),
+            say: true,
+        },
+    )
+    .map_err(NotStarted::Refused)?;
     first_build_taken(app, &dir, &script);
     Ok(started)
 }

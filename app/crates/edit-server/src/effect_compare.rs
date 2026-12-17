@@ -75,6 +75,7 @@ fn sheet(
     dir: &Path,
     filter: &str,
     reference: bool,
+    labels: &[String],
     columns: usize,
     rows: usize,
 ) -> Result<Vec<u8>, String> {
@@ -86,17 +87,32 @@ fn sheet(
         "-i".into(),
         dir.join("ours%03d.png").display().to_string(),
     ];
-    let filter = if filter.contains("drawtext=") {
-        let font = super::label_font(dir)?;
-        filter.replace("drawtext=", &format!("drawtext=fontfile='{font}':"))
-    } else {
-        filter.to_owned()
+    let font = super::label_font(dir)?;
+    let labeled = |left: bool| {
+        let y = if filter.contains("drawtext=") {
+            "h-th-6"
+        } else {
+            "6"
+        };
+        let mut graph = filter.replace("drawtext=", &format!("drawtext=fontfile='{font}':"));
+        for (i, label) in labels.iter().enumerate() {
+            // Labels contain only times and frame counts generated below.
+            let text = match label.split_once(" (") {
+                Some((_, theirs)) if left => theirs.trim_end_matches(')'),
+                Some((ours, _)) => ours,
+                _ => label.as_str(),
+            };
+            graph.push_str(&format!(",drawtext=fontfile='{font}':text='{text}':x=6:y={y}:fontsize=18:fontcolor=yellow:box=1:boxcolor=black@0.75:enable='eq(n,{i})'"));
+        }
+        graph
     };
+    let ours = labeled(false);
     let graph = if reference {
         cmd.extend(["-i".into(), dir.join("ref%03d.png").display().to_string()]);
-        format!("[1:v]{filter}[left];[0:v]{filter}[right];[left][right]hstack,")
+        let theirs = labeled(true);
+        format!("[1:v]{theirs}[left];[0:v]{ours}[right];[left][right]hstack,")
     } else {
-        format!("[0:v]{filter},")
+        format!("[0:v]{ours},")
     };
     cmd.extend([
         "-filter_complex".into(),
@@ -266,6 +282,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
                     dir,
                     &filter,
                     reference.is_some(),
+                    &labels,
                     columns,
                     part.len().div_ceil(columns),
                 )?,
@@ -357,7 +374,15 @@ mod tests {
         }
         let zoom = serde_json::json!({"x":80,"y":40,"width":160,"height":90});
         let graph = filters(true, Some(&zoom), 320, 180, 320).unwrap();
-        let jpg = sheet(dir.path(), &graph, true, 1, 1).unwrap();
+        let jpg = sheet(
+            dir.path(),
+            &graph,
+            true,
+            &["0.00s f0 (ref 1.00s)".into()],
+            1,
+            1,
+        )
+        .unwrap();
         assert_eq!(crate::research::image_dimensions(&jpg), Some((640, 180)));
     }
 }

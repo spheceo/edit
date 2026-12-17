@@ -25,15 +25,16 @@
 //! footage's options as first worked out and the footage finished, so it goes on under the same ticket and the engine
 //! reuses every chunk it finished. What's asked is saved as a run starts (#90), a run writes only its own job row
 //! (`args.run`), and a cancel says its cause. Cleans asked while one runs wait in its row's `queue` (#168) and start in
-//! order as it ends (`drain_clean_queue`). One clean runs at a time on this machine (`Cleans::take_turn`).
+//! order as it ends (`drain_clean_queue`). One clean runs at a time on this machine (`scheduler::Scheduler::clean`).
 //!
 //! A cleaned copy that takes the place of an earlier one keeps the earlier one's id (`Media::replaced`, #110), and a
 //! clip a clean moved and put back on the original since stays there (#91, `put_back`).
 //!
-//! Not here yet: the clean farm (`--on`/`--anywhere`), the machine-wide heavy-work budget shared with renders and the
-//! agent, the hardware-encoder budget, room checks before a clean and pins against the cache's cleaner, fetching a
-//! cloud original that isn't here (S5), giving an effect's footage again from the cleaned copy (effects), and the
-//! agent's `clean_footage` and `wait` (S6a).
+//! Source files and reusable chunks are pinned through the job and counted
+//! before detection. File-level room checks run again before the encoder.
+
+pub(crate) mod prepare;
+mod room;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -44,7 +45,7 @@ use std::time::Duration;
 use edit_core::{Clip, ClipContent, Media, MediaKind, Project, ScriptBlock};
 use edit_engine::clean::{self as engine, CleanOutput, CleanRequest};
 use edit_engine::render::RgbaImage;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -632,6 +633,15 @@ pub fn detect_file(
     cancel: Option<&AtomicBool>,
     progress: impl Fn(f64) + Sync,
 ) -> Result<Detected, String> {
+    let scan = app.cleans.scan(state_path(app, path));
+    let _guard = loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err("cancelled".to_owned());
+        }
+        if let Some(guard) = scan.try_lock_for(Duration::from_millis(200)) {
+            break guard;
+        }
+    };
     if !force {
         if let Some(cached) = read_state(app, path) {
             return Ok(Detected {
@@ -2341,23 +2351,36 @@ type Held = Vec<(String, Arc<AtomicBool>)>;
 /// one turn.
 #[derive(Default)]
 pub struct Cleans {
+    // Foreground detection shares an in-flight scan of a queued edit.
+    scans: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+    preparing: Mutex<HashSet<String>>,
     runs: Mutex<HashMap<String, Held>>,
     causes: Mutex<HashMap<String, String>>,
     turn: Mutex<Option<String>>,
-    freed: Condvar,
 }
 
 /// The machine's clean turn, held while a clean runs.
-struct Turn<'a>(&'a Cleans);
+struct Turn<'a>(&'a Cleans, crate::scheduler::Lease);
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         *self.0.turn.lock() = None;
-        self.0.freed.notify_all();
     }
 }
 
 impl Cleans {
+    fn scan(&self, key: PathBuf) -> Arc<Mutex<()>> {
+        let mut scans = self.scans.lock();
+        scans.retain(|_, scan| scan.strong_count() != 0);
+        let gate = scans.entry(key).or_default();
+        if let Some(pending) = gate.upgrade() {
+            return pending;
+        }
+        let pending = Arc::new(Mutex::new(()));
+        *gate = Arc::downgrade(&pending);
+        pending
+    }
+
     fn register(&self, key: &str, run: &str, flag: &Arc<AtomicBool>) {
         self.runs
             .lock()
@@ -2418,20 +2441,6 @@ impl Cleans {
     /// The clean holding the machine's turn, by its project's name.
     pub fn ahead(&self) -> Option<String> {
         self.turn.lock().clone()
-    }
-
-    /// One clean at a time on the machine. This wait ends when the clean ahead ends (its turn is let go) or this one
-    /// is cancelled (`flag`, checked each second).
-    fn take_turn(&self, label: &str, flag: &AtomicBool) -> Result<Turn<'_>, String> {
-        let mut running = self.turn.lock();
-        while running.is_some() {
-            if flag.load(Ordering::Acquire) {
-                return Err("cancelled".to_owned());
-            }
-            self.freed.wait_for(&mut running, Duration::from_secs(1));
-        }
-        *running = Some(label.to_owned());
-        Ok(Turn(self))
     }
 }
 
@@ -2614,7 +2623,13 @@ pub fn clean_project_media(
                 Map::new(),
             );
         }
-        let turn = app.cleans.take_turn(&live.project.name, &flag)?;
+        let lease = app
+            .scheduler
+            .clean(app, project_id, &live.project.name, &flag, |why| {
+                run.step(why, Map::new())
+            })?;
+        *app.cleans.turn.lock() = Some(live.project.name.clone());
+        let turn = Turn(&app.cleans, lease);
         if aborted() {
             return Err("cancelled".to_owned());
         }
@@ -2635,11 +2650,18 @@ pub fn clean_project_media(
                 .filter(|one| again.contains(&one.id))
                 .map(|one| (one.clone(), follow_args.clone())),
         );
+        let _pins = crate::file_pins::pin(queue.iter().flat_map(|(media, _)| {
+            let source = state_path_of(app, media);
+            let (work, _) = chunk_dir_of(app, media, &source);
+            [PathBuf::from(source), work]
+        }));
+        room::job(app, &live.project, queue.iter().map(|(media, _)| media))?;
         let before = done.len();
         let finish = |done: &mut Vec<String>, id: &str, total: usize| {
             if !done.iter().any(|one| one == id) {
                 done.push(id.to_owned());
             }
+            turn.1.progress(done.len() as f64 / total.max(1) as f64);
             // Files skipped for having nothing to remove never get engine progress: their end is progress too (#123).
             run.note(obj(json!({
                 "percent": run.percent_at(100.0 * done.len() as f64 / total.max(1) as f64)
@@ -2796,6 +2818,8 @@ pub fn clean_project_media(
             }
 
             let (work_dir, source_id) = chunk_dir_of(app, &original, &src);
+            let _pinned = crate::file_pins::pin([Path::new(&src), work_dir.as_path()]);
+            room::check(app, &original, &src, &work_dir, &used)?;
             // Its chunk folder marked used now, so a run that only reuses chunks counts as a clean writing there.
             let _ = std::fs::create_dir_all(&work_dir);
             if let Ok(folder) = std::fs::File::open(&work_dir) {
@@ -2856,6 +2880,7 @@ pub fn clean_project_media(
                             fields.insert("chunks_done".to_owned(), json!(made));
                             fields.insert("chunks_total".to_owned(), json!(of));
                         }
+                        turn.1.progress(percent as f64 / 100.);
                         fields.insert("percent".to_owned(), json!(percent));
                         fields.insert("fraction".to_owned(), json!(fraction));
                         run.note(fields);

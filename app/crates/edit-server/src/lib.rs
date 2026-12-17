@@ -56,6 +56,7 @@ pub mod effect_sound;
 pub mod effect_tools;
 pub mod effects;
 mod effects_in;
+pub mod encoder;
 pub mod end_check;
 pub mod events;
 pub mod export_bar;
@@ -68,10 +69,12 @@ pub mod exports;
 pub mod faces;
 pub mod failure;
 pub mod feedback;
+pub mod file_pins;
 pub mod files;
 pub mod folder_access;
 pub mod folders;
 pub mod footage_map;
+mod google;
 pub mod headroom;
 pub mod hearing;
 pub mod hearing_log;
@@ -90,6 +93,7 @@ pub mod launcher;
 pub mod ledger;
 pub mod library;
 pub mod library_tools;
+mod limited;
 pub mod links;
 pub mod local;
 pub mod local_files;
@@ -134,6 +138,7 @@ pub mod retry_after_update;
 pub mod reviews;
 pub mod routes;
 pub mod run_lease;
+pub mod scheduler;
 pub mod script;
 pub mod script_agent;
 pub mod script_auto_edit;
@@ -205,10 +210,12 @@ pub struct App {
     pub jobs: jobs::Jobs,
     pub feed: events::Feed,
     pub exports: exports::Exports,
+    pub scheduler: Arc<scheduler::Scheduler>,
     /// Smooth playback's renders (playback.rs).
     pub playback: playback::Playback,
     pub frames: render::Frames,
     pub waits: waits::Waits,
+    pub(crate) pace: Arc<coming::pace::Pace>,
     /// The machine's side: the window, memory, the cache, folders that may ask.
     pub platform: platform::Platform,
     /// This computer's name, as teammates see it.
@@ -228,6 +235,7 @@ pub struct App {
     /// Slice 3a: each file's previews and analysis, the sound library, and footage cleans.
     pub media: media::Processor,
     pub library: library::Library,
+    pub(crate) google: google::Google,
     pub cleans: clean::Cleans,
     /// Slice 6c: coded effects (their pages served, watched and rendered) and the browsers they're drawn in.
     pub effects: effects::Effects,
@@ -281,6 +289,7 @@ impl App {
         edit_engine::util::use_tools(config::tool("ffmpeg"));
         edit_engine::util::use_cache_dir(store.cache_dir());
         edit_engine::log::use_sink(Box::new(diag::EngineSink));
+        let google = google::Google::open(&home)?;
         let machine = config::machine_name().unwrap_or_else(|| "this computer".to_owned());
         let allowed = config::allowed_hosts(config.host.as_deref(), Some(&machine));
         let (accounts, relay, cloud) = accounts::open(&home, &store);
@@ -290,8 +299,9 @@ impl App {
             relay,
             cloud,
             channels: channels::Channels::default(),
-            media: media::Processor::new(store.cache_dir(), store.events.clone()),
+            media: media::Processor::owned(store.cache_dir(), store.events.clone(), weak.clone()),
             library: library::Library::default(),
+            google,
             cleans: clean::Cleans::default(),
             effects: effects::Effects::new(&home),
             script: script::ScriptMode::new(Arc::clone(&cloud_projects)),
@@ -320,12 +330,18 @@ impl App {
             ideas: ideas::Ideas::default(),
             thumbnails: thumbnails::Thumbnails::default(),
             skills: skills::Skills::default(),
-            jobs: jobs::Jobs::new(&home),
+            jobs: {
+                let jobs = jobs::Jobs::new(&home);
+                jobs.use_encoder_busy(encoder::busy);
+                jobs
+            },
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
+            scheduler: Arc::default(),
             playback: playback::Playback::default(),
             frames: render::Frames::new(store.cache_dir()),
             waits: waits::Waits::default(),
+            pace: Arc::default(),
             platform: platform::Platform::new(&home),
             api_token: config.token.then(|| config::api_token(&home)),
             web: config
@@ -472,6 +488,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     );
     events::attach(&app);
     outages::attach(&app);
+    app.cloud.attach(&app);
     waits::connect(&app);
     platform::wire_recovery(&app);
     waits::attach(&app);
@@ -482,6 +499,9 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     exports::attach(&app);
     playback::attach(&app);
     refetch::attach(&app);
+    // Install handlers before any recovered job can enter a script workflow.
+    script_import::register(&app);
+    script_handoff::register(&app);
     tokio::spawn({
         let app = Arc::clone(&app);
         async move {
@@ -493,6 +513,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(reviews::resumers(&app));
             resumers.extend(feedback::resumers(&app));
             resumers.extend(drive_import::resumers(&app));
+            resumers.extend(drive::resumers(&app));
             resumers.extend(archive::resumers(&app));
             resumers.extend(refetch::resumers(&app));
             resumers.extend(agent::resumers(&app));
@@ -502,6 +523,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(script::imports::resumers(&app));
             resumers.extend(script::missing::resumers(&app));
             resumers.extend(script::finder::resumers(&app));
+            resumers.extend(watch::resumers(&app));
             cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }
@@ -510,8 +532,6 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     cloud_projects::start(&app);
     research_cloud::start(&app);
     script::start(&app);
-    script_import::register(&app);
-    script_handoff::register(&app);
     script_auto_edit::start(&app);
     effect_cloud::start(&app);
     ideas::start(&app);

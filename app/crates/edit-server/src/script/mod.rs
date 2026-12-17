@@ -41,6 +41,7 @@ pub mod plan;
 pub mod posts;
 pub mod preview;
 pub mod reading;
+pub(crate) mod recovery;
 pub mod research;
 pub mod reuse;
 pub mod reviews;
@@ -82,7 +83,7 @@ type ShareState = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 type SharedKeys = Arc<dyn Fn(&Path, Value) -> Value + Send + Sync>;
 type EditProject = Arc<dyn Fn(&App, &str) -> Value + Send + Sync>;
 
-type SaveLock = parking_lot::ReentrantMutex<()>;
+pub(crate) type SaveLock = parking_lot::ReentrantMutex<()>;
 
 /// Script mode's state on this server.
 pub struct ScriptMode {
@@ -143,7 +144,7 @@ impl ScriptMode {
 
     // Serialize the revision check, read and write on this machine. The cloud
     // lock protects against other computers. An update calls write on this thread.
-    fn save_lock(&self, dir: &Path) -> Arc<SaveLock> {
+    pub(crate) fn save_lock(&self, dir: &Path) -> Arc<SaveLock> {
         let mut locks = self.saves.lock();
         locks.retain(|_, lock| lock.strong_count() > 0);
         let gate = locks
@@ -350,6 +351,9 @@ impl ScriptMode {
                 Value::Null
             },
         );
+        if let Some(check) = work::speaker_check(&dir) {
+            fields.insert("speakerCheck".to_owned(), check);
+        }
         if let Some(archived) = archived {
             fields.insert("archive".to_owned(), archived);
         }
@@ -468,11 +472,13 @@ pub fn data_of(app: &App) -> PathBuf {
 /// Starts Script mode: the locks taken back, jobs a restart cut off said so, the sync, the storage rounds and the
 /// archive's reactions.
 pub fn start(app: &Arc<App>) {
+    let _ = app.script.jobs.owner.set(Arc::downgrade(app));
     let data = data_of(app);
     let _ = std::fs::create_dir_all(store::scripts_root(&data));
     app.script.locks.start(&data);
     for id in store::ids(&data) {
-        if !crate::script_agent::resume_revision(app, &data, &id)
+        if !recovery::resume(app, &data, &id)
+            && !crate::script_agent::resume_revision(app, &data, &id)
             && !scripting::resume(app, &data, &id)
         {
             app.script.jobs.mark_interrupted(&data, &id);
@@ -483,6 +489,7 @@ pub fn start(app: &Arc<App>) {
     cloud::start(app);
     sync::start(app);
     storage::start(app);
+    streamed::settle_pending(app);
     reviews::start(app);
     let weak = Arc::downgrade(app);
     // Archives and restores heard from the cloud, acted on after each pull.

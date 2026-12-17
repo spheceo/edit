@@ -108,14 +108,24 @@ impl Platform {
     /// Starts the machine's loops for `app`'s server.
     pub fn start(app: &Arc<App>) {
         let platform = &app.platform;
+        let _ = platform.cleaner.owner.set(Arc::downgrade(app));
         let mut loops = platform.loops.lock();
         loops.push(tokio::task::spawn_blocking(crate::process::prepare));
+        let cache = app.store.cache_dir();
+        loops.push(tokio::task::spawn_blocking(move || {
+            crate::exports::previous::retire_ahead(&cache)
+        }));
         loops.push(tokio::spawn(reach_data_folder(Arc::downgrade(app))));
         let used_at = Arc::clone(&platform.used_at);
         let record = Arc::clone(&platform.record);
         loops.push(tokio::spawn(Arc::clone(&platform.headroom).run(
             move || Some(used_at.load(Ordering::Relaxed)).filter(|at| *at > 0),
-            move |sample| record.on_sample(sample, now_ms()),
+            move |sample| {
+                if sample.memory.level != crate::memory::Level::Ok {
+                    crate::http::immutable::release();
+                }
+                record.on_sample(sample, now_ms())
+            },
         )));
         loops.push(tokio::spawn(watch_wake(Arc::downgrade(app))));
         loops.push(tokio::spawn(keep_awake(Arc::downgrade(app))));
@@ -140,15 +150,10 @@ fn holds_footage(job: &crate::jobs::Job, now: u64) -> bool {
 }
 
 pub(crate) fn wire_recovery(app: &Arc<App>) {
-    let cache = app.store.cache_dir();
-    let reserve = if crate::memory::total_memory() <= 8 << 30 {
-        3_000_000_000
-    } else {
-        2_000_000_000
-    };
+    let weak = Arc::downgrade(app);
     app.jobs.use_room_check(move |bytes| {
-        let free = crate::cache_cleanup::free_bytes(&cache);
-        bytes == 0 || free == 0 || free.saturating_sub(reserve) >= bytes
+        weak.upgrade()
+            .is_some_and(|app| crate::cache_cleanup::room_to_go_on(&app, bytes))
     });
     app.jobs.note_awake(now_ms());
 }

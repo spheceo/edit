@@ -50,6 +50,33 @@ pub const CLEAR_ALPHA_LUMA: u32 = 18;
 /// The profile prefix of the Chromes renders are drawn in.
 const PROFILE: &str = "edit-effect-render-";
 
+/// Count only the time spent drawing and encoding, never queue or play
+/// waits. Resume at a committed boundary at most three times with progress.
+#[derive(Default)]
+struct DrawingLimit {
+    active: Duration,
+    spent: Duration,
+    made: u64,
+    resumes: usize,
+    last: u64,
+}
+
+impl DrawingLimit {
+    fn checkpoint(&mut self, took: Duration, done: u64, total: u64) -> Result<bool, String> {
+        self.active += took;
+        if self.active < Duration::from_secs(25 * 60) {
+            return Ok(false);
+        }
+        if self.resumes >= 3 || done <= self.last {
+            return Err(format!("reached Edit's 25-minute drawing limit at {done} of {total} frames. The completed chunks are kept. Render again to continue."));
+        }
+        self.last = done;
+        self.resumes += 1;
+        self.active = Duration::ZERO;
+        Ok(true)
+    }
+}
+
 /// One render under way.
 pub struct Running {
     pub project: String,
@@ -62,6 +89,7 @@ pub struct Running {
     pub engine: Mutex<&'static str>,
     placing: AtomicBool,
     started: AtomicBool,
+    limit: Mutex<DrawingLimit>,
 }
 
 impl Running {
@@ -126,6 +154,9 @@ fn code_failure(said: &str) -> bool {
             "ffmpeg:",
             "the project is gone",
             "Permission denied",
+            "GB free",
+            "drawing limit",
+            "the disk is too full",
         ]
         .iter()
         .any(|part| said.contains(*part))
@@ -351,6 +382,7 @@ pub async fn start_renders(
     only: Option<&str>,
     trigger: Trigger,
 ) -> Result<Started, StartError> {
+    super::versions::bring(app, project).await;
     let (retry_failed, force) = match trigger {
         Trigger::Automatic => (false, false),
         Trigger::Manual { force } => (true, force),
@@ -385,7 +417,11 @@ pub async fn start_renders(
         }
     }
     let _request = if matches!(trigger, Trigger::Manual { .. }) && !scoped.is_empty() {
-        request(app, project).await.map_err(StartError::Failed)?
+        let requested = request(app, project).await.map_err(StartError::Failed)?;
+        if requested.is_some() {
+            super::versions::bring(app, project).await;
+        }
+        requested
     } else {
         None
     };
@@ -438,6 +474,14 @@ pub async fn start_renders(
         .iter()
         .filter(|one| !one.fresh || forced.contains(&one.name))
     {
+        if app.effects.versions.pending(project, &one.name)
+            && crate::cloud_media::cloud_project(app, project)
+        {
+            failed.push(
+                json!({ "name": one.name, "state": "waiting for its latest code from the cloud" }),
+            );
+            continue;
+        }
         let Some(current) = &one.current else {
             failed.push(json!({ "name": one.name, "state": "made on another computer and never rendered there" }));
             continue;
@@ -460,6 +504,7 @@ pub async fn start_renders(
                 continue;
             }
         }
+        super::versions::keep(app, project, &one.name, &current.key, "settled");
         queue_render(app, project, &one.name, &current.key, force);
         started.push(one.name.clone());
     }
@@ -539,6 +584,7 @@ fn queue_render(
             engine: Mutex::new(""),
             placing: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            limit: Mutex::default(),
         });
         all.insert(id(project, name, key), Arc::clone(&running));
         running
@@ -557,13 +603,11 @@ fn queue_render(
     let render = Arc::clone(&running);
     tokio::spawn(async move {
         let result = run(&app, &render).await;
-        app.effects
-            .renders
-            .running
-            .lock()
-            .remove(&id(&render.project, &render.name, &render.key));
+        let slot = id(&render.project, &render.name, &render.key);
         match result {
-            Ok(()) => {}
+            Ok(()) => {
+                app.effects.renders.failed.lock().remove(&slot);
+            }
             Err(Ended::Cancelled) => crate::diag::info(
                 "effects",
                 &format!("{}: {}'s render was cancelled", render.project, render.name),
@@ -577,10 +621,31 @@ fn queue_render(
                     "effects",
                     &format!("{}: {} didn't render: {said}", render.project, render.name),
                 );
-                app.effects.renders.failed.lock().insert(
-                    id(&render.project, &render.name, &render.key),
-                    (said.clone(), Instant::now()),
-                );
+                let at = Instant::now();
+                app.effects
+                    .renders
+                    .failed
+                    .lock()
+                    .insert(slot.clone(), (said.clone(), at));
+                if !code_failure(&said) && !render.replacing && !said.contains("drawing limit") {
+                    let (weak, project, slot) =
+                        (Arc::downgrade(&app), render.project.clone(), slot.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(FAILED_FOR).await;
+                        if let Some(app) = weak.upgrade() {
+                            let same = app
+                                .effects
+                                .renders
+                                .failed
+                                .lock()
+                                .get(&slot)
+                                .is_some_and(|(_, when)| *when == at);
+                            if same {
+                                render_soon(&app, &project);
+                            }
+                        }
+                    });
+                }
                 app.feed.publish_about(
                     "render",
                     &format!("{} didn't render: {said}", render.name),
@@ -590,6 +655,9 @@ fn queue_render(
                 );
             }
         }
+        // Publish the terminal state before making the slot available to
+        // another request. Otherwise a fast retry can inherit the old error.
+        app.effects.renders.running.lock().remove(&slot);
     });
     Some(running)
 }
@@ -601,6 +669,16 @@ enum Ended {
 }
 
 async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
+    let dir = renders_dir(app, &render.project);
+    let stem = format!("{}-{}", render.name, render.key);
+    let _pins = if render.replacing {
+        crate::file_pins::pin([dir.join(format!(".{stem}.replacing"))])
+    } else {
+        crate::file_pins::pin([
+            dir.join(format!("{stem}.chunks")),
+            dir.join(format!("{stem}.mp4")),
+        ])
+    };
     // Another machine may already have rendered this exact code and
     // project size. Fetching it needs no turn on the graphics card.
     if !render.replacing && crate::cloud_media::cloud_project(app, &render.project) {
@@ -640,6 +718,7 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
         &render.name,
         software,
     ));
+    let mut retried = false;
     loop {
         if !ticket.take(app, render).await {
             return Err(Ended::Cancelled);
@@ -665,9 +744,27 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
                 }
                 return place(app, render, out).await;
             }
+            Err(Ended::Failed(why)) if !retried && retry_draw(&why) => {
+                retried = true;
+                render.started.store(false, Ordering::Release);
+                ticket.release();
+                crate::diag::warn(
+                    "effects",
+                    &format!("{}: {why}; reopening the renderer", render.name),
+                );
+            }
             Err(why) => return Err(why),
         }
     }
+}
+
+fn retry_draw(error: &str) -> bool {
+    !code_failure(error)
+        && !crate::export_bar::out_of_space(error)
+        && !error.contains("GB free")
+        && !error.contains("drawing limit")
+        && !error.contains("needs Google Chrome")
+        && !error.contains("Permission denied")
 }
 
 /// A turn ends with a completed render or a checkpoint when a rival needs the slot.
@@ -681,11 +778,10 @@ async fn draw_turn(
         return Err(Ended::Cancelled);
     }
     // Ownership can change while another project is using the browser.
-    if let Some(why) = app
-        .cloud_projects
-        .background_refusal(&render.project, false)
-    {
-        return Err(Ended::Failed(why));
+    if !app.cloud_projects.holds_here(&render.project) {
+        // Ownership changed after admission. A completed file is reusable
+        // when the project comes back and this isn't a failed render.
+        return Err(Ended::Cancelled);
     }
     render.started.store(true, Ordering::Release);
     let since = crate::files::now_ms();
@@ -993,6 +1089,12 @@ fn draw(
         )?;
         std::fs::rename(&partial, &out).map_err(|error| error.to_string())?;
         render.drawn.store(done.frames, Ordering::Release);
+        crate::export_speeds::note_graphic(
+            app.store.home(),
+            false,
+            done.frames,
+            started.elapsed().as_secs_f64(),
+        );
         crate::diag::info(
             "effects",
             &format!(
@@ -1011,6 +1113,9 @@ fn draw(
         match in_browser(app, render, frame, &out, true, ticket, software) {
             Ok(outcome) => Ok(outcome),
             Err(_) if render.cancelled() => return Err("cancelled".to_owned()),
+            Err(error) if error.contains("GB free") || error.contains("drawing limit") => {
+                return Err(error)
+            }
             Err(error) => {
                 crate::diag::warn(
                     "effects",
@@ -1027,6 +1132,13 @@ fn draw(
     };
     if matches!(drawn?, chunks::Outcome::Yield) {
         return Ok(None);
+    }
+    let (made, spent) = {
+        let drawing = render.limit.lock();
+        (drawing.made, drawing.spent)
+    };
+    if made > 0 {
+        crate::export_speeds::note_graphic(app.store.home(), map, made, spent.as_secs_f64());
     }
     crate::diag::info(
         "effects",
@@ -1211,11 +1323,10 @@ fn current(app: &App, render: &Running) -> Result<(), Ended> {
     if render.cancelled() {
         return Err(Ended::Cancelled);
     }
-    if let Some(why) = app
-        .cloud_projects
-        .background_refusal(&render.project, false)
-    {
-        return Err(Ended::Failed(why));
+    if !app.cloud_projects.holds_here(&render.project) {
+        // Ownership changed after admission. A completed file is reusable
+        // when the project comes back and this isn't a failed render.
+        return Err(Ended::Cancelled);
     }
     if app
         .effects
@@ -1324,6 +1435,9 @@ async fn place(app: &Arc<App>, render: &Arc<Running>, out: PathBuf) -> Result<()
             crate::effect_cloud::replaced(app.store.home(), &render.project, &render.name, &key);
         }
     }
+    if matches!(placed, Ok(true)) {
+        super::versions::keep(app, &render.project, &render.name, &render.key, "rendered");
+    }
     placed.map(|_| ())
 }
 
@@ -1415,13 +1529,15 @@ fn prune(app: &App, project: &str, name: &str, kept: &Path) {
         return;
     };
     let prefix = format!("{name}-");
+    let mut old = Vec::new();
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
         if let Some(key) = file
             .strip_prefix(&prefix)
             .and_then(|rest| rest.strip_suffix(".chunks"))
         {
-            if !key.is_empty()
+            if key.len() == 12
+                && !crate::file_pins::pinned(entry.path())
                 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
                 && app.effects.renders.running(project, name, key).is_none()
             {
@@ -1435,14 +1551,25 @@ fn prune(app: &App, project: &str, name: &str, kept: &Path) {
         else {
             continue;
         };
-        if key.ends_with(".partial")
+        if key.len() != 12
             || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
             || app.effects.renders.running(project, name, key).is_some()
             || entry.path() == kept
         {
             continue;
         }
-        let _ = std::fs::remove_file(entry.path());
+        if let Ok(at) = entry.metadata().and_then(|m| m.modified()) {
+            old.push((at, entry.path()));
+        }
+    }
+    // Undo may still show the previous render. Exports can hold an older
+    // version for the entire time their queued snapshot is in use.
+    old.sort_unstable();
+    old.pop();
+    for (_, path) in old {
+        if !crate::file_pins::pinned(&path) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -1513,6 +1640,37 @@ pub fn engine_of(page: &Page) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_draws_retry_and_only_advancing_checkpoints_extend_the_limit() {
+        for error in [
+            "Chrome didn't start",
+            "Chrome closed",
+            "Chrome Page.captureScreenshot timed out",
+            "map lost its drawing",
+            "ffmpeg: nvenc failed",
+        ] {
+            assert!(retry_draw(error), "{error}");
+        }
+        for error in [
+            "No space left on device",
+            "needs about 1 GB free",
+            "its page threw at 1.20 s: TypeError",
+            "its page has no window.duration",
+        ] {
+            assert!(!retry_draw(error), "{error}");
+        }
+        let mut limit = DrawingLimit::default();
+        let long = Duration::from_secs(1500);
+        assert!(!limit.checkpoint(Duration::from_secs(1), 10, 100).unwrap());
+        for done in [20, 30, 40] {
+            assert!(limit.checkpoint(long, done, 100).unwrap());
+        }
+        assert!(limit.checkpoint(long, 50, 100).is_err());
+        let mut stuck = DrawingLimit::default();
+        assert!(stuck.checkpoint(long, 10, 100).unwrap());
+        assert!(stuck.checkpoint(long, 10, 100).is_err());
+    }
 
     #[test]
     fn only_code_failures_ask_for_an_effect_fix() {

@@ -92,6 +92,7 @@ struct Running {
 
 #[derive(Default)]
 struct State {
+    fetching: HashMap<String, cut::Fetch>,
     made: HashMap<String, Made>,
     failed: HashMap<String, (u64, String)>,
     running: Option<Running>,
@@ -328,6 +329,9 @@ fn watching_other(state: &State, current: &str, viewer: Option<Viewer>, now: u64
 }
 
 fn status_in(app: &App, state: &mut State, id: &str) -> Status {
+    if let Some(fetch) = state.fetching.get(id) {
+        return fetch.status();
+    }
     let live = cut::live(app, id);
     let done = record(app, state, id);
     let mut ready = done.filter(|done| present(app, id, Some(done)));
@@ -711,10 +715,10 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
                 });
             }
             let place = if found.is_none() {
-                if app.blocks.viewer_busy() || app.blocks.playing() {
+                if app.blocks.viewer_busy() || !app.blocks.idle() {
                     update(app, &cancel, |running| running.waiting = Some("preview"));
                     publish(app, id);
-                    while app.blocks.viewer_busy() || app.blocks.playing() {
+                    while app.blocks.viewer_busy() || !app.blocks.idle() {
                         if cancel.load(Ordering::Acquire) {
                             return Ok(false);
                         }
@@ -806,7 +810,7 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
                                 .and_then(|made| made.key.as_ref())
                                 == Some(&key)
                         {
-                            let _ = crate::cloud_media::fetch_whole_copy(&app, &key).await;
+                            crate::cloud_media::queue_sound(&app, key);
                         }
                     });
                 }
@@ -874,7 +878,7 @@ fn turn(
     id: &str,
     rev: u64,
     cancel: &Arc<AtomicBool>,
-) -> Option<crate::exports::Place> {
+) -> Option<(crate::exports::Place, Option<crate::encoder::Lease>)> {
     // An export someone asks for while this renders takes the place: this render stops and is asked again.
     let give_way: crate::exports::GiveWay = {
         let weak = Arc::downgrade(app);
@@ -900,7 +904,18 @@ fn turn(
             cancel.store(true, Ordering::Release);
         })
     };
-    match app.exports.take_turn(app, Some(give_way)) {
+    if crate::encoder::reviewing() {
+        set_waiting(app, cancel, true);
+        publish(app, id);
+        while crate::encoder::reviewing() {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        set_waiting(app, cancel, false);
+    }
+    let place = match app.exports.take_turn(app, Some(Arc::clone(&give_way))) {
         TurnAsk::Now(place) => Some(place),
         TurnAsk::Later(turn, receiver) => {
             set_waiting(app, cancel, true);
@@ -928,7 +943,8 @@ fn turn(
             }
             got.filter(|_| !cancel.load(Ordering::Acquire))
         }
-    }
+    }?;
+    Some((place, crate::encoder::playback(give_way)))
 }
 
 fn set_waiting(app: &App, cancel: &Arc<AtomicBool>, waiting: bool) {
@@ -1009,6 +1025,12 @@ fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
+    let sounds = crate::exports::sound::prepare(app, &own, &plan, true, cancel, |_, _| {
+        publish(app, &project.id);
+    });
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let (sender, heard_from) = mpsc::channel::<Heard>();
     let cache = app.store.cache_dir();
     std::thread::Builder::new()
@@ -1019,6 +1041,7 @@ fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result
             move || {
                 edit_engine::util::background_thread();
                 let progress_to = sender.clone();
+                let _pins = sounds.pins;
                 let contents = crate::exports::contents_of(&own);
                 let result = edit_engine::util::catch("smooth playback's render", || {
                     edit_engine::media::as_background(|| {
@@ -1028,7 +1051,7 @@ fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result
                             &plan,
                             &output,
                             &cache,
-                            &HashMap::new(),
+                            &sounds.paths,
                             &contents,
                             &cancel,
                             |progress| {

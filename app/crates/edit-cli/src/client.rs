@@ -109,6 +109,13 @@ pub fn alive(pid: i32) -> bool {
     done == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+fn edit_executable(path: &str) -> bool {
+    matches!(
+        Path::new(path).file_name().and_then(|file| file.to_str()),
+        Some("edit" | "edit-server" | "edit-window" | "Edit")
+    )
+}
+
 /// Sends `signal` to `pid`, if it's still there.
 pub fn signal(pid: i32, signal: i32) {
     if pid > 0 {
@@ -554,6 +561,41 @@ impl Client {
         }
     }
 
+    /// The HTTP answer alone is not authority to signal a process. Require
+    /// the same running mark and an independently identified Edit process,
+    /// including after the grace period if its port was taken over.
+    fn force_if_owned(&self, expected: Option<&Mark>, target: i32, kind: i32) -> Res<()> {
+        let refused = || {
+            Fail::new(format!(
+                "Can't verify that pid {target} still belongs to Edit on :{}. Left it running.",
+                self.port
+            ))
+        };
+        let mark = expected
+            .filter(|mark| mark.pid == target && target > 1)
+            .ok_or_else(refused)?;
+        let current = self.running_mark().ok_or_else(refused)?;
+        let name = std::process::Command::new("ps")
+            .args(["-p", &target.to_string(), "-o", "comm="])
+            .output()
+            .ok()
+            .filter(|done| done.status.success())
+            .ok_or_else(refused)?;
+        let executable = String::from_utf8_lossy(&name.stdout);
+        let same = mark.pid == current.pid
+            && mark.started.to_bits() == current.started.to_bits()
+            && mark.port == current.port
+            && mark.token == current.token;
+        if !same
+            || !edit_executable(executable.trim())
+            || !started_at(target).is_some_and(|since| since <= mark.started + 1000.)
+        {
+            return Err(refused());
+        }
+        signal(target, kind);
+        Ok(())
+    }
+
     /// Stops the server on this port, even one too busy to answer: asked first, then after `grace` through host
     /// mode's manager (a signal would read as a crash and start it again), else SIGTERM, then SIGKILL.
     /// Answers whether one was stopped, its pid, and whether it had to be stopped from outside.
@@ -566,6 +608,7 @@ impl Client {
             Found::Busy { pid } => (Some(pid), false),
             Found::Starting { pid } => (Some(pid), true),
         };
+        let expected = self.running_mark();
         // Asked even when busy: the ask waits its turn on the server's thread, and it quits cleanly once it gets there.
         let asked = if starting {
             None
@@ -614,9 +657,9 @@ impl Client {
                 let Some(target) = pid else {
                     return Err(Fail::new(format!("Edit on :{} is still serving {} s after being asked to stop, and didn't say its pid", self.port, grace.as_secs())));
                 };
-                signal(target, libc::SIGTERM);
+                self.force_if_owned(expected.as_ref(), target, libc::SIGTERM)?;
                 if !gone(grace, pid).await {
-                    signal(target, libc::SIGKILL);
+                    self.force_if_owned(expected.as_ref(), target, libc::SIGKILL)?;
                     if !gone(Duration::from_secs(5), pid).await {
                         return Err(Fail::new(format!(
                             "Edit (pid {target}) on :{} is still running after SIGKILL",
@@ -895,6 +938,16 @@ mod tests {
             Found::Other
         ));
         assert!(client.server(true, true).await.is_err());
+    }
+
+    #[test]
+    fn only_edit_process_names_can_match_a_running_mark() {
+        assert!(edit_executable(
+            "/Applications/Edit.app/Contents/MacOS/edit-window"
+        ));
+        assert!(edit_executable("edit-server"));
+        assert!(!edit_executable("edit-other"));
+        assert!(!edit_executable("bash"));
     }
 
     #[test]

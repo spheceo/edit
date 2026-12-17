@@ -13,6 +13,8 @@
 //! A window of another build than the server (`?build=`) is told `relaunch`
 //! unless an export runs.
 
+pub(crate) mod notices;
+
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -138,6 +140,7 @@ impl State {
 
 /// The window's side of the server.
 pub struct Window {
+    viewers: Mutex<notices::Viewers>,
     state: Mutex<State>,
     hold: Mutex<Duration>,
 }
@@ -146,6 +149,7 @@ impl Default for Window {
     fn default() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            viewers: Mutex::default(),
             hold: Mutex::new(HOLD),
         }
     }
@@ -288,7 +292,7 @@ impl Window {
     }
 
     /// Hands the window a notification to post; false when no window is listening.
-    pub fn notify(&self, notice: Notice) -> bool {
+    fn post_native(&self, notice: Notice) -> bool {
         let mut state = self.state.lock();
         if !state.attached() {
             return false;

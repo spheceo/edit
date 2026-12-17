@@ -74,6 +74,7 @@ async fn text_for(event: Arc<Event>, patches: bool) -> String {
 }
 
 async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool, desktop: bool) {
+    let mut viewer = app.platform.window.viewer();
     let mut requests = desktop.then(|| app.platform.window.desktop());
     let mut heard = app.store.events.subscribe();
     let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
@@ -88,6 +89,7 @@ async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool, desktop: bool
                 // A regular tab or superseded window only listens for normal events.
                 std::future::pending().await
             }, if requests.is_some() => json!({ "type": "desktop-open", "path": path }).to_string(),
+            Some(notice) = viewer.inbox.recv() => notice,
             event = heard.recv() => match event {
                 Ok(event) => text_for(event, patches).await,
                 // Fell behind: the page reloads what it has.
@@ -102,6 +104,7 @@ async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool, desktop: bool
             },
             said = socket.recv() => match said {
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(Message::Text(text))) => {viewer.heard(&text);continue},
                 Some(Ok(_)) => continue,
             },
             // The server is stopping: the page reconnects to the next one.

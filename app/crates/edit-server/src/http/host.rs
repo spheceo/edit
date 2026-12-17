@@ -98,6 +98,11 @@ async fn own_tailnet_host(name: &str) -> bool {
     found
 }
 
+/// Only the loopback router runs this guard. Even an authenticated
+/// tunnel request cannot ask the local CLI to reopen a desktop window.
+#[derive(Clone)]
+pub(crate) struct LocalWindow;
+
 /// Every request passes here first: refused, or let on with the headers every answer carries.
 pub async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let headers = request.headers().clone();
@@ -126,6 +131,16 @@ pub async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) ->
     ) {
         refused
     } else {
+        let mut request = request;
+        if cfg!(target_os = "linux") && path == "/api/notifications/reopen" {
+            let host = format!("edit.localhost:{}", app.port());
+            let origin = format!("http://{host}");
+            if header(&headers, header::HOST) == Some(host.as_str())
+                && header(&headers, header::ORIGIN) == Some(origin.as_str())
+            {
+                request.extensions_mut().insert(LocalWindow);
+            }
+        }
         let mut response = next.run(request).await;
         secure(response.headers_mut());
         response

@@ -28,11 +28,68 @@ fn encode(text: &str) -> String {
     out
 }
 
+fn present(path: &Path) -> bool {
+    crate::drives::answering(path) && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// The audio extracted for an export can be orders of magnitude smaller
+/// than the movie. Never request it until an audio clip actually needs it.
+pub(crate) fn sound_key(original: &str) -> Option<String> {
+    if !crate::cloud::valid_key(original) || !crate::cloud_media::previewable(original) {
+        return None;
+    }
+    let rest = original.strip_prefix("edit/")?;
+    let sound = format!("edit/sound/{rest}.mov");
+    crate::cloud::valid_key(&sound).then_some(sound)
+}
+
+fn fetch_sound(app: &App, key: String) {
+    let Some(app) = app.cloud_media.owner.upgrade() else {
+        return;
+    };
+    let Some(runtime) = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| app.effects.runtime())
+    else {
+        return;
+    };
+    {
+        let mut checked = app.cloud_media.sounds.lock();
+        let now = crate::files::now_ms();
+        checked.retain(|_, until| *until > now);
+        if checked.contains_key(&key) {
+            return;
+        }
+        checked.insert(key.clone(), now + 600_000);
+    }
+    runtime.spawn(async move {
+        match app.cloud.head(&key).await {
+            Ok(Some(head)) if head.size > 0 => {
+                app.cloud_media.sounds.lock().remove(&key);
+                crate::cloud_media::queue_sound(&app, key);
+            }
+            Err(_) => {
+                app.cloud_media.sounds.lock().remove(&key);
+            }
+            _ => {}
+        }
+    });
+}
+
 /// The window's sources for `project` (blocking: files are looked at).
 pub fn native_sources(app: &App, project: &Project) -> Value {
     let cache = app.store.cache_dir();
     let mut sources = Map::new();
     let mut streamed = HashSet::new();
+    let mut requested = HashSet::new();
+    let heard: HashSet<_> = project
+        .clips
+        .iter()
+        .filter_map(|c| match &c.content {
+            ClipContent::Audio { media, .. } => Some(media.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut sounds = Map::new();
     let mut of = Map::new();
     let mut first_use: HashMap<&str, i64> = HashMap::new();
@@ -65,9 +122,9 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
         of.insert(media.id.clone(), json!(format!("{kind}:{}", media.path)));
         if let Some(key) = stream_key(media.cloud.as_ref(), "proxy") {
             let local = cloud_local_path(&cache, &key);
-            let source = if is_file(&local) {
+            let source = if present(&local) {
                 local.to_string_lossy().into_owned()
-            } else if is_file(Path::new(&media.path)) {
+            } else if present(Path::new(&media.path)) {
                 media.path.clone()
             } else {
                 if first_use.contains_key(media.id.as_str())
@@ -86,7 +143,33 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
                 sources.insert(media.id.clone(), json!(source));
             }
             if sound {
-                sounds.insert(media.id.clone(), json!(source));
+                let here = if source.starts_with("http") {
+                    media.cloud.as_ref().and_then(|cloud| {
+                        let key = sound_key(&cloud.original)?;
+                        if let Some(file) =
+                            crate::cloud_media::local_original(&cache, &cloud.original, false)
+                        {
+                            return Some(file);
+                        }
+                        let stored = cloud_local_path(&cache, &key);
+                        if present(&stored) {
+                            return Some(stored);
+                        }
+                        if heard.contains(media.id.as_str())
+                            && app.cloud.enabled()
+                            && !crate::cloud_media::preview_stopped(app, &key)
+                        {
+                            requested.insert(key);
+                        }
+                        None
+                    })
+                } else {
+                    None
+                };
+                sounds.insert(
+                    media.id.clone(),
+                    here.map_or_else(|| json!(source), |file| json!(file)),
+                );
             }
             continue;
         }
@@ -118,10 +201,14 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
         .collect();
     app.media.hand(&project.id, files);
     let coming = !streamed.is_empty();
+    streamed.extend(requested.iter().cloned());
     app.media.mark_native(&project.id, streamed.clone());
+    for key in requested {
+        fetch_sound(app, key);
+    }
     // Close the race with another project finishing the same download during source selection.
     for key in streamed {
-        if is_file(&cloud_local_path(&cache, &key)) {
+        if present(&cloud_local_path(&cache, &key)) {
             app.media.preview_landed(&key);
         }
     }
@@ -133,4 +220,22 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
         "of": of,
         "coming": coming,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sound_copies_are_only_named_for_media_and_empty_files_do_not_play() {
+        assert_eq!(
+            sound_key("edit/originals/drive/id/movie.mp4").as_deref(),
+            Some("edit/sound/originals/drive/id/movie.mp4.mov")
+        );
+        assert_eq!(sound_key("edit/reviews/private/video.mp4"), None);
+        assert_eq!(sound_key("edit/originals/../private"), None);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(!present(file.path()));
+        std::fs::write(file.path(), b"media").unwrap();
+        assert!(present(file.path()));
+    }
 }

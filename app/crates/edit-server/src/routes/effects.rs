@@ -53,6 +53,7 @@ async fn asked(request: Request) -> (Option<String>, bool) {
 }
 
 async fn list(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+    crate::effects::versions::bring(&app, &id).await;
     let effects = blocking(move || -> ApiResult<Value> {
         live_or_404(&app, &id)?;
         watch::watch(&app, &id);

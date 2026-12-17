@@ -870,6 +870,9 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
                         .ok()
                         .and_then(|dir| store::read(&dir).ok())
                     {
+                        if script.get("firstBuild").is_none() {
+                            tell_import(&starting, &script, "Ready to script", "");
+                        }
                         super::missing::schedule(&starting, &which, &script);
                     }
                     start_first_build(&starting, &which)
@@ -880,7 +883,19 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
                     app.jobs.end(&key_of(&id));
                 }
             }
-            Ok(Ok(Outcome::Paused)) => app.jobs.end(&key_of(&id)),
+            Ok(Ok(Outcome::Paused)) => {
+                if let Some(script) = store::script_dir(&super::data_of(&app), &id)
+                    .ok()
+                    .and_then(|dir| store::read(&dir).ok())
+                {
+                    let summary = script
+                        .pointer("/decision/summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("a choice to make");
+                    tell_import(&app, &script, "The import needs you", summary);
+                }
+                app.jobs.end(&key_of(&id))
+            }
             Ok(Err(failure)) => failed(&app, &id, &failure),
             Err(error) => failed(
                 &app,
@@ -943,7 +958,7 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
         ),
     );
     let message = failure.message.clone();
-    let _ = app.script.update(
+    let saved = app.script.update(
         &dir,
         |script| {
             let fields = store::object(script);
@@ -956,6 +971,30 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
         },
         true,
     );
+    if let Ok(script) = saved {
+        tell_import(app, &script, "The import stopped", &message);
+    }
+}
+
+fn tell_import(app: &App, script: &Value, title: &str, detail: &str) {
+    let id = store::text(script, "id");
+    let name = store::text(script, "title");
+    let name = if name.is_empty() {
+        "Untitled script"
+    } else {
+        name
+    };
+    let body = if detail.trim().is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}: {}", crate::window::notices::line(detail))
+    };
+    app.platform.window.notify(crate::window::Notice {
+        key: format!("import:{id}:{}", now_ms()),
+        title: title.into(),
+        body,
+        path: format!("/scripts/{id}"),
+    });
 }
 
 // ---------------------------------------------------------------- stopping
@@ -966,10 +1005,7 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
 pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
     let dir = store::script_dir(data, id)?;
     let in_flight = app.script.imports.stop(id);
-    let claude = app.script.jobs.running(id);
-    if claude {
-        let _ = app.script.jobs.stop(id);
-    }
+    let claude = super::recovery::stop(app, id).unwrap_or_else(|_| app.script.jobs.running(id));
     let key = key_of(id);
     let row = app.jobs.get(&key).filter(crate::jobs::Job::live);
     let script = store::read(&dir).ok();
@@ -1038,6 +1074,19 @@ fn mark_stopped(app: &App, dir: &Path) {
 /// kept, or put in line. One stopped, deleted or no longer importing is crossed off.
 pub fn resumers(app: &Arc<App>) -> Resumers {
     let mut out: Resumers = HashMap::new();
+    let weak = Arc::downgrade(app);
+    out.insert(
+        "writer".to_owned(),
+        Arc::new(move |job| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let app = weak
+                    .upgrade()
+                    .ok_or_else(|| Resume::Gone("Edit is stopping".into()))?;
+                super::recovery::legacy(&app, job).map_err(Resume::Gone)
+            })
+        }),
+    );
     let weak = Arc::downgrade(app);
     out.insert(
         KIND.to_owned(),
@@ -1782,6 +1831,30 @@ async fn drive_items(app: &App, dir: &Path, script: &mut Value) -> Result<Vec<It
             "No recordings are left to import from this folder.",
         ));
     }
+    let mut need = 1_000_000_000u64;
+    for item in &items {
+        let Some(size) = manifest
+            .get("recordings")
+            .and_then(|rows| rows.get(item.index))
+            .and_then(|row| row.get("size"))
+            .and_then(Value::as_u64)
+        else {
+            continue;
+        };
+        let dest = dir
+            .join("drive")
+            .join(format!("{:02}.{}", item.index, item.ext));
+        // The segment beside the joined preview, each estimated at one fifth of the recording.
+        need = need
+            .saturating_add(crate::drive_import::missing(&dest, size))
+            .saturating_add(size.div_ceil(5).saturating_mul(2));
+    }
+    crate::cache_cleanup::admit(app, dir, need, "This import", "retry").map_err(|message| {
+        Failure {
+            message,
+            ..Failure::no_room(need)
+        }
+    })?;
     Ok(items)
 }
 
@@ -1949,6 +2022,10 @@ async fn fetch_item(
     if found.duration_ms <= 0.0 || (!found.video && !found.audio) {
         return Err("no length, picture or sound could be read from it".to_owned());
     }
+    if let Some(file) = item.from.strip_prefix("drive:") {
+        let name = format!("{file}.{}", item.ext);
+        crate::cloud_media::drive_copy::behind(app, file, &read, &name, found.duration_ms / 1000.);
+    }
     Ok(Fetched {
         item: item.clone(),
         read,
@@ -2002,7 +2079,10 @@ pub(crate) async fn fetch_missing(
             }
         });
         let got = match item {
-            Some(item) => match fetch_item(app, dir, id, sub, item).await {
+            Some(item) => match tokio::select! {
+                _ = job.until_stopped() => break,
+                result = fetch_item(app,dir,id,sub,item) => result,
+            } {
                 Ok(got) => {
                     super::links::rejoin(app, job, id, dir, &item.url, &item.title, got.read).await
                 }
@@ -2152,9 +2232,26 @@ async fn pipeline(
                 })
                 .unwrap_or_default();
             if came.is_empty() {
-                return Err(Failure::new(format!(
-                    "None of the recordings came through. {first_error}"
-                )));
+                // A completed Drive download stays in the case folder. Reading the
+                // same broken files again cannot fix them. Do keep trying when even
+                // one transfer or remote reader could recover on the next attempt.
+                let unreadable = kind == "drive"
+                    && !missing.is_empty()
+                    && missing.iter().all(|item| {
+                        let why = store::text(item, "error").to_ascii_lowercase();
+                        why.contains("invalid data found when processing input")
+                            || why.contains("moov atom not found")
+                            || why == "no length, picture or sound could be read from it"
+                    });
+                let message = format!("None of the recordings came through. {first_error}");
+                return Err(if unreadable {
+                    Failure::of(
+                        Kind::Person,
+                        format!("{message}. Check the recordings and import a readable copy."),
+                    )
+                } else {
+                    Failure::new(message)
+                });
             }
             if one_case && came.len() < 2 {
                 return Err(Failure::new(format!(
@@ -2373,9 +2470,18 @@ async fn pipeline(
             }
             let folder = dir.join("transcript").join(&key);
             let url = fetched.get(step).map_or("", |one| one.item.url.as_str());
-            let heard = speech::first_words(app, &file, &folder, url, length, (dir, &script))
-                .await
-                .map_err(Failure::new)?;
+            let owner = Arc::downgrade(app);
+            let script_id = id.to_owned();
+            let progress: speech::Progress = Arc::new(move |said| {
+                if let (Some(app), Some(stage)) = (owner.upgrade(), speech::apple_stage(said)) {
+                    let percent = 75 + u32::try_from(step * 20 / count).unwrap_or(20);
+                    say(&app, &script_id, &stage, percent);
+                }
+            });
+            let heard =
+                speech::first_words(app, &file, &folder, url, length, (dir, &script), progress)
+                    .await
+                    .map_err(Failure::new)?;
             captioned |= heard.model == crate::ideas::youtube::MODEL;
             if heard.heard.is_none() && heard.model.starts_with("scribe") && !heard.words.is_empty()
             {

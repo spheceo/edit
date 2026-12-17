@@ -378,6 +378,15 @@ pub fn out_of_order(project: &Project) -> bool {
     false
 }
 
+/// A dip or flash ending at a cut, or centred over it, follows the cut.
+pub(crate) fn marks_cut(clip: &Clip, frame: i64) -> bool {
+    matches!(
+        clip.content,
+        ClipContent::Adjustment { .. } | ClipContent::Solid { .. }
+    ) && (clip.end() == frame
+        || (clip.start < frame && clip.start.saturating_add(clip.duration / 2) == frame))
+}
+
 /// Whether a clip is a short mark at a cut (a flash, a dip, a whoosh): it moves with the cut, never stretched.
 fn is_mark(project: &Project, clip: &Clip, subtitles: &HashSet<String>, short: i64) -> bool {
     if subtitles.contains(&clip.track) || clip.duration > short {
@@ -972,6 +981,16 @@ pub fn finish_case(project: &mut Project, previous: &HashSet<String>) -> Result<
 mod tests {
     use super::*;
     use edit_core::{ClipColor, Settings};
+
+    #[test]
+    fn an_end_or_midpoint_marks_a_cut() {
+        let flash =
+            clip(json!({"type":"solid","id":"a","track":"v2","start":10,"duration":7})).unwrap();
+        assert!(marks_cut(&flash, 13));
+        assert!(marks_cut(&flash, 17));
+        assert!(!marks_cut(&flash, 10));
+        assert!(!marks_cut(&flash, 14));
+    }
 
     fn project() -> Project {
         let settings: Settings = serde_json::from_value(

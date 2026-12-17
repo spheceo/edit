@@ -184,10 +184,38 @@ fn rendering(app: &App, project: &str) -> Option<String> {
     (!names.is_empty()).then(|| format!("rendering {}", names.join(", ")))
 }
 
+/// Jobs run in parallel, except smoothing, whose estimate already
+/// includes the other projects in its queue.
+fn remaining_ms(app: &App, project: &str, kinds: &[&str]) -> Option<u64> {
+    let mut remaining = crate::coming::remaining_ms(app, project, kinds);
+    if kinds.contains(&"watch") {
+        remaining = remaining.max(app.pace.windows(project).map(|(_, _, left)| left));
+    }
+    if kinds.contains(&"smooth") && super::footage::smoothing_count(app, project) > 0 {
+        remaining = remaining.max(app.pace.queue(Instant::now()));
+    }
+    if kinds.contains(&"export") {
+        let left = app
+            .exports
+            .now(project)
+            .filter(|now| matches!(now.state, "running" | "queued"))
+            .and_then(|now| now.eta_s);
+        remaining = remaining.max(left.map(|s| s.saturating_mul(1000)));
+    }
+    if kinds.contains(&"clean") {
+        let left = cleaning(app, project).and_then(|(_, eta)| eta);
+        remaining = remaining.max(left.map(|s| s.saturating_mul(1000)));
+    }
+    remaining
+}
+
 fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<String> {
     let mut said = Vec::new();
     if kinds.contains(&"watch") && crate::watch::watching(app, project) {
-        said.push("the watcher".to_owned());
+        said.push(app.pace.windows(project).map_or_else(
+            || "the watcher".to_owned(),
+            |(done, total, _)| format!("the watcher ({done} of {total} windows)"),
+        ));
     }
     if kinds.contains(&"smooth") {
         let smoothing = super::footage::smoothing_count(app, project);
@@ -201,9 +229,12 @@ fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<String> {
     if kinds.contains(&"export") {
         said.extend(exporting(app, project));
     }
-    if kinds.contains(&"render") {
-        said.extend(rendering(app, project));
-    }
+    let renders = kinds
+        .contains(&"render")
+        .then(|| rendering(app, project))
+        .flatten();
+    let has_renders = renders.is_some();
+    said.extend(renders);
     if kinds.contains(&"clean") {
         said.extend(cleaning(app, project).map(|(line, _)| line));
     }
@@ -212,7 +243,19 @@ fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<String> {
         .filter_map(|kind| crate::coming::Kind::of(kind))
         .collect();
     said.extend(crate::coming::lines(app, project, &coming));
-    (!said.is_empty()).then(|| said.join("; "))
+    if said.is_empty() {
+        return None;
+    }
+    let mut line = said.join("; ");
+    if !has_renders {
+        if let Some(left) = remaining_ms(app, project, kinds) {
+            if !line.contains(" left") {
+                line.push_str(": done in ");
+                line.push_str(&crate::waits::about(left));
+            }
+        }
+    }
+    Some(line)
 }
 
 /// Keep project reads and plan/review responses aligned with what wait
@@ -261,11 +304,7 @@ pub async fn wait(call: ToolCall) -> Answer {
     let Some(before) = running() else {
         return Ok(text("nothing of that is running: go on"));
     };
-    let estimate = if kinds.contains(&"clean") {
-        cleaning(app, project).and_then(|(_, eta)| eta)
-    } else {
-        None
-    };
+    let estimate = remaining_ms(app, project, &kinds).map(|ms| ms.div_ceil(1000));
     let asked = call.int("at_most").filter(|most| *most >= 0).map_or_else(
         || estimate.map_or(MOST_S, |eta| eta + 5),
         |most| u64::try_from(most).unwrap_or(MOST_S),
@@ -285,13 +324,16 @@ pub async fn wait(call: ToolCall) -> Answer {
     let most = Duration::from_secs(asked.clamp(1, MOST_S));
     let started = Instant::now();
     let mut last = Some(before.clone());
-    while started.elapsed() < most {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        last = running();
-        if last.is_none() {
-            break;
+    crate::agent::while_waiting(app, project, async {
+        while started.elapsed() < most {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            last = running();
+            if last.is_none() {
+                break;
+            }
         }
-    }
+    })
+    .await;
     let waited = format!("{} s", started.elapsed().as_secs_f64().round());
     match last {
         None => Ok(text(format!("done (waited {waited}; it was {before})"))),

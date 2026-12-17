@@ -421,6 +421,7 @@ fn write_journal(file: &Path, journal: &Journal) -> Result<(), CloudError> {
 /// Progress over parts in flight: never goes backwards (a retried part's bytes count again only once they pass
 /// what was already reported).
 struct Progress {
+    behind: bool,
     total: u64,
     sent: AtomicU64,
     reported: AtomicU64,
@@ -431,6 +432,7 @@ impl Progress {
     fn new(total: u64, report: Option<Report>) -> Self {
         Self {
             total,
+            behind: false,
             sent: AtomicU64::new(0),
             reported: AtomicU64::new(0),
             report,
@@ -442,7 +444,7 @@ impl Progress {
         let before = self.reported.fetch_max(sent, Ordering::AcqRel);
         if sent > before {
             if let Some(report) = &self.report {
-                report(sent.min(self.total.max(sent)), self.total);
+                report(sent.min(self.total), self.total);
             }
         }
     }
@@ -726,8 +728,11 @@ pub fn convex_value(answer: Value) -> Result<Value, ConvexFailure> {
     }
 }
 
+mod pace;
+
 /// Edit's cloud, for one server.
 pub struct Cloud {
+    pace: Arc<pace::Pace>,
     pub relay: Arc<Relay>,
     /// R2's presigned requests (straight to R2, never through the relay).
     http: reqwest::Client,
@@ -747,6 +752,7 @@ impl Cloud {
             .unwrap_or_default();
         Self {
             relay,
+            pace: Arc::default(),
             http,
             journals: RwLock::new(Some(home.join("uploads"))),
             timing: RwLock::new(Timing::default()),
@@ -755,6 +761,10 @@ impl Cloud {
             never_up: Mutex::new(HashSet::new()),
             asked_r2: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn attach(&self, app: &Arc<crate::App>) {
+        let _ = self.pace.app.set(Arc::downgrade(app));
     }
 
     pub fn timing(&self) -> Timing {
@@ -1110,17 +1120,22 @@ impl Cloud {
         let body = {
             let (data, moved, handed) =
                 (Arc::clone(&data), Arc::clone(&moved), Arc::clone(&handed));
-            futures_util::stream::iter(0..chunks).map(move |index| {
-                let start = index * PUT_CHUNK;
-                let end = (start + PUT_CHUNK).min(data.len());
-                let chunk = data.get(start..end).map(<[u8]>::to_vec).unwrap_or_default();
-                let now =
+            let pace = self.pace.clone();
+            let behind = progress.behind;
+            futures_util::stream::iter(0..chunks).then(move |index| {
+                let (pace, data, moved, handed) =
+                    (pace.clone(), data.clone(), moved.clone(), handed.clone());
+                async move {
+                    let start = index * PUT_CHUNK;
+                    let end = (start + PUT_CHUNK).min(data.len());
+                    let chunk = data.get(start..end).map(<[u8]>::to_vec).unwrap_or_default();
+                    pace.before_chunk(chunk.len() as u64, behind).await;
                     moved.fetch_add(u64::try_from(chunk.len()).unwrap_or(0), Ordering::AcqRel);
-                if index + 1 == chunks {
-                    handed.store(true, Ordering::Release);
+                    if index + 1 == chunks {
+                        handed.store(true, Ordering::Release);
+                    }
+                    Ok::<Vec<u8>, std::io::Error>(chunk)
                 }
-                let _ = now;
-                Ok::<Vec<u8>, std::io::Error>(chunk)
             })
         };
         let mut headers = HeaderMap::new();
@@ -1299,9 +1314,17 @@ impl Cloud {
                         failed.store(true, Ordering::Release);
                         return Err(CloudError::Local("the upload was cancelled".to_owned()));
                     }
+                    let _slot = match self.pace.slot(progress.behind, stop, failed).await {
+                        Ok(slot) => slot,
+                        Err(_) if failed.load(Ordering::Acquire) => return Ok(()),
+                        Err(e) => return Err(e),
+                    };
                     let length = length_of(n);
                     let reading = source.clone();
-                    let data = blocking(move || reading.read((n - 1) * part, length)).await??;
+                    let data = blocking(move || reading.read((n - 1) * part, length))
+                        .await
+                        .and_then(|result| result)
+                        .inspect_err(|_| failed.store(true, Ordering::Release))?;
                     if u64::try_from(data.len()).unwrap_or(0) < length {
                         failed.store(true, Ordering::Release);
                         return Err(CloudError::mismatch(format!(
@@ -1385,6 +1408,8 @@ impl Cloud {
     ) -> Result<(), CloudError> {
         let part = part_size(self.timing().file_part, size);
         if size < part {
+            let failed = AtomicBool::new(false);
+            let _slot = self.pace.slot(progress.behind, stop, &failed).await?;
             let reading = source.clone();
             let data = Arc::new(blocking(move || reading.read(0, size)).await??);
             if u64::try_from(data.len()).unwrap_or(0) != size {
@@ -1456,7 +1481,27 @@ impl Cloud {
         report: Option<Report>,
         stop: Option<&AtomicBool>,
     ) -> Result<(), CloudError> {
+        self.upload_file_as(path, key, report, stop, false).await
+    }
+    pub(crate) async fn upload_behind(
+        self: &Arc<Self>,
+        path: &Path,
+        key: &str,
+        report: Option<Report>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<(), CloudError> {
+        self.upload_file_as(path, key, report, stop, true).await
+    }
+    async fn upload_file_as(
+        self: &Arc<Self>,
+        path: &Path,
+        key: &str,
+        report: Option<Report>,
+        stop: Option<&AtomicBool>,
+        behind: bool,
+    ) -> Result<(), CloudError> {
         check_upload_key(key)?;
+        let _pin = crate::file_pins::pin([path]);
         if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
             return Err(CloudError::Local("the upload was cancelled".to_owned()));
         }
@@ -1473,7 +1518,8 @@ impl Cloud {
         let size = meta.len();
         let mtime = mtime_ms(&meta);
         let source = Source::File(Arc::new(file), path.to_path_buf());
-        let progress = Progress::new(size, report.clone());
+        let mut progress = Progress::new(size, report.clone());
+        progress.behind = behind;
         let timing = self.timing();
         let journal = (size >= timing.resumable_from)
             .then(|| self.journal_path(key))
@@ -1490,22 +1536,22 @@ impl Cloud {
                 };
                 self.resumable(&source, &journal, file, &progress, stop)
                     .await?;
-                let checking = path.to_path_buf();
-                let now = blocking(move || std::fs::metadata(&checking)).await?;
-                let changed = now.map_or(true, |now| {
-                    now.len() != size || (mtime_ms(&now) - mtime).abs() > 0.01
-                });
-                if changed {
-                    return Err(CloudError::mismatch(format!(
-                        "{} changed while uploading",
-                        path.display()
-                    )));
-                }
             }
             None => {
                 self.upload_source(source, key, size, &progress, stop)
                     .await?;
             }
+        }
+        let checking = path.to_path_buf();
+        let now = blocking(move || std::fs::metadata(&checking)).await?;
+        let changed = now.map_or(true, |now| {
+            now.len() != size || now.modified().ok() != meta.modified().ok()
+        });
+        if changed {
+            return Err(CloudError::mismatch(format!(
+                "{} changed while uploading",
+                path.display()
+            )));
         }
         if let Some(report) = report {
             report(size, size);
@@ -1624,6 +1670,7 @@ impl Cloud {
         };
         let partial = partial_path(dest);
         let version = etag_path(&partial);
+        let _pins = crate::file_pins::pin([dest, &partial, &version]);
         let etag = object.etag.clone().unwrap_or_default();
         {
             let (dest, partial, version, size) = (
@@ -1794,6 +1841,20 @@ impl Cloud {
             start_over().await;
             return Err(mismatch_of(format!(
                 "downloading {key} ({status}): HTTP server doesn't seem to support byte ranges. Cannot resume."
+            )));
+        }
+        if status == 206
+            && !response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    crate::drive_import::ranged::valid_range(v, have, None, Some(object.size))
+                })
+        {
+            start_over().await;
+            return Err(mismatch_of(format!(
+                "downloading {key}: the server sent a different byte range"
             )));
         }
         let opening = partial.to_path_buf();

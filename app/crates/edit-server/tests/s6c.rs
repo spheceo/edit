@@ -634,6 +634,11 @@ async fn an_export_waiting_on_disk_keeps_its_slot_and_resumes_once() {
     assert_eq!(result["path"], json!(output));
     assert!(output.is_file());
     assert!(client.app.jobs.get(&key).is_none());
+    assert!(!client.app.exports.running().contains(&id));
+    assert_eq!(
+        client.app.exports.list(client.app.store.home(), &id).len(),
+        1
+    );
     let resume = edit_server::exports::resumers(&client.app)
         .remove("export")
         .unwrap();

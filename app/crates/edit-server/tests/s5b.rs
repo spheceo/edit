@@ -77,6 +77,7 @@ struct World {
     drive_files: HashMap<String, (String, Vec<u8>)>,
     folder: Vec<(String, String, String)>,
     sessions: HashMap<String, (String, Value, Option<String>)>,
+    drive_prefix: Option<Vec<u8>>,
     made: u32,
     permissions: Vec<String>,
     // GitHub and the accounts site.
@@ -482,11 +483,30 @@ async fn google(
             let Some((name, _, replacing)) = world.sessions.get(session).cloned() else {
                 return StatusCode::NOT_FOUND.into_response();
             };
+            let mut upload = body.to_vec();
+            if let Some(prefix) = world.drive_prefix.as_ref() {
+                let range = headers
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if range.starts_with("bytes */") {
+                    return (
+                        StatusCode::PERMANENT_REDIRECT,
+                        [("range", format!("bytes=0-{}", prefix.len() - 1))],
+                    )
+                        .into_response();
+                }
+                if !range.starts_with(&format!("bytes {}-", prefix.len())) {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                upload.splice(0..0, prefix.clone());
+                world.drive_prefix = None;
+            }
             let id = replacing.unwrap_or_else(|| {
                 world.made += 1;
                 format!("upfile{:08}", world.made)
             });
-            world.drive_files.insert(id.clone(), (name, body.to_vec()));
+            world.drive_files.insert(id.clone(), (name, upload));
             return Json(json!({ "id": id })).into_response();
         }
         if !target.is_empty() && !world.drive_files.contains_key(&target) {
@@ -539,7 +559,9 @@ async fn google(
     if query.contains("fields=trashed") {
         return Json(json!({ "trashed": false })).into_response();
     }
-    Json(json!({ "name": name })).into_response()
+    let sum = format!("{:x}", md5::Md5::digest(&bytes));
+    Json(json!({ "name": name,"size":bytes.len().to_string(),"version":"1","md5Checksum":sum }))
+        .into_response()
 }
 
 async fn releases(State(mock): State<Mock>) -> Json<Value> {
@@ -2436,4 +2458,90 @@ async fn deleting_a_review_preserves_a_legacy_exports_last_copy() {
     assert!(key.starts_with("edit/exports/legacy/"));
     assert_eq!(mock.world.lock().unwrap().objects[&key], vec![3, 4, 5, 6]);
     assert!(!mock.world.lock().unwrap().objects.contains_key(old));
+}
+
+#[tokio::test]
+async fn drive_resume_asks_the_saved_session_and_only_sends_missing_bytes() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    drive::forget();
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = client.new_project("Drive resume").await;
+    let file = home.path().join("export.mp4");
+    let bytes = noise(300_000, 4);
+    std::fs::write(&file, &bytes).unwrap();
+    remember(&client, &id, &file, 60);
+    let uri=format!("{base}/v1/google/www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=already");
+    let stamp = file
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let args = json!({"path":file,"session":{"uri":uri,"size":bytes.len(),"mtime_ms":stamp}});
+    {
+        let mut remote = mock.world.lock().unwrap();
+        remote.sessions.insert(
+            "already".to_owned(),
+            ("resume.mp4".to_owned(), json!([]), None),
+        );
+        remote.drive_prefix = Some(bytes[..262_144].to_vec());
+    }
+    let app = &client.app;
+    let restart = drive::resumers(app).remove("drive").unwrap();
+    let key = app
+        .jobs
+        .begin("drive", &id, args.as_object().unwrap().clone(), "", None);
+    assert!(restart(app.jobs.get(&key).unwrap()).await.is_ok());
+    until("Drive resumed", || app.jobs.get(&key).is_none()).await;
+    let linked = app.store.get(&id).unwrap().project.drive.clone().unwrap();
+    {
+        let remote = mock.world.lock().unwrap();
+        assert_eq!(remote.sessions.len(), 1);
+        assert_eq!(remote.drive_files[&linked.file_id].1, bytes);
+    }
+    std::fs::write(&file, b"a new recording").unwrap();
+    app.jobs
+        .begin("drive", &id, args.as_object().unwrap().clone(), "", None);
+    assert!(matches!(
+        restart(app.jobs.get(&key).unwrap()).await,
+        Err(edit_server::jobs::Resume::Gone(_))
+    ));
+    assert_eq!(mock.world.lock().unwrap().sessions.len(), 1);
+}
+
+#[tokio::test]
+async fn a_restarted_download_does_not_publish_a_same_size_replacement() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    app.reviews.set_timing(|timing| timing.full_tries = 1);
+    let path = home.path().join("cut.mp4");
+    std::fs::write(&path, b"new!").unwrap();
+    let file = reviews::Full {
+        language: None,
+        key: "edit/reviews/video/abc/full.mp4".to_owned(),
+        name: "Video".to_owned(),
+        path: path.to_string_lossy().into_owned(),
+    };
+    let args =
+        json!({"name":file.name,"path":path,"key":file.key,"version":1,"modifiedNs":"1","bytes":4});
+    app.jobs.begin(
+        "full",
+        "video",
+        args.as_object().unwrap().clone(),
+        &file.key,
+        Some("uploading"),
+    );
+    reviews::full_behind(app, "video", &file, Some(1), "video").await;
+    assert!(!mock.world.lock().unwrap().objects.contains_key(&file.key));
+    assert!(called(&mock, "reviews:setMeta")
+        .iter()
+        .all(|args| !args["meta"]["fullKey"].is_string()));
+    assert_eq!(std::fs::read(&path).unwrap(), b"new!");
 }

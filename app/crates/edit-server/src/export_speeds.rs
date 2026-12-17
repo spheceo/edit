@@ -59,6 +59,10 @@ fn note(home: &Path, key: &str, value: f64) {
     if !value.is_finite() || value <= 0.0 {
         return;
     }
+    // Export and download samples land on different workers. Keep the whole
+    // read-modify-write sequence together, including the atomic rename.
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _writing = WRITE.lock();
     let mut now = read(home);
     let next = match now.get(key).and_then(Value::as_f64) {
         Some(before) => before + (value - before) * PULL,
@@ -70,6 +74,60 @@ fn note(home: &Path, key: &str, value: f64) {
     let _ = serde_json::to_vec(&Value::Object(now))
         .map_err(std::io::Error::other)
         .and_then(|text| write_atomic(&file(home), &text));
+}
+
+pub fn note_graphic(home: &Path, map: bool, frames: u64, seconds: f64) {
+    if frames >= 10 && seconds >= 2. {
+        note(
+            home,
+            if map { "map_fps" } else { "graphic_fps" },
+            frames as f64 / seconds,
+        );
+    }
+}
+pub(crate) fn note_copy(home: &Path, video: f64, seconds: f64) {
+    if video >= 5. && seconds >= 0.5 {
+        note(home, "copy_spv", seconds / video);
+    }
+}
+pub(crate) fn note_publish(home: &Path, video: f64, seconds: f64) {
+    if video >= 5. && seconds >= 0.2 {
+        note(home, "publish_spv", seconds / video);
+    }
+}
+
+/// The first callback may include resumable parts. End the clock when
+/// the object store acknowledges the upload, after buffering drains.
+#[derive(Default)]
+pub(crate) struct Upload {
+    first: Option<(std::time::Instant, u64)>,
+    total: u64,
+    done: u64,
+}
+impl Upload {
+    pub(crate) fn tick(&mut self, done: u64, total: u64) {
+        if self.first.is_none() || done < self.done || total != self.total {
+            self.first = Some((std::time::Instant::now(), done));
+        }
+        self.done = done;
+        self.total = total;
+    }
+    pub(crate) fn finished(&self, home: &Path) {
+        if let Some((start, skipped)) = self.first {
+            let seconds = start.elapsed().as_secs_f64();
+            let bytes = self.total.saturating_sub(skipped);
+            if bytes > 1_000_000 && seconds >= 1. {
+                note(home, "upload_bps", bytes as f64 / seconds);
+            }
+        }
+    }
+}
+
+/// Small bursts of blocks do not estimate sustained throughput.
+pub(crate) fn note_download(home: &Path, bytes: u64, seconds: f64) {
+    if bytes >= 8_000_000 && seconds >= 2. {
+        note(home, "download_bps", bytes as f64 / seconds);
+    }
 }
 
 /// A whole export of `frames` that took `seconds`. Short runs say little and aren't counted.
@@ -94,6 +152,37 @@ pub fn forget(home: &Path) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_retry_or_tiny_sample_cannot_inflate_the_share_estimate() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path();
+        note_graphic(path, false, 9, 5.);
+        note_copy(path, 4., 6.);
+        assert!(read(path).is_empty());
+        note_graphic(path, true, 20, 2.);
+        note_copy(path, 20., 2.);
+        note_publish(path, 10., 2.);
+        assert_eq!(figure(path, "copy_spv"), Some(0.1));
+        assert_eq!(figure(path, "publish_spv"), Some(0.2));
+        assert_eq!(figure(path, "map_fps"), Some(10.));
+        let mut upload = Upload::default();
+        upload.tick(1_500_000, 2_000_000);
+        upload.first = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(2),
+            1_500_000,
+        ));
+        upload.finished(path);
+        assert!(figure(path, "upload_bps").is_none());
+        upload.tick(0, 2_000_000);
+        assert_eq!(upload.first.unwrap().1, 0);
+        upload.first = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(2),
+            0,
+        ));
+        upload.tick(2_000_000, 2_000_000);
+        upload.finished(path);
+        assert!((500_000.0..=1_000_000.).contains(&figure(path, "upload_bps").unwrap()));
+    }
     #[test]
     fn each_export_moves_the_figure_part_of_the_way_and_keeps_the_others() {
         let home = tempfile::tempdir().unwrap();

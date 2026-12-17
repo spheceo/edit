@@ -34,8 +34,10 @@ fn working_key(source: &str) -> Option<String> {
 }
 
 pub(crate) struct Prepared {
+    pub local_video: bool,
     pub cloud: CloudMedia,
     uploads: Vec<Upload>,
+    deferred: Option<serde_json::Map<String, serde_json::Value>>,
 }
 impl Prepared {
     pub fn queue(self, app: &App) {
@@ -46,6 +48,21 @@ impl Prepared {
             .ok()
             .or_else(|| app.effects.runtime());
         let _entered = runtime.as_ref().map(|handle| handle.enter());
+        if let Some(args) = self.deferred {
+            let _guard = app.cloud_media.registering.lock();
+            let part = format!("{}#working", self.cloud.source);
+            let key = crate::jobs::key_of("upload", "-", &part);
+            if !app.jobs.owned(&key) {
+                app.jobs
+                    .begin("upload", "-", args, &part, Some("making it quick to scrub"));
+                if let Some(job) = app.jobs.get(&key).filter(|_| runtime.is_some()) {
+                    if resume(&app, &job).is_err() {
+                        app.jobs
+                            .put_off(&key, "the working copy's source is unavailable");
+                    }
+                }
+            }
+        }
         for upload in self.uploads {
             if runtime.is_some() {
                 super::upload_later(&app, upload);
@@ -82,7 +99,13 @@ pub(super) fn room(app: &App, needed: u64) -> Result<(), String> {
         return Err("Edit is stopping the import".to_owned());
     }
     let floor = app.cloud_media.keep_free.load(Ordering::Relaxed);
-    if crate::cache_cleanup::free_bytes(&app.store.cache_dir()) < needed.saturating_add(floor) {
+    let wanted = needed
+        .saturating_add(floor)
+        .saturating_add(super::claimed_bytes(app));
+    if crate::cache_cleanup::free_bytes(&app.store.cache_dir()) < wanted {
+        if floor == crate::cache_cleanup::KEEP_FREE_BYTES {
+            crate::cache_cleanup::ask_for_room(app, wanted);
+        }
         return Err("not enough disk space to keep the source and its working copy".to_owned());
     }
     Ok(())
@@ -121,7 +144,7 @@ fn snapshot(app: &App, source: &Path, at: &Path, hex: &str) -> Result<(), String
     staging.persist_noclobber(at).map_err(|e| e.to_string())?;
     Ok(())
 }
-fn original(path: &Path, key: &str, source: &str, item: &Made) -> Result<Upload, String> {
+fn original_upload(path: &Path, key: &str, source: &str, item: &Made) -> Result<Upload, String> {
     Ok(Upload {
         file: path.to_string_lossy().into_owned(),
         source: source.to_owned(),
@@ -135,7 +158,7 @@ fn original(path: &Path, key: &str, source: &str, item: &Made) -> Result<Upload,
         name: Some(item.name.clone()),
     })
 }
-fn stand_in(path: &Path, original: &Path) -> bool {
+pub(super) fn stand_in(path: &Path, original: &Path) -> bool {
     let Ok(meta) = path.symlink_metadata() else {
         return false;
     };
@@ -150,6 +173,10 @@ fn publish(temp: &Path, dest: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn prepare(app: &App, item: &mut Made, origin: &str) -> Result<Prepared, String> {
+    video(app, item, origin, true)
+}
+
+fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepared, String> {
     let _making = app.cloud_media.making.lock();
     let cache = app.store.cache_dir();
     let input = PathBuf::from(&item.path);
@@ -158,7 +185,12 @@ pub(crate) fn prepare(app: &App, item: &mut Made, origin: &str) -> Result<Prepar
     let source = format!("sha256:{hex}");
     let original_key = super::original_key(&hex, &item.name);
     let master_key = masters::master_key(&original_key);
-    let working = working_key(&source).ok_or("bad working copy key")?;
+    let working = if local {
+        working_key(&source)
+    } else {
+        super::proxy_key(&source)
+    }
+    .ok_or("bad working copy key")?;
     let at = local_path(&cache, &working);
     let master = local_path(&cache, &master_key);
     let outside =
@@ -184,7 +216,7 @@ pub(crate) fn prepare(app: &App, item: &mut Made, origin: &str) -> Result<Prepar
             .join(format!("source.{}", super::extension_of(&item.name)))
     };
     snapshot(app, &input, &stable, &hex)?;
-    let ownable = masters::ownable(&stable, &item.probe);
+    let ownable = local && masters::ownable(&stable, &item.probe);
     let mut made =
         outside && file_size(&master).is_ok() && masters::reusable(&stable, &master, true);
     let mut has_working = file_size(&at).is_ok()
@@ -203,7 +235,8 @@ pub(crate) fn prepare(app: &App, item: &mut Made, origin: &str) -> Result<Prepar
         }
         Ok(())
     };
-    if (outside && !made) || (!has_working && (made || !ownable)) {
+    let need_master = outside && !made && (!local || !masters::already_master(&input));
+    if need_master || (!local && !has_working) {
         let video = folder.path().join("master.mp4");
         let proxy = folder.path().join("working.mp4");
         let goal = (outside && !made).then_some(video.as_path());
@@ -224,7 +257,7 @@ pub(crate) fn prepare(app: &App, item: &mut Made, origin: &str) -> Result<Prepar
                     "masters",
                     &format!("{}: keeping the original: {error}", item.name),
                 );
-                if !has_working && (made || !ownable) {
+                if !local && !has_working {
                     if goal.is_none() {
                         return Err(format!("the working copy could not be made: {error}"));
                     }
@@ -242,7 +275,12 @@ pub(crate) fn prepare(app: &App, item: &mut Made, origin: &str) -> Result<Prepar
         let key = masters::source_key(&original_key);
         let here = local_path(&cache, &key);
         keep(&here)?;
-        uploads.push(original(&here, &key, &format!("{source}#source"), item)?);
+        uploads.push(original_upload(
+            &here,
+            &key,
+            &format!("{source}#source"),
+            item,
+        )?);
         item.probe = edit_engine::media::probe(&master)?;
         (master_key, master)
     } else {
@@ -250,24 +288,47 @@ pub(crate) fn prepare(app: &App, item: &mut Made, origin: &str) -> Result<Prepar
         keep(&here)?;
         (original_key, here)
     };
-    let upload = original(&path, &key, &source, item)?;
+    let upload = original_upload(&path, &key, &source, item)?;
     remember_local_original(&cache, &key, &path);
     let size = upload.size;
     uploads.push(upload);
     // A restart must be able to finish either upload independently.
-    let proxy = if has_working {
-        let mut preview = original(&at, &key, &source, item)?;
+    let mut deferred = None;
+    let proxy = if !local {
+        // A legacy project publishes the shared proxy only after registering
+        // the original. Both stages share a resumable row for this source.
+        let main = uploads.last_mut().ok_or("missing original")?;
+        main.proxy = Some(working.clone());
+        main.local = Some(at.to_string_lossy().into_owned());
+        working
+    } else if has_working {
+        let mut preview = original_upload(&at, &key, &source, item)?;
         preview.upload_original = false;
         preview.name = None;
         preview.proxy = Some(working.clone());
         preview.local = Some(preview.file.clone());
         uploads.push(preview);
         working
+    } else if made || !ownable {
+        // A link plays immediately. A quit leaves both the original and the
+        // durable job intact. Never encode or download through the link.
+        let link = folder.path().join("stand-in.mp4");
+        fs::hard_link(&path, &link).map_err(|e| e.to_string())?;
+        publish(&link, &at)?;
+        deferred = serde_json::json!({
+            "cache":cache, "working": working, "proxy":working, "source":source,
+            "file":path, "originalKey":key,"probe":item.probe
+        })
+        .as_object()
+        .cloned();
+        working
     } else {
         key.clone()
     };
     item.path = super::playback_path(&proxy, app.port());
     Ok(Prepared {
+        local_video: local,
+        deferred,
         cloud: CloudMedia {
             source,
             original: key,
@@ -293,6 +354,11 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
     let source = text("source")?;
     let original_key = text("originalKey")?;
     let input = PathBuf::from(text("file")?);
+    if !crate::drives::answering(&input) {
+        return Err(Resume::from(
+            "the working copy drive is unavailable, try again".to_owned(),
+        ));
+    }
     if working_key(&source).as_ref() != Some(&working)
         || !super::valid_key(&original_key)
         || !input.is_file()
@@ -304,11 +370,22 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
     let key = job.key.clone();
     let app = Arc::clone(app);
     tokio::spawn(async move {
+        let cache = app.store.cache_dir();
+        let at = local_path(&cache, &working);
+        let _pinned = crate::file_pins::pin([&at, &input]);
+        let _slot = app.cloud_media.working_slot.lock().await;
         let worker = Arc::clone(&app);
-        let out = tokio::task::spawn_blocking(move || {
-            let _making = worker.cloud_media.making.lock();
-            let cache = worker.store.cache_dir();
-            let at = local_path(&cache, &working);
+        let job = key.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            room(&worker, 0)?;
+            let hash = super::sha256_file(&worker, &input)?;
+            if source
+                .strip_prefix("sha256:")
+                .is_some_and(|expected| expected != hash)
+                && !original_key.ends_with(".master.mp4")
+            {
+                return Err("the working copy's source changed".to_owned());
+            }
             if file_size(&at).is_err()
                 || stand_in(&at, &input)
                 || !masters::reusable(&input, &at, false)
@@ -316,12 +393,48 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
                 let folder =
                     tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
                 let proxy = folder.path().join("working.mp4");
+                // A verified copy on another computer avoids a second encode.
+                // Waiting for the relay must never delay the actual import.
+                let remote = worker.cloud.enabled()
+                    && tokio::runtime::Handle::current().block_on(async {
+                        let head = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            worker.cloud.head(&working),
+                        )
+                        .await;
+                        let Ok(Ok(Some(head))) = head else {
+                            return false;
+                        };
+                        head.size > 0
+                            && room(&worker, head.size).is_ok()
+                            && super::fetch_key(&worker, &working, &proxy).await.is_ok()
+                    })
+                    && masters::reusable(&input, &proxy, false);
+                let stretches = if remote {
+                    None
+                } else {
+                    Some(masters::checkpoints::make(
+                        &worker, &input, &working, &hash, &job, &proxy,
+                    )?)
+                };
                 room(&worker, 0)?;
-                masters::converted(&worker, &input, None, &proxy)?;
+                let _publish = worker.cloud_media.making.lock();
                 publish(&proxy, &at)?;
+                if let Some(dir) = stretches {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                // The window may have a decoder open on a stand-in link's
+                // old inode. Refresh both aliases when the copy lands.
+                worker.media.evicted(&at.to_string_lossy());
+                worker.media.evicted(&input.to_string_lossy());
+                worker.media.preview_landed(&working);
+                if remote {
+                    worker.media.uploaded(&working);
+                    return Ok(());
+                }
             }
             let path = at.to_string_lossy().into_owned();
-            Ok::<_, String>(Upload {
+            let upload = Upload {
                 file: path.clone(),
                 source,
                 size: file_size(&at)?,
@@ -332,15 +445,15 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
                 local: Some(path),
                 remove_after: None,
                 name: None,
-            })
+            };
+            // Journal the upload before crossing off the encode, including
+            // if this worker is itself resuming an interrupted Bun row.
+            super::upload_later(&worker, upload);
+            Ok(())
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
-        let result = match out {
-            Ok(upload) => super::run_upload(&app, &upload, &key).await,
-            Err(error) => Err(error),
-        };
         match result {
             Ok(()) => app.jobs.end(&key),
             Err(error) => {
@@ -349,4 +462,161 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
         }
     });
     Ok(())
+}
+
+/// Existing projects keep the original registered on the other machines.
+/// A registry row can point at a master, including one made from the same
+/// bytes under a different file name. Never upload raw bytes over that key.
+fn registered(
+    app: &App,
+    item: &mut Made,
+    hex: &str,
+    record: super::Record,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Prepared, String> {
+    let source = format!("sha256:{hex}");
+    let key = &record.original_key;
+    if !super::valid_key(key) || !key.starts_with(&format!("edit/originals/sha256/{hex}/")) {
+        return Err("the footage registry returned an unrelated original key".into());
+    }
+    let cache = app.store.cache_dir();
+    let original = local_path(&cache, key);
+    let input = Path::new(&item.path);
+    let ready = super::ready_original(Some(&record)).is_some();
+    if key.ends_with(".master.mp4") {
+        if !ready {
+            return Err("the registered master is still uploading, try the import again".into());
+        }
+        if !original.is_file() {
+            room(app, record.bytes())?;
+            runtime.block_on(super::fetch_key(app, key, &original))?;
+        }
+        if !masters::reusable(input, &original, true) {
+            return Err("the registered master doesn't match the imported video".into());
+        }
+        item.probe = edit_engine::media::probe(&original)?;
+    } else {
+        if !original.exists() {
+            room(app, file_size(input)?)?;
+        }
+        snapshot(app, input, &original, hex)?;
+    }
+    let size = file_size(&original)?;
+    if ready && record.bytes() != 0 && record.bytes() != size {
+        return Err("the registered original size changed".into());
+    }
+    let mut upload = original_upload(&original, key, &source, item)?;
+    upload.upload_original = !ready;
+    let proxy = if let Some(proxy) = super::ready_proxy(Some(&record)) {
+        if !super::previewable(&proxy) {
+            return Err("invalid cloud preview key".into());
+        }
+        proxy
+    } else {
+        let proxy = super::proxy_key(&source).ok_or("no proxy key")?;
+        let local = local_path(&cache, &proxy);
+        let _held = app.cloud_media.making.lock();
+        if file_size(&local).is_err()
+            || stand_in(&local, &original)
+            || !masters::reusable(&original, &local, false)
+        {
+            let dir =
+                tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
+            let pending = dir.path().join("preview.mp4");
+            masters::converted(app, &original, None, &pending)?;
+            publish(&pending, &local)?;
+        }
+        upload.local = Some(local.to_string_lossy().into_owned());
+        upload.proxy = Some(proxy.clone());
+        proxy
+    };
+    remember_local_original(&cache, key, &original);
+    item.path = super::playback_path(&proxy, app.port());
+    let uploads = if upload.upload_original || upload.proxy.is_some() {
+        vec![upload]
+    } else {
+        vec![]
+    };
+    Ok(Prepared {
+        local_video: false,
+        deferred: None,
+        cloud: CloudMedia {
+            source,
+            original: key.clone(),
+            proxy: Some(proxy),
+            size,
+        },
+        uploads,
+    })
+}
+
+/// A blocking import worker may wait once for a failed cloud connection per
+/// batch. Local-first videos never enter this path, even during an outage.
+pub(crate) fn shared(
+    app: &App,
+    item: &mut Made,
+    origin: &str,
+    waited: &mut bool,
+) -> Result<Prepared, String> {
+    use crate::outages::Destination;
+    let owner = app.cloud_media.owner.upgrade().ok_or("Edit is stopping")?;
+    let runtime = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| app.effects.runtime())
+        .ok_or("the cloud worker isn't running")?;
+    let attempt = |made: &mut Made| -> Result<Prepared, String> {
+        let path = PathBuf::from(&made.path);
+        if made.probe.kind != MediaKind::Video {
+            let uploaded =
+                runtime.block_on(super::upload_made(&owner, &path, &made.probe, &made.name))?;
+            made.path = uploaded.path;
+            return Ok(Prepared {
+                local_video: false,
+                deferred: None,
+                cloud: uploaded.cloud.ok_or("no media in the cloud")?,
+                uploads: vec![],
+            });
+        }
+        let hex = super::sha256_file(app, &path)?;
+        let source = format!("sha256:{hex}");
+        let result = if let Some(record) = runtime.block_on(super::get_record(app, &source))? {
+            registered(app, made, &hex, record, &runtime)?
+        } else {
+            video(app, made, origin, false)?
+        };
+        super::carry_analysis(&app.store.cache_dir(), &path.to_string_lossy(), &made.path);
+        Ok(result)
+    };
+    let down = || {
+        [Destination::Relay, Destination::R2]
+            .into_iter()
+            .any(|dest| app.relay.outages.down(dest))
+    };
+    let mut made = item.clone();
+    let result = match attempt(&mut made) {
+        Err(why)
+            if !*waited
+                && down()
+                && crate::failure::surely_words(&why) == Some(crate::failure::Kind::Passing) =>
+        {
+            *waited = true;
+            let start = std::time::Instant::now();
+            while down() {
+                if app
+                    .cloud_media
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    || start.elapsed() >= std::time::Duration::from_secs(240)
+                {
+                    return Err(why);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            made = item.clone();
+            attempt(&mut made)?
+        }
+        result => result?,
+    };
+    *item = made;
+    Ok(result)
 }

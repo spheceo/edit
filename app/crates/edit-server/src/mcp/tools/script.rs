@@ -505,14 +505,47 @@ async fn recover_project(call: ToolCall) -> Answer {
         .iter()
         .filter(|media| used.contains(&media.id) && media.has_audio)
         .collect();
+
+    let work: Vec<_> = footage
+        .iter()
+        .map(|media| {
+            let app = call.app.clone();
+            let project = project.clone();
+            async move {
+                let reader = app.clone();
+                let path = media.path.clone();
+                let known = tokio::task::spawn_blocking(move || {
+                    crate::hearing::transcript_of(&reader, &path)
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+                if known.is_some() || !prepare {
+                    return Ok(known);
+                }
+                crate::captions_core::transcript_of(&app, media, Some(&project))
+                    .await
+                    .map(Some)
+            }
+        })
+        .collect();
+    // Keep each failure with its input. A slow source or an error on one
+    // recording must not lose the transcripts already available on others.
+    let results = crate::limited::ordered(work, 4).await;
+    let mut heard = crate::checks::speech::Heard::new();
     let mut transcripts = Vec::new();
-    for media in &footage {
-        let mut found = crate::hearing::transcript_of(&call.app, &media.path);
-        if found.is_none() && prepare {
-            crate::hearing::transcribe(&call.app, &media.path, true, &[], false, true);
-            found = crate::hearing::transcript_of(&call.app, &media.path);
+    for (media, result) in footage.iter().zip(results) {
+        let mut row = json!({"media": media.id, "name": media.name, "state":"missing"});
+        match result {
+            Ok(Some(transcript)) => {
+                row = json!({"media":media.id, "name":media.name,"state":"ready","model":transcript.model});
+                heard.insert(media.id.clone(), std::sync::Arc::new(transcript));
+            }
+            Err(error) => {
+                failures.push(json!({"media":media.id,"step":"transcript","error":error}))
+            }
+            Ok(None) => {}
         }
-        transcripts.push(json!({"media": media.id, "name": media.name, "state": if found.is_some() { "ready" } else { "missing" }}));
+        transcripts.push(row);
     }
     if prepare && project.script.is_some() {
         if let Err(error) = crate::voiceover::generate(&call.app, &call.project, true).await {
@@ -545,6 +578,7 @@ async fn recover_project(call: ToolCall) -> Answer {
         "prepared": prepare,
         "narration": crate::voiceover::narration_recovery(&now.project),
         "transcripts": transcripts,
+        "subtitle_coverage": crate::checks::speech::subtitle_coverage(&now.project,&heard),
         "unresolved_blocks": unresolved,
         "failures": failures,
         "next": "Continue only unfinished stages from the current timeline. Read the relevant channel guidance with read_skill. Watch footage for speaker verification (cached); caption turns are not verified people. Use add_subtitles missing_only:true on confirmed unfinished spans. Preserve deliberate deletions, labels, completed graphics, music, trims and finished-video reuse. Stage completion needs context and judgement; subtitle counts alone do not prove the edit is finished.",
@@ -702,6 +736,7 @@ async fn reset_edit(call: ToolCall) -> Answer {
                 .into(),
         );
     }
+    let answered = call.app.platform.resets.ask(&call.project);
     let events = &call.app.store.events;
     events.emit_value(&json!({"type": "reset", "id": call.project, "state": "asking"}));
     let name = if project.name.is_empty() {
@@ -719,14 +754,12 @@ async fn reset_edit(call: ToolCall) -> Answer {
             "path": format!("/p/{}", call.project),
         },
     }));
-    let answered = call.app.platform.resets.ask(&call.project);
     let wait = *RESET_WAIT.lock();
     let accepted = matches!(tokio::time::timeout(wait, answered).await, Ok(Ok(true)));
-    if !accepted {
-        // Nobody answered in time: the question is taken back.
-        call.app.platform.resets.answer(&call.project, false);
+    // A timed-out receiver is gone. Never decline a newer question that replaced it.
+    if call.app.platform.resets.pending(&call.project).is_none() {
+        events.emit_value(&json!({"type": "reset", "id": call.project, "state": if accepted { "accepted" } else { "declined" }}));
     }
-    events.emit_value(&json!({"type": "reset", "id": call.project, "state": if accepted { "accepted" } else { "declined" }}));
     if !accepted {
         return Ok(text("The user didn't accept the reset (rejected, or no answer in 10 minutes): the edit is as it was. Stop here."));
     }

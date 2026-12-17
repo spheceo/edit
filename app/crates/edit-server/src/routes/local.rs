@@ -75,6 +75,14 @@ async fn marked(
     change: fn(&mut Project),
     test_only: bool,
 ) -> ApiResult<Response> {
+    crate::cloud_projects::fetch_here(&app, &id)
+        .await
+        .map_err(|refused| {
+            ApiError::new(
+                StatusCode::from_u16(refused.status).unwrap_or(StatusCode::CONFLICT),
+                refused.message,
+            )
+        })?;
     blocking(move || {
         let live = app
             .store

@@ -44,23 +44,74 @@ pub fn ffprobe_command() -> std::process::Command {
     tool_command(ffprobe())
 }
 
-/// A tool's command with `SSL_CERT_FILE` set to the system's certificates
-/// where the environment has none: the shipped static FFmpeg's OpenSSL
-/// doesn't know where macOS keeps them, so an HTTPS read without them fails
-/// verification. The server sets it for its own children (tools.ts
-/// `shareCertificates`), but Bun's `process.env` never reaches this
-/// process's own environment, so the engine's children went without: the
-/// censor check of a pieced proxy's original on R2 failed in under half a
-/// second with "Error opening input files: Input/output error" (Sphe's M4,
-/// Nov 17, nightly-78, three at the agent's first look).
 fn tool_command(path: &OsString) -> std::process::Command {
     let mut command = std::process::Command::new(path);
+    configure_tool(&mut command);
+    command
+}
+
+/// Shared by FFmpeg and the server's child commands. Configure the new
+/// process only, leaving inherited system and user overrides in charge.
+pub fn configure_tool(command: &mut std::process::Command) {
     if std::env::var_os("SSL_CERT_FILE").is_none_or(|value| value.is_empty()) {
         if let Some(file) = certificates() {
             command.env("SSL_CERT_FILE", file);
         }
     }
-    command
+    if std::env::var_os("FONTCONFIG_FILE").is_some_and(|value| !value.is_empty()) {
+        return;
+    }
+    // The static FFmpeg on a Mac without Homebrew still uses fontconfig
+    // for drawtext, even when a font file was named explicitly.
+    static SYSTEM: OnceLock<bool> = OnceLock::new();
+    if *SYSTEM.get_or_init(|| {
+        [
+            "/etc/fonts/fonts.conf",
+            "/opt/homebrew/etc/fonts/fonts.conf",
+            "/usr/local/etc/fonts/fonts.conf",
+        ]
+        .iter()
+        .any(|file| Path::new(file).is_file())
+    }) {
+        return;
+    }
+    if let (Some(cache), Some(home)) = (cache_dir(), std::env::var_os("HOME")) {
+        if let Ok(file) = font_config(cache, Path::new(&home)) {
+            command.env("FONTCONFIG_FILE", file);
+        }
+    }
+}
+
+fn font_config(cache: &Path, home: &Path) -> std::io::Result<PathBuf> {
+    fn xml(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+    // Keep the fallback beside Edit's other cache files, never under a
+    // predictable name in a shared system temporary folder.
+    std::fs::create_dir_all(cache)?;
+    let cache = cache.canonicalize()?;
+    let file = cache.join("edit-fonts.conf");
+    let text = format!(
+        r#"<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>/System/Library/Fonts</dir>
+  <dir>/Library/Fonts</dir>
+  <dir>{}</dir>
+  <dir>/usr/share/fonts</dir>
+  <cachedir>{}</cachedir>
+</fontconfig>
+"#,
+        xml(&home.join("Library/Fonts")),
+        xml(&cache.join("edit-fontconfig-cache"))
+    );
+    if file.is_symlink() || std::fs::read_to_string(&file).ok().as_deref() != Some(&text) {
+        write_atomic(&file, text.as_bytes())?;
+    }
+    Ok(file)
 }
 
 /// The system's certificates: macOS's, then Debian's and Ubuntu's, then Fedora's.
@@ -864,6 +915,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_clean_macs_font_config_escapes_paths_and_repairs_an_incomplete_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "edit-font-test-{}-{}",
+            std::process::id(),
+            next_file_id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let home = Path::new("/Users/Music & <SFX>");
+        let file = font_config(&dir, home).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("/Users/Music &amp; &lt;SFX&gt;/Library/Fonts"));
+        assert!(text.contains("/System/Library/Fonts"));
+        std::fs::write(&file, "partial").unwrap();
+        assert_eq!(font_config(&dir, home).unwrap(), file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn every_tool_command_carries_the_systems_certificates() {

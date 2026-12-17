@@ -215,9 +215,11 @@ fn prepare(app: &App, id: &str, prepare: bool) -> ApiResult<Option<String>> {
         .get("clips")
         .and_then(Value::as_array)
         .is_some_and(|clips| {
-            clips
-                .iter()
-                .any(|clip| clip.get("kind").and_then(Value::as_str) != Some("cut-in"))
+            clips.iter().any(|clip| {
+                clip.get("kind").and_then(Value::as_str) != Some("cut-in")
+                    && clip["endMs"].as_f64().unwrap_or_default()
+                        > clip["startMs"].as_f64().unwrap_or_default()
+            })
         })
     {
         return Err(bad("This script has no cut yet."));
@@ -265,12 +267,167 @@ pub(crate) async fn resolve(
     if let Some(key) = check().await?? {
         return Ok(key);
     }
-    script::cloud::fetch_file(app, &script::data_of(app), &id, "proxy.mp4")
-        .await
-        .map_err(bad)?;
+    restore(app, &id).await.map_err(bad)?;
     check()
         .await??
         .ok_or_else(|| not_found("That script's preview is missing."))
+}
+
+#[derive(Default)]
+pub(super) struct Fetch {
+    rev: u64,
+    progress: f64,
+    error: Option<String>,
+    ask: Option<(Option<f64>, super::Viewer)>,
+}
+impl Fetch {
+    pub(super) fn status(&self) -> super::Status {
+        super::Status {
+            state: if self.error.is_some() {
+                "failed"
+            } else {
+                "waiting"
+            },
+            rev: Some(self.rev),
+            project_rev: Some(self.rev),
+            progress: if self.error.is_some() {
+                0.
+            } else {
+                self.progress
+            },
+            error: self.error.clone(),
+            stream: false,
+            url: None,
+            hls: None,
+            hls_start_frame: None,
+            note: self.error.is_none().then_some("preparing"),
+        }
+    }
+}
+
+pub(crate) fn progress(app: &App, id: &str, done: u64, total: u64) {
+    let key = key(id);
+    {
+        let mut state = app.playback.state.lock();
+        let Some(fetch) = state.fetching.get_mut(&key) else {
+            return;
+        };
+        if total > 0 {
+            fetch.progress = 0.1 * done.min(total) as f64 / total as f64;
+        }
+    }
+    super::publish_soon(app, &key);
+}
+
+async fn restore(app: &Arc<App>, id: &str) -> Result<(), String> {
+    let data = script::data_of(app);
+    let dir = store::script_dir(&data, id).map_err(|e| e.message)?;
+    let _writer = app
+        .ideas
+        .downloads
+        .gate(&store::proxy_path(&dir))
+        .lock_owned()
+        .await;
+    app.script
+        .check_for(app, &data, id)
+        .map_err(|e| e.message)?;
+    match script::cloud::fetch_checked(app, &data, id, "proxy.mp4").await {
+        Ok(_) => Ok(()),
+        Err(problem) if problem.gone => script::storage::remake_preview(app, &data, id).await,
+        Err(problem) => Err(problem.message),
+    }
+}
+
+/// GET observes a failed fetch until a new POST. Concurrent viewers share a
+/// download, and the latest requested frame is used after rechecking access.
+pub(crate) async fn waiting(
+    app: &Arc<App>,
+    id: &str,
+    viewer: super::Viewer,
+    ask: Option<Option<f64>>,
+) -> ApiResult<Option<super::Status>> {
+    let key = key(id);
+    let rev = crate::routes::blocking({
+        let id = id.to_owned();
+        let app = app.clone();
+        move || -> ApiResult<_> {
+            if prepare(&app, &id, true)?.is_some() {
+                return Ok(None);
+            }
+            let script = app.script.read_for(&app, &script::data_of(&app), &id)?;
+            Ok(Some(
+                script
+                    .get("revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            ))
+        }
+    })
+    .await??;
+    let Some(rev) = rev else {
+        app.playback
+            .state
+            .lock()
+            .fetching
+            .retain(|k, f| k != &key || f.error.is_none());
+        return Ok(None);
+    };
+    watching(app, &key, viewer);
+    let status = {
+        let mut state = app.playback.state.lock();
+        if let Some(fetch) = state.fetching.get_mut(&key) {
+            let retry = fetch.error.is_some() && (ask.is_some() || fetch.rev != rev);
+            if !retry {
+                fetch.rev = rev;
+                if let Some(frame) = ask {
+                    fetch.ask = Some((frame, viewer));
+                }
+                return Ok(Some(fetch.status()));
+            }
+        }
+        let fetch = Fetch {
+            rev,
+            ask: ask.map(|frame| (frame, viewer)),
+            ..Default::default()
+        };
+        let status = fetch.status();
+        state.fetching.insert(key.clone(), fetch);
+        status
+    };
+    let app = app.clone();
+    let id = id.to_owned();
+    tokio::spawn(async move {
+        let result = async {
+            restore(&app, &id).await?;
+            let app = app.clone();
+            tokio::task::spawn_blocking(move || prepare(&app, &id, true))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.message)?
+                .ok_or_else(|| "the preview is still missing".to_owned())
+        }
+        .await;
+        let ask = {
+            let mut state = app.playback.state.lock();
+            match result {
+                Ok(_) => state.fetching.remove(&key).and_then(|f| f.ask),
+                Err(why) => {
+                    if let Some(fetch) = state.fetching.get_mut(&key) {
+                        fetch.error = Some(why);
+                    }
+                    None
+                }
+            }
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some((frame, viewer)) = ask {
+                super::request(&app, &key, frame, Some(viewer));
+            }
+            super::publish(&app, &key);
+        })
+        .await;
+    });
+    Ok(Some(status))
 }
 
 pub(crate) fn watching(app: &App, key: &str, viewer: super::Viewer) {

@@ -1192,12 +1192,19 @@ async fn download(
     if let Some(parent) = path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
-    let mut out = tokio::fs::File::create(&partial)
-        .await
-        .map_err(|error| Problem::new(format!("{name}: {error}")))?;
+    // Different callers (opening, playback, and sync) can fetch one file
+    // together. Never share a writer or expose a short body as a finished file.
+    let _hold = crate::file_pins::pin([path]);
+    let folder = path
+        .parent()
+        .ok_or_else(|| Problem::new("missing script folder"))?;
+    let partial = tempfile::Builder::new()
+        .prefix(".download-")
+        .suffix(".partial")
+        .tempfile_in(folder)
+        .map_err(|e| Problem::new(e.to_string()))?;
+    let (file, partial) = partial.into_parts();
+    let mut out = tokio::fs::File::from_std(file);
     let mut stream = answer.bytes_stream();
     let mut done = 0_u64;
     let stopped = loop {
@@ -1206,10 +1213,17 @@ async fn download(
             Ok(None) => break None,
             Ok(Some(Err(error))) => break Some(error.to_string()),
             Ok(Some(Ok(chunk))) => {
+                if size > 0 && done.saturating_add(chunk.len() as u64) > size {
+                    break Some("more bytes than the saved file".into());
+                }
                 if let Err(error) = out.write_all(&chunk).await {
                     break Some(error.to_string());
                 }
                 done += chunk.len() as u64;
+                if name == "proxy.mp4" {
+                    crate::playback::cut::progress(app, script, done, size);
+                }
+
                 set(
                     &mut app.script.sync.status.lock(),
                     "transfer",
@@ -1218,17 +1232,21 @@ async fn download(
             }
         }
     };
-    let _ = out.flush().await;
+    out.flush().await.map_err(|e| Problem::new(e.to_string()))?;
     drop(out);
     if let Some(why) = stopped {
-        let _ = tokio::fs::remove_file(&partial).await;
         return Err(Problem::offline(format!(
             "{name} stopped coming down ({why})."
         )));
     }
-    tokio::fs::rename(&partial, path)
-        .await
-        .map_err(|error| Problem::new(format!("{name}: {error}")))
+    if (size > 0 && done != size) || (name == "proxy.mp4" && done == 0) {
+        return Err(Problem::offline(format!(
+            "{name} stopped at {done} of {size} bytes."
+        )));
+    }
+    partial
+        .persist(path)
+        .map_err(|e| Problem::new(format!("{name}: {e}")))
 }
 
 /// A script's file (by its path in the folder) on this Mac, brought down from the cloud first when it was cleared
@@ -1239,8 +1257,20 @@ pub async fn fetch_file(
     id: &str,
     name: &str,
 ) -> Result<PathBuf, String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let path = inside(&dir, name).ok_or_else(|| format!("{name} isn't a script's file."))?;
+    fetch_checked(app, data, id, name)
+        .await
+        .map_err(|problem| problem.message)
+}
+
+pub(crate) async fn fetch_checked(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    name: &str,
+) -> Result<PathBuf, Problem> {
+    let dir = store::script_dir(data, id).map_err(|error| Problem::new(error.message))?;
+    let path =
+        inside(&dir, name).ok_or_else(|| Problem::new(format!("{name} isn't a script's file.")))?;
     if path.is_file() {
         return Ok(path);
     }
@@ -1248,10 +1278,12 @@ pub async fn fetch_file(
     let kept = sync
         .file_key(data, id, name)
         .filter(|kept| !kept.key.is_empty())
-        .ok_or_else(|| format!("This script's {name} isn't on this computer or in the cloud."))?;
-    download(app, id, name, &kept.key, kept.size, &path)
-        .await
-        .map_err(|problem| problem.message)?;
+        .ok_or_else(|| {
+            Problem::gone(format!(
+                "This script's {name} isn't on this computer or in the cloud."
+            ))
+        })?;
+    download(app, id, name, &kept.key, kept.size, &path).await?;
     // Its time as kept here now, so the next push sees it unchanged.
     let now = mtime(&path);
     sync.change_ledger(data, |ledger| {

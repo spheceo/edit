@@ -371,20 +371,17 @@ fn wsl() -> bool {
 
 /// The switches that make Chrome draw on the graphics card: Metal on a Mac, Vulkan on Linux, OpenGL under WSL.
 fn gpu_switches(browsers: &Browsers) -> Vec<String> {
-    if cfg!(target_os = "macos") {
-        return vec!["--use-angle=metal".into()];
-    }
-    if !cfg!(target_os = "linux") {
-        return Vec::new();
-    }
-    if wsl() {
-        return vec!["--use-angle=gl-egl".into()];
-    }
-    if browsers.vulkan.lock().unwrap_or(true) {
-        vec!["--use-angle=vulkan".into()]
-    } else {
-        Vec::new()
-    }
+    angle(std::env::consts::OS, wsl(), *browsers.vulkan.lock())
+}
+
+fn angle(os: &str, wsl: bool, vulkan: Option<bool>) -> Vec<String> {
+    let backend = match os {
+        "macos" => "metal",
+        "linux" if wsl => "gl-egl",
+        "linux" if vulkan.unwrap_or(true) => "vulkan",
+        _ => return Vec::new(),
+    };
+    vec![format!("--use-angle={backend}")]
 }
 
 /// Linux outside WSL: whether headless Chrome draws WebGL on Vulkan here, asked once before a Chrome on the card
@@ -427,7 +424,10 @@ fn webgl_draws(binary: &Path, switches: &[&str]) -> Option<bool> {
         .ok()
         .map(|done| done.stdout_text());
     let _ = std::fs::remove_dir_all(&profile);
-    let said = said?;
+    gl_answer(&said?)
+}
+
+fn gl_answer(said: &str) -> Option<bool> {
     if said.contains("<title>GL:yes</title>") {
         Some(true)
     } else if said.contains("<title>GL:no</title>") {
@@ -904,4 +904,32 @@ fn shell_md5_handles_repeated_and_combined_storage_headers() {
     assert_eq!(shell_md5(&headers), Some("kgDu/RNAJ2Obo3csETrrBQ=="));
     headers.insert("x-goog-hash", "crc32c=abcd, md5=abc=".parse().unwrap());
     assert_eq!(shell_md5(&headers), Some("abc="));
+}
+
+#[test]
+fn webgl_probe_uses_the_title_and_selects_the_machines_backend() {
+    let page = "<title>GL:yes</title><script>document.title=draws?'GL:yes':'GL:no'</script>";
+    assert_eq!(gl_answer(page), Some(true));
+    assert_eq!(gl_answer("<title>GL:no</title>"), Some(false));
+    assert_eq!(gl_answer("<script>'GL:no'</script>"), None);
+    assert_eq!(angle("linux", false, None), ["--use-angle=vulkan"]);
+    assert!(angle("linux", false, Some(false)).is_empty());
+    assert_eq!(angle("linux", true, Some(false)), ["--use-angle=gl-egl"]);
+    assert_eq!(angle("macos", false, None), ["--use-angle=metal"]);
+}
+
+#[test]
+fn newest_installed_shell_must_have_a_real_binary() {
+    let root = tempfile::tempdir().unwrap();
+    for version in ["9.1", "10.1", "16.0", "checked"] {
+        let binary = shell_binary(&root.path().join(version));
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        if version != "16.0" {
+            std::fs::write(binary, b"shell").unwrap();
+        }
+    }
+    let expected = shell_binary(&root.path().join("10.1"));
+    assert!(is_shell(&expected));
+    assert!(!is_shell(Path::new("/usr/bin/chrome")));
+    assert_eq!(installed_shell(root.path()), Some(expected));
 }

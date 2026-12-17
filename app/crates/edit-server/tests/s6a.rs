@@ -1044,3 +1044,64 @@ async fn effect_tools_and_cut_in_cover_answer_through_mcp() {
         "unknown tool no_such_tool"
     );
 }
+
+#[tokio::test]
+async fn background_media_refresh_and_restart_preserve_plan_revisions() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Changed in the background").await;
+    client.app.store.update(&id,"test",|p|{
+        p.media=serde_json::from_value(json!([{"id":"m1","name":"a.mp4","path":"/tmp/a.mp4","kind":"video","duration":10.0,"width":640,"height":360,"fps":30,"has_audio":false}])).unwrap();
+        Ok(())
+    }).unwrap();
+    let shown: Value =
+        serde_json::from_str(&ok(&client, &id, "get_edit_context", json!({})).await).unwrap();
+    let base = shown["rev"].as_u64().unwrap();
+    client
+        .app
+        .store
+        .update(&id, "cloud", |p| {
+            p.media.first_mut().unwrap().path = "/tmp/b.mp4".into();
+            Ok(())
+        })
+        .unwrap();
+    let add = |start| json!([{"op":"add","clip":{"type":"solid","track":"v1","start":start,"duration":30}}]);
+    let answer: Value = serde_json::from_str(
+        &ok(
+            &client,
+            &id,
+            "apply_edit_plan",
+            json!({"base_rev":base,"operations":add(0)}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(answer["rev"], base + 2);
+    let saved = client.app.store.get(&id).unwrap();
+    assert_eq!(saved.project.media("m1").unwrap().path, "/tmp/b.mp4");
+    assert_eq!(saved.project.clips.len(), 1);
+    drop(client);
+    let client = Client::open(&home);
+    let answer: Value = serde_json::from_str(
+        &ok(
+            &client,
+            &id,
+            "apply_edit_plan",
+            json!({"base_rev":saved.rev,"operations":add(30)}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(answer["rev"], saved.rev + 1);
+    assert_eq!(client.app.store.get(&id).unwrap().project.clips.len(), 2);
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let cancelled = edit_server::effects::ready::renders(
+        &client.app,
+        &id,
+        None,
+        std::time::Duration::from_secs(1),
+        Some(&stop),
+    )
+    .await;
+    assert!(cancelled.unwrap_err().contains("cancelled"));
+}

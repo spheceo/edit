@@ -1275,7 +1275,7 @@ async fn a_re_export_reuses_the_chunks_that_did_not_change() {
     let before = chunk_keys(&cache, &id);
     assert_eq!(before.len(), 3, "{before:?}");
     // Nothing kept from before: every frame rendered here, and the pace noted.
-    // `emit("done")` fires just before `remember()` writes `exports.json` (which fsyncs on macOS).
+    // The export record must already be visible to a client that observed completion.
     let fresh = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1333,7 +1333,7 @@ async fn a_re_export_reuses_the_chunks_that_did_not_change() {
     assert_eq!(after[1..], before[1..], "the rest are the same chunks");
     // Two thirds of it were copied out of the first export, not rendered again.
     assert!((made - 2.0 / 3.0).abs() < 0.02, "{made}");
-    // `emit("done")` fires just before `remember()` writes `exports.json` (which fsyncs on macOS).
+    // The export record must already be visible to a client that observed completion.
     let reused = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1563,5 +1563,59 @@ async fn writer_cut_uses_cumulative_frames_and_serves_a_private_phone_playlist()
     assert_eq!(
         live.get(&format!("{base}/playback/{chunk}")).await.status,
         404
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_cut_preview_waits_refuses_wrong_duration_and_retries_on_request() {
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home).await;
+    let id = "01234567-1234-1234-1234-123456789abc";
+    let data = edit_server::script::data_of(&live.server.app);
+    let dir = edit_server::script::store::script_dir(&data, id).unwrap();
+    let source = dir.join("recording.mp4");
+    test_picture(&source, 1);
+    let url = format!("/api/writer/scripts/{id}/playback");
+    let script = json!({"id":id,"revision":9,"durationMs":2000,"originalPath":source,
+        "clips":[{"id":"a","kind":"footage","startMs":0,"endMs":950}]});
+    std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    let first = live.get(&url).await.json();
+    assert_eq!(first["state"], "waiting", "{first}");
+    assert_eq!(first["note"], "preparing");
+    assert_eq!(first["project_rev"], 9);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while live.get(&url).await.json()["state"] != "failed" {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!dir.join("proxy.mp4").exists());
+    test_picture(&source, 2);
+    assert_eq!(live.get(&url).await.json()["state"], "failed");
+    let asked = live
+        .ok(reqwest::Method::POST, &url, Some(json!({"frame":5})))
+        .await;
+    assert_eq!(asked["state"], "waiting", "{asked}");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let status = live.get(&url).await.json();
+            assert_ne!(status["state"], "failed", "{status}");
+            if dir.join("proxy.mp4").exists() && status["note"] != "preparing" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        live.get(&format!("/api/writer/scripts/{id}/cut"))
+            .await
+            .json()["frames"],
+        29
     );
 }

@@ -119,14 +119,15 @@ async fn status(
     Path(id): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
-    let id = playback::cut::resolve(
-        &app,
-        id,
-        request.uri().path().starts_with("/api/writer/scripts/"),
-        true,
-    )
-    .await?;
-    playback::cut::watching(&app, &id, viewer_of(&request));
+    let writer = request.uri().path().starts_with("/api/writer/scripts/");
+    let viewer = viewer_of(&request);
+    if writer {
+        if let Some(status) = playback::cut::waiting(&app, &id, viewer, None).await? {
+            return Ok(Json(status).into_response());
+        }
+    }
+    let id = playback::cut::resolve(&app, id, writer, false).await?;
+    playback::cut::watching(&app, &id, viewer);
     let status = blocking(move || playback::status(&app, &id)).await?;
     Ok(Json(status).into_response())
 }
@@ -136,14 +137,7 @@ async fn ask(
     Path(id): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
-    let id = playback::cut::resolve(
-        &app,
-        id,
-        request.uri().path().starts_with("/api/writer/scripts/"),
-        true,
-    )
-    .await?;
-    playback::cut::watching(&app, &id, viewer_of(&request));
+    let writer = request.uri().path().starts_with("/api/writer/scripts/");
     let viewer = viewer_of(&request);
     let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
         .await
@@ -151,6 +145,13 @@ async fn ask(
     let frame = serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|body| body.get("frame").and_then(Value::as_f64));
+    if writer {
+        if let Some(status) = playback::cut::waiting(&app, &id, viewer, Some(frame)).await? {
+            return Ok(Json(status).into_response());
+        }
+    }
+    let id = playback::cut::resolve(&app, id, writer, false).await?;
+    playback::cut::watching(&app, &id, viewer);
     let status = blocking(move || playback::request(&app, &id, frame, Some(viewer)))
         .await?
         .ok_or_else(|| not_found("no such project"))?;
@@ -400,6 +401,14 @@ async fn warm(
     let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
     if let Some(frame) = body.get("frame").and_then(Value::as_f64) {
         crate::routes::media::readiness::warm(&app, id.clone(), frame);
+        let (worker, project) = (Arc::clone(&app), id.clone());
+        tokio::spawn(async move {
+            if let Err(why) =
+                crate::cloud_media::prefetch(&worker, &project, Some(frame), None).await
+            {
+                crate::diag::warn("cloud", &why);
+            }
+        });
     }
     if let Some(playing) = body.get("playing").and_then(Value::as_bool) {
         let holding = body

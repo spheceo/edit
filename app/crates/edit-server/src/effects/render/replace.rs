@@ -10,6 +10,9 @@ pub(super) struct Swap {
 
 impl Swap {
     pub fn begin(staged: &Path, current: &Path) -> Result<Self, String> {
+        if crate::file_pins::pinned(current) {
+            return Err("an export is using the current render; retry after it finishes".into());
+        }
         let previous = if current.is_file() {
             let keep = staged.with_extension("previous");
             // A crash may have left a previous link. Never remove the
@@ -81,6 +84,10 @@ mod tests {
         std::fs::write(&current, b"before").unwrap();
         std::fs::hard_link(&current, &cached).unwrap();
         std::fs::write(&staged, b"after").unwrap();
+        let export = crate::file_pins::pin([&current]);
+        assert!(Swap::begin(&staged, &current).is_err());
+        assert_eq!(std::fs::read(&current).unwrap(), b"before");
+        drop(export);
         drop(Swap::begin(&staged, &current).unwrap());
         assert_eq!(std::fs::read(&current).unwrap(), b"before");
         assert_eq!(std::fs::read(&staged).unwrap(), b"after");

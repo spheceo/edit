@@ -239,7 +239,7 @@ pub async fn fetch(
                 (false, share) => format!("downloading {name}: {size}, {share}%"),
             };
             if let Some(coming) = coming {
-                coming.say(said);
+                coming.downloading(said, share);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }

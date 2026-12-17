@@ -17,6 +17,14 @@ fn chunk_frames(frame: Frame) -> u64 {
     gop * (fit / gop).max(1)
 }
 
+/// Enough for two concurrent PNG chunks and the encoded video plus its
+/// share of the join. Large transparent scenes don't reserve hours at peak bitrate.
+fn render_bytes(frame: Frame, frames: u64) -> u64 {
+    let inflight = frames.min(chunk_frames(frame).saturating_mul(2));
+    let pixels = f64::from(frame.width) * f64::from(frame.height) * inflight as f64;
+    (pixels * (1.5 + 2.0 * 0.14 * 2.0 * 1.5 / 8.0)).ceil() as u64
+}
+
 /// Only Chrome pages which can stay off the graphics card qualify for
 /// a simultaneous software turn. Fail closed on unreadable sources.
 pub(super) fn software(dir: &Path) -> bool {
@@ -83,6 +91,12 @@ impl Pieces {
         if self.count() == 1 {
             return std::fs::rename(self.path(0), output).map_err(|e| e.to_string());
         }
+        let bytes = (0..self.count())
+            .try_fold(0_u64, |size, index| {
+                std::fs::metadata(self.path(index)).map(|meta| size.saturating_add(meta.len()))
+            })
+            .map_err(|e| e.to_string())?;
+        crate::export_bar::work_room(&self.dir, "Joining the effect", bytes, "render it again")?;
         let mut list = String::new();
         let mut setup = None;
         for i in 0..self.count() {
@@ -232,11 +246,18 @@ impl Capture<'_> {
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
+                    crate::export_bar::work_room(
+                        &pieces.dir,
+                        &format!("Drawing the {} effect", self.render.name),
+                        render_bytes(self.frame, self.count - range.start),
+                        "render it again",
+                    )?;
                     let partial = pieces.dir.join("piece.partial.mp4");
                     // AVAssetWriter will not replace a partial file left by
                     // a stopped helper. Only the atomic chunk path is final.
                     let _ = std::fs::remove_file(&partial);
                     let indexes: Vec<_> = range.clone().collect();
+                    let began = std::time::Instant::now();
                     let restack = self.piece(&indexes, &partial, stacked, hardware)?;
                     if self.render.cancelled() {
                         return Err("cancelled".into());
@@ -256,13 +277,27 @@ impl Capture<'_> {
                         return Err("ffmpeg: a render chunk is incomplete".into());
                     }
                     std::fs::rename(partial, pieces.path(index)).map_err(|e| e.to_string())?;
-                    if index + 1 < pieces.count() && self.turn.should_yield(self.app) {
-                        return Ok(Outcome::Yield);
+                    {
+                        let mut drawing = self.render.limit.lock();
+                        drawing.made += range.end - range.start;
+                        drawing.spent += began.elapsed();
+                    }
+                    if index + 1 < pieces.count() {
+                        self.render.drawn.store(range.end, Ordering::Release);
+                        let resume = self.render.limit.lock().checkpoint(
+                            began.elapsed(),
+                            range.end,
+                            self.count,
+                        )?;
+                        if resume || self.turn.should_yield(self.app) {
+                            return Ok(Outcome::Yield);
+                        }
                     }
                 }
                 self.render.drawn.store(range.end, Ordering::Release);
                 index += 1;
             }
+            let joining = std::time::Instant::now();
             if let Err(error) = pieces.join(self.out) {
                 if error == "render chunks used different encoder setups" {
                     let _ = std::fs::remove_dir_all(&pieces.dir);
@@ -270,6 +305,7 @@ impl Capture<'_> {
                 }
                 return Err(error);
             }
+            self.render.limit.lock().spent += joining.elapsed();
             return Ok(Outcome::Ready);
         }
     }
@@ -360,6 +396,10 @@ mod tests {
             fps: 30.,
         };
         assert_eq!(chunk_frames(frame), 60);
+        assert_eq!(render_bytes(frame, 120), render_bytes(frame, 30 * 60 * 60));
+        assert!((350_000_000..450_000_000).contains(&render_bytes(frame, 360)));
+        assert_eq!(chunk_frames(Frame { fps: 25., ..frame }), 52);
+        assert_eq!(render_bytes(frame, 1), 3_328_128);
         assert_eq!(
             chunk_frames(Frame {
                 width: 3840,

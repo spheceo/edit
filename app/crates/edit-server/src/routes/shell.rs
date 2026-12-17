@@ -6,7 +6,7 @@
 //!   GET  /api/setup                  {checks: [{fix, id, ok, title, why}]}: FFmpeg, Claude Code, Chrome
 //!   GET  /api/access                 {waiting: [{root, name, since}]}: places the system is asking about
 //!   GET  /api/window/next            the window's long poll (25 s): {focus, notices, badge?, icon?, open?, quit?, relaunch?, build}
-//!   POST /api/notifications/reopen   {reopening: false}: nothing here reopens a notification's page
+//!   POST /api/notifications/reopen   {reopening}: Turn on in Edit's Linux Chrome profile
 //!   POST /api/presence               {ok: true}: the window was used now
 //!   GET  /api/memory                 {low: false} or {low: true, critical, app}
 //!   GET  /api/memory/record          the memory record: now, peak, snapshot, isolation, estimates
@@ -131,8 +131,61 @@ async fn window_next(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> 
     Json(value).into_response()
 }
 
-async fn reopen() -> Response {
-    Json(json!({ "reopening": false })).into_response()
+/// The CLI owns Chrome. Its per-child socket accepts one local path and
+/// acknowledges a matching live child before the window closes.
+async fn request_reopen(profile: &std::path::Path, port: u16, path: &str) -> Option<bool> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if path.len() > 4096
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let lock = tokio::fs::read_link(profile.join("SingletonLock"))
+        .await
+        .ok()?;
+    let pid = lock.to_str()?.rsplit_once('-')?.1.parse::<u32>().ok()?;
+    let mut stream =
+        tokio::net::UnixStream::connect(profile.join(format!(".notifications-{port}-{pid}")))
+            .await
+            .ok()?;
+    // SAFETY: geteuid has no preconditions.
+    if stream.peer_cred().ok()?.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    stream.write_all(path.as_bytes()).await.ok()?;
+    stream.shutdown().await.ok()?;
+    Some(stream.read_u8().await.ok()? == b'1')
+}
+
+async fn reopen(State(app): State<Arc<App>>, request: axum::extract::Request) -> Response {
+    let mut reopening = false;
+    if request
+        .extensions()
+        .get::<crate::http::host::LocalWindow>()
+        .is_some()
+    {
+        let body = axum::body::to_bytes(request.into_body(), 8192)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let path = body
+            .as_ref()
+            .and_then(|v| v.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("/");
+        reopening = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                request_reopen(&app.store.home().join("window"), app.port(), path)
+            )
+            .await,
+            Ok(Some(true))
+        );
+    }
+    Json(json!({ "reopening": reopening })).into_response()
 }
 
 async fn presence(State(app): State<Arc<App>>) -> Response {
@@ -148,4 +201,35 @@ async fn memory_record(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let record = Arc::clone(&app.platform.record);
     let view = blocking(move || record.view()).await?;
     Ok((StatusCode::OK, Json(view)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_an_attached_window_can_acknowledge_a_reopen() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(request_reopen(dir.path(), 7700, "/p/test").await.is_none());
+        std::os::unix::fs::symlink("localhost-123", dir.path().join("SingletonLock")).unwrap();
+        let listener =
+            tokio::net::UnixListener::bind(dir.path().join(".notifications-7700-123")).unwrap();
+        assert!(request_reopen(dir.path(), 7700, "//other.test")
+            .await
+            .is_none());
+        let receive = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut path = String::new();
+            stream.read_to_string(&mut path).await.unwrap();
+            assert_eq!(path, "/p/test");
+            stream.write_all(b"1").await.unwrap();
+        };
+        let (answer, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(request_reopen(dir.path(), 7700, "/p/test"), receive)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, Some(true));
+    }
 }

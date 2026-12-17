@@ -354,31 +354,17 @@ fn write_saved(saved: &Saved) -> SavedOut<'_> {
 /// Writes `text` atomically, readable by this user only (it may hold lock tokens).
 pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
-    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    // Fresh, exclusive 0600 files. A per-process name can collide across
+    // simultaneous saves, or follow a stale symlink on PID reuse.
     let written = (|| -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            options.mode(0o600);
-            let mut file = options.open(&tmp)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut file = options.open(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(text.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        Ok(())
     })();
-    written.map_err(|error| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("saving {}: {error}", path.display())
-    })
+    written.map_err(|error| format!("saving {}: {error}", path.display()))
 }
 
 /// The holder of `cloud.json`, if it names one.
@@ -1028,6 +1014,7 @@ pub struct CloudProjects {
     home: PathBuf,
     holder: String,
     entries: Mutex<HashMap<String, Entry>>,
+    writing: Mutex<()>,
     notify: Notify,
     stopped: AtomicBool,
     timing: Mutex<SyncTiming>,
@@ -1056,6 +1043,7 @@ impl CloudProjects {
             home: home.to_path_buf(),
             holder,
             entries: Mutex::new(entries),
+            writing: Mutex::new(()),
             notify: Notify::new(),
             stopped: AtomicBool::new(false),
             timing: Mutex::new(SyncTiming::default()),
@@ -1147,13 +1135,25 @@ impl CloudProjects {
 
     /// Writes `cloud/projects.json`. Blocking (small).
     pub fn persist(&self) {
+        // Take the snapshot after entering the write queue. An older write
+        // finishing late must not restore stale locks or lose pending edits.
+        let _held = self.writing.lock();
         let text = {
             let entries = self.entries.lock();
             let saved: BTreeMap<&str, SavedOut<'_>> = entries
                 .iter()
                 .map(|(id, entry)| (id.as_str(), write_saved(&entry.saved)))
                 .collect();
-            serde_json::to_string_pretty(&saved).unwrap_or_else(|_| "{}".to_owned())
+            match serde_json::to_string_pretty(&saved) {
+                Ok(body) => body,
+                Err(error) => {
+                    diag::warn(
+                        "cloud",
+                        &format!("could not serialize cloud state: {error}"),
+                    );
+                    return;
+                }
+            }
         };
         let dir = self.home.join(STATE_DIR);
         let _ = std::fs::create_dir_all(&dir);
@@ -1897,6 +1897,18 @@ async fn failure(app: &Arc<App>, id: &str, given: ConvexFailure) -> Result<(), S
     }
 }
 
+/// A renewed or briefly lapsed lease is still this editor's. Only a
+/// genuine change of hands can replace a known older effect folder.
+fn acquired_here(app: &Arc<App>, id: &str, token: String, now: u64) {
+    projects_of(app).with(id, |entry| {
+        if entry.lock != Lock::Held && !entry.lapsed {
+            crate::effects::versions::took_over(app, id);
+        }
+        entry.acquired(token, now);
+    });
+    crate::effects::render::render_soon(app, id);
+}
+
 /// Takes the lock for a write (`may_write`); a newer cloud version is taken first, so the write lands on it.
 async fn claim(app: &Arc<App>, id: &str) -> Result<(), String> {
     let projects = projects_of(app);
@@ -1937,7 +1949,7 @@ async fn claim(app: &Arc<App>, id: &str) -> Result<(), String> {
         }
         Acquired::Got(token) => token,
     };
-    projects.with(id, |entry| entry.acquired(token, at));
+    acquired_here(app, id, token, at);
     let Ok(Some(meta)) = remote_get(app, id).await else {
         return Ok(());
     };
@@ -1991,7 +2003,7 @@ async fn acquire(app: &Arc<App>, id: &str, force: bool) -> Result<(), String> {
     match acquired {
         Acquired::Got(token) => {
             let now = projects.now();
-            projects.with(id, |entry| entry.acquired(token, now));
+            acquired_here(app, id, token, now);
             catch_up(app, id).await
         }
         Acquired::HeldBy(held_by) if held_by == holder => Ok(()),
@@ -3050,6 +3062,42 @@ pub async fn release_all(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_cloud_saves_reopen_with_every_project_and_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync = CloudProjects::open(dir.path(), "local");
+        std::thread::scope(|scope| {
+            let sync = &sync;
+            for n in 0..16 {
+                scope.spawn(move || {
+                    let id = format!("p{n}");
+                    sync.adopt(&id);
+                    sync.with(&id, |entry| entry.saved.rev = n + 1);
+                    sync.persist();
+                });
+            }
+        });
+        let again = CloudProjects::open(dir.path(), "local");
+        for n in 0..16 {
+            assert_eq!(again.saved_rev(&format!("p{n}")), n + 1);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                dir.path()
+                    .join(STATE_DIR)
+                    .join(STATE)
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
+    }
 
     #[test]
     fn timings_keep_their_relations() {

@@ -1107,6 +1107,7 @@ fn clean_video_inner(
                 "the machine's hardware-encoder budget is full (effects or exports hold it): cleaning chunks encoded with libx264 instead",
             );
             enc_profile = ChunkEncoder::Libx264;
+            workers = 1;
         } else if _encoder_slots.len() < workers {
             crate::log::info(
                 "clean",

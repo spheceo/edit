@@ -435,6 +435,20 @@ impl Agents {
         ))
     }
 
+    /// Active agent projects excluding those waiting on work, and paused projects.
+    pub(crate) fn heavy_projects(&self) -> (Vec<String>, BTreeSet<String>) {
+        let state = self.state.lock();
+        let active = state
+            .chats
+            .iter()
+            .filter(|(_, chat)| chat.running)
+            .map(|(key, _)| project_of(key))
+            .filter(|id| !state.waits.contains_key(*id))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        (active.into_iter().collect(), state.paused.clone())
+    }
+
     /// The projects whose agent turn runs now.
     pub fn running_projects(&self) -> Vec<String> {
         let state = self.state.lock();
@@ -838,7 +852,7 @@ pub fn model_name(app: &App, key: &str) -> String {
 // ---------------------------------------------------------------------------------------- Claude Code itself
 
 /// The `claude` to run: the one named for this server, else found (blocking work off the async workers).
-pub async fn binary(app: &Arc<App>) -> Option<PathBuf> {
+pub async fn binary(app: &App) -> Option<PathBuf> {
     if let Some((at, path)) = app.agent.found.lock().clone() {
         if at.elapsed() < Duration::from_secs(300) {
             return Some(path);
@@ -2371,12 +2385,7 @@ pub(crate) fn settle_later(app: &Arc<App>, key: &str) {
 
 /// The first line of `text`, short enough for a notice.
 fn notice_line(text: &str) -> String {
-    let line = text.trim().lines().next().unwrap_or("").trim();
-    if line.chars().count() > 140 {
-        format!("{}…", chat::take_chars(line, 139))
-    } else {
-        line.to_owned()
-    }
+    crate::window::notices::line(text)
 }
 
 /// The project's agent is done with the person's last message: they hear the changes are done, or why it stopped.
@@ -3150,7 +3159,9 @@ pub async fn ask(
         time,
         pictures: images,
     };
+    let slot = app.platform.memory.claude_turn(model).await;
     let (answer, result) = claude::ask(&found, &workspace, &asked).await;
+    drop(slot);
     if let Some(total) = result
         .as_ref()
         .and_then(|result| result.get("total_cost_usd"))
@@ -3257,10 +3268,17 @@ pub async fn while_waiting<T>(
     project: &str,
     work: impl std::future::Future<Output = T>,
 ) -> T {
+    struct Waiting<'a>(&'a App, &'a str);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.0.agent.wait_ended(self.1);
+            self.0.scheduler.wake();
+        }
+    }
     app.agent.wait_began(project);
-    let out = work.await;
-    app.agent.wait_ended(project);
-    out
+    let _waiting = Waiting(app, project);
+    app.scheduler.wake();
+    work.await
 }
 
 /// The pending messages as kept (tests).

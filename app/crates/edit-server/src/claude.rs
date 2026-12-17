@@ -680,14 +680,22 @@ impl Session {
         );
         let (answer, answered) = oneshot::channel();
         self.waiting.lock().insert(id.clone(), answer);
-        let sent = self
-            .write(&json!({ "type": "control_request", "request_id": id, "request": request }))
-            .await;
+        let deadline = tokio::time::Instant::now() + time;
+        let sent = tokio::time::timeout_at(
+            deadline,
+            self.write(&json!({ "type": "control_request", "request_id": id, "request": request })),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            // A partial JSON line makes a continuing session unsafe.
+            self.close();
+            Err(format!("Claude Code didn't answer in {} s", time.as_secs()))
+        });
         if let Err(error) = sent {
             self.waiting.lock().remove(&id);
             return Err(error);
         }
-        let response = match tokio::time::timeout(time, answered).await {
+        let response = match tokio::time::timeout_at(deadline, answered).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => return Err("Claude Code ended before it answered".to_owned()),
             Err(_) => {
@@ -897,7 +905,13 @@ pub async fn run_turn(
             }
         }
     };
-    if let Err(error) = session.send(message).await {
+    // A wedged CLI may never consume even the first message. Count
+    // waiting for pipe capacity against the same budget as the response.
+    let deadline = tokio::time::Instant::now() + time;
+    let sent = tokio::time::timeout_at(deadline, session.send(message))
+        .await
+        .unwrap_or_else(|_| Err(format!("Claude Code didn't finish in {} s", time.as_secs())));
+    if let Err(error) = sent {
         session.close();
         return Ran {
             error: Some(error),
@@ -905,7 +919,6 @@ pub async fn run_turn(
         };
     }
     let mut ran = Ran::default();
-    let deadline = tokio::time::Instant::now() + time;
     loop {
         let next = tokio::time::timeout_at(deadline, session.next()).await;
         let Ok(next) = next else {
@@ -1004,6 +1017,23 @@ pub async fn ask(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stalled_cli_cannot_block_the_first_request_forever() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("stalled-provider");
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = super::base(&bin, dir.path());
+        let message = serde_json::json!({"text":"x".repeat(2*1024*1024)});
+        let time = std::time::Duration::from_millis(200);
+        let turn = super::run_turn(&options, &message, time, |_| {});
+        let ran = tokio::time::timeout(std::time::Duration::from_secs(5), turn)
+            .await
+            .unwrap();
+        assert!(ran.error.unwrap().contains("didn't finish"));
+    }
     use super::*;
 
     #[test]

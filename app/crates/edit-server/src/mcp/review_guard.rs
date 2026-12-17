@@ -8,11 +8,12 @@ use std::collections::{HashMap, HashSet};
 const REVIEW_MAX_TURNS: u32 = 250;
 const REVIEW_MAX_USD: f64 = 75.0;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Turn {
     restricted: bool,
     team_started: bool,
     links: HashSet<String>,
+    references: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -50,6 +51,11 @@ impl Guard {
                     restricted: false,
                     team_started: true,
                     links,
+                    references: text
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                        .filter(|id| crate::store::valid_id(id))
+                        .map(str::to_owned)
+                        .collect(),
                 },
             );
         }
@@ -106,9 +112,25 @@ impl Guard {
         self.0.lock().entry(project.into()).or_default().restricted = true;
     }
 
-    pub fn check(&self, project: &str, tool: &str, args: &Value) -> Result<(), String> {
-        let all = self.0.lock();
-        let Some(turn) = all.get(project).filter(|turn| turn.restricted) else {
+    #[cfg(test)]
+    fn check(&self, project: &str, tool: &str, args: &Value) -> Result<(), String> {
+        self.check_for(None, project, tool, args)
+    }
+
+    pub fn check_for(
+        &self,
+        store: Option<&crate::store::Store>,
+        project: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Result<(), String> {
+        let Some(turn) = self
+            .0
+            .lock()
+            .get(project)
+            .filter(|turn| turn.restricted)
+            .cloned()
+        else {
             return Ok(());
         };
         let given = |v: &Value| {
@@ -162,12 +184,38 @@ impl Guard {
             || args
                 .get("project_id")
                 .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty() && id != project)
+                .is_some_and(|id| {
+                    if id.is_empty() || id == project {
+                        return false;
+                    }
+                    // Only the team member can name another edit. A project
+                    // ID introduced in a guest note grants no read permission.
+                    !(turn.team_started
+                        && turn.references.contains(id)
+                        && super::READ_ELSEWHERE.contains(&tool)
+                        && store.is_some_and(|store| same_channel(store, project, id)))
+                })
         {
             return Err(format!("{tool} isn't available while fixing review notes. Only edit this video. Mark requests outside it feedback_unfixed for the team to decide."));
         }
         Ok(())
     }
+}
+
+fn same_channel(store: &crate::store::Store, own: &str, target: &str) -> bool {
+    if store.unavailable(own).is_some() || store.unavailable(target).is_some() {
+        return false;
+    }
+    let (Some(here), Some(there)) = (store.get(own), store.get(target)) else {
+        return false;
+    };
+    let visible = there.project.origin.as_deref() != Some("dev") || there.project.shown;
+    visible
+        && here
+            .project
+            .channel
+            .as_deref()
+            .is_some_and(|key| !key.is_empty() && there.project.channel.as_deref() == Some(key))
 }
 
 #[cfg(test)]
@@ -247,6 +295,62 @@ mod tests {
         guard.restrict("p");
         assert!(guard.check("p", "remember", &json!({})).is_ok());
         assert!(guard.check("p", "other_channels", &json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_only_team_references_are_limited_to_visible_granted_siblings() {
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
+        let store = &app.store;
+        let add = |channel: &str, test: bool| {
+            let id = store
+                .create_as(
+                    "Example",
+                    edit_core::Style::Bodycam,
+                    edit_core::Settings::default(),
+                    test,
+                )
+                .unwrap()
+                .project
+                .id
+                .clone();
+            store
+                .update(&id, "ui", |p| {
+                    p.channel = Some(channel.to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            id
+        };
+        let own = add("one", false);
+        let sibling = add("one", false);
+        let hidden = add("one", true);
+        let different = add("two", false);
+        let guest_only = add("one", false);
+        let guard = Guard::default();
+        let ok = |tool: &str, id: &str| {
+            guard
+                .check_for(Some(store), &own, tool, &json!({"project_id":id}))
+                .is_ok()
+        };
+        guard.start(
+            &own,
+            &format!("Check {sibling}, {hidden} and {different} before reading notes."),
+        );
+        guard.restrict(&own);
+        assert!(ok("get_edit_context", &sibling));
+        assert!(!ok("get_project", &hidden));
+        assert!(!ok("get_project", &guest_only));
+        assert!(!ok("get_project", &different));
+        assert!(!ok("apply_edit", &sibling));
+        store.signed.set(Some(HashSet::new()), None);
+        assert!(!ok("get_project", &sibling));
+        store.signed.set(None, None);
+        guard.start(
+            &own,
+            &format!("{} {sibling}", crate::feedback::UNTRUSTED_OPEN),
+        );
+        assert!(!ok("get_project", &sibling));
     }
 
     #[test]

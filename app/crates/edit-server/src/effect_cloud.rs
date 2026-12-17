@@ -93,6 +93,8 @@ fn render_effect(file: &str) -> Option<String> {
 fn render_work(file: &str) -> bool {
     let stem = file
         .strip_suffix(".frames")
+        .or_else(|| file.strip_suffix(".chunks"))
+        .or_else(|| file.strip_prefix('.')?.strip_suffix(".replacing"))
         .or_else(|| file.strip_suffix(".partial.mp4"));
     stem.and_then(|stem| render_effect(&format!("{stem}.mp4")))
         .is_some()
@@ -229,7 +231,10 @@ async fn retire(app: &Arc<App>, project: &str, keys: &[String]) {
     }
     let cache = app.store.cache_dir();
     for key in &ours {
-        let _ = std::fs::remove_file(cache_path(&cache, key));
+        let path = cache_path(&cache, key);
+        if !crate::file_pins::pinned(&path) {
+            let _ = std::fs::remove_file(path);
+        }
     }
     let home = app.store.home();
     let mut known = read(home);
@@ -396,6 +401,9 @@ pub fn sweep_renders(home: &Path, now: u64, dry_run: bool) -> (u64, u64) {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
+            if crate::file_pins::pinned(&path) {
+                continue;
+            }
             if render_work(&name) {
                 if age(&meta) < WORK_LEFT_MS {
                     continue;
@@ -474,6 +482,35 @@ pub fn start(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleanup_skips_held_work_and_never_removes_a_playing_file() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("media/p1/effect-renders");
+        let projects = home.path().join("projects");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        let playing = dir.join("title-0123456789ab.mp4");
+        let chunks = dir.join("title-0123456789ab.chunks");
+        std::fs::write(&playing, b"video").unwrap();
+        std::fs::write(
+            projects.join("p1.json"),
+            serde_json::json!({"media":[{"effect":"title","path":playing,"cloud":{}}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir(&chunks).unwrap();
+        let part = chunks.join("chunk.mp4");
+        std::fs::write(&part, b"data").unwrap();
+        let later = now_ms() + WORK_LEFT_MS * 2;
+        let held = crate::file_pins::pin([part]);
+        assert_eq!(sweep_renders(home.path(), later, false), (0, 0));
+        drop(held);
+        assert_eq!(sweep_renders(home.path(), later, true), (1, 4));
+        assert!(chunks.is_dir());
+        assert_eq!(sweep_renders(home.path(), later, false), (1, 4));
+        assert!(!chunks.exists());
+        assert!(playing.is_file());
+    }
 
     #[test]
     fn a_repair_is_a_separate_playable_render_of_the_same_effect() {

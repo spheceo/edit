@@ -42,7 +42,7 @@ impl Waits {
         self.note_upload_at(job, done, total, now_ms());
     }
 
-    fn note_upload_at(&self, job: &str, done: u64, total: u64, now: u64) {
+    pub(crate) fn note_upload_at(&self, job: &str, done: u64, total: u64, now: u64) {
         if total == 0 {
             return;
         }
@@ -66,6 +66,15 @@ impl Waits {
                 total,
             },
         );
+    }
+
+    /// The review copy's live byte counter. The full-quality file's
+    /// independent upload must never determine the share's time left.
+    pub(crate) fn share_upload(&self, project: &str, now: u64) -> Option<Upload> {
+        self.uploads
+            .lock()
+            .get(&crate::reviews::share_key(project))
+            .map(|meter| meter.progress(now))
     }
 
     pub(crate) fn clear_upload(&self, job: &str) {

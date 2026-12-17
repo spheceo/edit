@@ -142,6 +142,20 @@ async fn google(
         return bytes.into_response();
     }
     let world = world.lock().unwrap();
+    // Folder entries also answer the downloader's metadata request. Use
+    // the actual bytes so the size check covers the complete download.
+    if let Some(bytes) = world.bytes.get(&id) {
+        let name = world.names.get(&id).or_else(|| {
+            world
+                .folders
+                .values()
+                .flatten()
+                .find(|(file, _)| file == &id)
+                .map(|(_, name)| name)
+        });
+        return Json(json!({"name": name, "size": bytes.len().to_string(), "version": "1"}))
+            .into_response();
+    }
     match world.names.get(&id) {
         Some(name) => Json(json!({ "name": name })).into_response(),
         None => (
@@ -602,6 +616,12 @@ async fn a_fourth_import_waits_its_turn_and_starts_when_a_slot_frees() {
     // One of the three ends (its footage isn't a video): the first in line starts by itself.
     let_go(&world, "1FileAaaaaaaaaaa1");
     until("the fourth starts", || asked(&world, "1FileDddddddddddd4")).await;
+    let first_id = first["id"].as_str().unwrap();
+    until(
+        "an unreadable recording stops instead of retrying the same bytes",
+        || on_disk(&client, first_id)["status"] == "error",
+    )
+    .await;
     assert!(!asked(&world, "1FileEeeeeeeeeeee5"));
     assert_eq!(client.app.script.imports.running_count(), 3);
     assert!(client.app.script.imports.queued(&fifth_id));

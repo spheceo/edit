@@ -1,6 +1,8 @@
 //! Disk imports retain the source under its content hash. Only a verified,
 //! smaller H.265 file (or one needed for size or rate) can replace it as the
 //! export original. All writes go to private cache files, never the input.
+pub(super) mod checkpoints;
+
 use edit_engine::media::Probe;
 use serde_json::Value;
 use std::{path::Path, time::Duration};
@@ -140,7 +142,7 @@ fn inspect(path: &Path) -> Result<Info, String> {
         "file,pipe".into(),
         path.to_string_lossy().into_owned(),
     ];
-    let read = crate::process::run(&argv, Duration::from_secs(60)).map_err(|e| e.to_string())?;
+    let read = crate::process::run(&argv, Duration::from_secs(120)).map_err(|e| e.to_string())?;
     if !read.status.success() {
         return Err(read.stderr_text());
     }
@@ -276,6 +278,17 @@ pub(super) fn reusable(source: &Path, path: &Path, master: bool) -> bool {
     .is_ok()
 }
 
+fn needs_master(info: &Info) -> bool {
+    let rate = rate_for(info.rate, info.average);
+    !info.hevc
+        || master_size(info.shown.0, info.shown.1) != info.shown
+        || (rate.fps() - info.rate.fps()).abs() > 0.001
+        || (info.rate.fps() - info.average.fps()).abs() / info.rate.fps() > 0.005
+}
+pub(super) fn already_master(input: &Path) -> bool {
+    inspect(input).is_ok_and(|info| !needs_master(&info))
+}
+
 pub(super) fn converted(
     app: &crate::App,
     input: &Path,
@@ -403,15 +416,38 @@ pub(super) fn converted(
         "mp4",
         &working.to_string_lossy(),
     ]);
+    run_encode(app, &args, master, working)?;
+    verify(&info, working, work, desired, false)?;
+    if let Some(master) = master {
+        verify(&info, master, size, rate, true)?;
+        return Ok(resized || master.metadata().map_err(|e| e.to_string())?.len() < bytes);
+    }
+    Ok(false)
+}
+
+fn run_encode(
+    app: &crate::App,
+    args: &[String],
+    master: Option<&Path>,
+    working: &Path,
+) -> Result<(), String> {
+    let encoder = crate::encoder::background_blocking(|| {
+        app.cloud_media
+            .stopping
+            .load(std::sync::atomic::Ordering::Acquire)
+    })?;
+    super::local_first::room(app, 0)?;
     // A wedged encoder must not keep the next import or a quit waiting.
     // Watch both files since FFmpeg can be moving the index for one of them.
-    let mut command = crate::process::Group::command(&args).map_err(|e| e.to_string())?;
+    let mut command = crate::process::Group::command(args).map_err(|e| e.to_string())?;
     let log = tempfile::tempfile().map_err(|e| e.to_string())?;
     command
         .stdout(std::process::Stdio::null())
         .stderr(log.try_clone().map_err(|e| e.to_string())?);
     let mut child = crate::process::Group::spawn(command).map_err(|e| e.to_string())?;
     let mut changed = std::time::Instant::now();
+    let mut sampled = changed;
+    let mut alone = Duration::ZERO;
     let mut last = None;
     loop {
         if let Some(status) = child
@@ -431,23 +467,32 @@ pub(super) fn converted(
             }
             break;
         }
+        if app
+            .cloud_media
+            .stopping
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("the server is stopping".to_owned());
+        }
         super::local_first::room(app, 0)?;
         let stamp = |p: &Path| p.metadata().ok().map(|m| (m.len(), m.modified().ok()));
         let current = (stamp(working), master.and_then(stamp));
+        let now = std::time::Instant::now();
         if last != Some(current) {
             last = Some(current);
-            changed = std::time::Instant::now();
+            changed = now;
+            alone = Duration::ZERO;
+        } else if !encoder.shared() {
+            alone += now.saturating_duration_since(sampled);
         }
-        if changed.elapsed() >= Duration::from_secs(120) {
+        sampled = now;
+        // Count only unshared time against this encoder's own allowance.
+        // A pair of stalled writers must still release their leases.
+        if alone >= Duration::from_secs(120) || changed.elapsed() >= Duration::from_secs(600) {
             return Err("the video encoder made no progress in two minutes".to_owned());
         }
     }
-    verify(&info, working, work, desired, false)?;
-    if let Some(master) = master {
-        verify(&info, master, size, rate, true)?;
-        return Ok(resized || master.metadata().map_err(|e| e.to_string())?.len() < bytes);
-    }
-    Ok(false)
+    super::local_first::room(app, 0)
 }
 
 /// The input itself makes a fast enough local preview only if we know its

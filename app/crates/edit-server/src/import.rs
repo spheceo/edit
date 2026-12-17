@@ -37,6 +37,19 @@ pub struct Imported {
     pub errors: Vec<String>,
 }
 
+struct Importing<'a>(&'a std::sync::atomic::AtomicUsize);
+impl<'a> Importing<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(count)
+    }
+}
+impl Drop for Importing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -66,6 +79,7 @@ pub fn import_from(
     place: bool,
     origin: &str,
 ) -> Result<Imported, String> {
+    let _active = Importing::new(&app.cloud_media.importing);
     let mut errors = Vec::new();
     let mut probed: Vec<(PathBuf, Probe)> = Vec::new();
     let mut inputs = Vec::new();
@@ -74,6 +88,10 @@ pub fn import_from(
     // Where each came from, by the file it became.
     let mut fetched: HashMap<String, String> = HashMap::new();
     for (given, from) in paths {
+        if let Err(reason) = crate::drives::require_blocking(Path::new(given)) {
+            errors.push(reason);
+            continue;
+        }
         let Ok(mut path) = std::fs::canonicalize(given) else {
             errors.push(format!("{given} is not a supported local media file"));
             continue;
@@ -130,20 +148,40 @@ pub fn import_from(
         })
         .collect();
     let mut prepared = HashMap::new();
-    if crate::cloud_media::cloud_project(app, id)
-        && app
+    if crate::cloud_media::cloud_project(app, id) {
+        let bytes = items
+            .iter()
+            .map(|item| &item.probe)
+            .filter(|p| p.kind == MediaKind::Video)
+            .map(|p| {
+                let rate = edit_engine::media::cloud_proxy_bitrate(p.width, p.height)
+                    + if p.has_audio { 160_000 } else { 0 };
+                p.duration.max(0.) * rate as f64 / 8.
+            })
+            .sum::<f64>()
+            .ceil() as u64;
+        crate::cache_cleanup::admit(
+            app,
+            &app.store.cache_dir(),
+            bytes,
+            "This import",
+            "import it again",
+        )?;
+        let local = app
             .store
             .get(id)
-            .is_some_and(|live| local_first::eligible(&live.project))
-    {
+            .is_some_and(|live| local_first::eligible(&live.project));
+        let mut waited = false;
         let mut paths = inputs.iter_mut();
         items.retain_mut(|item| {
             let input = paths.next();
-            if item.probe.kind != MediaKind::Video {
-                return true;
-            }
             let source = item.path.clone();
-            match local_first::prepare(app, item, origin) {
+            let incoming = if local && item.probe.kind == MediaKind::Video {
+                local_first::prepare(app, item, origin)
+            } else {
+                local_first::shared(app, item, origin, &mut waited)
+            };
+            match incoming {
                 Ok(one) => {
                     if let Some(from) = fetched.get(&source).cloned() {
                         fetched.insert(item.path.clone(), from);
@@ -218,11 +256,21 @@ fn add_prepared(
     prepared: &HashMap<String, local_first::Prepared>,
 ) -> Result<(u64, Vec<String>), String> {
     let (live, added) = app.store.update(id, origin, |project| {
-        if !prepared.is_empty() {
+        if prepared.values().any(|p| p.local_video) {
             if !local_first::eligible(project) {
                 return Err("the project's media changed while importing, try again".to_owned());
             }
             project.local_media = true;
+        }
+        if project.local_media
+            && items.iter().any(|m| {
+                m.probe.kind == MediaKind::Video
+                    && prepared
+                        .get(&m.path)
+                        .is_some_and(|record| !record.local_video)
+            })
+        {
+            return Err("the project switched to local media, try importing again".into());
         }
         let mut added = Vec::new();
         // A subtitled video in the making (footage into an empty project with no script): the project takes the

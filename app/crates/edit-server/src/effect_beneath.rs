@@ -404,7 +404,7 @@ fn beneath_project(
 }
 
 /// The graphics on lanes below effect `name`'s clip, in its span (effects.ts `graphicsBelow`).
-fn graphics_below(project: &Project, name: &str) -> Vec<String> {
+pub(crate) fn graphics_below(project: &Project, name: &str) -> Vec<String> {
     let Some(clip) = clip_of(project, name) else {
         return Vec::new();
     };

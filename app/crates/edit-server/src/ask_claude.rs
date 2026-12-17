@@ -4,7 +4,7 @@
 //! clashes, a translation: each asks through `ask`, and gets the answer's text (the structured answer as JSON when a
 //! schema was given).
 //!
-//! The run is `claude -p --output-format json` with the question's model, its system prompt, its schema
+//! The run uses the shared Claude Code session with the question's model, its system prompt, its schema
 //! (`--json-schema`), `--permission-mode dontAsk` and only `Read` of the folder its pictures were put in.
 //!
 //! Tests never run Claude: `Asks::stand_in` answers in its place (ai_claude.ts `standIn`), per app. The agent's own
@@ -17,7 +17,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::Value;
 
-use crate::{diag, App};
+use crate::{agent::plan, claude, diag, files::now_ms, App};
 
 /// The models these questions use (script/claude.ts).
 pub const OPUS: &str = "claude-opus-5-5";
@@ -132,10 +132,149 @@ pub async fn ask(app: &App, question: Question) -> Result<String, String> {
         app.asks.asked.lock().push(question.clone());
         return answer(&question);
     }
-    let cache = app.store.cache_dir();
-    tokio::task::spawn_blocking(move || ask_now(&question, &cache))
+    ask_patiently(app, &question, [20_000, 60_000]).await
+}
+
+pub(crate) async fn room<'a>(
+    app: &'a App,
+    label: &str,
+) -> Result<crate::memory::QuestionSlot<'a>, String> {
+    app.agent.limit.room().await?;
+    Ok(app.platform.memory.claude_turn(label).await)
+}
+
+pub(crate) async fn record(app: &App, label: &str, elapsed: u64, run: &claude::Ran) {
+    let now = now_ms();
+    let mut limit = false;
+    if let Some(error) = run.error.as_deref().filter(|e| plan::is_limit(e)) {
+        let offset = plan::offset_for(error).await;
+        limit = app.agent.limit.note(error, now, offset);
+    }
+    let total = run
+        .result
+        .as_ref()
+        .and_then(|result| result.get("total_cost_usd"))
+        .and_then(Value::as_f64);
+    if total.is_none() && !limit {
+        return;
+    }
+    let session = run
+        .result
+        .as_ref()
+        .and_then(|result| result.get("session_id")?.as_str().map(str::to_owned))
+        .or_else(|| run.session.clone());
+    let home = app.store.home().to_owned();
+    let label = if run.error.is_some() {
+        format!("{label} (failed)")
+    } else {
+        label.to_owned()
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        if limit {
+            plan::limit_hit(&home, now);
+        }
+        if let Some(total) = total {
+            plan::record(&home, &label, total, now, elapsed, session.as_deref());
+        }
+    })
+    .await;
+}
+
+async fn ask_patiently(app: &App, question: &Question, waits: [u64; 2]) -> Result<String, String> {
+    let mut attempts = 0;
+    let mut resets = 0;
+    loop {
+        let slot = room(app, &question.label).await?;
+        let binary = crate::agent::binary(app)
+            .await
+            .ok_or(claude::NOT_INSTALLED)?;
+        let cache = app.store.cache_dir();
+        let q = question.clone();
+        let (folder, prompt) = tokio::task::spawn_blocking(move || {
+            let folder = crate::effects::Scratch::new(&cache, "claude-")
+                .map_err(|e| format!("a folder for Claude's question: {e}"))?;
+            let prompt = prompt_with_images(&q, folder.path())?;
+            Ok::<_, String>((folder, prompt))
+        })
         .await
-        .map_err(|error| format!("asking Claude crashed ({error}); this is a bug in Edit"))?
+        .map_err(|e| e.to_string())??;
+        let mut options = claude::base(&binary, folder.path());
+        options.persist_session = false;
+        options.system_prompt = Some(if question.system.is_empty() {
+            "Answer exactly as asked.".to_owned()
+        } else {
+            question.system.clone()
+        });
+        options.model = Some(question.model.clone());
+        options.json_schema.clone_from(&question.schema);
+        options.effort = question
+            .effort
+            .clone()
+            .filter(|e| claude::EFFORTS.contains(&e.as_str()));
+        options.permission_mode = Some("dontAsk".into());
+        options.tools = Some(Vec::new());
+        if !question.images.is_empty() {
+            options.tools = Some(vec!["Read".into()]);
+            options.allowed_tools = vec![format!("Read(/{}/**)", folder.path().display())];
+        }
+        let began = now_ms();
+        let message = claude::user_message(&prompt, &[]);
+        let ran = claude::run_turn(
+            &options,
+            &message,
+            question.timeout.unwrap_or(Duration::from_secs(40 * 60)),
+            |_| {},
+        )
+        .await;
+        drop(slot);
+        drop(folder);
+        record(app, &question.label, now_ms().saturating_sub(began), &ran).await;
+        if let Some(error) = ran.error {
+            if plan::is_limit(&error) && resets < 2 {
+                resets += 1;
+                continue;
+            }
+            if let Some(&ms) = waits
+                .get(attempts)
+                .filter(|_| crate::team_turn::explain(&error).again)
+            {
+                attempts += 1;
+                diag::warn(
+                    "claude",
+                    &format!(
+                        "{}: retrying after a temporary failure in {} s",
+                        question.label,
+                        ms / 1000
+                    ),
+                );
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                continue;
+            }
+            return Err(format!(
+                "{}: {}",
+                question.label,
+                diag::gist(&diag::scrub(&error), 300)
+            ));
+        }
+        let result = ran.result.unwrap_or(Value::Null);
+        if let Some(structured) = result
+            .get("structured_output")
+            .filter(|s| s.is_object() || s.is_array())
+        {
+            return Ok(structured.to_string());
+        }
+        let text = result
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if text.is_empty() {
+            return Err(format!(
+                "{}: Claude Code ended without an answer",
+                question.label
+            ));
+        }
+        return Ok(text.to_owned());
+    }
 }
 
 /// Asks `question` and reads its answer as JSON (the structured answer, or JSON in its words).
@@ -173,152 +312,6 @@ pub fn extract_json(text: &str) -> Option<Value> {
     None
 }
 
-fn ask_now(question: &Question, cache: &Path) -> Result<String, String> {
-    let binary = find_claude().ok_or_else(|| {
-        "Install Claude Code on this computer (the claude command), then try again.".to_owned()
-    })?;
-    let folder = crate::effects::Scratch::new(cache, "claude-")
-        .map_err(|error| format!("a folder for Claude's question: {error}"))?;
-    let prompt = prompt_with_images(question, folder.path())?;
-    let mut command = std::process::Command::new(binary);
-    command
-        .arg("-p")
-        .args(["--output-format", "json"])
-        .args(["--model", &question.model])
-        .args([
-            "--system-prompt",
-            if question.system.is_empty() {
-                "Answer exactly as asked."
-            } else {
-                &question.system
-            },
-        ])
-        .args(["--permission-mode", "dontAsk"])
-        .current_dir(folder.path());
-    if question.images.is_empty() {
-        command.args(["--tools", ""]);
-    } else {
-        let read = folder.path().to_string_lossy().into_owned();
-        command
-            .args(["--tools", "Read"])
-            .args([
-                "--allowedTools",
-                &format!("Read(/{}/**)", read.trim_start_matches('/')),
-            ])
-            .args(["--add-dir", &read]);
-    }
-    if let Some(schema) = &question.schema {
-        command.args(["--json-schema", &schema.to_string()]);
-    }
-    if let Some(effort) = &question.effort {
-        command.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
-    }
-    let asked = folder.path().join("prompt.txt");
-    std::fs::write(&asked, prompt.as_bytes())
-        .map_err(|error| format!("a folder for Claude's question: {error}"))?;
-    let stdin = std::fs::File::open(&asked)
-        .map_err(|error| format!("a folder for Claude's question: {error}"))?;
-    command
-        .stdin(std::process::Stdio::from(stdin))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let began = std::time::Instant::now();
-    diag::info(
-        "claude",
-        &format!(
-            "{}: asked ({} KB of prompt)",
-            question.label,
-            prompt.len() / 1024
-        ),
-    );
-    let mut child = crate::process::Group::spawn(command)
-        .map_err(|error| format!("Claude Code couldn't start: {error}"))?;
-    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut out);
-            }
-            String::from_utf8_lossy(&out).into_owned()
-        })
-    };
-    let stdout = drain(
-        child
-            .child()
-            .stdout
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>),
-    );
-    let stderr = drain(
-        child
-            .child()
-            .stderr
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>),
-    );
-    let deadline =
-        std::time::Instant::now() + question.timeout.unwrap_or(Duration::from_secs(40 * 60));
-    let status = child
-        .wait_until(deadline)
-        .map_err(|error| format!("Claude Code: {error}"))?;
-    let Some(status) = status else {
-        child.kill();
-        return Err(format!(
-            "{}: Claude took too long and was stopped",
-            question.label
-        ));
-    };
-    let out = stdout.join().unwrap_or_default();
-    let said = stderr.join().unwrap_or_default();
-    let result: Value = serde_json::from_str(out.trim()).map_err(|_| {
-        format!(
-            "{}: Claude Code ended without an answer: {}",
-            question.label,
-            diag::gist(if said.trim().is_empty() { &out } else { &said }, 300)
-        )
-    })?;
-    let failed = !status.success()
-        || result.get("is_error") == Some(&Value::Bool(true))
-        || result
-            .get("subtype")
-            .and_then(Value::as_str)
-            .is_some_and(|subtype| subtype != "success");
-    if failed {
-        let said = result
-            .get("result")
-            .and_then(Value::as_str)
-            .unwrap_or("Claude Code failed");
-        diag::warn(
-            "claude",
-            &format!(
-                "{}: stopped after {} s: {}",
-                question.label,
-                began.elapsed().as_secs(),
-                diag::gist(said, 300)
-            ),
-        );
-        return Err(format!("{}: {said}", question.label));
-    }
-    diag::info(
-        "claude",
-        &format!(
-            "{}: answered in {} s",
-            question.label,
-            began.elapsed().as_secs()
-        ),
-    );
-    match result.get("structured_output") {
-        Some(structured) if structured.is_object() || structured.is_array() => {
-            Ok(structured.to_string())
-        }
-        _ => Ok(result
-            .get("result")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +331,53 @@ mod tests {
             Some(serde_json::json!({"a": 3}))
         );
         assert_eq!(extract_json("nothing"), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod provider_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[tokio::test]
+    async fn transient_failure_is_counted_and_retried_but_login_failure_stops() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let binary = home.path().join("offline-provider");
+        std::fs::write(&binary,r#"#!/bin/sh
+set -eu
+if test "$1" = --version; then echo fixture; exit 0; fi
+case " $* " in *" --effort low "*) ;; *) exit 3 ;; esac
+case " $* " in *" --no-session-persistence "*) ;; *) exit 4 ;; esac
+IFS= read -r request
+counter="$0.calls"
+echo attempt >> "$counter"
+case "$request" in
+    *login*) echo '{"type":"result","subtype":"error","is_error":true,"result":"not logged in"}' ;;
+    *) if [ "$(wc -l < "$counter")" -eq 1 ]; then
+       echo '{"type":"result","subtype":"error","is_error":true,"result":"overloaded","total_cost_usd":0.01}'
+       else
+       echo '{"type":"result","subtype":"success","total_cost_usd":0.02,"structured_output":{"ok":true}}'
+       fi ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        app.agent.use_claude(Some(binary));
+        let mut q = Question::new(SONNET, "test", "fixture", "test").with_effort("low");
+        q.timeout = Some(Duration::from_secs(3));
+        let reply = ask_patiently(&app, &q, [1, 1]).await.unwrap();
+        assert_eq!(reply, r#"{"ok":true}"#);
+        q.prompt = "login".into();
+        assert!(ask_patiently(&app, &q, [1, 1])
+            .await
+            .unwrap_err()
+            .contains("not logged in"));
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("offline-provider.calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        assert!((plan::spent_between(home.path(), 0, now_ms()) - 0.03).abs() < 1e-6);
     }
 }

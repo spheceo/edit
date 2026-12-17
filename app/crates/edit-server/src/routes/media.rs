@@ -534,6 +534,10 @@ async fn footage_ready(
 ) -> ApiResult<Response> {
     let waiting = query_param(&query.unwrap_or_default(), "waiting").as_deref() == Some("1");
     let result = readiness::readiness(&app, &id, waiting).await?;
+    app.blocks.wait_for_footage(
+        &id,
+        waiting && result.get("done").and_then(Value::as_bool) == Some(false),
+    );
     Ok(json_text(StatusCode::OK, &result))
 }
 

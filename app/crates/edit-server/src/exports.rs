@@ -27,9 +27,8 @@
 //! computer's pace noted. A channel's watermark goes over it (channel_marks.rs) over the story's stretches, an edit
 //! in another language is that edit (in_language.rs).
 //!
-//! Left for later slices, each a clean seam here: the cloud copy of a finished export, fetching the last one back to
-//! copy its chunks, cloud originals and their excerpts (`prepare_footage`), shares and their review copies, Drive
-//! uploads (S5); remaking an effect's render it can't read (S6c).
+//! Archive uploads are durable jobs. Previous archived exports and cloud footage excerpts
+//! are optional accelerators. Missing or unverifiable copies fall back to rendering from source.
 //!
 //! An export asked for (`start_ready`: the Export button, Retry, the agent's `export`) waits for what it shows to be
 //! made first: the edit in a language not made yet (languages.rs), its graphics' renders and its slowed shots
@@ -62,7 +61,10 @@ use crate::jobs::{key_of, Job, Resume, Resumers, Settled, State};
 use crate::trace::Span;
 use crate::App;
 
+mod excerpts;
+pub(crate) mod previous;
 pub(crate) mod retention;
+pub(crate) mod sound;
 
 pub use crate::export_folder::{default_export_path, default_exports_dir, exports_dir};
 
@@ -1303,7 +1305,17 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         reg.recent.remove(&old);
         reg.held.remove(&old);
     }
+    // Readers of "done" can immediately start another export. Remove the
+    // completed run in the same critical section as the status change.
+    let completed = if state == "done" {
+        reg.jobs.remove(id)
+    } else {
+        None
+    };
     drop(reg);
+    if let Some(run) = completed {
+        waits_for(&run, None);
+    }
     let mut event =
         json!({ "type": "export", "id": id, "state": state, "progress": progress, "path": output });
     if let Some(map) = event.as_object_mut() {
@@ -1856,6 +1868,7 @@ fn notify(app: &App, id: &str) {
 pub fn drain(app: &Arc<App>) {
     let machine = machine(app);
     let most = app.exports.most_at_once(&machine);
+    let playing = app.blocks.playing();
     let set = *app.exports.most.lock();
     let spf = crate::export_speeds::export_spf(app.store.home());
     let mut actions: Vec<Action> = Vec::new();
@@ -1877,10 +1890,15 @@ pub fn drain(app: &Arc<App>) {
         order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         reg.queue = order.into_iter().map(|(_, _, id)| id).collect();
         while !reg.ahead.is_empty() || !reg.queue.is_empty() {
+            let limit = if reg.queue.is_empty() {
+                set
+            } else {
+                Some(crate::encoder::exports_at_once(most, playing))
+            };
             let room = export_capacity::no_room(
                 reg.local_active,
                 &machine,
-                set,
+                limit,
                 &mut reg.tight_since,
                 now_ms(),
                 THIS_MACHINE,
@@ -2167,7 +2185,17 @@ fn begin(
     // Refused up front when the disks can't hold it, never halfway: Edit's own cache gives room first.
     let cache = app.store.cache_dir();
     let own_chunks = chunks.clone().unwrap_or_else(|| project.id.clone());
-    let last = export_bar::last_chunks(&chunk_folder(&cache, &own_chunks));
+    // Cover the queue and room-making too, before any encoder has opened its sources.
+    let chunk_path = chunk_folder(&cache, &own_chunks);
+    let inputs = crate::file_pins::pin(
+        project
+            .media
+            .iter()
+            .filter(|m| !m.path.contains("://"))
+            .map(|m| Path::new(&m.path))
+            .chain([chunk_path.as_path(), path.as_path()]),
+    );
+    let last = export_bar::last_chunks(&chunk_path);
     let fps = options.fps.map_or_else(|| project.fps(), f64::from);
     let sizes = Sizes {
         bytes: export_bar::expected_bytes(&options, &plan, fps, last.as_ref()),
@@ -2325,6 +2353,7 @@ fn begin(
         .drive
         .unwrap_or_else(|| whole && !extra.share && !extra.keep_local && subtitle_video(&project));
     let job = Render {
+        inputs,
         project,
         options: options.clone(),
         plan,
@@ -2393,6 +2422,7 @@ fn begin(
 
 /// One export to render, as it was accepted.
 struct Render {
+    inputs: crate::file_pins::Pins,
     project: Project,
     options: ExportOptions,
     plan: Plan,
@@ -2416,6 +2446,7 @@ enum Ended {
 /// An export's run, from its place in the line to its outcome.
 fn run(app: &Arc<App>, job: Render) {
     let Render {
+        inputs: _inputs,
         project,
         options,
         plan,
@@ -2438,6 +2469,8 @@ fn run(app: &Arc<App>, job: Render) {
         .and_then(|one| one.chunks.clone())
         .unwrap_or_else(|| id.clone());
     let chunk_dir = chunk_folder(&cache, &chunks);
+    let _encoder = crate::encoder::export();
+    let heavy = app.scheduler.export(&id, &project.name);
     // The bar never goes back within an export.
     let best = Mutex::new(0.0_f64);
     let emit = |state: &'static str, progress: f64, extra: Map<String, Value>| {
@@ -2448,6 +2481,9 @@ fn run(app: &Arc<App>, job: Render) {
         } else {
             progress
         };
+        if state == "running" {
+            heavy.progress(progress);
+        }
         publish(app, &id, state, progress, extra);
     };
     let phase = |phase: &str| {
@@ -2504,6 +2540,7 @@ fn run(app: &Arc<App>, job: Render) {
         }
     };
     let mut archive = None;
+    let mut completed = None;
     let mut waits = false;
     match result {
         Ok(()) if !cancelled => {
@@ -2544,7 +2581,7 @@ fn run(app: &Arc<App>, job: Render) {
             if drive {
                 crate::drive::start(app, &project, &shown_path);
             }
-            emit("done", 1.0, done);
+            completed = Some(done);
             let mut attrs = Map::new();
             if let Some(bytes) = bytes {
                 attrs.insert("bytes".to_owned(), json!(bytes));
@@ -2693,10 +2730,6 @@ fn run(app: &Arc<App>, job: Render) {
             }
         }
     }
-    let running = app.exports.reg.lock().jobs.remove(&id);
-    if let Some(running) = running {
-        waits_for(&running, None);
-    }
     let failed_kept = !cancelled
         && !stretch
         && app
@@ -2709,6 +2742,16 @@ fn run(app: &Arc<App>, job: Render) {
     // The timeline it was started with stays for an export that waits to go again.
     if let Some(snapshot) = snapshot.filter(|_| !waits) {
         let _ = std::fs::remove_file(snapshot);
+    }
+    // Never expose success before the record, clip map and durable job
+    // handoff have settled. No work on the old project key after this point.
+    if let Some(done) = completed {
+        emit("done", 1.0, done);
+    } else {
+        let running = app.exports.reg.lock().jobs.remove(&id);
+        if let Some(running) = running {
+            waits_for(&running, None);
+        }
     }
     drain(app);
     if let Some(job) = archive {
@@ -2740,7 +2783,7 @@ fn render_all(
     chunk_dir: &Path,
     folder: &Path,
     fresh: &mut bool,
-    emit: &dyn Fn(&'static str, f64, Map<String, Value>),
+    emit: &(dyn Fn(&'static str, f64, Map<String, Value>) + Sync),
 ) -> Result<(), Failure> {
     let cache = app.store.cache_dir();
     let home = app.store.home().to_path_buf();
@@ -2751,7 +2794,7 @@ fn render_all(
     };
     // Room for it now, as it starts (it may have waited in line a long while), only the rest of a run cut short.
     let room_now = || -> Result<(), Failure> {
-        let mut sizes = app
+        let sizes = app
             .exports
             .reg
             .lock()
@@ -2762,7 +2805,6 @@ fn render_all(
                 ..one.sizes
             })
             .unwrap_or_default();
-        sizes.restore = 0;
         let device = |path: &Path| export_bar::device_of(path);
         let mut short = export_bar::room_short(sizes, &cache, folder, &free_on, &device);
         if short > 0 {
@@ -2786,6 +2828,16 @@ fn render_all(
         Ok(())
     };
     room_now()?;
+    let previous = previous::restore(app, id, chunk_dir, stop, || {
+        emit(
+            "running",
+            0.,
+            phase("fetching the previous export to reuse unchanged footage"),
+        );
+    });
+    if previous.is_some() {
+        *fresh = false;
+    }
     let mut attempt: u64 = 0;
     let mut engine_at = 0.0_f64;
     loop {
@@ -2797,6 +2849,13 @@ fn render_all(
         let reading = crate::export_footage::playable(&home, &located(project, live.as_ref()));
         // Cloud footage read at full quality: its original here, else through the loopback reader (cloud_media.rs).
         let reading = crate::cloud_media::for_export(app, &reading);
+        let _copies = crate::file_pins::pin(
+            reading
+                .media
+                .iter()
+                .filter(|m| !m.path.contains("://"))
+                .map(|m| &m.path),
+        );
         if let Some(why) = signed_out_for(app, &reading, plan.start, plan.end) {
             let mut attrs = Map::new();
             attrs.insert("waits_for".to_owned(), json!("a sign-in"));
@@ -2822,9 +2881,51 @@ fn render_all(
                 gone.path
             )));
         }
+        let counts = Mutex::new([None; 2]);
+        let note = |lane: usize, done, total| {
+            let mut counts = counts.lock();
+            let Some(count) = counts.get_mut(lane) else {
+                return;
+            };
+            *count = Some((done, total));
+            if let [Some(video), Some(audio)] = *counts {
+                if let Some((name, progress)) = export_bar::prep_line(video, audio) {
+                    app.jobs.beat(&key_of("export", id, ""));
+                    emit(
+                        "running",
+                        export_bar::shown_progress(Some(progress), None),
+                        phase(&name),
+                    );
+                }
+            }
+        };
+        let (cuts, sounds) = std::thread::scope(|scope| {
+            let footage = std::thread::Builder::new()
+                .name("preparing footage".into())
+                .spawn_scoped(scope, || {
+                    excerpts::prepare(app, &reading, plan.start, plan.end, stop, |done, total| {
+                        note(0, done, total)
+                    })
+                });
+            let sounds = sound::prepare(app, &reading, plan, false, stop, |done, total| {
+                note(1, done, total)
+            });
+            let cuts = footage.ok().and_then(|t| t.join().ok());
+            (cuts, sounds)
+        });
+        if stop.load(Ordering::Acquire) {
+            return Err(Failure::new("cancelled"));
+        }
+        room_now()?;
+        let prepared = counts
+            .into_inner()
+            .into_iter()
+            .flatten()
+            .any(|(_, total)| total > 0)
+            .then_some(1.);
         emit(
             "running",
-            export_bar::shown_progress(None, Some(0.0)),
+            export_bar::shown_progress(prepared, Some(0.0)),
             phase("starting the export"),
         );
         let partial = edit_engine::render::partial_path(output, &reading.id, options.format);
@@ -2838,6 +2939,10 @@ fn render_all(
             stop,
             span,
             chunk_dir,
+            previous.clone(),
+            cuts,
+            sounds,
+            prepared,
             &partial,
             attempt,
             &mut engine_at,
@@ -2903,7 +3008,7 @@ fn render_all(
                 );
                 emit(
                     "running",
-                    export_bar::shown_progress(None, Some(engine_at.max(0.0))),
+                    export_bar::shown_progress(prepared, Some(engine_at.max(0.0))),
                     phase("starting the render again"),
                 );
             }
@@ -2929,6 +3034,10 @@ fn watch_engine(
     stop: &Arc<AtomicBool>,
     span: &Span,
     chunk_dir: &Path,
+    previous: Option<Arc<previous::Copy>>,
+    cuts: Option<crate::file_pins::Pins>,
+    sounds: sound::Copies,
+    prepared: Option<f64>,
     partial: &Path,
     attempt: u64,
     engine_at: &mut f64,
@@ -2962,18 +3071,21 @@ fn watch_engine(
             move || {
                 let claim = crate::trace::engine_into(&project.id, &rendering);
                 let contents = contents_of(&project);
-                let sounds = HashMap::new();
+                let _inputs = (cuts, sounds.pins);
                 let progress_to = sender.clone();
                 let result = edit_engine::util::catch("the export", || {
                     let _pins = pin_graphics(&cache, &mut project)?;
-                    edit_engine::render::export_file_of(
+                    edit_engine::render::export_with_archive(
                         &project,
                         &options,
                         &plan,
                         &output,
                         &cache,
-                        &sounds,
+                        &sounds.paths,
                         &contents,
+                        previous
+                            .as_ref()
+                            .map(|copy| (&copy.manifest, copy.file.as_path())),
                         &cancel,
                         |progress| {
                             let _ = progress_to.send(Heard::Progress(progress));
@@ -3024,7 +3136,7 @@ fn watch_engine(
         }
         emit(
             "running",
-            export_bar::shown_progress(None, Some(bar.encode())),
+            export_bar::shown_progress(prepared, Some(bar.encode())),
             extra,
         );
     };
@@ -3120,7 +3232,7 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
         app.jobs.settle(
             &job.key,
             State::Failed,
-            Some("cut short by a restart, and shares carry on in a later Edit: share it again"),
+            Some("the share was interrupted and its request is missing, so please share it again"),
             Some(crate::config::BUILD),
         );
         return Ok(());
@@ -3299,7 +3411,7 @@ async fn send_archive(app: &Arc<App>, job: &Job) -> Result<(), Failure> {
             }
         });
         app.cloud
-            .upload_file(
+            .upload_behind(
                 path,
                 &file.key,
                 Some(report),
@@ -3321,6 +3433,11 @@ async fn send_archive(app: &Arc<App>, job: &Job) -> Result<(), Failure> {
         .get_mut(id)
         .and_then(|own| own.iter_mut().find(|r| file.matches(r)))
     {
+        if let Some(stamp) = file.modified_ns {
+            record
+                .rest
+                .insert("archiveModifiedNs".into(), stamp.to_string().into());
+        }
         record.cloud_key = Some(file.key);
         write_records(home, &records).map_err(Failure::new)?;
     }

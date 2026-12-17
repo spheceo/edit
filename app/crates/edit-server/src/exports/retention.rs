@@ -1,6 +1,7 @@
 //! Local retention for archived exports. The ledger is the only source of candidates.
 //! An old filename and byte count alone cannot establish that Edit still owns it.
-use super::{default_exports_dir, now_ms, write_records, App, ExportRecord};
+use super::{now_ms, write_records, App, ExportRecord};
+use crate::export_folder::suggestion;
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
@@ -52,7 +53,7 @@ fn read(home: &Path) -> Option<Records> {
 }
 
 fn roots(home: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![home.join("exports"), default_exports_dir()];
+    let mut paths = vec![home.join("exports"), suggestion(home)];
     if let Some(saved) = crate::export_folder::saved_export_folder(home) {
         paths.push(saved.into());
     }
@@ -169,7 +170,11 @@ fn apply(
     busy: bool,
     dry: bool,
 ) -> bool {
-    if busy || confirmed.is_none() || confirmed != c.old.bytes {
+    if busy
+        || crate::file_pins::pinned(&c.old.path)
+        || confirmed.is_none()
+        || confirmed != c.old.bytes
+    {
         return false;
     }
     let Some(mut all) = read(home) else {

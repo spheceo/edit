@@ -2,11 +2,18 @@
 //! already cached words only. A silent card has no word times, so its text
 //! supplies the fraction through the clip instead.
 use crate::{
-    transcribe::{normal, Transcript, Word},
+    transcribe::{Transcript, Word},
     App,
 };
 use edit_core::{Clip, ClipContent, Project};
 use std::collections::HashMap;
+
+fn normal(word: &str) -> String {
+    icu_normalizer::DecomposingNormalizer::new_nfkd()
+        .normalize_iter(word.to_lowercase().chars())
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
 
 fn quote_start(words: &[&Word], quote: &str) -> Option<usize> {
     let wanted = quote
@@ -157,4 +164,10 @@ mod tests {
         );
         assert_eq!(through("Then the call came in.", "never"), None);
     }
+}
+
+#[test]
+fn compatibility_characters_and_accents_match_the_transcript() {
+    assert_eq!(normal("ÉLÈVE"), "eleve");
+    assert_eq!(normal("Oﬃce-１２"), "office12");
 }

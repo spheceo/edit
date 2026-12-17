@@ -425,6 +425,53 @@ pub fn start_service(home: &str) -> bool {
     .0 == 0
 }
 
+/// Restart only the service manager job that owns the server we found.
+/// Another home or a foreground server can be running at the same time.
+pub fn restart_service(home: &str, expected: Option<i32>) -> bool {
+    let Some(pid) = expected.filter(|pid| *pid > 1) else {
+        return false;
+    };
+    let Some(one) = service(home) else {
+        return false;
+    };
+    if one.kind == Kind::Launchd {
+        let domain = format!("gui/{}", uid());
+        for name in [Some(one.name), once_name(home)].into_iter().flatten() {
+            let job = format!("{domain}/{name}");
+            let (code, info) = run_words(&["launchctl", "print", &job]);
+            if code == 0 && manager_pid(&info, true) == Some(pid) {
+                return run_words(&["launchctl", "kickstart", "-k", &job]).0 == 0;
+            }
+        }
+        return false;
+    }
+    if !host_on(home) {
+        return false;
+    }
+    let unit = format!("{}.service", one.name);
+    let (code, info) = run_words(&[
+        "systemctl",
+        "--user",
+        "show",
+        "--property=MainPID",
+        "--value",
+        &unit,
+    ]);
+    code == 0
+        && manager_pid(&info, false) == Some(pid)
+        && run_words(&["systemctl", "--user", "restart", &unit]).0 == 0
+}
+
+fn manager_pid(info: &str, launchd: bool) -> Option<i32> {
+    let value = if launchd {
+        info.lines()
+            .find_map(|line| line.trim().strip_prefix("pid = "))?
+    } else {
+        info.trim()
+    };
+    value.parse().ok().filter(|pid| *pid > 1)
+}
+
 /// Stops the login service's server through its manager, for a server too busy to be asked.
 pub fn stop_service(home: &str) -> bool {
     let Some(one) = service(home) else {
@@ -601,6 +648,14 @@ pub fn started_words(started: &crate::json::J) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn service_manager_pid_must_identify_a_single_live_job() {
+        assert_eq!(manager_pid("0", false), None);
+        assert_eq!(manager_pid("123\n", false), Some(123));
+        assert_eq!(manager_pid("123\n456", false), None);
+        assert_eq!(manager_pid("old pid = 123\n\tpid = 456", true), Some(456));
+        assert_eq!(manager_pid("old pid = 123", true), None);
+    }
     #[test]
     fn a_test_home_has_its_own_service() {
         let own = service("/tmp/some-home").unwrap();

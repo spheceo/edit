@@ -67,7 +67,6 @@ pub struct Archive {
     cleared: Mutex<HashMap<String, Value>>,
     /// Bringing footage back: each project's job, while it runs and once it's ended (until it's opened again).
     back_jobs: Mutex<HashMap<String, Value>>,
-    bringing: Mutex<HashSet<String>>,
     started: AtomicBool,
 }
 
@@ -332,23 +331,63 @@ pub async fn footage_state(app: &App, id: &str) -> Result<Option<String>, String
     })
 }
 
-/// Whether `id`'s footage is coming back here now.
+fn finished(job: &Value) -> bool {
+    matches!(
+        job.get("state").and_then(Value::as_str),
+        Some("done" | "failed")
+    )
+}
+
+/// A single lock covers admission, progress and the final status. Publishing a
+/// terminal state is the last write by this attempt, so a retry can immediately
+/// reuse the same durable job key without the old worker crossing it off.
 pub fn back_running(app: &App, id: &str) -> bool {
-    app.archive.back_jobs.lock().get(id).is_some_and(|job| {
-        !matches!(
-            job.get("state").and_then(Value::as_str),
-            Some("done" | "failed")
-        )
+    app.archive
+        .back_jobs
+        .lock()
+        .get(id)
+        .is_some_and(|job| !finished(job))
+}
+
+/// Consume only the terminal status we actually observed.
+pub fn back_job(app: &App, id: &str) -> Option<Value> {
+    let mut jobs = app.archive.back_jobs.lock();
+    let job = jobs.get(id)?;
+    if finished(job) {
+        jobs.remove(id)
+    } else {
+        Some(job.clone())
+    }
+}
+
+pub(crate) struct BringBack {
+    app: Arc<App>,
+    id: String,
+    ended: bool,
+}
+
+pub(crate) fn reserve_back(app: &Arc<App>, id: &str) -> Result<BringBack, String> {
+    let mut jobs = app.archive.back_jobs.lock();
+    if jobs.get(id).is_some_and(|job| !finished(job)) {
+        return Err("Its footage is already coming back.".to_owned());
+    }
+    jobs.insert(
+        id.to_owned(),
+        json!({"state":"downloading","back":true,"files":[]}),
+    );
+    Ok(BringBack {
+        app: app.clone(),
+        id: id.to_owned(),
+        ended: false,
     })
 }
 
-/// The bring-back's job as the page last heard it, and whether it ended (then it's forgotten once read).
-pub fn back_job(app: &App, id: &str) -> Option<Value> {
-    let job = app.archive.back_jobs.lock().get(id).cloned();
-    if job.is_some() && !back_running(app, id) {
-        app.archive.back_jobs.lock().remove(id);
+impl Drop for BringBack {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.app.archive.back_jobs.lock().remove(&self.id);
+        }
     }
-    job
 }
 
 fn said(app: &App, id: &str, job: &Value) {
@@ -370,20 +409,39 @@ pub async fn bring_back(
     leave: &HashSet<String>,
     replacements: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    if !app.archive.bringing.lock().insert(id.to_owned()) {
-        return Err("Its footage is already coming back.".to_owned());
+    reserve_back(app, id)?.run(leave, replacements).await
+}
+
+impl BringBack {
+    pub(crate) async fn run(
+        mut self,
+        leave: &HashSet<String>,
+        replacements: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let app = &self.app;
+        let id = self.id.as_str();
+        let mut args = Map::new();
+        let mut left: Vec<&String> = leave.iter().collect();
+        left.sort();
+        args.insert("leave".to_owned(), json!(left));
+        args.insert("replacements".to_owned(), json!(replacements));
+        let key = app.jobs.begin(BACK, id, args, "", Some("fetching again"));
+        let result = bring_back_now(app, id, leave, replacements, &key).await;
+        // Ended either way: a source that didn't come back is the person's to answer, asked again as the project opens.
+        app.jobs.end(&key);
+        let terminal = match &result {
+            Ok(job) => job.clone(),
+            Err(why) => {
+                let mut job = back_job(app, id).unwrap_or_else(|| json!({"back":true,"files":[]}));
+                set(&mut job, "state", json!("failed"));
+                set(&mut job, "error", json!(why));
+                job
+            }
+        };
+        self.ended = true;
+        said(app, id, &terminal);
+        result.map(|_| ())
     }
-    let mut args = Map::new();
-    let mut left: Vec<&String> = leave.iter().collect();
-    left.sort();
-    args.insert("leave".to_owned(), json!(left));
-    args.insert("replacements".to_owned(), json!(replacements));
-    let key = app.jobs.begin(BACK, id, args, "", Some("fetching again"));
-    let result = bring_back_now(app, id, leave, replacements, &key).await;
-    // Ended either way: a source that didn't come back is the person's to answer, asked again as the project opens.
-    app.jobs.end(&key);
-    app.archive.bringing.lock().remove(id);
-    result
 }
 
 /// The link given for `source`, as where to fetch it from; an error when it names nothing Edit fetches.
@@ -409,7 +467,7 @@ async fn bring_back_now(
     leave: &HashSet<String>,
     replacements: &BTreeMap<String, String>,
     key: &str,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let project = {
         let (app, id) = (Arc::clone(app), id.to_owned());
         tokio::task::spawn_blocking(move || app.store.get(&id).map(|live| live.project))
@@ -495,8 +553,7 @@ async fn bring_back_now(
         };
         set(&mut job, "state", json!("failed"));
         set(&mut job, "error", json!(error));
-        said(app, id, &job);
-        return Ok(());
+        return Ok(job);
     }
     app.cloud
         .mutation("edit:clearRestore", &json!({ "projectId": id }))
@@ -515,12 +572,11 @@ async fn bring_back_now(
         ),
     );
     set(&mut job, "state", json!("done"));
-    said(app, id, &job);
     let (app, id) = (Arc::clone(app), id.to_owned());
     tokio::spawn(async move {
         let _ = cloud_media::ensure_local(&app, &id).await;
     });
-    Ok(())
+    Ok(job)
 }
 
 fn set(value: &mut Value, key: &str, to: Value) {
@@ -600,6 +656,30 @@ fn files_of(job: &Value) -> Vec<Value> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_restore_is_immediately_retryable_and_a_cancel_releases_its_slot() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let id = "missing";
+        let first = reserve_back(&app, id).unwrap();
+        assert!(back_running(&app, id));
+        assert!(reserve_back(&app, id).is_err());
+        assert!(first.run(&HashSet::new(), &BTreeMap::new()).await.is_err());
+        assert!(!back_running(&app, id));
+        assert!(app.jobs.get(&crate::jobs::key_of(BACK, id, "")).is_none());
+        let second = reserve_back(&app, id).unwrap();
+        assert_eq!(back_job(&app, id).unwrap()["state"], "downloading");
+        assert!(reserve_back(&app, id).is_err());
+        drop(second);
+        assert!(!back_running(&app, id));
+        assert!(bring_back(&app, id, &HashSet::new(), &BTreeMap::new())
+            .await
+            .is_err());
+        assert_eq!(back_job(&app, id).unwrap()["state"], "failed");
+        assert!(back_job(&app, id).is_none());
+        app.jobs.stop();
+    }
 
     #[test]
     fn here_reads_and_writes_as_bun_does() {

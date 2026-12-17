@@ -843,7 +843,11 @@ fn note(script: &mut Value, said: Option<String>) {
         .iter()
         .filter(|one| {
             let one = one.as_str().unwrap_or_default();
-            !one.starts_with("Who says each line") && !one.contains("Visual speaker checks")
+            !one.starts_with("Who says each line")
+                && !one.contains("Visual speaker checks")
+                && !one.contains("stretches of footage couldn't be watched")
+                && !one.starts_with("Writer couldn't watch the footage")
+                && !one.starts_with("Edit couldn't watch the footage")
         })
         .cloned()
         .collect();

@@ -172,7 +172,11 @@ async fn object_put(
     bytes: Bytes,
 ) -> Response {
     let etag = format!("\"e{}\"", bytes.len());
-    world.lock().unwrap().objects.insert(key, bytes.to_vec());
+    let mut remote = world.lock().unwrap();
+    remote
+        .calls
+        .push(("mock:objectPut".to_owned(), json!({"key":key})));
+    remote.objects.insert(key, bytes.to_vec());
     ([(header::ETAG, etag)], "").into_response()
 }
 
@@ -453,17 +457,60 @@ async fn google(
             .into_response();
     };
     if !query.unwrap_or_default().contains("alt=media") {
-        return Json(json!({ "name": name })).into_response();
+        let md5 = format!("{:x}", md5::Md5::digest(bytes));
+        return Json(
+            json!({ "name": name,"size":bytes.len().to_string(),"version":"1","md5Checksum":md5 }),
+        )
+        .into_response();
     }
-    let from = headers
+    let range = headers
         .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|range| range.strip_prefix("bytes="))
-        .and_then(|range| range.strip_suffix('-'))
-        .and_then(|from| from.parse::<usize>().ok());
-    match from {
-        Some(from) => (StatusCode::PARTIAL_CONTENT, bytes[from..].to_vec()).into_response(),
-        None => bytes.clone().into_response(),
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| r.strip_prefix("bytes="))
+        .and_then(|s| s.split_once('-'));
+    let Some((start, end)) = range else {
+        return bytes.clone().into_response();
+    };
+    let start = start.parse::<usize>().unwrap();
+    let end = end
+        .parse::<usize>()
+        .unwrap_or(bytes.len().saturating_sub(1));
+    let Some(part) = bytes.get(start..=end) else {
+        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+    };
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{}", bytes.len()),
+        )],
+        part.to_vec(),
+    )
+        .into_response()
+}
+
+/// The relay can copy a Drive recording into R2 without using the local uplink.
+async fn drive_job(
+    State(world): State<Shared>,
+    Path(route): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut world = world.lock().unwrap();
+    world.calls.push((format!("jobs/{route}"), body.clone()));
+    match route.as_str() {
+        "drive" => Json(json!({"id":body["file"],"status":"queued"})).into_response(),
+        "status" => {
+            let id = body["id"].as_str().unwrap();
+            let Some((_, bytes)) = world.drive.get(id).cloned() else {
+                return Json(json!({"status":"errored"})).into_response();
+            };
+            let size = bytes.len();
+            world
+                .objects
+                .insert(body["key"].as_str().unwrap().to_owned(), bytes);
+            Json(json!({"status":"complete","bytes":size})).into_response()
+        }
+        _ => refused(StatusCode::NOT_FOUND, "not found"),
     }
 }
 
@@ -472,6 +519,7 @@ async fn mock() -> (String, Shared) {
     let world: Shared = Arc::default();
     let router = Router::new()
         .route("/v1/cloud/r2/{*route}", post(r2))
+        .route("/v1/cloud/jobs/{route}", post(drive_job))
         .route("/v1/cloud/convex", post(convex))
         .route("/v1/cloud/scripts/convex", post(convex))
         .route("/r2/{*key}", put(object_put).get(object_get))
@@ -2891,4 +2939,216 @@ async fn local_first_video_import_retains_the_source_and_publishes_verified_copi
     assert_eq!(world.lock().unwrap().objects[&source], bytes);
     assert_eq!(std::fs::read(input).unwrap(), bytes);
     client.app.cloud_projects.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_video_import_keeps_shared_proxies_and_reuses_the_registered_original() {
+    let _turn = SERIAL.lock().await;
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Existing cloud video").await;
+    client.app.cloud_projects.adopt(&id);
+    change(&client,&id,|project|{
+        project.media.push(media(json!({
+            "id":"earlier","kind":"video","name":"old.mp4","path":"old.mp4",
+            "duration":1,"width":320,"height":240,"fps":30,
+            "cloud":{"source":"drive:older","original":"edit/originals/drive/older/old.mp4","size":4064,"proxy":"edit/proxies/drive/older.mp4"}
+        })));
+    }).await;
+    let input = video(home.path(), "new.mp4", 2, 18);
+    let bytes = std::fs::read(&input).unwrap();
+    let hex = hex_of(&bytes);
+    let source = format!("sha256:{hex}");
+    let proxy = format!("edit/proxies/sha256/{hex}.mp4");
+    let import = |input: std::path::PathBuf| {
+        let app = Arc::clone(&client.app);
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            edit_server::import::import_paths(
+                &app,
+                &id,
+                &[input.to_string_lossy().into_owned()],
+                false,
+                "import",
+            )
+        })
+    };
+    let first = import(input.clone()).await.unwrap().unwrap();
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    let live = project_of(&client, &id).unwrap();
+    assert!(!live.local_media);
+    let file = live.media(&first.added[0]).unwrap().cloud.as_ref().unwrap();
+    assert_eq!(file.proxy.as_deref(), Some(proxy.as_str()));
+    until("legacy proxy ready", || {
+        world
+            .lock()
+            .unwrap()
+            .media
+            .get(&source)
+            .is_some_and(|r| r["proxyReady"] == true && r["originalReady"] == true)
+    })
+    .await;
+    assert_eq!(world.lock().unwrap().media[&source]["proxyKey"], proxy);
+    let renamed = home.path().join("again.mp4");
+    std::fs::copy(&input, &renamed).unwrap();
+    let second = import(renamed.clone()).await.unwrap().unwrap();
+    assert!(second.errors.is_empty(), "{:?}", second.errors);
+    assert_eq!(second.added, first.added);
+    assert_eq!(second.by_input[&renamed], first.added[0]);
+    assert_eq!(std::fs::read(input).unwrap(), bytes);
+    // A corrupt registry response cannot redirect an upload or a preview.
+    world.lock().unwrap().media.get_mut(&source).unwrap()["originalKey"] =
+        json!("edit/exports/another/movie.mp4");
+    let refused = import(renamed).await.unwrap().unwrap();
+    assert!(refused.added.is_empty());
+    assert!(!refused.errors.is_empty());
+    assert!(!world
+        .lock()
+        .unwrap()
+        .objects
+        .contains_key("edit/exports/another/movie.mp4"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn interrupted_working_copy_replaces_the_link_before_uploading_and_reuses_remote_bytes() {
+    let _turn = SERIAL.lock().await;
+    let Some(ffmpeg) = common::ffmpeg() else {
+        return;
+    };
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let input = home.path().join("before-restart.mp4");
+    let made = std::process::Command::new(ffmpeg)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x48:r=60:d=2",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "2",
+        ])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let bytes = std::fs::read(&input).unwrap();
+    let hash = hex_of(&bytes);
+    let source = format!("sha256:{hash}");
+    let original = cloud_media::original_key(&hash, "before-restart.mp4");
+    let proxy = format!("edit/proxies/v720/sha256/{hash}.mp4");
+    let cache = home.path().join("cache");
+    let at = cloud_media::local_path(&cache, &proxy);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    for remote in [false, true] {
+        if remote {
+            std::fs::remove_file(&at).unwrap();
+        }
+        std::fs::hard_link(&input, &at).unwrap();
+        let key = {
+            let client = open(&home, &base, false);
+            let args = json!({
+                "working":proxy,"cache":cache,"source":source,"originalKey":original,
+                "file":input,"proxy":proxy,"probe":{"duration":2,"fps":60,"width":64,"height":48}
+            });
+            client.app.jobs.begin(
+                "upload",
+                "-",
+                args.as_object().unwrap().clone(),
+                &format!("{source}#working"),
+                Some("making it quick to scrub"),
+            )
+        };
+        let client = open(&home, &base, false);
+        assert!(client.app.jobs.get(&key).is_some());
+        client
+            .app
+            .jobs
+            .resume(cloud_media::resumers(&client.app))
+            .await;
+        until("working copy replaced its stand-in and settled", || {
+            client.app.jobs.list().is_empty() && world.lock().unwrap().objects.contains_key(&proxy)
+        })
+        .await;
+        let here = std::fs::read(&at).unwrap();
+        assert_ne!(here, bytes);
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+        assert_eq!(edit_engine::media::probe(&at).unwrap().fps, 30.);
+        let remote_state = world.lock().unwrap();
+        assert_eq!(remote_state.objects[&proxy], here);
+        assert_eq!(
+            remote_state.gets.iter().any(|(key, _)| key == &proxy),
+            remote
+        );
+        assert!(!remote_state.media.contains_key(&source));
+        client.app.jobs.stop();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_drive_copy_uses_the_relay_with_verified_local_fallback() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    for file in ["from-relay", "fallback"] {
+        let source = format!("drive:{file}");
+        let key = format!("edit/originals/drive/{file}/Footage.mp4");
+        let path = home.path().join(file);
+        let data = b"same footage";
+        std::fs::write(&path, data).unwrap();
+        if file == "from-relay" {
+            world
+                .lock()
+                .unwrap()
+                .drive
+                .insert(file.to_owned(), ("Footage.mp4".into(), data.to_vec()));
+        }
+        cloud_media::upload_later(
+            &client.app,
+            cloud_media::Upload {
+                file: path.to_string_lossy().into_owned(),
+                source: source.clone(),
+                size: data.len() as u64,
+                duration: 1.,
+                original_key: key.clone(),
+                upload_original: true,
+                proxy: None,
+                local: None,
+                remove_after: None,
+                name: Some("Footage.mp4".into()),
+            },
+        );
+        until("drive recording is ready", || {
+            world
+                .lock()
+                .unwrap()
+                .media
+                .get(&source)
+                .is_some_and(|r| r["originalReady"] == true)
+        })
+        .await;
+        let remote = world.lock().unwrap();
+        assert_eq!(remote.objects[&key], data);
+        assert_eq!(remote.media[&source]["originalKey"], key);
+        assert!(remote
+            .calls
+            .iter()
+            .any(|(route, body)| route == "jobs/status" && body["id"] == file));
+        assert_eq!(
+            remote
+                .calls
+                .iter()
+                .any(|(route, body)| route == "mock:objectPut" && body["key"] == key),
+            file == "fallback"
+        );
+    }
 }

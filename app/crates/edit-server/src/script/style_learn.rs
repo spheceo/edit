@@ -29,7 +29,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::asking::{self, Turn};
-use super::jobs::{Job, Outcome, Work};
+use super::jobs::{Job, Outcome};
 use super::scripting::{self, Message, Revision};
 use super::{chat, finder, links, reading, store, styles};
 use crate::ask_claude::{OPUS, SONNET};
@@ -915,10 +915,12 @@ fn learn_schema() -> Value {
 }
 
 /// What was learned: the style's title, what the chat says of it, and what else the message asks.
-struct Learned {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Learned {
     title: String,
     said: String,
     also: String,
+    #[serde(alias = "costUsd")]
     cost: f64,
 }
 
@@ -1427,43 +1429,53 @@ fn kept_line(title: &str, channel: &str, again: bool, default: bool, here: bool)
 
 /// Starts learning the style a message to script `id` asks for, then what else it asks (its first build when `build`).
 pub fn start(app: &Arc<App>, id: &str, asked: &Message, build: bool) -> Result<Value, String> {
-    let data = super::data_of(app);
-    let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
-    let title = store::read(&dir)
-        .map(|script| store::text(&script, "title").to_owned())
-        .unwrap_or_default();
-    let (app_run, id_run, asked) = (Arc::clone(app), id.to_owned(), asked.clone());
-    let work = Work {
-        kind: "style",
-        what: "learning a style".to_owned(),
-    };
-    app.script
-        .jobs
-        .start(&data, id, &title, work, move |job| async move {
-            learn(&app_run, &job, &id_run, &dir, &asked, build).await
-        })
+    super::recovery::start(
+        app,
+        id,
+        super::recovery::Task::Style {
+            asked: asked.clone(),
+            build,
+            learned: None,
+        },
+    )
 }
 
 /// Learns the style a message asks for from what it brings, keeps it, says so in the chat, and hands on to whatever else
 /// the message asks (or the first build). One that turns out not to ask for a style goes on as it would have.
-async fn learn(
+pub(super) async fn learn(
     app: &Arc<App>,
     job: &Job,
-    id: &str,
     dir: &Path,
     asked: &Message,
     build: bool,
+    resumed: bool,
+    learned: Option<Learned>,
 ) -> Outcome {
-    let script = store::read(dir).map_err(|error| error.message)?;
-    let request = asked.text.trim();
-    let attached = links::attached_names(dir, &asked.files);
-    chat::asked(dir, &scripting::said_of(request, build), false, &attached);
-    let learned = match learn_now(app, job, dir, &script, request, build).await {
-        Ok(Some(learned)) => learned,
-        Ok(None) => return hand_on(app, job, id, dir, asked, build).await,
-        Err(error) => return Err(scripting::failed(job, dir, error, None)),
+    let id = &job.id;
+    let learned = if let Some(done) = learned {
+        done
+    } else {
+        let script = store::read(dir).map_err(|error| error.message)?;
+        let request = asked.text.trim();
+        let attached = links::attached_names(dir, &asked.files);
+        chat::asked(dir, &scripting::said_of(request, build), resumed, &attached);
+        let learned = match learn_now(app, job, dir, &script, request, build).await {
+            Ok(Some(learned)) => learned,
+            Ok(None) => return hand_on(app, job, id, dir, asked, build).await,
+            Err(error) => return Err(scripting::failed(job, dir, error, None)),
+        };
+        super::recovery::checkpoint(
+            job,
+            &script,
+            Some(super::recovery::Task::Style {
+                asked: asked.clone(),
+                build,
+                learned: Some(learned.clone()),
+            }),
+        );
+        job.say(dir, &learned.said, Some(learned.cost), false);
+        learned
     };
-    job.say(dir, &learned.said, Some(learned.cost), false);
     job.check()?;
     // Footage attached beside the references comes into the script first (never a reference: those are only learned
     // from), then what was asked.

@@ -21,7 +21,7 @@ pub(super) struct PlayFirst(Option<Instant>);
 impl PlayFirst {
     pub(super) fn waiting(&mut self, app: &crate::App, render: &super::Running) -> bool {
         let playing = app.blocks.playing();
-        let busy = app.blocks.viewer_busy();
+        let busy = app.blocks.viewer_busy() || app.blocks.link_held();
         if !playing && !busy {
             return false;
         }
@@ -129,7 +129,17 @@ impl Line {
         }
     }
 
+    #[cfg(test)]
     fn admit(&mut self, id: u64, now: Instant, active: &[String]) -> bool {
+        self.admit_if(id, now, active, |_, _| true)
+    }
+    fn admit_if(
+        &mut self,
+        id: u64,
+        now: Instant,
+        active: &[String],
+        eligible: impl Fn(&str, bool) -> bool,
+    ) -> bool {
         let held = self.requests.values().filter_map(|r| r.held);
         let software = held.clone().any(|h| !h.software);
         if software && held.filter(|h| h.software).count() >= self.extra {
@@ -138,7 +148,11 @@ impl Line {
         let best = self
             .requests
             .iter()
-            .filter(|(_, r)| r.held.is_none() && (!software || r.software))
+            .filter(|(_, r)| {
+                r.held.is_none()
+                    && (!software || r.software)
+                    && eligible(&r.project, self.urgent(r))
+            })
             .min_by_key(|(key, r)| {
                 (
                     self.priority(r, now, active),
@@ -168,7 +182,18 @@ impl Line {
         true
     }
 
+    #[cfg(test)]
     fn yield_now(&self, id: u64, now: Instant, active: &[String]) -> bool {
+        self.yield_if(id, now, active, |_, _| true)
+    }
+
+    fn yield_if(
+        &self,
+        id: u64,
+        now: Instant,
+        active: &[String],
+        eligible: impl Fn(&str, bool) -> bool,
+    ) -> bool {
         let Some(r) = self.requests.get(&id) else {
             return false;
         };
@@ -182,7 +207,7 @@ impl Line {
         };
         self.requests
             .values()
-            .filter(|other| other.held.is_none())
+            .filter(|other| other.held.is_none() && eligible(&other.project, self.urgent(other)))
             .any(|other| {
                 if other.project == r.project {
                     return !self.urgent(r) && self.urgent(other);
@@ -245,6 +270,7 @@ impl Turns {
         Ticket {
             turns: Arc::clone(self),
             id,
+            heavy: Mutex::default(),
         }
     }
 
@@ -294,24 +320,43 @@ impl Drop for Interest {
 pub(super) struct Ticket {
     turns: Arc<Turns>,
     id: u64,
+    heavy: Mutex<Option<crate::scheduler::Lease>>,
 }
 
 impl Ticket {
     pub(super) async fn take(&self, app: &crate::App, render: &super::Running) -> bool {
         while !render.cancelled() {
             let changed = self.turns.updated.notified();
-            let active = app.agent.running_projects();
-            if self
-                .turns
-                .line
-                .lock()
-                .admit(self.id, Instant::now(), &active)
+            let machine = app.scheduler.changed.notified();
+            let (mut active, paused) = app.agent.heavy_projects();
+            active.extend(app.platform.cleaner.recent(crate::files::now_ms()));
+            active.sort();
+            active.dedup();
+            let view = app.scheduler.snapshot(app);
             {
-                self.turns.wake();
-                return true;
+                let mut line = self.turns.line.lock();
+                if line.admit_if(self.id, Instant::now(), &active, |project, urgent| {
+                    !paused.contains(project) && !view.holds_render(urgent, false)
+                }) {
+                    let urgent = line.requests.get(&self.id).is_some_and(|r| line.urgent(r));
+                    // Admission also checks the shared budget atomically: a clean
+                    // may have just taken the last free place.
+                    if let Some(lease) =
+                        app.scheduler
+                            .render(&active, &render.project, &render.name, urgent)
+                    {
+                        *self.heavy.lock() = Some(lease);
+                        self.turns.wake();
+                        return true;
+                    }
+                    line.release(self.id, Instant::now());
+                }
             }
-            // Age and foreground activity can change without a queue event.
-            let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;
+            tokio::select! {
+                _=changed=>{},
+                _=machine=>{},
+                _=tokio::time::sleep(Duration::from_secs(1))=>{},
+            }
         }
         false
     }
@@ -328,15 +373,23 @@ impl Ticket {
     }
 
     pub(super) fn should_yield(&self, app: &crate::App) -> bool {
-        let active = app.agent.running_projects();
-        self.turns
-            .line
-            .lock()
-            .yield_now(self.id, Instant::now(), &active)
+        let (mut active, paused) = app.agent.heavy_projects();
+        active.extend(app.platform.cleaner.recent(crate::files::now_ms()));
+        active.sort();
+        active.dedup();
+        let view = app.scheduler.snapshot(app);
+        let line = self.turns.line.lock();
+        line.requests
+            .get(&self.id)
+            .is_some_and(|r| paused.contains(&r.project) || view.holds_render(line.urgent(r), true))
+            || line.yield_if(self.id, Instant::now(), &active, |project, urgent| {
+                !paused.contains(project) && !view.holds_render(urgent, true)
+            })
     }
 
     pub(super) fn release(&self) {
         self.turns.line.lock().release(self.id, Instant::now());
+        self.heavy.lock().take();
         self.turns.wake();
     }
 }
@@ -379,6 +432,7 @@ mod tests {
         assert!(line.admit(a, now, &[]));
         assert!(!line.yield_now(a, now, &[]));
         assert!(line.yield_now(a, now + SLICE, &[]));
+        assert!(!line.yield_if(a, now + SLICE, &[], |project, _| project != "b"));
         line.release(a, now + SLICE);
         assert!(line.admit(b, now + SLICE, &[]));
         line.release(b, now + SLICE);

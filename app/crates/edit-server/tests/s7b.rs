@@ -848,6 +848,8 @@ async fn the_script_tools_research_answer_the_import_and_reset_the_edit() {
         2,
         "{recovery}"
     );
+    assert!(recovery.get("subtitle_coverage").is_some(), "{recovery}");
+    assert_eq!(app.store.get(&id).unwrap().rev, live.rev);
     assert_eq!(recovery["unresolved_blocks"], json!([]), "{recovery}");
     let realigned = ok(&client, &id, "realign_script", json!({})).await;
     assert_eq!(

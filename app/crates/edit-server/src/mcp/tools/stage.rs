@@ -9,7 +9,6 @@
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
-use futures_util::stream::{self, StreamExt};
 use serde_json::{json, Map, Value};
 
 use crate::mcp::registry::{Answer, Content, Failure, ToolCall};
@@ -165,15 +164,14 @@ async fn prepare_sounds(call: &ToolCall, ids: &[String]) -> Result<(), String> {
     for id in unique {
         sounds.push(crate::library::find(&call.app, id).await?);
     }
-    let fetched: Vec<Result<std::path::PathBuf, String>> = stream::iter(sounds)
+    let work = sounds
+        .into_iter()
         .map(|sound| {
             let app = std::sync::Arc::clone(&call.app);
             async move { crate::library::file(&app, &sound).await }
         })
-        .buffered(3)
-        .collect()
-        .await;
-    for one in fetched {
+        .collect();
+    for one in crate::limited::ordered(work, 3).await {
         one?;
     }
     Ok(())

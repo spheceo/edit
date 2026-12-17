@@ -1,15 +1,43 @@
 // Cache video-only pieces by the exporter's frame hash. Join them with the
 // current export's audio so a sound-only fix never reuses an old soundtrack.
-use super::{ffmpeg, run_tool, Arc, Path, Stop, TOOL_MOST};
+use super::{ffmpeg, run_tool_reporting, Arc, Path, Stop, TOOL_MOST};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+
+#[derive(Clone)]
+pub(super) struct Progress {
+    pub app: std::sync::Weak<crate::App>,
+    pub project: String,
+    pub duration: f64,
+}
+
+impl Progress {
+    pub fn update(&self, seconds: f64) {
+        if self.duration <= 0. || !seconds.is_finite() {
+            return;
+        }
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let percent = (100. * seconds / self.duration).clamp(0., 99.).floor();
+        let mut shares = app.reviews.sharing.lock();
+        if let Some(line) = shares.get_mut(&self.project) {
+            if line != "cancelling" {
+                *line = format!("making the review copy {percent}%");
+            }
+        }
+        drop(shares);
+        app.jobs.beat(&super::share_key(&self.project));
+    }
+}
 
 async fn encode(
     mut args: Vec<String>,
     output: &Path,
     hardware: bool,
     stop: &Arc<Stop>,
+    progress: Option<&Progress>,
 ) -> Result<(), String> {
     let partial = output.with_extension("partial.mp4");
     let codec = if hardware {
@@ -18,7 +46,7 @@ async fn encode(
         &["-c:v", "libx264", "-preset", "veryfast", "-crf", "26"][..]
     };
     args.extend(codec.iter().map(|s| s.to_string()));
-    finish(args, &partial, output, stop).await
+    finish(args, &partial, output, stop, progress).await
 }
 
 async fn finish(
@@ -26,9 +54,13 @@ async fn finish(
     partial: &Path,
     output: &Path,
     stop: &Arc<Stop>,
+    progress: Option<&Progress>,
 ) -> Result<(), String> {
+    if progress.is_some() {
+        args.extend(["-progress".to_owned(), "pipe:1".to_owned()]);
+    }
     args.push(partial.to_string_lossy().into_owned());
-    let result = run_tool(args, stop, TOOL_MOST)
+    let result = run_tool_reporting(args, stop, TOOL_MOST, progress.cloned())
         .await
         .and_then(|_| std::fs::rename(partial, output).map_err(|e| e.to_string()));
     if result.is_err() {
@@ -52,6 +84,7 @@ pub(super) async fn whole(
     dest: &Path,
     stop: &Arc<Stop>,
     hardware: bool,
+    progress: Option<&Progress>,
 ) -> Result<(), String> {
     let mut args = command();
     args.extend(
@@ -71,14 +104,18 @@ pub(super) async fn whole(
         ]
         .map(String::from),
     );
-    if hardware && cfg!(target_os = "macos") && encode(args.clone(), dest, true, stop).await.is_ok()
+    if hardware
+        && cfg!(target_os = "macos")
+        && encode(args.clone(), dest, true, stop, progress)
+            .await
+            .is_ok()
     {
         return Ok(());
     }
     if stop.flag.load(Ordering::Acquire) {
         return Err("the share was cancelled".into());
     }
-    encode(args, dest, false, stop).await
+    encode(args, dest, false, stop, progress).await
 }
 
 /// Concatenating without re-encoding uses the first piece's SPS/PPS for
@@ -155,6 +192,7 @@ pub(super) async fn pieces(
     source: &Path,
     dest: &Path,
     stop: &Arc<Stop>,
+    progress: Option<&Progress>,
 ) -> Result<bool, String> {
     let Some(last) = crate::export_bar::last_chunks(folder) else {
         return Ok(false);
@@ -210,11 +248,14 @@ pub(super) async fn pieces(
                 ]
                 .map(String::from),
             );
-            encode(args, &piece, hardware, stop).await?;
+            encode(args, &piece, hardware, stop, None).await?;
         }
         list.push_str(&format!("file '{name}'\n"));
         keep.insert(name);
         pieces.push(piece);
+        if let Some(progress) = progress {
+            progress.update(at as f64 / last.fps);
+        }
     }
     if pieces.is_empty() {
         return Ok(false);
@@ -251,7 +292,7 @@ pub(super) async fn pieces(
         ]
         .map(String::from),
     );
-    finish(args, &dest.with_extension("partial.mp4"), dest, stop).await?;
+    finish(args, &dest.with_extension("partial.mp4"), dest, stop, None).await?;
     for path in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = path.file_name();
         if name

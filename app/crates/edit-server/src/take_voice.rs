@@ -320,6 +320,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_known_take_in_another_voice_is_a_mismatch() {
+        let mut project = Project::new("id".into(), "example".into(), Default::default());
+        let mut blocks = vec![];
+        for (i, id) in ["old", "new", "unknown", "recording"].iter().enumerate() {
+            let name = if *id == "recording" {
+                "Narration take 4.wav"
+            } else {
+                "Case (voice-over) - Cut-in 1.mp3"
+            };
+            let by = match *id {
+                "old" | "new" => {
+                    Some(json!({"voice_id":id,"voice_name":id,"model":"eleven_v4","made_ms":0}))
+                }
+                _ => None,
+            };
+            project.media.push(serde_json::from_value(json!({"id":id,"name":name,"path":"/take.mp3","kind":"audio","duration":2,"has_audio":true,"spoken_by":by})).unwrap());
+            let clip = format!("c-{id}");
+            project.clips.push(serde_json::from_value(json!({"id":clip,"type":"audio","track":"a1","media":id,"start":90*i,"duration":60})).unwrap());
+            blocks.push(json!({"kind":"narration","text":id,"voiceover":clip}));
+        }
+        project.script = Some(serde_json::from_value(json!({"blocks":blocks})).unwrap());
+        let rows = cut_in_voices(&project, Some(&("new".into(), "New Voice".into())));
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["mismatch"].as_bool().unwrap())
+                .collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["voice"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "old · eleven_v4",
+                "new · eleven_v4",
+                "unknown voice",
+                "recording"
+            ]
+        );
+    }
+
+    #[test]
     fn takes_and_days_are_named_as_the_page_names_them() {
         assert!(edits_take("1986 (voice-over) - Cut-in 3 (t17).mp3"));
         assert!(edits_take("Felons (case 2) - Added case line 1 (t2).mp3"));

@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 
 use super::jobs::{Job, Outcome};
 use super::scripting::{self, Message, Revision};
-use super::{chat, media, speech, store, streamed, tidy, work};
+use super::{media, speech, store, streamed, tidy, work};
 use crate::links::Link;
 use crate::transcribe::Transcript;
 use crate::{diag, App};
@@ -294,23 +294,15 @@ pub fn start(
     urls: Vec<String>,
     build: bool,
 ) -> Result<Value, String> {
-    let data = super::data_of(app);
-    let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
-    let title = store::read(&dir)
-        .map(|script| store::text(&script, "title").to_owned())
-        .unwrap_or_default();
-    let (app_run, id_run, asked) = (Arc::clone(app), id.to_owned(), asked.clone());
-    let work = super::jobs::Work {
-        kind: "link",
-        what: "adding the footage".to_owned(),
-    };
-    app.script
-        .jobs
-        .start(&data, id, &title, work, move |job| async move {
-            let said = scripting::said_of(&asked.text, build);
-            chat::asked(&dir, &said, false, &attached_names(&dir, &asked.files));
-            add_footage(&app_run, &job, &id_run, &dir, &asked, &urls, build).await
-        })
+    super::recovery::start(
+        app,
+        id,
+        super::recovery::Task::Link {
+            asked: asked.clone(),
+            urls,
+            build,
+        },
+    )
 }
 
 /// Adds the footage a message brings, its message in the chat already, then revises the script on its words (or builds
@@ -381,6 +373,15 @@ pub async fn add_footage(
         said: None,
         own: false,
     };
+    super::recovery::checkpoint(
+        job,
+        &now,
+        Some(super::recovery::Task::FollowUp {
+            say: false,
+            request: revision.request.clone(),
+            focus: revision.focus.clone(),
+        }),
+    );
     scripting::revise(app, job, id, dir, &revision).await
 }
 
@@ -460,21 +461,18 @@ struct Ready {
 
 /// Refuses a recording this computer has no room to add: `size` still to come down, its piece of the preview, and the
 /// preview copied with it on the end.
-fn check_room(dir: &Path, size: f64, ms: f64) -> Result<(), String> {
+fn check_room(app: &App, dir: &Path, size: f64, ms: f64) -> Result<(), String> {
     // The preview's bytes a millisecond, and the piece kept beside the copy it's joined into.
     let pieces = if ms > 0.0 { ms * 125.0 } else { size / 5.0 };
     let base = std::fs::metadata(store::proxy_path(dir)).map_or(0.0, |meta| meta.len() as f64);
     let need = size + pieces * 2.0 + base + 1_000_000_000.0;
-    let has = crate::cache_cleanup::free_bytes(dir) as f64;
-    if has >= need {
-        return Ok(());
-    }
-    Err(crate::export_bar::room_line(
+    crate::cache_cleanup::admit(
+        app,
+        dir,
+        need.ceil() as u64,
         "Adding this footage",
-        need,
-        has,
         "try again",
-    ))
+    )
 }
 
 /// Where a recording's file is read from (a path here, or the cloud's address), and the name it came as.
@@ -610,7 +608,7 @@ async fn prepare(
     names: &[String],
 ) -> Result<Ready, String> {
     job.check()?;
-    check_room(dir, 0.0, 0.0)?;
+    check_room(app, dir, 0.0, 0.0)?;
     job.stage(&format!("Downloading “{}”", piece.named()));
     let got = scripting::or_stopped(job, fetch(app, dir, piece)).await??;
     let title = piece.title.clone().unwrap_or_else(|| title_of(&got.name));
@@ -620,7 +618,7 @@ async fn prepare(
     if found.duration_ms <= 0.0 || (!found.video && !found.audio) {
         return Err(format!("{title} has no length, picture or sound"));
     }
-    check_room(dir, 0.0, found.duration_ms)?;
+    check_room(app, dir, 0.0, found.duration_ms)?;
     let slot = slot_of(&piece.key);
     let segment = dir.join(WORK).join("segments").join(format!("{slot}.mp4"));
     if !media::readable(&segment).await {
@@ -1032,7 +1030,21 @@ async fn join_on(
     // was, so asking again joins onto the same footage, never onto a preview that has the videos already.
     let written = store::written(&before);
     let original = proxy.to_string_lossy().into_owned();
-    app.script
+    let gate = app.script.save_lock(dir);
+    let _held = gate.lock();
+    job.check()?;
+    let current = store::read(dir).map_err(|e| e.message)?;
+    if current.get("revision") != before.get("revision")
+        || current.get("channel") != before.get("channel")
+        || store::words(&current) != store::words(&before)
+        || store::parts(&current) != store::parts(&before)
+    {
+        return Err(
+            "The script changed before the joined footage could be saved. Ask again.".into(),
+        );
+    }
+    let saved = app
+        .script
         .update(
             dir,
             |script| {
@@ -1097,6 +1109,7 @@ async fn join_on(
             "The new preview couldn't take the old one's place: {error}"
         ));
     }
+    super::recovery::checkpoint(job, &saved, None);
     let _ = tidy::keep_peaks(dir, &peaks);
     if base != proxy {
         let _ = std::fs::remove_file(&base);

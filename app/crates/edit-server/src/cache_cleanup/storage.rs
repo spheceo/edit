@@ -1,0 +1,212 @@
+//! Space needed before a write, including the bytes claimed by concurrent
+//! preview fills. Cleanup always uses the normal project and retention rules.
+use super::{measured_free, Limits, KEEP_FREE_BYTES};
+use crate::{
+    export_bar::{device_of, room_line},
+    files::now_ms,
+    App,
+};
+use std::path::Path;
+
+const GB: u64 = 1_000_000_000;
+const ROOM_EVERY_MS: u64 = 300_000;
+
+pub(crate) fn work_floor(memory: u64) -> u64 {
+    if memory <= 8 << 30 {
+        3 * GB
+    } else {
+        2 * GB
+    }
+}
+
+pub(crate) fn cache_floor() -> u64 {
+    work_floor(crate::memory::total_memory()) + GB
+}
+
+/// The minimum for this write, and the higher goal for the cleaner.
+/// The cleaner sees filesystem free space, before claims are subtracted.
+fn targets(bytes: u64, claimed: u64, memory: u64) -> (u64, u64) {
+    let writing = bytes.saturating_add(claimed);
+    (
+        writing.saturating_add(work_floor(memory)),
+        writing.saturating_add(KEEP_FREE_BYTES),
+    )
+}
+
+fn may_fit(free: u64, minimum: u64, reclaimable: Option<u64>) -> bool {
+    reclaimable.is_none_or(|bytes| free.saturating_add(bytes) >= minimum)
+}
+
+fn reclaimable(app: &App, dir: &Path) -> Option<u64> {
+    let disk = device_of(dir)?;
+    if device_of(&app.store.cache_dir()) != Some(disk) {
+        return Some(0);
+    }
+    app.platform.cleaner.ledger.may_go(disk)
+}
+
+fn clean(app: &App, wanted: u64) {
+    let ctx = crate::platform::cache_context(app);
+    if measured_free(&ctx.cache).is_none_or(|free| free >= wanted) {
+        return;
+    }
+    app.platform.cleaner.pass(
+        &ctx,
+        &Limits {
+            free_bytes: wanted,
+            ..Default::default()
+        },
+        now_ms(),
+    );
+}
+
+fn take_turn(last: &mut Option<u64>, now: u64) -> bool {
+    if last.is_some_and(|at| now.saturating_sub(at) < ROOM_EVERY_MS) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Job recovery and speculative work never block behind a cleanup pass.
+pub(crate) fn ask_for_room(app: &App, wanted: u64) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let cleaner = &app.platform.cleaner;
+    let Some(weak) = cleaner.owner.get().cloned() else {
+        return;
+    };
+    if !take_turn(&mut cleaner.room_asked.lock(), now_ms()) {
+        return;
+    }
+    handle.spawn_blocking(move || {
+        if let Some(app) = weak.upgrade() {
+            clean(&app, wanted);
+        }
+    });
+}
+
+/// A waiting job should neither consume the reserve nor evict anything
+/// for a request that cannot fit even if every eligible copy were gone.
+pub(crate) fn room_to_go_on(app: &App, bytes: u64) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let dir = app.store.cache_dir();
+    let Some(free) = measured_free(&dir) else {
+        return true;
+    };
+    let (minimum, _) = targets(
+        bytes,
+        crate::cloud_media::claimed_bytes(app),
+        crate::memory::total_memory(),
+    );
+    if free >= minimum {
+        return true;
+    }
+    if may_fit(free, minimum, reclaimable(app, &dir)) {
+        ask_for_room(app, minimum);
+    }
+    false
+}
+
+/// If the write fits, cleaning towards 15 GB can continue in the background.
+/// If it does not, wait for a pass and recheck both claims and free space.
+pub(crate) fn admit(
+    app: &App,
+    dir: &Path,
+    bytes: u64,
+    what: &str,
+    retry: &str,
+) -> Result<(), String> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let Some(free) = measured_free(dir) else {
+        return Ok(());
+    };
+    let claimed = crate::cloud_media::claimed_bytes(app);
+    let memory = crate::memory::total_memory();
+    let (minimum, wanted) = targets(bytes, claimed, memory);
+    if free >= wanted {
+        return Ok(());
+    }
+    let most = reclaimable(app, dir);
+    if free >= minimum {
+        if most != Some(0) {
+            ask_for_room(app, wanted);
+        }
+        return Ok(());
+    }
+    if may_fit(free, minimum, most) {
+        clean(app, wanted);
+    }
+    let Some(free) = measured_free(dir) else {
+        return Ok(());
+    };
+    let available = free.saturating_sub(crate::cloud_media::claimed_bytes(app));
+    let need = bytes.saturating_add(work_floor(memory));
+    if available < need {
+        Err(room_line(what, need as f64, available as f64, retry))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn work_and_footage_reserves_follow_ram_and_claims_not_disk_size() {
+        assert_eq!(KEEP_FREE_BYTES, 15 * GB);
+        for (ram, floor) in [
+            (8 << 30, 3 * GB),
+            ((8 << 30) + 1, 2 * GB),
+            (24 << 30, 2 * GB),
+        ] {
+            let (minimum, target) = targets(11 * GB, 3 * GB, ram);
+            assert_eq!(minimum, 14 * GB + floor);
+            assert_eq!(target, 29 * GB);
+            assert!(!may_fit(minimum - GB - 1, minimum, Some(GB)));
+            assert!(may_fit(minimum - GB, minimum, Some(GB)));
+            assert!(may_fit(0, minimum, None));
+        }
+    }
+
+    // Free space snapshots in the last Bun storage_machines fixture.
+    #[test]
+    fn historical_disk_profiles_keep_their_recordings_above_the_cache_reserve() {
+        let work = [2 * GB, 11 * GB / 2, 12 * GB, 53 * GB];
+        for (machine, free, count) in [
+            ("JJ", 41, 3),
+            ("Marc", 113, 4),
+            ("Sphe", 17, 1),
+            ("kenobi", 24, 2),
+        ] {
+            let kept = work
+                .iter()
+                .filter(|&&bytes| targets(bytes, 0, 8 << 30).1 <= free * GB)
+                .count();
+            assert_eq!(kept, count, "{machine}");
+        }
+        for bytes in work {
+            for memory in [8 << 30, 16 << 30] {
+                let (minimum, wanted) = targets(bytes, 0, memory);
+                assert!(minimum <= wanted);
+                for free in 0..=80 {
+                    assert_eq!(may_fit(free * GB, minimum, Some(0)), free * GB >= minimum);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn background_room_requests_share_a_five_minute_limit() {
+        let mut last = None;
+        assert!(take_turn(&mut last, 0));
+        assert!(!take_turn(&mut last, 299_999));
+        assert!(take_turn(&mut last, 300_000));
+        assert!(!take_turn(&mut last, 300_000));
+    }
+}

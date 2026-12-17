@@ -76,6 +76,9 @@ fn retime(
     hi: f64,
     voices: &mut turns::Voices,
 ) -> Result<Vec<Value>, String> {
+    if rough.is_empty() || heard.is_empty() {
+        return Ok(rough.to_vec());
+    }
     let own = rough
         .iter()
         .map(|w| transcribe::normal(store::text(w, "text")))
@@ -162,6 +165,16 @@ fn retime(
             continue;
         }
         let prior = j.checked_sub(1).and_then(|n| anchors.get(n).copied());
+        // A caption-only word borrows the surrounding voice evidence, so it
+        // cannot break the hearing into several artificial turns.
+        if let Some(voice) = prior
+            .or(next)
+            .and_then(|(index, _, _)| rough.get(index))
+            .and_then(|anchor| voices.get(store::text(anchor, "id")))
+            .cloned()
+        {
+            voices.insert(store::text(word, "id").to_owned(), voice);
+        }
         let old = num(word, "startMs");
         let length = (num(word, "endMs") - old).max(1.);
         let at = match (prior, next) {
@@ -264,6 +277,209 @@ impl<'a> Mapping<'a> {
     }
 }
 
+// Recover positions from the old transcript, not the stored ids. An
+// earlier exact pass may already have inserted new words between them.
+fn plan_of(script: &Value) -> Option<Value> {
+    let words = tidy::words_of(script);
+    let parts = store::parts(script);
+    let mut items = vec![];
+    let mut open: Option<(usize, usize, usize)> = None;
+    let close = |run: &mut Option<(usize, usize, usize)>, items: &mut Vec<Value>| {
+        if let Some((first, last, _)) = run.take() {
+            items.push(json!({"kind":"clip","firstWordId":format!("w{first}"),"lastWordId":format!("w{last}")}));
+        }
+    };
+    for c in store::clips(script) {
+        if store::is_cut_in(c) {
+            close(&mut open, &mut items);
+            let mut item = json!({"kind":"cut-in","narration":store::text(c,"narration")});
+            if let Some(link) = c.get("reuse") {
+                store::object(&mut item).insert("reuseLink".into(), link.clone());
+            }
+            items.push(item);
+            continue;
+        }
+        let (start, end) = (num(c, "startMs"), num(c, "endMs"));
+        let first = words.partition_point(|w| w.start < start);
+        let stop = words.partition_point(|w| w.start < end);
+        let last = first + words.get(first..stop)?.iter().rposition(|w| w.end <= end)?;
+        let part = tidy::part_at(parts, start);
+        match &mut open {
+            Some((_, previous, group)) if first == *previous + 1 && *group == part => {
+                *previous = last;
+            }
+            _ => {
+                close(&mut open, &mut items);
+                open = Some((first, last, part));
+            }
+        }
+    }
+    close(&mut open, &mut items);
+    Some(json!({"items":items,"report":"","undated":true}))
+}
+
+// The compiler issues new ids. Keep the original ids where there is
+// still a matching item, and move a joined piece's notes onto the first
+// word it used to play. Producer edits take precedence over generated notes.
+fn inherit(before: &[tidy::Clip], after: &mut [tidy::Clip], map: &Mapping<'_>) -> bool {
+    let mut cards = after.iter_mut().filter(|clip| clip.cut_in);
+    for old in before.iter().filter(|c| c.cut_in) {
+        let Some(card) = cards.next() else {
+            return false;
+        };
+        if card.body.get("narration") != old.body.get("narration") {
+            return false;
+        }
+        *card = old.clone();
+    }
+    if cards.next().is_some() {
+        return false;
+    }
+    let mut assigned = std::collections::HashSet::new();
+    for old in before.iter().filter(|c| !c.cut_in) {
+        let first = map.old.partition_point(|w| w.start < old.start);
+        let word = map.old.get(first).filter(|w| w.start < old.end);
+        let at = word
+            .and_then(|w| map.by_id.get(w.id.as_str()))
+            .and_then(|i| map.words.get(*i))
+            .map(|w| w.start);
+        let Some(at) = at else { return false };
+        let Some((index, target)) = after
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, c)| !c.cut_in && c.start <= at && c.end > at)
+            .min_by_key(|(i, _)| assigned.contains(i))
+        else {
+            return false;
+        };
+        let first = assigned.insert(index);
+        if first {
+            if let Some(id) = old.body.get("id") {
+                target.body.insert("id".into(), id.clone());
+            }
+        }
+        let Some(notes) = old.body.get("notes").filter(|v| v.is_array()) else {
+            continue;
+        };
+        let mut moved = target.clone();
+        moved.body.insert("notes".into(), notes.clone());
+        tidy::retime_notes(old, &mut moved, map.old, map.words);
+        let mut kept = target
+            .body
+            .get("notes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for note in moved
+            .body
+            .get("notes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            kept.retain(|n| {
+                (note.get("id").is_none() || n.get("id") != note.get("id"))
+                    && !(first
+                        && n.get("text") == note.get("text")
+                        && n.get("anchor") == note.get("anchor"))
+            });
+            kept.push(note.clone());
+        }
+        target.body.insert("notes".into(), Value::Array(kept));
+    }
+    true
+}
+
+pub fn start(app: &std::sync::Arc<App>, id: &str) -> Result<Value, String> {
+    super::recovery::start(app, id, super::recovery::Task::Exact)
+}
+
+pub(super) async fn manual(
+    app: &std::sync::Arc<App>,
+    dir: &Path,
+    job: &super::jobs::Job,
+) -> super::jobs::Outcome {
+    let script = store::read(dir).map_err(|e| e.message)?;
+    if !store::truthy(script.get("rough")) && !store::truthy(script.get("captions")) {
+        return Err(
+            "Only footage with rough words (YouTube's captions or Apple's) needs hearing exactly."
+                .into(),
+        );
+    }
+    if !store::clips(&script).iter().any(store::is_cut_in) {
+        return Err("Build the script first.".into());
+    }
+    let report = match resume_cut(app, dir, &script, job).await {
+        Ok(Some(report)) => report,
+        Ok(None) => "The chosen footage was heard exactly before.".to_owned(),
+        Err(_) if waits(app, &job.id) => {
+            "The exact hearing waits for transcription credit. Edit tries again every 30 minutes."
+                .to_owned()
+        }
+        Err(error) => return Err(error),
+    };
+    job.check()?;
+    job.say(dir, &report, None, false);
+    Ok((report, 0.))
+}
+
+pub(super) async fn resume_cut(
+    app: &std::sync::Arc<App>,
+    dir: &Path,
+    script: &Value,
+    job: &super::jobs::Job,
+) -> Result<Option<String>, String> {
+    let spans = stretches(script);
+    if spans.is_empty() {
+        app.jobs.end(&credit_key(&job.id));
+        return Ok(None);
+    }
+    let peaks = scripting::peaks_of(dir, script, job).await?;
+    let build = Build {
+        plan: plan_of(script).unwrap_or(Value::Null),
+        revision: script.get("revision").cloned().unwrap_or_default(),
+        peaks,
+    };
+    let heard = spans.iter().map(|[a, b]| b - a).sum::<f64>() / 1000.;
+    job.stage(&format!("Hearing the chosen footage exactly: {heard:.1} s"));
+    refine_with(app, dir, Some(build), Some(job)).await
+}
+
+fn said(before: &Value, after: &Value, spans: &[[f64; 2]]) -> String {
+    let heard = spans.iter().map(|[a, b]| b - a).sum::<f64>();
+    let duration = num(before, "durationMs");
+    let original: std::collections::HashMap<_, _> = store::words(before)
+        .iter()
+        .map(|word| (store::text(word, "id"), word))
+        .collect();
+    let (mut retimed, mut respelled, mut added, mut relabelled) = (0, 0, 0, 0);
+    for word in store::words(after) {
+        let Some(old) = original.get(store::text(word, "id")) else {
+            added += 1;
+            continue;
+        };
+        if num(old, "startMs") != num(word, "startMs") || num(old, "endMs") != num(word, "endMs") {
+            retimed += 1
+        }
+        if transcribe::normal(store::text(old, "text"))
+            != transcribe::normal(store::text(word, "text"))
+        {
+            respelled += 1
+        }
+        if old.get("speaker") != word.get("speaker") {
+            relabelled += 1
+        }
+    }
+    let share = if duration > 0. {
+        format!(" ({:.0}%)", (heard * 100. / duration).clamp(1., 100.))
+    } else {
+        String::new()
+    };
+    let count = spans.len();
+    let unit = if count == 1 { "stretch" } else { "stretches" };
+    format!("Heard the chosen footage exactly ({} of {}{share} of the footage, in {count} {unit}): {retimed} words retimed, {respelled} respelled, {added} added, {relabelled} given to another speaker.",super::finder::clock(heard),super::finder::clock(duration))
+}
+
 fn touches(clip: &tidy::Clip, spans: &[[f64; 2]]) -> bool {
     !clip.cut_in
         && spans
@@ -276,7 +492,7 @@ fn touches(clip: &tidy::Clip, spans: &[[f64; 2]]) -> bool {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn silent(clip: &tidy::Clip, peaks: &[f32]) -> bool {
     let index = |at: f64| (at / tidy::PEAK_MS) as usize;
-    let Some(inside) = peaks.get(index(clip.start)..index(clip.end)) else {
+    let Some(inside) = peaks.get(index(clip.start)..index(clip.end).min(peaks.len())) else {
         return false;
     };
     if clip.cut_in || inside.is_empty() {
@@ -291,7 +507,9 @@ fn silent(clip: &tidy::Clip, peaks: &[f32]) -> bool {
     }
     let rank = around.len() * 9 / 10;
     let (_, level, _) = around.select_nth_unstable_by(rank, f32::total_cmp);
-    inside.iter().all(|peak| *peak <= *level * 0.2)
+    // With no measurable reference level a missing or broken waveform
+    // would otherwise drop every newly heard clip next to an older one.
+    *level > 0. && inside.iter().all(|peak| *peak <= *level * 0.2)
 }
 
 fn apply(
@@ -347,8 +565,12 @@ fn apply(
         .and_then(|plan| super::plan::compile(&script, &plan, peaks, false).ok());
     let mut clips = tidy::clips_of(store::clips(&script));
     let mut drop = Vec::new();
-    if let Some(done) = recut {
-        clips = tidy::clips_of(&done.clips);
+    let recut = recut.and_then(|done| {
+        let mut fresh = tidy::clips_of(&done.clips);
+        inherit(&clips, &mut fresh, &map).then_some(fresh)
+    });
+    if let Some(fresh) = recut {
+        clips = fresh;
         drop.extend(clips.iter().map(|clip| silent(clip, peaks)));
     } else {
         for clip in &mut clips {
@@ -407,8 +629,8 @@ pub(crate) fn waits(app: &App, id: &str) -> bool {
         .is_some_and(|job| job.state == crate::jobs::State::Waiting)
 }
 
-pub(crate) async fn refine(app: &App, dir: &Path) -> Result<(), String> {
-    refine_with(app, dir, None).await
+pub(crate) async fn refine(app: &std::sync::Arc<App>, dir: &Path) -> Result<(), String> {
+    refine_with(app, dir, None, None).await.map(|_| ())
 }
 
 pub(super) struct Build {
@@ -417,7 +639,12 @@ pub(super) struct Build {
     pub peaks: Vec<f32>,
 }
 
-pub(super) async fn refine_with(app: &App, dir: &Path, build: Option<Build>) -> Result<(), String> {
+pub(super) async fn refine_with(
+    app: &std::sync::Arc<App>,
+    dir: &Path,
+    build: Option<Build>,
+    job: Option<&super::jobs::Job>,
+) -> Result<Option<String>, String> {
     let id = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -432,7 +659,10 @@ pub(super) async fn refine_with(app: &App, dir: &Path, build: Option<Build>) -> 
         gates.insert(id.to_owned(), std::sync::Arc::downgrade(&gate));
         gate
     };
-    let _turn = gate.lock().await;
+    let _turn = match job {
+        Some(job) => scripting::or_stopped(job, gate.lock()).await?,
+        None => gate.lock().await,
+    };
     let script = store::read(dir).map_err(|e| e.message)?;
     if build
         .as_ref()
@@ -445,7 +675,7 @@ pub(super) async fn refine_with(app: &App, dir: &Path, build: Option<Build>) -> 
         if waits(app, id) {
             app.jobs.end(&credit_key(id));
         }
-        return Ok(());
+        return Ok(None);
     }
     // Like a credit wait, a pass interrupted by an update must resume.
     let mut args = serde_json::Map::new();
@@ -453,9 +683,12 @@ pub(super) async fn refine_with(app: &App, dir: &Path, build: Option<Build>) -> 
     let key = app
         .jobs
         .begin(super::imports::KIND, id, args, "exact", Some("hearing"));
-    let result = run(app, dir, script, spans, build)
-        .await
-        .map_err(|error| unsigned(&error));
+    let pass = run(app, dir, script, spans, build, job);
+    let result = match job {
+        Some(job) => scripting::or_stopped(job, pass).await.and_then(|r| r),
+        None => pass.await,
+    }
+    .map_err(|error| unsigned(&error));
     if let Err(error) = &result {
         if crate::failure::kind_of(&crate::failure::Failure::new(error.as_str()))
             == crate::failure::Kind::Quota
@@ -472,11 +705,11 @@ pub(super) async fn refine_with(app: &App, dir: &Path, build: Option<Build>) -> 
                     ..Default::default()
                 },
             );
-            return result;
+            return result.map(Some);
         }
     }
     app.jobs.end(&key);
-    result
+    result.map(Some)
 }
 
 pub(super) fn after_revision(app: &std::sync::Arc<App>, id: &str, dir: &Path) {
@@ -527,6 +760,7 @@ fn stamp(script: &Value) -> [u8; 32] {
         "corrections",
         "parts",
         "sourceUrl",
+        "channel",
         "durationMs",
         "exact",
     ] {
@@ -539,19 +773,31 @@ fn stamp(script: &Value) -> [u8; 32] {
 }
 
 async fn run(
-    app: &App,
+    app: &std::sync::Arc<App>,
     dir: &Path,
     script: Value,
     spans: Vec<[f64; 2]>,
     build: Option<Build>,
-) -> Result<(), String> {
+    job: Option<&super::jobs::Job>,
+) -> Result<String, String> {
     let source = scripting::footage_path(dir, &script);
     let source = if source.is_file() {
         source.to_string_lossy().into_owned()
+    } else if let Some(url) =
+        super::cloud::preview_url(app, &super::data_of(app), store::text(&script, "id")).await
+    {
+        url
+    } else if let Some(job) = job {
+        job.stage("Bringing the footage back to hear it");
+        super::storage::bring_back(app, &super::data_of(app), &job.id, Some(job), true).await?;
+        job.check()?;
+        let back = scripting::footage_path(dir, &script);
+        if !back.is_file() {
+            return Err("The preview is missing here and in the cloud.".into());
+        }
+        back.to_string_lossy().into_owned()
     } else {
-        super::cloud::preview_url(app, &super::data_of(app), store::text(&script, "id"))
-            .await
-            .ok_or("The preview is missing here and in the cloud.")?
+        return Err("The preview is missing here and in the cloud.".into());
     };
     let revision = script.get("revision").cloned();
     let signature = stamp(&script);
@@ -629,7 +875,13 @@ async fn run(
     let gate = app.script.save_lock(dir);
     let _save = gate.lock();
     let fresh = store::read(dir).map_err(|e| e.message)?;
-    if fresh.get("revision") != revision.as_ref() || stamp(&fresh) != signature {
+    if let Some(job) = job {
+        job.check()?;
+    }
+    if (job.is_none() && app.script.working(store::text(&fresh, "id")))
+        || fresh.get("revision") != revision.as_ref()
+        || stamp(&fresh) != signature
+    {
         return Err(CHANGED.into());
     }
     let saved = app
@@ -658,7 +910,11 @@ async fn run(
         )
         .map_err(|e| e.message)?;
     super::versions::keep(dir, super::versions::Author::Claude, &fresh, &saved);
-    Ok(())
+    if let Some(job) = job {
+        super::recovery::checkpoint(job, &saved, None);
+    }
+    drop(_save);
+    Ok(said(&fresh, &saved, &spans))
 }
 
 #[test]
@@ -770,6 +1026,7 @@ fn plan_positions_follow_ids_and_grow_only_over_the_new_line() {
 
 #[test]
 fn silent_pieces_are_checked_only_on_the_new_footage() {
+    assert!(!silent(&tidy::Clip::footage(2100., 2900.), &[0.0; 500]));
     let peaks = (0..500)
         .map(|i| {
             if (100..150).contains(&i) || (300..350).contains(&i) {
@@ -853,4 +1110,75 @@ fn joined_stretches_use_their_measured_lengths_and_discard_separator_words() {
             [43700., 44000.]
         ]
     );
+}
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+fn manual_plan_joins_one_recording_and_keeps_the_producers_notes() {
+    let script = json!({
+        "words":[
+            {"id":"w99","startMs":100,"endMs":190,"text":"Hello"},
+            {"id":"other","startMs":400,"endMs":480,"text":"Jane."},
+            {"id":"last","startMs":1100,"endMs":1300,"text":"Next"}
+        ],
+        "parts":[{"startMs":0,"durationMs":1000},{"startMs":1000,"durationMs":1000}],
+        "clips":[
+            {"kind":"clip","id":"a","startMs":50,"endMs":220,"notes":[{"id":"a1","text":"retain"}]},
+            {"kind":"clip","id":"b","startMs":370,"endMs":500,"notes":[{"id":"b1","text":"credit"}]},
+            {"kind":"clip","id":"c","startMs":1050,"endMs":1600},
+            {"kind":"cut-in","id":"d","narration":"The end","reuse":"example"}
+        ]
+    });
+    let plan = plan_of(&script).unwrap();
+    assert_eq!(plan["items"][0]["firstWordId"], "w0");
+    assert_eq!(plan["items"][0]["lastWordId"], "w1");
+    assert_eq!(plan["items"][1]["firstWordId"], "w2");
+    assert_eq!(plan["items"][2]["reuseLink"], "example");
+    let words = tidy::words_of(&script);
+    let old = tidy::clips_of(store::clips(&script));
+    let mut after = tidy::clips_of(&[
+        json!({"kind":"clip","id":"new","startMs":50,"endMs":500}),
+        json!({"kind":"clip","id":"next","startMs":1050,"endMs":1600}),
+        json!({"kind":"cut-in","id":"new-card","narration":"The end"}),
+    ]);
+    assert!(inherit(
+        &old,
+        &mut after,
+        &Mapping::new(&words, &words, store::parts(&script))
+    ));
+    assert_eq!(after[0].body["id"], "a");
+    assert_eq!(after[0].body["notes"][1]["text"], "credit");
+    assert_eq!(after[2].body["id"], "d");
+    assert_eq!(after[2].body["reuse"], "example");
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn caption_only_word_is_interpolated_with_its_neighbours_voice() {
+    let rough = [
+        json!({"id":"a","text":"I","startMs":1000,"endMs":1100}),
+        json!({"id":"b","text":"was","startMs":1500,"endMs":2200}),
+        json!({"id":"c","text":"there","startMs":2000,"endMs":2100}),
+    ];
+    let heard = [("I", 2.), ("there", 3.)]
+        .into_iter()
+        .map(|(text, start)| transcribe::Word {
+            text: text.into(),
+            start,
+            end: start + 0.2,
+            speaker: Some("A".into()),
+            confidence: None,
+        })
+        .collect::<Vec<_>>();
+    let mut voices = turns::Voices::new();
+    let fixed = retime(&rough, &heard, 0., 4000., &mut voices).unwrap();
+    assert_eq!(fixed.get(1).map(|w| num(w, "startMs")), Some(2500.));
+    assert_eq!(fixed.get(1).map(|w| num(w, "endMs")), Some(3000.));
+    assert_eq!(voices.get("b").map(String::as_str), Some("A"));
+    let report = said(
+        &json!({"words":rough,"durationMs":8000}),
+        &json!({"words":fixed}),
+        &[[0., 4000.]],
+    );
+    assert!(report.contains("50%") && report.contains("3 words retimed"));
 }

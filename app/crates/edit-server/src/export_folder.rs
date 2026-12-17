@@ -1,7 +1,8 @@
 //! Where this computer's exports go, once someone has picked a folder
 //! (export_folder.ts, `<home>/export-folder.json`). Until then nothing is
 //! saved: exports use the suggested folder (~/Movies/Edit, or ~/Videos/Edit
-//! where Movies isn't a folder) and the editor asks them to choose. A later
+//! where Movies isn't a folder) for the installed home, or a private exports
+//! directory for a development or trial home. A later
 //! export uses the saved folder. The old suggestion stays a place the storage
 //! list may clean, so files written before the change aren't stranded.
 //!
@@ -44,6 +45,16 @@ pub fn default_exports_dir() -> PathBuf {
     }
 }
 
+/// An unset choice in a trial must never replace or reclaim a production export.
+/// EDIT_HOME is intentionally ignored when identifying the installed home.
+pub(crate) fn suggestion(home: &Path) -> PathBuf {
+    if home == user_home().join(".edit") {
+        default_exports_dir()
+    } else {
+        home.join("exports")
+    }
+}
+
 /// `path` with the user's home as `~` (paths.ts `homePath`).
 pub fn home_path(path: &Path) -> String {
     let home = user_home();
@@ -67,7 +78,7 @@ pub fn saved_export_folder(home: &Path) -> Option<String> {
 
 /// Reads the choice. A missing file, bad JSON, or a folder that is gone counts as not chosen.
 pub fn read_export_folder(home: &Path) -> ExportFolder {
-    let suggested = default_exports_dir();
+    let suggested = suggestion(home);
     let saved = saved_export_folder(home)
         .map(PathBuf::from)
         // Keep a saved choice while its drive is silent. Redirecting an
@@ -112,11 +123,7 @@ pub fn default_export_path(home: &Path, project: &Project) -> PathBuf {
 
 /// The saved folder, the suggestion, and `<home>/exports`: the places Edit's exports may be (the storage list).
 pub fn export_roots(home: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![
-        exports_dir(home),
-        default_exports_dir(),
-        home.join("exports"),
-    ];
+    let mut roots = vec![exports_dir(home), suggestion(home), home.join("exports")];
     roots.dedup();
     let mut out: Vec<PathBuf> = Vec::new();
     for root in roots {
@@ -140,7 +147,7 @@ pub fn save_export_folder(home: &Path, given: &str) -> Result<ExportFolder, Stri
         if path.exists() {
             return Err("that isn't a folder".to_owned());
         }
-        if path == default_exports_dir() {
+        if path == suggestion(home) {
             std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
         } else {
             let above = path.parent().filter(|above| above.is_dir());
@@ -166,6 +173,22 @@ pub fn save_export_folder(home: &Path, given: &str) -> Result<ExportFolder, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trial_never_defaults_to_the_installed_exports_or_sweeps_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        assert_eq!(
+            suggestion(&user_home().join(".edit")),
+            default_exports_dir()
+        );
+        assert_eq!(exports_dir(home), home.join("exports"));
+        assert!(!export_roots(home).contains(&default_exports_dir()));
+        assert_eq!(
+            read_export_folder(home).suggested,
+            home.join("exports").to_string_lossy()
+        );
+    }
 
     #[test]
     fn a_folder_is_saved_as_its_real_path_and_read_back() {

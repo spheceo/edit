@@ -272,7 +272,10 @@ fn gb(bytes: i128) -> String {
 
 /// What bringing `total` bytes here would leave under the floor Edit keeps free, said.
 pub fn pull_floor_warning(app: &App, cache: &Path, total: u64) -> Option<String> {
-    let free = i128::from(crate::cache_cleanup::free_bytes(cache));
+    let free = i128::from(
+        crate::cache_cleanup::free_bytes(cache)
+            .saturating_sub(crate::cloud_media::claimed_bytes(app)),
+    );
     let floor = i128::from(
         app.cloud_media
             .keep_free
@@ -331,18 +334,21 @@ pub fn pull(app: &Arc<App>, id: &str, force: bool) -> Result<Pulling, PullRefuse
         }
         wanted.push((cloud.original.clone(), cloud.size));
     }
-    let total: u64 = wanted.iter().map(|(_, bytes)| bytes).sum();
-    let free = crate::cache_cleanup::free_bytes(&cache);
-    if total > free {
-        return Err(PullRefused {
-            status: 507,
-            message: format!(
-                "Bringing this project's footage here needs about {} GB, and the disk has {} GB free",
-                gb(i128::from(total)),
-                gb(i128::from(free))
-            ),
-        });
-    }
+    let total = wanted
+        .iter()
+        .map(|(_, bytes)| *bytes)
+        .fold(0u64, u64::saturating_add);
+    crate::cache_cleanup::admit(
+        app,
+        &cache,
+        total,
+        "Bringing this project's footage here",
+        "try again",
+    )
+    .map_err(|message| PullRefused {
+        status: 507,
+        message,
+    })?;
     if !wanted.is_empty() && !app.cloud.enabled() {
         return Err(PullRefused {
             status: 409,

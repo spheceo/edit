@@ -46,7 +46,7 @@ pub async fn fetch_source(app: &App, url: &str) -> Result<(String, String), Stri
                 name: Some(title),
                 text,
                 html: true,
-            }) = text_at(&public).await
+            }) = public_google_text(app, &public).await
             {
                 return Ok((no_ending(&title), doc_text(&text)));
             }
@@ -72,7 +72,7 @@ pub async fn fetch_source(app: &App, url: &str) -> Result<(String, String), Stri
                 })
                 .ok_or("Paste a Drive link to one file.")?;
             let public = format!("https://drive.google.com/uc?export=download&id={id}");
-            return match text_at(&public).await {
+            return match public_google_text(app, &public).await {
                 Ok(found) if !found.html => Ok((
                     found.name.unwrap_or_else(|| "Drive file".to_owned()),
                     found.text,
@@ -139,8 +139,27 @@ async fn words_in(mut answer: reqwest::Response) -> Result<String, String> {
         .ok_or_else(|| NOT_TEXT.to_owned())
 }
 
+async fn public_google_text(app: &App, url: &str) -> Result<Text, String> {
+    let Some(local) = app.google.public_mock(url)? else {
+        return text_at(url).await;
+    };
+    let answer = app
+        .google
+        .http()
+        .get(local)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| crate::service::words(&e))?;
+    response_text(answer).await
+}
+
 async fn text_at(url: &str) -> Result<Text, String> {
     let answer = crate::research::fetch(url, None, Duration::from_secs(30)).await?;
+    response_text(answer).await
+}
+
+async fn response_text(answer: reqwest::Response) -> Result<Text, String> {
     match answer.status().as_u16() {
         401 | 403 => return Err("That link isn't shared publicly.".to_owned()),
         404 => return Err("Nothing is at that link.".to_owned()),

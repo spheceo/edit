@@ -4,11 +4,11 @@
 //! once a change), or left out when it isn't here; a preview only in the cloud is answered with this server's stream
 //! of it, so the window plays it from the first picture. Only scripts the person may see are answered.
 //!
-//! Not here (yet): a cloud preview brought down whole behind the ask (`coming` stays empty: the stream is read).
+//! A cloud preview downloads behind the stream if there is space. Concurrent asks share that download.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -103,9 +103,6 @@ async fn stream(app: &App, data: &Path, id: &str) -> Result<Option<Value>, Strin
     else {
         return Ok(None);
     };
-    if let Some(known) = STREAMED.lock().get(&kept.key) {
-        return Ok(Some(known.clone()));
-    }
     let token = app.api_token.as_ref().map_or_else(String::new, |token| {
         format!("?token={}", super::encode(token))
     });
@@ -113,15 +110,114 @@ async fn stream(app: &App, data: &Path, id: &str) -> Result<Option<Value>, Strin
         "http://127.0.0.1:{}/api/script/scripts/{id}/proxy{token}",
         app.port()
     );
-    let source = source_of(&url, &probe(&url).await?);
+    if let Some(known) = STREAMED.lock().get(&kept.key) {
+        if store::text(known, "path") == url {
+            return Ok(Some(known.clone()));
+        }
+    }
+    // Probe errors can contain the URL including this server's private token.
+    let source = source_of(
+        &url,
+        &probe(&url)
+            .await
+            .map_err(|_| "stream metadata unavailable")?,
+    );
     STREAMED.lock().insert(kept.key, source.clone());
     Ok(Some(source))
 }
 
+const RETRY_MS: u64 = 10 * 60_000;
+static FETCHES: LazyLock<Mutex<Fetches>> = LazyLock::new(Mutex::default);
+#[derive(Default)]
+struct Fetches {
+    active: HashMap<PathBuf, u64>,
+    wait: HashMap<PathBuf, u64>,
+}
+#[derive(Debug, PartialEq)]
+enum Action {
+    Start,
+    Coming,
+    Wait,
+}
+impl Fetches {
+    fn reserve(&mut self, path: &Path, size: u64, now: u64, room: impl FnOnce() -> u64) -> Action {
+        if self.active.contains_key(path) {
+            return Action::Coming;
+        }
+        self.wait.retain(|_, until| *until > now);
+        if self.wait.contains_key(path) {
+            return Action::Wait;
+        }
+        let reserved = self
+            .active
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        if size > room().saturating_sub(reserved) {
+            self.wait
+                .insert(path.to_owned(), now.saturating_add(RETRY_MS));
+            return Action::Wait;
+        }
+        self.active.insert(path.to_owned(), size);
+        Action::Start
+    }
+}
+struct Fetch(PathBuf);
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        FETCHES.lock().active.remove(&self.0);
+    }
+}
+
+fn bring(app: &Arc<App>, data: &Path, id: &str, path: &Path) -> bool {
+    let Some(kept) = app
+        .script
+        .sync
+        .file_key(data, id, "proxy.mp4")
+        .filter(|f| !f.key.is_empty())
+    else {
+        return false;
+    };
+    let action = FETCHES
+        .lock()
+        .reserve(path, kept.size, crate::files::now_ms(), || {
+            let free = crate::cache_cleanup::free_bytes(&app.store.cache_dir());
+            super::storage::over_budget(app, free)
+                .saturating_neg()
+                .max(0) as u64
+        });
+    if action != Action::Start {
+        return action == Action::Coming;
+    }
+    let guard = Fetch(path.to_owned());
+    let (app, data, id) = (app.clone(), data.to_owned(), id.to_owned());
+    tokio::spawn(async move {
+        if super::cloud::fetch_file(&app, &data, &id, "proxy.mp4")
+            .await
+            .is_err()
+        {
+            FETCHES.lock().wait.insert(
+                guard.0.clone(),
+                crate::files::now_ms().saturating_add(RETRY_MS),
+            );
+            diag::warn(
+                "script",
+                &format!(
+                    "{}: the preview download failed. The player will keep streaming.",
+                    id.chars().take(8).collect::<String>()
+                ),
+            );
+        }
+        drop(guard);
+    });
+    true
+}
+
 /// Each of `srcs` as the file the window's player reads instead, for the scripts `readable` lets this person see.
-pub async fn sources(app: &App, srcs: &[String], readable: impl Fn(&str) -> bool) -> Value {
+pub async fn sources(app: &Arc<App>, srcs: &[String], readable: impl Fn(&str) -> bool) -> Value {
     let data = super::data_of(app);
     let mut out = Map::new();
+    let mut coming = vec![];
     let mut seen: Vec<&String> = Vec::new();
     for src in srcs {
         if seen.contains(&src) {
@@ -159,7 +255,26 @@ pub async fn sources(app: &App, srcs: &[String], readable: impl Fn(&str) -> bool
                     &format!("{}: its preview in the cloud can't be read through this server for the window's player: {error}", id.chars().take(8).collect::<String>()),
                 ),
             }
+            if bring(app, &data, &id, &path) {
+                coming.push(src)
+            }
         }
     }
-    json!({"cache": app.store.cache_dir(), "sources": out, "coming": []})
+    json!({"cache": app.store.cache_dir(), "sources": out, "coming": coming})
+}
+
+#[test]
+fn previews_share_one_fetch_and_reserve_space_until_done() {
+    let mut fetches = Fetches::default();
+    let a = Path::new("a");
+    let b = Path::new("b");
+    assert_eq!(fetches.reserve(a, 5000, 1, || 8000), Action::Start);
+    assert_eq!(fetches.reserve(a, 5000, 2, || 0), Action::Coming);
+    assert_eq!(fetches.reserve(b, 5000, 3, || 8000), Action::Wait);
+    fetches.active.remove(a);
+    assert_eq!(fetches.reserve(b, 5000, 4, || 8000), Action::Wait);
+    assert_eq!(
+        fetches.reserve(b, 5000, 3 + RETRY_MS, || 8000),
+        Action::Start
+    );
 }

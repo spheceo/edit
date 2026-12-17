@@ -1749,7 +1749,6 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
         extension,
     )
     .await?;
-    openart::delivered(app, &made.request);
     let (width, height) =
         size::size_of(&made.bytes).map_or((WIDTH, HEIGHT), |(w, h)| (f64::from(w), f64::from(h)));
     let image = ThumbImage {
@@ -1782,6 +1781,9 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
         Ok(true)
     })
     .await?;
+    // Only the durable document link completes delivery. Uploading the
+    // bytes alone can still leave the person's thumbnail without its image.
+    openart::delivered(app, &made.request);
     working.made.fetch_add(1, Ordering::AcqRel);
     Ok(format!(
         "Made {} ({width}×{height}) on {model}{}. Read it: {}\nCheck, close (compare on the face), that the main subject looks at us — just above the lens, not off into the distance — unless the person asked otherwise; and that what had to hold did.",
@@ -2367,20 +2369,21 @@ pub async fn chat(
     // Taken before the cloud is written, so a second message sent at once finds it taken.
     let started_at = now();
     let running = Arc::new(Running::new(started_at));
-    {
-        let mut runs = app.thumbnails.runs.lock();
-        if runs.contains_key(id) {
-            return Err(Failure::Said(
+    let reserved =
+        run_lease::Reservation::take(&app.thumbnails.runs, id, &running).ok_or_else(|| {
+            Failure::Said(
                 "Claude is already working on this thumbnail: wait for it, or stop it.".to_owned(),
-            ));
-        }
-        runs.insert(id.to_owned(), Arc::clone(&running));
-    }
+            )
+        })?;
     let holder = app.machine.clone();
     let by = crate::ideas::by(app);
     let began = async {
         // The last turn's ending first, if it hasn't landed: this one would take its place.
-        run_lease::land(app, &job_of(id), save_for(app, id, None), "thumbnails", 1).await;
+        if !run_lease::land(app, &job_of(id), save_for(app, id, None), "thumbnails", 1).await {
+            return Err(Failure::Said(
+                "The last turn is still saving. Try again once it finishes.".to_owned(),
+            ));
+        }
         let (me, who, said, given) = (holder.clone(), by.clone(), asked.clone(), images.clone());
         app.thumbnails
             .docs
@@ -2439,10 +2442,7 @@ pub async fn chat(
             )
             .await
     };
-    if let Err(error) = began.await {
-        app.thumbnails.runs.lock().remove(id);
-        return Err(error);
-    }
+    began.await?;
     let said = if asked.is_empty() {
         "Here are pictures for the thumbnail.".to_owned()
     } else {
@@ -2455,6 +2455,7 @@ pub async fn chat(
     args.insert("asked".to_owned(), json!(said));
     args.insert("images".to_owned(), json!(images));
     app.jobs.begin("thumbnail", id, args, "", Some("queued"));
+    reserved.hand_off();
     // Asked as Edit stops: left for the next start to carry on.
     if app.thumbnails.restarting.load(Ordering::Acquire) {
         running.stop.stop();
@@ -2512,6 +2513,7 @@ async fn save_ending(
     let saved = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&saved);
     let by = text_of(&ending, "by");
+    let signed = app.store.signed.clone();
     let changed = app
         .thumbnails
         .docs
@@ -2519,6 +2521,16 @@ async fn save_ending(
             id,
             &by,
             Arc::new(move |thumb: &mut Thumbnail| {
+                // Rechecked on every optimistic retry: channel grants or the
+                // document itself may have changed while the job was parked.
+                noted.store(false, Ordering::Release);
+                if !crate::ideas::may_idea(
+                    thumb.workspace.as_deref().unwrap_or("interrogation"),
+                    thumb.channel.as_deref(),
+                    signed.granted().as_deref(),
+                ) {
+                    return Ok(false);
+                }
                 let holder = text_of(&ending, "holder");
                 let state = text_of(&ending, "state");
                 let started_at = ending
@@ -2536,6 +2548,9 @@ async fn save_ending(
                     // Saved already: the turn that ended landed it just before Edit stopped.
                     if run.ended_at == Some(ended_at) && run.state == state {
                         noted.store(true, Ordering::Release);
+                        return Ok(false);
+                    }
+                    if !run_lease::going(&run.state) {
                         return Ok(false);
                     }
                 }
@@ -2610,7 +2625,13 @@ pub async fn resume_run(app: &Arc<App>, job: Job) {
             );
             false
         });
-        if carried || is_running(app, &id) {
+        if carried
+            || is_running(app, &id)
+            || app
+                .jobs
+                .get(&job.key)
+                .is_none_or(|now| now.started_ms != job.started_ms || now.args != job.args)
+        {
             return;
         }
         let text = "Edit restarted before Claude finished. Ask again.";
@@ -2656,10 +2677,18 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
+    if !run_lease::can_resume(app, job, &holder, started_at) {
+        return Ok(false);
+    }
+    let running = Arc::new(Running::new(started_at));
+    let Some(reserved) = run_lease::Reservation::take(&app.thumbnails.runs, &id, &running) else {
+        return Ok(false);
+    };
     // The lease renewed as it's taken back, so the page shows it going, and another Mac never takes it meanwhile.
     let ours = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&ours);
     let me = holder.clone();
+    let signed = app.store.signed.clone();
     app.thumbnails
         .docs
         .change(
@@ -2667,7 +2696,11 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
             &by,
             Arc::new(move |thumb: &mut Thumbnail| match &mut thumb.run {
                 Some(run)
-                    if run.holder == me
+                    if crate::ideas::may_idea(
+                        thumb.workspace.as_deref().unwrap_or("interrogation"),
+                        thumb.channel.as_deref(),
+                        signed.granted().as_deref(),
+                    ) && run.holder == me
                         && run.started_at == started_at
                         && run_lease::going(&run.state) =>
                 {
@@ -2686,15 +2719,10 @@ async fn carry_on(app: &Arc<App>, job: &Job) -> Result<bool, String> {
         )
         .await
         .map_err(|error| error.message())?;
-    if !ours.load(Ordering::Acquire) || is_running(app, &id) {
+    if !ours.load(Ordering::Acquire) || !run_lease::can_resume(app, job, &holder, started_at) {
         return Ok(false);
     }
-    // The same turn: its start kept, so its lease and its ending still match it.
-    let running = Arc::new(Running::new(started_at));
-    app.thumbnails
-        .runs
-        .lock()
-        .insert(id.clone(), Arc::clone(&running));
+    reserved.hand_off();
     if app.thumbnails.restarting.load(Ordering::Acquire) {
         running.stop.stop();
     }

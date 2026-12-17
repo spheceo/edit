@@ -8,11 +8,10 @@
 //! background job and swap-in, are S6a's (broll.ts `smoothSlowMotion`).
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use edit_core::{ClipContent, Marker, Media, Project};
-use parking_lot::RwLock;
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -143,8 +142,30 @@ pub struct Rife {
 }
 
 /// RIFE as the look at start found it.
-static FOUND: RwLock<Option<Rife>> = RwLock::new(None);
-static LOOKED: std::sync::Once = std::sync::Once::new();
+static PROBE: LazyLock<Probe> = LazyLock::new(Probe::default);
+
+#[derive(Default)]
+struct Probe {
+    started: Once,
+    found: Arc<OnceLock<Option<Rife>>>,
+}
+
+impl Probe {
+    fn warm(&self, look: impl FnOnce() -> Option<Rife> + Send + 'static) {
+        self.started.call_once(|| {
+            let answer = self.found.clone();
+            let _ = std::thread::Builder::new()
+                .name("rife-look".into())
+                .spawn(move || {
+                    let _ = answer.set(look());
+                });
+        });
+    }
+
+    fn cached(&self) -> Option<Rife> {
+        self.found.get().cloned().flatten()
+    }
+}
 
 /// RIFE's files: those a Bun release wrote to `<home>/bin/rife`, the `rife` folder a Linux release ships beside this
 /// program, else the checkout's `app/rife` (scripts/rife.sh); none off Linux or without them.
@@ -172,20 +193,13 @@ pub fn files(home: &Path) -> Option<Rife> {
 /// RIFE when it can smooth here, as `warm` found it; `None` until that look is done (a smoothing that starts in the
 /// first seconds after launch is FFmpeg's).
 pub fn rife() -> Option<Rife> {
-    FOUND.read().clone()
+    PROBE.cached()
 }
 
 /// Looks for RIFE once (at start, on a thread of its own): two tiny frames through it, to see what device it runs on
 /// and that it runs at all.
 pub fn warm(home: PathBuf) {
-    LOOKED.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("rife-look".to_owned())
-            .spawn(move || {
-                let found = files(&home).and_then(|have| check(&home, have));
-                *FOUND.write() = found;
-            });
-    });
+    PROBE.warm(move || files(&home).and_then(|have| check(&home, have)));
 }
 
 fn ffmpeg() -> String {
@@ -640,6 +654,35 @@ pub fn render(ask: &Ask) -> Result<&'static str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_during_a_suspended_probe_never_waits_or_starts_a_second_one() {
+        let probe = Probe::default();
+        let result = Rife {
+            program: "rife".into(),
+            model: "model".into(),
+        };
+        let found = result.clone();
+        let (resume, wait) = std::sync::mpsc::channel();
+        assert_eq!(probe.cached(), None);
+        probe.warm(move || {
+            wait.recv_timeout(Duration::from_secs(5)).ok()?;
+            Some(found)
+        });
+        let (ran, called) = std::sync::mpsc::channel();
+        probe.warm(move || {
+            let _ = ran.send(());
+            None
+        });
+        assert_eq!(probe.cached(), None);
+        resume.send(()).unwrap();
+        let start = Instant::now();
+        while probe.cached().is_none() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(probe.cached(), Some(result));
+        assert!(called.try_recv().is_err());
+    }
 
     fn media(name: &str, markers: Vec<Marker>) -> Media {
         serde_json::from_value(json!({

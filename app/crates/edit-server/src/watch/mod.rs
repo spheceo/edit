@@ -1382,6 +1382,37 @@ pub(crate) fn watching(app: &App, project: &str) -> bool {
         .is_some_and(|lock| lock.try_lock().is_err())
 }
 
+/// Resume a background watch after a restart. Cached window answers remain
+/// valid unless the inputs changed. Background work must still respect the
+/// rough-word guard and must never force a paid transcription.
+pub fn resumers(app: &Arc<App>) -> crate::jobs::Resumers {
+    let weak = Arc::downgrade(app);
+    let resume: crate::jobs::Resumer = Arc::new(move |job| {
+        let weak = weak.clone();
+        Box::pin(async move {
+            let Some(app) = weak.upgrade() else {
+                return Err(crate::jobs::Resume::Gone("Edit is stopping".into()));
+            };
+            let id = job.project;
+            if app.store.get(&id).is_none() {
+                return Err(crate::jobs::Resume::Gone("the project is gone".into()));
+            }
+            tokio::spawn(async move {
+                let options = Options {
+                    background: true,
+                    force: false,
+                    segments: None,
+                };
+                if let Err(error) = watch_footage(&app, &id, options).await {
+                    crate::diag::warn("watch", &format!("resuming watch of {id}: {error}"));
+                }
+            });
+            Ok(())
+        })
+    });
+    HashMap::from([("watch".to_owned(), resume)])
+}
+
 /// Watches the project's footage: corrects who says each line in the transcripts and sets the segments.
 pub async fn watch_footage(
     app: &Arc<App>,
@@ -1453,7 +1484,7 @@ pub fn word_at<'a>(watched: &'a [Word], now: &'a [Word]) -> impl Fn(usize) -> Op
 }
 
 /// The footage on a timeline, as the watch reads it: each sound clip's place and source.
-fn timeline_of(project: &Project) -> String {
+pub(crate) fn timeline_of(project: &Project) -> String {
     let rows: Vec<Value> = project
         .clips
         .iter()
@@ -1731,17 +1762,13 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         };
         cached.into_iter().map(Ok).collect()
     } else {
-        use futures_util::StreamExt;
         let given = Some(&*project);
         // Made before they're streamed: a closure inside the stream makes its future's `Send` too general to prove.
         let asks: Vec<_> = medias
             .iter()
             .map(|media| crate::captions_core::transcript_of(app, media, given))
             .collect();
-        futures_util::stream::iter(asks)
-            .buffered(4)
-            .collect::<Vec<_>>()
-            .await
+        crate::limited::ordered(asks, 4).await
     };
     let mut transcripts: BTreeMap<String, Transcript> = BTreeMap::new();
     for (media, result) in medias.iter().zip(fetched) {
@@ -1874,8 +1901,10 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         .flat_map(|(p, part)| (0..part.windows.len()).map(move |w| (p, w)))
         .collect();
     let job = crate::jobs::key_of("watch", project_id, "");
+    let progress = app.pace.watch(project_id, to_watch.len(), AT_ONCE);
     let results: Vec<Result<(Answer, f64, bool), String>> = {
-        use futures_util::StreamExt;
+        let progress = &progress;
+
         let parts = &parts;
         let transcripts = &transcripts;
         let title = &title;
@@ -1916,14 +1945,13 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 )
                 .await;
                 app.jobs.beat(job);
+                progress.step();
                 out
             })
             .collect();
-        futures_util::stream::iter(asks)
-            .buffered(AT_ONCE)
-            .collect()
-            .await
+        crate::limited::ordered(asks, AT_ONCE).await
     };
+    drop(progress);
     let mut answers: BTreeMap<(usize, usize), Answer> = BTreeMap::new();
     let mut cost = 0.0;
     let mut cached = 0;
@@ -2236,7 +2264,6 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
             }
         }
         let settled: Vec<Option<bridges::Settled>> = {
-            use futures_util::StreamExt;
             let parts = &parts;
             let settling: Vec<_> = asks
                 .iter()
@@ -2247,10 +2274,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                         .await
                 })
                 .collect();
-            futures_util::stream::iter(settling)
-                .buffered(AT_ONCE)
-                .collect()
-                .await
+            crate::limited::ordered(settling, AT_ONCE).await
         };
         for ((p, disputed, candidates), result) in asks.iter().zip(settled) {
             let Some(part) = parts.get(*p) else {

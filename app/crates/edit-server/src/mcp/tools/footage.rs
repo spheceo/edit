@@ -1004,11 +1004,15 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
     };
     // Waits for the clean to end, or the quick wait, whichever comes first.
     let quick = Duration::from_millis(CLEAN_QUICK_MS.load(Ordering::Relaxed));
-    let outcome = tokio::time::timeout(quick, ended.wait_for(Option::is_some))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|value| value.clone());
+    let outcome = crate::agent::while_waiting(
+        &app,
+        &project,
+        tokio::time::timeout(quick, ended.wait_for(Option::is_some)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|value| value.clone());
     {
         let mut runs = AGENT_RUNS.lock();
         if runs
@@ -1051,6 +1055,7 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
 enum Unsmoothed {
     /// The edit moved on (the clip cut or changed): nothing to smooth, not a failure.
     Superseded(String),
+    CrossesCut(String),
     Failed(String),
 }
 
@@ -1063,7 +1068,7 @@ impl From<String> for Unsmoothed {
 impl Unsmoothed {
     fn message(&self) -> &str {
         match self {
-            Self::Superseded(said) | Self::Failed(said) => said,
+            Self::Superseded(said) | Self::CrossesCut(said) | Self::Failed(said) => said,
         }
     }
 }
@@ -1087,6 +1092,19 @@ static SMOOTHING_SLOT: LazyLock<tokio::sync::Semaphore> =
 
 /// Clips being smoothed in the background, by server home and project.
 static SMOOTHING: LazyLock<Mutex<HashMap<String, HashSet<String>>>> = LazyLock::new(Mutex::default);
+
+/// Remember a cut refusal only for that exact source stretch. Moving a
+/// clip on the timeline doesn't change it, trimming either edge does.
+struct RefusedSmooth {
+    shape: String,
+    why: String,
+}
+type RefusedByProject = HashMap<String, HashMap<String, RefusedSmooth>>;
+static REFUSED_SMOOTH: LazyLock<Mutex<RefusedByProject>> = LazyLock::new(Mutex::default);
+
+fn smooth_shape(clip: &Clip) -> Option<String> {
+    source_of(clip).map(|source| format!("{source}|{}", clip.duration))
+}
 
 /// The longest one stage of a smoothing may take.
 const SMOOTH_LIMIT: Duration = Duration::from_secs(120);
@@ -1287,7 +1305,7 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
     {
         if let Some(cut) = exact_cut(&source.path, rough).await {
             if cut > source_in + 0.02 && cut < played - 0.02 {
-                return Err(format!("{clip_id} plays across a cut in its footage {:.2} s in: split it at the cut before smoothing",cut-source_in).into());
+                return Err(Unsmoothed::CrossesCut(format!("{clip_id} plays across a cut in its footage {:.2} s in: split it at the cut (or trim it to one side) before smoothing",cut-source_in)));
             }
             if cut >= played - 0.02 && cut < source_in + length {
                 stop = stop.min((cut - source_in - 0.04).max(0.1));
@@ -1511,7 +1529,21 @@ pub(crate) fn smooth_in_background(
 ) -> Vec<String> {
     let slot = format!("{}|{project_id}", app.store.home().display());
     let mut started = Vec::new();
+    let live = app.store.get(project_id);
     for clip in clips {
+        let shape = live
+            .as_ref()
+            .and_then(|one| one.project.clip(clip))
+            .and_then(smooth_shape);
+        if let Some(refused) = REFUSED_SMOOTH.lock().get_mut(&slot) {
+            if refused
+                .get(clip)
+                .is_some_and(|before| Some(&before.shape) == shape.as_ref())
+            {
+                continue;
+            }
+            refused.remove(clip);
+        }
         if !SMOOTHING
             .lock()
             .entry(slot.clone())
@@ -1530,14 +1562,28 @@ pub(crate) fn smooth_in_background(
             clip.clone(),
             slot.clone(),
         );
+        let mut timer = app.pace.smooth(&job);
         tokio::spawn(async move {
             match smooth_one(&app, &project, &clip).await {
-                Ok(_) => {}
+                Ok(_) => timer.finished(),
                 Err(Unsmoothed::Superseded(why)) => {
                     diag::info(
                         "agent",
                         &format!("not smoothing {clip} in {project}: {why}"),
                     );
+                }
+                Err(Unsmoothed::CrossesCut(why)) => {
+                    if let Some(shape) = shape {
+                        let why = why
+                            .strip_prefix(&format!("{clip} "))
+                            .unwrap_or(&why)
+                            .to_owned();
+                        REFUSED_SMOOTH
+                            .lock()
+                            .entry(slot.clone())
+                            .or_default()
+                            .insert(clip.clone(), RefusedSmooth { shape, why });
+                    }
                 }
                 Err(Unsmoothed::Failed(why)) => {
                     diag::warn("agent", &format!("smoothing {clip} in {project}: {why}"));
@@ -1566,6 +1612,24 @@ pub(super) fn smoothing_pending(app: &App, project: &str) -> Vec<String> {
         .flatten()
         .cloned()
         .collect();
+    let current = app.store.get(project);
+    let mut refusals = REFUSED_SMOOTH.lock();
+    if let Some(items) = refusals.get_mut(&slot) {
+        items.retain(|clip, before| {
+            let shape = current
+                .as_ref()
+                .and_then(|one| one.project.clip(clip))
+                .and_then(smooth_shape);
+            if shape.as_ref() != Some(&before.shape) {
+                return false;
+            }
+            ids.push(format!("{clip} (not smoothed: {})", before.why));
+            true
+        });
+        if items.is_empty() {
+            refusals.remove(&slot);
+        }
+    }
     ids.sort();
     ids
 }
@@ -1621,6 +1685,17 @@ pub async fn smooth_slow_motion(call: ToolCall) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_refusal_follows_the_source_until_the_clip_is_trimmed() {
+        let mut clip:Clip=serde_json::from_value(json!({"id":"c1","track":"v1","start":0,"duration":60,"type":"video","media":"m1","source_in":3.5,"speed":0.5})).unwrap();
+        let shape = smooth_shape(&clip);
+        assert!(shape.is_some());
+        clip.start = 40;
+        assert_eq!(smooth_shape(&clip), shape);
+        clip.duration = 30;
+        assert_ne!(smooth_shape(&clip), shape);
+    }
 
     #[test]
     fn smoothing_holds_the_last_frame_instead_of_shortening_a_clip_at_a_cut() {

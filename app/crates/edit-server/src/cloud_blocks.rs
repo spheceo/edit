@@ -55,8 +55,6 @@ const INDEX_BYTES: usize = 96 * 1024 * 1024;
 const INDEX_COUNT: usize = 1024;
 /// How much over the floor the disk must have for the page to be told blocks are kept.
 const KEEPING_MARGIN: u64 = 256 * 1024 * 1024;
-/// What the disk keeps free under blocks (storage.ts `WORK_FLOOR_BYTES`: the floor and the swap's room).
-const FREE_FLOOR_BYTES: u64 = 1_000_000_000;
 
 /// How soon a block read gets a slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -192,7 +190,9 @@ pub struct Blocks {
     joining: Mutex<HashMap<String, (PathBuf, u64)>>,
     joined: Mutex<HashMap<String, PathBuf>>,
     plays: Mutex<HashMap<String, Play>>,
+    links: Mutex<HashMap<String, Instant>>,
     soon: Mutex<HashSet<String>>,
+    hurried: Mutex<HashMap<String, Instant>>,
     showing: AtomicBool,
     last_viewer_miss: AtomicU64,
     received: AtomicU64,
@@ -211,13 +211,7 @@ struct Play {
 
 /// The work floor on this machine: one gigabyte, and the swap's room (two on a Mac of 8 GB or less, one above).
 fn work_floor() -> u64 {
-    let memory = crate::memory::total_memory();
-    let swap = if memory <= 8 * (1 << 30) {
-        2_000_000_000
-    } else {
-        1_000_000_000
-    };
-    FREE_FLOOR_BYTES + swap
+    crate::cache_cleanup::work_floor(crate::memory::total_memory())
 }
 
 /// How many whole copies' fills may read at once while a play is shown, by the line's speed down (bits a second).
@@ -372,7 +366,9 @@ impl Blocks {
             joining: Mutex::new(HashMap::new()),
             joined: Mutex::new(HashMap::new()),
             plays: Mutex::default(),
+            links: Mutex::default(),
             soon: Mutex::new(HashSet::new()),
+            hurried: Mutex::default(),
             showing: AtomicBool::new(false),
             last_viewer_miss: AtomicU64::new(0),
             received: AtomicU64::new(0),
@@ -401,7 +397,41 @@ impl Blocks {
     }
 
     pub fn playing(&self) -> bool {
-        !self.plays.lock().is_empty()
+        self.plays
+            .lock()
+            .values()
+            .any(|play| play.at.elapsed() < STALE_PLAY)
+    }
+
+    /// The editor refreshes this while somebody is waiting for media to
+    /// open. A closed page must relinquish the connection by itself.
+    pub fn wait_for_footage(&self, project: &str, waiting: bool) {
+        let mut links = self.links.lock();
+        if waiting {
+            links.insert(project.to_owned(), Instant::now() + Duration::from_secs(8));
+        } else {
+            links.remove(project);
+        }
+    }
+
+    pub fn link_held(&self) -> bool {
+        let mut links = self.links.lock();
+        let now = Instant::now();
+        links.retain(|_, until| *until > now);
+        !links.is_empty()
+    }
+
+    pub fn idle(&self) -> bool {
+        !self.playing() && !self.link_held()
+    }
+
+    /// CPU work and background transfers yield between files. The actual
+    /// footage downloads use showing, so a buffering play can make progress.
+    pub async fn when_idle(&self, stop: impl Fn() -> bool) -> bool {
+        while !self.idle() && !stop() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        !stop()
     }
 
     pub fn note_play(
@@ -456,8 +486,18 @@ impl Blocks {
         self.pump();
     }
 
+    pub(crate) fn hurry_copy(&self, key: &str) {
+        self.hurried.lock().insert(key.to_owned(), Instant::now());
+        self.pump();
+    }
+
     pub fn is_soon(&self, key: &str) -> bool {
         self.soon.lock().contains(key)
+            || self
+                .hurried
+                .lock()
+                .get(key)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
     }
 
     /// Bytes of blocks read from the cloud since the server started.
@@ -518,7 +558,12 @@ impl Blocks {
 
     /// Waiting reads let go into the slots free, the most wanted lane first.
     fn pump(&self) {
-        let soon = self.soon.lock().clone();
+        let mut soon = self.soon.lock().clone();
+        {
+            let mut hurried = self.hurried.lock();
+            hurried.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+            soon.extend(hurried.keys().cloned());
+        }
         let mut lanes = self.lanes.lock();
         loop {
             if lanes.in_flight >= AT_ONCE {
@@ -1487,7 +1532,9 @@ impl Blocks {
                         return Err(FetchError::NoRoom);
                     }
                     missing.lock().remove(&index);
-                    room(left(&missing), size);
+                    if !room(left(&missing), size) {
+                        return Err(FetchError::NoRoom);
+                    }
                 }
             }
         };
@@ -1605,6 +1652,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_footage_hold_expires_or_releases_without_stopping_footage_itself() {
+        let cache = tempfile::tempdir().unwrap();
+        let blocks = Blocks::new(cache.path());
+        blocks.wait_for_footage("a", true);
+        blocks.wait_for_footage("b", true);
+        assert!(!blocks.idle());
+        assert!(!blocks.playing());
+        assert!(!blocks.when_idle(|| true).await);
+        blocks.wait_for_footage("a", false);
+        assert!(blocks.link_held());
+        blocks.links.lock().insert("b".into(), Instant::now());
+        assert!(blocks.idle());
+        assert!(blocks.when_idle(|| false).await);
+    }
 
     #[tokio::test]
     async fn plays_thin_fills_until_held_paused_or_stale() {

@@ -520,7 +520,9 @@ fn lay(
         let partner = other.id == found.id || (found.link.is_some() && other.link == found.link);
         if partner {
             other.duration = spans;
-        } else if other.start >= old_end {
+        } else if other.start >= old_end
+            || (other.start > found.start && crate::script_layout::marks_cut(other, old_end))
+        {
             other.start += delta;
         }
     }

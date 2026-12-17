@@ -1,6 +1,6 @@
 //! A script exported to a new Google Doc, as Repack exports one (script/docs.ts): the page lays it out as a Word file
 //! with a comment on each timestamp, and the Doc is made from it in the "Writer scripts" folder of the team's Google
-//! account, open to anyone with its link. Every call goes through the relay's Google gateway (`/v1/google/<url>`)
+//! account, open to anyone with its link. By default calls go through the relay's Google gateway (`/v1/google/<url>`)
 //! with the person's Edit sign-in. A full export is remembered as the script's Doc (`docExport`); a draft
 //! ("(DRAFT) …") is not.
 
@@ -41,11 +41,9 @@ async fn google(
     let rest = path
         .strip_prefix("https://")
         .map_or_else(|| format!("{API}{path}"), str::to_owned);
-    let url = format!("{}/v1/google/{rest}", app.relay.url().trim_end_matches('/'));
-    let mut headers = app.relay.signed_headers().await?;
-    if headers.is_empty() {
-        return Err("Google Docs need you signed in to Edit.".to_owned());
-    }
+    let url = crate::google::through(app, &format!("https://{rest}"));
+    let mut headers =
+        crate::google::headers(app, "Google Docs need you signed in to Edit.").await?;
     let bytes = body.map(|(kind, bytes)| {
         if let Ok(value) = reqwest::header::HeaderValue::from_str(&kind) {
             headers.insert(reqwest::header::CONTENT_TYPE, value);
@@ -53,7 +51,7 @@ async fn google(
         bytes
     });
     let answer = crate::service::request(
-        app.relay.http(),
+        app.google.http(),
         "Google Drive",
         method,
         &url,

@@ -177,6 +177,8 @@ USAGE
                           A thumbnail made or changed by its Claude, followed live, then saved
   edit thumb <id|title> [save [--out <dir>] | stop]
                           Its versions and Claude's last words; saved as it's drawn now; its turn stopped
+  edit overlay <picture> --name "<name>" [--id <id>] [--note "<where it goes>"]
+                          One of the team's overlays, added for everyone's thumbnails (an id it has: changed)
   edit ideas              The ideas you work on
   edit idea new <link>… ["<angle>"] [--channel <name>]  |  edit idea <id|title> ["<message>" | stop]
                           An idea a link, repackaged by its Claude (followed live); a message to it; one

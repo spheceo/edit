@@ -21,6 +21,7 @@ pub const VALUED: &[&str] = &[
     "--to",
     "--channel",
     "--name",
+    "--id",
     "--title",
     "--move",
     "--budget",

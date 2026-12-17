@@ -12,6 +12,9 @@
 //!   idea new <link>… ["<angle>"] [--channel <name>]
 //!                                              an idea a link, repackaged by its Claude (followed), its titles printed
 //!   idea <id> ["<message>" | stop]             one idea; a message to its Claude, followed; its turn stopped
+//!   overlay <picture> --name "<name>" [--id <id>] [--note "<where it goes>"]
+//!                                              one of the team's overlays, added for everyone (an id it has already:
+//!                                              that overlay changed), then read back and compared
 //!
 //! A thumbnail or idea is named by its id, a part of it (its start, 3+ letters; any part, 5+), or its title (whole,
 //! else a part only it has). What's saved lands in --out (else a fresh temp folder), its path printed; what Claude is
@@ -39,6 +42,8 @@ const IDEA_USAGE: &str = "usage: edit ideas [--json]
        edit idea new <link>… [\"<angle>\"] [--channel <name>] [--json]
        edit idea <id|title> \"<message>\" [--json]
        edit idea <id|title> [stop] [--json]";
+const OVERLAY_USAGE: &str =
+    "usage: edit overlay <picture> --name \"<name>\" [--id <id>] [--note \"<where it goes>\"] [--json]";
 
 /// How often a turn is looked at, and how long a message has to show as its turn before it's said not to have started.
 const LOOK: Duration = Duration::from_secs(2);
@@ -49,13 +54,18 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
     let ideas = matches!(command, "ideas" | "idea");
     if given.want_help() {
-        out(if ideas { IDEA_USAGE } else { THUMB_USAGE });
+        out(match command {
+            "overlay" => OVERLAY_USAGE,
+            _ if ideas => IDEA_USAGE,
+            _ => THUMB_USAGE,
+        });
         return Ok(());
     }
     let done = match command {
         "thumbs" => list(client, &given, "thumbnails", THUMB_USAGE).await,
         "ideas" => list(client, &given, "ideas", IDEA_USAGE).await,
         "idea" => idea(client, &given).await,
+        "overlay" => overlay(client, &given).await,
         _ => thumb(client, &given).await,
     };
     done.map_err(|fail| {
@@ -391,6 +401,51 @@ fn js_slice(text: &str, units: usize) -> String {
     char::decode_utf16(text.encode_utf16().take(units))
         .filter_map(Result::ok)
         .collect()
+}
+
+/// `edit overlay <picture>`: one of the team's overlays added (or the one of that id changed), then read back, so it's
+/// said to be there only when the cloud gives the same picture.
+async fn overlay(client: &Client, given: &Flags) -> Res<()> {
+    given.check(&["name", "id", "note"], OVERLAY_USAGE)?;
+    let (Some(name), [file]) = (given.get("name"), given.rest.as_slice()) else {
+        return Err(Fail::new(OVERLAY_USAGE));
+    };
+    let Some(kind) = picture_type(file) else {
+        return Err(Fail::new(format!("{file} isn't a JPEG, PNG or WebP")));
+    };
+    let picture = std::fs::read(file).map_err(|error| Fail::new(format!("{file}: {error}")))?;
+    let mut path = format!("/api/thumbnails/assets?kind=overlay&name={}", encode(&name));
+    for one in ["id", "note"] {
+        if let Some(value) = given.get(one) {
+            path.push_str(&format!("&{one}={}", encode(&value)));
+        }
+    }
+    let (answer, _) = client
+        .api_upload("POST", &path, Some((&picture, kind)))
+        .await?;
+    let answer = J::parse(&String::from_utf8_lossy(&answer))
+        .map_err(|error| Fail::new(format!("the overlay's answer isn't JSON: {error}")))?;
+    let asset = answer.get("asset");
+    let id = asset.get("id").cell();
+    let (kept, _) = client
+        .api_bytes(
+            "GET",
+            &format!("/api/thumbnails/assets/{}/file", encode(&id)),
+            None,
+            Duration::from_secs(60),
+        )
+        .await?;
+    if kept != picture {
+        return Err(Fail::new(format!(
+            "{id} was added, but reading it back gave another picture"
+        )));
+    }
+    out(&if given.json {
+        asset.compact()
+    } else {
+        format!("{id} · {name}: every thumbnail can use it")
+    });
+    Ok(())
 }
 
 /// Claude's words from this turn (its last since `asked`), else its run's.

@@ -65,9 +65,8 @@ pub fn starts_server(command: Option<&str>, rest: &[String]) -> Option<bool> {
                 }),
         ),
         "start" | "login" | "open" | "export" | "do" | "on" | "brief" | "finish" | "frame"
-        | "sheet" | "frames" | "clip" | "import" | "new" | "stills" | "render" | "take" => {
-            Some(true)
-        }
+        | "sheet" | "frames" | "clip" | "import" | "new" | "stills" | "render" | "take"
+        | "overlay" => Some(true),
         _ => None,
     }
 }
@@ -223,7 +222,7 @@ pub async fn main(args: &[String]) -> Res<()> {
         "effect" => commands::clips::effect(&client, &rest).await,
         "feedback" => commands::feedback::run(&client, &rest).await,
         "stills" | "frames" | "clip" => commands::make::run(&client, command, &rest).await,
-        "thumbs" | "thumb" | "ideas" | "idea" => {
+        "thumbs" | "thumb" | "ideas" | "idea" | "overlay" => {
             commands::thumbs::run(&client, command, &rest).await
         }
         "transcribe" | "words" => commands::captions::run(&client, command, &rest).await,

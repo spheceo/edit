@@ -90,6 +90,7 @@ const COMMANDS: &[&[&str]] = &[
     &["frames"],
     &["clip"],
     &["thumbs"],
+    &["overlay"],
     &["thumb"],
     &["thumb", "new"],
     &["ideas"],

@@ -539,7 +539,7 @@ fn snapshot(app: &App) -> Value {
 }
 
 /// The current state, asking GitHub first if it's been a while.
-pub async fn status(app: &App) -> Value {
+pub async fn status(app: &Arc<App>) -> Value {
     let updater = &app.updater;
     let due = updater.enabled() && {
         let mut state = updater.state.lock();
@@ -552,20 +552,29 @@ pub async fn status(app: &App) -> Value {
         due
     };
     if due {
-        // Offline or a GitHub hiccup just means no update to offer; asked again next time.
-        let found = check(updater, &channel_of(app)).await;
-        let mut state = updater.state.lock();
-        state.checking = false;
-        if let Ok(found) = found {
-            state.latest = found;
-            state.checked = Some(Instant::now());
-        }
+        // The window stops waiting after 5 seconds. Let the check finish and clear
+        // checking even if the HTTP request drops its join handle.
+        let app = Arc::clone(app);
+        let channel = channel_of(&app);
+        tokio::spawn(async move {
+            let found = check(&app.updater, &channel).await;
+            let mut state = app.updater.state.lock();
+            state.checking = false;
+            if state.channel.as_ref() == Some(&channel) {
+                if let Ok(found) = found {
+                    state.latest = found;
+                    state.checked = Some(Instant::now());
+                }
+            }
+        })
+        .await
+        .expect("update check task failed");
     }
     snapshot(app)
 }
 
 /// Switches channel and asks GitHub again.
-pub async fn set_channel(app: &App, channel: &str) -> Result<Value, String> {
+pub async fn set_channel(app: &Arc<App>, channel: &str) -> Result<Value, String> {
     if channel != "nightly" && channel != "stable" {
         return Err(format!("no such channel: {channel} (nightly or stable)"));
     }

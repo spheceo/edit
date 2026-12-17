@@ -20,9 +20,8 @@
 //! Every save says its revision in a few bytes (a `playback` event with `project_rev`), so a phone hears an edit made
 //! while it plays. An agent's turn over (and no follow-up started in 45 s), a short edit is rendered by itself.
 //!
-//! Left for later slices: renders kept in and fetched from R2 (`cloudKey`, S5), waiting for the preview to rest and
-//! for plays to end (cloud blocks, S5), proxies cut and sounds copied from the cloud before encoding (S5), script cuts'
-//! renders (the writer's), and Edit.app's native player's own edits (the window's).
+//! Cloud edits first check R2 for the exact picture. Stream a hit through the shared block cache and fill its
+//! local copy after the preview rests. A miss waits for playback to stop before taking an export slot.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -70,7 +69,7 @@ pub struct Made {
     pub stamp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heard: Option<bool>,
-    /// In R2 (made elsewhere): Slice 5's.
+    /// The picture-specific R2 object, when made elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
 }
@@ -84,7 +83,7 @@ struct Running {
     started: u64,
     heard: Option<bool>,
     /// Waiting for its place among the exports.
-    waiting: bool,
+    waiting: Option<&'static str>,
     preparing: bool,
     hls_start: Option<i64>,
     hls_looked: u64,
@@ -108,6 +107,7 @@ struct State {
 /// Smooth playback's renders.
 pub struct Playback {
     state: Mutex<State>,
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// How long an agent's turn has been over before its edit is made smooth (tests shorten it).
     pub after_turn_ms: AtomicU64,
 }
@@ -116,6 +116,7 @@ impl Default for Playback {
     fn default() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            runtime: Default::default(),
             after_turn_ms: AtomicU64::new(45_000),
         }
     }
@@ -142,15 +143,73 @@ pub fn picture_hash(project: &Project) -> String {
     if let Some(map) = value.as_object_mut() {
         map.insert("script".to_owned(), Value::Null);
     }
+    hash_json(&value.to_string())
+}
+
+fn hash_json(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("layout {LAYOUT}\n").as_bytes());
-    hasher.update(value.to_string().as_bytes());
+    hasher.update(text.as_bytes());
     hasher
         .finalize()
         .iter()
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+// Nightly-137 hashed JSON.stringify of the project in saved field order. Going through Value
+// sorts the fields and keeps ".0" on whole floats. Keep that Rust hash for existing local records.
+struct NightlyJson;
+
+impl serde_json::ser::Formatter for NightlyJson {
+    fn write_f32<W: ?Sized + std::io::Write>(
+        &mut self,
+        out: &mut W,
+        value: f32,
+    ) -> std::io::Result<()> {
+        self.write_f64(out, value.to_string().parse().unwrap_or(f64::from(value)))
+    }
+
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        out: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        if value == 0.0 || (1e-6..1e21).contains(&value.abs()) {
+            write!(out, "{value}")
+        } else if value.abs() >= 1e21 {
+            write!(out, "{}", format!("{value:e}").replace('e', "e+"))
+        } else {
+            write!(out, "{value:e}")
+        }
+    }
+}
+
+fn nightly_hash(project: &Project) -> Option<String> {
+    let mut picture = project.clone();
+    picture.script = None;
+    let mut bytes = Vec::new();
+    picture
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut bytes,
+            NightlyJson,
+        ))
+        .ok()?;
+    let mut text = String::from_utf8(bytes).ok()?;
+    // Object spread replaces an existing script in place, or appends it when absent.
+    let at = if project.script.is_some() {
+        let before = format!(r#","next_id":{}"#, project.next_id);
+        text.find(&before)? + before.len()
+    } else {
+        text.len().checked_sub(1)?
+    };
+    text.insert_str(at, r#","script":null"#);
+    Some(hash_json(&text))
+}
+
+fn same_picture(done: &Made, project: &Project, hash: &str) -> bool {
+    done.hash == hash || (done.key.is_some() && nightly_hash(project).as_ref() == Some(&done.hash))
 }
 
 fn safe(id: &str) -> String {
@@ -163,6 +222,19 @@ fn safe(id: &str) -> String {
             }
         })
         .collect()
+}
+
+fn cloud_key(id: &str, hash: &str) -> String {
+    format!("edit/exports/playback/{}/{hash}.mp4", safe(id))
+}
+
+// A cache record must never turn into an arbitrary cloud read or local path.
+fn matches_picture(id: &str, made: &Made) -> bool {
+    made.key.as_ref().is_none_or(|key| {
+        made.hash.len() == 16
+            && made.hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && *key == cloud_key(id, &made.hash)
+    })
 }
 
 /// A project's render file.
@@ -198,21 +270,30 @@ fn record(app: &App, state: &mut State, id: &str) -> Option<Made> {
     if let Some(known) = state.made.get(id) {
         return Some(known.clone());
     }
-    let found = read_made(&record_file(&file(app, id)))?;
+    let found = read_made(&record_file(&file(app, id))).filter(|made| matches_picture(id, made))?;
     state.made.insert(id.to_owned(), found.clone());
     Some(found)
 }
 
 /// Whether the render `done` is there to play.
 fn present(app: &App, id: &str, done: Option<&Made>) -> bool {
-    done.is_some_and(|done| done.key.is_some() || is_file(&file(app, id)))
+    done.is_some_and(|done| match &done.key {
+        Some(key) => {
+            crate::cloud_media::cloud_project(app, id)
+                || is_file(&crate::cloud_media::local_path(&app.store.cache_dir(), key))
+        }
+        None => is_file(&file(app, id)),
+    })
 }
 
 /// The finished render's file here and its stamp (storyboard.rs).
 pub fn ready_file(app: &App, id: &str) -> Option<(PathBuf, String)> {
     let done = record(app, &mut app.playback.state.lock(), id)?;
-    let path = file(app, id);
-    (done.key.is_none() && is_file(&path)).then_some((path, done.stamp))
+    let path = done.key.map_or_else(
+        || file(app, id),
+        |key| crate::cloud_media::local_path(&app.store.cache_dir(), &key),
+    );
+    is_file(&path).then_some((path, done.stamp))
 }
 
 /// Whether the render a new one replaces takes the kept one's place: not while a viewer is still on the kept one and
@@ -249,7 +330,7 @@ fn status_in(app: &App, state: &mut State, id: &str) -> Status {
     let mut ready = done.filter(|done| present(app, id, Some(done)));
     // A save that changed nothing seen keeps the render.
     if let (Some(live), Some(made)) = (&live, ready.as_mut()) {
-        if made.rev != live.rev && made.hash == picture_hash(&live.project) {
+        if made.rev != live.rev && same_picture(made, &live.project, &picture_hash(&live.project)) {
             made.rev = live.rev;
             state.made.insert(id.to_owned(), made.clone());
         }
@@ -286,12 +367,12 @@ fn status_in(app: &App, state: &mut State, id: &str) -> Status {
         .as_ref()
         .filter(|running| running.project == id)
     {
-        if running.waiting {
+        if let Some(reason) = running.waiting {
             return Status {
                 state: "waiting",
                 rev: Some(running.rev),
                 url: url_for(running.rev),
-                note: Some("export"),
+                note: Some(reason),
                 ..base
             };
         }
@@ -390,8 +471,8 @@ pub fn request(
     {
         let mut state = app.playback.state.lock();
         let done = record(app, &mut state, id);
-        if let Some(mut done) =
-            done.filter(|done| present(app, id, Some(done)) && done.hash == hash)
+        if let Some(mut done) = done
+            .filter(|done| present(app, id, Some(done)) && same_picture(done, &live.project, &hash))
         {
             done.rev = live.rev;
             state.made.insert(id.to_owned(), done);
@@ -492,7 +573,9 @@ pub fn request_quietly(app: &Arc<App>, id: &str) {
     let idle = {
         let mut state = app.playback.state.lock();
         let done = record(app, &mut state, id);
-        if done.is_some_and(|done| present(app, id, Some(&done)) && done.hash == hash) {
+        if done.is_some_and(|done| {
+            present(app, id, Some(&done)) && same_picture(&done, &live.project, &hash)
+        }) {
             return;
         }
         if state
@@ -538,7 +621,7 @@ fn next(app: &Arc<App>) {
             cancel: Arc::new(AtomicBool::new(false)),
             started: now_ms(),
             heard: None,
-            waiting: false,
+            waiting: crate::cloud_media::cloud_project(app, &id).then_some("preview"),
             preparing: false,
             hls_start: None,
             hls_looked: 0,
@@ -579,12 +662,57 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
     let Some(cancel) = cancel_of(app, id) else {
         return;
     };
+    let hash = picture_hash(&project);
+    let mut found = None;
     let outcome = (|| -> Result<bool, String> {
         std::fs::create_dir_all(app.store.cache_dir().join("playback"))
             .map_err(|error| error.to_string())?;
-        let Some(place) = turn(app, id, rev, &cancel) else {
-            return Ok(false);
+        if let Some(runtime) = app
+            .playback
+            .runtime
+            .get()
+            .filter(|_| crate::cloud_media::cloud_project(app, id))
+        {
+            let nightly = nightly_hash(&project).filter(|other| *other != hash);
+            found = runtime.block_on(async {
+                let lookup = |candidate: String| async move {
+                    let key = cloud_key(id, &candidate);
+                    let head = app.cloud.head(&key).await.ok()??;
+                    (head.size > 0).then_some((candidate, key))
+                };
+                let check = async {
+                    let old = async { lookup(nightly?).await };
+                    let (current, previous) = tokio::join!(lookup(hash.clone()), old);
+                    current.or(previous)
+                };
+                tokio::time::timeout(Duration::from_secs(5), check)
+                    .await
+                    .ok()
+                    .flatten()
+            });
+        }
+        let place = if found.is_none() {
+            if app.blocks.viewer_busy() || app.blocks.playing() {
+                update(app, &cancel, |running| running.waiting = Some("preview"));
+                publish(app, id);
+                while app.blocks.viewer_busy() || app.blocks.playing() {
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            set_waiting(app, &cancel, false);
+            let Some(place) = turn(app, id, rev, &cancel) else {
+                return Ok(false);
+            };
+            Some(place)
+        } else {
+            None
         };
+        if cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         // The render this one replaces stays playable for a viewer still on it.
         let before = record(app, &mut app.playback.state.lock(), id);
         let kept = if is_file(&previous_file(app, id)) {
@@ -610,12 +738,14 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
                 );
             }
         }
+        if found.is_some() {
+            return Ok(!cancel.load(Ordering::Acquire));
+        }
         let rendered = render(app, &project, &cancel);
         drop(place);
         rendered?;
         Ok(!cancel.load(Ordering::Acquire))
     })();
-    let hash = picture_hash(&project);
     match outcome {
         Ok(true) => {
             let heard = app
@@ -625,23 +755,51 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
                 .running
                 .as_ref()
                 .and_then(|running| running.heard);
+            let (hash, key) = found.map_or((hash, None), |(hash, key)| (hash, Some(key)));
             let made = Made {
                 rev,
                 hash: hash.clone(),
                 stamp: format!("{hash}-{}", base36(now_ms())),
                 heard,
-                key: None,
+                key: key.clone(),
             };
+            let mut state = app.playback.state.lock();
             let _ = write_atomic(
                 &record_file(&file(app, id)),
                 &serde_json::to_vec(&made).unwrap_or_default(),
             );
-            app.playback.state.lock().made.insert(id.to_owned(), made);
-            keep_recent(app);
+            state.made.insert(id.to_owned(), made);
+            drop(state);
+            let how = if let Some(key) = key {
+                let _ = std::fs::remove_file(file(app, id));
+                if let Some(runtime) = app.playback.runtime.get() {
+                    let app = Arc::clone(app);
+                    let id = id.to_owned();
+                    let cancel = Arc::clone(&cancel);
+                    runtime.spawn(async move {
+                        if app.blocks.wait_for_viewer_rest(&cancel, None).await
+                            && app
+                                .playback
+                                .state
+                                .lock()
+                                .made
+                                .get(&id)
+                                .and_then(|made| made.key.as_ref())
+                                == Some(&key)
+                        {
+                            let _ = crate::cloud_media::fetch_whole_copy(&app, &key).await;
+                        }
+                    });
+                }
+                "found in the cloud"
+            } else {
+                keep_recent(app);
+                "rendered here"
+            };
             crate::diag::info(
                 "playback",
                 &format!(
-                    "{}: smooth playback of {} frames rendered here in {}",
+                    "{}: smooth playback of {} frames {how} in {}",
                     project.name,
                     project.duration(),
                     crate::diag::human(started.elapsed().as_secs_f64() * 1000.0)
@@ -763,7 +921,7 @@ fn set_waiting(app: &App, cancel: &Arc<AtomicBool>, waiting: bool) {
         .as_mut()
         .filter(|running| Arc::ptr_eq(&running.cancel, cancel))
     {
-        running.waiting = waiting;
+        running.waiting = waiting.then_some("export");
     }
 }
 
@@ -1023,7 +1181,7 @@ fn served(app: &App, id: &str, rev: u64) -> Option<Found> {
     if let Some(running) = state
         .running
         .as_ref()
-        .filter(|running| running.project == id && !running.waiting && running.rev == rev)
+        .filter(|running| running.project == id && running.waiting.is_none() && running.rev == rev)
     {
         return Some(Found {
             output: file(app, id),
@@ -1064,6 +1222,7 @@ fn served(app: &App, id: &str, rev: u64) -> Option<Found> {
 /// one replaced it, 404 when there's none.
 pub enum Serve {
     File(PathBuf),
+    Cloud(String),
     Gone,
     None,
 }
@@ -1085,8 +1244,19 @@ pub fn serve_playback(app: &App, id: &str, asked: Option<&str>) -> Serve {
         }
     }
     match done {
-        Some(done) if here && done.key.is_none() => Serve::File(file(app, id)),
+        Some(done) if here => done
+            .key
+            .map_or_else(|| Serve::File(file(app, id)), Serve::Cloud),
         _ => Serve::None,
+    }
+}
+
+/// A cloud render can be removed by another machine. Let the next ask render locally on a miss.
+pub fn forget_missing(app: &App, id: &str, key: &str) {
+    let mut state = app.playback.state.lock();
+    if state.made.get(id).and_then(|made| made.key.as_deref()) == Some(key) {
+        state.made.remove(id);
+        let _ = std::fs::remove_file(record_file(&file(app, id)));
     }
 }
 
@@ -1102,6 +1272,7 @@ pub fn stop(app: &App) {
 /// Follows saves (each said as a `playback` event's `project_rev`), exports ending (a render waiting for one looks
 /// again), and the agent's turns (a short edit made smooth by itself once one is over).
 pub fn attach(app: &Arc<App>) {
+    let _ = app.playback.runtime.set(tokio::runtime::Handle::current());
     let mut events = app.store.events.subscribe();
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
@@ -1251,6 +1422,36 @@ pub fn ready_stretches(project: &Project) -> Vec<(i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_records_are_bound_to_one_project_and_picture() {
+        let mut made = Made {
+            rev: 1,
+            hash: "0123456789abcdef".into(),
+            stamp: "v".into(),
+            heard: None,
+            key: Some("edit/exports/playback/a_b/0123456789abcdef.mp4".into()),
+        };
+        assert!(matches_picture("a b", &made));
+        assert!(!matches_picture("other", &made));
+        made.hash = "fedcba9876543210".into();
+        assert!(!matches_picture("a b", &made));
+        made.hash = "../bad".into();
+        made.key = Some(cloud_key("a b", &made.hash));
+        assert!(!matches_picture("a b", &made));
+    }
+
+    #[test]
+    fn nightly_numbers_keep_negative_zero_and_omit_decimal_zeros() {
+        let mut out = Vec::new();
+        [1.0_f64, -0.0, 1e-7, 1e21]
+            .serialize(&mut serde_json::Serializer::with_formatter(
+                &mut out,
+                NightlyJson,
+            ))
+            .expect("numbers");
+        assert_eq!(out, b"[1,-0,1e-7,1e+21]");
+    }
 
     #[test]
     fn the_kept_render_stays_while_a_viewer_is_on_it() {

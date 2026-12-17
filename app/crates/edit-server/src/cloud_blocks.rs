@@ -14,9 +14,8 @@
 //! wins; a passing failure (the network, R2's 5xx or 429) is tried twice more. A read that misses marks the viewer
 //! busy: background reads (`wait_for_viewer_rest`) wait until it has rested 5 s.
 //!
-//! Left for later slices: thinning the fills while a play is shown (`set_showing` is the seam; nothing here knows
-//! a play from a pause yet), and the play's next minute's files (`set_soon`) being chosen by the playhead (S3b's
-//! local previews).
+//! A project's playback heartbeat expires after 12 s. A buffering play keeps the CPU idle but lets fills run.
+//! The next minute's proxies get first choice of fill slots.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -192,6 +191,7 @@ pub struct Blocks {
     /// Whole copies being joined (their file so far and how many blocks are in it), and joined.
     joining: Mutex<HashMap<String, (PathBuf, u64)>>,
     joined: Mutex<HashMap<String, PathBuf>>,
+    plays: Mutex<HashMap<String, Play>>,
     soon: Mutex<HashSet<String>>,
     showing: AtomicBool,
     last_viewer_miss: AtomicU64,
@@ -199,6 +199,14 @@ pub struct Blocks {
     floor: AtomicU64,
     meter: Mutex<Option<(Instant, u64)>>,
     measured_bps: AtomicU64,
+}
+
+const STALE_PLAY: Duration = Duration::from_secs(12);
+
+struct Play {
+    at: Instant,
+    holding: bool,
+    soon: HashSet<String>,
 }
 
 /// The work floor on this machine: one gigabyte, and the swap's room (two on a Mac of 8 GB or less, one above).
@@ -363,6 +371,7 @@ impl Blocks {
             indexes: Mutex::new(Indexes::default()),
             joining: Mutex::new(HashMap::new()),
             joined: Mutex::new(HashMap::new()),
+            plays: Mutex::default(),
             soon: Mutex::new(HashSet::new()),
             showing: AtomicBool::new(false),
             last_viewer_miss: AtomicU64::new(0),
@@ -389,6 +398,50 @@ impl Blocks {
     /// The free space blocks leave on the disk (tests set it).
     pub fn set_floor(&self, bytes: u64) {
         self.floor.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn playing(&self) -> bool {
+        !self.plays.lock().is_empty()
+    }
+
+    pub fn note_play(
+        self: &Arc<Self>,
+        id: String,
+        playing: bool,
+        holding: bool,
+        soon: HashSet<String>,
+    ) {
+        let mut plays = self.plays.lock();
+        if playing {
+            plays.insert(
+                id,
+                Play {
+                    at: Instant::now(),
+                    holding,
+                    soon,
+                },
+            );
+            // A page closed during a play never sends a pause. Wake queued fills even if no more reads arrive.
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(STALE_PLAY).await;
+                if let Some(blocks) = weak.upgrade() {
+                    blocks.refresh_plays(&mut blocks.plays.lock());
+                }
+            });
+        } else {
+            plays.remove(&id);
+        }
+        self.refresh_plays(&mut plays);
+    }
+
+    fn refresh_plays(&self, plays: &mut HashMap<String, Play>) {
+        plays.retain(|_, play| play.at.elapsed() < STALE_PLAY);
+        *self.soon.lock() = plays
+            .values()
+            .flat_map(|play| play.soon.iter().cloned())
+            .collect();
+        self.set_showing(plays.values().any(|play| !play.holding));
     }
 
     /// Whether a play is shown (its fills thinned).
@@ -1546,6 +1599,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plays_thin_fills_until_held_paused_or_stale() {
+        let blocks = Arc::new(Blocks::new(Path::new(".")));
+        blocks.note_play("a".into(), true, false, HashSet::from(["next".into()]));
+        assert_eq!(blocks.fill_limit(Some("next")), 1);
+        assert_eq!(blocks.fill_limit(None), 0);
+        blocks.note_play("b".into(), true, true, HashSet::new());
+        assert_eq!(blocks.fill_limit(None), 0);
+        blocks.note_play("a".into(), false, false, HashSet::new());
+        assert!(blocks.playing());
+        assert_eq!(blocks.fill_limit(None), FILLS_AT_ONCE);
+        blocks.note_play("b".into(), true, false, HashSet::new());
+        let mut plays = blocks.plays.lock();
+        for play in plays.values_mut() {
+            play.at -= STALE_PLAY;
+        }
+        blocks.refresh_plays(&mut plays);
+        assert!(plays.is_empty());
+        assert_eq!(blocks.fill_limit(None), FILLS_AT_ONCE);
+    }
 
     #[test]
     fn ranges_are_read_as_the_bun_server_reads_them() {

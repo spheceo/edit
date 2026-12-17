@@ -112,9 +112,39 @@ async fn playback_file(
     request: Request,
 ) -> ApiResult<Response> {
     let asked = query.as_deref().and_then(|query| query_param(query, "v"));
-    let served = blocking(move || playback::serve_playback(&app, &id, asked.as_deref())).await?;
-    let path = match served {
-        Serve::File(path) => path,
+    let served = blocking({
+        let app = Arc::clone(&app);
+        let id = id.clone();
+        move || playback::serve_playback(&app, &id, asked.as_deref())
+    })
+    .await?;
+    let mut response = match served {
+        Serve::File(path) => {
+            crate::http::files::serve_file(request.method(), request.headers(), path).await
+        }
+        Serve::Cloud(key) => {
+            let response = crate::cloud_media::stream_key_from_cloud(
+                &app,
+                request.method(),
+                request.headers(),
+                &key,
+            )
+            .await
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "smooth playback needs Edit's cloud connection",
+                )
+            })?;
+            if response.status() == StatusCode::NOT_FOUND {
+                blocking(move || playback::forget_missing(&app, &id, &key)).await?;
+                return Err(gone());
+            }
+            if !response.status().is_success() {
+                return Ok(response);
+            }
+            response
+        }
         Serve::Gone => {
             return Err(ApiError::new(
                 StatusCode::GONE,
@@ -123,8 +153,6 @@ async fn playback_file(
         }
         Serve::None => return Err(not_found("no smooth playback yet")),
     };
-    let mut response =
-        crate::http::files::serve_file(request.method(), request.headers(), path).await;
     // Each render is a new address (`v`), so a version may be kept.
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -260,20 +288,66 @@ async fn sound(
 }
 
 async fn ready(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
-    let ready = blocking(move || {
-        app.store
+    let (ready, keeping) = blocking(move || {
+        let ready = app
+            .store
             .get(&id)
             .map(|live| playback::ready_stretches(&live.project))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (ready, app.blocks.keeping())
     })
     .await?;
     let ready: Vec<[i64; 2]> = ready.into_iter().map(|(a, b)| [a, b]).collect();
-    Ok(Json(json!({ "ready": ready, "keeping": true })).into_response())
+    Ok(Json(json!({ "ready": ready, "keeping": keeping })).into_response())
 }
 
-/// The viewer is here: what's next comes first. Reading cloud footage ahead is Slice 5's; answers at once.
-async fn warm() -> Response {
-    Json(json!({ "ok": true })).into_response()
+/// A seek alone doesn't end a play. Only explicit play and pause reports change the fill limits.
+async fn warm(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
+        .await
+        .unwrap_or_default();
+    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+    if let Some(playing) = body["playing"].as_bool() {
+        let holding = body["holding"].as_bool().unwrap_or(false);
+        let frame = body["frame"].as_f64().unwrap_or_default();
+        let blocks = Arc::clone(&app.blocks);
+        let soon = blocking({
+            let id = id.clone();
+            move || {
+                if !playing {
+                    return Some(std::collections::HashSet::new());
+                }
+                let live = app.store.get(&id)?;
+                let project = &live.project;
+                let end = frame + 60.0 * project.fps();
+                let needed: std::collections::HashSet<_> = project
+                    .clips
+                    .iter()
+                    .filter(|clip| {
+                        (clip.start as f64) < end && (clip.start + clip.duration) as f64 > frame
+                    })
+                    .filter_map(|clip| clip.media_id())
+                    .collect();
+                Some(
+                    project
+                        .media
+                        .iter()
+                        .filter(|media| needed.contains(media.id.as_str()))
+                        .filter_map(|media| crate::media::stream_key(media.cloud.as_ref(), "proxy"))
+                        .collect(),
+                )
+            }
+        })
+        .await?;
+        if let Some(soon) = soon {
+            blocks.note_play(id, playing, holding, soon);
+        }
+    }
+    Ok(Json(json!({ "ok": true })).into_response())
 }
 
 async fn board(

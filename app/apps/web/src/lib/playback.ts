@@ -1007,7 +1007,17 @@ class Preview {
         throw error;
       });
       await wasmReady;
-      const engine = await createEngine(canvas);
+      let engine: Engine;
+      try {
+        engine = await createEngine(canvas);
+      } catch (error) {
+        // Linux Chrome can open the canvas before its Vulkan adapter is ready.
+        // Retry just that startup failure once, unless the viewer has moved on.
+        if (location.hostname !== "edit.localhost" || !String(error).includes("No suitable graphics adapter")) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        if (generation !== this.generation) return;
+        engine = await createEngine(canvas);
+      }
       for (const [family, weight, bytes] of await fontBytes) engine.addFont(family, weight, bytes);
       if (generation !== this.generation) {
         engine.free(); // detached, or attached again, while this one started

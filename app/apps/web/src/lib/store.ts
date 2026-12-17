@@ -753,7 +753,8 @@ export function sendEvent(text: string): void {
 
 export function connectEvents() {
   if (socket && socket.readyState <= WebSocket.OPEN) return;
-  const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws?patches=1`;
+  const desktop = location.hostname === "edit.localhost";
+  const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws?patches=1${desktop ? "&desktop=1" : ""}`;
   socket = new WebSocket(url);
   socket.onopen = () => {
     heardAt = Date.now();
@@ -776,6 +777,13 @@ export function connectEvents() {
       return;
     }
     if (event === null || typeof event !== "object") return;
+    if (desktop && event.type === "desktop-open") {
+      if (event.path === "") window.focus();
+      else if (typeof event.path === "string" && /^\/(?![\\/])/.test(event.path)) {
+        window.dispatchEvent(new CustomEvent("edit:open", { detail: event.path }));
+      }
+      return;
+    }
     if (event.type === "ping") {
       beats = true;
       heardPing(event);

@@ -1215,7 +1215,7 @@ pub fn window_command(home: &str, port: u16) -> Option<Vec<String>> {
     let browser = CHROMES
         .iter()
         .find(|path| std::path::Path::new(path).is_file())?;
-    Some(vec![
+    let mut command = vec![
         (*browser).to_owned(),
         format!("--app=http://edit.localhost:{port}/"),
         format!(
@@ -1228,7 +1228,17 @@ pub fn window_command(home: &str, port: u16) -> Option<Vec<String>> {
         "--password-store=basic".to_owned(),
         "--hide-crash-restore-bubble".to_owned(),
         "--window-size=1600,1000".to_owned(),
-    ])
+    ];
+    // On NVIDIA Linux, Chrome can expose navigator.gpu yet return no adapter.
+    // Let ANGLE use Vulkan for rendering while Chrome presents the window.
+    if cfg!(target_os = "linux") && std::path::Path::new("/dev/nvidiactl").exists() {
+        command.extend([
+            "--enable-features=Vulkan".to_owned(),
+            "--use-angle=vulkan".to_owned(),
+            "--disable-vulkan-surface".to_owned(),
+        ]);
+    }
+    Some(command)
 }
 
 /// An ended job (done, failed, given up) shows for this long after its last change; then only under --all (#98).

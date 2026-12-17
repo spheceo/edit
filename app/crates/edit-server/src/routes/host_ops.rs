@@ -123,6 +123,9 @@ async fn stop(State(app): State<Arc<App>>) -> Response {
 
 async fn open(State(app): State<Arc<App>>, request: Request) -> ApiResult<Response> {
     let body = Body::read(request).await?;
+    if field(&body, "focus") == Some(Value::Bool(true)) {
+        return Ok(Json(json!({ "shown": app.platform.window.show_desktop("") })).into_response());
+    }
     let Some(path) = field(&body, "path")
         .and_then(|path| path.as_str().map(str::to_owned))
         .filter(|path| path.starts_with('/'))

@@ -104,6 +104,31 @@ describe("preview seeks and lifetime", () => {
   });
   afterEach(() => { preview.detach(); vi.unstubAllGlobals(); });
 
+  it("retries a cold Linux graphics adapter once and cancels on detach", async () => {
+    vi.stubGlobal("location", { hostname: "edit.localhost", protocol: "http:" });
+    const { createEngine } = await import("../engine/pkg/edit_wasm");
+    const make = vi.mocked(createEngine).mockClear();
+    const canvas = { width: 320, height: 180 } as HTMLCanvasElement;
+    vi.useFakeTimers();
+    try {
+      make.mockRejectedValueOnce("No suitable graphics adapter found");
+      const opening = preview.attach(canvas);
+      await vi.advanceTimersByTimeAsync(750);
+      await opening;
+      expect(make).toHaveBeenCalledTimes(2);
+      expect(preview.error).toBeNull();
+      make.mockRejectedValueOnce("No suitable graphics adapter found");
+      const closing = preview.attach(canvas);
+      await vi.advanceTimersByTimeAsync(1);
+      preview.detach();
+      await vi.advanceTimersByTimeAsync(750);
+      await closing;
+      expect(make).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows a project whose people's colours the page's own rule doubts (the server and engine police them)", () => {
     // Judge EXPLODES: the page's copy of the rule lacked the courtroom's white subtitles and showed nothing.
     const white = { ...fixture(), people: [{ id: "x1", name: "Mother", label: "Mother:", role: "suspect", color: "#ffffff", names: [] }] } as unknown as Project;

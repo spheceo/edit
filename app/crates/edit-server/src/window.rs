@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// How long one poll is held before it's answered "nothing yet".
 pub const HOLD: Duration = Duration::from_secs(25);
@@ -76,6 +76,8 @@ struct Shown {
 
 #[derive(Default)]
 struct State {
+    // The Linux app window uses its page socket, not the native Dock poll.
+    desktop: Option<watch::Sender<String>>,
     waiting: Vec<Waiting>,
     next_id: u64,
     last_asked: Option<Instant>,
@@ -223,8 +225,27 @@ impl Window {
         }
     }
 
+    /// Only the latest Linux app window takes commands. Closing its socket drops
+    /// the receiver immediately, so the next open can launch Chrome again.
+    pub fn desktop(&self) -> watch::Receiver<String> {
+        let (send, receive) = watch::channel(String::new());
+        self.state.lock().desktop = Some(send);
+        receive
+    }
+
+    pub fn show_desktop(&self, path: &str) -> bool {
+        self.state
+            .lock()
+            .desktop
+            .as_ref()
+            .is_some_and(|send| send.send(path.to_owned()).is_ok())
+    }
+
     /// Shows `path` in Edit's window, in front; false when no window is listening.
     pub fn open(&self, path: &str) -> bool {
+        if self.show_desktop(path) {
+            return true;
+        }
         if !self.attached() {
             return false;
         }
@@ -359,6 +380,21 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_opens_reuse_only_a_connected_desktop() {
+        let window = Window::default();
+        assert!(!window.open("/p/first"));
+        let mut desktop = window.desktop();
+        for path in ["/p/first", "/p/first", "/p/next"] {
+            assert!(window.open(path));
+            assert!(matches!(desktop.has_changed(), Ok(true)));
+            assert_eq!(*desktop.borrow_and_update(), path);
+        }
+        assert!(!window.attached()); // No native notification or quit handler.
+        drop(desktop);
+        assert!(!window.open("/p/next"));
+    }
 
     #[tokio::test]
     async fn a_focus_wakes_a_waiting_poll_and_is_owed_otherwise() {

@@ -118,6 +118,14 @@ pub async fn app(client: &Client, args: &[String]) -> Res<()> {
     })?;
     allow_notifications(&client.home, client.port);
     let (_, started) = client.server(true, false).await?;
+    if !started
+        && client
+            .api("POST", "/api/host/open", Some(&obj! { "focus" => true }))
+            .await
+            .is_ok_and(|answer| answer.get("shown").is_true())
+    {
+        return Ok(());
+    }
     let (program, rest) = window
         .split_first()
         .ok_or_else(|| Fail::new("no window to open"))?;

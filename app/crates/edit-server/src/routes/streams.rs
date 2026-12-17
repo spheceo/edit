@@ -47,10 +47,18 @@ pub fn routes() -> Router<Arc<App>> {
 async fn websocket(
     State(app): State<Arc<App>>,
     Query(query): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let patches = query.get("patches").map(String::as_str) == Some("1");
-    upgrade.on_upgrade(move |socket| page(app, socket, patches))
+    let desktop = cfg!(target_os = "linux")
+        && query.get("desktop").is_some_and(|value| value == "1")
+        && headers
+            .get(header::ORIGIN)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|origin| origin.parse::<axum::http::Uri>().ok())
+            .is_some_and(|uri| uri.host() == Some("edit.localhost"));
+    upgrade.on_upgrade(move |socket| page(app, socket, patches, desktop))
 }
 
 /// The text a connection is sent for `event`: a save as its patch when it takes patches (made off the async workers, once).
@@ -65,11 +73,21 @@ async fn text_for(event: Arc<Event>, patches: bool) -> String {
     }
 }
 
-async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool) {
+async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool, desktop: bool) {
+    let mut requests = desktop.then(|| app.platform.window.desktop());
     let mut heard = app.store.events.subscribe();
     let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     loop {
         let text = tokio::select! {
+            path = async {
+                if let Some(receiver) = &mut requests {
+                    if receiver.changed().await.is_ok() {
+                        return receiver.borrow_and_update().clone();
+                    }
+                }
+                // A regular tab or superseded window only listens for normal events.
+                std::future::pending().await
+            }, if requests.is_some() => json!({ "type": "desktop-open", "path": path }).to_string(),
             event = heard.recv() => match event {
                 Ok(event) => text_for(event, patches).await,
                 // Fell behind: the page reloads what it has.

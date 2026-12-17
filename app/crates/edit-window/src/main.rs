@@ -7,8 +7,8 @@
 //!
 //! - No `--url`: Edit.app opened from Finder, or `edit app`. The server is
 //!   started inside this process on the port (7700 unless `--port`) and home
-//!   (`--home`, `--dev`, else `EDIT_HOME` or `~/.edit`), unless something already
-//!   answers on the port: then the window opens onto that one. It's stopped
+//!   (`--home`, `--dev`, else `EDIT_HOME` or `~/.edit`), unless Edit is already
+//!   serving that home. An unrelated listener gets a separate port. It's stopped
 //!   in place on Quit (its cloud projects pushed and their locks let go).
 //!   `edit stop` stops it and the window closes with it; an update it
 //!   installed opens the app again on the new build, onto the same page.
@@ -137,11 +137,12 @@ fn main() -> ExitCode {
     edit_server::config::adopt_shell_env();
     // Host mode (the installed home's login service) serves, started now if it isn't; the window is only its window.
     let host = home == edit_server::files::user_home().join(".edit") && host_mode();
-    let (server, port) = if host && start_service(port) {
-        (None, port)
-    } else {
-        serve_here(&home, port)
-    };
+    let (server, port) =
+        if host && start_service(port) && serving::running_port(&home) == Some(port) {
+            (None, port)
+        } else {
+            serve_here(&home, port)
+        };
     let base = format!("http://127.0.0.1:{port}/");
     // Opened again (`relaunch`, an update): the page it was on.
     let page = flag("--page")
@@ -158,36 +159,33 @@ fn main() -> ExitCode {
     );
 }
 
-/// The server behind the window for `home` on `port`: started inside this process when the port is free, else the
-/// one answering there (an older app's own taken over, so Quit stops it). Another Edit holding this home (on another
-/// port) is opened onto. The port the window opens.
+/// Reuse only a live server recorded by this home. Let the OS choose a port when another home owns ours.
 fn serve_here(home: &Path, port: u16) -> (Option<Server>, u16) {
-    if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-        let mut config = edit_server::Config::new(home);
-        config.port = port;
-        match serving::start(config) {
-            Ok((inside, ending)) => {
-                let port = inside.port;
-                return (Some(Server::Inside(inside, Mutex::new(Some(ending)))), port);
-            }
-            Err(serving::Refused::HomeHeld) => {
-                if let Some(other) = serving::running_port(home) {
-                    return (None, other);
-                }
-                fail(&format!(
-                    "another Edit holds {} and isn't serving it (edit status says more)",
-                    home.display()
-                ));
-            }
-            // Taken since it was looked at (another Edit starting): opened onto, below.
-            Err(serving::Refused::Failed(_)) if TcpListener::bind(("127.0.0.1", port)).is_err() => {
-            }
-            Err(serving::Refused::Failed(said)) => {
-                fail(&format!("Edit's server didn't start: {said}"))
-            }
-        }
+    if let Some(other) = serving::running_port(home) {
+        return (leftover_server(other), other);
     }
-    (leftover_server(port), port)
+    let mut config = edit_server::Config::new(home);
+    config.port = if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        port
+    } else {
+        0
+    };
+    match serving::start(config) {
+        Ok((inside, ending)) => {
+            let port = inside.port;
+            (Some(Server::Inside(inside, Mutex::new(Some(ending)))), port)
+        }
+        Err(serving::Refused::HomeHeld) => {
+            if let Some(other) = serving::running_port(home) {
+                return (None, other);
+            }
+            fail(&format!(
+                "another Edit holds {} and isn't serving it (edit status says more)",
+                home.display()
+            ))
+        }
+        Err(serving::Refused::Failed(said)) => fail(&format!("Edit's server didn't start: {said}")),
+    }
 }
 
 /// Whether `page` is a page of the server at `home`.
@@ -1038,8 +1036,8 @@ fn leads_group(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        again_args, alive, ask_focus, same_origin, serving_command, stop, Answer, Build, Notice,
-        Server,
+        again_args, alive, ask_focus, same_origin, serve_here, serving, serving_command, stop,
+        Answer, Build, Notice, Server,
     };
     #[cfg(unix)]
     use super::{signal, Signal};
@@ -1270,6 +1268,17 @@ mod tests {
         assert!(!serving_command(
             "/Applications/Edit.app/Contents/MacOS/edit-window --dev"
         ));
+    }
+
+    #[test]
+    fn a_dev_window_skips_another_homes_listener() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let home = tempfile::tempdir().unwrap();
+        let (server, actual) = serve_here(home.path(), port);
+        assert_ne!(actual, port);
+        assert_eq!(serving::running_port(home.path()), Some(actual));
+        stop(server.unwrap());
     }
 
     #[test]

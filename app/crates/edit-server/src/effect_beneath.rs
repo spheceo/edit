@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, LazyLock};
 use std::time::Duration;
 
@@ -554,7 +554,14 @@ fn options_for(start: i64, end: i64) -> ExportOptions {
 }
 
 /// Renders `project` (what's beneath, its media already the files to read) to `output`, stopped after `MOST`.
-fn render(app: &App, project: &Project, start: i64, end: i64, output: &Path) -> Result<(), String> {
+fn render(
+    app: &App,
+    id: &str,
+    project: &Project,
+    start: i64,
+    end: i64,
+    output: &Path,
+) -> Result<(), String> {
     let own = crate::export_footage::playable(app.store.home(), project);
     let mut options = options_for(start, end);
     let plan = edit_engine::render::export_plan(&own, &options)?;
@@ -566,7 +573,8 @@ fn render(app: &App, project: &Project, start: i64, end: i64, output: &Path) -> 
     }
     let contents = crate::exports::contents_of(&own);
     let cache = app.store.cache_dir();
-    let cancel = Arc::new(AtomicBool::new(false));
+    let work = app.effects.renders.begin_beneath(id)?;
+    let cancel = Arc::clone(&work.cancel);
     let (done, waited) = mpsc::channel::<()>();
     let timer = std::thread::spawn({
         let cancel = Arc::clone(&cancel);
@@ -594,6 +602,9 @@ fn render(app: &App, project: &Project, start: i64, end: i64, output: &Path) -> 
     .and_then(|result| result);
     drop(done);
     let _ = timer.join();
+    if app.effects.renders.stopped() {
+        return Err("Edit is stopping".into());
+    }
     if cancel.load(Ordering::Acquire) {
         return Err(format!(
             "its render took more than {} minutes",
@@ -662,6 +673,9 @@ pub async fn keep(app: &Arc<App>, project: &str, only: Option<&str>, redraw: boo
         .unwrap_or_default()
     };
     for name in names {
+        if app.effects.renders.stopped() {
+            break;
+        }
         let waits = {
             let (app, project, name) = (Arc::clone(app), project.to_owned(), name.clone());
             tokio::task::spawn_blocking(move || !below_not_drawn(&app, &project, &name).is_empty())
@@ -719,7 +733,14 @@ fn beneath_now(app: &App, project: &str, name: &str, for_render: bool) -> Result
     let exported = work.join(format!("{project}-{name}-{}.mp4", found.key));
     let partial = dir.join(format!("{BENEATH}.partial.mp4"));
     let result = (|| -> Result<(), String> {
-        render(app, &found.project, found.start, found.end, &exported)?;
+        render(
+            app,
+            project,
+            &found.project,
+            found.start,
+            found.end,
+            &exported,
+        )?;
         let dest = dir.join(BENEATH);
         if let Err(error) = std::fs::rename(&exported, &dest) {
             if error.kind() != std::io::ErrorKind::CrossesDevices {

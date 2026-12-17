@@ -760,6 +760,16 @@ async fn install_release(
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
+        // A legacy rollback removes the separate server. Never do this under a live server.
+        let _held = if legacy_layout(&unpacked, &exe) {
+            let home = staged.parent().ok_or("no home for this update")?;
+            Some(
+                crate::config::hold_lock(home)
+                    .ok_or("Stop Edit before installing a single-program release")?,
+            )
+        } else {
+            None
+        };
         let exe = swap_all(&unpacked, &exe)?;
         let _ = std::fs::remove_dir_all(&staged);
         Ok(exe)
@@ -925,6 +935,14 @@ fn programs(unpacked: &Path, server: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+fn legacy_layout(unpacked: &Path, running: &Path) -> bool {
+    running
+        .file_name()
+        .is_some_and(|name| name == "edit-server")
+        && !unpacked.join("edit-server").exists()
+        && unpacked.join("edit").is_file()
+}
+
 /// Swaps every program in `unpacked` in beside `running`: the others first, then the server itself over `running`,
 /// the one it replaces kept as `<running>.prev`. The binary to start again into.
 pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
@@ -970,6 +988,24 @@ pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
                 ),
             );
         }
+    }
+    // A single-program release must replace the CLI. Keep both halves of the previous install.
+    if legacy_layout(unpacked, running) {
+        let cli = dir.join("edit");
+        let backup = dir.join("edit.prev");
+        if cli.exists() {
+            std::fs::copy(&cli, dir.join(".edit-prev-update")).map_err(|e| e.to_string())?;
+            std::fs::rename(dir.join(".edit-prev-update"), &backup).map_err(|e| e.to_string())?;
+        }
+        swap_in(&binary, dir, &cli, "edit")?;
+        if let Err(error) = std::fs::remove_file(running) {
+            if backup.exists() {
+                std::fs::rename(backup, &cli)
+                    .map_err(|e| format!("{error}; restoring edit: {e}"))?;
+            }
+            return Err(error.to_string());
+        }
+        return Ok(cli);
     }
     swap_in(&binary, dir, running, &name)?;
     Ok(running.to_path_buf())

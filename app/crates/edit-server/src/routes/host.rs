@@ -40,6 +40,13 @@ fn busy(app: &App) -> Vec<String> {
         .into_iter()
         .map(|id| format!("export:{id}"))
         .collect();
+    out.extend(
+        app.effects
+            .renders
+            .busy_projects()
+            .into_iter()
+            .map(|id| format!("effects:{id}")),
+    );
     // Agent turns this run holds in memory (the job table's are their resumer's).
     out.extend(
         app.agent
@@ -122,9 +129,20 @@ fn rss() -> u64 {
 }
 
 async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
-    let jobs = {
+    let account = app.accounts.status_json();
+    let service = std::env::args_os().any(|arg| arg == "--service");
+    let (jobs, host, stale) = {
         let app = Arc::clone(&app);
-        blocking(move || app.jobs.list().iter().filter(|job| job.live()).count()).await?
+        blocking(move || {
+            let jobs = app.jobs.list().iter().filter(|job| job.live()).count();
+            let home = app.store.home();
+            let host = crate::platform::host_on(home);
+            let stale = crate::platform::service(home)
+                .filter(|one| !host && one.file.exists())
+                .map(|one| one.file);
+            (jobs, host, stale)
+        })
+        .await?
     };
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     Ok(Json(json!({
@@ -134,20 +152,19 @@ async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "home": app.store.home(),
         "machine": app.machine,
         "up_ms": u64::try_from(app.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        // Host mode, the tunnel, the login service, the window and the sign-in come over in later slices (MIGRATION.md).
-        "host": false,
+        "host": host,
         "tunnel": app.tunnel.reported(),
-        "service": false,
+        "service": service,
         "started": null,
-        "stale_unit": null,
-        "window": false,
-        "bundle": null,
-        "signed_in": false,
-        "sign_in_restoring": false,
-        "person": null,
-        "admin": false,
-        "sign_in_problem": null,
-        "sign_in_renewal": null,
+        "stale_unit": stale,
+        "window": app.platform.window.attached(),
+        "bundle": crate::update::running_bundle(),
+        "signed_in": account["signed_in"],
+        "sign_in_restoring": account["restoring"],
+        "person": account["person"]["email"],
+        "admin": account["admin"],
+        "sign_in_problem": account["problem"],
+        "sign_in_renewal": account["renewal"]["words"],
         "running": busy(&app),
         "jobs": jobs,
         "heavy": { "entries": [], "memoryWaits": [], "load": load(), "cores": cores },

@@ -348,6 +348,7 @@ impl Server {
     /// Stops taking requests, lets those in flight finish (a few seconds at most), and stops the work it started.
     pub async fn stop(mut self) {
         self.app.platform.close();
+        self.app.effects.renders.stop();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -363,9 +364,11 @@ impl Server {
         tunnel::stop(&self.app);
         team_feed::stop(&self.app);
         self.app.machines.close_all();
-        log_ship::finish(&self.app).await;
-        cloud_projects::shutdown(&self.app).await;
-        script::shutdown(&self.app).await;
+        tokio::join!(
+            log_ship::finish(&self.app),
+            cloud_projects::shutdown(&self.app),
+            script::shutdown(&self.app)
+        );
         self.app.cloud_projects.stop();
         playback::stop(&self.app);
         self.app.exports.stop_all();
@@ -525,7 +528,8 @@ pub fn run(config: Config) -> std::io::Result<()> {
         server.stop().await;
         Ok(())
     });
-    drop(runtime);
+    // State has been flushed. A stalled blocking codec must not hold the process lock indefinitely.
+    runtime.shutdown_timeout(STOP_WAIT);
     drop(_held);
     // An update swapped in (update.rs): this process becomes the new build, with the same arguments.
     update::exec_if_asked();

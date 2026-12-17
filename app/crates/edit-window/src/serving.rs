@@ -192,10 +192,15 @@ impl Inside {
 pub fn running_port(home: &Path) -> Option<u16> {
     let raw = std::fs::read_to_string(home.join("logs").join("running.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let pid = u32::try_from(value.get("pid")?.as_u64()?).ok()?;
+    if pid == 0 || !super::alive(pid) {
+        return None;
+    }
     value
         .get("port")
         .and_then(serde_json::Value::as_u64)
         .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok())
 }
 
 #[cfg(test)]

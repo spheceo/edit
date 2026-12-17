@@ -2026,3 +2026,28 @@ async fn the_door_takes_good_tokens_keeps_a_session_and_answers_remote() {
     .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
+
+#[test]
+fn a_single_program_rollback_replaces_the_cli_and_retires_the_server() {
+    let bin = tempfile::tempdir().unwrap();
+    let unpacked = tempfile::tempdir().unwrap();
+    let cli = bin.path().join("edit");
+    let server = bin.path().join("edit-server");
+    std::fs::write(&cli, "cli").unwrap();
+    std::fs::write(&server, "server").unwrap();
+    std::fs::write(unpacked.path().join("edit"), "legacy").unwrap();
+    assert_eq!(
+        edit_server::update::swap_all(unpacked.path(), &server).unwrap(),
+        cli
+    );
+    assert_eq!(std::fs::read_to_string(cli).unwrap(), "legacy");
+    assert!(!server.exists());
+    assert_eq!(
+        std::fs::read_to_string(bin.path().join("edit.prev")).unwrap(),
+        "cli"
+    );
+    assert_eq!(
+        std::fs::read_to_string(bin.path().join("edit-server.prev")).unwrap(),
+        "server"
+    );
+}

@@ -736,6 +736,13 @@ pub fn busy_with(app: &App) -> Vec<String> {
             out.push(format!("{} {}", job.kind, job.project));
         }
     }
+    out.extend(
+        app.effects
+            .renders
+            .busy_projects()
+            .into_iter()
+            .map(|id| format!("effects for {id}")),
+    );
     // An agent turn someone may be watching as it's written (a queued message or a retry about to go counts), and a
     // script Claude works on (#195).
     out.extend(crate::update::turns_running(app));

@@ -272,12 +272,32 @@ async fn host_mode_asks_a_yes_or_no() {
 async fn a_stop_is_asked_after_the_window_goes() {
     let home = Home::new();
     let client = Client::open(&home);
+    let renders = &client.app.effects.renders;
+    let first = renders.begin_beneath("p1").unwrap();
+    let second = renders.begin_beneath("p1").unwrap();
+    assert_eq!(
+        client.get("/api/health").await.json()["busy"],
+        json!(["effects:p1"])
+    );
+    assert!(
+        edit_server::remote_actions::busy_with(&client.app).contains(&"effects for p1".to_owned())
+    );
+    drop(first);
+    assert_eq!(
+        client.get("/api/host/status").await.json()["running"],
+        json!(["effects:p1"])
+    );
     let stopping = client.post("/api/host/stop", json!({})).await.json();
     assert_eq!(stopping["stopping"], json!(true));
     assert_eq!(stopping["pid"], json!(std::process::id()));
     tokio::time::timeout(Duration::from_secs(5), client.app.platform.stop_asked())
         .await
         .expect("the stop is asked within 300 ms");
+    renders.stop();
+    assert!(second.cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert!(renders.begin_beneath("p2").is_err());
+    drop(second);
+    assert!(renders.busy_projects().is_empty());
 }
 
 // ---------------------------------------------------------------------------

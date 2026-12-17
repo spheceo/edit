@@ -36,11 +36,7 @@ The Bun server's behaviour is the spec: `git show nightly-137:app/apps/server/sr
 
 ## Prod ops & follow-ups
 
-- **The dev window opens onto the installed Edit (`crates/edit-window/src/main.rs` `serve_here`, since 9a53ca7b on main)**: `edit-window --dev` without `--port` takes :7700, the installed Edit's port, and with the installed Edit open it opens onto that server, prod's data in a window meant for dev's. Open only onto a server that serves the window's own home (its `logs/running.json`, or the server saying its home), else serve dev's home on a free port.
-
-- **Going between nightly-137 or older and the Rust builds with `edit update` (Linux, a lone `edit`; Dec 17)**: 137 is one Bun program (`edit`), later ones are `edit` and `edit-server`. `edit update --to nightly-137` from 145 puts 137's program at `edit-server` and leaves 145's `edit`: going back has to put it at `edit` and take `edit-server` away. And updating a 137 that's working swaps the files it starts by path while it runs (`edit capture-frames`, `edit-ffmpeg`, `edit-webkit`), so graphics can fail until it's restarted: it should wait until nothing runs, or say so and stop.
-
-- **Seen on nightly-145's first start on mandalorian (Dec 17)**: `edit status` and `edit start` said NOT SIGNED IN while `edit whoami`, the log and cloud saves were signed in. Check whether shutdown still hangs when effects are running and why /api/health reported an empty busy list during rendering.
+- **Linux upgrades launched from a legacy single-program Edit (nightly-137 or older)**: verify the transition to a split build with a live legacy server. Already-installed old updaters can still replace helpers mid-render. Stop the old server before upgrading.
 
 - **The agent's tools on the Rust server, small leftovers (`crates/edit-server/src/mcp/tools/`, Dec 16)**: `import_broll` downloads a YouTube source whole and cuts its excerpts here (the Bun server registered range downloads in the cloud), and `review_motion` draws its frames on the compositor rather than from an export render, so it doesn't wait out an export. Check `read_upload` on a Mac (textutil, mdls).
 

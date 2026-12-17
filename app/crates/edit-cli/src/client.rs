@@ -234,8 +234,13 @@ impl Client {
     /// none. A mark left by a server that crashed names a pid the system may have given to another program since:
     /// one that started after the mark was written isn't Edit's.
     pub fn running_mark(&self) -> Option<Mark> {
-        let text = std::fs::read_to_string(Path::new(&self.home).join("logs").join("running.json"))
-            .ok()?;
+        Self::home_mark(&self.home).filter(|mark| mark.port.is_none_or(|port| port == self.port))
+    }
+
+    /// A window may have selected a free port because another home owns the default.
+    pub fn home_mark(home: &str) -> Option<Mark> {
+        let text =
+            std::fs::read_to_string(Path::new(home).join("logs").join("running.json")).ok()?;
         let value = J::parse(&text).ok()?;
         let pid = value.get("pid").num()?;
         let started = value.get("started").num()?;
@@ -250,9 +255,7 @@ impl Client {
                 .filter(|token| !token.is_empty())
                 .map(str::to_owned),
         };
-        if mark.port.is_some_and(|port| port != self.port) {
-            return None;
-        }
+
         if mark.pid == std::process::id() as i32 || !alive(mark.pid) {
             return None;
         }
@@ -345,6 +348,10 @@ impl Client {
                 None => Found::Stopped,
                 Some(mark) => Found::Starting { pid: mark.pid },
             };
+        }
+        // A production server on the default port must never be mistaken for a stopped dev server.
+        if mark.is_none() && self.home == host::dev_home() {
+            return Found::Other;
         }
         if let Some(health) = self.health(wait).await {
             return Found::Answering {
@@ -498,8 +505,11 @@ impl Client {
         if self.listening(Duration::from_secs(2)).await {
             // Edit's own mark: it runs, however long it takes to answer. Without one, an Edit of another data folder
             // answers its health; anything else isn't Edit.
-            if self.running_mark().is_none() && self.health(Duration::from_secs(15)).await.is_none()
-            {
+            let unmarked = self.running_mark().is_none();
+            if unmarked && self.home == host::dev_home() {
+                return Err(Fail::new(format!("Port {} is in use outside this dev home. Use edit app --dev or choose a free --port.", self.port)));
+            }
+            if unmarked && self.health(Duration::from_secs(15)).await.is_none() {
                 return Err(Fail::new(format!(
                     "something on :{} takes connections but doesn't answer as Edit within 15 s",
                     self.port
@@ -875,6 +885,17 @@ pub fn percent(share: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dev_never_adopts_an_unmarked_listener() {
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = Client::new(socket.local_addr().unwrap().port(), host::dev_home(), None);
+        assert!(matches!(
+            client.find(Duration::from_secs(1)).await,
+            Found::Other
+        ));
+        assert!(client.server(true, true).await.is_err());
+    }
 
     #[test]
     fn reads_ps_elapsed_times() {

@@ -395,6 +395,10 @@ async fn sign_in_with_code(client: &Client, world: &Shared, perms: &[&str], admi
     let status = client.get("/api/account").await.json();
     assert_eq!(status["signed_in"], true, "{status}");
     assert_eq!(status["device"], Value::Null);
+    let host = client.get("/api/host/status").await.json();
+    assert_eq!(host["signed_in"], true);
+    assert_eq!(host["person"], status["person"]["email"]);
+    assert_eq!(host["admin"], status["admin"]);
 }
 
 fn query_of(url: &str, name: &str) -> String {

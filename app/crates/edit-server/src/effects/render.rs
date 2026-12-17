@@ -67,6 +67,7 @@ pub struct Renders {
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// Failed renders by `project/name/key`: what was said and when.
     failed: Mutex<HashMap<String, (String, Instant)>>,
+    beneath: Mutex<Vec<(String, Arc<AtomicBool>)>>,
     settling: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     slot: Arc<tokio::sync::Semaphore>,
     stopped: AtomicBool,
@@ -77,6 +78,7 @@ impl Default for Renders {
         Self {
             running: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
+            beneath: Mutex::default(),
             settling: Mutex::new(HashMap::new()),
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             stopped: AtomicBool::new(false),
@@ -88,7 +90,48 @@ fn id(project: &str, name: &str, key: &str) -> String {
     format!("{project}/{name}/{key}")
 }
 
+/// Timeline video prepared before a browser render. Drop also unregisters failed exports.
+pub struct BeneathWork<'a> {
+    renders: &'a Renders,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Drop for BeneathWork<'_> {
+    fn drop(&mut self) {
+        self.renders
+            .beneath
+            .lock()
+            .retain(|(_, flag)| !Arc::ptr_eq(flag, &self.cancel));
+    }
+}
+
 impl Renders {
+    pub fn begin_beneath(&self, project: &str) -> Result<BeneathWork<'_>, String> {
+        let mut work = self.beneath.lock();
+        if self.stopped() {
+            return Err("Edit is stopping".into());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        work.push((project.to_owned(), Arc::clone(&cancel)));
+        Ok(BeneathWork {
+            renders: self,
+            cancel,
+        })
+    }
+
+    pub fn busy_projects(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .running
+            .lock()
+            .values()
+            .map(|one| one.project.clone())
+            .collect();
+        ids.extend(self.beneath.lock().iter().map(|(id, _)| id.clone()));
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
@@ -96,6 +139,9 @@ impl Renders {
     /// Every render cancelled and every settle dropped (the server is stopping).
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        for (_, flag) in self.beneath.lock().iter() {
+            flag.store(true, Ordering::Release);
+        }
         for running in self.running.lock().values() {
             running.cancelled.store(true, Ordering::Release);
         }
@@ -352,6 +398,9 @@ pub fn render_now(app: &Arc<App>, project: &str, name: &str, key: &str) -> Optio
     }
     let running = {
         let mut all = renders.running.lock();
+        if renders.stopped() {
+            return None;
+        }
         if let Some(running) = all.get(&id(project, name, key)) {
             return Some(Arc::clone(running));
         }

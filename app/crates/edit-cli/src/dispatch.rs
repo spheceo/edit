@@ -105,6 +105,13 @@ pub fn target(args: &[String]) -> Res<(u16, String)> {
             Err(_) => default_home(),
         }
     };
+    let port = if flag(args, "--port").is_none() {
+        Client::home_mark(&home)
+            .and_then(|mark| mark.port)
+            .unwrap_or(port)
+    } else {
+        port
+    };
     Ok((port, home))
 }
 
@@ -268,6 +275,29 @@ mod tests {
         assert_eq!(
             starts_server(Some("answer"), &words(&["p", "q", "v"])),
             None
+        );
+    }
+
+    #[test]
+    fn follows_the_windows_port_unless_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("logs")).unwrap();
+        let pid = std::os::unix::process::parent_id();
+        std::fs::write(
+            dir.path().join("logs/running.json"),
+            format!(r#"{{"pid":{pid},"port":43210,"started":9999999999999}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            target(&words(&["status", "--home", home])).unwrap().0,
+            43210
+        );
+        assert_eq!(
+            target(&words(&["status", "--home", home, "--port", "7700"]))
+                .unwrap()
+                .0,
+            7700
         );
     }
 

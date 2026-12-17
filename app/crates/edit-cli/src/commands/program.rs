@@ -97,6 +97,21 @@ pub async fn app(client: &Client, args: &[String]) -> Res<()> {
     if cfg!(target_os = "macos") {
         return open_window(client);
     }
+    // Chrome must never open another home's server just because it answered on the requested port.
+    let alternate;
+    let client =
+        if client.running_mark().is_none() && client.listening(Duration::from_secs(2)).await {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .map_err(|e| Fail::new(e.to_string()))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| Fail::new(e.to_string()))?
+                .port();
+            alternate = Client::new(port, &client.home, Some(true));
+            &alternate
+        } else {
+            client
+        };
     let url = format!("http://127.0.0.1:{}/", client.port);
     let window = crate::commands::host::window_command(&client.home, client.port).ok_or_else(|| {
         Fail::new(format!("Edit's window is Google Chrome's: install it (https://www.google.com/chrome/), or open {url} in a browser"))
@@ -257,6 +272,20 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
         ));
     }
     let program = server_binary().ok_or_else(|| Fail::new(no_server()))?;
+    if cfg!(target_os = "linux") && !given.has("check") {
+        if let Some(mark) = client.running_mark() {
+            if mark
+                .build
+                .strip_prefix("nightly-")
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| n <= 137)
+            {
+                return Err(Fail::new(
+                    "Stop the old single-program Edit before replacing its tools",
+                ));
+            }
+        }
+    }
     let mut command = std::process::Command::new(&program);
     command.args(["update", "--home", &client.home]);
     for name in ["channel", "to"] {

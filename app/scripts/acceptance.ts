@@ -325,6 +325,18 @@ async function editorUi(page: Page): Promise<void> {
   check("Settings uses one editor", ui.settings && !ui.versionSwitch, !ui.settings ? "Settings didn't open" : ui.versionSwitch ? "the old Edit V2 switch is still visible" : "no version switch");
 }
 
+// Startup can take seconds on a virtual Mac. Measure playback from the first
+// advance and still fail if the playhead never moves.
+async function playbackStart(position: () => Promise<number>, from: number): Promise<number | null> {
+  const deadline = performance.now() + 30_000;
+  while (performance.now() < deadline) {
+    const at = await position();
+    if (at > from) return at;
+    await sleep(50);
+  }
+  return null;
+}
+
 async function pageChecks(id: string): Promise<void> {
   if (chromePath() === null) {
     record("the page's player", "skip", "no Chrome on this machine");
@@ -368,12 +380,13 @@ async function pageChecks(id: string): Promise<void> {
   await sleep(800);
   const before = await page.js(`(() => ({ ...${P}.diagnostics, at: window.__edit.playhead.frame }))()`);
   await page.js(`${P}.play()`, true);
-  await sleep(3000);
+  const start = await playbackStart(() => page.js("window.__edit.playhead.frame"), before.at);
+  if (start !== null) await sleep(3000);
   const after = await page.js(`(() => ({ ...${P}.diagnostics, at: window.__edit.playhead.frame }))()`);
   await page.js(`${P}.pause()`);
   const misses = after.videoMisses - before.videoMisses;
   const underruns = after.audioUnderruns - before.audioUnderruns;
-  const played = Math.round(after.at - before.at);
+  const played = start === null ? 0 : Math.round(after.at - start);
   if (played <= 0) check("play 3 s", false, "the playhead didn't move");
   else timing("play 3 s", played >= frames(2.5), `${played} frames advanced (${frames(3)} asked)`);
   timing("video misses while playing", misses <= 5, `${misses} (at most 5)`);
@@ -386,12 +399,14 @@ async function pageChecks(id: string): Promise<void> {
     await sleep(800);
     await page.js(`${P}.setSpeed(2)`);
     await page.js(`${P}.play()`, true);
-    await sleep(2000);
+    const fastStart = await playbackStart(() => page.js("window.__edit.playhead.frame"), 0);
+    if (fastStart !== null) await sleep(2000);
     const fast = await page.js(`(() => ({ ...${P}.diagnostics, at: window.__edit.playhead.frame, playing: window.__edit.playhead.playing }))()`);
     await page.js(`${P}.pause()`);
     await page.js(`${P}.setSpeed(1)`);
-    if (!fast.playing || fast.at <= 0) check("play at 2×", false, `the playhead didn't move (frame ${Math.round(fast.at)}, playing ${fast.playing})`);
-    else timing("play at 2×", fast.at >= frames(3.2) && fast.at <= frames(4.4), `${Math.round(fast.at)} frames advanced in 2 s (${frames(4)} asked), ${fast.audioUnderruns - after.audioUnderruns} audio underruns`);
+    const advanced = fastStart === null ? 0 : fast.at - fastStart;
+    if (!fast.playing || advanced <= 0) check("play at 2×", false, `the playhead didn't move (frame ${Math.round(fast.at)}, playing ${fast.playing})`);
+    else timing("play at 2×", advanced >= frames(3.2) && advanced <= frames(4.4), `${Math.round(advanced)} frames advanced in 2 s (${frames(4)} asked), ${fast.audioUnderruns - after.audioUnderruns} audio underruns`);
   }
   // Scrub: 60 positions across the edit, one every 33 ms, as a drag; which were drawn.
   const scrub = await page.js(
@@ -493,11 +508,12 @@ async function scriptChecks(): Promise<void> {
     await page.js(`${S}.player.seek(4000)`);
     await sleep(800);
     await page.js(`${S}.player.play()`, true);
-    await sleep(3000);
+    const start = await playbackStart(async () => (await state()).ms, 4000);
+    if (start !== null) await sleep(3000);
     const played = await state();
     await page.js(`${S}.player.pause()`);
-    if (!played.playing || played.ms <= 4000) check("script: play 3 s", false, `the playhead didn't move (${Math.round(played.ms)} ms, playing ${played.playing})`);
-    else timing("script: play 3 s", played.ms >= 6500, `${((played.ms - 4000) / 1000).toFixed(2)} s advanced (3 asked), across a cut into the card`);
+    if (!played.playing || start === null || played.ms <= start) check("script: play 3 s", false, `the playhead didn't move (${Math.round(played.ms)} ms, playing ${played.playing})`);
+    else timing("script: play 3 s", played.ms - start >= 2500, `${((played.ms - start) / 1000).toFixed(2)} s advanced (3 asked), across a cut into the card`);
   }
   // A drag: 40 positions across the cut, one every 33 ms; it rests on the last, its picture drawn.
   const last = scriptMs - 1500;

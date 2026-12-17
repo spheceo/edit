@@ -11,6 +11,10 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use edit_core::MediaKind;
@@ -343,7 +347,54 @@ pub fn run_background(command: &mut Command) -> Result<Vec<u8>, String> {
 
 /// [`run_background`], or never stopped for an export when `pause` is `Never`.
 pub fn run_paused(command: &mut Command, pause: Pause) -> Result<Vec<u8>, String> {
-    use std::io::Read;
+    run_watched(command, pause, None)
+}
+
+// FFmpeg can keep reporting the same frame while VideoToolbox is wedged.
+// Count only advancing frames, and allow a fresh interval after a pause.
+struct FrameWatch {
+    frame: Arc<AtomicU64>,
+    last: u64,
+    since: Instant,
+    limit: Duration,
+    stalled: bool,
+}
+
+impl FrameWatch {
+    #[cfg(any(target_os = "macos", test))]
+    fn new(limit: Duration) -> Self {
+        Self {
+            frame: Arc::default(),
+            last: 0,
+            since: Instant::now(),
+            limit,
+            stalled: false,
+        }
+    }
+
+    fn expired(&mut self, paused: bool, now: Instant) -> bool {
+        let frame = self.frame.load(Ordering::Relaxed);
+        if paused || frame > self.last {
+            self.last = frame;
+            self.since = now;
+        }
+        self.stalled = now.duration_since(self.since) >= self.limit;
+        self.stalled
+    }
+}
+
+fn run_watched(
+    command: &mut Command,
+    pause: Pause,
+    mut watch: Option<&mut FrameWatch>,
+) -> Result<Vec<u8>, String> {
+    // A stopped job in its own process group gets SIGHUP and SIGCONT from
+    // the kernel when Edit exits (even SIGKILL). FFmpeg defaults to exiting
+    // on HUP. In Edit's own group a stopped child could stay stopped forever.
+    if pause != Pause::Never {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -360,12 +411,23 @@ pub fn run_paused(command: &mut Command, pause: Pause) -> Result<Vec<u8>, String
             bytes
         })
     };
-    let out = drain(
-        child
-            .stdout
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-    );
+    let stdout = child.stdout.take().unwrap();
+    let out = if let Some(watch) = watch.as_ref() {
+        let frame = watch.frame.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(n) = line
+                    .strip_prefix("frame=")
+                    .and_then(|n| n.trim().parse().ok())
+                {
+                    frame.fetch_max(n, Ordering::Relaxed);
+                }
+            }
+            Vec::new()
+        })
+    } else {
+        drain(Some(Box::new(stdout)))
+    };
     let err = drain(
         child
             .stderr
@@ -393,9 +455,18 @@ pub fn run_paused(command: &mut Command, pause: Pause) -> Result<Vec<u8>, String
     let mut paused = Paused(child.id() as i32, false);
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => {
+                paused.1 = false; // Already reaped. Never signal a reused pid.
+                break status;
+            }
             Ok(None) => {}
             Err(error) => return Err(error.to_string()),
+        }
+        if let Some(watch) = watch.as_mut() {
+            if watch.expired(paused.1, Instant::now()) {
+                child.kill().map_err(|e| e.to_string())?;
+                break child.wait().map_err(|e| e.to_string())?;
+            }
         }
         paused.set(match pause {
             Pause::ForExports => exporting(),
@@ -407,6 +478,9 @@ pub fn run_paused(command: &mut Command, pause: Pause) -> Result<Vec<u8>, String
     drop(paused);
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
+    if watch.is_some_and(|w| w.stalled) {
+        return Err("VideoToolbox stopped advancing frames".into());
+    }
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
         let last = stderr
@@ -463,16 +537,19 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
         false,
         &partial,
         Pause::ForExports,
-    ) || native_proxy(
-        input,
-        &partial,
-        probe,
-        1280,
-        720,
-        1_500_000,
-        Pause::ForExports,
-        |_| {},
-    ) {
+    )
+    .unwrap_or_else(|| {
+        native_proxy(
+            input,
+            &partial,
+            probe,
+            1280,
+            720,
+            1_500_000,
+            Pause::ForExports,
+            |_| {},
+        )
+    }) {
         return std::fs::rename(&partial, &paths.light).map_err(|error| error.to_string());
     }
     // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
@@ -605,7 +682,7 @@ pub fn make_proxy(
     // then the native BGRA path, then libx264 below.
     #[cfg(target_os = "macos")]
     let native = video
-        && (hardware_video(
+        && hardware_video(
             source,
             probe,
             (PROXY_MAX_WIDTH, PROXY_MAX_HEIGHT),
@@ -613,16 +690,19 @@ pub fn make_proxy(
             false,
             &video_tmp,
             Pause::Never,
-        ) || native_proxy(
-            source,
-            &video_tmp,
-            probe,
-            PROXY_MAX_WIDTH,
-            PROXY_MAX_HEIGHT,
-            8_000_000,
-            Pause::Never,
-            &mut progress,
-        ));
+        )
+        .unwrap_or_else(|| {
+            native_proxy(
+                source,
+                &video_tmp,
+                probe,
+                PROXY_MAX_WIDTH,
+                PROXY_MAX_HEIGHT,
+                8_000_000,
+                Pause::Never,
+                &mut progress,
+            )
+        });
     #[cfg(not(target_os = "macos"))]
     let native = false;
     if native && !probe.has_audio {
@@ -814,7 +894,7 @@ pub fn make_cloud_proxy(source: &Path, probe: &Probe, out: &Path) -> Result<(), 
     // interrogation in 4.4 minutes instead of 8.5; the native path copies
     // every frame out as BGRA and back), at the hardware encoder's own rate.
     #[cfg(target_os = "macos")]
-    if hardware_video(
+    let hardware = hardware_video(
         source,
         probe,
         (PROXY_MAX_WIDTH, PROXY_MAX_HEIGHT),
@@ -822,11 +902,14 @@ pub fn make_cloud_proxy(source: &Path, probe: &Probe, out: &Path) -> Result<(), 
         true,
         &partial,
         Pause::Never,
-    ) {
+    );
+    #[cfg(target_os = "macos")]
+    if hardware == Some(true) {
         return std::fs::rename(&partial, out).map_err(|error| error.to_string());
     }
     #[cfg(target_os = "macos")]
-    let native = !crate::util::is_url(source)
+    let native = hardware.is_none()
+        && !crate::util::is_url(source)
         && native_proxy(
             source,
             &picture,
@@ -973,11 +1056,6 @@ pub fn preview_from_cloud_proxy(
 /// AVFoundation/VideoToolbox transcodes the picture without a raw-video pipe
 /// or x264 frame queues. Audio is produced separately by the compatibility path.
 #[cfg(target_os = "macos")]
-/// A preview (the cloud proxy, the light preview) through FFmpeg with
-/// VideoToolbox from end to end, as the other paths make it: fitted within
-/// `max`, BT.709, the footage's rate, a keyframe each half second, no
-/// B-frames, `bitrate`, and with `sound` AAC 160k stereo. False when it can't (a codec VideoToolbox doesn't decode, a
-/// rotated phone video, `EDIT_FFMPEG_VIDEO`), leaving nothing behind.
 /// A file's name for a log line (never a URL's query).
 fn probe_name(source: &Path) -> String {
     if crate::util::is_url(source) {
@@ -988,6 +1066,10 @@ fn probe_name(source: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
+/// Fit the preview in VideoToolbox with BT.709, half-second GOPs, no
+/// B-frames and optional stereo AAC. None lets the native path try an
+/// unsupported input. Some(false) goes straight to software after a stall
+/// because the native path would enter the same hardware in-process.
 fn hardware_video(
     source: &Path,
     probe: &Probe,
@@ -996,9 +1078,9 @@ fn hardware_video(
     sound: bool,
     partial: &Path,
     pause: Pause,
-) -> bool {
+) -> Option<bool> {
     if std::env::var_os("EDIT_FFMPEG_VIDEO").is_some() {
-        return false;
+        return None;
     }
     let fit = (f64::from(max_w) / f64::from(probe.width.max(2)))
         .min(f64::from(max_h) / f64::from(probe.height.max(2)))
@@ -1021,6 +1103,8 @@ fn hardware_video(
             "-loglevel",
             "error",
             "-nostdin",
+            "-progress",
+            "pipe:1",
             "-y",
             "-threads",
             "2",
@@ -1071,12 +1155,13 @@ fn hardware_video(
         .arg(partial);
     // A rotated phone video: FFmpeg turns it on the GPU, or fails and the
     // other paths do it.
-    match run_paused(&mut command, pause) {
-        Ok(_) => true,
+    let mut watch = FrameWatch::new(Duration::from_secs(60));
+    match run_watched(&mut command, pause, Some(&mut watch)) {
+        Ok(_) => Some(true),
         Err(error) => {
             let _ = std::fs::remove_file(partial);
             // FFmpeg's complaint can name a URL, which is a credential.
-            let why = if crate::util::is_url(source) {
+            let why = if !watch.stalled && crate::util::is_url(source) {
                 "FFmpeg failed".to_owned()
             } else {
                 error
@@ -1088,7 +1173,7 @@ fn hardware_video(
                     probe_name(source)
                 ),
             );
-            false
+            watch.stalled.then_some(false)
         }
     }
 }
@@ -1291,6 +1376,31 @@ mod background_tests {
     use super::*;
 
     #[test]
+    fn repeated_frames_do_not_extend_the_deadline_but_pauses_do() {
+        let mut watch = FrameWatch::new(Duration::from_secs(10));
+        let start = watch.since;
+        watch.frame.store(3, Ordering::Relaxed);
+        assert!(!watch.expired(false, start + Duration::from_secs(9)));
+        assert!(!watch.expired(true, start + Duration::from_secs(30)));
+        watch.frame.store(3, Ordering::Relaxed);
+        assert!(!watch.expired(false, start + Duration::from_secs(39)));
+        assert!(watch.expired(false, start + Duration::from_secs(40)));
+    }
+
+    #[test]
+    fn stalled_encoder_is_killed_and_reaped() {
+        let mut watch = FrameWatch::new(Duration::from_millis(500));
+        let error = run_watched(
+            Command::new("sh").args(["-c", "echo frame=7; exec sleep 10"]),
+            Pause::Never,
+            Some(&mut watch),
+        )
+        .unwrap_err();
+        assert!(watch.stalled, "{error}");
+        assert_eq!(watch.last, 7);
+    }
+
+    #[test]
     fn background_work_stops_while_foreground_work_runs() {
         // Watched, not timed: the job is seen stopped (ps says T) while an
         // export holds the foreground, and finishing once it's let go. It
@@ -1331,6 +1441,9 @@ mod background_tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        let child_pid = pid.trim().parse::<i32>().unwrap();
+        // SAFETY: getpgid only queries the stopped child's process group.
+        assert_eq!(unsafe { libc::getpgid(child_pid) }, child_pid);
         // Stopped, it can't see this until it's continued.
         std::fs::write(dir.join("go"), "").unwrap();
         assert!(state().starts_with('T'));

@@ -36,6 +36,7 @@ The Bun server's behaviour is the spec: `git show nightly-137:app/apps/server/sr
 
 ## Prod ops & follow-ups
 
+- **M1 recording gaps** — Measure dialog latency independently from screenshot timestamps. Replace the screenshot loop if it misses transitions under load. The New edit click had a 7.8-second capture gap.
 - **Missing dev scripts** — Identify the dev cloud rows behind the 42 missing body warnings on the M1. Recover from verified same-revision dev copies if available. No matching titles in the Linux dev home. Leave shared rows intact until recovery is settled.
 - **Linux desktop check** — Trace the original caller if the repeated Picture Perfect Cops requests recur. Confirm foreground focus and playback on a real NVIDIA desktop after restarting Chrome. Offscreen checks cover connected-window reuse and drawing on the RTX 4060.
 

@@ -17,3 +17,5 @@ On Linux, identify the commit to test and the user-visible risk from its diff. U
 ## Back on Linux
 
 Run `.agents/skills/verify-m1/scripts/receive.sh <filename> <sha256>` to verify and decode the named clip. Show the returned local path inline. Investigate failures, fix the product, rerun the failing flow on the new commit and report what changed. A login screen alone is a blocked trial. Never release as part of verification.
+
+For a shareable demo, run `node .agents/skills/verify-m1/scripts/share.cjs "<received.mp4>"` on Linux. Review the shorter copy for lost actions and privacy. Link both versions, explain that the demo shortens stills and flag gaps in capture. Never infer app latency across a gap. Channel numbers are privacy aliases.

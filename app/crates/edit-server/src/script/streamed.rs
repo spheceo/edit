@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::sources;
+use super::{sources, store};
 use crate::cloud::Verb;
 use crate::files::write_atomic;
 use crate::{diag, App};
@@ -67,19 +67,198 @@ pub fn original_key(source: &str, name: &str) -> String {
     )
 }
 
-/// Notes that the script's recording `source` is in Edit's originals at `key` (`file`: its copy in the folder).
-pub fn keep_shared(dir: &Path, file: Option<&Path>, source: &str, key: &str) {
-    let path = dir.join("edit-shared.json");
-    let mut kept: Vec<Value> = std::fs::read_to_string(&path)
+// One recording per source, and one current source per local file. A pending
+// upload must never be treated as a second copy by storage cleanup.
+static SHARED: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+fn entries(dir: &Path) -> Vec<Value> {
+    std::fs::read(dir.join("edit-shared.json"))
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    kept.retain(|entry| entry.get("source").and_then(Value::as_str) != Some(source));
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or_default()
+}
+
+pub fn keep_shared(dir: &Path, file: Option<&Path>, source: &str, key: &str) {
+    remember(dir, file, source, key, false);
+}
+
+pub(crate) fn remember(dir: &Path, file: Option<&Path>, source: &str, key: &str, pending: bool) {
+    let _lock = SHARED.lock();
+    let path = dir.join("edit-shared.json");
     let relative = file
         .and_then(|file| file.strip_prefix(dir).ok())
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"));
-    kept.push(json!({"source": source, "key": key, "file": relative}));
-    let _ = write_atomic(&path, super::store::pretty(&json!(kept)).as_bytes());
+        .map(|p| p.to_string_lossy().replace('\\', "/"));
+    let mut kept = entries(dir);
+    kept.retain(|one| {
+        store::text(one, "source") != source
+            && relative
+                .as_ref()
+                .is_none_or(|file| store::text(one, "file") != file)
+    });
+    let mut entry = json!({"source":source,"key":key,"file":relative});
+    if pending {
+        store::object(&mut entry).insert("pending".into(), Value::Bool(true));
+    }
+    kept.push(entry);
+    let _ = write_atomic(&path, store::pretty(&json!(kept)).as_bytes());
+}
+
+fn master(entry: &Value) -> Option<(&str, &str)> {
+    let source = store::text(entry, "source");
+    let key = store::text(entry, "key");
+    let sha = source.strip_prefix("sha256:")?;
+    (sha.len() == 64
+        && sha.bytes().all(|c| c.is_ascii_hexdigit())
+        && key.starts_with(&format!("edit/originals/sha256/{sha}/"))
+        && !key.contains("..")
+        && !key.ends_with('/'))
+    .then_some((source, key))
+}
+
+pub(crate) fn with_shared_keys(dir: &Path, mut script: Value) -> Value {
+    if store::text(&script, "sourceKind") != "compilation" {
+        return script;
+    }
+    let Some(parts) = script.get_mut("parts").and_then(Value::as_array_mut) else {
+        return script;
+    };
+    let mut candidates = parts
+        .iter_mut()
+        .filter(|part| {
+            part.get("mediaSource").is_none()
+                && matches!(
+                    super::imports::drive_of(store::text(part, "url")),
+                    Ok((true, _))
+                )
+        })
+        .peekable();
+    if candidates.peek().is_none() {
+        return script;
+    }
+    let kept = entries(dir);
+    let manifest: Value = std::fs::read(dir.join("compilation/videos.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let Some(videos) = manifest.get("videos").and_then(Value::as_array) else {
+        return script;
+    };
+    for part in candidates {
+        let url = store::text(part, "url");
+        let mut hits = videos
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| store::text(v, "url") == url);
+        let Some((index, _)) = hits.next() else {
+            continue;
+        };
+        if hits.next().is_some() {
+            continue;
+        }
+        let file = format!("compilation/{index:02}.mp4");
+        let mut rows = kept.iter().filter(|row| store::text(row, "file") == file);
+        let Some(row) = rows.next() else { continue };
+        if rows.next().is_some() || store::truthy(row.get("pending")) {
+            continue;
+        }
+        if let Some((source, key)) = master(row) {
+            let fields = store::object(part);
+            fields.insert("mediaSource".into(), json!(source));
+            fields.insert("originalKey".into(), json!(key));
+        }
+    }
+    script
+}
+
+// The file may have been replaced while its old upload was finishing.
+pub(crate) fn landed(app: &App, dir: &Path, source: &str, key: &str) {
+    {
+        let _lock = SHARED.lock();
+        let mut kept = entries(dir);
+        let Some(row) = kept
+            .iter_mut()
+            .find(|row| store::text(row, "source") == source && store::text(row, "key") == key)
+        else {
+            return;
+        };
+        if store::object(row).remove("pending").is_some() {
+            let _ = write_atomic(
+                &dir.join("edit-shared.json"),
+                store::pretty(&json!(kept)).as_bytes(),
+            );
+        }
+    }
+    stamp(app, dir);
+}
+
+fn stamp(app: &App, dir: &Path) {
+    let gate = app.script.save_lock(dir);
+    let _held = gate.lock();
+    let Ok(script) = store::read(dir) else { return };
+    let keyed = with_shared_keys(dir, script.clone());
+    if keyed != script {
+        let _ = app.script.write(dir, &keyed);
+    }
+}
+
+pub(super) fn settle_pending(app: &Arc<App>) {
+    let app = Arc::downgrade(app);
+    tokio::spawn(async move {
+        let Some(data) = app.upgrade().map(|app| super::data_of(&app)) else {
+            return;
+        };
+        for id in store::ids(&data) {
+            let Some(app) = app.upgrade() else { return };
+            let Ok(dir) = store::script_dir(&data, &id) else {
+                continue;
+            };
+            if !dir.join("edit-shared.json").is_file() || !app.script.sees(&app, &data, &id) {
+                continue;
+            }
+            if app.cloud.enabled() {
+                for entry in entries(&dir)
+                    .iter()
+                    .filter(|row| store::truthy(row.get("pending")))
+                {
+                    let Some((source, key)) = master(entry) else {
+                        continue;
+                    };
+                    let file = store::text(entry, "file");
+                    if !file.starts_with("compilation/") || file.contains("..") {
+                        continue;
+                    }
+                    let path = dir.join(file);
+                    let weak = Arc::downgrade(&app);
+                    let (dir, source, key) = (dir.clone(), source.to_owned(), key.to_owned());
+                    tokio::spawn(async move {
+                        while let Some(app) = weak.upgrade() {
+                            let job = crate::jobs::key_of("upload", "-", &source);
+                            let busy = app.cloud_media.uploading_now(&path.to_string_lossy())
+                                || app
+                                    .jobs
+                                    .get(&job)
+                                    .is_some_and(|j| j.state == crate::jobs::State::Running);
+                            if !busy {
+                                if crate::cloud_media::get_record(&app, &source)
+                                    .await
+                                    .is_ok_and(|r| {
+                                        crate::cloud_media::ready_original(r.as_ref()).as_deref()
+                                            == Some(key.as_str())
+                                    })
+                                {
+                                    landed(&app, &dir, &source, &key);
+                                }
+                                break;
+                            }
+                            drop(app);
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
+                    });
+                }
+            }
+            stamp(&app, &dir);
+            tokio::task::yield_now().await;
+        }
+    });
 }
 
 /// Where a recording's original is in the cloud, and an address FFmpeg reads it from.
@@ -220,4 +399,32 @@ mod tests {
             "edit/originals/youtube/abc/T [abc].mp4"
         );
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+fn pending_folder_copy_cannot_be_evicted_or_advertised_as_uploaded() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let url = "https://drive.google.com/drive/folders/1abcdefghijklmnopqrstuvwxyz";
+    let script = json!({"sourceKind":"compilation","parts":[{"url":url}]});
+    std::fs::create_dir(dir.join("compilation")).unwrap();
+    std::fs::write(
+        dir.join("compilation/videos.json"),
+        json!({"videos":[{"url":url}]}).to_string(),
+    )
+    .unwrap();
+    let file = dir.join("compilation/00.mp4");
+    let source = format!("sha256:{}", "f".repeat(64));
+    let key = original_key(&source, "joined.mp4");
+    remember(dir, Some(&file), &source, &key, true);
+    assert!(super::storage::shared(dir).is_empty());
+    assert_eq!(with_shared_keys(dir, script.clone()), script);
+    keep_shared(dir, Some(&file), &source, &key);
+    assert_eq!(super::storage::shared(dir)["compilation/00.mp4"], key);
+    let stamped = with_shared_keys(dir, script.clone());
+    assert_eq!(stamped["parts"][0]["mediaSource"], source);
+    assert_eq!(stamped["parts"][0]["originalKey"], key);
+    keep_shared(dir, Some(&file), &source, &format!("{key}/../stale"));
+    assert_eq!(with_shared_keys(dir, script.clone()), script);
 }

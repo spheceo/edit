@@ -257,17 +257,48 @@ async fn run_ffmpeg(
     stop: Option<Arc<AtomicBool>>,
     failed: &str,
 ) -> Result<(), String> {
+    let lease = crate::encoder::background(|| {
+        stop.as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    })
+    .await
+    .map_err(|_| super::jobs::STOPPED.to_owned())?;
     let limit = Duration::from_millis((most_ms as u64).max(600_000));
     let mut command = crate::process::Group::command(&crate::process::low_priority(&argv))
         .map_err(|error| format!("ffmpeg: {error}"))?;
-    // Only errors are said (`-loglevel error`), so the pipe never fills while it runs.
+    // Bad input can print a failure per frame. Drain the pipe as the
+    // encoder runs so it cannot block on its own diagnostics.
     command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let mut child =
         crate::process::Group::spawn(command).map_err(|error| format!("ffmpeg: {error}"))?;
-    let began = std::time::Instant::now();
+    let stderr = child.child().stderr.take();
+    let errors = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut tail = Vec::new();
+        if let Some(mut stream) = stderr {
+            let mut part = [0u8; 4096];
+            while let Ok(len) = stream.read(&mut part) {
+                if len == 0 {
+                    break;
+                }
+                tail.extend_from_slice(part.get(..len).unwrap_or_default());
+                if tail.len() > 16384 {
+                    tail.drain(..tail.len() - 8192);
+                }
+            }
+        }
+        String::from_utf8_lossy(&tail).into_owned()
+    });
+    let started = std::time::Instant::now();
+    let mut last = started;
+    let mut alone = Duration::ZERO;
     loop {
+        if !lease.shared() {
+            alone += last.elapsed();
+        }
+        last = std::time::Instant::now();
         if stop
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::Acquire))
@@ -278,14 +309,17 @@ async fn run_ffmpeg(
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(_)) => {
-                let mut said = String::new();
-                if let Some(mut stderr) = child.child().stderr.take() {
-                    use std::io::Read;
-                    let _ = stderr.read_to_string(&mut said);
-                }
+                let said = tokio::time::timeout(Duration::from_secs(1), errors)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
                 return Err(crate::process::last_line(&said, failed));
             }
-            Ok(None) if began.elapsed() > limit => {
+            Ok(None)
+                if alone > limit
+                    || started.elapsed() > limit.saturating_add(Duration::from_secs(3600)) =>
+            {
                 child.kill();
                 return Err("FFmpeg took too long making the preview.".to_owned());
             }

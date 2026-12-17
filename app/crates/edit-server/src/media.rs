@@ -10,8 +10,8 @@
 //! their own so a still's thumbnail never waits behind minutes of footage. Each
 //! lane is one thread of its own: a request only queues work and returns.
 //!
-//! Not here yet: the transcript (S6a), cloud previews' verdicts (`keyVerdict`,
-//! S5) and holding thumbnails back while something plays (S3b's `playing`).
+//! Streamed previews are checked once per key. An upload wins over a missing
+//! answer that started before it landed. Ancillary work yields to playback.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -214,7 +214,38 @@ impl Lane {
     }
 }
 
+const MISSING_IN_CLOUD: &str =
+    "Its proxy isn't in the cloud: the footage can't play until it's imported again.";
+
+#[derive(Default)]
+struct Verdicts {
+    known: HashMap<String, (u64, bool)>,
+    checking: HashSet<String>,
+}
+
+impl Verdicts {
+    fn get(&self, key: &str, now: u64) -> Option<bool> {
+        let &(checked, there) = self.known.get(key)?;
+        (now.saturating_sub(checked) <= if there { 600_000 } else { 60_000 }).then_some(there)
+    }
+
+    fn answer(&mut self, key: &str, there: bool, asked: u64, now: u64) -> bool {
+        if !there
+            && self
+                .known
+                .get(key)
+                .is_some_and(|&(at, yes)| yes && at >= asked)
+        {
+            return true;
+        }
+        self.known.insert(key.to_owned(), (now, there));
+        there
+    }
+}
+
 struct Shared {
+    owner: std::sync::Weak<crate::App>,
+    verdicts: Mutex<Verdicts>,
     cache: PathBuf,
     events: Events,
     statuses: Mutex<HashMap<String, Status>>,
@@ -226,6 +257,8 @@ struct Shared {
     warmed: Mutex<HashSet<String>>,
     /// The local files each project's native window was last told to read (native_sources.rs).
     handed: Mutex<HashMap<String, HashSet<String>>>,
+    // A key remains after the last stream lands. The window draws that project for this session.
+    native: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 /// Every file's background work and status (media.ts `Processor`).
@@ -236,8 +269,18 @@ pub struct Processor {
 
 impl Processor {
     pub fn new(cache: PathBuf, events: Events) -> Self {
+        Self::owned(cache, events, std::sync::Weak::new())
+    }
+
+    pub(crate) fn owned(
+        cache: PathBuf,
+        events: Events,
+        owner: std::sync::Weak<crate::App>,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
+                owner,
+                verdicts: Mutex::default(),
                 cache,
                 events,
                 statuses: Mutex::new(HashMap::new()),
@@ -247,6 +290,7 @@ impl Processor {
                 images: Lane::new("media-pictures"),
                 warmed: Mutex::new(HashSet::new()),
                 handed: Mutex::new(HashMap::new()),
+                native: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -292,6 +336,29 @@ impl Processor {
         self.shared.handed.lock().insert(id.to_owned(), files);
     }
 
+    pub(crate) fn mark_native(&self, id: &str, streams: HashSet<String>) {
+        self.shared.native.lock().insert(id.to_owned(), streams);
+    }
+
+    pub(crate) fn is_native(&self, id: &str) -> bool {
+        self.shared.native.lock().contains_key(id)
+    }
+
+    pub(crate) fn preview_landed(&self, key: &str) {
+        let told: Vec<_> = self
+            .shared
+            .native
+            .lock()
+            .iter_mut()
+            .filter_map(|(id, keys)| keys.remove(key).then(|| id.clone()))
+            .collect();
+        for id in told {
+            self.shared
+                .events
+                .emit_value(&json!({"type":"native-sources","id":id}));
+        }
+    }
+
     /// The cache's cleaner took `path` (a file or a folder): each project whose window was told to read something
     /// there hears it (`{type: "native-sources", id}`) and asks for its sources again (native_preview.ts `evicted`).
     pub fn evicted(&self, path: &str) {
@@ -328,12 +395,71 @@ impl Processor {
         self.shared.processing.lock().contains(key)
     }
 
+    pub(crate) fn uploaded(&self, key: &str) {
+        let now = crate::files::now_ms();
+        self.shared.verdicts.lock().answer(key, true, now, now);
+    }
+
+    fn proxy_status(&self, source: &str, mut status: Status) -> Status {
+        let Some(key) = playback_key(source)
+            .filter(|k| crate::cloud::valid_key(k) && crate::cloud_media::previewable(k))
+        else {
+            return status;
+        };
+        let Some(app) = self.shared.owner.upgrade() else {
+            return status;
+        };
+        if self.stopped()
+            || !app.cloud.enabled()
+            || app.cloud_media.going_up(&key)
+            || is_file(&cloud_local_path(self.cache(), &key))
+        {
+            return status;
+        }
+        let now = crate::files::now_ms();
+        let mut verdicts = self.shared.verdicts.lock();
+        match verdicts.get(&key, now) {
+            Some(false) => {
+                status.proxy = Stage::Failed;
+                status.proxy_progress = 0.;
+                status.error = Some(MISSING_IN_CLOUD.into());
+            }
+            None if !verdicts.checking.contains(&key) => {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return status;
+                };
+                verdicts.checking.insert(key.clone());
+                let source = source.to_owned();
+                runtime.spawn(async move {
+                    let result = app.cloud.head(&key).await;
+                    {
+                        let mut verdicts = app.media.shared.verdicts.lock();
+                        verdicts.checking.remove(&key);
+                        let Ok(head) = result else { return };
+                        if head.is_none() && app.cloud_media.going_up(&key) {
+                            return;
+                        }
+                        verdicts.answer(&key, head.is_some(), now, crate::files::now_ms());
+                    }
+                    let status = app.media.status(&source);
+                    app.media
+                        .shared
+                        .events
+                        .emit_value(&json!({"type":"media","path":source,"status":status}));
+                });
+            }
+            _ => {}
+        }
+        status
+    }
+
     pub fn status(&self, source: &str) -> Status {
         let key = engine::media_key(Path::new(source));
-        if let Some(known) = self.shared.statuses.lock().get(&key) {
-            return known.clone();
-        }
-        self.status_from_disk(source)
+        let known = self.shared.statuses.lock().get(&key).cloned();
+        self.proxy_status(
+            source,
+            known.unwrap_or_else(|| self.status_from_disk(source)),
+        )
     }
 
     /// What the cache says of `source` when nothing in this run has looked at it yet.
@@ -346,7 +472,7 @@ impl Processor {
             .and_then(|count| u32::try_from(count).ok())
             .unwrap_or(0);
         let streamed = playback_key(source).is_some();
-        // A streamed proxy is ready (the cloud's verdict on its key is S5's).
+        // A streamed proxy is ready unless the cloud confirms it is absent.
         let proxied = streamed || is_file(&paths.proxy_done);
         let ready = |done: bool| if done { Stage::Ready } else { Stage::Pending };
         Status {
@@ -385,7 +511,7 @@ impl Processor {
         self.shared.events.emit_value(&json!({
             "type": "media",
             "path": source,
-            "status": status,
+            "status": self.proxy_status(source,status),
         }));
     }
 
@@ -452,13 +578,38 @@ impl Processor {
             }
             me.shared.processing.lock().remove(&task_key);
         });
+        let copying = !image
+            && !whole
+            && playback_key(source).is_none()
+            && self.status(source).proxy != Stage::Ready;
+        if !copying {
+            if let (Some(app), Ok(runtime)) = (
+                self.shared.owner.upgrade(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                if !app.blocks.idle() {
+                    let blocks = Arc::clone(&app.blocks);
+                    let me = self.clone();
+                    runtime.spawn(async move {
+                        if blocks.when_idle(|| me.stopped()).await {
+                            me.enqueue(task, image, &key);
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+        self.enqueue(task, image, &key);
+    }
+
+    fn enqueue(&self, task: Task, image: bool, key: &str) {
         let lane = if image {
             &self.shared.images
         } else {
             &self.shared.background
         };
         if !lane.push(task) {
-            self.shared.processing.lock().remove(&key);
+            self.shared.processing.lock().remove(key);
         }
     }
 
@@ -540,6 +691,9 @@ impl Processor {
         } else if streamed {
             // Streamed from the cloud: its preview is the cloud's, never copied here.
         } else if self.status(source).proxy != Stage::Ready {
+            let Ok(_encoder) = crate::encoder::background_blocking(|| self.stopped()) else {
+                return;
+            };
             self.set(source, |s| {
                 s.proxy = Stage::Working;
                 s.error = None;
@@ -582,6 +736,9 @@ impl Processor {
         if probe.kind != MediaKind::Video || whole || streamed {
             self.set(source, |s| s.light = Stage::Skipped);
         } else if proxied && !is_file(&paths.light) {
+            let Ok(_encoder) = crate::encoder::background_blocking(|| self.stopped()) else {
+                return;
+            };
             self.set(source, |s| s.light = Stage::Working);
             let made = diag::time_on("media", "media: light preview", source, || {
                 engine::make_light(Path::new(source), paths, probe)
@@ -754,6 +911,38 @@ pub fn statuses_of(processor: &Processor, project: &Project) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_playback_lasts_for_the_session_and_each_stream_lands_once() {
+        let events = Events::default();
+        let mut updates = events.subscribe();
+        let media = Processor::new(PathBuf::new(), events);
+        assert!(!media.is_native("a"));
+        media.mark_native("a", HashSet::from(["first".to_owned()]));
+        media.mark_native("b", HashSet::from(["second".to_owned()]));
+        media.preview_landed("first");
+        media.preview_landed("first");
+        assert!(updates.try_recv().is_ok_and(
+            |event| event.text.contains("native-sources") && event.text.contains("\"a\"")
+        ));
+        assert!(updates.try_recv().is_err());
+        assert!(media.is_native("a"));
+        media.mark_native("b", HashSet::new());
+        media.preview_landed("second");
+        assert!(updates.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_delayed_missing_response_cannot_override_an_upload() {
+        let mut verdicts = Verdicts::default();
+        assert!(!verdicts.answer("key", false, 0, 10));
+        assert_eq!(verdicts.get("key", 10), Some(false));
+        assert_eq!(verdicts.get("key", 60_011), None);
+        assert!(verdicts.answer("key", true, 70_000, 70_000));
+        assert!(verdicts.answer("key", false, 60_011, 80_000));
+        assert_eq!(verdicts.get("key", 600_000), Some(true));
+        assert_eq!(verdicts.get("key", 670_001), None);
+    }
 
     #[test]
     fn streamed_previews_are_known_by_their_key() {

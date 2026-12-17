@@ -8,6 +8,7 @@ pub mod body;
 pub mod error;
 pub mod files;
 pub mod host;
+pub(crate) mod immutable;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -46,22 +47,26 @@ impl Predicate for Compressible {
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
-        let base = kind
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if base == "text/event-stream" || base == "application/x-ndjson" {
-            return false;
-        }
-        base.starts_with("text/")
-            || base == "application/json"
-            || base == "application/javascript"
-            || base == "application/wasm"
-            || base == "image/svg+xml"
-            || base == "application/manifest+json"
+        compressible(kind)
     }
+}
+
+fn compressible(kind: &str) -> bool {
+    let base = kind
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base == "text/event-stream" || base == "application/x-ndjson" {
+        return false;
+    }
+    base.starts_with("text/")
+        || base == "application/json"
+        || base == "application/javascript"
+        || base == "application/wasm"
+        || base == "image/svg+xml"
+        || base == "application/manifest+json"
 }
 
 /// A route that panicked (guard.ts `panicResponse`).

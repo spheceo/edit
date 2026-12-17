@@ -147,6 +147,34 @@ describe("reviews on D1, through the relay", () => {
     await expect(answerOf("reviewPage:note", "mutation", { ...livePortCtx(d1.db, "", elsewhere, REHEARSAL) }, { link: shared.token, text: "No", general: true })).resolves.toMatchObject({ status: "error", errorData: { code: "signin" } });
   });
 
+  it("keeps concurrent language downloads and ignores old uploads after replacement", async () => {
+    const sourceId = "p-downloads";
+    const ctx = livePortCtx(d1.db, "");
+    const version = { app: "edit", sourceId, version: 1 };
+    const set = (meta: unknown) => answerOf("reviews:setMeta", "mutation", livePortCtx(d1.db, ""), { ...version, meta });
+    const read = async () => {
+      const got = await answerOf("reviews:get", "query", ctx, { app: "edit", sourceId });
+      return (got.value as { versions: { meta: unknown }[] }).versions[0]!.meta;
+    };
+    const prefix = "edit/reviews/p-downloads/v1";
+    const langs = (folder: string, done: string[]) => ["es", "de"].map((code) => ({
+      code, key: `${folder}/${code}/video.mp4`, ...(done.includes(code) ? { fullKey: `${folder}/${code}/full.mp4` } : {}),
+    }));
+    await answerOf("reviews:publish", "mutation", ctx, { app: "edit", sourceId, title: "Cut", kind: "video", key: `${prefix}/video.mp4`, meta: { languages: langs(prefix, []) } });
+    await Promise.all(["es", "de"].map((code) => set({ languages: langs(prefix, [code]) })));
+    expect(await read()).toMatchObject({ languages: langs(prefix, ["es", "de"]) });
+    const folder = `${prefix}/new`;
+    const replacement = { share: "new", downloadFolder: folder, fullKey: null, fullUpload: null, languages: langs(folder, []) };
+    await set(replacement);
+    await set({ fullKey: `${prefix}/full.mp4`, fullUpload: null });
+    await set({ fullUpload: { folder: prefix, sent: 456 } });
+    await set({ languages: langs(prefix, ["es"]) });
+    expect(await read()).toEqual(replacement);
+    await set({ fullKey: `${folder}/full.mp4`, fullUpload: null });
+    await set({ fullUpload: { folder, sent: 789 } });
+    expect(await read()).toMatchObject({ fullKey: `${folder}/full.mp4`, fullUpload: null });
+  });
+
   it("two notes racing for one review both land: one guarded batch loses, runs again, and the counters hold", async () => {
     const ctx = livePortCtx(d1.db, "");
     await answerOf("reviews:publish", "mutation", ctx, { app: "edit", sourceId: "p-race", title: "Cut", kind: "video", key: "edit/reviews/p-race/v1/video.mp4", meta: null });

@@ -28,13 +28,36 @@ pub async fn unready(
     project: &str,
     only: Option<&HashSet<String>>,
 ) -> Result<Vec<Needed>, String> {
+    if let Some(live) = app.store.get(project) {
+        if live.project.media.iter().any(|m| m.effect.is_some()) {
+            super::versions::bring(app, project).await;
+        }
+    }
     let (worker, id) = (Arc::clone(app), project.to_owned());
-    let needed = tokio::task::spawn_blocking(move || worker.effects.needed(&worker.store, &id))
-        .await
-        .map_err(|error| error.to_string())?;
+    let only = only.cloned();
+    let (needed, only) = tokio::task::spawn_blocking(move || {
+        let mut only = only;
+        if let (Some(names), Some(live)) = (&mut only, worker.store.get(&id)) {
+            let mut queue = names.iter().cloned().collect::<Vec<_>>();
+            while let Some(name) = queue.pop() {
+                if super::folder(&worker.store, &id, &name)
+                    .is_ok_and(|dir| dir.join(super::BENEATH_MARK).is_file())
+                {
+                    for below in crate::effect_beneath::graphics_below(&live.project, &name) {
+                        if names.insert(below.clone()) {
+                            queue.push(below);
+                        }
+                    }
+                }
+            }
+        }
+        (worker.effects.needed(&worker.store, &id), only)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     Ok(needed
         .into_iter()
-        .filter(|one| !one.fresh && only.is_none_or(|only| only.contains(&one.name)))
+        .filter(|one| !one.fresh && only.as_ref().is_none_or(|only| only.contains(&one.name)))
         .collect())
 }
 
@@ -49,11 +72,23 @@ pub async fn renders(
     let began = Instant::now();
     let mut first = true;
     let mut _request = None;
+    let mut _waiting = None;
     loop {
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            return Err("cancelled while waiting for its graphics".into());
+        }
         let todo = unready(app, project, only).await?;
         if todo.is_empty() {
             return Ok(());
         }
+        // Exports and reviews boost only their outstanding effects. Dropping
+        // the wait (including timeout or cancellation) removes the boost.
+        _waiting = Some(
+            app.effects
+                .renders
+                .turns
+                .waiting(project, todo.iter().map(|one| one.name.clone()).collect()),
+        );
         let mut idle = false;
         for one in &todo {
             let Some(current) = &one.current else {
@@ -99,9 +134,16 @@ pub async fn renders(
             _request = render::request(app, project).await?;
         }
         if first || idle {
-            render::start_renders(app, project, None, render::Trigger::Export { first })
-                .await
-                .map_err(|error| error.to_string())?;
+            let targets: Vec<_> = if only.is_some() {
+                todo.iter().map(|one| Some(one.name.as_str())).collect()
+            } else {
+                vec![None]
+            };
+            for target in targets {
+                render::start_renders(app, project, target, render::Trigger::Export { first })
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
         }
         first = false;
         rest(stop).await?;

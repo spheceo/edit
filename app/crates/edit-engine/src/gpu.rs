@@ -140,9 +140,11 @@ fn alive(pid: i32) -> bool {
 
 // ── The card down ──
 
+static READ: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+static KNOWN: Mutex<Option<bool>> = Mutex::new(None);
+
 /// When the card was last known down (`down.json`, read at most every two seconds): its `since`, or None.
 pub fn down() -> Option<u64> {
-    static READ: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
     let mut read = READ.lock();
     if let Some((at, said)) = *read {
         if at.elapsed() < Duration::from_secs(2) {
@@ -166,6 +168,7 @@ fn mark_down(since: u64, why: &str) {
     let _ = std::fs::create_dir_all(dir());
     let text = serde_json::json!({ "since": since, "why": why, "boot": boot_id() }).to_string();
     if std::fs::write(dir().join("down.json"), text).is_ok() {
+        *READ.lock() = Some((Instant::now(), Some(since)));
         crate::log::warn(
             "gpu",
             format!("the card isn't responding ({why}): new work runs on the CPU"),
@@ -173,12 +176,36 @@ fn mark_down(since: u64, why: &str) {
     }
 }
 
+/// Result of the server's bounded driver check. A newer NVENC timeout
+/// takes precedence over a probe that was already running.
+pub fn driver_answer(started: u64, result: Result<(), &str>) {
+    if !may_probe() {
+        return;
+    }
+    if let Err(why) = result {
+        mark_down(started, why);
+        return;
+    }
+    *READ.lock() = None;
+    if down().is_some_and(|since| since <= started)
+        && std::fs::remove_file(dir().join("down.json")).is_ok()
+    {
+        *READ.lock() = None;
+        *KNOWN.lock() = None;
+        crate::log::info("gpu", "GPU responding again".to_owned());
+    }
+}
+
+/// The server checks periodically even if the card was marked down.
+pub fn may_probe() -> bool {
+    ALLOWED.load(Ordering::Relaxed) && nvidia_here()
+}
+
 // ── NVENC ──
 
 /// Whether NVENC answers here: asked once a process (its answer kept when it's
 /// one), never while the card is off or down, `CHECK` at most.
 fn nvenc_answers() -> bool {
-    static KNOWN: Mutex<Option<bool>> = Mutex::new(None);
     let mut known = KNOWN.lock();
     if let Some(answer) = *known {
         return answer;

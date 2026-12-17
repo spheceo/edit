@@ -149,8 +149,9 @@ pub fn dedupe<T>(items: Vec<T>, url_of: impl Fn(&T) -> &str) -> (Vec<T>, Vec<Dro
     (kept, dropped)
 }
 
-fn binary(app: &App) -> Result<PathBuf, String> {
-    crate::youtube_auth::ytdlp(app.store.home())
+async fn binary(app: &App) -> Result<PathBuf, String> {
+    crate::youtube_auth::download_binary(app.store.home())
+        .await
         .ok_or_else(|| format!("yt-dlp isn't on {} yet.", app.machine))
 }
 
@@ -314,7 +315,7 @@ pub(super) async fn probe(app: &App, url: &str) -> Result<Details, String> {
         Err(error) if !restricted(&error.message) => return Err(error.message),
         Err(_) => {}
     }
-    let mut argv = vec![binary(app)?.to_string_lossy().into_owned()];
+    let mut argv = vec![binary(app).await?.to_string_lossy().into_owned()];
     argv.extend(args);
     argv.extend(sign_in().await?);
     argv.push(format!("https://www.youtube.com/watch?v={id}"));
@@ -332,7 +333,7 @@ pub async fn title(app: &App, url: &str) -> Result<String, String> {
         return Ok(probe(app, url).await?.title);
     }
     // Non-YouTube posts retain their own direct title lookup.
-    let mut argv = vec![binary(app)?.to_string_lossy().into_owned()];
+    let mut argv = vec![binary(app).await?.to_string_lossy().into_owned()];
     argv.extend(base_args());
     argv.extend([
         "--skip-download".to_owned(),
@@ -354,8 +355,48 @@ pub async fn title(app: &App, url: &str) -> Result<String, String> {
     Ok(title)
 }
 
-/// Downloads the YouTube video at `url` to `dest` (an .mp4, at most 1080p): nothing when it's there already. `stop`
-/// ends it early. Up to three hours.
+/// A silent downloader gets ten minutes. A sleeping machine does not use up
+/// the timer. Give an interrupted attempt one retry on the same route.
+#[derive(Default)]
+struct DownloadWatch {
+    last: u64,
+    changed: u64,
+    bytes: u64,
+    woke: bool,
+}
+
+impl DownloadWatch {
+    fn stalled(&mut self, now: u64, bytes: u64) -> bool {
+        if now.saturating_sub(self.last) > 10_250 {
+            self.woke = true;
+            self.changed = now;
+        }
+        self.last = now;
+        if bytes != self.bytes {
+            self.bytes = bytes;
+            self.changed = now;
+        }
+        now.saturating_sub(self.changed) >= 600_000
+    }
+}
+
+async fn pause(ms: u64, stop: Option<&AtomicBool>) -> Result<(), String> {
+    let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+    loop {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(super::jobs::STOPPED.into());
+        }
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        tokio::time::sleep(left.min(Duration::from_millis(250))).await;
+    }
+}
+
+/// Downloads the YouTube video at `url` to `dest` once per destination.
+/// A wave retry is only for a refusal on every route. Never use personal
+/// cookies for a bot check, a missing format or a network error.
 pub async fn fetch_video(
     app: &App,
     url: &str,
@@ -363,40 +404,63 @@ pub async fn fetch_video(
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
+    let _writer = app.ideas.downloads.gate(dest).lock_owned().await;
     if dest.is_file() && std::fs::metadata(dest).is_ok_and(|meta| meta.len() > 0) {
         return Ok(());
     }
-
     let id = video_id(url).ok_or_else(|| format!("{url} isn't a YouTube video link."))?;
     let url = format!("https://www.youtube.com/watch?v={id}");
-    if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
-        return Err(super::jobs::STOPPED.into());
-    }
+    pause(0, stop.as_deref()).await?;
     let base = youtube::proxy_url(app).await;
-    let mut last = String::new();
     let attempts = if base.is_empty() {
         0
     } else {
         youtube::PROXY_TRIES
     };
-    for attempt in 0..=attempts {
-        if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
-            return Err(super::jobs::STOPPED.into());
-        }
-        let proxy = (attempt < attempts).then(|| youtube::session(&base));
-        let route = proxy.as_deref().map_or(Route::Direct, Route::Proxy);
-        match fetch_through(app, &url, dest, on_percent.clone(), stop.clone(), route).await {
-            Ok(()) => return Ok(()),
-            Err(error) if restricted(&error) => {
-                return fetch_through(app, &url, dest, on_percent, stop, Route::SignedIn).await;
+    let mut last = "YouTube turned this computer away a few minutes ago".to_owned();
+    for pass in 0..=4 {
+        let mut all_refused = true;
+        for attempt in 0..=attempts {
+            pause(0, stop.as_deref()).await?;
+            let proxy = (attempt < attempts).then(|| youtube::session(&base));
+            if proxy.is_none() && youtube::cooling_down() {
+                continue;
             }
-            Err(error) => {
-                last = crate::links::scrubbed(&error);
-                if youtube::gone(&last) || last == super::jobs::STOPPED {
-                    break;
+            let route = proxy.as_deref().map_or(Route::Direct, Route::Proxy);
+            match fetch_through(app, &url, dest, on_percent.clone(), stop.clone(), route).await {
+                Ok(()) => return Ok(()),
+                Err(error) if restricted(&error) => {
+                    return fetch_through(app, &url, dest, on_percent, stop, Route::SignedIn).await;
+                }
+                Err(error) => {
+                    last = crate::links::scrubbed(&error);
+                    if youtube::gone(&last) || last == super::jobs::STOPPED {
+                        return Err(last);
+                    }
+                    if !youtube::refused(&last) {
+                        all_refused = false;
+                    } else if proxy.is_none() {
+                        youtube::turned_away();
+                    }
                 }
             }
         }
+        let Some(minutes) = [2, 5, 10, 15].get(pass) else {
+            break;
+        };
+        if !all_refused {
+            break;
+        }
+        let wait = minutes * 60_000u64;
+        let _parked = app
+            .ideas
+            .downloads
+            .park(crate::files::now_ms().saturating_add(wait));
+        crate::diag::warn(
+            "youtube",
+            &format!("{id}: YouTube refused every route, retrying in {minutes} min"),
+        );
+        pause(wait, stop.as_deref()).await?;
     }
     Err(last)
 }
@@ -409,6 +473,7 @@ pub async fn fetch_with_ytdlp(
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
+    let _writer = app.ideas.downloads.gate(dest).lock_owned().await;
     fetch_through(app, url, dest, on_percent, stop, Route::Direct).await
 }
 
@@ -437,9 +502,20 @@ async fn fetch_through(
             .await
             .map_err(|error| error.to_string())?;
     }
-    let partial = dest.with_extension("downloading.mp4");
+    // A changed source or format must not resume an unrelated partial file.
+    use sha2::{Digest, Sha256};
+    let proxy = matches!(route, Route::Proxy(_));
+    let (format, retries) = if proxy {
+        ("bv*[vcodec^=avc1][height<=720][protocol=https]+ba[ext=m4a][protocol=https]/b[vcodec^=avc1][ext=mp4][height<=720]/bv*[height<=720]+ba/b[height<=720][vcodec!=none]","1")
+    } else if video_id(url).is_some() {
+        ("bv*[vcodec^=avc1][height<=1080][protocol=https]+ba[ext=m4a][protocol=https]/b[vcodec^=avc1][ext=mp4]/bv*[height<=1080]+ba/b[vcodec!=none]","5")
+    } else {
+        ("bv*+ba/b", "5")
+    };
+    let digest = Sha256::digest(format!("{url}\0{format}").as_bytes());
+    let partial = dest.with_extension(format!("downloading-{digest:x}.mp4"));
     let _ = tokio::fs::remove_file(&partial).await;
-    let mut argv = vec![binary(app)?.to_string_lossy().into_owned()];
+    let mut argv = vec![binary(app).await?.to_string_lossy().into_owned()];
     argv.extend(base_args());
     argv.extend(crate::youtube_auth::runtime_args());
     match route {
@@ -447,19 +523,85 @@ async fn fetch_through(
         Route::SignedIn => argv.extend(sign_in().await?),
         Route::Direct => {}
     }
+    let ffmpeg = PathBuf::from(crate::config::tool("ffmpeg"));
+    if ffmpeg.is_absolute() {
+        argv.extend([
+            "--ffmpeg-location".into(),
+            ffmpeg.to_string_lossy().into_owned(),
+        ]);
+    }
     argv.extend([
         "--newline".to_owned(),
+        "--progress".to_owned(),
+        "--no-mtime".to_owned(),
+        "--retries".to_owned(),
+        retries.to_owned(),
+        "--fragment-retries".to_owned(),
+        retries.to_owned(),
+        "--socket-timeout".to_owned(),
+        "30".to_owned(),
         "-f".to_owned(),
-        "bv*[height<=1080]+ba/b[height<=1080]/b".to_owned(),
+        format.to_owned(),
         "--merge-output-format".to_owned(),
         "mp4".to_owned(),
-        "--no-part".to_owned(),
+        "--continue".to_owned(),
         "-o".to_owned(),
         partial.to_string_lossy().into_owned(),
         url.to_owned(),
     ]);
+    let mut woke_once = false;
+    loop {
+        let mut watch = DownloadWatch::default();
+        let tried = download_once(
+            &argv,
+            &partial,
+            dest,
+            &on_percent,
+            stop.as_deref(),
+            &mut watch,
+        )
+        .await;
+        if watch.woke
+            && !woke_once
+            && tried.is_err()
+            && !stop.as_deref().is_some_and(|s| s.load(Ordering::Acquire))
+        {
+            woke_once = true;
+            continue;
+        }
+        return tried;
+    }
+}
+
+// A long download can report many thousands of fragments. Rereading its
+// entire log on each progress tick would make the amount of IO quadratic.
+async fn log_tail(path: &Path) -> String {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return String::new();
+    };
+    let from = file
+        .metadata()
+        .await
+        .map_or(0, |m| m.len().saturating_sub(65536));
+    if file.seek(std::io::SeekFrom::Start(from)).await.is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    let _ = file.take(65536).read_to_end(&mut bytes).await;
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+async fn download_once(
+    argv: &[String],
+    partial: &Path,
+    dest: &Path,
+    on_percent: &Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    stop: Option<&AtomicBool>,
+    watch: &mut DownloadWatch,
+) -> Result<(), String> {
     let mut command =
-        crate::process::Group::command(&argv).map_err(|error| format!("yt-dlp: {error}"))?;
+        crate::process::Group::command(argv).map_err(|error| format!("yt-dlp: {error}"))?;
     let log = partial.with_extension("log");
     let file = tokio::fs::File::create(&log)
         .await
@@ -470,9 +612,9 @@ async fn fetch_through(
     command.stdout(file).stderr(errors);
     let mut child =
         crate::process::Group::spawn(command).map_err(|error| format!("yt-dlp: {error}"))?;
-    let began = std::time::Instant::now();
+    let began = crate::files::now_ms();
     let mut shown = 0;
-    // Looked at every 250 ms until yt-dlp exits, `stop` is set, or three hours pass.
+
     let ended = loop {
         if stop
             .as_ref()
@@ -483,13 +625,15 @@ async fn fetch_through(
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if began.elapsed() > Duration::from_secs(3 * 3600) => {
-                child.kill();
-                break Err("yt-dlp took more than three hours.".to_owned());
-            }
             Ok(None) => {
-                if let Some(report) = &on_percent {
-                    let said = tokio::fs::read_to_string(&log).await.unwrap_or_default();
+                let bytes = tokio::fs::metadata(&log).await.map_or(0, |m| m.len());
+                let changed = bytes != watch.bytes;
+                if watch.stalled(crate::files::now_ms().saturating_sub(began), bytes) {
+                    child.kill();
+                    break Err("The download stood still for ten minutes.".to_owned());
+                }
+                if let Some(report) = on_percent.as_ref().filter(|_| changed) {
+                    let said = log_tail(&log).await;
                     let percent = said
                         .lines()
                         .rev()
@@ -498,7 +642,7 @@ async fn fetch_through(
                             line.get(..at)?.rsplit(' ').next()?.parse::<f64>().ok()
                         })
                         .map_or(0, |percent| percent.clamp(0.0, 100.0) as u32);
-                    if percent != shown {
+                    if percent > shown {
                         shown = percent;
                         report(percent);
                     }
@@ -508,20 +652,23 @@ async fn fetch_through(
             Err(error) => break Err(format!("yt-dlp: {error}")),
         }
     };
-    let said = tokio::fs::read_to_string(&log).await.unwrap_or_default();
+    let said = log_tail(&log).await;
     let _ = tokio::fs::remove_file(&log).await;
     let landed = match ended {
-        Ok(status) if status.success() && partial.is_file() => tokio::fs::rename(&partial, dest)
-            .await
-            .map_err(|error| error.to_string()),
-        Ok(_) => Err(crate::process::last_line(
-            &said,
-            "yt-dlp couldn't download the video",
-        )),
+        Ok(status)
+            if status.success()
+                && std::fs::metadata(partial).is_ok_and(|m| m.is_file() && m.len() > 0) =>
+        {
+            tokio::fs::rename(partial, dest)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        Ok(status) if status.success() => Err("yt-dlp did not produce a video".to_owned()),
+        Ok(_) => Err(youtube::error_line(&said)),
         Err(error) => Err(error),
     };
     if landed.is_err() {
-        let _ = tokio::fs::remove_file(&partial).await;
+        let _ = tokio::fs::remove_file(partial).await;
     }
     landed
 }
@@ -536,7 +683,7 @@ pub async fn fetch_sound(app: &App, id: &str, folder: &Path) -> Result<PathBuf, 
     args.extend([
         "-f".to_owned(),
         "ba[ext=m4a]/ba/b".to_owned(),
-        "--no-part".to_owned(),
+        "--continue".to_owned(),
         "-o".to_owned(),
         folder.join("%(id)s.%(ext)s").to_string_lossy().into_owned(),
     ]);
@@ -547,6 +694,14 @@ pub async fn fetch_sound(app: &App, id: &str, folder: &Path) -> Result<PathBuf, 
         .await
         .map_err(|error| error.to_string())?;
     while let Ok(Some(file)) = files.next_entry().await {
+        if file.path().file_stem().is_none_or(|stem| stem != id)
+            || file
+                .path()
+                .extension()
+                .is_none_or(|ext| ext == "part" || ext == "json")
+        {
+            continue;
+        }
         if file
             .metadata()
             .await
@@ -561,6 +716,22 @@ pub async fn fetch_sound(app: &App, id: &str, folder: &Path) -> Result<PathBuf, 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
+    #[test]
+    fn ten_minutes_of_silence_excludes_suspension_and_resets_on_progress() {
+        let mut watch = DownloadWatch::default();
+        for i in 0..=60 {
+            assert_eq!(watch.stalled(i * 10_000, 0), i == 60);
+        }
+        assert!(!watch.stalled(601_000, 50));
+        assert!(!watch.woke);
+        assert!(!watch.stalled(2_000_000, 50));
+        assert!(watch.woke);
+        assert_eq!(
+            youtube::error_line("ERROR: Private video\nWARNING: HTTP Error 403"),
+            "Private video"
+        );
+    }
+
     #[test]
     fn temporary_refusals_never_require_chrome_or_block_a_script() {
         for error in [

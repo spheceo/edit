@@ -495,12 +495,18 @@ async fn launch(app: &Arc<App>) -> Result<(), String> {
     if let Some(stderr) = child.stderr.take() {
         std::thread::spawn(move || said(stderr));
     }
-    write_pid(&home, child.id());
+    let pid = child.id();
     let running = Running {
         child: Arc::new(Mutex::new(child)),
         metrics,
         stopping: Arc::new(AtomicBool::new(false)),
     };
+    // Keep an owning Running guard throughout the blocking identity check,
+    // including if shutdown cancels this launch.
+    let _ = tokio::task::spawn_blocking(move || write_pid(&home, pid, &program, metrics)).await;
+    if app.tunnel.stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
     // Its end is seen within a second, and looked at again at once.
     let (child, stopping, weak) = (
         Arc::clone(&running.child),
@@ -582,38 +588,126 @@ fn pid_file(home: &Path) -> PathBuf {
     home.join("run").join("cloudflared.pid")
 }
 
-fn write_pid(home: &Path, pid: u32) {
+/// A PID alone is not a claim on a process. Check the executable, our exact
+/// tunnel arguments (including the per-launch metrics port) and start time.
+/// Only a digest of the local process description is kept, never its output.
+fn tunnel_identity(description: &str, program: &Path, metrics: u16) -> Option<String> {
+    let name = program.file_name()?.to_str()?;
+    if name != "cloudflared" && !name.starts_with("cloudflared-") {
+        return None;
+    }
+    let suffix = format!(
+        " {} tunnel --no-autoupdate --metrics 127.0.0.1:{metrics} --loglevel warn run",
+        program.to_str()?
+    );
+    let started = description.trim().strip_suffix(&suffix)?;
+    if started.split_whitespace().count() != 5 {
+        return None;
+    }
+    Some(format!(
+        "{:x}",
+        Sha256::digest(description.trim().as_bytes())
+    ))
+}
+
+fn identity(pid: u32, program: &Path, metrics: u16) -> Option<String> {
+    let description = crate::process::output_of(
+        &[
+            "/bin/ps",
+            "-ww",
+            "-o",
+            "lstart=",
+            "-o",
+            "command=",
+            "-p",
+            &pid.to_string(),
+        ],
+        Duration::from_secs(2),
+    )?;
+    tunnel_identity(&description, program, metrics)
+}
+
+fn write_pid(home: &Path, pid: u32, program: &Path, metrics: u16) {
+    let Some(fingerprint) = identity(pid, program, metrics) else {
+        return;
+    };
+    let data =
+        json!({"pid": pid, "program": program, "metrics": metrics, "fingerprint": fingerprint});
     let written = std::fs::create_dir_all(home.join("run"))
-        .and_then(|()| std::fs::write(pid_file(home), pid.to_string()));
+        .and_then(|()| crate::files::write_atomic(&pid_file(home), data.to_string().as_bytes()));
     if let Err(error) = written {
         diag::warn("tunnel", &format!("keeping cloudflared's pid: {error}"));
     }
 }
 
-/// A cloudflared a crashed run of this home left: ended, else it would serve the tunnel beside the new one.
+/// End only an exact match for the child previously launched by this home.
+/// Ignore legacy PID-only files and any stale registration after PID reuse.
 fn end_leftover(home: &Path) {
-    let Ok(text) = std::fs::read_to_string(pid_file(home)) else {
+    let Some(saved) = std::fs::read(pid_file(home))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
         return;
     };
-    let Ok(pid) = text.trim().parse::<i32>() else {
+    let Some(pid) = saved
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|pid| *pid > 1 && *pid <= i32::MAX as u32)
+    else {
         return;
     };
-    if pid <= 1 {
+    let Some(metrics) = saved
+        .get("metrics")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+    else {
+        return;
+    };
+    let Some(program) = saved.get("program").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(expected) = saved.get("fingerprint").and_then(Value::as_str) else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    let descriptor = {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: a process descriptor binds the subsequent signal to this
+        // instance even if the process exits while its identity is checked.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return;
+        }
+        // SAFETY: pidfd_open just returned a new descriptor owned here.
+        unsafe { OwnedFd::from_raw_fd(fd as i32) }
+    };
+    if identity(pid, Path::new(program), metrics).as_deref() != Some(expected) {
         return;
     }
-    let command = crate::process::output_of(
-        &["/bin/ps", "-o", "command=", "-p", &pid.to_string()],
-        Duration::from_secs(5),
-    )
-    .unwrap_or_default();
-    if !command.contains("cloudflared") {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: this descriptor is still open and points to the child checked above.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                descriptor.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        } != 0
+        {
+            return;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    // SAFETY: the process matches this home's original start, program and metrics endpoint.
+    if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
         return;
     }
     #[cfg(unix)]
-    // SAFETY: a signal to the pid this home's last cloudflared ran as, checked to be cloudflared just now.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
     diag::info(
         "tunnel",
         &format!("ended the cloudflared ({pid}) an earlier run left"),
@@ -1637,6 +1731,22 @@ async fn open_door(app: &Arc<App>) -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recycled_pid_or_a_command_mentioning_cloudflared_is_not_our_tunnel() {
+        let program = Path::new("/a b/cloudflared-1.2.3");
+        let line = "Wed Dec 16 11:12:13 2026 /a b/cloudflared-1.2.3 tunnel --no-autoupdate --metrics 127.0.0.1:1234 --loglevel warn run";
+        let first = tunnel_identity(line, program, 1234);
+        assert!(first.is_some());
+        assert_ne!(
+            first,
+            tunnel_identity(&line.replace("11:12", "11:13"), program, 1234)
+        );
+        assert!(tunnel_identity(line, program, 5678).is_none());
+        assert!(
+            tunnel_identity(&line.replace("2026 ", "2026 /bin/echo "), program, 1234).is_none()
+        );
+    }
 
     #[test]
     fn ranks_prod_then_dev_then_others() {

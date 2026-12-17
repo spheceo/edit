@@ -14,6 +14,7 @@ pub mod content;
 mod faces;
 pub mod framing;
 pub mod levels;
+mod note_links;
 pub mod onscreen;
 pub mod picture;
 pub mod reading;
@@ -168,6 +169,9 @@ fn run(app: &Arc<App>, project: &Project, heard: &Heard, live: Option<&Live>) ->
     found.pictures.extend(scanning);
     found.issues.extend(sounds::silent(app, &view, None));
     found.issues.extend(words::fonts_missing(app, &view));
+    found.issues.extend(note_links::issues(project, || {
+        Value::Object(crate::broll::kept(app, &project.id))
+    }));
     let said = crate::mcp::tools::footage::footage(app, project);
     let mood = has("interrogation-music");
     if mood {

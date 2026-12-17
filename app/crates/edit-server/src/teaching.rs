@@ -834,13 +834,87 @@ pub fn read_draft(home: &Path, project: &str) -> Draft {
         .unwrap_or_default()
 }
 
-/// Saves the project's draft.
+fn draft_key(project: &str) -> String {
+    format!("edit/drafts/{project}.json")
+}
+
+// A pull and a local save both compare the timestamp under this lock.
+// A concurrent change must never be silently replaced by a stale copy.
+static DRAFT_DISK: Mutex<()> = Mutex::new(());
+
+/// Save a local draft without scheduling a cloud upload.
 pub fn write_draft(home: &Path, project: &str, draft: &Draft) -> Result<(), String> {
+    commit_draft(home, project, draft).map(|_| ())
+}
+
+fn commit_draft(home: &Path, project: &str, draft: &Draft) -> Result<u64, String> {
+    let _writing = DRAFT_DISK.lock();
+    if read_draft(home, project).saved_at != draft.saved_at {
+        return Err("The teaching draft changed. Read it again before saving.".into());
+    }
     let mut kept = draft.clone();
-    kept.saved_at = crate::files::now_ms().max(draft.saved_at + 1);
+    kept.saved_at = crate::files::now_ms().max(
+        draft
+            .saved_at
+            .checked_add(1)
+            .ok_or("Invalid draft timestamp")?,
+    );
     let text = serde_json::to_string_pretty(&kept).map_err(|error| error.to_string())?;
     crate::files::write_atomic(&draft_path(home, project), text.as_bytes())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(kept.saved_at)
+}
+
+/// A settled draft goes to the team's cloud, including an empty one
+/// after its last lesson is adopted or dismissed.
+pub fn save_draft(app: &Arc<App>, project: &str, draft: &Draft) -> Result<(), String> {
+    let saved = commit_draft(app.store.home(), project, draft)?;
+    if app.cloud.enabled() && crate::store::valid_id(project) {
+        let (app, project) = (Arc::clone(app), project.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // Serialize uploads so an old, slow upload cannot win a race with a newer one.
+            static UPLOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _order = UPLOADING.lock().await;
+            let Ok(bytes) = tokio::fs::read(draft_path(app.store.home(), &project)).await else {
+                return;
+            };
+            if serde_json::from_slice::<Draft>(&bytes).is_ok_and(|draft| draft.saved_at == saved) {
+                if let Err(error) = app.cloud.upload_bytes(bytes, &draft_key(&project)).await {
+                    diag::warn(
+                        "teaching",
+                        &format!("{project}: saving the teaching draft to the cloud: {error}"),
+                    );
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+fn take_draft(home: &Path, project: &str, text: &str) -> Result<bool, String> {
+    let theirs: Draft = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let _writing = DRAFT_DISK.lock();
+    if theirs.saved_at <= read_draft(home, project).saved_at {
+        return Ok(false);
+    }
+    crate::files::write_atomic(&draft_path(home, project), text.as_bytes())
+        .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+/// A project brought to this computer carries the newest draft with it.
+pub(crate) async fn pull_draft(app: &Arc<App>, project: &str) -> Result<(), String> {
+    if !app.cloud.enabled() || !crate::store::valid_id(project) {
+        return Ok(());
+    }
+    if let Some(text) = crate::teaching_read::cloud_text(app, &draft_key(project)).await? {
+        let (home, project) = (app.store.home().to_path_buf(), project.to_owned());
+        tokio::task::spawn_blocking(move || take_draft(&home, &project, &text))
+            .await
+            .map_err(|error| error.to_string())??;
+    }
+    Ok(())
 }
 
 fn short(text: &str, most: usize) -> String {
@@ -1168,6 +1242,29 @@ pub async fn flush_queue(app: &Arc<App>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_draft_wins_even_after_its_last_lesson_is_dropped() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("projects")).unwrap();
+        let draft = Draft {
+            lessons: vec![DraftLesson {
+                name: "pins".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let saved = commit_draft(home.path(), "p", &draft).unwrap();
+        let empty = json!({"savedAt":saved + 1, "lessons":[], "effects":[]}).to_string();
+        assert!(take_draft(home.path(), "p", &empty).unwrap());
+        assert!(!take_draft(home.path(), "p", &empty).unwrap());
+        assert!(take_draft(home.path(), "p", "malformed").is_err());
+        assert!(write_draft(home.path(), "p", &draft).is_err());
+        let here = read_draft(home.path(), "p");
+        assert!(here.lessons.is_empty());
+        assert_eq!(here.saved_at, saved + 1);
+        assert!(commit_draft(home.path(), "p", &here).unwrap() > here.saved_at);
+    }
 
     #[test]
     fn a_change_is_a_diff_of_exact_words() {

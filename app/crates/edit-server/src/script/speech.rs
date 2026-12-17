@@ -9,6 +9,7 @@
 
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,32 @@ pub fn helper() -> Option<PathBuf> {
     .find(|path| path.is_file())
 }
 
+/// Human-facing model installation progress from edit-speech.
+pub(super) fn apple_stage(said: &str) -> Option<String> {
+    match said {
+        "downloading the en-US model" => {
+            Some("Downloading Apple's speech model, once for this Mac.".into())
+        }
+        "model installed" => Some("Transcribing.".into()),
+        _ => {
+            let pct = said.strip_prefix("model ")?.strip_suffix('%')?;
+            if pct.is_empty() || !pct.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some(format!(
+                "Downloading Apple's speech model, once for this Mac: {pct}%."
+            ))
+        }
+    }
+}
+
+struct Cancel(Arc<AtomicBool>);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Hears `file` with Apple's recogniser and writes its transcript to `target`; the helper's reason when it can't.
 pub async fn hear(
     file: &Path,
@@ -74,11 +101,18 @@ pub async fn hear(
     on_progress: Option<Progress>,
 ) -> Result<Transcript, String> {
     let path = helper().ok_or("on-device speech needs macOS 26 or later and edit-speech")?;
-    let _turn = TURN.lock().await;
+    // The blocking worker retains the turn until the helper really exits.
+    // Dropping this future stops that worker even after spawn_blocking starts.
+    let turn = TURN.lock().await;
+    let cancel = Cancel(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancel.0);
     let (file, target) = (file.to_path_buf(), target.to_path_buf());
-    tokio::task::spawn_blocking(move || run(&path, &file, &target, length_ms, on_progress))
-        .await
-        .map_err(|error| error.to_string())?
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        run(&path, &file, &target, length_ms, on_progress, &stop)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn run(
@@ -87,7 +121,11 @@ fn run(
     target: &Path,
     length_ms: f64,
     on_progress: Option<Progress>,
+    stop: &AtomicBool,
 ) -> Result<Transcript, String> {
+    if stop.load(Ordering::Acquire) {
+        return Err("Stopped.".into());
+    }
     let argv = vec![
         path.to_string_lossy().into_owned(),
         file.to_string_lossy().into_owned(),
@@ -140,8 +178,21 @@ fn run(
     } else {
         Duration::MAX
     };
-    let began = Instant::now();
+    let mut last = Instant::now();
+    let mut awake = Duration::ZERO;
     let status = loop {
+        if stop.load(Ordering::Acquire) {
+            child.kill();
+            return Err("Stopped.".into());
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(last);
+        last = now;
+        if elapsed > Duration::from_secs(10) {
+            *said_at.lock() = now;
+        } else {
+            awake += elapsed;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
@@ -149,7 +200,7 @@ fn run(
                     child.kill();
                     return Err("Apple's recogniser said nothing for 5 minutes".to_owned());
                 }
-                if began.elapsed() >= cap {
+                if awake >= cap {
                     child.kill();
                     return Err(format!(
                         "Apple's recogniser took more than {} minutes",
@@ -207,6 +258,9 @@ fn run(
     };
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+    if stop.load(Ordering::Acquire) {
+        return Err("Stopped.".into());
     }
     write_atomic(target, transcript.serialize().as_bytes()).map_err(|error| error.to_string())?;
     diag::info(
@@ -271,6 +325,7 @@ pub(super) async fn first_words(
     url: &str,
     length: f64,
     case: (&Path, &Value),
+    progress: Progress,
 ) -> Result<Transcript, String> {
     let video = super::sources::video_id(url);
     let source = video
@@ -283,7 +338,7 @@ pub(super) async fn first_words(
         });
     let target = folder.join("transcript.json");
     let Some(source) = source else {
-        return transcribe_with(app, file, &target, length, None, Some(case)).await;
+        return transcribe_with(app, file, &target, length, Some(progress), Some(case)).await;
     };
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let marker = folder.join("source.txt");
@@ -354,7 +409,7 @@ pub(super) async fn first_words(
             return finish(words, &captions);
         }
     }
-    let heard = transcribe_with(app, file, &target, length, None, Some(case)).await?;
+    let heard = transcribe_with(app, file, &target, length, Some(progress), Some(case)).await?;
     finish(heard, &target)
 }
 
@@ -417,4 +472,17 @@ fn shared_hearings_use_joined_times_and_common_hints() {
     kept.include(&t, 5000.);
     assert_eq!(kept.times, [[1000., 2200.], [6000., 7200.]]);
     assert_eq!(kept.terms, ["amy"]);
+}
+
+#[test]
+fn apple_download_progress_only_recognizes_model_events() {
+    assert_eq!(
+        apple_stage("model 38%").as_deref(),
+        Some("Downloading Apple's speech model, once for this Mac: 38%.")
+    );
+    assert_eq!(
+        apple_stage("model installed").as_deref(),
+        Some("Transcribing.")
+    );
+    assert_eq!(apple_stage("model pending"), None);
 }

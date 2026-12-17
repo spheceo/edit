@@ -354,9 +354,17 @@ impl WebKitPage {
         &self,
         command: Value,
         seek: Duration,
+        landed: impl FnMut(Landed),
+    ) -> Result<Value, String> {
+        self.drawn_with_timeout(command, seek + QUIET, landed)
+    }
+
+    fn drawn_with_timeout(
+        &self,
+        command: Value,
+        quiet: Duration,
         mut landed: impl FnMut(Landed),
     ) -> Result<Value, String> {
-        let quiet = seek + QUIET;
         let answer = self.ask(command, Some(quiet), |message| {
             let Some(index) = message.get("frame").and_then(Value::as_u64) else {
                 return true;
@@ -476,4 +484,55 @@ impl AskError {
             Self::Gone(words) | Self::TimedOut(words) | Self::Said(words) => words,
         }
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn each_frame_renews_the_deadline_and_a_stuck_helper_releases_its_lease() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::process::which("python3").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("edit-webkit");
+    std::fs::write(
+        &helper,
+        r#"#!/usr/bin/env python3
+import json,sys,time
+for line in sys.stdin:
+    cmd=json.loads(line)
+    if cmd['op']=='stuck':
+        time.sleep(60)
+    if cmd['op']=='frames':
+        for frame in range(8):
+            time.sleep(.1)
+            print(json.dumps({'id':cmd['id'],'frame':frame}),flush=True)
+    print(json.dumps({'id':cmd['id'],'value':1}),flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let slots = Arc::new(super::slots::Slots::default());
+    let opening = Opening {
+        profile: "webkit-test-",
+        width: 64,
+        height: 36,
+        gpu: false,
+        what: "test".into(),
+        webkit: true,
+        spare: false,
+    };
+    let page = open(&helper, &opening, slots.take("test").unwrap(), None).unwrap();
+    let mut frames = Vec::new();
+    page.drawn_with_timeout(json!({"op":"frames"}), Duration::from_millis(600), |one| {
+        frames.push(one.index)
+    })
+    .unwrap();
+    assert_eq!(frames, (0..8).collect::<Vec<_>>());
+    let stuck = page
+        .drawn_with_timeout(json!({"op":"stuck"}), Duration::from_millis(100), |_| {})
+        .unwrap_err();
+    assert!(stuck.contains("timed out"));
+    assert!(page.closed());
+    assert_eq!(slots.usage(), (0, 0));
 }

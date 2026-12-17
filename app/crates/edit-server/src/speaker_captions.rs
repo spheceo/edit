@@ -840,6 +840,7 @@ pub async fn caption_speakers(
         .join(id);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let mut grabs = Vec::new();
     let mut stills: Vec<(usize, f64)> = Vec::new();
     let mut images: Vec<PathBuf> = Vec::new();
     let mut listing: Vec<String> = Vec::new();
@@ -857,7 +858,10 @@ pub async fn caption_speakers(
         for at in moments {
             let number = stills.len();
             let path = dir.join(format!("still-{number}.jpg"));
-            still(&one.media.path, one.in_picture(at, fps), 768, &path).await?;
+            let out = path.clone();
+            grabs.push(
+                async move { still(&one.media.path, one.in_picture(at, fps), 768, &out).await },
+            );
             stills.push((n, at));
             images.push(path);
             numbers.push(format!(
@@ -872,6 +876,9 @@ pub async fn caption_speakers(
             one.line.text(),
             numbers.join(", still ")
         ));
+    }
+    for result in crate::limited::ordered(grabs, 4).await {
+        result?;
     }
     let mut voices: Vec<String> = lines
         .iter()
@@ -989,6 +996,7 @@ pub async fn caption_speakers(
         entry.1.extend(plan.indexes.iter().copied());
     }
     let seen = faces_in(wanted).await;
+    let mut following = Vec::new();
     for plan in &mut plans {
         let Some(one) = lines.get(plan.line) else {
             continue;
@@ -1007,11 +1015,14 @@ pub async fn caption_speakers(
             one.in_picture(one.line.start(), fps),
             one.in_picture(one.line.end() + HOLD, fps),
         );
-        plan.followed = follow_speaker(&one.media, start, end, &anchors).await;
-        if !plan.clear && !plan.anchors.is_empty() {
-            plan.clear = followed_through(&plan.followed, start, end, one.media.fps);
-        }
+        following.push(async move {
+            plan.followed = follow_speaker(&one.media, start, end, &anchors).await;
+            if !plan.clear && !plan.anchors.is_empty() {
+                plan.clear = followed_through(&plan.followed, start, end, one.media.fps);
+            }
+        });
     }
+    crate::limited::ordered(following, 2).await;
     // The channel's word list, starred here as the subtitles star it.
     let house = crate::subtitles::house_words(app, &project, from, to, false, &[]).await?;
     let colors = [

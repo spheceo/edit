@@ -11,7 +11,7 @@
 //! picked up on the account it was asked on (`<home>/openart-pending.json`, a day at most), never paid for twice.
 //! The old per-Mac choice (`<home>/openart-account.json`) is gone, its file removed on start.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -80,6 +80,8 @@ pub struct State {
     next: AtomicU64,
     models: Mutex<HashMap<&'static str, (Instant, Vec<Model>)>>,
     pending: Mutex<Option<Map<String, Value>>>,
+    journal: Mutex<()>,
+    generating: Mutex<HashSet<String>>,
     /// How long a picture may take before the wait stops, and how often it's asked after (tests shorten them).
     pub timing: Mutex<(Duration, Duration)>,
 }
@@ -95,6 +97,8 @@ impl Default for State {
             next: AtomicU64::new(1),
             models: Mutex::new(HashMap::new()),
             pending: Mutex::new(None),
+            journal: Mutex::new(()),
+            generating: Mutex::default(),
             timing: Mutex::new((Duration::from_secs(5 * 60), Duration::from_secs(3))),
         }
     }
@@ -103,6 +107,7 @@ impl Default for State {
 /// Where this computer keeps OpenArt's pending pictures; the account choice once kept there is removed.
 pub fn use_home(app: &App, dir: Option<PathBuf>) {
     let state = &app.thumbnails.openart;
+    let _journal = state.journal.lock();
     if let Some(dir) = &dir {
         let _ = std::fs::remove_file(dir.join("openart-account.json"));
     }
@@ -959,54 +964,85 @@ pub struct Request {
     pub options: Map<String, Value>,
 }
 
-fn pending_list(app: &App) -> Map<String, Value> {
-    let state = &app.thumbnails.openart;
-    if let Some(list) = state.pending.lock().clone() {
-        return list;
-    }
-    let mut list = Map::new();
-    if let Some(home) = state.home.lock().clone() {
-        if let Ok(Value::Object(kept)) = std::fs::read(home.join(PENDING))
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
-            })
-        {
-            let now = crate::team_docs::now();
-            for (key, one) in kept {
-                if one
-                    .get("at")
-                    .and_then(crate::team_docs::number)
-                    .is_some_and(|at| now - at < KEEP_PENDING_MS)
-                {
-                    list.insert(key, one);
-                }
-            }
+// Pending jobs are billed. Serialize the read-modify-write, never treating
+// a damaged or unreadable journal as permission to submit a second request.
+fn pending_unlocked(state: &State) -> Result<Map<String, Value>, String> {
+    let mut list = if let Some(list) = state.pending.lock().clone() {
+        list
+    } else if let Some(home) = state.home.lock().clone() {
+        match std::fs::read(home.join(PENDING)) {
+            Ok(bytes) => serde_json::from_slice::<Map<String, Value>>(&bytes)
+                .map_err(|e| format!("OpenArt's job list is unreadable: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(e) => return Err(format!("OpenArt's job list couldn't be read: {e}")),
         }
-    }
+    } else {
+        Map::new()
+    };
+    let now = crate::team_docs::now();
+    list.retain(|_, one| {
+        one.get("at")
+            .and_then(crate::team_docs::number)
+            .is_none_or(|at| now.saturating_sub(at) < KEEP_PENDING_MS)
+    });
     *state.pending.lock() = Some(list.clone());
-    list
+    Ok(list)
 }
 
-fn keep_pending(app: &App, key: &str, one: Option<Value>) {
-    let mut list = pending_list(app);
+fn pending_list(app: &App) -> Result<Map<String, Value>, String> {
+    let state = &app.thumbnails.openart;
+    let _locked = state.journal.lock();
+    pending_unlocked(state)
+}
+
+fn keep_pending(app: &App, key: &str, one: Option<Value>) -> Result<(), String> {
+    let state = &app.thumbnails.openart;
+    let _locked = state.journal.lock();
+    let mut list = pending_unlocked(state)?;
     match one {
         Some(one) => {
             list.insert(key.to_owned(), one);
         }
         None => {
-            list.remove(key);
+            if list.remove(key).is_none() {
+                return Ok(());
+            }
         }
     }
-    *app.thumbnails.openart.pending.lock() = Some(list.clone());
-    let home = app.thumbnails.openart.home.lock().clone();
-    if let Some(home) = home {
+    if let Some(home) = state.home.lock().clone() {
         if let Err(error) = crate::files::write_atomic(
             &home.join(PENDING),
-            Value::Object(list).to_string().as_bytes(),
+            Value::Object(list.clone()).to_string().as_bytes(),
         ) {
-            diag::warn("thumbnails", &format!("keeping OpenArt's job: {error}"));
+            // If a paid job returned an ID but the disk is now full,
+            // keep its handle for a retry in this process. The durable
+            // submitting marker still guards against a duplicate on restart.
+            if list.get(key).is_some_and(|entry| {
+                entry.get("historyId").is_some_and(Value::is_string)
+                    || entry.get("url").is_some_and(Value::is_string)
+            }) {
+                *state.pending.lock() = Some(list);
+            }
+            return Err(format!("OpenArt's job couldn't be saved: {error}"));
         }
+    }
+    *state.pending.lock() = Some(list);
+    Ok(())
+}
+
+struct Generating<'a>(&'a State, String);
+impl<'a> Generating<'a> {
+    fn take(state: &'a State, request: &Request) -> Result<Self, String> {
+        let id = request_key(request, "");
+        if !state.generating.lock().insert(id.clone()) {
+            return Err("This picture is already being made. Wait for that request.".into());
+        }
+        Ok(Self(state, id))
+    }
+}
+impl Drop for Generating<'_> {
+    fn drop(&mut self) {
+        self.0.generating.lock().remove(&self.1);
     }
 }
 
@@ -1036,8 +1072,8 @@ pub fn request_key(request: &Request, account: &str) -> String {
 
 /// The picture of `request` is kept (on R2): its job is let go, and the same ask again makes a new one.
 pub fn delivered(app: &App, request: &str) {
-    if pending_list(app).contains_key(request) {
-        keep_pending(app, request, None);
+    if let Err(error) = keep_pending(app, request, None) {
+        diag::warn("thumbnails", &error);
     }
 }
 
@@ -1059,7 +1095,9 @@ fn cost_of(app: &App, model: &str) -> f64 {
 /// OpenArt refusing a picture for the account's credit (its words vary).
 pub fn out_of_credits(error: &str) -> bool {
     crate::team_docs::matches(
-        crate::re!(r"(?i)credit|insufficient|balance|afford|quota"),
+        crate::re!(
+            r"(?i)\b(?:(?:insufficient|not enough|no more|out of|exceeded|exhausted|low|no) (?:available )?(?:credits?|balance|quota)\b|(?:credits?|balance|quota) (?:is |are |has been )?(?:too low|insufficient|exhausted|exceeded|depleted|reached|limit)|can(?:not|'t) afford)"
+        ),
         error,
     )
 }
@@ -1069,9 +1107,14 @@ pub fn out_of_credits(error: &str) -> bool {
 /// instead of paying again; a new one goes on the account `pick` keeps, and once more on another that can afford it
 /// when OpenArt refuses it for credit.
 pub async fn make(app: &App, request: &Request, stop: &Stop) -> Result<Made, String> {
+    if stop.stopped() {
+        return Err("Stopped.".into());
+    }
+    let _active = Generating::take(&app.thumbnails.openart, request)?;
+    let pending = pending_list(app)?;
     for one in ACCOUNTS {
         let key = request_key(request, one.id);
-        if pending_list(app).contains_key(&key) {
+        if pending.contains_key(&key) {
             return make_on(app, one, &key, request, stop).await;
         }
     }
@@ -1082,7 +1125,7 @@ pub async fn make(app: &App, request: &Request, stop: &Stop) -> Result<Made, Str
         Ok(made) => Ok(made),
         Err(error) => {
             // Only a picture never started is asked elsewhere: one OpenArt took is never paid for twice.
-            if !out_of_credits(&error) || stop.stopped() || pending_list(app).contains_key(&key) {
+            if !out_of_credits(&error) || stop.stopped() || pending_list(app)?.contains_key(&key) {
                 return Err(error);
             }
             if let Some((_, credits)) = app.thumbnails.openart.balances.lock().as_mut() {
@@ -1112,7 +1155,7 @@ async fn make_on(
     request: &Request,
     stop: &Stop,
 ) -> Result<Made, String> {
-    let before = pending_list(app).get(key).cloned();
+    let before = pending_list(app)?.get(key).cloned();
     let edits = !request.references.is_empty();
     let mode = if edits { "image2image" } else { "text2image" };
     let started = Instant::now();
@@ -1127,7 +1170,7 @@ async fn make_on(
         .as_ref()
         .and_then(|one| one.get("at"))
         .and_then(crate::team_docs::number);
-    let mut state = if let Some(url) = kept("url") {
+    let mut state = if let Some(url) = before.as_ref().and_then(|one| https(one.get("url"))) {
         Standing::Done(url)
     } else if let Some(job) = kept("historyId") {
         diag::info("thumbnails", &format!("OpenArt: picking up the picture already asked for on {} (job {job}), not paying again", request.model));
@@ -1142,6 +1185,9 @@ async fn make_on(
             .await?,
         ))
     } else {
+        if before.is_some() {
+            return Err("OpenArt may already have charged for this picture but gave no job ID. Check the account's history before asking for another.".into());
+        }
         let mut references = Vec::new();
         for one in &request.references {
             references.push(upload(app, one, account, Some(stop)).await?);
@@ -1161,16 +1207,33 @@ async fn make_on(
             &references,
             &request.options,
         )?;
-        state_of(&Value::Object(
-            tool(
-                app,
-                "openart_generate_image",
-                json!({ "model": request.model, "mode": mode, "params": params }),
-                account,
-                Some(stop),
-            )
-            .await?,
-        ))
+        if stop.stopped() {
+            return Err("Stopped.".into());
+        }
+        // A disconnect, cancellation or process death after submission is
+        // ambiguous. Persist intent first, then replace it with the remote ID.
+        keep_pending(
+            app,
+            key,
+            Some(json!({"account":account.id,"at":crate::team_docs::now(),"submitting":true})),
+        )?;
+        let submitted = tool(
+            app,
+            "openart_generate_image",
+            json!({ "model": request.model, "mode": mode, "params": params }),
+            account,
+            Some(stop),
+        )
+        .await;
+        match submitted {
+            Ok(answer) => state_of(&Value::Object(answer)),
+            Err(error) => {
+                if out_of_credits(&error) {
+                    keep_pending(app, key, None)?;
+                }
+                return Err(error);
+            }
+        }
     };
     let job = kept("historyId").or_else(|| match &state {
         Standing::Running(id) => id.clone(),
@@ -1180,8 +1243,8 @@ async fn make_on(
     let noted = |url: Option<&str>| json!({ "account": account.id, "historyId": job, "url": url, "at": at });
     match &state {
         Standing::Failed(_) => {}
-        Standing::Done(url) => keep_pending(app, key, Some(noted(Some(url)))),
-        Standing::Running(_) => keep_pending(app, key, Some(noted(None))),
+        Standing::Done(url) => keep_pending(app, key, Some(noted(Some(url))))?,
+        Standing::Running(_) => keep_pending(app, key, Some(noted(None)))?,
     }
     let (wait, poll) = *app.thumbnails.openart.timing.lock();
     while let Standing::Running(id) = &state {
@@ -1208,13 +1271,16 @@ async fn make_on(
     }
     let url = match state {
         Standing::Failed(error) => {
-            keep_pending(app, key, None);
+            // A malformed reply does not prove a paid job failed.
+            if error != "OpenArt answered without a picture or a job." {
+                keep_pending(app, key, None)?;
+            }
             return Err(error);
         }
         Standing::Done(url) => url,
         Standing::Running(_) => return Err("OpenArt didn't finish the picture.".to_owned()),
     };
-    keep_pending(app, key, Some(noted(Some(&url))));
+    keep_pending(app, key, Some(noted(Some(&url))))?;
     let (bytes, content_type) = download(app, &url).await?;
     diag::info(
         "thumbnails",
@@ -1288,6 +1354,91 @@ async fn download(app: &App, url: &str) -> Result<(Vec<u8>, String), String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_paid_request_survives_restart_and_only_delivery_releases_it() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.relay.set_url("http://127.0.0.1:1");
+        let restart = || use_home(&app, Some(home.path().to_owned()));
+        restart();
+        let request = Request {
+            prompt: "fixture".into(),
+            model: "fixture".into(),
+            aspect: "16:9".into(),
+            references: vec![],
+            options: Map::new(),
+        };
+        let state = &app.thumbnails.openart;
+        let active = Generating::take(state, &request).unwrap();
+        assert!(Generating::take(state, &request).is_err());
+        drop(active);
+        let key = request_key(&request, first().id);
+        keep_pending(
+            &app,
+            &key,
+            Some(json!({"at":crate::team_docs::now(),"submitting":true})),
+        )
+        .unwrap();
+        restart();
+        let stop = Stop::default();
+        let error = make(&app, &request, &stop).await.err().unwrap();
+        assert!(error.contains("charged"), "{error}");
+        keep_pending(
+            &app,
+            &key,
+            Some(json!({"at":crate::team_docs::now(),"url":"https://fixture.invalid/ready.png"})),
+        )
+        .unwrap();
+        restart();
+        app.thumbnails.hooks.lock().download = Some(std::sync::Arc::new(|url| {
+            Box::pin(async move {
+                assert_eq!(url, "https://fixture.invalid/ready.png");
+                Ok((b"ready".to_vec(), "image/png".into()))
+            })
+        }));
+        let made = make(&app, &request, &stop).await.unwrap();
+        assert_eq!(made.bytes, b"ready");
+        restart();
+        assert!(pending_list(&app).unwrap().contains_key(&key));
+        delivered(&app, &made.request);
+        restart();
+        assert!(pending_list(&app).unwrap().is_empty());
+        std::fs::write(home.path().join(PENDING), "{").unwrap();
+        restart();
+        assert!(pending_list(&app).is_err());
+    }
+
+    #[test]
+    fn pending_updates_for_different_pictures_are_not_lost() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        use_home(&app, Some(home.path().to_owned()));
+        std::thread::scope(|scope| {
+            for id in 0..8 {
+                let app = &app;
+                scope.spawn(move || {
+                    keep_pending(
+                        app,
+                        &id.to_string(),
+                        Some(json!({"at":crate::team_docs::now(),"historyId":id.to_string()})),
+                    )
+                    .unwrap()
+                });
+            }
+        });
+        use_home(&app, Some(home.path().to_owned()));
+        assert_eq!(pending_list(&app).unwrap().len(), 8);
+    }
+    #[test]
+    fn a_credit_check_network_error_is_not_a_credit_refusal() {
+        assert!(!out_of_credits("lost connection fetching credit balance"));
+        assert!(!out_of_credits("insufficient permissions"));
+        assert!(out_of_credits("Insufficient credits"));
+        assert!(out_of_credits(
+            "You do not have enough credits: your balance is too low."
+        ));
+        assert!(out_of_credits("Quota exceeded"));
+    }
     #[test]
     fn the_account_in_use_holds_until_another_is_much_richer() {
         let (one, two) = (ACCOUNTS[0], ACCOUNTS[1]);

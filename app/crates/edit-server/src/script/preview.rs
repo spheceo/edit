@@ -289,7 +289,7 @@ const POST_SITES: [&str; 14] = [
     "kick.com",
 ];
 
-fn post_site(url: &str) -> Option<&'static str> {
+pub(super) fn post_site(url: &str) -> Option<&'static str> {
     let parsed = parsed_url(url)?;
     if parsed.scheme() != "https" {
         return None;
@@ -307,7 +307,7 @@ fn post_site(url: &str) -> Option<&'static str> {
 }
 
 /// A post's link without its tracking, else `None` when it isn't a post.
-fn post_canonical(url: &str) -> Option<String> {
+pub(super) fn post_canonical(url: &str) -> Option<String> {
     post_site(url)?;
     let mut parsed = parsed_url(url)?;
     let keep = parsed
@@ -1505,14 +1505,6 @@ pub fn quote_cue(quote: &str) -> Option<[String; 2]> {
 // ---------------------------------------------------------------------------
 // Reading Docs.
 
-fn through_gateway(app: &App, url: &str) -> String {
-    format!(
-        "{}/v1/google/{}",
-        app.relay.url().trim_end_matches('/'),
-        url.strip_prefix("https://").unwrap_or(url)
-    )
-}
-
 async fn bounded_text(response: reqwest::Response) -> Result<String, String> {
     if response
         .content_length()
@@ -1532,15 +1524,10 @@ async fn bounded_text(response: reqwest::Response) -> Result<String, String> {
 
 /// What Google's API at `path` answers with the person's sign-in, through the relay; None when it isn't theirs to read.
 pub async fn google(app: &App, path: &str) -> Option<reqwest::Response> {
-    let headers = app
-        .relay
-        .signed_headers()
-        .await
-        .ok()
-        .filter(|headers| !headers.is_empty())?;
-    app.relay
+    let headers = crate::google::signed(app).await.ok()?;
+    app.google
         .http()
-        .get(through_gateway(app, &format!("{GOOGLE_API}{path}")))
+        .get(crate::google::through(app, &format!("{GOOGLE_API}{path}")))
         .headers(headers)
         .timeout(Duration::from_secs(30))
         .send()
@@ -1593,10 +1580,10 @@ pub async fn fetch_doc(app: &App, id: &str) -> Result<(String, String), String> 
     }
     let url = format!("https://docs.google.com/document/d/{id}/export?format=html");
     let problem = "Couldn't read that Google Doc. Share it so anyone with the link can view, or copy all its text (⌘A, ⌘C in the Doc) and paste that here instead.";
-    let response = app
-        .relay
-        .http()
-        .get(&url)
+    let response = match app.google.public_mock(&url)? {
+        Some(mock)=>app.google.http().get(mock),
+        None=>app.relay.http().get(&url),
+    }
         .timeout(Duration::from_secs(30))
         .send()
         .await

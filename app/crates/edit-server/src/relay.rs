@@ -60,6 +60,7 @@ pub struct Relay {
     http: reqwest::Client,
     base: RwLock<String>,
     reach: Mutex<Reach>,
+    pub(crate) outages: crate::outages::Outages,
     /// Told of a 401 or a 5xx (the feed's `relay_refused`), set when the server starts.
     refused: OnceLock<RefusedHook>,
     /// The one wait every caller shares while the relay can't check the sign-in: until when (ms).
@@ -138,6 +139,7 @@ impl Relay {
             http,
             base: RwLock::new(base_from_env()),
             reach: Mutex::new(Reach::default()),
+            outages: crate::outages::Outages::default(),
             refused: OnceLock::new(),
             unchecked_until: Mutex::new(0),
             unchecked_warned_at: AtomicU64::new(0),
@@ -183,11 +185,15 @@ impl Relay {
         let mut reach = self.reach.lock();
         reach.failed_at = now_ms();
         reach.failed = said.to_owned();
+        drop(reach);
+        self.outages
+            .failed(crate::outages::Destination::Relay, said);
     }
 
     /// A request the relay answered (any status).
     pub fn note_answered(&self) {
         self.reach.lock().answered_at = now_ms();
+        self.outages.answered(crate::outages::Destination::Relay);
     }
 
     /// `EDIT_RELAY_TOKEN`, when set: tests and local relays.

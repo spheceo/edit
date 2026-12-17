@@ -24,7 +24,7 @@ fn spans(ranges: &[(f64, f64)]) -> Vec<(f64, f64)> {
     for range in sorted {
         group.push(range);
         let merged = crate::script_import::spans(&group, f64::MAX);
-        if merged.len() > 1 || merged[0].1 - merged[0].0 > 600.0 {
+        if !matches!(merged.as_slice(), [(from,to)] if to - from <= 600.) {
             group.pop();
             result.extend(crate::script_import::spans(&group, f64::MAX));
             group.clear();
@@ -120,7 +120,9 @@ async fn one(
     let source = format!("youtube:{id}#{span}");
     // Bound concurrency and recheck the registry after another request publishes the same range.
     static SLOTS: [tokio::sync::Mutex<()>; 2] = [const { tokio::sync::Mutex::const_new(()) }; 2];
-    let _slot = SLOTS[source.bytes().fold(0u8, |a, b| a ^ b) as usize % 2]
+    let _slot = SLOTS
+        .get(source.bytes().fold(0u8, |a, b| a ^ b) as usize % SLOTS.len())
+        .ok_or("no download slot")?
         .lock()
         .await;
     let record = cloud::get_record(app, &source).await?;

@@ -240,18 +240,26 @@ pub fn start(app: &Arc<App>) {
     tokio::spawn(async move {
         tokio::time::sleep(FIRST).await;
         loop {
-            if app.cloud.enabled() {
+            if let Some(round) = app
+                .cloud
+                .enabled()
+                .then(|| app.relay.outages.transfer_poll())
+                .flatten()
+            {
                 let worker = Arc::clone(&app);
                 let projects = tokio::task::spawn_blocking(move || worker.store.visible())
                     .await
                     .unwrap_or_default();
                 for summary in projects {
                     if let Err(why) = push(&app, &summary.id).await {
+                        if round.quiet(&why) {
+                            break;
+                        }
                         diag::warn(
                             "research",
                             &format!("{}: sending its research to the cloud: {why}", summary.name),
                         );
-                        break;
+                        continue;
                     }
                     let (home, id) = (app.store.home().to_path_buf(), summary.id.clone());
                     let modified = summary.modified_ms;

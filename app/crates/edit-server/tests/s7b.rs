@@ -816,6 +816,23 @@ async fn the_script_tools_research_answer_the_import_and_reset_the_edit() {
     )
     .await;
     assert!(bad_link.contains("Give a link to one video"), "{bad_link}");
+    // A signed-out Drive account can recover. Never turn that wait into a black card.
+    let pending = refused(&client, &id, "skip_footage", json!({ "file": MISSING })).await;
+    assert!(pending.contains("still bringing"), "{pending}");
+    let mut job = app.project_scripts.get(&id).unwrap();
+    let row = job["files"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["file"] == MISSING)
+        .unwrap();
+    assert_eq!(row["state"], "waiting");
+    // Once the storage provider confirms the recording was deleted, the question is the person's.
+    row["state"] = json!("failed");
+    row["why"] = json!("person");
+    row["error"] = json!("File deleted");
+    row.as_object_mut().unwrap().remove("retry_at");
+    app.project_scripts.set(&id, job);
     let skipped = ok(&client, &id, "skip_footage", json!({ "file": MISSING })).await;
     assert!(skipped.contains("black cards"), "{skipped}");
     import_reaches(&client, &id, "done").await;
@@ -831,6 +848,8 @@ async fn the_script_tools_research_answer_the_import_and_reset_the_edit() {
         2,
         "{recovery}"
     );
+    assert!(recovery.get("subtitle_coverage").is_some(), "{recovery}");
+    assert_eq!(app.store.get(&id).unwrap().rev, live.rev);
     assert_eq!(recovery["unresolved_blocks"], json!([]), "{recovery}");
     let realigned = ok(&client, &id, "realign_script", json!({})).await;
     assert_eq!(

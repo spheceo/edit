@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 
 use super::asking::{self, Turn};
 use super::finder::clock;
-use super::jobs::{Job, Outcome, Work};
+use super::jobs::{Job, Outcome};
 use super::tidy::{self, num, Word};
 use super::{chat, links, reading, scripting, store, trello, versions, work};
 use crate::{diag, App};
@@ -484,7 +484,7 @@ pub async fn read_all(app: &App, script: &mut Value) -> Result<bool, String> {
 // ------------------------------------------------------------------------------------------------ its footage
 
 /// The reused cases among `given` (all not in yet, for none) this compilation can bring in now.
-fn wanted(script: &Value, given: &[String]) -> Result<Vec<Value>, String> {
+pub(super) fn wanted(script: &Value, given: &[String]) -> Result<Vec<Value>, String> {
     if !store::truthy(script.get("compilation"))
         || store::text(script, "sourceKind") != "compilation"
     {
@@ -541,24 +541,25 @@ fn footage_of(reuse: &Value) -> Result<String, String> {
 /// Brings a compilation's reused cases' videos into its footage as a job; its first status.
 pub fn start(app: &Arc<App>, id: &str, given: &[String]) -> Result<Value, String> {
     work::not_importing(app, id)?;
-    let (data, dir, script) = work::script_of(app, id)?;
+    let (_, _, script) = work::script_of(app, id)?;
     let chosen = wanted(&script, given)?;
-    let title = store::text(&script, "title").to_owned();
-    let (app_run, id_run) = (Arc::clone(app), id.to_owned());
-    let work = Work {
-        kind: "reuse",
-        what: "bringing in the reused cases".to_owned(),
-    };
-    app.script
-        .jobs
-        .start(&data, id, &title, work, move |job| async move {
-            chat::asked(&dir, REQUEST, false, &[]);
-            let (report, cost) = bring_in(&app_run, &job, &id_run, &dir, &chosen)
-                .await
-                .map_err(|error| scripting::failed(&job, &dir, error, None))?;
-            job.say(&dir, &report, Some(cost), false);
-            Ok((report, cost))
-        })
+    super::recovery::start(app, id, super::recovery::Task::Reuse { chosen })
+}
+
+pub(super) async fn run(
+    app: &Arc<App>,
+    job: &Job,
+    id: &str,
+    dir: &Path,
+    chosen: &[Value],
+    resumed: bool,
+) -> Outcome {
+    chat::asked(dir, REQUEST, resumed, &[]);
+    let (report, cost) = bring_in(app, job, id, dir, chosen)
+        .await
+        .map_err(|error| scripting::failed(job, dir, error, None))?;
+    job.say(dir, &report, Some(cost), false);
+    Ok((report, cost))
 }
 
 async fn bring_in(app: &Arc<App>, job: &Job, id: &str, dir: &Path, chosen: &[Value]) -> Outcome {
@@ -574,6 +575,12 @@ async fn bring_in(app: &Arc<App>, job: &Job, id: &str, dir: &Path, chosen: &[Val
     let mut cases = Vec::new();
     let mut failed = Vec::new();
     for reuse in chosen {
+        if store::parts(&before)
+            .iter()
+            .any(|part| store::text(part, "reuse") == store::text(reuse, "url"))
+        {
+            continue;
+        }
         match footage_of(reuse) {
             Ok(footage) => cases.push(links::Reused {
                 url: store::text(reuse, "url").to_owned(),
@@ -709,7 +716,21 @@ async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, S
     if found.is_empty() {
         return Ok(done);
     }
-    app.script
+    let gate = app.script.save_lock(dir);
+    let _held = gate.lock();
+    job.check()?;
+    let current = store::read(dir).map_err(|e| e.message)?;
+    if current.get("revision") != script.get("revision")
+        || current.get("channel") != script.get("channel")
+        || store::words(&current) != store::words(&script)
+        || store::parts(&current) != store::parts(&script)
+    {
+        return Err(
+            "The reused footage changed before its moments could be saved. Ask again.".into(),
+        );
+    }
+    let saved = app
+        .script
         .update(
             dir,
             |now| {
@@ -729,6 +750,7 @@ async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, S
             true,
         )
         .map_err(|error| error.message)?;
+    super::recovery::checkpoint(job, &saved, None);
     Ok(done)
 }
 

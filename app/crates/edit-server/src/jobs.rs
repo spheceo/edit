@@ -38,6 +38,7 @@ use crate::files::{now_ms, read_state, write_atomic};
 
 /// Cut short this many times in a row without ending or getting further: it waits and is tried again by itself.
 const IN_A_ROW: u64 = 2;
+pub(crate) const WAKE_GAP_MS: u64 = 10_000;
 /// A job put off and started again by itself counts as the one under way for this long after its last note.
 const PUT_OFF_RUN_MS: u64 = 3 * 3_600_000;
 /// Done jobs and failed ones nothing retries are kept this long, then dropped.
@@ -354,6 +355,7 @@ pub struct Inner {
     /// Held for every read-change-write of the table (and the cache it keeps).
     table: Mutex<Cache>,
     frozen: AtomicBool,
+    awake_at: AtomicU64,
     /// Rows code in this run is holding.
     owners: Mutex<HashSet<String>>,
     /// When each row's beat was last written.
@@ -397,6 +399,7 @@ impl Jobs {
                 file: home.join("jobs.json"),
                 table: Mutex::new(Cache::default()),
                 frozen: AtomicBool::new(false),
+                awake_at: AtomicU64::new(0),
                 owners: Mutex::new(HashSet::new()),
                 beats: Mutex::new(HashMap::new()),
                 crossed_off: Mutex::new(HashMap::new()),
@@ -740,7 +743,7 @@ impl Inner {
         *self.encoder_busy.write() = Some(Arc::new(busy));
     }
 
-    fn encoder_is_busy(&self) -> bool {
+    pub(crate) fn encoder_is_busy(&self) -> bool {
         let busy = self.encoder_busy.read().clone();
         busy.is_some_and(|busy| busy())
     }
@@ -1044,18 +1047,26 @@ impl Inner {
         self.wait(key, &Failure::new(why), None)
     }
 
-    /// One job hands over to the next in one write, so no crash falls between them: `from` crossed off (or kept as
-    /// done when `keep` says so), the next begun.
-    pub fn hand_off(
+    /// Persist every successor in the same write as the completed job. A crash
+    /// before any worker starts must leave all language uploads resumable.
+    pub fn hand_off<'a>(
         &self,
         from: &str,
-        next: (&str, &str, Map<String, Value>, &str, Option<&str>),
+        kind: &str,
+        project: &str,
+        parts: impl IntoIterator<Item = (&'a str, Map<String, Value>)>,
+        step: Option<&str>,
         keep: Option<Settled>,
-    ) -> String {
-        let (kind, project, args, part, step) = next;
-        let key = key_of(kind, project, part);
+    ) {
         self.disown(from);
-        self.own(&key);
+        let parts = parts
+            .into_iter()
+            .map(|(part, args)| {
+                let key = key_of(kind, project, part);
+                self.own(&key);
+                (key, part, args)
+            })
+            .collect::<Vec<_>>();
         self.change(|jobs| {
             if let Some(at) = jobs.iter().position(|job| job.key == from) {
                 match keep {
@@ -1069,22 +1080,23 @@ impl Inner {
                     }
                 }
             }
-            let listed = jobs.iter().position(|job| job.key == key);
-            let job = fresh(
-                kind,
-                project,
-                args,
-                part,
-                listed.and_then(|at| jobs.get(at)),
-                step,
-            );
-            match listed.and_then(|at| jobs.get_mut(at)) {
-                Some(slot) => *slot = job,
-                None => jobs.push(job),
+            for (key, part, args) in parts {
+                let listed = jobs.iter().position(|job| job.key == key);
+                let job = fresh(
+                    kind,
+                    project,
+                    args,
+                    part,
+                    listed.and_then(|at| jobs.get(at)),
+                    step,
+                );
+                match listed.and_then(|at| jobs.get_mut(at)) {
+                    Some(slot) => *slot = job,
+                    None => jobs.push(job),
+                }
             }
             (true, ())
         });
-        key
     }
 
     /// A job that got further this run than the last: its restarts so far don't count against it.
@@ -1916,8 +1928,22 @@ impl Inner {
         runner.resumers = None;
     }
 
+    /// Only a live platform sets this heartbeat. A long gap means the
+    /// machine slept and sign-in recovery has not completed yet.
+    pub(crate) fn note_awake(&self, now: u64) {
+        self.awake_at.store(now, Ordering::Release);
+    }
+
+    fn waiting_for_wake(&self) -> bool {
+        let beat = self.awake_at.load(Ordering::Acquire);
+        beat > 0 && now_ms().saturating_sub(beat) > WAKE_GAP_MS
+    }
+
     /// Starts the waiting jobs that are due now (the 30-second look does this; tests call it).
     pub async fn wake(&self, kinds: Option<Vec<String>>) {
+        if self.waiting_for_wake() {
+            return;
+        }
         let Some(resumers) = self.runner.lock().resumers.clone() else {
             return;
         };
@@ -1960,7 +1986,7 @@ impl Inner {
                 let now = tokio::time::Instant::now();
                 let gap = now.duration_since(last);
                 last = now;
-                if gap > Duration::from_millis(every * 2 + 10_000) {
+                if me.waiting_for_wake() || gap > Duration::from_millis(every * 2 + 10_000) {
                     continue;
                 }
                 let looked = Arc::clone(&me);
@@ -2253,6 +2279,17 @@ pub fn chunk_progress(job: &Job, now: u64) -> Option<ChunkProgress> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missed_platform_heartbeat_holds_due_work_until_sign_in_recovery() {
+        let home = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new(home.path());
+        assert!(!jobs.waiting_for_wake());
+        jobs.note_awake(now_ms().saturating_sub(WAKE_GAP_MS + 1));
+        assert!(jobs.waiting_for_wake());
+        jobs.note_awake(now_ms());
+        assert!(!jobs.waiting_for_wake());
+    }
 
     #[test]
     fn a_job_is_written_as_it_goes_and_crossed_off_when_done() {

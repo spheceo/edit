@@ -1684,3 +1684,50 @@ async fn the_teaching_queue_starts_with_the_server_and_stops_with_it() {
     .unwrap();
     assert_eq!(kept[0]["state"], "waiting");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_fonts_travel_as_complete_families_and_local_changes_win() {
+    use effects::fonts::{project::sync_project, project_dir, project_fonts};
+    let sender = Home::new();
+    let receiver = Home::new();
+    let (base, world) = mock().await;
+    let mine = open(&sender, &base);
+    let theirs = open(&receiver, &base);
+    let id = mine.new_project("Fonts").await;
+    mine.app.cloud_projects.adopt(&id);
+    theirs.app.cloud_projects.adopt(&id);
+    let here = project_dir(&mine.app.store, &id).join("chalk");
+    std::fs::create_dir_all(&here).unwrap();
+    let manifest =
+        json!({"family":"Chalk","faces":[{"file":"Chalk.ttf","style":"normal","weight":400}]});
+    std::fs::write(here.join("font.json"), manifest.to_string()).unwrap();
+    std::fs::write(here.join("Chalk.ttf"), b"chalk bytes").unwrap();
+    std::fs::write(here.join("unrelated.txt"), b"private").unwrap();
+    sync_project(&mine.app, &id).await.unwrap();
+    let key = format!("edit/exports/{id}/fonts/");
+    {
+        let mut data = world.lock().unwrap();
+        assert!(data.objects.contains_key(&format!("{key}chalk/font.json")));
+        assert!(!data
+            .objects
+            .contains_key(&format!("{key}chalk/unrelated.txt")));
+        data.objects.insert(
+            format!("{key}unfinished/font.json"),
+            manifest.to_string().into_bytes(),
+        );
+    }
+    assert!(sync_project(&theirs.app, &id).await.is_err());
+    let root = project_dir(&theirs.app.store, &id);
+    assert!(!root.join("unfinished").exists());
+    let face = root.join("chalk/Chalk.ttf");
+    assert_eq!(std::fs::read(&face).unwrap(), b"chalk bytes");
+    assert_eq!(project_fonts(&theirs.app.store, &id).len(), 1);
+    std::fs::write(&face, b"mine").unwrap();
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .remove(&format!("{key}unfinished/font.json"));
+    sync_project(&theirs.app, &id).await.unwrap();
+    assert_eq!(std::fs::read(&face).unwrap(), b"mine");
+}

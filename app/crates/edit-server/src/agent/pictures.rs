@@ -34,6 +34,66 @@ pub fn is_kept_name(name: &str) -> bool {
     KEPT.as_ref().is_some_and(|kept| kept.is_match(name))
 }
 
+/// Tool screenshots are expendable. Only consider regular files named by
+/// with_picture_files, never links or the permanent chat-pictures folders.
+fn prune_tool_pictures(root: &Path, now: std::time::SystemTime, limit: u64) {
+    if !std::fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for dir in dirs.flatten() {
+        if !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(list) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
+        for file in list.flatten() {
+            if !file.file_name().to_str().is_some_and(is_kept_name) {
+                continue;
+            }
+            let Ok(meta) = file.metadata() else { continue };
+            if meta.is_file() {
+                if let Ok(at) = meta.modified() {
+                    files.push((at, meta.len(), file.path()));
+                }
+            }
+        }
+    }
+    files.sort_unstable_by_key(|(at, _, _)| std::cmp::Reverse(*at));
+    let mut total = 0_u64;
+    for (at, size, path) in files {
+        total = total.saturating_add(size);
+        if total > limit
+            || now.duration_since(at).unwrap_or_default() > Duration::from_secs(2 * 86_400)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub(super) fn start_pruning(app: &Arc<App>) {
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        loop {
+            let Some(root) = weak
+                .upgrade()
+                .map(|app| app.store.cache_dir().join(crate::mcp::TOOL_PICTURES))
+            else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                prune_tool_pictures(&root, std::time::SystemTime::now(), 2 * 1024 * 1024 * 1024);
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        }
+    });
+}
+
 /// The text split at its code: prose at even places, code at odd.
 fn split_code(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -230,6 +290,53 @@ pub fn picture_key(project: &str, name: &str) -> String {
     format!("edit/chat-pictures/{project}/{name}")
 }
 
+/// Pictures referenced by a saved chat, including a sub-agent's chat. Only
+/// local content names from the owning project may be used as file names.
+fn pictures_in(project: &str, text: &str) -> std::collections::BTreeSet<String> {
+    static ADDRESS: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"/api/projects/([a-zA-Z0-9_-]+)/chat-pictures/([0-9a-f]{16}\.(?:png|jpg|webp|gif))\b",
+        )
+        .ok()
+    });
+    ADDRESS
+        .iter()
+        .flat_map(|re| re.captures_iter(text))
+        .filter(|parts| &parts[1] == project)
+        .map(|parts| parts[2].to_owned())
+        .collect()
+}
+
+/// A chat saved before pictures were shared, or when the cloud was offline,
+/// gets another chance to take its local pictures along with it.
+pub(crate) async fn share_with_chat(app: &Arc<App>, key: &str, path: &Path) {
+    let owner = super::project_of(key);
+    let folder = app.store.uploads_dir(owner).join(CHAT_PICTURES);
+    let Ok(text) = tokio::fs::read_to_string(path).await else {
+        return;
+    };
+    let names = pictures_in(owner, &text);
+    for name in names {
+        if app
+            .agent
+            .state
+            .lock()
+            .shared_pictures
+            .contains(&picture_key(owner, &name))
+        {
+            continue;
+        }
+        let file = folder.join(name);
+        // Do not follow links out of this project's picture folder.
+        if tokio::fs::symlink_metadata(&file)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            share_picture(app, owner, &file).await;
+        }
+    }
+}
+
 /// Puts a kept picture of `project` in the cloud, unless it's there. Never fails: a failure is said.
 pub async fn share_picture(app: &Arc<App>, project: &str, file: &Path) {
     let Some(name) = file.file_name().and_then(|one| one.to_str()) else {
@@ -239,6 +346,9 @@ pub async fn share_picture(app: &Arc<App>, project: &str, file: &Path) {
         return;
     }
     let key = picture_key(project, name);
+    if app.agent.state.lock().shared_pictures.contains(&key) {
+        return;
+    }
     let there = app.cloud.has(&key).await;
     let sent = match there {
         Ok(true) => Ok(()),
@@ -254,6 +364,8 @@ pub async fn share_picture(app: &Arc<App>, project: &str, file: &Path) {
             "agent",
             &format!("a chat picture to the cloud ({key}): {error}"),
         );
+    } else {
+        app.agent.state.lock().shared_pictures.insert(key);
     }
 }
 
@@ -290,6 +402,7 @@ pub async fn fetch_picture(
         );
         return None;
     }
+    app.agent.state.lock().shared_pictures.insert(key);
     Some(dest)
 }
 
@@ -461,6 +574,33 @@ fn to_jpeg(source: &Path, dir: &Path, media: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tool_picture_limit_is_shared_by_all_projects_and_oldest_go_first() {
+        let home = tempfile::tempdir().unwrap();
+        let old = keep_picture(&home.path().join("p1"), b"old", "png").unwrap();
+        let new = keep_picture(&home.path().join("p2"), b"new", "png").unwrap();
+        let now = std::time::SystemTime::now();
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(60))
+            .unwrap();
+        prune_tool_pictures(home.path(), now, 3);
+        assert!(!old.exists());
+        assert!(new.exists());
+        prune_tool_pictures(home.path(), now + Duration::from_secs(3 * 86_400), 3);
+        assert!(!new.exists());
+    }
+
+    #[test]
+    fn pushed_chat_only_recovers_the_owners_kept_pictures_once() {
+        let name = "0123456789abcdef.png";
+        let text = format!("![one](/api/projects/p/chat-pictures/{name}) /api/projects/p/chat-pictures/{name} /api/projects/q/chat-pictures/1111111111111111.jpg /api/projects/p/chat-pictures/../../elsewhere /api/projects/p/chat-pictures/1111111111111111.jpgx");
+        assert_eq!(
+            pictures_in(super::super::project_of("p~review"), &text),
+            std::collections::BTreeSet::from([name.to_owned()])
+        );
+    }
 
     #[test]
     fn pictures_in_prose_are_placed_and_code_is_left_alone() {

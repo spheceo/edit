@@ -83,6 +83,11 @@ pub fn push_soon(app: &Arc<App>, project: &str) {
         if state().lock().sent.get(&project) == Some(&now) {
             return;
         }
+        // Recover local pictures in parallel so a slow picture never delays the chat.
+        let (pictures_app, key, file) = (Arc::clone(&app), project.clone(), path.clone());
+        tokio::spawn(async move {
+            crate::agent::pictures::share_with_chat(&pictures_app, &key, &file).await;
+        });
         // Offline or signed out: the next save tries again.
         if app
             .cloud
@@ -97,6 +102,20 @@ pub fn push_soon(app: &Arc<App>, project: &str) {
 
 /// Takes the cloud's chat for a project when it's newer than this Mac's; never over a loaded chat (`loaded`).
 pub async fn pull(app: &Arc<App>, project: &str, loaded: bool) -> Result<(), String> {
+    let (draft, chat) = tokio::join!(
+        crate::teaching::pull_draft(app, project),
+        pull_chat(app, project, loaded)
+    );
+    if let Err(error) = draft {
+        crate::diag::warn(
+            "teaching",
+            &format!("{project}: reading the teaching draft from the cloud: {error}"),
+        );
+    }
+    chat
+}
+
+async fn pull_chat(app: &Arc<App>, project: &str, loaded: bool) -> Result<(), String> {
     if loaded || !app.cloud.enabled() || !crate::store::valid_id(project) {
         return Ok(());
     }
@@ -108,10 +127,15 @@ pub async fn pull(app: &Arc<App>, project: &str, loaded: bool) -> Result<(), Str
         Err(_) => Ok(()),
         Ok(()) => {
             let (temp, dest) = (temp.clone(), dest.clone());
+            let (app, project) = (Arc::clone(app), project.to_owned());
             tokio::task::spawn_blocking(move || {
                 let cloud = std::fs::read_to_string(&temp).unwrap_or_default();
                 let local = std::fs::read_to_string(&dest).unwrap_or_default();
-                if saved_at_of(&cloud) > saved_at_of(&local) {
+                // A chat may have loaded while the cloud download was in flight.
+                if saved_at_of(&cloud) > saved_at_of(&local)
+                    && crate::agent::chat::read_chat(&cloud).is_ok()
+                    && !app.agent.chat_loaded(&project)
+                {
                     std::fs::rename(&temp, &dest).map_err(|error| error.to_string())?;
                     if let Some(now) = stamp(&dest) {
                         if let Some(name) = dest

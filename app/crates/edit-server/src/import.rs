@@ -2,8 +2,8 @@
 //! laid at the end of the timeline, then its previews and loudness analysis started (media.rs). A file Edit doesn't
 //! play is converted beside the project's media, or kept as one of its files (uploads.rs).
 //!
-//! Local mode only for now: footage going to the cloud as it comes in (masters, R2, local-first projects) is S5's;
-//! the first words of footage in a project with no script, and the watcher after them, are S6a's.
+//! A cloud project's first video chooses local-first storage. Build its files before writing the project,
+//! then enqueue their uploads. Existing projects with legacy cloud video stay on their original path.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use edit_core::{MediaKind, Project, TrackKind};
 use edit_engine::media::Probe;
 use serde_json::json;
 
+use crate::cloud_media::local_first;
 use crate::files::{is_file, now_ms};
 use crate::media::{is_image_path, is_media_path};
 use crate::uploads::{self, Plan, Uploaded};
@@ -31,7 +32,22 @@ pub struct Made {
 pub struct Imported {
     pub rev: u64,
     pub added: Vec<String>,
+    /// IDs by unmodified input path, including cloud media now served through a loopback stream.
+    pub by_input: HashMap<PathBuf, String>,
     pub errors: Vec<String>,
+}
+
+struct Importing<'a>(&'a std::sync::atomic::AtomicUsize);
+impl<'a> Importing<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(count)
+    }
+}
+impl Drop for Importing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 fn file_name(path: &Path) -> String {
@@ -63,13 +79,19 @@ pub fn import_from(
     place: bool,
     origin: &str,
 ) -> Result<Imported, String> {
+    let _active = Importing::new(&app.cloud_media.importing);
     let mut errors = Vec::new();
     let mut probed: Vec<(PathBuf, Probe)> = Vec::new();
+    let mut inputs = Vec::new();
     // Named as each came (a converted file's media folder says what it became).
     let mut names: HashMap<PathBuf, String> = HashMap::new();
     // Where each came from, by the file it became.
     let mut fetched: HashMap<String, String> = HashMap::new();
     for (given, from) in paths {
+        if let Err(reason) = crate::drives::require_blocking(Path::new(given)) {
+            errors.push(reason);
+            continue;
+        }
         let Ok(mut path) = std::fs::canonicalize(given) else {
             errors.push(format!("{given} is not a supported local media file"));
             continue;
@@ -111,12 +133,13 @@ pub fn import_from(
                 if let Some(from) = from {
                     fetched.insert(path.to_string_lossy().into_owned(), from.clone());
                 }
+                inputs.push(Some(PathBuf::from(given)));
                 probed.push((path, probe));
             }
             Err(error) => errors.push(error),
         }
     }
-    let items: Vec<Made> = probed
+    let mut items: Vec<Made> = probed
         .into_iter()
         .map(|(path, probe)| Made {
             name: names.remove(&path).unwrap_or_else(|| file_name(&path)),
@@ -124,8 +147,73 @@ pub fn import_from(
             probe,
         })
         .collect();
-    let (rev, added) = add_media(app, id, &items, place, origin, &fetched)?;
-    Ok(Imported { rev, added, errors })
+    let mut prepared = HashMap::new();
+    if crate::cloud_media::cloud_project(app, id) {
+        let bytes = items
+            .iter()
+            .map(|item| &item.probe)
+            .filter(|p| p.kind == MediaKind::Video)
+            .map(|p| {
+                let rate = edit_engine::media::cloud_proxy_bitrate(p.width, p.height)
+                    + if p.has_audio { 160_000 } else { 0 };
+                p.duration.max(0.) * rate as f64 / 8.
+            })
+            .sum::<f64>()
+            .ceil() as u64;
+        crate::cache_cleanup::admit(
+            app,
+            &app.store.cache_dir(),
+            bytes,
+            "This import",
+            "import it again",
+        )?;
+        let local = app
+            .store
+            .get(id)
+            .is_some_and(|live| local_first::eligible(&live.project));
+        let mut waited = false;
+        let mut paths = inputs.iter_mut();
+        items.retain_mut(|item| {
+            let input = paths.next();
+            let source = item.path.clone();
+            let incoming = if local && item.probe.kind == MediaKind::Video {
+                local_first::prepare(app, item, origin)
+            } else {
+                local_first::shared(app, item, origin, &mut waited)
+            };
+            match incoming {
+                Ok(one) => {
+                    if let Some(from) = fetched.get(&source).cloned() {
+                        fetched.insert(item.path.clone(), from);
+                    }
+                    prepared.insert(item.path.clone(), one);
+                    true
+                }
+                Err(error) => {
+                    if let Some(input) = input {
+                        *input = None;
+                    }
+                    errors.push(format!("{} couldn't be imported: {error}", item.name));
+                    false
+                }
+            }
+        });
+    }
+    let (rev, added) = add_prepared(app, id, &items, place, origin, &fetched, &prepared)?;
+    for one in prepared.into_values() {
+        one.queue(app);
+    }
+    let by_input = inputs
+        .into_iter()
+        .flatten()
+        .zip(added.iter().cloned())
+        .collect();
+    Ok(Imported {
+        rev,
+        added,
+        by_input,
+        errors,
+    })
 }
 
 /// Media of `item` under `id` (import.ts `mediaFrom`).
@@ -155,7 +243,35 @@ pub fn add_media(
     origin: &str,
     fetched: &HashMap<String, String>,
 ) -> Result<(u64, Vec<String>), String> {
+    add_prepared(app, id, items, place, origin, fetched, &HashMap::new())
+}
+
+fn add_prepared(
+    app: &App,
+    id: &str,
+    items: &[Made],
+    place: bool,
+    origin: &str,
+    fetched: &HashMap<String, String>,
+    prepared: &HashMap<String, local_first::Prepared>,
+) -> Result<(u64, Vec<String>), String> {
     let (live, added) = app.store.update(id, origin, |project| {
+        if prepared.values().any(|p| p.local_video) {
+            if !local_first::eligible(project) {
+                return Err("the project's media changed while importing, try again".to_owned());
+            }
+            project.local_media = true;
+        }
+        if project.local_media
+            && items.iter().any(|m| {
+                m.probe.kind == MediaKind::Video
+                    && prepared
+                        .get(&m.path)
+                        .is_some_and(|record| !record.local_video)
+            })
+        {
+            return Err("the project switched to local media, try importing again".into());
+        }
         let mut added = Vec::new();
         // A subtitled video in the making (footage into an empty project with no script): the project takes the
         // footage's own rate where it can, so its export shows every frame once.
@@ -176,11 +292,13 @@ pub fn add_media(
         }
         for item in items {
             let from = fetched.get(&item.path);
-            let media_id = match project
-                .media
-                .iter_mut()
-                .find(|other| other.path == item.path)
-            {
+            let cloud = prepared.get(&item.path).map(|one| &one.cloud);
+            let media_id = match project.media.iter_mut().find(|other| {
+                other.path == item.path
+                    || cloud
+                        .zip(other.cloud.as_ref())
+                        .is_some_and(|(a, b)| a.source == b.source)
+            }) {
                 Some(existing) => {
                     if existing.origin.is_none() {
                         existing.origin = from.cloned();
@@ -191,6 +309,7 @@ pub fn add_media(
                     let media_id = project.fresh_id("m");
                     let mut media = media_from(&media_id, item)?;
                     media.origin = from.cloned();
+                    media.cloud = cloud.cloned();
                     project.media.push(media);
                     media_id
                 }
@@ -206,7 +325,11 @@ pub fn add_media(
         if item.probe.has_audio {
             app.media.warm_loudness(&item.path);
         }
-        app.media.ensure(&item.path, &item.probe, false);
+        app.media
+            .ensure(&item.path, &item.probe, prepared.contains_key(&item.path));
+    }
+    if let Some(owner) = app.cloud_media.owner.upgrade() {
+        crate::hearing::after_import(&owner, id, &added, origin);
     }
     Ok((live.rev, added))
 }

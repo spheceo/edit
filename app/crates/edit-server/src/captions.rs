@@ -802,9 +802,11 @@ pub async fn subtitles(
     if !crate::subtitles::latest_run(project_id, run) {
         return Ok(crate::subtitles::superseded());
     }
+    let original = &project;
     let (live, (done, kept, locked)) =
         app.store
             .update(project_id, crate::mcp::ORIGIN, |project| {
+                crate::subtitles::check_inputs(project_id,run,original,project)?;
                 let mut done = Done::default();
                 let before = subtitle_fixes::snapshots(project, 0, i64::MAX);
                 let fixes = HandFixes::of(&app.store.changes, project_id, project);

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::jobs::{Job, Work};
+use super::jobs::Job;
 use super::{cloud, media, store, versions};
 use crate::App;
 
@@ -178,20 +178,10 @@ fn fill_missing(script: &Value, recovered: Vec<Value>) -> Vec<Value> {
 
 /// Completes the script's transcription as a job; its first status.
 pub fn complete(app: &Arc<App>, id: &str) -> Result<Value, String> {
-    not_importing(app, id)?;
-    let (data, dir, script) = script_of(app, id)?;
-    let title = store::text(&script, "title").to_owned();
-    let (app_run, id_run) = (Arc::clone(app), id.to_owned());
-    app.script.jobs.start(
-        &data,
-        id,
-        &title,
-        Work::transcribe(),
-        move |job| async move { complete_now(&app_run, job, &id_run, &dir).await },
-    )
+    super::recovery::start(app, id, super::recovery::Task::Transcribe)
 }
 
-async fn complete_now(
+pub(super) async fn complete_now(
     app: &Arc<App>,
     job: Job,
     id: &str,
@@ -370,8 +360,13 @@ async fn complete_now(
     }
     let words = store::words(&checked);
     job.check()?;
+    let gate = app.script.save_lock(dir);
+    let _held = gate.lock();
     let fresh = store::read(dir).map_err(|error| error.message)?;
-    if fresh.get("revision").cloned().unwrap_or(Value::Null) != revision {
+    if fresh.get("revision").cloned().unwrap_or(Value::Null) != revision
+        || store::words(&fresh) != store::words(&script)
+        || fresh.get("channel") != script.get("channel")
+    {
         return Err("The project changed during transcription. The transcripts are saved; complete transcription again to apply them.".to_owned());
     }
     let count = words.len();
@@ -407,33 +402,62 @@ async fn complete_now(
 
 /// Names the script's voices again as a job; its first status.
 pub fn retry_speakers(app: &Arc<App>, id: &str) -> Result<Value, String> {
-    not_importing(app, id)?;
-    let (data, dir, script) = script_of(app, id)?;
-    let title = store::text(&script, "title").to_owned();
-    let (app_run, id_run) = (Arc::clone(app), id.to_owned());
-    let work = Work {
-        kind: "speakers",
-        what: "checking speakers".to_owned(),
-    };
-    app.script
-        .jobs
-        .start(&data, id, &title, work, move |job| async move {
-            let _ = &id_run;
-            speakers_now(&app_run, job, &dir).await
-        })
+    super::recovery::start(app, id, super::recovery::Task::Speakers)
 }
 
-async fn speakers_now(app: &Arc<App>, job: Job, dir: &Path) -> Result<(String, f64), String> {
+pub(super) fn speaker_check(dir: &Path) -> Option<Value> {
+    std::fs::read(dir.join("watch/status.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object)
+}
+
+fn applied(dir: &Path) {
+    if let Some(mut status) = speaker_check(dir) {
+        store::object(&mut status).insert("needsApply".into(), Value::Bool(false));
+        let _ = crate::files::write_atomic(
+            &dir.join("watch/status.json"),
+            status.to_string().as_bytes(),
+        );
+    }
+}
+
+pub(super) async fn speakers_now(
+    app: &Arc<App>,
+    job: Job,
+    dir: &Path,
+) -> Result<(String, f64), String> {
     let script = store::read(dir).map_err(|error| error.message)?;
     let revision = script.get("revision").cloned().unwrap_or(Value::Null);
     job.stage("Reading who says each line");
     let mut checked = script.clone();
     let result = if store::truthy(script.get("rough"))
+        || speaker_check(dir).is_some()
+        || dir.join("turns").is_dir()
+        || script
+            .get("notes")
+            .and_then(Value::as_array)
+            .is_some_and(|notes| {
+                notes
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|note| note.starts_with("Who says each line"))
+            })
         || store::words(&script)
             .iter()
             .all(|w| store::text(w, "speaker").is_empty())
     {
-        super::turns::retry(app, dir, &mut checked, &|_, _| {}).await?
+        let result = super::scripting::or_stopped(
+            &job,
+            super::turns::retry(app, dir, &mut checked, &|done, total| {
+                job.stage(&format!("Reading who says each line: {done} of {total}"))
+            }),
+        )
+        .await??;
+        job.stage("Putting each word with its speaker");
+        super::scripting::or_stopped(&job, super::turns::fix_spills(app, dir, &mut checked, None))
+            .await?;
+        result
     } else {
         let words: Vec<crate::transcribe::Word> = store::words(&script)
             .iter()
@@ -463,8 +487,13 @@ async fn speakers_now(app: &Arc<App>, job: Job, dir: &Path) -> Result<(String, f
         format!("Named {count} voices. Reassigned {moved} words.")
     };
     job.check()?;
+    let gate = app.script.save_lock(dir);
+    let _held = gate.lock();
     let fresh = store::read(dir).map_err(|e| e.message)?;
-    if fresh.get("revision").cloned().unwrap_or(Value::Null) != revision {
+    if fresh.get("revision").cloned().unwrap_or(Value::Null) != revision
+        || store::words(&fresh) != store::words(&script)
+        || fresh.get("channel") != script.get("channel")
+    {
         return Err("The script changed while checking speakers. Retry to apply them.".into());
     }
     let saved = app
@@ -481,6 +510,7 @@ async fn speakers_now(app: &Arc<App>, job: Job, dir: &Path) -> Result<(String, f
             false,
         )
         .map_err(|e| e.message)?;
+    applied(dir);
     versions::keep(dir, versions::Author::Claude, &fresh, &saved);
     Ok((result, 0.0))
 }
@@ -592,4 +622,23 @@ mod recovery_tests {
         assert_eq!(filled[2], old["words"][1]);
         assert_eq!(filled[3], old["words"][2]);
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn only_a_saved_retry_acknowledges_legacy_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    assert_eq!(speaker_check(dir), None);
+    std::fs::create_dir(dir.join("watch")).unwrap();
+    std::fs::write(
+        dir.join("watch/status.json"),
+        json!({"needsApply":true,"cached":3}).to_string(),
+    )
+    .unwrap();
+    applied(dir);
+    assert_eq!(
+        speaker_check(dir),
+        Some(json!({"needsApply":false,"cached":3}))
+    );
 }

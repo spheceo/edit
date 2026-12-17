@@ -9,8 +9,8 @@
 //! start and hourly: a render replaced by one in the cloud, of an effect no longer on the timeline, or of a deleted
 //! project; and what a render that stopped left (its frames, a join cut short), an hour on.
 //!
-//! Left for S6c: the renders themselves (effects.ts calls `in_use`, `replaced`, `fetch_render`, `link_into` and
-//! `bring_back`), what a project sends in place of a clear still (`forCloud`), and whether a render is under way.
+//! Repairs keep their source version in the media's effect_key but use a new
+//! cloud object. A rejected project save cannot damage a previously shared render.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -48,6 +48,22 @@ pub fn key_of(project: &str, file: &str) -> String {
     format!("edit/exports/{project}/effect-{file}")
 }
 
+/// Repair objects must match the relay sweeper's `effect-<name>-<12 hex>.mp4`
+/// convention. The caller checks for an existing object before publishing.
+pub(crate) fn repair_key(project: &str, file: &str) -> Result<String, String> {
+    let name = render_effect(file)
+        .filter(|name| !name.contains(['/', '\\']))
+        .ok_or_else(|| "invalid render filename".to_owned())?;
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|error| format!("naming the repair: {error}"))?;
+    let revision = u64::from_be_bytes(bytes) >> 16;
+    let repaired = format!("{name}-{revision:012x}.mp4");
+    if repaired == file {
+        return Err("the replacement needs a different object key".to_owned());
+    }
+    Ok(key_of(project, &repaired))
+}
+
 /// Whether `key` is one of `project`'s effect renders.
 pub fn is_render(project: &str, key: &str) -> bool {
     let prefix = format!("edit/exports/{project}/");
@@ -77,6 +93,8 @@ fn render_effect(file: &str) -> Option<String> {
 fn render_work(file: &str) -> bool {
     let stem = file
         .strip_suffix(".frames")
+        .or_else(|| file.strip_suffix(".chunks"))
+        .or_else(|| file.strip_prefix('.')?.strip_suffix(".replacing"))
         .or_else(|| file.strip_suffix(".partial.mp4"));
     stem.and_then(|stem| render_effect(&format!("{stem}.mp4")))
         .is_some()
@@ -213,7 +231,10 @@ async fn retire(app: &Arc<App>, project: &str, keys: &[String]) {
     }
     let cache = app.store.cache_dir();
     for key in &ours {
-        let _ = std::fs::remove_file(cache_path(&cache, key));
+        let path = cache_path(&cache, key);
+        if !crate::file_pins::pinned(&path) {
+            let _ = std::fs::remove_file(path);
+        }
     }
     let home = app.store.home();
     let mut known = read(home);
@@ -380,6 +401,9 @@ pub fn sweep_renders(home: &Path, now: u64, dry_run: bool) -> (u64, u64) {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
+            if crate::file_pins::pinned(&path) {
+                continue;
+            }
             if render_work(&name) {
                 if age(&meta) < WORK_LEFT_MS {
                     continue;
@@ -458,6 +482,46 @@ pub fn start(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleanup_skips_held_work_and_never_removes_a_playing_file() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("media/p1/effect-renders");
+        let projects = home.path().join("projects");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        let playing = dir.join("title-0123456789ab.mp4");
+        let chunks = dir.join("title-0123456789ab.chunks");
+        std::fs::write(&playing, b"video").unwrap();
+        std::fs::write(
+            projects.join("p1.json"),
+            serde_json::json!({"media":[{"effect":"title","path":playing,"cloud":{}}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir(&chunks).unwrap();
+        let part = chunks.join("chunk.mp4");
+        std::fs::write(&part, b"data").unwrap();
+        let later = now_ms() + WORK_LEFT_MS * 2;
+        let held = crate::file_pins::pin([part]);
+        assert_eq!(sweep_renders(home.path(), later, false), (0, 0));
+        drop(held);
+        assert_eq!(sweep_renders(home.path(), later, true), (1, 4));
+        assert!(chunks.is_dir());
+        assert_eq!(sweep_renders(home.path(), later, false), (1, 4));
+        assert!(!chunks.exists());
+        assert!(playing.is_file());
+    }
+
+    #[test]
+    fn a_repair_is_a_separate_playable_render_of_the_same_effect() {
+        let file = "title-card-0123456789ab.mp4";
+        let key = repair_key("p1", file).unwrap();
+        assert_ne!(key, key_of("p1", file));
+        assert!(is_render("p1", &key));
+        assert!(crate::cloud_media::previewable(&key));
+        assert_eq!(effect_of(&key).as_deref(), Some("title-card"));
+        assert!(repair_key("p1", "../title-card-0123456789ab.mp4").is_err());
+    }
 
     #[test]
     fn render_keys_are_read_as_the_bun_server_reads_them() {

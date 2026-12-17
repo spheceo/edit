@@ -255,7 +255,12 @@ async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
             None,
             true,
         );
-        let side = plan.cell_width.max(plan.cell_height);
+        let side = crate::effects::live::cell_side(
+            settings.width,
+            settings.height,
+            frames.len(),
+            sheet::budget_for(frames.len(), true),
+        );
         let (images, said) = draw(&call.app, found, frames.to_vec(), side).await?;
         if images.is_empty() {
             return Err("nothing was rendered".into());
@@ -378,7 +383,8 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
         columns,
         true,
     );
-    let side = plan.cell_width.max(plan.cell_height);
+    let side =
+        crate::effects::live::cell_side(settings.width, settings.height, frames.len(), budget);
     let (images, said) = draw(&call.app, &found, frames.clone(), side).await?;
     if images.is_empty() {
         return Err("nothing was rendered".into());

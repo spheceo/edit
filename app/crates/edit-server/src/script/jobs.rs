@@ -3,8 +3,8 @@
 //! (`build.json`: `{running, stage, startedAt, finishedAt, report, costUsd, error}`), so one that finished while no
 //! page watched still says how it went, and one the server closed on says so instead of vanishing.
 //!
-//! The script agent's turns (Slice 7b) start their work here with `start`, and hear each end with `on_ended`; carrying
-//! a job on after a restart (work.ts) is theirs to add on top of `mark_interrupted`.
+//! Script jobs save their restart data alongside the running status. Only the public
+//! status is returned to clients. Stopping or finishing a job removes the restart data.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -23,7 +23,7 @@ use crate::diag;
 use crate::files::{now_ms, write_atomic};
 
 pub const STOPPED: &str = "Stopped by you. Completed work is saved.";
-const INTERRUPTED: &str =
+pub(super) const INTERRUPTED: &str =
     "Edit closed while Claude was working on this script, so it stopped. What it saved is kept; start it again.";
 
 /// What a job does: its kind (the first stage it shows) and what the log says it's doing.
@@ -72,7 +72,9 @@ impl Work {
 pub type Outcome = Result<(String, f64), String>;
 
 struct Running {
+    data: PathBuf,
     status: Value,
+    recovery: Option<Value>,
     title: String,
     stop: Arc<AtomicBool>,
     stopped: Arc<Notify>,
@@ -81,6 +83,19 @@ struct Running {
 }
 
 impl Running {
+    fn stop_now(&mut self, id: &str) -> Result<(), String> {
+        if self.stop.swap(true, Ordering::AcqRel) {
+            return Err("This job is already finishing.".to_owned());
+        }
+        // A restart before the task has unwound must not revive a cancelled job.
+        let mut stopped = interrupted(&self.status);
+        store::object(&mut stopped).insert("error".into(), json!(STOPPED));
+        keep(&self.data, id, &stopped);
+        self.stopped.notify_waiters();
+        store::object(&mut self.status).insert("stage".into(), json!("Stopping…"));
+        Ok(())
+    }
+
     /// Its state, with what Claude is doing while it runs (live.rs).
     fn shown(&self) -> Value {
         let mut status = self.status.clone();
@@ -102,6 +117,28 @@ pub struct Job {
 }
 
 impl Job {
+    // Serialize progress with stop and completion. A cancelled or stale
+    // worker must never write a new running record over either one.
+    pub(super) fn checkpoint(&self, edit: impl FnOnce(&mut Value)) {
+        let mut jobs = self.jobs.lock();
+        let Some(job) = jobs.get_mut(&self.id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&job.stop, &self.stop)
+            || self.is_stopped()
+            || job.status.get("running") != Some(&Value::Bool(true))
+        {
+            return;
+        }
+        let Some(recovery) = job.recovery.as_mut() else {
+            return;
+        };
+        edit(recovery);
+        let mut saved = job.status.clone();
+        store::object(&mut saved).insert("resume".into(), recovery.clone());
+        keep(&job.data, &self.id, &saved);
+    }
+
     /// What Claude says and the tools it runs, for the chat's live turn.
     pub fn hear(&self, message: &Value) {
         self.turn.lock().hear(message);
@@ -134,8 +171,9 @@ impl Job {
 
     /// Waits, ending early (with the stop) when the job is stopped.
     pub async fn wait(&self, ms: u64) -> Result<(), String> {
-        self.check()?;
+        // Register before reading the flag so a simultaneous stop cannot be missed.
         let stopped = self.stopped.notified();
+        self.check()?;
         tokio::select! {
             () = tokio::time::sleep(Duration::from_millis(ms)) => {}
             () = stopped => {}
@@ -168,6 +206,7 @@ type Ended = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Default)]
 pub struct Jobs {
+    pub(super) owner: std::sync::OnceLock<std::sync::Weak<crate::App>>,
     jobs: Arc<Mutex<HashMap<String, Running>>>,
     ended: Mutex<Vec<Ended>>,
 }
@@ -185,7 +224,9 @@ fn keep(data: &Path, id: &str, status: &Value) {
     if !path.parent().is_some_and(Path::is_dir) {
         return;
     }
-    let _ = write_atomic(&path, status.to_string().as_bytes());
+    if let Err(error) = write_atomic(&path, status.to_string().as_bytes()) {
+        diag::warn("script", &format!("{id}: saving the script job: {error}"));
+    }
 }
 
 fn interrupted(status: &Value) -> Value {
@@ -196,6 +237,7 @@ fn interrupted(status: &Value) -> Value {
         .cloned()
         .unwrap_or_else(|| json!(now_ms()));
     let fields = store::object(&mut out);
+    fields.remove("resume");
     fields.insert("running".to_owned(), json!(false));
     fields.insert("finishedAt".to_owned(), finished);
     fields.insert("error".to_owned(), json!(INTERRUPTED));
@@ -227,16 +269,55 @@ impl Jobs {
         if let Some(job) = self.jobs.lock().get(id) {
             return Some(job.shown());
         }
-        let kept: Value =
+        let mut kept: Value =
             serde_json::from_str(&std::fs::read_to_string(file(data, id)?).ok()?).ok()?;
+        if let Some(fields) = kept.as_object_mut() {
+            fields.remove("resume");
+        }
         if kept.get("running") != Some(&json!(true)) {
             return Some(kept);
         }
         Some(interrupted(&kept))
     }
 
+    // A retired job cannot run safely on a new version. Keep its inputs
+    // private with the stopped status, until the person's next request.
+    pub(super) fn hold_legacy(&self, data: &Path, listed: &crate::jobs::Job, error: &str) {
+        let id = &listed.project;
+        let jobs = self.jobs.lock();
+        if jobs.contains_key(id) {
+            return;
+        }
+        let Some(path) = file(data, id) else { return };
+        if let Ok(raw) = std::fs::read(&path) {
+            let Ok(status) = serde_json::from_slice::<Value>(&raw) else {
+                return;
+            };
+            if status.get("resume").is_some()
+                || status
+                    .get("startedAt")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|at| at > listed.started_ms)
+                || (status.get("running") != Some(&Value::Bool(true))
+                    && store::text(&status, "error") != INTERRUPTED)
+            {
+                return;
+            }
+        }
+        keep(
+            data,
+            id,
+            &json!({"running":false,"stage":"Interrupted","startedAt":listed.started_ms,
+            "finishedAt":now_ms(),"error":error,"resume":{"legacy":listed.args}}),
+        );
+    }
+
     /// A job that died with the server isn't still running: run at startup.
     pub fn mark_interrupted(&self, data: &Path, id: &str) {
+        let jobs = self.jobs.lock();
+        if jobs.contains_key(id) {
+            return;
+        }
         let Some(path) = file(data, id) else {
             return;
         };
@@ -275,22 +356,14 @@ impl Jobs {
 
     /// Stops a script's job: an error when it's already finishing.
     pub fn stop(&self, id: &str) -> Result<(), String> {
-        if !self.running(id) {
+        let mut all = self.jobs.lock();
+        let Some(job) = all
+            .get_mut(id)
+            .filter(|job| job.status.get("running") == Some(&Value::Bool(true)))
+        else {
             return Ok(());
-        }
-        let (stop, stopped) = {
-            let all = self.jobs.lock();
-            let Some(job) = all.get(id) else {
-                return Ok(());
-            };
-            (Arc::clone(&job.stop), Arc::clone(&job.stopped))
         };
-        if stop.swap(true, Ordering::AcqRel) {
-            return Err("This job is already finishing.".to_owned());
-        }
-        stopped.notify_waiters();
-        self.stage(id, "Stopping…");
-        Ok(())
+        job.stop_now(id)
     }
 
     /// Wait for the current job to publish its final status before starting a queued build.
@@ -304,17 +377,15 @@ impl Jobs {
     /// Stops script `id`'s job, if one runs, and waits up to `wait` for it to end: false when it hadn't by then.
     pub async fn stop_and_wait(&self, id: &str, wait: Duration) -> bool {
         let ended = {
-            let all = self.jobs.lock();
-            match all.get(id) {
+            let mut all = self.jobs.lock();
+            match all.get_mut(id) {
                 Some(job) if job.status.get("running") == Some(&json!(true)) => {
-                    job.stop.store(true, Ordering::Release);
-                    job.stopped.notify_waiters();
+                    let _ = job.stop_now(id);
                     job.ended.clone()
                 }
                 _ => return true,
             }
         };
-        self.stage(id, "Stopping…");
         let ending = async move {
             let mut ended = ended;
             let done = ended.wait_for(|done| *done).await.is_ok();
@@ -342,6 +413,23 @@ impl Jobs {
         F: FnOnce(Job) -> Fut,
         Fut: Future<Output = Outcome> + Send + 'static,
     {
+        self.start_with_recovery(data, id, title, work, None, run)
+    }
+
+    /// Keep the request in the local running file only, never in a page's status.
+    pub(crate) fn start_with_recovery<F, Fut>(
+        &self,
+        data: &Path,
+        id: &str,
+        title: &str,
+        work: Work,
+        recovery: Option<Value>,
+        run: F,
+    ) -> Result<Value, String>
+    where
+        F: FnOnce(Job) -> Fut,
+        Fut: Future<Output = Outcome> + Send + 'static,
+    {
         let status = json!({"running": true, "stage": work.first_stage(), "startedAt": now_ms(), "finishedAt": null, "report": null, "costUsd": null, "error": null});
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(Notify::new());
@@ -355,10 +443,17 @@ impl Jobs {
             {
                 return Err("Claude is already writing this script.".to_owned());
             }
+            let mut saved = status.clone();
+            if let Some(recovery) = &recovery {
+                store::object(&mut saved).insert("resume".into(), recovery.clone());
+            }
+            keep(data, id, &saved);
             all.insert(
                 id.to_owned(),
                 Running {
+                    data: data.to_path_buf(),
                     status: status.clone(),
+                    recovery,
                     title: title.to_owned(),
                     stop: Arc::clone(&stop),
                     stopped: Arc::clone(&stopped),
@@ -367,7 +462,6 @@ impl Jobs {
                 },
             );
         }
-        keep(data, id, &status);
         let name = super::cloud::named(id, title);
         diag::info("script", &format!("{name}: started: {}", work.what));
         let job = Job {
@@ -381,6 +475,8 @@ impl Jobs {
         let jobs = Arc::clone(&self.jobs);
         let listeners: Vec<Ended> = self.ended.lock().clone();
         let (data, id) = (data.to_path_buf(), id.to_owned());
+        let owner = self.owner.get().cloned();
+        let title = title.to_owned();
         let began = now_ms();
         tokio::spawn(async move {
             // On a task of its own, so work that panics ends as a failure rather than running for good.
@@ -389,15 +485,15 @@ impl Jobs {
                 Err("Edit hit a problem of its own while working on this. Try again.".to_owned())
             });
             let seconds = now_ms().saturating_sub(began) / 1000;
-            let outcome = match outcome {
-                Ok(done) if !stop.load(Ordering::Acquire) => Ok(done),
-                Ok(_) => Err(STOPPED.to_owned()),
-                Err(_) if stop.load(Ordering::Acquire) => Err(STOPPED.to_owned()),
-                Err(error) => Err(error),
-            };
-            let finished = {
+            let outcome = {
                 let mut all = jobs.lock();
-                all.get_mut(&id).map(|job| {
+                let outcome = if stop.load(Ordering::Acquire) {
+                    Err(STOPPED.to_owned())
+                } else {
+                    outcome
+                };
+                if let Some(job) = all.get_mut(&id) {
+                    job.recovery = None;
                     let fields = store::object(&mut job.status);
                     match &outcome {
                         Ok((report, cost)) => {
@@ -410,8 +506,10 @@ impl Jobs {
                     }
                     fields.insert("running".to_owned(), json!(false));
                     fields.insert("finishedAt".to_owned(), json!(now_ms()));
-                    job.status.clone()
-                })
+                    // Commit the end before a queued job can replace its start record.
+                    keep(&data, &id, &job.status);
+                }
+                outcome
             };
             match &outcome {
                 Ok((report, cost)) => diag::info(
@@ -433,8 +531,10 @@ impl Jobs {
                     &format!("{name}: stopped after {seconds} s ({}): {error}", work.what),
                 ),
             }
-            if let Some(status) = finished {
-                keep(&data, &id, &status);
+            if let Some(app) = owner.and_then(|owner| owner.upgrade()) {
+                if let Some(notice) = completion(&id, &title, work.kind, began, &outcome) {
+                    app.platform.window.notify(notice);
+                }
             }
             for listener in listeners {
                 listener(&id);
@@ -442,5 +542,107 @@ impl Jobs {
             let _ = done.send(true);
         });
         Ok(status)
+    }
+}
+
+fn completion(
+    id: &str,
+    title: &str,
+    kind: &str,
+    began: u64,
+    outcome: &Outcome,
+) -> Option<crate::window::Notice> {
+    let done = match kind {
+        "build" => "First draft is ready",
+        "revise" => "Revision is done",
+        "link" => "The footage is in",
+        "review" => "Review notes are fixed",
+        "reuse" => "Reused cases are in",
+        "find" => "Clips are found",
+        "learn" => "Feedback is learnt",
+        "restore" => "Footage is back",
+        _ => return None,
+    };
+    let (heading, detail) = match outcome {
+        Err(error) if error == STOPPED => return None,
+        Err(error) => ("Claude stopped on the script", error.as_str()),
+        Ok((report, _)) if matches!(kind, "revise" | "link" | "review") => (done, report.as_str()),
+        Ok(_) => (done, ""),
+    };
+    let name = if title.is_empty() {
+        "Untitled script"
+    } else {
+        title
+    };
+    let body = if detail.trim().is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}: {}", crate::window::notices::line(detail))
+    };
+    Some(crate::window::Notice {
+        key: format!("script:{id}:{began}"),
+        title: heading.to_owned(),
+        body,
+        path: format!("/scripts/{id}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_person_started_jobs_tell_their_result() {
+        let report = Ok(("**Two** cuts".to_owned(), 0.0));
+        let tell = |kind, outcome: &Outcome| completion("a", "Story", kind, 42, outcome);
+        assert!(tell("transcribe", &report).is_none());
+        assert!(tell("build", &Err(STOPPED.to_owned())).is_none());
+        assert_eq!(tell("revise", &report).unwrap().body, "Story: Two cuts");
+        assert_eq!(tell("build", &report).unwrap().body, "Story");
+    }
+
+    use super::*;
+
+    #[tokio::test]
+    async fn recovery_is_private_and_stop_discards_it_before_the_task_ends() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let id = "abcd";
+        std::fs::create_dir_all(store::script_dir(data, id).unwrap()).unwrap();
+        let jobs = Jobs::default();
+        let read = || {
+            serde_json::from_slice::<Value>(&std::fs::read(file(data, id).unwrap()).unwrap())
+                .unwrap()
+        };
+        let work = Work {
+            kind: "revise",
+            what: "testing".into(),
+        };
+        let (send, receive) = tokio::sync::oneshot::channel::<()>();
+        let started = jobs
+            .start_with_recovery(
+                data,
+                id,
+                "Title",
+                work,
+                Some(json!({"request":"private"})),
+                move |_| async move {
+                    let _ = receive.await;
+                    Ok(("done".to_owned(), 0.0))
+                },
+            )
+            .unwrap();
+        assert_eq!(read()["resume"]["request"], "private");
+        assert!(started.get("resume").is_none());
+        assert!(jobs.status(data, id).unwrap().get("resume").is_none());
+        assert!(Jobs::default()
+            .status(data, id)
+            .unwrap()
+            .get("resume")
+            .is_none());
+        jobs.stop(id).unwrap();
+        assert_eq!(read()["error"], STOPPED);
+        assert!(read().get("resume").is_none());
+        let _ = send.send(());
+        jobs.finished(id).await;
+        assert_eq!(read()["error"], STOPPED);
     }
 }

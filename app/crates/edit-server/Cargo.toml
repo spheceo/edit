@@ -53,6 +53,8 @@ png = "0.18"
 # rustls already has); shipped logs are gzipped; the team's live line is a websocket over reqwest's connection.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 flate2 = "1"
+brotli = "9"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 tokio-tungstenite = "0.29"
 
 tempfile = "3"

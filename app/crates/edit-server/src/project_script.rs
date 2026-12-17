@@ -26,6 +26,8 @@ use crate::files::{now_ms, write_atomic};
 use crate::script::preview::{self, Parsed};
 use crate::{diag, App};
 
+pub(crate) mod refill;
+
 /// A project's `script.source` when it was made from one of script mode's scripts: this, then the script's id.
 pub const SCRIPT_SOURCE: &str = "script:";
 /// The same, as projects made before script mode's rename say it: still read, never written (TODO.md).
@@ -55,7 +57,7 @@ type Checked = (u64, String, Vec<ScriptBlock>);
 #[derive(Default)]
 pub struct ProjectScripts {
     jobs: Mutex<HashMap<String, Value>>,
-    working: Mutex<HashSet<String>>,
+    working: Arc<Mutex<HashSet<String>>>,
     runner: Mutex<Option<Runner>>,
     checked: Mutex<HashMap<String, Checked>>,
 }
@@ -69,6 +71,12 @@ impl ProjectScripts {
     /// Changes project `id`'s job.
     pub fn set(&self, id: &str, job: Value) {
         self.jobs.lock().insert(id.to_owned(), job);
+    }
+
+    pub(super) fn change(&self, id: &str, change: impl FnOnce(&mut Value)) {
+        let mut jobs = self.jobs.lock();
+        let job = jobs.entry(id.to_owned()).or_insert(Value::Null);
+        change(job);
     }
 
     /// Forgets project `id`'s import (its script detached, `edit script detach`).
@@ -174,6 +182,13 @@ pub fn attach(project: &mut Project, source: &str, parsed: Parsed) {
 
 /// Starts project `id`'s import (or carries it on), unless it works here already.
 pub fn start(app: &Arc<App>, id: &str, recut: bool) {
+    start_with(app, id, recut, None)
+}
+
+// Automatic wakeups retain each file's own deadline. An explicit retry
+// through start() intentionally bypasses those waits.
+pub(crate) fn start_with(app: &Arc<App>, id: &str, recut: bool, prior: Option<&Value>) {
+    let saved = prior.and_then(|v| v.get("files")).and_then(Value::as_array);
     let scripts = &app.project_scripts;
     if !scripts.working.lock().insert(id.to_owned()) {
         return;
@@ -184,7 +199,20 @@ pub fn start(app: &Arc<App>, id: &str, recut: bool) {
         .map(|live| missing_files(&live.project))
         .unwrap_or_default()
         .into_iter()
-        .map(|file| json!({"file": file, "bytes": 0, "state": "queued"}))
+        .map(|file| {
+            saved
+                .and_then(|rows| {
+                    rows.iter().find(|row| {
+                        row.get("file").and_then(Value::as_str) == Some(file.as_str())
+                            && matches!(
+                                row.get("state").and_then(Value::as_str),
+                                Some("waiting" | "failed")
+                            )
+                    })
+                })
+                .cloned()
+                .unwrap_or_else(|| json!({"file": file, "bytes": 0, "state": "queued"}))
+        })
         .collect();
     scripts.set(
         id,
@@ -241,6 +269,9 @@ fn waiting_for(app: &App, id: &str, file: &str) -> Result<Arc<Project>, String> 
 
 /// Gives footage file `file` another link (the script's times stay), then carries on the import.
 pub fn replace_footage(app: &Arc<App>, id: &str, file: &str, url: &str) -> Result<(), String> {
+    if refill::laid_out_here(app, id) {
+        return refill::replace(app, id, file, url);
+    }
     waiting_for(app, id, file)?;
     let url = url.trim();
     let replacement = preview::footage_file(url).ok_or(
@@ -274,6 +305,9 @@ pub fn replace_footage(app: &Arc<App>, id: &str, file: &str, url: &str) -> Resul
 
 /// Goes on without footage file `file` ("*": every file that failed): its ranges hold their place as black cards.
 pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> {
+    if refill::laid_out_here(app, id) {
+        return refill::keep_black(app, id, file);
+    }
     let job = app.project_scripts.get(id);
     let files: Vec<String> = if file == "*" {
         job.as_ref()
@@ -365,15 +399,33 @@ fn holds_file(home: &Path) -> PathBuf {
     home.join("narration-holds.json")
 }
 
-fn read_holds(home: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(holds_file(home))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| match value {
-            Value::Object(holds) => Some(holds),
-            _ => None,
-        })
-        .unwrap_or_default()
+// All projects share this file. Serialize read-modify-write, including
+// an add-on creating its first hold while another project is approved.
+static HOLDS: Mutex<()> = Mutex::new(());
+
+fn read_holds(home: &Path) -> Result<Map<String, Value>, String> {
+    match std::fs::read(holds_file(home)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(format!("Can't read narration-holds.json: {e}")),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Can't read narration-holds.json: {e}")),
+    }
+}
+
+fn on_hold(holds: &Map<String, Value>, project: &str) -> Option<Value> {
+    let row = holds.get(project)?;
+    if row.get("approved_ms").is_some_and(Value::is_u64) {
+        None
+    } else if row.get("since_ms").is_some_and(Value::is_u64) {
+        Some(row.clone())
+    } else {
+        Some(hold_error("The saved narration hold is incomplete."))
+    }
+}
+
+fn hold_error(reason: &str) -> Value {
+    diag::warn("script", reason);
+    json!({"since_ms":now_ms(), "error":reason})
 }
 
 fn write_holds(home: &Path, holds: &Map<String, Value>) -> Result<(), String> {
@@ -384,13 +436,11 @@ fn write_holds(home: &Path, holds: &Map<String, Value>) -> Result<(), String> {
 
 /// Project `project`'s hold while it's on.
 pub fn hold_of(home: &Path, project: &str) -> Option<Value> {
-    read_holds(home)
-        .get(project)
-        .filter(|found| {
-            found.get("since_ms").is_some_and(Value::is_number)
-                && found.get("approved_ms").is_none()
-        })
-        .cloned()
+    let _lock = HOLDS.lock();
+    match read_holds(home) {
+        Ok(holds) => on_hold(&holds, project),
+        Err(error) => Some(hold_error(&error)),
+    }
 }
 
 /// Whether project `project`'s narration is held.
@@ -400,7 +450,8 @@ pub fn held(home: &Path, project: &str) -> bool {
 
 /// Holds the project's narration (again, after a yes).
 pub fn hold(home: &Path, project: &str) -> Result<(), String> {
-    let mut holds = read_holds(home);
+    let _lock = HOLDS.lock();
+    let mut holds = read_holds(home)?;
     if holds
         .get(project)
         .is_none_or(|found| found.get("approved_ms").is_some())
@@ -412,7 +463,25 @@ pub fn hold(home: &Path, project: &str) -> Result<(), String> {
 
 /// The person's yes: the hold ends and stays ended for this project.
 pub fn approve(home: &Path, project: &str) -> Result<(), String> {
-    let mut holds = read_holds(home);
+    approve_draft(home, project, None)
+}
+
+/// Releasing an agent draft must not clear a newer hold or another turn's lines.
+/// The explicit approval button still acts on the current project.
+pub(crate) fn approve_draft(
+    home: &Path,
+    project: &str,
+    expected: Option<&Value>,
+) -> Result<(), String> {
+    let _lock = HOLDS.lock();
+    let mut holds = read_holds(home)?;
+    if expected
+        .is_some_and(|prior| holds.get(project) != Some(prior) || prior.get("error").is_some())
+    {
+        return Err(
+            "The narration draft changed. Review the new lines before generating voice.".into(),
+        );
+    }
     let since = holds
         .get(project)
         .and_then(|found| found.get("since_ms"))
@@ -427,7 +496,8 @@ pub fn approve(home: &Path, project: &str) -> Result<(), String> {
 
 /// The lines drafted for approval in the person's `turn`th message (generate_voiceover asked under a hold).
 pub fn drafted(home: &Path, project: &str, turn: usize, lines: &[String]) -> Result<(), String> {
-    let mut holds = read_holds(home);
+    let _lock = HOLDS.lock();
+    let mut holds = read_holds(home)?;
     let mut hold = holds
         .get(project)
         .and_then(Value::as_object)
@@ -445,16 +515,20 @@ pub fn drafted(home: &Path, project: &str, turn: usize, lines: &[String]) -> Res
 
 /// The project's hold, its channel's `narration-approval` add-on counted (a project it never approved is held).
 pub fn held_for(home: &Path, project: &Project) -> Option<Value> {
-    if let Some(own) = hold_of(home, &project.id) {
-        return Some(own);
+    let _lock = HOLDS.lock();
+    let mut holds = match read_holds(home) {
+        Ok(holds) => holds,
+        Err(error) => return Some(hold_error(&error)),
+    };
+    if holds.contains_key(&project.id) || !crate::addons::has(project, "narration-approval") {
+        return on_hold(&holds, &project.id);
     }
-    if !crate::addons::has(project, "narration-approval")
-        || read_holds(home).contains_key(&project.id)
-    {
-        return None;
+    let pending = json!({"since_ms":now_ms()});
+    holds.insert(project.id.clone(), pending.clone());
+    match write_holds(home, &holds) {
+        Ok(()) => Some(pending),
+        Err(error) => Some(hold_error(&error)),
     }
-    hold(home, &project.id).ok()?;
-    hold_of(home, &project.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -823,7 +897,48 @@ pub async fn pull(app: &App, id: &str, apply: bool) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::script_of_source;
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn unreadable_holds_block_speech_and_preserve_other_projects_until_repaired() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let file = holds_file(home);
+        let p = Project::new(
+            "first".into(),
+            "Test".into(),
+            edit_core::Settings::default(),
+        );
+        assert!(held_for(home, &p).is_none());
+        hold(home, "first").unwrap();
+        hold(home, "second").unwrap();
+        let saved = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "{").unwrap();
+        assert!(held_for(home, &p).is_some());
+        assert!(approve(home, "first").is_err());
+        assert!(hold(home, "next").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+        std::fs::write(&file, saved).unwrap();
+        approve(home, "first").unwrap();
+        assert!(held_for(home, &p).is_none());
+        assert!(held(home, "second"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn approving_an_older_draft_never_releases_a_newer_one() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        hold(home, "edit").unwrap();
+        drafted(home, "edit", 1, &["Original".into()]).unwrap();
+        let old = hold_of(home, "edit").unwrap();
+        drafted(home, "edit", 2, &["Revised".into()]).unwrap();
+        assert!(approve_draft(home, "edit", Some(&old)).is_err());
+        let new = hold_of(home, "edit").unwrap();
+        approve_draft(home, "edit", Some(&new)).unwrap();
+        assert!(!held(home, "edit"));
+    }
 
     #[test]
     fn a_script_source_is_read_by_either_name() {

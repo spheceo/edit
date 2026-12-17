@@ -1,5 +1,5 @@
 //! The team's sound library (apps/server/src/library.ts): a Google Drive folder ("Music & SFX Library", a folder per
-//! category under "Music" and "Sound effects") is the source of truth. Edit lists it through the relay's Google
+//! category under "Music" and "Sound effects") is the source of truth. By default Edit lists it through the relay's Google
 //! gateway with the person's sign-in, and downloads a sound the first time it's used into
 //! `<home>/library/<music|sfx>/<checksum>/`. Beside the sounds sit an index (a .txt with a note per file) and a usage
 //! guide (a Doc), both read with the listing. The listing answers at once once read; two minutes on, Drive is read
@@ -8,8 +8,7 @@
 //!   GET  /api/library?refresh=          {sounds: [{id, name, kind, category, note?, bytes}], guide}; 503 on failure
 //!   POST /api/projects/{id}/library     {sound, origin} → {media, project, rev}
 //!
-//! Not here: this machine's own Google sign-in (a developer's GOOGLE_DRIVE_* keys; the relay's gateway is used), and
-//! the loudness arithmetic the agent's tools use (S6a).
+//! The development home can also use its own Google sign-in (google.rs).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -424,24 +423,16 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
 /// Downloads Drive file `id` to `to` through the relay's Google gateway, streamed to disk.
 async fn download(app: &App, id: &str, to: &Path) -> Result<(), String> {
     use futures_util::StreamExt;
-    let headers = app.relay.signed_headers().await?;
-    if headers.is_empty() {
-        if app.accounts.has_session() {
-            return Err(format!(
-                "{}: {}",
-                crate::relay::UNREACHABLE,
-                app.accounts.renewal_words()
-            ));
-        }
-        return Err("The sound library and Google Drive need you signed in to Edit.".to_owned());
-    }
+    let headers = crate::google::headers(
+        app,
+        "The sound library and Google Drive need you signed in to Edit.",
+    )
+    .await?;
     let url = format!("{API}/files/{id}?alt=media&supportsAllDrives=true");
-    let rest = url.strip_prefix("https://").unwrap_or(&url);
-    let through = format!("{}/v1/google/{rest}", app.relay.url());
     let answer = app
-        .relay
+        .google
         .http()
-        .get(&through)
+        .get(crate::google::through(app, &url))
         .headers(headers)
         .timeout(DOWNLOAD_TIME)
         .send()

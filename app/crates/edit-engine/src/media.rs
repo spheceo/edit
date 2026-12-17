@@ -414,7 +414,7 @@ fn run_watched(
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("ffmpeg stdout".to_owned());
+        return Err("couldn't read FFmpeg's output pipe".into());
     };
     let out = if let Some(watch) = watch.as_ref() {
         let frame = watch.frame.clone();

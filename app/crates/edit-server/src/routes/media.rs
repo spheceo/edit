@@ -9,7 +9,7 @@
 //!   GET  /api/projects/{id}/missing                    {used, missing}
 //!   POST /api/projects/{id}/missing/retry              {used, missing}
 //!   POST /api/projects/{id}/missing/{media}/without    {used, missing}
-//!   GET  /api/projects/{id}/footage/ready              where the footage stands here (all of it is, locally)
+//!   GET  /api/projects/{id}/footage/ready              progress and estimated readiness for playback
 //!   GET  /api/library?refresh=                          {sounds, guide}
 //!   POST /api/projects/{id}/library                    {sound, origin} → {media, project, rev}
 
@@ -315,11 +315,20 @@ async fn native_sources(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
+    let (worker, project) = (Arc::clone(&app), id.clone());
     let value = blocking(move || {
-        let live = live_or_404(&app, &id)?;
-        Ok::<_, ApiError>(crate::native_sources::native_sources(&app, &live.project))
+        let live = live_or_404(&worker, &project)?;
+        Ok::<_, ApiError>(crate::native_sources::native_sources(
+            &worker,
+            &live.project,
+        ))
     })
     .await??;
+    if value.get("coming") == Some(&Value::Bool(true)) {
+        tokio::spawn(async move {
+            let _ = crate::cloud_media::prefetch_native(&app, &id).await;
+        });
+    }
     Ok(Json(value).into_response())
 }
 
@@ -495,7 +504,7 @@ async fn missing(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResu
 }
 
 async fn missing_retry(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
-    let state = blocking(move || missing_media::try_again(&app, &id)).await?;
+    let state = missing_media::try_again(&app, &id).await;
     let state = state.ok_or_else(|| not_found("no such project"))?;
     Ok(json_text(StatusCode::OK, &state))
 }
@@ -516,33 +525,20 @@ async fn missing_without(
     Ok(json_text(StatusCode::OK, &state))
 }
 
-/// Where the project's footage stands here (footage_ready.ts `readiness`). Footage from the cloud comes down in S5;
-/// here every file is on this computer already, so the project plays from the start.
-async fn footage_ready(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
-    let length = blocking(move || {
-        app.store.get(&id).map_or(0.0, |live| {
-            let fps = live.project.fps();
-            if fps > 0.0 {
-                live.project.duration() as f64 / fps
-            } else {
-                0.0
-            }
-        })
-    })
-    .await?;
-    let length = serde_json::Number::from_f64(length).map_or(Value::from(0), |number| {
-        if length.fract() == 0.0 && length.abs() < 9e15 {
-            Value::from(length as i64)
-        } else {
-            Value::Number(number)
-        }
-    });
-    Ok(raw_json(
-        StatusCode::OK,
-        format!(
-            r#"{{"ready":true,"done":true,"made_on":null,"head_s":0,"length_s":{length},"bytes_done":0,"bytes_total":0,"files_done":0,"files_total":0,"speed_bps":null,"ready_in_s":0,"left_s":0,"steps":[],"room":null,"cant":null}}"#
-        ),
-    ))
+pub(crate) mod readiness;
+
+async fn footage_ready(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> ApiResult<Response> {
+    let waiting = query_param(&query.unwrap_or_default(), "waiting").as_deref() == Some("1");
+    let result = readiness::readiness(&app, &id, waiting).await?;
+    app.blocks.wait_for_footage(
+        &id,
+        waiting && result.get("done").and_then(Value::as_bool) == Some(false),
+    );
+    Ok(json_text(StatusCode::OK, &result))
 }
 
 // ---------------------------------------------------------------------------

@@ -296,8 +296,26 @@ fn stamp(path: &Path) -> Option<(u64, u64)> {
 impl Manifest {
     /// The last export's manifest when its file is still as it was written.
     pub fn load(dir: &Path, fps: f64) -> Option<Manifest> {
+        Self::load_with_archive(dir, fps, None)
+    }
+
+    pub(crate) fn load_with_archive(
+        dir: &Path,
+        fps: f64,
+        archive: Option<(&Manifest, &Path)>,
+    ) -> Option<Manifest> {
         let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
-        let manifest: Manifest = serde_json::from_str(&text).ok()?;
+        let mut manifest: Manifest = serde_json::from_str(&text).ok()?;
+        if let Some((prior, copy)) = archive {
+            if *prior == manifest && !manifest.output.try_exists().ok()? {
+                let (len, ns) = stamp(copy)?;
+                if len != manifest.size {
+                    return None;
+                }
+                manifest.output = copy.to_owned();
+                manifest.modified_ns = ns;
+            }
+        }
         let (size, modified_ns) = stamp(&manifest.output)?;
         (manifest.version == VERSION
             && manifest.fps == fps
@@ -1071,8 +1089,8 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "086fbad0edf24e2b";
-    const SOUND_SOURCE_SEEN: &str = "0e8bc0c9ca7567bf";
+    const RENDER_SOURCE_SEEN: &str = "e7ea99c02ac6d162";
+    const SOUND_SOURCE_SEEN: &str = "2d344f156c52005f";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {
@@ -1083,6 +1101,46 @@ mod tests {
              chunks::RENDER_VERSION or mix::SOUND_VERSION; either way set chunks.rs's RENDER_SOURCE_SEEN to \
              {render:?} and SOUND_SOURCE_SEEN to {sound:?}"
         );
+    }
+
+    #[test]
+    fn archive_cannot_replace_a_newer_manifest_or_a_changed_local_file() {
+        let dir = std::env::temp_dir().join(format!("edit-archive-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("user.mp4");
+        let copy = dir.join("archive.mp4");
+        let saved = Manifest {
+            version: VERSION,
+            output: output.clone(),
+            size: 5,
+            modified_ns: 12,
+            fps: 30.,
+            chunks: vec![Saved {
+                key: "key".into(),
+                at: 0,
+                frames: 10,
+            }],
+            sound: None,
+        };
+        let save = |prior: &Manifest| {
+            std::fs::write(dir.join(MANIFEST), serde_json::to_vec(prior).unwrap()).unwrap()
+        };
+        save(&saved);
+        let load = || Manifest::load_with_archive(&dir, 30., Some((&saved, &copy)));
+        std::fs::write(&copy, b"bad").unwrap();
+        assert!(load().is_none());
+        std::fs::write(&copy, b"video").unwrap();
+        assert_eq!(load().unwrap().output, copy);
+        assert!(!output.exists());
+        assert!(Manifest::load(&dir, 30.).is_none());
+        let mut newer = saved.clone();
+        newer.modified_ns += 1;
+        save(&newer);
+        assert!(load().is_none());
+        save(&saved);
+        std::fs::write(&output, b"other").unwrap();
+        assert!(load().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -4,8 +4,8 @@
 //! is imported, its agent isn't on a turn, and the machine has an agent slot free (slots.rs), oldest first. A project
 //! that's gone takes its message with it.
 //!
-//! A script still being imported or laid out holds it too (its job, or blocks not placed yet). Left for a later
-//! slice: a channel not taught yet (the teaching gate, S6a-2) holding it.
+//! A script still being imported or laid out holds it too, as does a channel known to have no teaching yet.
+//! Manual requests and tools remain available so the team can teach the channel.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -42,6 +42,7 @@ pub fn waiting_all(app: &App) -> Vec<(String, u64, Option<String>)> {
 }
 
 fn forget(app: &App, project: &str) {
+    app.scheduler.memory_wait(project, false);
     app.agent.state.lock().first_held.remove(project);
     let home = app.store.home();
     let mut now = read(home);
@@ -77,7 +78,22 @@ fn importing(app: &App, project: &str) -> bool {
             .is_some_and(|live| crate::project_script::unfinished(&live.project))
 }
 
-/// Sends each waiting message whose project is ready: imported, and its agent not on a turn.
+/// An initial cloud read that failed or timed out is not evidence of an empty lane.
+fn untaught(app: &App, places: &[String]) -> bool {
+    !places.is_empty() && crate::skills::known(app) && !crate::skills::taught_anything(app, places)
+}
+
+async fn waiting_for_teaching(app: &Arc<App>, project: &edit_core::Project) -> bool {
+    if !crate::agent_library::enabled(app) || project.channel.as_deref().is_none_or(str::is_empty) {
+        return false;
+    }
+    // Group membership can change while the first message is waiting. Refresh
+    // the two cached reads together before resolving the edit lane and its group.
+    tokio::join!(crate::channels::refresh(app), crate::skills::refresh(app));
+    untaught(app, &crate::skills::places_of_project(project))
+}
+
+/// Sends each waiting message whose project is ready: imported, taught, and its agent not on a turn.
 pub async fn send_ready(app: &Arc<App>) {
     {
         let mut state = app.agent.state.lock();
@@ -109,11 +125,19 @@ pub async fn send_ready(app: &Arc<App>) {
             let _ = tokio::task::spawn_blocking(move || forget(&app, &project)).await;
             continue;
         };
+        crate::clean::prepare::voicing(app, &live.project);
         if importing(app, &project) {
             continue;
         }
         super::ensure_loaded(app, &project).await;
         if app.agent.running(&project) {
+            continue;
+        }
+        if waiting_for_teaching(app, &live.project).await {
+            app.agent.state.lock().first_held.insert(
+                project.clone(),
+                "waiting for the channel to be taught".to_owned(),
+            );
             continue;
         }
         // The machine's agent turns at their most: it starts as one frees, oldest first.
@@ -183,4 +207,36 @@ pub fn start(app: &Arc<App>) {
             send_ready(&app).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agent_library::{own_key, GLOBAL},
+        skills::{use_for_tests, Skill},
+    };
+
+    #[tokio::test]
+    async fn only_a_known_untaught_channel_holds_the_first_message() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let places = vec!["channel--edit".to_owned(), "group--edit".to_owned()];
+        use_for_tests(&app, vec![], vec![], false);
+        assert!(!untaught(&app, &places));
+        use_for_tests(&app, vec![Skill::new(GLOBAL, "Shared")], vec![], true);
+        assert!(untaught(&app, &places));
+        assert!(!untaught(&app, &[]));
+        let mut lesson = Skill::new("pins", "Red");
+        lesson.key = Some(own_key("skill", &places[0], "pins"));
+        use_for_tests(&app, vec![lesson], vec![], true);
+        assert!(!untaught(&app, &places));
+        use_for_tests(
+            &app,
+            vec![],
+            vec![(own_key("sound", &places[1], "rise"), "rise".into())],
+            true,
+        );
+        assert!(!untaught(&app, &places));
+    }
 }

@@ -42,6 +42,8 @@ pub fn routes() -> Router<Arc<App>> {
 /// Script mode's "which project did this script become" answers from the handoff's record.
 pub fn register(app: &Arc<App>) {
     app.script
+        .set_shared_keys(crate::script::streamed::with_shared_keys);
+    app.script
         .set_edit_project(|app, id| project_for(app, id).map_or(Value::Null, Value::String));
 }
 
@@ -139,7 +141,7 @@ pub fn style_of(kind: &str) -> Style {
     }
 }
 
-fn mmss(seconds: f64) -> String {
+pub(crate) fn mmss(seconds: f64) -> String {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let whole = seconds.round().max(0.0) as u64;
     format!("{:02}:{:02}", whole / 60, whole % 60)
@@ -315,7 +317,7 @@ fn append_reuse(
 }
 
 /// A script as Edit's script blocks, or why it can't come over. `cases`: what `read_cases` read.
-fn to_parsed(given: &Value, cases: &Cases) -> Result<Parsed, String> {
+pub(crate) fn to_parsed(given: &Value, cases: &Cases) -> Result<Parsed, String> {
     let files = recordings(given)?;
     let mut blocks = Vec::new();
     let mut reused: Vec<String> = Vec::new();
@@ -625,8 +627,10 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
             )
             .await?;
         }
-        crate::script::streamed::keep_shared(dir, Some(&file), &source, &key);
-        if crate::cloud_media::ready_original(record.as_ref()).is_none() {
+        let pending =
+            crate::cloud_media::ready_original(record.as_ref()).as_deref() != Some(key.as_str());
+        crate::script::streamed::remember(dir, Some(&file), &source, &key, pending);
+        if pending {
             crate::cloud_media::upload_later(
                 app,
                 crate::cloud_media::Upload {
@@ -660,25 +664,7 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
                                 == Some(key.as_str())
                         })
                     {
-                        let _ = app.script.update(
-                            &dir,
-                            |kept| {
-                                if let Some(current) = kept
-                                    .get_mut("parts")
-                                    .and_then(Value::as_array_mut)
-                                    .and_then(|p| {
-                                        p.iter_mut().find(|p| {
-                                            text(p, "url") == url && p.get("mediaSource").is_none()
-                                        })
-                                    })
-                                {
-                                    let fields = store::object(current);
-                                    fields.insert("mediaSource".into(), json!(source));
-                                    fields.insert("originalKey".into(), json!(key));
-                                }
-                            },
-                            false,
-                        );
+                        crate::script::streamed::landed(&app, &dir, &source, &key);
                     }
                     break;
                 }
@@ -779,6 +765,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     let count = parsed.blocks.len();
     let title = text(&given, "title").to_owned();
     let compilation = asked.get("compilation").and_then(Value::as_bool);
+    let hold = asked.get("hold") == Some(&Value::Bool(true));
     let (maker, name, script) = (Arc::clone(app), title.clone(), id.to_owned());
     let project = crate::routes::blocking(move || -> Result<String, String> {
         let live = maker.store.create_as(&name, style, frame, false)?;
@@ -796,6 +783,13 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
             .map(|_| ())
         });
         let made = made.and_then(|()| {
+            // A queued edit may import only once its requested hold is durable.
+            // Install it before attaching the script or publishing that change.
+            if hold {
+                crate::project_script::hold(maker.store.home(), &project).map_err(|error| {
+                    format!("Couldn't hold the narration for approval: {error}")
+                })?;
+            }
             maker
                 .store
                 .update(&project, "script", |made| {
@@ -818,15 +812,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     })
     .await
     .map_err(|error| error.message)??;
-    // `hold` (a queued edit's, script_auto_edit.rs): the narration is held before the import starts on it, never after.
-    if asked.get("hold") == Some(&Value::Bool(true)) {
-        if let Err(error) = crate::project_script::hold(app.store.home(), &project) {
-            diag::warn(
-                "script",
-                &format!("{project}: holding its narration: {error}"),
-            );
-        }
-    }
+    crate::script::sync::link(app, id, &project, &given);
     crate::project_script::start(app, &project, false);
     let mut made = imports(app.store.home());
     made.insert(id.to_owned(), json!(project));

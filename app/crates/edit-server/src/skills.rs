@@ -567,6 +567,7 @@ pub async fn save_skill(
             fields.insert("source".into(), json!(source));
         }
     }
+    library::note_project(&mut args);
     let saved = app.cloud.mutation("edit:saveLibraryVersion", &args).await?;
     forget(app);
     Ok(saved.get("n").and_then(Value::as_u64).unwrap_or(0))
@@ -617,6 +618,7 @@ pub async fn copy_item(app: &App, from: &Item, to_key: &str, reason: &str) -> Re
             }
         }
     }
+    library::note_project(&mut args);
     app.cloud
         .mutation("edit:saveLibraryVersion", &args)
         .await

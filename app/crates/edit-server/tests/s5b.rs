@@ -60,6 +60,8 @@ struct World {
     calls: Vec<(String, Value)>,
     // Reviews.
     versions: HashMap<String, i64>,
+    metadata: HashMap<String, Value>,
+    reject_transcript: bool,
     open: HashMap<String, Value>,
     review_notes: Vec<Value>,
     // Notes on an edit.
@@ -75,6 +77,7 @@ struct World {
     drive_files: HashMap<String, (String, Vec<u8>)>,
     folder: Vec<(String, String, String)>,
     sessions: HashMap<String, (String, Value, Option<String>)>,
+    drive_prefix: Option<Vec<u8>>,
     made: u32,
     permissions: Vec<String>,
     // GitHub and the accounts site.
@@ -146,7 +149,7 @@ async fn r2(
                 Some(bytes) => {
                     let size = bytes.len();
                     world.objects.insert(to, bytes);
-                    json!({ "size": size })
+                    json!({ "ok": true, "size": size })
                 }
                 None => return refused(StatusCode::NOT_FOUND, "NoSuchKey"),
             }
@@ -190,6 +193,9 @@ async fn r2(
 }
 
 async fn object_put(State(mock): State<Mock>, Path(key): Path<String>, bytes: Bytes) -> Response {
+    if key.ends_with("/transcript.json") && mock.world.lock().unwrap().reject_transcript {
+        return refused(StatusCode::FORBIDDEN, "transcript refused");
+    }
     let etag = format!("\"e{}\"", bytes.len());
     mock.world
         .lock()
@@ -275,6 +281,7 @@ async fn convex(State(mock): State<Mock>, Json(body): Json<Value>) -> Response {
                 *version += 1;
                 *version
             };
+            world.metadata.insert(source.clone(), args["meta"].clone());
             let review = format!("rev-{source}");
             world.open.insert(
                 source.clone(),
@@ -298,7 +305,20 @@ async fn convex(State(mock): State<Mock>, Json(body): Json<Value>) -> Response {
                 .filter(|note| note["sourceId"] == json!(source))
                 .cloned()
                 .collect();
-            json!({ "notes": notes, "title": "a review" })
+            let versions = world
+                .metadata
+                .get(&source)
+                .map(|meta| json!([{"n":world.versions[&source],"meta":meta}]))
+                .unwrap_or(json!([]));
+            json!({ "notes": notes, "title": "a review","versions":versions })
+        }
+        "reviews:setMeta" => {
+            if let Some(meta) = world.metadata.get_mut(&source) {
+                meta.as_object_mut()
+                    .unwrap()
+                    .extend(args["meta"].as_object().unwrap().clone());
+            }
+            json!({})
         }
         "reviews:approve" => {
             let approved = json!({ "version": args["version"], "by": args["by"], "at": now_ms() });
@@ -463,11 +483,30 @@ async fn google(
             let Some((name, _, replacing)) = world.sessions.get(session).cloned() else {
                 return StatusCode::NOT_FOUND.into_response();
             };
+            let mut upload = body.to_vec();
+            if let Some(prefix) = world.drive_prefix.as_ref() {
+                let range = headers
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if range.starts_with("bytes */") {
+                    return (
+                        StatusCode::PERMANENT_REDIRECT,
+                        [("range", format!("bytes=0-{}", prefix.len() - 1))],
+                    )
+                        .into_response();
+                }
+                if !range.starts_with(&format!("bytes {}-", prefix.len())) {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                upload.splice(0..0, prefix.clone());
+                world.drive_prefix = None;
+            }
             let id = replacing.unwrap_or_else(|| {
                 world.made += 1;
                 format!("upfile{:08}", world.made)
             });
-            world.drive_files.insert(id.clone(), (name, body.to_vec()));
+            world.drive_files.insert(id.clone(), (name, upload));
             return Json(json!({ "id": id })).into_response();
         }
         if !target.is_empty() && !world.drive_files.contains_key(&target) {
@@ -520,7 +559,9 @@ async fn google(
     if query.contains("fields=trashed") {
         return Json(json!({ "trashed": false })).into_response();
     }
-    Json(json!({ "name": name })).into_response()
+    let sum = format!("{:x}", md5::Md5::digest(&bytes));
+    Json(json!({ "name": name,"size":bytes.len().to_string(),"version":"1","md5Checksum":sum }))
+        .into_response()
 }
 
 async fn releases(State(mock): State<Mock>) -> Json<Value> {
@@ -705,6 +746,24 @@ fn reviews_json(home: &Home) -> Value {
 }
 
 // ── The machines line and the team's feed ──
+
+// On a single thread the actor cannot handle the second subscription
+// until the next await, even though the first already has a healthy line.
+#[tokio::test]
+async fn an_open_socket_does_not_make_a_pending_subscription_live() {
+    let _turn = SERIAL.lock().await;
+    let (base, _mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let line = machines_line::line(&client.app, &base);
+    let first = line.follow(Arc::new(|_| {}));
+    until("the first listener is live", || first.live()).await;
+    team_feed::start(&client.app);
+    assert!(!team_feed::live(&client.app));
+    until("the team listener is live", || team_feed::live(&client.app)).await;
+    team_feed::stop(&client.app);
+    line.close();
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_line_watches_pings_reconnects_and_carries_the_teams_feed() {
@@ -930,6 +989,137 @@ async fn notes_on_an_edit_need_the_cloud_and_round_trip_through_it() {
     assert_eq!(client.get(&path).await.json(), json!([]));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_multilingual_share_keeps_its_order_downloads_and_destination() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let project = client.new_project("Translated").await;
+    let target = client.new_project("Review owner").await;
+    let dir = home.path().join("exports");
+    let Some(path) = footage(&dir, "Spanish.mp4", 2) else {
+        eprintln!("no FFmpeg here: the multilingual share isn't tried");
+        return;
+    };
+    let english = dir.join("English.mp4");
+    let german = dir.join("German.mp4");
+    std::fs::copy(&path, &english).unwrap();
+    std::fs::copy(&path, &german).unwrap();
+    let app = &client.app;
+    let snapshot = home
+        .path()
+        .join("jobs")
+        .join(format!("share-{project}.json"));
+    std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+    // The live project has since changed. Only the snapshot has this clip.
+    let mut edit = (*app.store.get(&project).unwrap().project).clone();
+    edit.media.push(serde_json::from_value(json!({
+        "id":"recording","name":"Spanish","path":path,"kind":"audio","duration":3,"has_audio":true
+    })).unwrap());
+    edit.clips.push(
+        serde_json::from_value(json!({
+            "type":"audio","media":"recording","track":"a1","id":"speech","start":0,"duration":90,
+            "mutes":[{"from":0.3,"to":0.5}]
+        }))
+        .unwrap(),
+    );
+    let cached = app.media.paths(path.to_str().unwrap()).transcript;
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(
+        cached,
+        json!({"words":[
+            {"text":"private","start":0.2,"end":0.4},
+            {"text":"hola","start":1.0,"end":1.5},
+            {"text":"outside","start":2.1,"end":2.4}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&snapshot, serde_json::to_vec(&edit).unwrap()).unwrap();
+    let record: ExportRecord = serde_json::from_value(json!({
+        "path":path,"name":"Spanish.mp4","language":"es","finished_ms":now_ms(),"seconds":2.0,
+        "frames":60,"whole":true,"format":"mp4","timeline":"translated"
+    }))
+    .unwrap();
+    app.exports.remember(app.store.home(), &project, record);
+    let args = json!({"id":"test-share","into":target,"export":{},"path":path,"snapshot":snapshot,
+        "languages":["es","en","de"],"inLanguages":{"en":english,"de":german}});
+    let key = app.jobs.begin(
+        "share",
+        &project,
+        args.as_object().unwrap().clone(),
+        "",
+        Some("review copy"),
+    );
+    let resume = reviews::resumers(app).remove("share").unwrap();
+    mock.world.lock().unwrap().reject_transcript = true;
+    assert!(resume(app.jobs.get(&key).unwrap()).await.is_ok());
+    until("the failed upload stops", || {
+        !app.reviews.sharing_now(&project)
+    })
+    .await;
+    assert!(called(&mock, "reviews:publish").is_empty());
+    assert!(snapshot.exists());
+    assert!(!mock
+        .world
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .any(|key| key.ends_with("/video.mp4")));
+    let interrupted = app.jobs.get(&key).unwrap();
+    assert_eq!(interrupted.args["checked"], true);
+    mock.world.lock().unwrap().reject_transcript = false;
+    app.jobs.begin(
+        "share",
+        &project,
+        interrupted.args,
+        "",
+        interrupted.step.as_deref(),
+    );
+    assert!(resume(app.jobs.get(&key).unwrap()).await.is_ok());
+    until("all three downloads are named", || {
+        let world = mock.world.lock().unwrap();
+        let Some(meta) = world.metadata.get(&target) else {
+            return false;
+        };
+        meta["fullKey"].is_string()
+            && meta["languages"][1]["fullKey"].is_string()
+            && meta["languages"][2]["fullKey"].is_string()
+    })
+    .await;
+    assert_eq!(called(&mock, "reviews:publish").len(), 1);
+    let state = reviews_json(&home);
+    assert!(state["shared"][&project].is_null());
+    assert_eq!(
+        state["shared"][&target]["versions"][0]["exportProject"],
+        project
+    );
+    assert_eq!(reviews::next_share(app, &target), (2, false));
+    let world = mock.world.lock().unwrap();
+    let meta = &world.metadata[&target];
+    let transcript: Value =
+        serde_json::from_slice(&world.objects[meta["transcriptKey"].as_str().unwrap()]).unwrap();
+    assert_eq!(
+        transcript["words"],
+        json!([{"t":"hola","s":1000,"e":1500,"who":"Narrator"}])
+    );
+    let langs = &meta["languages"];
+    assert_eq!(langs[0], json!({"code":"es","original":true}));
+    for (at, code) in [(1, "en"), (2, "de")] {
+        let entry = &langs[at];
+        assert_eq!(entry["code"], code);
+        assert_eq!(entry["durationMs"], 2000);
+        for field in ["key", "posterKey", "waveformKey", "fullKey"] {
+            assert!(
+                !world.objects[entry[field].as_str().unwrap()].is_empty(),
+                "{entry}"
+            );
+        }
+    }
+}
+
 // ── Reviews and shares ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1029,6 +1219,22 @@ async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
     let shared = &state["shared"][&id];
     assert_eq!(shared["reviewId"], format!("rev-{id}"));
     assert_eq!(shared["url"], "https://review.test/r/c1x");
+    assert_eq!(
+        reviews::review_target(&client.app, "https://review.test/r/c1x?at=4")
+            .await
+            .unwrap(),
+        id
+    );
+    for link in [
+        "https://review.test/r/",
+        "https://review.test/r/c1",
+        "https://review.test/r/c1x/more",
+    ] {
+        assert!(
+            reviews::review_target(&client.app, link).await.is_err(),
+            "{link}"
+        );
+    }
     assert_eq!(shared["versions"][0]["n"], 1);
     assert_eq!(
         shared["versions"][0]["path"],
@@ -2134,4 +2340,276 @@ fn a_single_program_rollback_replaces_the_cli_and_retires_the_server() {
         std::fs::read_to_string(bin.path().join("edit-server.prev")).unwrap(),
         "server"
     );
+}
+#[tokio::test]
+async fn archive_restarts_verify_the_file_and_never_replace_a_newer_export() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    let id = "movie";
+    let path = home.path().join("movie.mp4");
+    let remote = "edit/exports/movie/movie.mp4";
+    let bytes = noise(4096, 11);
+    std::fs::write(&path, &bytes).unwrap();
+    remember(&client, id, &path, 30);
+    let record = app.exports.list(app.store.home(), id).remove(0).0;
+    let args = json!({"output":path,"key":remote,"record":record});
+    let resume = edit_server::exports::resumers(app)
+        .remove("archive")
+        .unwrap();
+    let run = || {
+        app.jobs.begin(
+            "archive",
+            id,
+            args.as_object().unwrap().clone(),
+            "",
+            Some("uploading"),
+        )
+    };
+    let job = run();
+    assert!(resume(app.jobs.get(&job).unwrap()).await.is_ok());
+    until("archive confirmed", || app.jobs.get(&job).is_none()).await;
+    let saved = app.exports.list(app.store.home(), id).remove(0).0;
+    assert_eq!(saved.cloud_key.as_deref(), Some(remote));
+    assert_eq!(mock.world.lock().unwrap().objects[remote], bytes);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // Killed after verification but before exports.json was updated. The
+    // already uploaded version is rediscovered even if the file has gone.
+    app.exports.remember(app.store.home(), id, record.clone());
+    std::fs::remove_file(&path).unwrap();
+    let job = run();
+    assert!(resume(app.jobs.get(&job).unwrap()).await.is_ok());
+    until("archive rediscovered", || app.jobs.get(&job).is_none()).await;
+    assert_eq!(app.exports.list(app.store.home(), id).remove(0).0, saved);
+    for endpoint in ["/api/projects/movie/exports/file", "/api/exports/file"] {
+        let response = client
+            .get(&format!("{endpoint}?path={}", path.display()))
+            .await;
+        assert_eq!(response.status, StatusCode::FOUND);
+    }
+    let mut wrong = saved.clone();
+    wrong.cloud_key = Some("edit/exports/someone-else/movie.mp4".to_owned());
+    app.exports.remember(app.store.home(), id, wrong);
+    assert_eq!(
+        client
+            .get(&format!(
+                "/api/projects/movie/exports/file?path={}",
+                path.display()
+            ))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    app.exports.remember(app.store.home(), id, saved.clone());
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(remote.to_owned(), vec![1, 2, 3]);
+    assert!(reviews::fetch_export(app, id).await.is_err());
+    assert!(!path.exists());
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(remote.to_owned(), bytes.clone());
+    let fetched = reviews::fetch_export(app, id).await.unwrap();
+    assert_eq!(fetched["path"], path.to_string_lossy().as_ref());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    let mut replacement = record;
+    replacement.finished_ms += 1;
+    app.exports
+        .remember(app.store.home(), id, replacement.clone());
+    let job = run();
+    assert!(resume(app.jobs.get(&job).unwrap()).await.is_ok());
+    until("superseded archive crossed off", || {
+        app.jobs.get(&job).is_none()
+    })
+    .await;
+    assert_eq!(
+        app.exports.list(app.store.home(), id).remove(0).0,
+        replacement
+    );
+}
+
+#[tokio::test]
+async fn a_refused_cloud_copy_never_promises_a_missing_review_download() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    app.reviews.set_timing(|timing| timing.full_tries = 1);
+    let id = "video";
+    let remote = "edit/exports/video/missing.mp4";
+    let path = home.path().join("missing.mp4");
+    let record: ExportRecord = serde_json::from_value(json!({
+        "path":path,"name":"missing.mp4","finished_ms":1,"seconds":1,"bytes":4,
+        "frames":30,"whole":true,"format":"mp4","cloudKey":remote
+    }))
+    .unwrap();
+    app.exports.remember(app.store.home(), id, record);
+    let full = reviews::Full {
+        language: None,
+        name: "Video".to_owned(),
+        path: path.to_string_lossy().into_owned(),
+        key: "edit/reviews/video/test/full.mp4".to_owned(),
+    };
+    reviews::full_behind(app, id, &full, Some(1), id).await;
+    let calls = called(&mock, "reviews:setMeta");
+    assert!(!calls.is_empty());
+    assert!(calls
+        .iter()
+        .all(|args| !args["meta"]["fullKey"].is_string()));
+    assert!(app
+        .jobs
+        .list()
+        .iter()
+        .any(|job| job.kind == "full" && job.live()));
+
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(remote.to_owned(), vec![1, 2, 3, 4]);
+    reviews::full_behind(app, id, &full, Some(1), id).await;
+    assert_eq!(
+        mock.world.lock().unwrap().objects[&full.key],
+        vec![1, 2, 3, 4]
+    );
+    assert!(called(&mock, "reviews:setMeta")
+        .iter()
+        .any(|args| args["meta"]["fullKey"] == full.key));
+}
+
+#[tokio::test]
+async fn deleting_a_review_preserves_a_legacy_exports_last_copy() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    let id = "legacy";
+    let old = "edit/reviews/legacy/old/full.mp4";
+    let path = home.path().join("video.mp4");
+    let record: ExportRecord = serde_json::from_value(json!({
+        "path":path,"name":"video.mp4","finished_ms":1,"seconds":1,
+        "bytes":4,"frames":30,"whole":true,"format":"mp4","cloudKey":old
+    }))
+    .unwrap();
+    app.exports.remember(app.store.home(), id, record);
+    reviews::update(app, |state| {
+        state.insert(
+            "shared".into(),
+            json!({"legacy":{"url":"https://review.local/r/old","reviewId":"old","versions":[]}}),
+        );
+    });
+    assert!(reviews::remove_link(app, id).await.is_err());
+    assert!(called(&mock, "reviews:remove").is_empty());
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(old.to_owned(), vec![3, 4, 5, 6]);
+    reviews::remove_link(app, id).await.unwrap();
+    let key = app
+        .exports
+        .list(app.store.home(), id)
+        .remove(0)
+        .0
+        .cloud_key
+        .unwrap();
+    assert!(key.starts_with("edit/exports/legacy/"));
+    assert_eq!(mock.world.lock().unwrap().objects[&key], vec![3, 4, 5, 6]);
+    assert!(!mock.world.lock().unwrap().objects.contains_key(old));
+}
+
+#[tokio::test]
+async fn drive_resume_asks_the_saved_session_and_only_sends_missing_bytes() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    drive::forget();
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = client.new_project("Drive resume").await;
+    let file = home.path().join("export.mp4");
+    let bytes = noise(300_000, 4);
+    std::fs::write(&file, &bytes).unwrap();
+    remember(&client, &id, &file, 60);
+    let uri=format!("{base}/v1/google/www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=already");
+    let stamp = file
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let args = json!({"path":file,"session":{"uri":uri,"size":bytes.len(),"mtime_ms":stamp}});
+    {
+        let mut remote = mock.world.lock().unwrap();
+        remote.sessions.insert(
+            "already".to_owned(),
+            ("resume.mp4".to_owned(), json!([]), None),
+        );
+        remote.drive_prefix = Some(bytes[..262_144].to_vec());
+    }
+    let app = &client.app;
+    let restart = drive::resumers(app).remove("drive").unwrap();
+    let key = app
+        .jobs
+        .begin("drive", &id, args.as_object().unwrap().clone(), "", None);
+    assert!(restart(app.jobs.get(&key).unwrap()).await.is_ok());
+    until("Drive resumed", || app.jobs.get(&key).is_none()).await;
+    let linked = app.store.get(&id).unwrap().project.drive.clone().unwrap();
+    {
+        let remote = mock.world.lock().unwrap();
+        assert_eq!(remote.sessions.len(), 1);
+        assert_eq!(remote.drive_files[&linked.file_id].1, bytes);
+    }
+    std::fs::write(&file, b"a new recording").unwrap();
+    app.jobs
+        .begin("drive", &id, args.as_object().unwrap().clone(), "", None);
+    assert!(matches!(
+        restart(app.jobs.get(&key).unwrap()).await,
+        Err(edit_server::jobs::Resume::Gone(_))
+    ));
+    assert_eq!(mock.world.lock().unwrap().sessions.len(), 1);
+}
+
+#[tokio::test]
+async fn a_restarted_download_does_not_publish_a_same_size_replacement() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    app.reviews.set_timing(|timing| timing.full_tries = 1);
+    let path = home.path().join("cut.mp4");
+    std::fs::write(&path, b"new!").unwrap();
+    let file = reviews::Full {
+        language: None,
+        key: "edit/reviews/video/abc/full.mp4".to_owned(),
+        name: "Video".to_owned(),
+        path: path.to_string_lossy().into_owned(),
+    };
+    let args =
+        json!({"name":file.name,"path":path,"key":file.key,"version":1,"modifiedNs":"1","bytes":4});
+    app.jobs.begin(
+        "full",
+        "video",
+        args.as_object().unwrap().clone(),
+        &file.key,
+        Some("uploading"),
+    );
+    reviews::full_behind(app, "video", &file, Some(1), "video").await;
+    assert!(!mock.world.lock().unwrap().objects.contains_key(&file.key));
+    assert!(called(&mock, "reviews:setMeta")
+        .iter()
+        .all(|args| !args["meta"]["fullKey"].is_string()));
+    assert_eq!(std::fs::read(&path).unwrap(), b"new!");
 }

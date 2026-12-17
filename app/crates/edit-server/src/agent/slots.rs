@@ -76,8 +76,10 @@ impl Drop for Slot {
 
 /// A slot for a new turn on `project`, taken now, or why it waits (`cap` and `memory` stand in, in tests).
 pub fn take_slot(app: &Arc<App>, project: &str, cap: usize, memory: Level) -> Result<Slot, String> {
+    let _claim = app.scheduler.agent_claim.lock();
     let running = app.agent.running_projects();
     if running.iter().any(|one| one == project) {
+        app.scheduler.memory_wait(project, false);
         return Ok(Slot {
             app: None,
             ticket: 0,
@@ -103,9 +105,14 @@ pub fn take_slot(app: &Arc<App>, project: &str, cap: usize, memory: Level) -> Re
             )
         })
     });
-    if let Some(why) = why {
+    if let Some(mut why) = why {
+        why.push_str(
+            &app.scheduler
+                .memory_wait(project, busy < cap && memory != Level::Ok),
+        );
         return Err(why);
     }
+    app.scheduler.memory_wait(project, false);
     Ok(Slot {
         ticket: app.agent.take_slot_ticket(project),
         app: Some(Arc::clone(app)),

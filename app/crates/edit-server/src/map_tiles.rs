@@ -642,6 +642,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_transient_tile_statuses_retry_and_quota_refusals_do_not() {
+        for code in [408, 425, 500, 502, 503, 504] {
+            assert!(retry_tile_status(code));
+        }
+        for code in [200, 400, 401, 403, 404, 429] {
+            assert!(!retry_tile_status(code));
+        }
+    }
+
+    #[test]
     fn max_age_is_read_from_cache_control() {
         assert_eq!(max_age_of(Some("private, max-age=14400")), Some(14_400));
         assert_eq!(max_age_of(Some("max-age=999999")), Some(LONGEST_S));

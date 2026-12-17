@@ -133,6 +133,35 @@ impl Reviews {
         self.sharing.lock().insert(id.to_owned(), line.to_owned());
     }
 
+    fn export_status(&self, id: &str, event: &Value) {
+        let mut shares = self.sharing.lock();
+        let Some(current) = shares.get_mut(id) else {
+            return;
+        };
+        if current == "cancelling" {
+            return;
+        }
+        match text_of(event, "state") {
+            Some("queued") => {
+                *current = text_of(event, "waiting")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("queued for export")
+                    .to_owned()
+            }
+            Some("running") => {
+                *current = text_of(event, "phase")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let percent =
+                            event.get("progress").and_then(Value::as_f64).unwrap_or(0.) * 100.;
+                        format!("exporting {}%", percent.round())
+                    })
+            }
+            _ => {}
+        }
+    }
+
     fn stop_of(&self, id: &str) -> Arc<Stop> {
         Arc::clone(self.stops.lock().entry(id.to_owned()).or_default())
     }
@@ -331,7 +360,14 @@ pub fn next_share(app: &App, project: &str) -> (i64, bool) {
     let state = read(app);
     let versions = versions_of(shared_of(&state, project));
     let latest = versions.iter().map(n_of).max().unwrap_or(0);
-    let replace = !versions.is_empty() && on_latest(&state, project) == 0;
+    // An approved cut stays approved. Another project's upload also lives
+    // under that project's storage prefix, so never overwrite it in place.
+    let replace = versions.iter().any(|one| {
+        n_of(one) == latest && text_of(one, "exportProject").is_none_or(|owner| owner == project)
+    }) && shared_of(&state, project)
+        .and_then(|v| v.get("approved"))
+        .is_none_or(Value::is_null)
+        && on_latest(&state, project) == 0;
     (if replace { latest } else { latest + 1 }, replace)
 }
 
@@ -927,6 +963,7 @@ pub fn cancel_share(app: &App, project: &str) -> bool {
     } else if listed {
         // Cut short by a restart and not carried on yet: nothing runs to stop, so its listing goes.
         app.jobs.end(&share_key(project));
+        let _ = std::fs::remove_file(snapshot_path(app, project));
     }
     if exporting {
         app.exports.cancel(project);
@@ -1044,9 +1081,23 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
         },
     );
     let ran = run_share_steps(app, project).await;
-    let home = app.store.home();
+    let tell = |title: &str, detail: String| {
+        let name = app.store.get(project).map_or_else(
+            || "Untitled project".to_owned(),
+            |live| live.project.name.clone(),
+        );
+        app.platform.window.notify(crate::window::Notice {
+            key: format!("share:{project}:{}", now_ms()),
+            title: title.into(),
+            body: format!("{name}{detail}"),
+            path: format!("/p/{project}"),
+        });
+    };
     match &ran {
-        Ok(_) => span.end("ok", None),
+        Ok(published) => {
+            tell("Shared for review", format!(" v{}", published.version));
+            span.end("ok", None)
+        }
         Err(message) => {
             let cancelled = message == CANCELLED
                 || message == EXPORT_CANCELLED
@@ -1060,6 +1111,7 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                 let person = message.starts_with("export the whole edit first")
                     || message.starts_with("that isn't one of this project's")
                     || message.starts_with("nothing shared yet")
+                    || message.starts_with("the edit this share took is gone")
                     || message.starts_with("no such project")
                     || message.starts_with("the review copy came out wrong");
                 if !person && kind.is_none_or(crate::failure::waits_by_itself) {
@@ -1087,6 +1139,12 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                         Some(crate::config::BUILD),
                     );
                 }
+                if share_job(app, project).is_some_and(|job| job.state == State::Failed) {
+                    tell(
+                        "Sharing stopped",
+                        format!(": {}", crate::window::notices::line(message)),
+                    );
+                }
                 span.fail(message);
             }
         }
@@ -1094,8 +1152,10 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
     app.reviews.sharing.lock().remove(project);
     app.reviews.dropped.lock().remove(project);
     app.reviews.stops.lock().remove(project);
-    if !share_job(app, project).is_some_and(|job| job.live()) {
-        let _ = std::fs::remove_file(home.join("jobs").join(format!("share-{project}.json")));
+    // A failed upload may be resumed after an update. Keep its exact edit
+    // until publication, cancellation or the next request for this project.
+    if !share_job(app, project).is_some_and(|job| job.live() || job.state == State::Failed) {
+        let _ = std::fs::remove_file(snapshot_path(app, project));
     }
     let cancelled = matches!(&ran, Err(message) if message == EXPORT_CANCELLED);
     ran.map_err(|message| {
@@ -1116,7 +1176,7 @@ async fn run_share_steps(app: &Arc<App>, project: &str) -> Result<Published, Str
     if first.contains_key("export") && !first.contains_key("path") {
         // Each language brought up to date before the edit is taken: the edit taken is then every language's.
         for code in languages_in(&first) {
-            if code == ORIGINAL {
+            if first.contains_key("snapshot") || code == ORIGINAL {
                 continue;
             }
             app.reviews
@@ -1205,6 +1265,11 @@ fn export_asked(
     Ok((options, text_of(&export, "watermark").map(str::to_owned)))
 }
 
+// A whole render of this timeline must never stand in for an opening after a restart.
+fn same_span(record: &ExportRecord, plan: &edit_engine::export::Plan) -> bool {
+    record.start.unwrap_or(0) == plan.start && record.frames == plan.end - plan.start
+}
+
 /// The share's export: one already made of the same edit since the share began, else exported now (followed when
 /// one of the same picture is already running).
 async fn export_step(
@@ -1222,13 +1287,16 @@ async fn export_step(
         Some(edit) => {
             // Carried on: an export of this edit that finished after the share began is it.
             let began = share_job(app, project).map_or_else(now_ms, |job| job.started_ms);
-            let timeline = exports::timeline_hash(&in_language(&edit, &own));
+            let primary = in_language(&edit, &own);
+            let timeline = exports::timeline_hash(&primary);
+            let (options, _) = export_asked(args)?;
+            let plan = edit_engine::export::plan(&options, &primary, true)?;
             let made = app
                 .exports
                 .list(&home, project)
                 .into_iter()
                 .find(|(record, missing)| {
-                    record.whole
+                    same_span(record, &plan)
                         && !missing
                         && record.timeline.as_deref() == Some(timeline.as_str())
                         && record.language.as_deref().unwrap_or(ORIGINAL) == own
@@ -1245,6 +1313,9 @@ async fn export_step(
                 return Ok(made.path);
             }
             edit
+        }
+        None if args.contains_key("snapshot") => {
+            return Err("the edit this share took is gone: share again".into())
         }
         None => {
             // Never a clear picture where a graphic is, or a slowed shot half smoothed.
@@ -1394,6 +1465,7 @@ async fn export_end(
                 if text_of(&value, "type") != Some("export") || text_of(&value, "id") != Some(project) {
                     continue;
                 }
+                app.reviews.export_status(project,&value);
                 match text_of(&value, "state") {
                     Some("running") => app.jobs.beat(&share_key(project)),
                     Some("done") => {
@@ -1560,12 +1632,31 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         return Err("nothing shared yet to replace".to_owned());
     }
     // The project can change while it renders. Every review asset describes the same snapshot.
-    let edit = kept_edit(app, project, &args).unwrap_or_else(|| (*live.project).clone());
-    let primary = in_language(&edit, &own);
+    let edit = match kept_edit(app, project, &args) {
+        Some(edit) => edit,
+        // Older builds discarded the snapshot on upload failure. A retry
+        // may still use the live edit if its hash matches the recorded file.
+        None if args.contains_key("snapshot")
+            && chosen.timeline.as_deref()
+                != Some(exports::timeline_hash(&in_language(&live.project, &own)).as_str()) =>
+        {
+            return Err("the edit this share took is gone: share again".into())
+        }
+        None => (*live.project).clone(),
+    };
+    let mut primary = in_language(&edit, &own);
     let exported_timeline = chosen
         .timeline
         .clone()
         .unwrap_or_else(|| exports::timeline_hash(&primary));
+    // A pre-rendered file can predate the live project. Never describe an
+    // old export with today's dialogue, blur names or newly added scenes.
+    if !args.contains_key("snapshot")
+        && chosen.timeline.as_deref() != Some(exports::timeline_hash(&primary).as_str())
+    {
+        primary.clips.clear();
+        primary.script = None;
+    }
     let made_of = if chosen.whole {
         exported_timeline.clone()
     } else {
@@ -1575,7 +1666,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         .as_ref()
         .and_then(|latest| text_of(latest, "timeline"))
         .map_or_else(|| made_of.clone(), str::to_owned);
-    let clips: Value = std::fs::read(exports::map_file(&home, &exported_timeline))
+    let mut clips: Value = std::fs::read(exports::map_file(&home, &exported_timeline))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(Value::is_array)
@@ -1585,6 +1676,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 .map(|(id, start, duration)| json!([id, start, duration]))
                 .collect::<Vec<_>>())
         });
+    limit_review(&mut primary, &mut clips, chosen.frames);
     let fps = primary.fps();
     let work = home.join("cache").join("reviews").join(project);
     std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
@@ -1592,9 +1684,18 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let poster = work.join(format!("{made_of}.jpg"));
     let stop = app.reviews.stop_of(project);
     let prefix = format!("edit/reviews/{project}/{timeline}");
-    let full_key = full_key_of(&prefix, &chosen.path);
+    // The review link keeps its video and poster keys. Everything referenced
+    // through metadata can change atomically, including same-size downloads.
+    let share_id = args.get("id").and_then(Value::as_str).unwrap_or_default();
+    let assets = if replace && !share_id.is_empty() {
+        format!("{prefix}/{share_id}")
+    } else {
+        prefix.clone()
+    };
+    let full_key = full_key_of(&assets, &chosen.path);
     let seconds = chosen.frames as f64 / fps;
     let exported = PathBuf::from(&chosen.path);
+    crate::drives::require(&exported).await?;
     let made = copy.exists() && poster.exists();
     if !(args.get("checked") == Some(&Value::Bool(true)) && made) {
         app.reviews.say(project, "making the review copy");
@@ -1608,10 +1709,35 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             fetch_back(app, project, &chosen).await?;
             app.reviews.say(project, "making the review copy");
         }
+        let copying = std::time::Instant::now();
         good_copy(app, project, None, &exported, &copy, fps, &stop).await?;
         poster_of(&primary, seconds, &exported, &poster, &stop).await?;
         app.reviews.halted(project)?;
+        crate::export_speeds::note_copy(&home, seconds, copying.elapsed().as_secs_f64());
         step(app, project, "uploading", one("checked", json!(true)));
+    }
+    // Prepare the description and other languages before touching the live
+    // video and poster. A transcript or translation failure leaves them intact.
+    app.reviews.say(project, "describing it");
+    let describing = std::time::Instant::now();
+    let extra = describe(app, &primary, &exported, &copy, &assets, &clips, &stop).await?;
+    app.reviews.halted(project)?;
+    let described = describing.elapsed();
+    // Each other language's files, beside the version's own.
+    let mut entries = vec![json!({ "code": own, "original": true })];
+    let mut fulls = Vec::new();
+    for code in &others {
+        let (path, entry) = language_up(app, project, &edit, code, &assets, &work, &stop).await?;
+        fulls.push(Full {
+            language: Some(code.clone()),
+            name: format!("{} ({})", live.project.name, language_name(code)),
+            key: full_key_of(&format!("{assets}/{code}"), &path),
+            path,
+        });
+        entries.push(entry);
+    }
+    if others.is_empty() {
+        entries.clear();
     }
     if args_of(app, project)?.get("uploaded") != Some(&Value::Bool(true)) {
         app.reviews.say(project, "uploading");
@@ -1619,10 +1745,16 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         app.reviews.halted(project)?;
         let video_key = format!("{prefix}/video.mp4");
         if !(resumed && !replace && already_up(app, &video_key, &copy).await) {
+            let sample = Arc::new(parking_lot::Mutex::new(
+                crate::export_speeds::Upload::default(),
+            ));
+            let measuring = sample.clone();
             let (reviews_app, id, key) =
                 (Arc::downgrade(app), project.to_owned(), share_key(project));
             let report: crate::cloud::Report = Arc::new(move |done, total| {
                 if let Some(app) = reviews_app.upgrade() {
+                    measuring.lock().tick(done, total);
+                    app.waits.note_upload(&key, done, total);
                     if total > 0 && !app.reviews.dropped.lock().contains(&id) {
                         app.reviews.say(
                             &id,
@@ -1635,10 +1767,13 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                     app.jobs.beat(&key);
                 }
             });
-            app.cloud
+            let sent = app
+                .cloud
                 .upload_file(&copy, &video_key, Some(report), Some(&stop.flag))
-                .await
-                .map_err(|error| stopped_or(&stop, error.to_string()))?;
+                .await;
+            app.waits.clear_upload(&share_key(project));
+            sent.map_err(|error| stopped_or(&stop, error.to_string()))?;
+            sample.lock().finished(&home);
         }
         app.reviews.halted(project)?;
         let poster_key = format!("{prefix}/poster.jpg");
@@ -1651,29 +1786,8 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         app.reviews.halted(project)?;
         step(app, project, "publishing", one("uploaded", json!(true)));
     }
-    // Each other language's files, beside the version's own.
-    let mut entries = vec![json!({ "code": own, "original": true })];
-    let mut fulls = Vec::new();
-    for code in &others {
-        let (path, entry) = language_up(app, project, &edit, code, &prefix, &work, &stop).await?;
-        fulls.push(Full {
-            language: Some(code.clone()),
-            name: format!("{} ({})", live.project.name, language_name(code)),
-            key: full_key_of(&format!("{prefix}/{code}"), &path),
-            path,
-        });
-        entries.push(entry);
-    }
-    if others.is_empty() {
-        entries.clear();
-    }
-    app.reviews.say(project, "describing it");
-    let extra = describe(app, &primary, &exported, &copy, &prefix, &clips, &stop).await;
-    app.reviews.halted(project)?;
+    let publishing = std::time::Instant::now();
     let duration_ms = (chosen.frames as f64 / fps * 1000.0).round() as i64;
-    let share_id = text_of(&Value::Object(args.clone()), "id")
-        .unwrap_or_default()
-        .to_owned();
     // When the video's edit was taken: as the share noted it, else now when the export is the edit as it is now, else
     // unknown, and no note is marked by it.
     let carries = args
@@ -1702,6 +1816,31 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     if let Some(latest) = latest {
         let n = n_of(&latest);
         let replaced_at = now_ms();
+        app.reviews.say(project, "publishing");
+        let mut meta = extra.clone();
+        // setMeta merges. A silent or fully censored replacement must lose the old words.
+        for field in ["transcriptKey", "waveformKey", "fullKey", "fullUpload"] {
+            meta.entry(field).or_insert(Value::Null);
+        }
+        meta.insert("downloadFolder".into(), json!(assets));
+        meta.insert("fps".to_owned(), json!(fps));
+        meta.insert("durationMs".to_owned(), json!(duration_ms));
+        meta.insert("timeline".to_owned(), json!(timeline));
+        meta.insert("share".to_owned(), json!(share_id));
+        meta.insert("replacedAt".to_owned(), json!(replaced_at));
+        meta.insert("languages".to_owned(), json!(entries));
+        app.cloud
+            .mutation(
+                "reviews:setMeta",
+                &json!({ "sourceId": project, "version": n, "meta": meta }),
+            )
+            .await
+            .map_err(|error| error.message())?;
+        crate::export_speeds::note_publish(
+            &home,
+            seconds,
+            (described + publishing.elapsed()).as_secs_f64(),
+        );
         let url = update(app, |state| {
             let shared = state
                 .get_mut("shared")
@@ -1726,21 +1865,6 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             }
             url
         });
-        app.reviews.say(project, "publishing");
-        let mut meta = extra.clone();
-        meta.insert("fps".to_owned(), json!(fps));
-        meta.insert("durationMs".to_owned(), json!(duration_ms));
-        meta.insert("timeline".to_owned(), json!(timeline));
-        meta.insert("share".to_owned(), json!(share_id));
-        meta.insert("replacedAt".to_owned(), json!(replaced_at));
-        meta.insert("languages".to_owned(), json!(entries));
-        app.cloud
-            .mutation(
-                "reviews:setMeta",
-                &json!({ "sourceId": project, "version": n, "meta": meta }),
-            )
-            .await
-            .map_err(|error| error.message())?;
         app.reviews.halted(project)?;
         crate::diag::info(
             "review",
@@ -1749,7 +1873,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         return Ok(published(app, &hand, n, &url, false, true));
     }
     let before = if resumed {
-        published_before(app, &source, &share_id).await
+        published_before(app, &source, share_id).await
     } else {
         None
     };
@@ -1767,6 +1891,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         }
         None => {
             let mut meta = extra;
+            meta.insert("downloadFolder".to_owned(), json!(assets));
             meta.insert("fps".to_owned(), json!(fps));
             meta.insert("durationMs".to_owned(), json!(duration_ms));
             meta.insert("timeline".to_owned(), json!(timeline));
@@ -1790,6 +1915,11 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 )
                 .await
                 .map_err(|error| error.message())?;
+            crate::export_speeds::note_publish(
+                &home,
+                seconds,
+                (described + publishing.elapsed()).as_secs_f64(),
+            );
             let (Some(review_id), Some(url), Some(version)) = (
                 text_of(&answer, "reviewId"),
                 text_of(&answer, "url"),
@@ -1800,7 +1930,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             (review_id.to_owned(), url.to_owned(), version)
         }
     };
-    let unchanged = versions_of(shared_of(&read(app), project))
+    let unchanged = versions_of(shared_of(&read(app), &source))
         .iter()
         .any(|one| n_of(one) == version);
     update(app, |state| {
@@ -1808,7 +1938,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         let Some(shared) = shared.as_object_mut() else {
             return;
         };
-        let was = shared.get(project);
+        let was = shared.get(&source);
         let mut versions: Vec<Value> = match was {
             Some(was) if text_of(was, "reviewId") == Some(review_id.as_str()) => {
                 versions_of(Some(was))
@@ -1818,6 +1948,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         versions.retain(|one| n_of(one) != version);
         versions.push(json!({
             "n": version,
+            "exportProject":project,
             "timeline": timeline,
             "made": made_of,
             "path": chosen.path,
@@ -1826,13 +1957,12 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             "clips": clips,
         }));
         let mut entry = json!({ "reviewId": review_id, "url": url, "versions": versions });
-        if let Some(approved) = was
-            .and_then(|was| was.get("approved"))
-            .filter(|_| was.and_then(|was| text_of(was, "reviewId")) == Some(review_id.as_str()))
-        {
+        if let Some(approved) = was.and_then(|was| was.get("approved")).filter(|_| {
+            unchanged && was.and_then(|was| text_of(was, "reviewId")) == Some(review_id.as_str())
+        }) {
             put(&mut entry, "approved", approved.clone());
         }
-        shared.insert(project.to_owned(), entry);
+        shared.insert(source.clone(), entry);
     });
     crate::diag::info(
         "review",
@@ -1875,12 +2005,41 @@ struct Hand {
     carries: u64,
 }
 
+fn full_identity(path: &Path) -> Option<(u64, u64)> {
+    let file = path.symlink_metadata().ok()?;
+    if !file.is_file() {
+        return None;
+    }
+    let time = file
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((file.len(), u64::try_from(time.as_nanos()).ok()?))
+}
+
+fn own_copy(key: &str, project: &str, path: &str) -> bool {
+    crate::cloud::valid_key(key)
+        && (key.starts_with(&format!("edit/exports/{project}/"))
+            || (key.starts_with(&format!("edit/reviews/{project}/"))
+                && key
+                    .rsplit_once('/')
+                    .is_some_and(|(folder, _)| full_key_of(folder, path) == key)))
+}
+
 /// A full-quality file's row in the job table.
 fn full_args(file: &Full, version: Option<i64>, source: &str, project: &str) -> Map<String, Value> {
     let mut args = Map::new();
     args.insert("name".to_owned(), json!(file.name));
     args.insert("path".to_owned(), json!(file.path));
     args.insert("key".to_owned(), json!(file.key));
+    // Bind the asynchronous upload to this export, even across restarts.
+    if crate::drives::answering(&file.path) {
+        if let Some((bytes, stamp)) = full_identity(Path::new(&file.path)) {
+            args.insert("bytes".into(), json!(bytes));
+            args.insert("modifiedNs".into(), json!(stamp.to_string()));
+        }
+    }
     if let Some(version) = version {
         args.insert("version".to_owned(), json!(version));
     }
@@ -1903,7 +2062,7 @@ fn published(
     replaced: bool,
 ) -> Published {
     let _ = std::fs::remove_file(&hand.copy);
-    let full = full_args(&hand.full, Some(version), &hand.source, &hand.project);
+    let files = std::iter::once(&hand.full).chain(&hand.others);
     let mut said = json!({ "version": version, "url": url });
     if unchanged {
         put(&mut said, "unchanged", json!(true));
@@ -1913,13 +2072,15 @@ fn published(
     }
     app.jobs.hand_off(
         &share_key(&hand.project),
-        (
-            "full",
-            &hand.project,
-            full,
-            &hand.full.key,
-            Some("uploading"),
-        ),
+        "full",
+        &hand.project,
+        files.clone().map(|file| {
+            (
+                file.key.as_str(),
+                full_args(file, Some(version), &hand.source, &hand.project),
+            )
+        }),
+        Some("uploading"),
         Some(Settled {
             step: Some("published".to_owned()),
             args: one("published", said),
@@ -1942,8 +2103,10 @@ fn published(
         Some(data),
     );
     // The notes whose fixes this version carries read as fixed on the review now, whoever asked for the share.
-    crate::feedback::mark_carried(app, &hand.project, version, hand.carries);
-    for file in std::iter::once(&hand.full).chain(&hand.others) {
+    if hand.project == hand.source {
+        crate::feedback::mark_carried(app, &hand.project, version, hand.carries);
+    }
+    for file in files {
         let (app, file) = (Arc::clone(app), file.clone());
         let (project, source) = (hand.project.clone(), hand.source.clone());
         tokio::spawn(async move {
@@ -1969,7 +2132,10 @@ async fn already_up(app: &App, key: &str, file: &Path) -> bool {
     let Ok(Some(head)) = app.cloud.head(key).await else {
         return false;
     };
-    std::fs::metadata(file).is_ok_and(|meta| meta.len() == head.size)
+    crate::drives::settled(file).await
+        && tokio::fs::metadata(file)
+            .await
+            .is_ok_and(|meta| meta.len() == head.size)
 }
 
 /// The version this share (`id`) already published, when the restart came between the cloud taking it and this
@@ -1998,25 +2164,54 @@ async fn published_before(app: &App, project: &str, id: &str) -> Option<(String,
 
 // ── The review copy and its check ──
 
-/// An export only the cloud still has, brought back to its path: kept only when it's the size its record says.
-async fn fetch_back(app: &App, project: &str, record: &ExportRecord) -> Result<(), String> {
-    let path = PathBuf::from(&record.path);
-    let Some(key) = record.cloud_key.clone() else {
-        return Err("export the whole edit first: a review shares an export".to_owned());
-    };
-    until_cancelled(app, project, app.cloud.download(&key, &path, None))
-        .await?
-        .map_err(|error| error.to_string())?;
-    let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-    match record.bytes {
-        Some(bytes) if bytes != size => {
-            let _ = std::fs::remove_file(&path);
-            Err(format!(
-                "the archived export came back {size} bytes, not {bytes}"
-            ))
-        }
-        _ => Ok(()),
+/// Restore into an isolated staging folder. The download verifies its own
+/// object size, but the export record must agree too. A render finishing
+/// at this address during the download must not be overwritten or removed.
+async fn restore_export(app: &App, record: &ExportRecord, path: &Path) -> Result<u64, String> {
+    crate::drives::require(path).await?;
+    let key = record
+        .cloud_key
+        .as_deref()
+        .ok_or("export the whole edit first: a review shares an export")?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or("the export has no destination folder")?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|e| e.to_string())?;
+    let dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let temp = tempfile::NamedTempFile::new_in(dir.path())
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    app.cloud
+        .download(key, &temp, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let size = tokio::fs::metadata(&temp)
+        .await
+        .map_err(|e| e.to_string())?
+        .len();
+    if size == 0 {
+        return Err("the archived export was empty".to_owned());
     }
+    if let Some(bytes) = record.bytes.filter(|bytes| *bytes != size) {
+        return Err(format!(
+            "the archived export came back {size} bytes, not {bytes}"
+        ));
+    }
+    temp.persist_noclobber(path)
+        .map_err(|e| format!("could not restore {}: {e}", path.display()))?;
+    Ok(size)
+}
+async fn fetch_back(app: &App, project: &str, record: &ExportRecord) -> Result<(), String> {
+    until_cancelled(
+        app,
+        project,
+        restore_export(app, record, Path::new(&record.path)),
+    )
+    .await??;
+    Ok(())
 }
 
 /// The review copy of `exported` at `copy`, made unless one is kept, and never shared unless it plays as the export
@@ -2030,10 +2225,18 @@ async fn good_copy(
     fps: f64,
     stop: &Arc<Stop>,
 ) -> Result<(), String> {
+    let _encoder = crate::encoder::review();
+    let _pins = crate::file_pins::pin([exported, copy]);
+    let exported_lengths = until_cancelled(app, project, lengths_of(exported)).await?;
+    let progress = language.is_none().then(|| copy::Progress {
+        app: Arc::downgrade(app),
+        project: project.to_owned(),
+        duration: exported_lengths.video.unwrap_or(0.),
+    });
     if !copy.exists() {
         let folder = exports::chunk_folder(&app.store.cache_dir(), project);
         let reused = if language.is_none() {
-            copy::pieces(&folder, exported, copy, stop)
+            copy::pieces(&folder, exported, copy, stop, progress.as_ref())
                 .await
                 .unwrap_or_else(|error| {
                     crate::diag::warn("review", &format!("making a whole review copy: {error}"));
@@ -2044,7 +2247,7 @@ async fn good_copy(
         };
         app.reviews.halted(project)?;
         if !reused {
-            copy::whole(exported, copy, stop, true).await?;
+            copy::whole(exported, copy, stop, true, progress.as_ref()).await?;
         }
     }
     app.reviews.halted(project)?;
@@ -2052,8 +2255,13 @@ async fn good_copy(
         app.reviews.say(project, "checking the review copy");
         step(app, project, "copy check", Map::new());
     }
-    let exported_lengths = lengths_of(exported).await;
-    if let Some(why) = review_copy_problem(copy, &exported_lengths, fps, stop).await {
+    if let Some(why) = until_cancelled(
+        app,
+        project,
+        review_copy_problem(copy, &exported_lengths, fps, stop),
+    )
+    .await?
+    {
         crate::diag::warn(
             "review",
             &format!(
@@ -2061,8 +2269,14 @@ async fn good_copy(
             ),
         );
         let _ = std::fs::remove_file(copy);
-        copy::whole(exported, copy, stop, false).await?;
-        if let Some(why) = review_copy_problem(copy, &exported_lengths, fps, stop).await {
+        copy::whole(exported, copy, stop, false, progress.as_ref()).await?;
+        if let Some(why) = until_cancelled(
+            app,
+            project,
+            review_copy_problem(copy, &exported_lengths, fps, stop),
+        )
+        .await?
+        {
             let _ = std::fs::remove_file(copy);
             let which = language.map_or_else(String::new, |code| language_name(code) + " ");
             return Err(format!(
@@ -2105,10 +2319,16 @@ async fn language_up(
     let path = kept("inLanguages")
         .and_then(|path| path.as_str().map(str::to_owned))
         .ok_or_else(|| format!("its {name} export is missing: share again"))?;
-    if let Some(entry) = kept("translated") {
+    // A note can turn a replacement into a new version during a retry.
+    // Its files must be uploaded under that version's own prefix.
+    let video_key = format!("{prefix}/{code}/video.mp4");
+    if let Some(entry) =
+        kept("translated").filter(|v| text_of(v, "key") == Some(video_key.as_str()))
+    {
         return Ok((path, entry));
     }
     let exported = PathBuf::from(&path);
+    crate::drives::require(&exported).await?;
     if !exported.exists() {
         let listed = app.exports.list(app.store.home(), project);
         let record = listed.into_iter().find(|(record, _)| record.path == path);
@@ -2121,7 +2341,7 @@ async fn language_up(
         );
         fetch_back(app, project, &record).await?;
     }
-    let edit = in_language(edit, code);
+    let mut edit = in_language(edit, code);
     let fps = edit.fps();
     // Named by the edit in the language: a language made again under an unchanged edit never goes up as its old copy.
     let base = format!("{}-{code}", exports::timeline_hash(&edit));
@@ -2130,13 +2350,13 @@ async fn language_up(
     app.reviews
         .say(project, &format!("making the {name} review copy"));
     good_copy(app, project, Some(code), &exported, &copy, fps, stop).await?;
-    let seconds = lengths_of(&exported).await.video.unwrap_or(0.0);
+    let seconds = until_cancelled(app, project, lengths_of(&exported))
+        .await?
+        .video
+        .unwrap_or(0.0);
     poster_of(&edit, seconds, &exported, &poster, stop).await?;
     app.reviews.say(project, &format!("uploading {name}"));
-    let (video_key, poster_key) = (
-        format!("{prefix}/{code}/video.mp4"),
-        format!("{prefix}/{code}/poster.jpg"),
-    );
+    let poster_key = format!("{prefix}/{code}/poster.jpg");
     for (file, key) in [(&copy, &video_key), (&poster, &poster_key)] {
         let (weak, row) = (Arc::downgrade(app), share_key(project));
         let report: crate::cloud::Report = Arc::new(move |_, _| {
@@ -2151,7 +2371,9 @@ async fn language_up(
         app.reviews.halted(project)?;
     }
     let beside = format!("{prefix}/{code}");
-    let mut entry = describe(app, &edit, &exported, &copy, &beside, &Value::Null, stop).await;
+    let frames = (seconds * fps).round() as i64;
+    limit_review(&mut edit, &mut Value::Null, frames);
+    let mut entry = describe(app, &edit, &exported, &copy, &beside, &Value::Null, stop).await?;
     entry.remove("clipMap");
     entry.insert("code".to_owned(), json!(code));
     entry.insert("key".to_owned(), json!(video_key));
@@ -2173,6 +2395,15 @@ fn ffmpeg() -> String {
 
 /// Runs a share's tool to its end (its stdout), ended by the share's Cancel or past `most`.
 async fn run_tool(argv: Vec<String>, stop: &Arc<Stop>, most: Duration) -> Result<Vec<u8>, String> {
+    run_tool_reporting(argv, stop, most, None).await
+}
+
+async fn run_tool_reporting(
+    argv: Vec<String>,
+    stop: &Arc<Stop>,
+    most: Duration,
+    progress: Option<copy::Progress>,
+) -> Result<Vec<u8>, String> {
     let stop = Arc::clone(stop);
     tokio::task::spawn_blocking(move || {
         let (program, rest) = argv.split_first().ok_or("nothing to run")?;
@@ -2192,12 +2423,21 @@ async fn run_tool(argv: Vec<String>, stop: &Arc<Stop>, most: Duration) -> Result
                 out
             })
         };
-        let stdout = drain(
-            child
-                .stdout
-                .take()
-                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-        );
+        let stdout = match (progress, child.stdout.take()) {
+            (Some(progress), Some(pipe)) => std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    if let Some(us) = line
+                        .strip_prefix("out_time_us=")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        progress.update(us as f64 / 1_000_000.);
+                    }
+                }
+                Vec::new()
+            }),
+            (_, pipe) => drain(pipe.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>)),
+        };
         let stderr = drain(
             child
                 .stderr
@@ -2299,6 +2539,19 @@ pub async fn lengths_of(path: &Path) -> Lengths {
     }
 }
 
+// JS toFixed(1) breaks exact ties away from zero. At one decimal,
+// only the quarter and three-quarter ties are exactly representable.
+// Preserve the original float for all other values (10.35, for instance,
+// lies just below its decimal midpoint before any multiplication).
+fn review_seconds(value: f64) -> String {
+    let tail = value.fract().abs();
+    if tail == 0.25 || tail == 0.75 {
+        crate::stills::to_fixed(value, 1)
+    } else {
+        format!("{value:.1}")
+    }
+}
+
 /// Why `copy` can't stand for the export (`exported`), or `None` (review_check.ts `copyProblem`).
 pub fn copy_problem(copy: &Lengths, exported: &Lengths, fps: f64) -> Option<String> {
     let slack = (2.0 / fps).max(0.1);
@@ -2308,7 +2561,9 @@ pub fn copy_problem(copy: &Lengths, exported: &Lengths, fps: f64) -> Option<Stri
     if let Some(theirs) = exported.video {
         if (video - theirs).abs() > slack {
             return Some(format!(
-                "its picture runs {video:.1} s, the export's {theirs:.1} s"
+                "its picture runs {} s, the export's {} s",
+                review_seconds(video),
+                review_seconds(theirs)
             ));
         }
     }
@@ -2321,7 +2576,9 @@ pub fn copy_problem(copy: &Lengths, exported: &Lengths, fps: f64) -> Option<Stri
         (None, Some(_)) => return Some("it has no sound, the export has".to_owned()),
         (Some(audio), Some(theirs)) if (audio - theirs).abs() > slack => {
             return Some(format!(
-                "its sound runs {audio:.1} s, the export's {theirs:.1} s"
+                "its sound runs {} s, the export's {} s",
+                review_seconds(audio),
+                review_seconds(theirs)
             ));
         }
         _ => {}
@@ -2329,7 +2586,9 @@ pub fn copy_problem(copy: &Lengths, exported: &Lengths, fps: f64) -> Option<Stri
     if let Some(audio) = copy.audio {
         if (audio - video).abs() > 0.5 {
             return Some(format!(
-                "its sound runs {audio:.1} s and its picture {video:.1} s"
+                "its sound runs {} s and its picture {} s",
+                review_seconds(audio),
+                review_seconds(video)
             ));
         }
     }
@@ -2441,8 +2700,28 @@ async fn probe_fields(path: &Path) -> Map<String, Value> {
     out
 }
 
-/// What a review's version carries beside its video: the files' details, the censoring as ranges, the picture
-/// clips (a note is pinned to its footage), and a waveform of the copy's sound on R2.
+/// Only whole edits and openings are shareable. Bound the description and its
+/// saved picture map to the rendered frames before collecting any text.
+fn limit_review(project: &mut Project, clips: &mut Value, end: i64) {
+    project.clips.retain_mut(|clip| {
+        clip.duration = clip.duration.min(end.saturating_sub(clip.start));
+        clip.duration > 0
+    });
+    if let Some(rows) = clips.as_array_mut() {
+        rows.retain_mut(|row| {
+            let Some([_, start, duration]) = row.as_array_mut().map(Vec::as_mut_slice) else {
+                return false;
+            };
+            let (Some(start), Some(len)) = (start.as_i64(), duration.as_i64()) else {
+                return false;
+            };
+            let kept = len.min(end.saturating_sub(start));
+            *duration = json!(kept);
+            kept > 0
+        });
+    }
+}
+
 fn transcript(
     project: &Project,
     heard: &HashMap<String, crate::transcribe::Transcript>,
@@ -2455,6 +2734,7 @@ fn transcript(
             source_in,
             speed,
             volume_db,
+            mutes,
             ..
         } = &clip.content
         else {
@@ -2478,7 +2758,7 @@ fn transcript(
             .iter()
             .skip(first)
             .take_while(|w| w.start < to)
-            .filter(|w| w.end <= to)
+            .filter(|w| w.end <= to && !mutes.iter().any(|m| m.from < w.end && m.to > w.start))
         {
             let voice = word.speaker.as_deref().unwrap_or_default();
             let who = if narrator {
@@ -2508,14 +2788,17 @@ async fn describe(
     prefix: &str,
     clips: &Value,
     stop: &Arc<Stop>,
-) -> Map<String, Value> {
+) -> Result<Map<String, Value>, String> {
     let fps = project.fps();
     let ms = |frame: f64| (frame / fps * 1000.0).round() as i64;
     let mut out = Map::new();
-    let mut export = probe_fields(exported).await;
+    let mut export = until_cancelled(app, &project.id, probe_fields(exported)).await?;
     export.insert("renderedAt".to_owned(), json!(now_ms()));
     out.insert("export".to_owned(), Value::Object(export));
-    out.insert("review".to_owned(), Value::Object(probe_fields(copy).await));
+    out.insert(
+        "review".to_owned(),
+        Value::Object(until_cancelled(app, &project.id, probe_fields(copy)).await?),
+    );
     out.insert("clipMap".to_owned(), clips.clone());
     let sections = edit_core::sections(project)
         .parts
@@ -2527,24 +2810,22 @@ async fn describe(
         })
         .collect::<Vec<_>>();
     out.insert("sections".into(), Value::Array(sections));
-    let (reader, edit) = (Arc::clone(app), project.clone());
-    let words = tokio::task::spawn_blocking(move || {
-        let heard = crate::word_cuts::cached_transcripts(&reader, &edit, false);
-        transcript(&edit, &heard)
-    })
-    .await;
-    match words {
-        Ok(Some(body)) => {
+    if out.get("review").and_then(|v| v.get("audio")).is_some() {
+        let (reader, edit) = (Arc::clone(app), project.clone());
+        let words = tokio::task::spawn_blocking(move || {
+            let heard = crate::word_cuts::cached_transcripts(&reader, &edit, false);
+            transcript(&edit, &heard)
+        })
+        .await
+        .map_err(|error| format!("reading the transcript: {error}"))?;
+        if let Some(body) = words {
             let key = format!("{prefix}/transcript.json");
-            match app.cloud.upload_bytes(body, &key).await {
-                Ok(()) => {
-                    out.insert("transcriptKey".into(), json!(key));
-                }
-                Err(error) => crate::diag::warn("review", &format!("the transcript: {error}")),
-            }
+            app.cloud
+                .upload_bytes(body, &key)
+                .await
+                .map_err(|error| format!("uploading the transcript: {error}"))?;
+            out.insert("transcriptKey".into(), json!(key));
         }
-        Err(error) => crate::diag::warn("review", &format!("reading the transcript: {error}")),
-        Ok(None) => {}
     }
     // The censoring: muted words and blurs.
     let mut marks: Vec<(i64, Value)> = Vec::new();
@@ -2636,7 +2917,7 @@ async fn describe(
         }
         Err(error) => crate::diag::warn("review", &format!("the waveform: {error}")),
     }
-    out
+    Ok(out)
 }
 
 // ── The full-quality file ──
@@ -2656,7 +2937,27 @@ pub async fn full_behind(
         path,
         key,
     } = full;
-    let args = full_args(full, version, source, project);
+    let file = PathBuf::from(path);
+    let _pin = crate::file_pins::pin([&file]);
+    let mut args = full_args(full, version, source, project);
+    if let Some(prior) = app
+        .jobs
+        .get(&jobs::key_of("full", project, key))
+        .filter(|job| {
+            job.live() && job.args.get("path").and_then(Value::as_str) == Some(path.as_str())
+        })
+    {
+        for field in ["bytes", "modifiedNs", "up"] {
+            if let Some(value) = prior.args.get(field) {
+                args.insert(field.into(), value.clone());
+            }
+        }
+    }
+    let expected = args.get("bytes").and_then(Value::as_u64);
+    let stamp = args
+        .get("modifiedNs")
+        .and_then(Value::as_str)
+        .and_then(|v| v.parse::<u64>().ok());
     let job = app
         .jobs
         .begin("full", project, args, key, Some("uploading"));
@@ -2684,48 +2985,126 @@ pub async fn full_behind(
             }
         }
     };
-    let file = PathBuf::from(path);
-    let total = std::fs::metadata(&file).map_or(0, |meta| meta.len());
-    let _ = tell(json!({ "fullUpload": { "sent": 0, "total": total, "at": now_ms(), "since": now_ms(), "from": 0 } })).await;
+    if !key.starts_with(&format!("edit/reviews/{project}/")) || !own_copy(key, project, path) {
+        app.jobs.end(&job);
+        crate::diag::warn(
+            "review",
+            "discarded a download destination outside this project's review",
+        );
+        return;
+    }
+    let archived = app
+        .exports
+        .list(app.store.home(), project)
+        .into_iter()
+        .map(|(record, _)| record)
+        .find(|record| {
+            record.path == *path
+                && expected.is_none_or(|size| record.bytes == Some(size))
+                && stamp.is_none_or(|stamp| {
+                    record
+                        .rest
+                        .get("archiveModifiedNs")
+                        .and_then(Value::as_str)
+                        .is_none_or(|saved| saved.parse::<u64>().ok() == Some(stamp))
+                })
+        });
+    // A cloud copy can serve the review while the original drive is away.
+    let local = if crate::drives::settled(&file).await {
+        tokio::fs::metadata(&file).await.ok().map(|meta| meta.len())
+    } else {
+        None
+    };
+    let total = expected
+        .or(local)
+        .or_else(|| archived.as_ref().and_then(|record| record.bytes))
+        .unwrap_or(0);
+    let _ = tell(json!({ "fullUpload": { "folder": key.rsplit_once('/').map(|(folder, _)| folder), "sent": 0, "total": total, "at": now_ms(), "since": now_ms(), "from": 0 } })).await;
     let (tries, wait_ms) = {
         let timing = app.reviews.timing.read();
         (timing.full_tries.max(1), timing.full_wait_ms)
     };
     for attempt in 1..=tries {
+        app.waits.clear_upload(&job);
         let sent: Result<(), String> = async {
-            if !file.exists() {
-                // Not on this computer any more: its cloud copy, when it has one, is copied in the cloud instead.
-                let archived = app
-                    .exports
-                    .list(app.store.home(), project)
-                    .into_iter()
-                    .find(|(record, _)| record.path == *path)
-                    .and_then(|(record, _)| record.cloud_key);
-                let Some(archived) = archived else {
-                    return Err("nowhere".to_owned());
-                };
-                app.cloud
-                    .copy(&archived, key)
+            if total > 0
+                && app
+                    .cloud
+                    .head(key)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .ok()
+                    .flatten()
+                    .is_some_and(|head| head.size == total)
+            {
                 return Ok(());
             }
-            let there = app.cloud.head(key).await.ok().flatten();
-            if there.is_none_or(|there| there.size != total || total == 0) {
+            let available = crate::drives::require(&file).await;
+            let here = available.is_ok()
+                && tokio::fs::try_exists(&file)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            // An archive already holds the export. A refused copy (Ok(None))
+            // does not make a download available. Fall back to the file here.
+            if let Some(record) = &archived {
+                if let Some(from) = record.cloud_key.as_deref().filter(|from| {
+                    *from != key
+                        && own_copy(from, project, path)
+                        && record.bytes == Some(total)
+                        && total > 0
+                }) {
+                    match app.cloud.copy(from, key).await {
+                        Ok(Some(size)) if size > 0 && (total == 0 || size == total) => {
+                            return Ok(())
+                        }
+                        Ok(None) if !here => {
+                            return Err("the cloud could not copy the archived export".to_owned())
+                        }
+                        Ok(Some(_)) if !here => {
+                            return Err(
+                                "the cloud copy did not match the archived export".to_owned()
+                            )
+                        }
+                        Err(error) if !here => return Err(error.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            if !here {
+                available?;
+                return Err("nowhere".to_owned());
+            }
+            if total == 0 {
+                return Err("the full-quality file is empty".to_owned());
+            }
+            if stamp.is_some_and(|ns| full_identity(&file) != Some((total, ns))) {
+                return Err("nowhere".to_owned());
+            }
+            {
                 let (weak, job) = (Arc::downgrade(app), job.clone());
-                let report: crate::cloud::Report = Arc::new(move |_, _| {
+                let report: crate::cloud::Report = Arc::new(move |done, total| {
                     if let Some(app) = weak.upgrade() {
+                        app.waits.note_upload(&job, done, total);
                         app.jobs.beat(&job);
                     }
                 });
                 app.cloud
-                    .upload_file(&file, key, Some(report), None)
+                    .upload_behind(&file, key, Some(report), Some(&app.cloud_media.stopping))
                     .await
                     .map_err(|error| error.to_string())?;
+            }
+            if !app
+                .cloud
+                .head(key)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some_and(|head| head.size == total)
+            {
+                return Err("the cloud did not confirm the full-quality export's size".to_owned());
             }
             Ok(())
         }
         .await;
+        app.waits.clear_upload(&job);
         match sent {
             Ok(()) => {
                 if let (Some(version), Err(error)) = (
@@ -2741,6 +3120,25 @@ pub async fn full_behind(
                         ),
                     );
                     return;
+                }
+                // A share's export already lives in the cloud as the
+                // Download object. Remember it without replacing a separate
+                // archive, or following a share onto a different project.
+                if project == source && key.starts_with(&format!("edit/reviews/{project}/")) {
+                    if let Some(record) = archived
+                        .as_ref()
+                        .filter(|r| r.cloud_key.is_none() && r.bytes == Some(total))
+                    {
+                        if let Err(error) =
+                            app.exports
+                                .repoint(app.store.home(), project, record, key.clone())
+                        {
+                            crate::diag::warn(
+                                "review",
+                                &format!("keeping the full-quality copy: {error}"),
+                            );
+                        }
+                    }
                 }
                 crate::diag::info(
                     "review",
@@ -2763,7 +3161,7 @@ pub async fn full_behind(
             }
             Err(why) if why == "nowhere" => {
                 crate::diag::warn("review", &format!("{name}: the full-quality file isn't on this computer or in the cloud any more, so the review has no Download; export and share again for one"));
-                let _ = tell(json!({ "fullUpload": { "sent": 0, "total": total, "at": now_ms(), "failed": "The export isn't on this computer any more. Share again for a download." } })).await;
+                let _ = tell(json!({ "fullUpload": { "folder": key.rsplit_once('/').map(|(folder, _)| folder), "sent": 0, "total": total, "at": now_ms(), "failed": "The export isn't on this computer any more. Share again for a download." } })).await;
                 app.jobs.end(&job);
                 return;
             }
@@ -2782,7 +3180,7 @@ pub async fn full_behind(
                     None,
                 );
                 let failed: String = why.chars().take(300).collect();
-                let _ = tell(json!({ "fullUpload": { "sent": 0, "total": total, "at": now_ms(), "failed": failed } })).await;
+                let _ = tell(json!({ "fullUpload": { "folder": key.rsplit_once('/').map(|(folder, _)| folder), "sent": 0, "total": total, "at": now_ms(), "failed": failed } })).await;
                 app.jobs.put_off(
                     &job,
                     &format!("the full-quality file didn't go up after {attempt} tries: {why}"),
@@ -2804,19 +3202,21 @@ pub async fn full_behind(
 /// A version's languages with `code`'s full-quality file named (`fullKey`), for that language's Download on the page:
 /// the entry whose review copy sits beside `key` (`<export>/<code>/`), so a version put up again since, its files
 /// elsewhere, is left alone. `Ok(None)` when it's named already, `Err` when the version has no such entry any more.
-pub fn with_language_full(
+fn with_language_full(
     languages: Option<&Value>,
     code: &str,
     key: &str,
 ) -> Result<Option<Value>, ()> {
-    let folder = key.rfind('/').and_then(|at| key.get(..=at)).unwrap_or("");
+    let (folder, _) = key.rsplit_once('/').ok_or(())?;
     let mut list = languages.and_then(Value::as_array).cloned().ok_or(())?;
     let entry = list
         .iter_mut()
         .find(|one| {
             text_of(one, "code").is_some_and(|own| own.eq_ignore_ascii_case(code))
                 && one.get("original") != Some(&Value::Bool(true))
-                && text_of(one, "key").is_some_and(|own| own.starts_with(folder))
+                && text_of(one, "key")
+                    .and_then(|own| own.rsplit_once('/'))
+                    .is_some_and(|(dir, _)| dir == folder)
         })
         .ok_or(())?;
     if text_of(entry, "fullKey") == Some(key) {
@@ -3265,6 +3665,10 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
 /// The safety net under `poll`: every shared review read whole and compared with the notes Edit has. An open note
 /// from a reviewer Edit never heard is taken in now and said loudly. The projects it found notes for.
 pub async fn reconcile(app: &Arc<App>) -> Vec<String> {
+    reconcile_round(app, None).await
+}
+
+async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_>>) -> Vec<String> {
     let projects: HashSet<String> = app
         .store
         .visible()
@@ -3293,6 +3697,9 @@ pub async fn reconcile(app: &Arc<App>) -> Vec<String> {
         {
             Ok(review) => review,
             Err(error) => {
+                if round.is_some_and(|probe| probe.quiet(&error.message())) {
+                    break;
+                }
                 crate::diag::warn(
                     "review",
                     &format!("checking {project}'s review: {}", error.message()),
@@ -3394,14 +3801,22 @@ pub fn start(app: &Arc<App>) {
             if !woken && !crate::team_feed::due(&app, POLL_MS, last, now_ms()) {
                 continue;
             }
+            let Some(round) = app.relay.outages.relay_poll() else {
+                continue;
+            };
             app.reviews.last_poll.store(now_ms(), Ordering::Release);
             if let Err(error) = poll(&app).await {
-                crate::diag::warn("review", &format!("following the reviews: {error}"));
+                if !round.quiet(&error) {
+                    crate::diag::warn("review", &format!("following the reviews: {error}"));
+                }
                 continue;
             }
             if now_ms().saturating_sub(last_reconcile) >= RECONCILE_MS {
                 last_reconcile = now_ms();
-                reconcile(&app).await;
+                reconcile_round(&app, Some(&round)).await;
+                if app.relay.outages.down(crate::outages::Destination::Relay) {
+                    last_reconcile = 0;
+                }
             }
         }
     });
@@ -3410,9 +3825,19 @@ pub fn start(app: &Arc<App>) {
         tokio::time::sleep(Duration::from_millis(6_000)).await;
         loop {
             let Some(app) = weak.upgrade() else { return };
-            if app.cloud.enabled() {
+            if let Some(round) = app
+                .cloud
+                .enabled()
+                .then(|| app.relay.outages.relay_poll())
+                .flatten()
+            {
                 if let Err(error) = check_in(&app).await {
-                    crate::diag::warn("review", &format!("checking in as this computer: {error}"));
+                    if !round.quiet(&error) {
+                        crate::diag::warn(
+                            "review",
+                            &format!("checking in as this computer: {error}"),
+                        );
+                    }
                 }
             }
             drop(app);
@@ -3451,6 +3876,115 @@ pub async fn approve(app: &Arc<App>, project: &str) -> Result<Value, String> {
     Ok(json!({ "version": version, "deleted": deleted }))
 }
 
+/// Older servers kept a local export's sole cloud copy as a review download.
+/// Its record must point at an independent, verified archive before the
+/// remote mutation is allowed to schedule deletion of that download.
+async fn rescue_exports(
+    app: &Arc<App>,
+    project: &str,
+    prefix: &str,
+    shared: &Value,
+) -> Result<(), String> {
+    let listed = app.exports.list(app.store.home(), project);
+    for (record, _) in &listed {
+        let Some(from) = record
+            .cloud_key
+            .as_deref()
+            .filter(|key| key.starts_with(prefix))
+        else {
+            continue;
+        };
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|error| error.to_string())?;
+        let name = file_name(&record.path).unwrap_or_else(|| "export.mp4".to_owned());
+        let key = format!(
+            "edit/exports/{project}/{:032x}/{name}",
+            u128::from_le_bytes(nonce)
+        );
+        let saved = app
+            .cloud
+            .copy(from, &key)
+            .await
+            .map_err(|e| e.to_string())?;
+        let size = match saved {
+            Some(bytes) => bytes,
+            None => {
+                let path = Path::new(&record.path);
+                crate::drives::require(path).await?;
+                let meta = tokio::fs::symlink_metadata(path)
+                    .await
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() > 0 && record.bytes == Some(m.len()));
+                let Some(meta) = meta else {
+                    return Err(format!("This link may be the only copy of {}. Its cloud backup could not be made, so the link was kept.",record.name));
+                };
+                app.cloud
+                    .upload_file(path, &key, None, Some(&app.cloud_media.stopping))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                meta.len()
+            }
+        };
+        if size == 0
+            || record.bytes.is_some_and(|bytes| bytes != size)
+            || !app
+                .cloud
+                .head(&key)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some_and(|head| head.size == size)
+        {
+            return Err(format!(
+                "The backup of {} was not verified, so the link was kept.",
+                record.name
+            ));
+        }
+        app.exports
+            .repoint(app.store.home(), project, record, key)?;
+    }
+    // A different computer's legacy records use the original basename.
+    // Never overwrite an existing archive at that address.
+    for version in versions_of(Some(shared)) {
+        let (Some(path), Some(timeline)) =
+            (text_of(&version, "path"), text_of(&version, "timeline"))
+        else {
+            continue;
+        };
+        if listed.iter().any(|(record, _)| record.path == path) {
+            continue;
+        }
+        let Some(name) = file_name(path) else {
+            continue;
+        };
+        let full = full_key_of(&format!("{prefix}{timeline}"), path);
+        let archive = format!("edit/exports/{project}/{name}");
+        if app
+            .cloud
+            .head(&archive)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            continue;
+        }
+        let Some(source) = app.cloud.head(&full).await.map_err(|e| e.to_string())? else {
+            continue;
+        };
+        if app
+            .cloud
+            .copy(&full, &archive)
+            .await
+            .map_err(|e| e.to_string())?
+            != Some(source.size)
+        {
+            return Err(format!(
+                "Could not preserve {name} for the computer that exported it. The link was kept."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Deletes the project's review link for good: the review, every version, note and reply, its files under
 /// `edit/reviews/<project>/`, and what this computer kept of it. The exports here stay.
 pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String> {
@@ -3459,15 +3993,22 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
             "this project is being shared now: delete the link once that's done".to_owned(),
         );
     }
-    if app.reviews.removing.lock().contains(project) {
-        return Err("this project's review link is already being deleted".to_owned());
-    }
     let Some(shared) = shared_of(&read(app), project).cloned() else {
         return Err("this project has no review link to delete".to_owned());
     };
-    app.reviews.removing.lock().insert(project.to_owned());
-    let done = async {
+    if !app.reviews.removing.lock().insert(project.to_owned()) {
+        return Err("this project's review link is already being deleted".to_owned());
+    }
+    struct Removing<'a>(&'a App, &'a str);
+    impl Drop for Removing<'_> {
+        fn drop(&mut self) {
+            self.0.reviews.removing.lock().remove(self.1);
+        }
+    }
+    let _guard = Removing(app, project);
+    async {
         let prefix = format!("edit/reviews/{project}/");
+        rescue_exports(app, project, &prefix, &shared).await?;
         let answer = app
             .cloud
             .mutation("reviews:remove", &json!({ "sourceId": project }))
@@ -3516,9 +4057,7 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
         );
         Ok(json!({ "removed": removed, "versions": count("versions"), "notes": count("notes"), "files": files }))
     }
-    .await;
-    app.reviews.removing.lock().remove(project);
-    done
+    .await
 }
 
 fn file_name(path: &str) -> Option<String> {
@@ -3540,6 +4079,7 @@ pub async fn pull_review_file(app: &Arc<App>, project: &str) -> Result<Value, St
     );
     let path = text_of(&newest, "path").unwrap_or_default();
     let exported = Path::new(path);
+    crate::drives::require(exported).await?;
     let folder = exported
         .parent()
         .filter(|folder| !path.is_empty() && folder.is_dir());
@@ -3574,7 +4114,11 @@ pub async fn fetch_export(app: &Arc<App>, project: &str) -> Result<Value, String
         .list(app.store.home(), project)
         .into_iter()
         .map(|(record, _)| record)
-        .filter(|record| record.cloud_key.is_some() && !Path::new(&record.path).exists())
+        .filter(|record| {
+            record.cloud_key.is_some()
+                && crate::drives::answering(&record.path)
+                && !Path::new(&record.path).exists()
+        })
         .max_by_key(|record| record.finished_ms);
     let Some(newest) = newest else {
         return Err("every export of this project is on this computer already, or none is kept in the cloud".to_owned());
@@ -3588,15 +4132,7 @@ pub async fn fetch_export(app: &Arc<App>, project: &str) -> Result<Value, String
             .join("exports")
             .join(file_name(&newest.path).unwrap_or_else(|| format!("{project}.mp4"))),
     };
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let key = newest.cloud_key.unwrap_or_default();
-    app.cloud
-        .download(&key, &dest, None)
-        .await
-        .map_err(|error| error.to_string())?;
-    let bytes = std::fs::metadata(&dest).map_or(0, |meta| meta.len());
+    let bytes = restore_export(app, &newest, &dest).await?;
     Ok(json!({ "path": dest.to_string_lossy(), "bytes": bytes }))
 }
 
@@ -3607,15 +4143,22 @@ pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
     if text.is_empty() {
         return Err("name the review by its link or id".to_owned());
     }
-    let code = text.find("/r/").map(|at| {
-        text.get(at + 3..)
-            .unwrap_or_default()
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect::<String>()
-    });
+    // Never resolve a partial or empty token to the first matching project.
+    let token = |url: &str| -> Option<String> {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let code = parsed.path().strip_prefix("/r/")?.trim_end_matches('/');
+        (!code.is_empty()
+            && code
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+        .then(|| code.to_owned())
+    };
+    let code = token(text);
     let matches = |url: &str, review: Option<&str>| match &code {
-        Some(code) => url.contains(&format!("/r/{code}")),
+        Some(code) => token(url).as_ref() == Some(code),
         None => review == Some(text),
     };
     for (project, shared) in read(app)
@@ -3656,9 +4199,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_resumed_opening_never_reuses_the_whole_video_or_a_different_span() {
+        let plan = edit_engine::export::Plan {
+            start: 0,
+            end: 60,
+            width: 1280,
+            height: 720,
+            audio: true,
+            focus: None,
+        };
+        let mut record: ExportRecord = serde_json::from_value(json!({
+            "path":"cut.mp4","name":"cut","finished_ms":1,"seconds":4.,"frames":120,"format":"mp4"
+        }))
+        .expect("record");
+        assert!(!same_span(&record, &plan));
+        record.frames = 60;
+        record.start = Some(30);
+        assert!(!same_span(&record, &plan));
+        record.start = Some(0);
+        assert!(same_span(&record, &plan));
+    }
+
+    #[test]
+    fn restart_after_publication_keeps_every_download() {
+        use crate::jobs::Jobs;
+        let home = tempfile::tempdir().expect("home");
+        let jobs = Jobs::new(home.path());
+        let share = jobs.begin("share", "one", Map::new(), "", Some("publishing"));
+        let codes = ["en", "es", "de"];
+        jobs.hand_off(
+            &share,
+            "full",
+            "one",
+            codes.map(|code| (code, one("language", json!(code)))),
+            Some("uploading"),
+            Some(Settled::default()),
+        );
+        drop(jobs);
+        let loaded = Jobs::new(home.path());
+        assert_eq!(loaded.get(&share).expect("share").state, State::Done);
+        for code in codes {
+            let row = loaded
+                .get(&crate::jobs::key_of("full", "one", code))
+                .expect("upload");
+            assert_eq!(row.args.get("language"), Some(&json!(code)));
+            assert_eq!(row.state, State::Running);
+        }
+    }
+
+    #[test]
+    fn review_durations_round_only_exact_midpoints_up() {
+        assert_eq!(review_seconds(10.25), "10.3");
+        assert_eq!(review_seconds(10.35), "10.3");
+        assert_eq!(review_seconds(10.75), "10.8");
+    }
+
+    #[test]
+    fn a_share_follows_export_phases_until_cancelled() {
+        let reviews = Reviews::default();
+        reviews.say("p", "starting");
+        for (event, line) in [
+            (json!({"state":"queued"}), "queued for export"),
+            (
+                json!({"state":"queued","waiting":"making a graphic"}),
+                "making a graphic",
+            ),
+            (
+                json!({"state":"running","phase":"cutting the footage"}),
+                "cutting the footage",
+            ),
+            (json!({"state":"running","progress":0.835}), "exporting 84%"),
+        ] {
+            reviews.export_status("p", &event);
+            assert_eq!(reviews.sharing.lock().get("p").unwrap(), line);
+        }
+        reviews.say("p", "cancelling");
+        reviews.export_status("p", &json!({"state":"running"}));
+        assert_eq!(reviews.sharing.lock().get("p").unwrap(), "cancelling");
+    }
+
+    #[test]
     fn translated_download_only_updates_the_same_versions_language() {
         let old = json!([{"code":"en","original":true},{"code":"es","key":"v1/es/video.mp4"},{"code":"de","key":"v1/de/video.mp4"}]);
         assert!(with_language_full(Some(&old), "es", "v2/es/full.mp4").is_err());
+        assert!(with_language_full(Some(&old), "es", "v1/full.mp4").is_err());
+        assert!(with_language_full(Some(&old), "es", "full.mp4").is_err());
+        assert!(!own_copy("edit/exports/other/old.mp4", "p", "old.mp4"));
+        assert!(!own_copy("edit/reviews/p/key/poster.jpg", "p", "old.mp4"));
         assert!(with_language_full(Some(&old), "en", "v1/full.mp4").is_err());
         let added = with_language_full(Some(&old), "es", "v1/es/full.mp4")
             .expect("same version")
@@ -3696,6 +4323,35 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).expect("words"),
             json!({"words":[{"t":"yes","s":1250,"e":1500,"who":"Witness"}]})
         );
+    }
+
+    #[test]
+    fn opening_keeps_only_audible_whole_words_and_picture_spans() {
+        let mut project = Project::new("one".into(), "one".into(), Default::default());
+        project.clips.push(serde_json::from_value(json!({"type":"audio","media":"m","track":"a","id":"c","start":30,"duration":90,"source_in":10,"speed":2,"mutes":[{"from":10.5,"to":11.0}]})).expect("clip"));
+        let mut heard = crate::transcribe::Transcript::default();
+        for (text, start, end) in [
+            ("private", 10.4, 10.6),
+            ("secret", 10.8, 11.0),
+            ("public", 11., 11.5),
+            ("cut", 11.9, 12.1),
+            ("later", 12.5, 13.),
+        ] {
+            heard
+                .words
+                .push(crate::transcribe::Word::new(text, start, end));
+        }
+        let mut clips = json!([["intro", 0, 45], ["crossing", 45, 30], ["later", 60, 60]]);
+        limit_review(&mut project, &mut clips, 60);
+        assert_eq!(clips, json!([["intro", 0, 45], ["crossing", 45, 15]]));
+        let heard = HashMap::from([("m".into(), heard)]);
+        let bytes = transcript(&project, &heard).expect("kept");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).expect("words"),
+            json!({"words":[{"t":"public","s":1500,"e":1750,"who":""}]})
+        );
+        limit_review(&mut project, &mut clips, 45);
+        assert!(transcript(&project, &heard).is_none());
     }
 
     #[test]

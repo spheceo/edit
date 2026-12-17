@@ -28,7 +28,7 @@ const SIZE: usize = 64 * 36;
 // Compare adjacent frames with mean brightness removed, as in the seats scan.
 fn opening_cut(frames: &[u8], fps: f64, within: f64) -> Option<f64> {
     let mut previous: Option<(&[u8], f64)> = None;
-    for (index, frame) in frames.chunks_exact(SIZE).enumerate() {
+    for (index, frame) in frames.as_chunks::<SIZE>().0.iter().enumerate() {
         let at = float(i64::try_from(index).ok()?) / fps.max(1.);
         if at > within + 1e-6 {
             break;
@@ -282,7 +282,7 @@ fn find(project: &Project, which: &Value) -> Result<Cut, String> {
         _ => return Err("cut_in is its number (1-based) or its card's clip id".into()),
     };
     let number = index + 1;
-    let (card, voice) = narrations[index];
+    let &(card, voice) = narrations.get(index).ok_or("no such cut-in")?;
     let card = card.and_then(|id| project.clip(id));
     let voice = voice.and_then(|id| project.clip(id));
     let span = card.or(voice).ok_or_else(|| {
@@ -342,10 +342,10 @@ fn spans(cut: &Cut, shots: &[Shot], fps: f64) -> Result<Vec<(i64, i64)>, String>
     }
     starts.push(cut.end);
     starts
-        .windows(2)
+        .array_windows::<2>()
         .enumerate()
-        .map(|(i, pair)| {
-            if pair[1] <= pair[0] || pair[1] > cut.end {
+        .map(|(i, &[start, end])| {
+            if end <= start || end > cut.end {
                 return Err(format!(
                     "shot {} has no room: shots start in order inside the cut-in ({:.2}–{:.2} s)",
                     i + 1,
@@ -353,7 +353,7 @@ fn spans(cut: &Cut, shots: &[Shot], fps: f64) -> Result<Vec<(i64, i64)>, String>
                     float(cut.end) / fps
                 ));
             }
-            Ok((pair[0], pair[1]))
+            Ok((start, end))
         })
         .collect()
 }
@@ -421,20 +421,28 @@ fn move_voice(project: &mut Project, id: &str) -> Option<Value> {
 fn check_story(project: &Project, intro_end: i64, placed: &[Value]) -> Result<(), String> {
     let mut said = Vec::new();
     for issue in speech::footage_ahead(&View::new(project), intro_end) {
-        let Some(i) = placed.iter().position(|shot| shot["clip"] == issue["clip"]) else {
+        let Some((i, shot)) = placed
+            .iter()
+            .enumerate()
+            .find(|(_, shot)| shot.get("clip") == issue.get("clip"))
+        else {
             continue;
         };
         let seconds = round(
-            issue["which_plays_at_seconds"]
-                .as_f64()
+            issue
+                .get("which_plays_at_seconds")
+                .and_then(Value::as_f64)
                 .unwrap_or_default()
                 .floor(),
         );
         said.push(format!(
             "shot {} ({}) shows {}, which only plays at {}:{:02}",
             i + 1,
-            placed[i]["name"].as_str().unwrap_or_default(),
-            issue["shows"].as_str().unwrap_or_default(),
+            shot.get("name").and_then(Value::as_str).unwrap_or_default(),
+            issue
+                .get("shows")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
             seconds / 60,
             seconds % 60
         ));
@@ -521,7 +529,9 @@ pub fn operation(
 
     // Extend the outgoing shot under the incoming one only for two distinct moments.
     let mut extend = vec![0; args.shots.len()];
-    for (i, shot) in args.shots.iter().enumerate() {
+    for (i, ((shot, &(start, end)), extra)) in
+        args.shots.iter().zip(&spans).zip(&mut extend).enumerate()
+    {
         let n = i + 1;
         let id = shot.media.as_deref().unwrap_or_default();
         let media = project.media(id);
@@ -539,20 +549,19 @@ pub fn operation(
                 return Err(format!("shot {n}: a still picture starts at zero"));
             }
             if args.dissolve && n < args.shots.len() {
-                extend[i] = DISSOLVE;
+                *extra = DISSOLVE;
             }
             continue;
         }
-        let (start, end) = spans[i];
         let speed = shot.speed();
         let ends = shot.source_in + float(end - start) / fps * speed;
         if let Some(next) = args.shots.get(n).filter(|_| args.dissolve) {
             let same = shot.media == next.media && (next.source_in - ends).abs() < 2.;
             if !same && media.duration - ends >= float(DISSOLVE) / fps * speed + 0.05 {
-                extend[i] = DISSOLVE
+                *extra = DISSOLVE
             }
         }
-        let needs = float(end - start + extend[i]) / fps * speed;
+        let needs = float(end - start + *extra) / fps * speed;
         if !shot.source_in.is_finite() || shot.source_in < 0. {
             return Err(format!(
                 "shot {n}: source_in must be finite and nonnegative"
@@ -587,12 +596,11 @@ pub fn operation(
     let mut placed = Vec::new();
     let mut on_upper = false;
     let mut previous = 0;
-    for (i, shot) in args.shots.iter().enumerate() {
+    for (i, ((shot, (start, end)), extra)) in args.shots.iter().zip(spans).zip(extend).enumerate() {
         if previous > 0 {
             on_upper = !on_upper
         }
-        let (start, end) = spans[i];
-        let duration = end - start + extend[i];
+        let duration = end - start + extra;
         let label = shot
             .name
             .clone()
@@ -616,7 +624,7 @@ pub fn operation(
             json!({
                 "id":id,"track":if on_upper{&upper}else{&lower},"start":start,"duration":duration,
                 "color":"cyan","name":format!("{prefix}B-roll: {label}"),
-                "fade_in":if on_upper{previous}else{0},"fade_out":if on_upper{extend[i]}else{0},
+                "fade_in":if on_upper{previous}else{0},"fade_out":if on_upper{extra}else{0},
                 "type":"video","media":media.id,"source_in":shot.source_in,"speed":speed,
                 "transform":{"x":shot.x.unwrap_or(x),"y":shot.y.unwrap_or(y),"scale":scale,"rotation":0},"opacity":1,
                 "keyframes":{"scale":[{"frame":0,"value":scale*zoom(start),"ease":"linear"},
@@ -632,7 +640,7 @@ pub fn operation(
             smooth.push(id.clone())
         }
         placed.push(json!({"clip":id,"name":label,"start":float(start)/fps,"end":float(end)/fps,"source":[shot.source_in,shot.source_in+float(duration)/fps*speed]}));
-        previous = extend[i];
+        previous = extra;
     }
     if let Some(end) = intro_end.filter(|&end| cut.start >= end) {
         check_story(project, end, &placed)?
@@ -653,27 +661,39 @@ pub async fn cover(call: ToolCall) -> Answer {
     trim_openings(&live(&call.app, &call.project)?.project, &mut args).await?;
     let mut smooth = Vec::new();
     let (_, mut report) = save(&call, |project| {
-        let mut report = operation(project, &args, &mut smooth)?;
+        let report = operation(project, &args, &mut smooth)?;
+        let Value::Object(mut report) = report else {
+            return Err("missing cut-in report".to_owned());
+        };
         let capped = crate::sharpness::cap_zooms(project);
         if !capped.is_empty() {
-            report["zoom_capped"] = json!(capped.iter().map(|one| one.said()).collect::<Vec<_>>())
+            report.insert(
+                "zoom_capped".into(),
+                json!(capped.iter().map(|one| one.said()).collect::<Vec<_>>()),
+            );
         }
         Ok(report)
     })?;
-    report["smoothing_started"] = json!(footage::smooth_in_background(
-        &call.app,
-        &call.project,
-        &smooth
-    ));
+    report.insert(
+        "smoothing_started".into(),
+        json!(footage::smooth_in_background(
+            &call.app,
+            &call.project,
+            &smooth
+        )),
+    );
     let count = footage::smoothing_count(&call.app, &call.project);
     if count > 0 {
-        report["background"] = json!(if count == 1 {
-            "Still running: a clip smoothing. Go on with other work.".to_owned()
-        } else {
-            format!("Still running: {count} clips smoothing. Go on with other work.")
-        });
+        report.insert(
+            "background".into(),
+            json!(if count == 1 {
+                "Still running: a clip smoothing. Go on with other work.".to_owned()
+            } else {
+                format!("Still running: {count} clips smoothing. Go on with other work.")
+            }),
+        );
     }
-    Ok(text(format!("{report:#}")))
+    Ok(text(format!("{:#}", Value::Object(report))))
 }
 
 #[cfg(test)]

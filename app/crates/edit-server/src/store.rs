@@ -314,7 +314,7 @@ impl Store {
         match rev {
             Some(rev) if same => rev,
             _ => {
-                let next = rev.map_or(FIRST_REV, |rev| rev + 1);
+                let next = rev.map_or(FIRST_REV, |rev| rev.saturating_add(1));
                 self.keep_rev(id, next, &hash);
                 next
             }
@@ -537,18 +537,34 @@ impl Store {
         }
         let lock = self.lock_for(id);
         let _held = lock.lock();
+        // A failed move must leave the chat, open project and file caches intact.
+        let bin = self.home.join("projects").join("deleted");
+        let stamp = now_ms();
+        let dest = bin.join(format!("{id}-{stamp}.json"));
+        if std::fs::create_dir_all(&bin).is_err()
+            || !bin.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            || dest.try_exists().unwrap_or(true)
+            || !self
+                .path(id)
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+            || std::fs::rename(self.path(id), &dest).is_err()
+        {
+            return false;
+        }
         self.projects.lock().remove(id);
+        self.summaries.lock().remove(id);
         {
             let mut active = self.active.lock();
             if active.as_deref() == Some(id) {
                 *active = None;
             }
         }
-        let bin = self.home.join("projects").join("deleted");
-        let _ = std::fs::create_dir_all(&bin);
-        let stamp = now_ms();
         for made in ["smooth", "maps", "effect-renders"] {
-            let _ = std::fs::remove_dir_all(self.uploads_dir(id).join(made));
+            let dir = self.uploads_dir(id).join(made);
+            if !crate::file_pins::pinned(&dir) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
         // Its chat and its sub-agents' (`<id>~review.chat.json`).
         let mut chats = vec![id.to_owned()];
@@ -568,7 +584,7 @@ impl Store {
                 bin.join(format!("{chat}-{stamp}.chat.json")),
             );
         }
-        std::fs::rename(self.path(id), bin.join(format!("{id}-{stamp}.json"))).is_ok()
+        true
     }
 
     /// Replaces the project if `base_rev` is current (`None`: whatever is
@@ -580,6 +596,9 @@ impl Store {
         mut project: Project,
         origin: &str,
     ) -> Result<Live, UpdateError> {
+        if !valid_id(id) {
+            return Err(UpdateError::NotFound("invalid project id".into()));
+        }
         if let Some(gate) = self.gate.get() {
             gate.may_write(id, origin).map_err(UpdateError::Refused)?;
         }
@@ -624,6 +643,9 @@ impl Store {
         origin: &str,
         edit: impl FnOnce(&mut Project) -> Result<T, String>,
     ) -> Result<(Live, T), String> {
+        if !valid_id(id) {
+            return Err("invalid project id".into());
+        }
         if let Some(gate) = self.gate.get() {
             gate.may_write(id, origin)?;
         }
@@ -642,7 +664,10 @@ impl Store {
             return Err(reserved);
         }
         crate::house_rules::enforce(Some(&current.project), &mut project, &self.cache_dir());
-        project.validate()?;
+        project.validate().map_err(|why| {
+            let hint = overlap_hint(&current.project, &project, &why).unwrap_or_default();
+            format!("{why}{hint}")
+        })?;
         if let Some(refused) = self.refusal(&current.project, &project) {
             return Err(refused);
         }
@@ -677,7 +702,10 @@ impl Store {
             Some(_) => {}
         }
         let json = compact(&project).map_err(UpdateError::Invalid)?;
-        let rev = current.rev + 1;
+        let rev = current
+            .rev
+            .checked_add(1)
+            .ok_or_else(|| UpdateError::Invalid("project revision overflow".to_owned()))?;
         self.write_file(id, &json, rev)
             .map_err(|error| UpdateError::Invalid(error.to_string()))?;
         let live = Live {
@@ -759,7 +787,10 @@ impl Store {
             Ok(None) => {
                 let json = compact(&project)?;
                 // Past any revision a project of this id had here before.
-                let rev = self.kept_rev(&id) + 1;
+                let rev = self
+                    .kept_rev(&id)
+                    .checked_add(1)
+                    .ok_or("project revision overflow")?;
                 self.write_file(&id, &json, rev)
                     .map_err(|error| error.to_string())?;
                 let live = Live {
@@ -1034,9 +1065,120 @@ fn summary_of(project: &Project, modified_ms: u64) -> ProjectSummary {
     }
 }
 
+/// Point an overlapping edit at a free lane, excluding the main picture,
+/// subtitles and locked lanes. Suggest moving the changed clip.
+fn overlap_hint(before: &Project, after: &Project, why: &str) -> Option<String> {
+    let (ids, _) = why
+        .strip_prefix("clips ")?
+        .split_once(" overlap on track ")?;
+    let (a, b) = ids.split_once(" and ")?;
+    let (a, b) = (after.clip(a)?, after.clip(b)?);
+    let moved = |clip: &edit_core::Clip| {
+        before.clip(&clip.id).is_none_or(|prev| {
+            prev.track != clip.track || prev.start != clip.start || prev.duration != clip.duration
+        })
+    };
+    let clip = if moved(a) && !moved(b) { a } else { b };
+    let kind = after.track(&clip.track)?.kind;
+    let video = kind == edit_core::TrackKind::Video;
+    let free = after
+        .tracks
+        .iter()
+        .filter(|t| t.kind == kind && !t.subtitles && !t.locked)
+        .skip(usize::from(video))
+        .find(|t| {
+            !after.clips.iter().any(|other| {
+                other.id != clip.id
+                    && other.track == t.id
+                    && other.start < clip.end()
+                    && clip.start < other.end()
+            })
+        });
+    Some(match free {
+        Some(t) => format!(
+            r#" (track {}, {}, is free there: {{"track": "{}"}} on {})"#,
+            t.id,
+            after.track_label(&t.id)?,
+            t.id,
+            clip.id
+        ),
+        None => format!(
+            r#" (no {} track is free there: update_clip {} {{"track": "new"}} puts it on one of its own)"#,
+            if video { "video" } else { "audio" },
+            clip.id
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_delete_keeps_the_open_project_chat_and_renders() {
+        let house = tempfile::tempdir().unwrap();
+        let store = Store::open(house.path()).unwrap();
+        let live = store
+            .put(
+                Project::new("p".into(), "cut".into(), Settings::default()),
+                "test",
+            )
+            .unwrap();
+        let made = store.uploads_dir("p").join("smooth");
+        std::fs::create_dir_all(&made).unwrap();
+        std::fs::write(store.chat_path("p"), "chat").unwrap();
+        std::fs::write(house.path().join("projects/deleted"), "not a directory").unwrap();
+        assert!(!store.delete("p"));
+        assert_eq!(store.cached("p").unwrap().rev, live.rev);
+        assert!(store.path("p").is_file() && store.chat_path("p").is_file() && made.is_dir());
+    }
+
+    #[test]
+    fn recovery_after_project_write_before_revision_never_accepts_a_stale_editor() {
+        let house = tempfile::tempdir().unwrap();
+        let project = Project::new("p".into(), "cut".into(), Settings::default());
+        let store = Store::open(house.path()).unwrap();
+        let live = store.put(project.clone(), "test").unwrap();
+        let mut newer = project.clone();
+        newer.name = "changed".into();
+        write_atomic(&store.path("p"), compact(&newer).unwrap().as_bytes()).unwrap();
+        drop(store);
+        let reopened = Store::open(house.path()).unwrap();
+        assert!(matches!(
+            reopened.replace("p", Some(live.rev), project, "test"),
+            Err(UpdateError::Conflict(..))
+        ));
+        let saved = reopened.get("p").unwrap();
+        assert_eq!(saved.rev, live.rev + 1);
+        assert_eq!(saved.project.name, "changed");
+        assert_eq!(
+            Store::open(house.path()).unwrap().get("p").unwrap().rev,
+            saved.rev
+        );
+    }
+
+    #[test]
+    fn overlap_suggests_only_a_free_lane_for_the_changed_clip() {
+        let mut before = Project::new("p".into(), "case".into(), Settings::default());
+        for (id, start) in [("left", 0), ("right", 30)] {
+            before.clips.push(
+                crate::script_layout::clip(serde_json::json!({
+                    "type":"solid","id":id,"start":start,"duration":30,"track":"v1"
+                }))
+                .unwrap(),
+            );
+        }
+        let mut after = before.clone();
+        after.clips[0].duration += 1;
+        after.tracks[1].locked = true;
+        let why = after.validate().unwrap_err();
+        let hint = overlap_hint(&before, &after, &why).unwrap();
+        assert!(hint.contains("V3") && hint.contains("on left"));
+        after.tracks[2].subtitles = true;
+        assert!(overlap_hint(&before, &after, &why)
+            .unwrap()
+            .contains("update_clip left"));
+    }
 
     #[test]
     fn negative_zeros_read_as_zero_outside_strings() {

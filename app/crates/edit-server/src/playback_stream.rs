@@ -778,6 +778,9 @@ fn address_of(id: &str, path: Option<&Path>) -> Option<String> {
 
 /// Where an edit's render's routes are.
 pub fn url_base(id: &str) -> String {
+    if let Some(script) = crate::playback::cut::script_id(id) {
+        return format!("/api/writer/scripts/{}", crate::exports::encode(script));
+    }
     format!("/api/projects/{}", crate::exports::encode(id))
 }
 

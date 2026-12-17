@@ -252,6 +252,7 @@ impl Group {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "no program to run")
         })?;
         let mut command = Command::new(program);
+        edit_engine::util::configure_tool(&mut command);
         command.args(args).stdin(Stdio::null());
         Ok(command)
     }

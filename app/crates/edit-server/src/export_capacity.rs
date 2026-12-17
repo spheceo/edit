@@ -87,7 +87,7 @@ pub fn chip() -> &'static str {
 /// The video encode engines of a chip by its name: an Ultra four, a Max two, any other one.
 pub fn encode_engines(chip: &str) -> usize {
     let words: Vec<String> = chip
-        .split(|char: char| !char.is_alphanumeric())
+        .split(|char: char| !char.is_ascii_alphanumeric() && char != '_')
         .map(str::to_lowercase)
         .collect();
     if words.iter().any(|word| word == "ultra") {

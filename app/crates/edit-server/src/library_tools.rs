@@ -2212,7 +2212,7 @@ pub async fn draft_teaching(call: Call) -> Answer {
     if done.is_empty() && asked.is_empty() {
         return Err("give lessons or effects to draft, asked, or drop".to_owned());
     }
-    teaching::write_draft(&home, project, &now)?;
+    teaching::save_draft(app, project, &now)?;
     let lessons = now.lessons.len();
     let effects_held = now.effects.len();
     Ok(text(format!(
@@ -2358,7 +2358,7 @@ pub async fn teach_drafted(call: Call) -> Answer {
             .iter()
             .any(|gone| gone.name == one.name && gone.at == one.at)
     });
-    teaching::write_draft(&home, &project, &after)?;
+    teaching::save_draft(app, &project, &after)?;
     let mut parts = vec![if kept.is_empty() {
         "Nothing was kept.".to_owned()
     } else {

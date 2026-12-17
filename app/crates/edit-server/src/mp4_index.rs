@@ -5,6 +5,8 @@
 //! every track, its time and its bytes. A file that isn't a faststart MP4, or whose index doesn't parse, has none
 //! (`parse` says so) and its reader falls back on an even spread.
 
+pub(crate) mod original;
+
 /// One track's samples, in decode order.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -289,6 +291,12 @@ fn track_of(bytes: &[u8], trak: &Box_, movie_scale: u32) -> Result<Option<Track>
     let sizes: Vec<u32> = if let Some(stsz) = table(b"stsz")? {
         let fixed = u32_at(bytes, stsz.body + 4)?;
         let count = u32_at(bytes, stsz.body + 8)? as usize;
+        // A fixed-size stsz table is tiny even when its declared count
+        // would allocate gigabytes. Fall back to the decoder in that case.
+        if count > 8_000_000 || (fixed == 0 && count > stsz.end.saturating_sub(stsz.body + 12) / 4)
+        {
+            return Err("invalid or oversized sample table".into());
+        }
         if fixed != 0 {
             vec![fixed; count]
         } else {
@@ -300,6 +308,12 @@ fn track_of(bytes: &[u8], trak: &Box_, movie_scale: u32) -> Result<Option<Track>
         let field = u8_at(bytes, stz2.body + 7)?;
         let count = u32_at(bytes, stz2.body + 8)? as usize;
         let at = stz2.body + 12;
+        if count > 8_000_000
+            || !matches!(field, 4 | 8 | 16)
+            || count * usize::from(field) > stz2.end.saturating_sub(at) * 8
+        {
+            return Err("invalid or oversized compact sample table".into());
+        }
         (0..count)
             .map(|n| -> Result<u32, String> {
                 Ok(match field {
@@ -359,7 +373,9 @@ fn track_of(bytes: &[u8], trak: &Box_, movie_scale: u32) -> Result<Option<Track>
                 if let Some(slot) = offset.get_mut(sample) {
                     *slot = at;
                 }
-                at += u64::from(sizes.get(sample).copied().unwrap_or(0));
+                at = at
+                    .checked_add(u64::from(sizes.get(sample).copied().unwrap_or(0)))
+                    .ok_or("invalid sample offset")?;
                 sample += 1;
             }
             chunk += 1;
@@ -627,9 +643,113 @@ pub fn blocks_for(index: &Mp4Index, from: f64, to: f64, block: u64) -> Vec<u64> 
     out
 }
 
+/// Seconds playable from the cached blocks. Test decode dependencies in
+/// decode order, then combine the gaps on the presentation clock (B frames).
+/// A track is silent outside its own duration, so it holds nothing back there.
+pub fn seconds_here(index: &Mp4Index, here: impl Fn(u64) -> bool, block: u64) -> Vec<(f64, f64)> {
+    if block == 0 || !(0..index.head.div_ceil(block)).all(&here) {
+        return vec![];
+    }
+    let mut gaps: Vec<(f64, f64)> = Vec::new();
+    for track in &index.tracks {
+        let mut ok = Vec::with_capacity(track.count());
+        let mut chain = false;
+        let mut sync = track.sync.iter().flatten().peekable();
+        for (n, (&offset, &size)) in track.offset.iter().zip(&track.size).enumerate() {
+            let last = offset.saturating_add(u64::from(size.saturating_sub(1)));
+            let has = (offset / block..=last / block).all(&here);
+            while sync.peek().is_some_and(|v| (**v as usize) < n) {
+                sync.next();
+            }
+            let key =
+                track.sync.is_none() || n == 0 || sync.peek().is_some_and(|v| **v as usize == n);
+            chain = has && (key || chain);
+            ok.push(chain);
+        }
+        let decode = |p: usize| {
+            track
+                .order
+                .as_ref()
+                .and_then(|order| order.get(p))
+                .map_or(p, |n| *n as usize)
+        };
+        let first_gap = gaps.len();
+        for p in 0..track.count() {
+            let n = decode(p);
+            if ok.get(n) == Some(&true) {
+                continue;
+            }
+            let a = track.start_at(n);
+            let b = if p + 1 == track.count() {
+                track.end
+            } else {
+                track.start_at(decode(p + 1))
+            };
+            if b > a {
+                if let Some((_, end)) = gaps
+                    .get_mut(first_gap..)
+                    .and_then(|spans| spans.last_mut())
+                    .filter(|(_, end)| a <= *end + 1e-9)
+                {
+                    *end = end.max(b);
+                } else {
+                    gaps.push((a, b));
+                }
+            }
+        }
+    }
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut result = vec![];
+    let mut start = f64::NEG_INFINITY;
+    for (a, b) in gaps {
+        if a > start {
+            result.push((start, a));
+        }
+        start = start.max(b);
+    }
+    result.push((start, f64::INFINITY));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playable_seconds_require_the_head_and_every_frame_since_a_key() {
+        let video = Track {
+            video: true,
+            start: vec![0., 2., 1., 3., 4.],
+            order: Some(vec![0, 2, 1, 3, 4]),
+            offset: vec![10, 20, 30, 40, 50],
+            size: vec![10; 5],
+            sync: Some(vec![0, 4]),
+            end: 5.,
+        };
+        let audio = Track {
+            video: false,
+            start: vec![4., 5.],
+            order: None,
+            offset: vec![60, 70],
+            size: vec![10; 2],
+            sync: None,
+            end: 6.,
+        };
+        let index = Mp4Index {
+            head: 10,
+            bytes: 0,
+            tracks: vec![video, audio],
+        };
+        assert!(seconds_here(&index, |n| n != 0, 10).is_empty());
+        assert_eq!(
+            seconds_here(&index, |n| n != 2, 10),
+            [(f64::NEG_INFINITY, 1.), (4., f64::INFINITY)]
+        );
+        assert_eq!(
+            seconds_here(&index, |n| n != 3 && n != 6, 10),
+            [(f64::NEG_INFINITY, 1.), (2., 3.), (5., f64::INFINITY)]
+        );
+    }
 
     fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = u32::try_from(body.len() + 8)
@@ -683,6 +803,30 @@ mod tests {
         let moov = build(base);
         let mdat = boxed(b"mdat", &vec![7_u8; (count * 100) as usize]);
         [ftyp, moov, mdat].concat()
+    }
+
+    #[tokio::test]
+    async fn a_tail_index_skips_the_movie_and_invalid_counts_fall_back() {
+        let file = sample_file(10);
+        let Parsed::Index(index) = parse(&file, file.len() as u64) else {
+            panic!("no index")
+        };
+        let mut tail = [
+            &file[..16],
+            &file[index.head as usize..],
+            &file[16..index.head as usize],
+        ]
+        .concat();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.mov");
+        std::fs::write(&path, &tail).unwrap();
+        assert_eq!(original::before(&path, 5.1).await, Some(4.));
+        assert_eq!(original::before(&path, 8.).await, Some(8.));
+        let n = tail.windows(4).position(|s| s == b"stsz").unwrap() + 12;
+        tail[n..n + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let bad = dir.path().join("bad.mov");
+        std::fs::write(&bad, &tail).unwrap();
+        assert_eq!(original::before(&bad, 8.).await, None);
     }
 
     #[test]

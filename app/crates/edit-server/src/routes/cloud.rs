@@ -103,12 +103,17 @@ fn mark_opened(app: &App, id: &str) {
     if id.is_empty() {
         return;
     }
+    // Concurrent heartbeat requests must preserve each other's timestamps.
+    static OPENED: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _held = OPENED.lock();
     let file = app.store.home().join("opened.json");
     let mut times: Map<String, Value> = std::fs::read_to_string(&file)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     let now = crate::files::now_ms();
+    app.platform.cleaner.worked_on(id, now);
+    crate::cloud_media::open_heartbeat(app, id, now);
     let last = times.get(id).and_then(Value::as_u64).unwrap_or(0);
     if now.saturating_sub(last) < 60_000 {
         return;
@@ -234,9 +239,11 @@ async fn preview(
 async fn reader(
     State(app): State<Arc<App>>,
     Path((id, _name)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    cloud_media::answer_read(&app, &id, &headers).await
+    let value = |field| query_param(query.as_deref()?, field)?.parse::<f64>().ok();
+    cloud_media::answer_window(&app, &id, &headers, value("from").zip(value("to"))).await
 }
 
 /// Each project's line on Home. Include turns in any chat on the project,
@@ -247,6 +254,7 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
         let here = archive::archived(&home);
         let open = crate::reviews::open_counts(&app);
         let running = app.agent.running_projects();
+        let queued = crate::cloud_media::previews_coming(&app);
         let at = crate::files::now_ms();
         let mut out = Map::new();
         for summary in app.store.visible() {
@@ -283,7 +291,7 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
                     "exported": exported,
                     "exported_new": false,
                     "feedback": open.get(&summary.id).copied().unwrap_or(0),
-                    "footage": null,
+                    "footage": crate::routes::media::readiness::coming(&app,&live.project,&queued),
                     "imported_ms": null,
                     "importing": null,
                     "sharing": crate::reviews::share_now(&app, &summary.id, None).0,
@@ -372,8 +380,10 @@ async fn footage_back(
         .into_iter()
         .filter_map(|one| one.as_str().map(str::to_owned))
         .collect();
+    let worker =
+        archive::reserve_back(&app, &id).map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
     tokio::spawn(async move {
-        if let Err(why) = archive::bring_back(&app, &id, &leave, &replacements).await {
+        if let Err(why) = worker.run(&leave, &replacements).await {
             crate::diag::warn("cloud", &format!("{id}: bringing its footage back: {why}"));
         }
     });

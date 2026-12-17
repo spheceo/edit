@@ -611,6 +611,26 @@ pub fn room_line(what: &str, need: f64, has: f64, then: &str) -> String {
     )
 }
 
+/// Leave the same swap room as the renderer and cleaner in storage.ts. A
+/// missing measurement (e.g. an unsupported filesystem) is not proof of a full disk.
+pub(crate) fn work_room(dir: &Path, what: &str, bytes: u64, retry: &str) -> Result<(), String> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let free = crate::cache_cleanup::free_bytes(dir);
+    let floor = if crate::browser::slots::total_memory() <= 8 << 30 {
+        3_000_000_000
+    } else {
+        2_000_000_000
+    };
+    let required = bytes.saturating_add(floor);
+    if free > 0 && free < required {
+        Err(room_line(what, required as f64, free as f64, retry))
+    } else {
+        Ok(())
+    }
+}
+
 /// Why the disks can't hold an export, or `None`: in one line with the numbers, before anything is written.
 pub fn room_for(
     sizes: Sizes,
@@ -657,9 +677,44 @@ pub fn out_of_space(said: &str) -> bool {
         || lower.contains("disk is full")
 }
 
+/// Progress of both preparation queues. Show the one with more items left,
+/// preferring footage on a tie. Counts can arrive after the plan changed.
+pub fn prep_line(video: (usize, usize), sound: (usize, usize)) -> Option<(String, f64)> {
+    let (v, n) = video;
+    let (s, m) = sound;
+    if n == 0 && m == 0 {
+        return None;
+    }
+    let (name, done, total) =
+        if n == 0 || (m > 0 && (m as i128 - s as i128) > (n as i128 - v as i128)) {
+            ("copying the sound", s, m)
+        } else {
+            ("cutting the footage", v, n)
+        };
+    let fraction = (v.min(n) as f64 + s.min(m) as f64) / (n as f64 + m as f64);
+    Some((format!("{name}, {} of {total}", done.min(total)), fraction))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_shows_the_larger_backlog_and_weights_each_file_equally() {
+        assert_eq!(prep_line((0, 0), (0, 0)), None);
+        assert_eq!(
+            prep_line((3, 4), (1, 4)),
+            Some(("copying the sound, 1 of 4".into(), 0.5))
+        );
+        assert_eq!(
+            prep_line((1, 2), (3, 4)),
+            Some(("cutting the footage, 1 of 2".into(), 4. / 6.))
+        );
+        assert_eq!(
+            prep_line((0, 0), (4, 3)),
+            Some(("copying the sound, 3 of 3".into(), 1.))
+        );
+    }
 
     #[test]
     fn prep_fills_a_fifth_and_the_encode_the_rest() {

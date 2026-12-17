@@ -520,7 +520,9 @@ fn lay(
         let partner = other.id == found.id || (found.link.is_some() && other.link == found.link);
         if partner {
             other.duration = spans;
-        } else if other.start >= old_end {
+        } else if other.start >= old_end
+            || (other.start > found.start && crate::script_layout::marks_cut(other, old_end))
+        {
             other.start += delta;
         }
     }
@@ -796,7 +798,68 @@ async fn for_project(
 /// Speaks the script's cut-ins the import left unvoiced (all of them, unless `missing_only`) and lays each take on
 /// its cut-in. Held narration pays for nothing.
 pub async fn generate(app: &Arc<App>, id: &str, missing_only: bool) -> Result<Value, String> {
+    generate_for(app, id, missing_only, None).await
+}
+
+// A take can arrive after another edit. Never swap it onto a different
+// narration, a moved clip, or a project reassigned to another channel.
+fn unchanged_cut(project: &Project, expected: &Project) -> Result<(), String> {
+    if project.script != expected.script
+        || project.channel != expected.channel
+        || project.clips != expected.clips
+    {
+        return Err(
+            "The edit changed while preparing the narration. Its cut was left alone.".into(),
+        );
+    }
+    Ok(())
+}
+
+// Recheck after each await in a batch before authorizing another take.
+fn can_speak(app: &App, id: &str, expected: &Project) -> Result<(), String> {
+    if let Some(reason) = app.store.unavailable(id) {
+        return Err(reason);
+    }
     let live = app.store.get(id).ok_or("no such project")?;
+    unchanged_cut(&live.project, expected)?;
+    if crate::project_script::held_for(app.store.home(), &live.project).is_some() {
+        return Err("Narration is held for approval.".into());
+    }
+    Ok(())
+}
+
+fn lines_to_speak(
+    state: &[Value],
+    missing_only: bool,
+    selected: Option<&HashSet<String>>,
+) -> HashSet<usize> {
+    state
+        .iter()
+        .filter(|line| {
+            selected.is_none_or(|cards| {
+                line.get("clip")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| cards.contains(id))
+            })
+        })
+        .filter(|line| {
+            !missing_only || line.get("state").and_then(Value::as_str) == Some("missing")
+        })
+        .filter_map(|line| line.get("cut_in").and_then(Value::as_u64))
+        .filter_map(|number| usize::try_from(number).ok())
+        .collect()
+}
+
+pub(crate) async fn generate_for(
+    app: &Arc<App>,
+    id: &str,
+    missing_only: bool,
+    selected: Option<(&Project, &HashSet<String>)>,
+) -> Result<Value, String> {
+    let live = app.store.get(id).ok_or("no such project")?;
+    if let Some((expected, _)) = selected {
+        unchanged_cut(&live.project, expected)?;
+    }
     if crate::project_script::held_for(app.store.home(), &live.project).is_some() {
         return Ok(json!({"media": [], "narration_held": true}));
     }
@@ -805,27 +868,23 @@ pub async fn generate(app: &Arc<App>, id: &str, missing_only: bool) -> Result<Va
         return Ok(json!({"media": []}));
     }
     let state = narration_recovery(&live.project);
-    let numbers: HashSet<usize> = state
-        .iter()
-        .filter(|line| {
-            !missing_only || line.get("state").and_then(Value::as_str) == Some("missing")
-        })
-        .filter_map(|line| line.get("cut_in").and_then(Value::as_u64))
-        .filter_map(|number| usize::try_from(number).ok())
-        .collect();
+    let numbers = lines_to_speak(&state, missing_only, selected.map(|(_, cards)| cards));
     if numbers.is_empty() {
         return Ok(json!({"media": [], "narration": state}));
     }
+    can_speak(app, id, &live.project)?;
     let name = format!("{} (voice-over)", live.project.name);
     let voice = for_project(app, &live.project, &name, &lines).await?;
     let voices = Voices::of(app);
     // One at a time, in order: each line carries on from the one before.
     for (index, line) in voice.lines.iter().enumerate() {
         if numbers.contains(&(index + 1)) && line.chosen.is_none() {
+            can_speak(app, id, &live.project)?;
             voices.generate(app, &voice.id, &line.id).await?;
         }
     }
-    let report = send(app, &voice.id, id, &numbers).await?;
+    can_speak(app, id, &live.project)?;
+    let report = send(app, &voice.id, id, &numbers, &live.project).await?;
     let now = app
         .store
         .get(id)
@@ -840,6 +899,7 @@ async fn send(
     voice_id: &str,
     id: &str,
     numbers: &HashSet<usize>,
+    expected: &Project,
 ) -> Result<Value, String> {
     let voices = Voices::of(app);
     let voice = voices.get(voice_id)?;
@@ -861,9 +921,10 @@ async fn send(
             .label
             .clone()
             .unwrap_or_else(|| format!("Line {number}"));
+        let label = label.replace(['/', '\\'], "-");
         let file = dir.join(format!(
             "{} - {label} ({chosen}).mp3",
-            voice.name.replace('/', "-")
+            voice.name.replace(['/', '\\'], "-")
         ));
         std::fs::copy(&path, &file).map_err(|error| error.to_string())?;
         takes.push((number, file.to_string_lossy().into_owned()));
@@ -893,6 +954,7 @@ async fn send(
         .collect();
     let added = imported.added.clone();
     let (_, report) = app.store.update(id, "voice", move |project| {
+        unchanged_cut(project, expected)?;
         let fps = project.fps();
         let cut_ins = cut_ins(project);
         let track = voiceover_track(project);
@@ -959,7 +1021,24 @@ pub async fn revoice(
     text: Option<&str>,
     stretch: bool,
 ) -> Result<Value, String> {
+    revoice_for(app, id, cut_in, text, stretch, None).await
+}
+
+pub(crate) async fn revoice_for(
+    app: &Arc<App>,
+    id: &str,
+    cut_in: usize,
+    text: Option<&str>,
+    stretch: bool,
+    expected: Option<&Project>,
+) -> Result<Value, String> {
     let live = app.store.get(id).ok_or("no such project")?;
+    if let Some(expected) = expected {
+        unchanged_cut(&live.project, expected)?;
+    }
+    if crate::project_script::held_for(app.store.home(), &live.project).is_some() {
+        return Err("Narration is held for approval.".into());
+    }
     let all = cut_ins(&live.project);
     let (_, _, written) = all
         .get(cut_in.wrapping_sub(1))
@@ -1025,7 +1104,9 @@ pub async fn revoice(
         line.id.clone()
     };
     voices.save(&mut voice)?;
+    can_speak(app, id, &live.project)?;
     let spoken = voices.generate(app, &voice.id, &line_id).await?;
+    can_speak(app, id, &live.project)?;
     let take = spoken
         .lines
         .iter()
@@ -1036,7 +1117,7 @@ pub async fn revoice(
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let file = dir.join(format!(
         "{} - {label} ({take}).mp3",
-        voice.name.replace('/', "-")
+        voice.name.replace(['/', '\\'], "-")
     ));
     std::fs::copy(voices.take_path(&voice.id, &take)?, &file).map_err(|error| error.to_string())?;
     let imported = {
@@ -1058,6 +1139,7 @@ pub async fn revoice(
         .ok_or_else(|| format!("Couldn't import the take: {}", imported.errors.join("; ")))?;
     let placed_id = placed.id.clone();
     let (saved, report) = app.store.update(id, "agent", move |project| {
+        unchanged_cut(project, &live.project)?;
         let fps = project.fps();
         let media = project.media(&media_id).cloned().ok_or("the voice-over changed while the take was spoken")?;
         let clip = project.clip(&placed_id).cloned().ok_or("the voice-over changed while the take was spoken")?;
@@ -1376,6 +1458,39 @@ mod tests {
 
     fn heard(text: &str) -> Vec<String> {
         words_of(text)
+    }
+
+    #[test]
+    fn new_cards_do_not_authorize_unrelated_missing_lines_or_stale_takes() {
+        let mut p = Project::new(
+            "p1".into(),
+            "Test".into(),
+            serde_json::from_value(json!({"width":1920,"height":1080,"fps":30,"ntsc":false}))
+                .unwrap(),
+        );
+        p.script = Some(edit_core::Script {
+            source: None,
+            blocks: vec![],
+        });
+        crate::script_layout::add_cut_in(&mut p, "Old line.", 0).unwrap();
+        let card = crate::script_layout::add_cut_in(&mut p, "New line.", 0).unwrap();
+        let state = narration_recovery(&p);
+        assert_eq!(lines_to_speak(&state, true, None), HashSet::from([1, 2]));
+        assert_eq!(
+            lines_to_speak(&state, true, Some(&HashSet::from([card]))),
+            HashSet::from([1])
+        );
+        let mut newer = p.clone();
+        newer.name = "Renamed".into();
+        unchanged_cut(&newer, &p).unwrap();
+        newer.clips.first_mut().unwrap().start += 1;
+        assert!(unchanged_cut(&newer, &p).is_err());
+        let mut newer = p.clone();
+        newer.script.as_mut().unwrap().blocks.swap(0, 1);
+        assert!(unchanged_cut(&newer, &p).is_err());
+        let mut newer = p.clone();
+        newer.channel = Some("other".into());
+        assert!(unchanged_cut(&newer, &p).is_err());
     }
 
     #[test]

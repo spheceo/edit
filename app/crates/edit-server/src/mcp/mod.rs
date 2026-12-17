@@ -602,9 +602,13 @@ pub async fn call(
     caller: Caller,
 ) -> Answer {
     if let Some(project) = scope.as_deref() {
-        if let Err(reason) = app.mcp.review_guard.check(project, name, &args) {
+        if let Err(reason) = app
+            .mcp
+            .review_guard
+            .check_for(Some(&app.store), project, name, &args)
+        {
             crate::diag::warn("review", &format!("{project}: {reason}"));
-            app.store.events.emit_value(&json!({"type":"review-refused","id":project,"message":format!("Blocked {name} while fixing review notes. Reviewers can only ask for changes to this video.")}));
+            app.store.events.emit_value(&json!({"type":"review-refused","id":project,"project":project,"tool":name,"message":format!("Blocked {name} while fixing review notes. Reviewers can only ask for changes to this video.")}));
             return Err(reason.into());
         }
     }
@@ -657,6 +661,9 @@ pub async fn call(
             }
         }
     }
+    app.platform
+        .cleaner
+        .worked_on(&project, crate::files::now_ms());
     let call = ToolCall {
         app: Arc::clone(app),
         tool: name.to_owned(),
@@ -702,7 +709,12 @@ pub async fn call(
 
 /// A tool's handler, a panic in it said as a bug (guard.ts `crashed`).
 async fn run_guarded(name: &str, handler: registry::Handler, call: ToolCall) -> Answer {
-    let task = tokio::spawn(handler(call));
+    let project = call
+        .app
+        .store
+        .get(&call.project)
+        .map(|live| crate::agent_library::KeptFrom::new(&call.project, &live.project.name));
+    let task = tokio::spawn(crate::agent_library::KEPT_FROM.scope(project, handler(call)));
     match task.await {
         Ok(answer) => answer,
         Err(error) => {

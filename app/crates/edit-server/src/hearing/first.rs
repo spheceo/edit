@@ -31,13 +31,120 @@ fn excerpt(mut transcript: Transcript, (from, to): (f64, f64)) -> Option<Transcr
     (!transcript.words.is_empty()).then_some(transcript)
 }
 
-async fn free(app: &App, source: &str, target: &Path) -> Option<Transcript> {
+// A local-first project keeps the whole original even if its edit uses
+// only seconds of it. Never bill for the entire source as a side effect.
+fn whole_source(key: &str) -> bool {
+    match key.split_once(':') {
+        Some(("youtube" | "drive", id)) => crate::cloud_media::drive_id_ok(id),
+        Some(("sha256", hex)) => hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        _ => false,
+    }
+}
+
+fn local_source(app: &App, source: &str) -> Option<String> {
+    app.store.list().into_iter().find_map(|summary| {
+        let live = app.store.cached(&summary.id)?;
+        if !live.project.local_media {
+            return None;
+        }
+        let media = live.project.media.iter().find(|m| m.path == source)?;
+        let key = &media.cloud.as_ref()?.source;
+        whole_source(key).then(|| key.clone())
+    })
+}
+
+/// Old proxies name a recording or one excerpt, in milliseconds.
+fn proxy_source(cache: &Path, source: &str) -> Option<String> {
+    let key = crate::media::playback_key(source);
+    let proxy = if let Some(key) = key.as_deref() {
+        key.strip_prefix("edit/proxies/")?
+    } else {
+        Path::new(source)
+            .strip_prefix(cache.join("cloud/proxies"))
+            .ok()?
+            .to_str()?
+    };
+    let (kind, rest) = proxy.strip_suffix(".mp4")?.split_once('/')?;
+    let (id, range) = rest
+        .split_once('/')
+        .map_or((rest, None), |(id, r)| (id, Some(r)));
+    let base = format!("{kind}:{id}");
+    if !whole_source(&base) {
+        return None;
+    }
+    match range {
+        Some(r) if kind != "sha256" => Some(format!("{base}#{r}")),
+        Some(_) => None,
+        None => Some(base),
+    }
+}
+
+fn shared_excerpt(mut words: Transcript, range: Option<&str>, whole: bool) -> Option<Transcript> {
+    if !words.model.starts_with("scribe") {
+        return None;
+    }
+    if let Some(range) = range {
+        let (from, to) = range.split_once('-')?;
+        let start = from.parse::<u64>().ok()? as f64 / 1000.;
+        let end = to.parse::<u64>().ok()? as f64 / 1000.;
+        if end <= start {
+            return None;
+        }
+        if let Some(spans) = &mut words.heard {
+            spans.retain_mut(|[a, b]| {
+                *a = (*a - start).max(0.);
+                *b = (*b).min(end) - start;
+                *b > *a
+            });
+            // Partial hearing of the parent can cover this entire excerpt.
+            if crate::transcribe::hears_all(Some(spans), &[[0., end - start]])
+                && spans.iter().any(|[a, b]| *a == 0. && *b >= end - start)
+            {
+                words.heard = None;
+                words.rough = None;
+            }
+        } else if words.words.last().map_or(0., |w| w.end) < end.min(start + 30.) {
+            return None;
+        }
+        let trim = |a: &mut f64, b: &mut f64| {
+            *a = (*a - start).max(0.);
+            *b = (*b).min(end) - start;
+            *b > *a
+        };
+        words.words.retain_mut(|w| trim(&mut w.start, &mut w.end));
+        words.events.retain_mut(|e| trim(&mut e.start, &mut e.end));
+    }
+    (!whole || words.heard.is_none()).then_some(words)
+}
+
+async fn shared(
+    app: &App,
+    source: &str,
+    local: Option<&str>,
+    target: &Path,
+    whole: bool,
+) -> Option<Transcript> {
+    if !app.cloud.enabled() {
+        return None;
+    }
+    let proxy = proxy_source(&app.store.cache_dir(), source);
+    let key = proxy.as_deref().or(local)?;
+    let (base, range) = key
+        .split_once('#')
+        .map_or((key, None), |(key, r)| (key, Some(r)));
+    let prefix = crate::cloud_media::analysis_prefix(base)?;
+    let (text, _) = crate::cloud_media::shared_words(app, &prefix, target.parent()?).await?;
+    let transcript = Transcript::from_json(&serde_json::from_str(&text).ok()?)?;
+    shared_excerpt(transcript, range, whole)
+}
+
+async fn free(app: &App, source: &str, target: &Path, local: bool) -> Option<Transcript> {
     let video = video(app, source);
     if video.is_none() && speech::helper().is_none() {
         return None;
     }
     let seconds = transcribe::seconds(Path::new(source)).await;
-    if seconds <= 300. {
+    if !local && seconds <= 300. {
         return None;
     }
     if let Some((id, range)) = video {
@@ -49,8 +156,14 @@ async fn free(app: &App, source: &str, target: &Path) -> Option<Transcript> {
         }
     }
     speech::helper()?;
-    let apple = target.with_file_name("first-apple.json");
-    let heard = speech::hear(Path::new(source), &apple, seconds * 1000., None).await;
+    let apple = target.with_file_name(format!("first-apple-{}.json", crate::files::next_file_id()));
+    let limit = std::time::Duration::from_secs_f64((seconds / 8.).clamp(600., 86_400.));
+    let heard = tokio::time::timeout(
+        limit,
+        speech::hear(Path::new(source), &apple, seconds * 1000., None),
+    )
+    .await
+    .unwrap_or_else(|_| Err("on-device recognition timed out".into()));
     let _ = std::fs::remove_file(apple);
     match heard {
         Ok(words) => (!words.words.is_empty()).then_some(words),
@@ -64,6 +177,37 @@ async fn free(app: &App, source: &str, target: &Path) -> Option<Transcript> {
     }
 }
 
+/// During an import without research only free words are allowed. Don't
+/// mark the file working: a foreground whole request must not wait on the
+/// free pass or have its paid answer replaced when the free pass returns.
+pub(super) async fn free_only(app: &App, source: &str) -> Result<(), String> {
+    let target = app.media.paths(source).transcript;
+    if target.exists() || app.media.status(source).transcript != Stage::Pending {
+        return Ok(());
+    }
+    let local = local_source(app, source);
+    let cached = shared(app, source, local.as_deref(), &target, false).await;
+    let words = match cached {
+        Some(words) => words,
+        None => {
+            let Some(words) = free(app, source, &target, local.is_some()).await else {
+                return Ok(());
+            };
+            words.into_rough()
+        }
+    };
+    let serialized = words.serialize();
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let _claim = app.hearing.starting.lock();
+    if !target.exists() && app.media.status(source).transcript == Stage::Pending {
+        crate::files::write_atomic(&target, serialized.as_bytes()).map_err(|e| e.to_string())?;
+        app.media.set(source, |s| s.transcript = Stage::Ready);
+    }
+    Ok(())
+}
+
 pub(super) async fn run(
     app: &App,
     source: &str,
@@ -72,8 +216,15 @@ pub(super) async fn run(
     again: bool,
     whole: bool,
 ) -> Result<(), AskError> {
+    let local = (!again).then(|| local_source(app, source)).flatten();
+    if !again {
+        if let Some(words) = shared(app, source, local.as_deref(), target, whole).await {
+            return crate::files::write_atomic(target, words.serialize().as_bytes())
+                .map_err(|e| AskError::Unwritable(e.to_string()));
+        }
+    }
     if !again && !whole {
-        if let Some(words) = free(app, source, target).await {
+        if let Some(words) = free(app, source, target, local.is_some()).await {
             let rough = words.into_rough();
             if let Some(folder) = target.parent() {
                 std::fs::create_dir_all(folder).map_err(|e| AskError::Unwritable(e.to_string()))?;
@@ -88,6 +239,18 @@ pub(super) async fn run(
             ));
             return Ok(());
         }
+        if local.is_some() {
+            let empty = Transcript {
+                model: log::NO_WORDS.to_owned(),
+                ..Default::default()
+            }
+            .into_rough();
+            if let Some(folder) = target.parent() {
+                std::fs::create_dir_all(folder).map_err(|e| AskError::Unwritable(e.to_string()))?;
+            }
+            return crate::files::write_atomic(target, empty.serialize().as_bytes())
+                .map_err(|e| AskError::Unwritable(e.to_string()));
+        }
     }
     transcribe::transcribe_file(app, source, target, keyterms, again).await
 }
@@ -96,6 +259,50 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     use crate::transcribe::Word;
+    #[test]
+    fn local_whole_sources_exclude_excerpts_and_invalid_ids() {
+        assert!(whole_source("drive:lecture_55"));
+        assert!(whole_source("youtube:abcdefghijk"));
+        assert!(whole_source(&format!("sha256:{}", "a".repeat(64))));
+        assert!(!whole_source("drive:lecture_55#1-2"));
+        assert!(!whole_source("youtube:abcdefghijk#12-23"));
+        assert!(!whole_source("sha256:bad"));
+    }
+
+    #[test]
+    fn shared_excerpts_rebase_words_events_and_hearing_coverage() {
+        let key = proxy_source(
+            Path::new("/cache"),
+            "/cache/cloud/proxies/drive/file/2000-4000.mp4",
+        );
+        assert_eq!(key.as_deref(), Some("drive:file#2000-4000"));
+        let mut parent = Transcript {
+            model: transcribe::MODEL.to_owned(),
+            words: vec![Word::new("word", 1., 3.)],
+            events: vec![transcribe::SoundEvent {
+                label: "music".into(),
+                start: 3.,
+                end: 5.,
+            }],
+            heard: Some(vec![[1., 3.]]),
+            ..Default::default()
+        };
+        let range = Some("2000-4000");
+        assert!(shared_excerpt(parent.clone(), range, true).is_none());
+        let part = shared_excerpt(parent.clone(), range, false).unwrap();
+        assert_eq!(part.words, vec![Word::new("word", 0., 1.)]);
+        assert_eq!(part.heard, Some(vec![[0., 1.]]));
+        assert_eq!(part.events[0].start, 1.);
+        assert_eq!(part.events[0].end, 2.);
+        parent.heard = Some(vec![[1., 5.]]);
+        assert!(shared_excerpt(parent.clone(), range, true)
+            .unwrap()
+            .heard
+            .is_none());
+        parent.heard = None;
+        assert!(shared_excerpt(parent, range, true).is_none());
+    }
+
     #[test]
     fn legacy_free_words_are_unheard_in_edit() {
         let dir = tempfile::tempdir().unwrap();

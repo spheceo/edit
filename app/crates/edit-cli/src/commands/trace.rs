@@ -8,8 +8,8 @@
 //! The log is read here, from this machine's files, Edit running or not (its last lines, `-f` as it's written, or
 //! filtered by time, level, area and pattern, as log_read does). A job's lines (`--job`) and the timings need the
 //! spans' reading (edit-server's trace_read, which links the engine), so they're asked of the Edit running here
-//! through its `/api/host/logs` and `/api/trace/*`; with none running, that's said (the installed Edit's command
-//! reads them without one until S10 folds this in). Another Mac's (`--mac`) needs Edit signed in.
+//! through its `/api/host/logs` and `/api/trace/*`. With none running the installed program reads the same files
+//! without starting a server. Another Mac's (`--mac`) needs Edit signed in.
 //! Any failure exits 1.
 
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -73,8 +73,36 @@ async fn running(client: &Client) -> bool {
 
 const NOT_SIGNED_IN: &str = "reading another Mac's log needs Edit signed in (edit login)";
 
-fn needs_edit(what: &str) -> Fail {
-    Fail::new(format!("{what} reads the timings through the Edit running here: edit start, then ask again (or use the installed Edit's edit {what})"))
+async fn read_trace(client: &Client, route: &str, pairs: &[(&str, Option<String>)]) -> Res<J> {
+    if running(client).await {
+        return client
+            .api("GET", &format!("{route}?{}", query(pairs)), None)
+            .await;
+    }
+    let options: std::collections::HashMap<_, _> = pairs
+        .iter()
+        .filter_map(|(name, value)| Some((*name, value.as_deref()?)))
+        .collect();
+    if options.contains_key("mac") {
+        return Err(Fail::new(NOT_SIGNED_IN));
+    }
+    let program =
+        crate::host::server_binary().ok_or_else(|| Fail::new(crate::host::no_server()))?;
+    let ran = std::process::Command::new(&program)
+        .args([
+            "read-trace",
+            &client.home,
+            route,
+            &serde_json::json!(options).to_string(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| Fail::new(format!("{}: {e}", program.display())))?;
+    if !ran.status.success() {
+        let words = String::from_utf8_lossy(&ran.stderr);
+        return Err(Fail::new(words.trim().trim_start_matches("edit: ")));
+    }
+    J::parse(String::from_utf8_lossy(&ran.stdout).trim()).map_err(Fail::new)
 }
 
 /// `edit logs|timeline|timings …`.
@@ -149,28 +177,17 @@ async fn timeline(client: &Client, given: &Flags) -> Res<()> {
     };
     check_since(given)?;
     let mac = given.get("mac");
-    if !running(client).await {
-        return Err(if mac.is_some() {
-            Fail::new(NOT_SIGNED_IN)
-        } else {
-            needs_edit("timeline")
-        });
-    }
-    let answer = client
-        .api(
-            "GET",
-            &format!(
-                "/api/trace/timeline?{}",
-                query(&[
-                    ("id", Some(id.clone())),
-                    ("mac", mac.clone()),
-                    ("since", given.get("since")),
-                    ("width", Some(columns().to_string()))
-                ])
-            ),
-            None,
-        )
-        .await?;
+    let answer = read_trace(
+        client,
+        "/api/trace/timeline",
+        &[
+            ("id", Some(id.clone())),
+            ("mac", mac.clone()),
+            ("since", given.get("since")),
+            ("width", Some(columns().to_string())),
+        ],
+    )
+    .await?;
     if answer.get("job").is_null() {
         let place = mac.map_or_else(|| " here".to_owned(), |mac| format!(" {mac} sent"));
         return Err(Fail::new(format!("no job {id} in the timings{place}: an export's or turn's id, a task id (edit tasks), a job key (edit jobs) or a project; edit timings lists what was timed")));
@@ -188,28 +205,17 @@ async fn timeline(client: &Client, given: &Flags) -> Res<()> {
 async fn timings(client: &Client, given: &Flags) -> Res<()> {
     check_since(given)?;
     let mac = given.get("mac");
-    if !running(client).await {
-        return Err(if mac.is_some() {
-            Fail::new(NOT_SIGNED_IN)
-        } else {
-            needs_edit("timings")
-        });
-    }
-    let found = client
-        .api(
-            "GET",
-            &format!(
-                "/api/trace/timings?{}",
-                query(&[
-                    ("mac", mac),
-                    ("since", given.get("since")),
-                    ("category", given.get("category")),
-                    ("name", given.get("name"))
-                ])
-            ),
-            None,
-        )
-        .await?;
+    let found = read_trace(
+        client,
+        "/api/trace/timings",
+        &[
+            ("mac", mac),
+            ("since", given.get("since")),
+            ("category", given.get("category")),
+            ("name", given.get("name")),
+        ],
+    )
+    .await?;
     if given.json {
         out(&found.pretty());
     } else {
@@ -626,27 +632,20 @@ async fn logs(client: &Client, given: &Flags) -> Res<()> {
     check_since(given)?;
     let matcher = Matcher::new(&picks)?;
     let picked = if mac.is_some() || picks.job.is_some() {
-        // Another Mac's through the running Edit's sign-in; a job's lines through the running Edit, which reads its timings.
-        if !running(client).await {
-            return Err(if mac.is_some() {
-                Fail::new(NOT_SIGNED_IN)
-            } else {
-                needs_edit("logs --job")
-            });
-        }
-        let path = format!(
-            "/api/host/logs?{}",
-            query(&[
+        read_trace(
+            client,
+            "/api/host/logs",
+            &[
                 ("mac", mac),
                 ("since", given.get("since")),
                 ("lines", Some(count.to_string())),
                 ("level", picks.level.clone()),
                 ("area", picks.area.clone()),
                 ("grep", picks.grep.clone()),
-                ("job", picks.job.clone())
-            ])
-        );
-        client.api("GET", &path, None).await?
+                ("job", picks.job.clone()),
+            ],
+        )
+        .await?
     } else {
         let back = given
             .get("since")

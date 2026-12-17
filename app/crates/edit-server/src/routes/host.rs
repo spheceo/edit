@@ -75,6 +75,56 @@ fn busy(app: &App) -> Vec<String> {
     out
 }
 
+fn systemd_unit(cgroups: &str) -> Option<&str> {
+    let last = cgroups.trim().lines().last()?.rsplit('/').next()?;
+    let stem = last.strip_suffix(".service")?;
+    if stem
+        .strip_prefix("user@")
+        .is_some_and(|id| id.parse::<u32>().is_ok())
+    {
+        None
+    } else {
+        Some(last)
+    }
+}
+
+fn started_by(home: &std::path::Path) -> Value {
+    let service = crate::platform::service(home);
+    let mut unit = if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|text| systemd_unit(&text).map(str::to_owned))
+    } else {
+        std::env::var("XPC_SERVICE_NAME")
+            .ok()
+            .filter(|name| !name.is_empty() && name != "0" && !name.starts_with("application."))
+    };
+    let once = service.as_ref().map(|s| {
+        if s.systemd {
+            format!("{}-once.service", s.name)
+        } else {
+            format!("{}.once", s.name)
+        }
+    });
+    let how = if std::env::args_os().any(|arg| arg == "--service") {
+        unit = unit.or_else(|| service.map(|s| s.name));
+        "service"
+    } else if once.is_some() && once == unit {
+        "start"
+    } else if std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| exe.file_name().is_some_and(|name| name == "edit-window"))
+        && std::env::args_os().nth(1).is_none_or(|arg| arg != "serve")
+    {
+        "app"
+    } else if unit.is_some() {
+        "unit"
+    } else {
+        "serve"
+    };
+    json!({"how":how,"unit":unit})
+}
+
 async fn health(State(app): State<Arc<App>>) -> Response {
     Json(json!({ "machine": app.machine, "name": "edit", "version": BUILD, "busy": busy(&app) }))
         .into_response()
@@ -131,7 +181,7 @@ fn rss() -> u64 {
 async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let account = app.accounts.status_json();
     let service = std::env::args_os().any(|arg| arg == "--service");
-    let (jobs, host, stale) = {
+    let (jobs, host, stale, heavy, gpu) = {
         let app = Arc::clone(&app);
         blocking(move || {
             let jobs = app.jobs.list().iter().filter(|job| job.live()).count();
@@ -140,11 +190,18 @@ async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
             let stale = crate::platform::service(home)
                 .filter(|one| !host && one.file.exists())
                 .map(|one| one.file);
-            (jobs, host, stale)
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let heavy = app.scheduler.snapshot(&app).for_status(&app, load(), cores);
+            let gpu = edit_engine::gpu::down().map(|since| {
+                format!(
+                    "GPU not responding since {}. Restart this computer.",
+                    crate::events::clock(since)
+                )
+            });
+            (jobs, host, stale, heavy, gpu)
         })
         .await?
     };
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
     Ok(Json(json!({
         "pid": std::process::id(),
         "build": BUILD,
@@ -155,7 +212,7 @@ async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "host": host,
         "tunnel": app.tunnel.reported(),
         "service": service,
-        "started": null,
+        "started": started_by(app.store.home()),
         "stale_unit": stale,
         "window": app.platform.window.attached(),
         "bundle": crate::update::running_bundle(),
@@ -167,10 +224,10 @@ async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "sign_in_renewal": account.get("renewal").and_then(|v| v.get("words")),
         "running": busy(&app),
         "jobs": jobs,
-        "heavy": { "entries": [], "memoryWaits": [], "load": load(), "cores": cores },
-        "memory": null,
+        "heavy": heavy,
+        "memory": app.platform.record.view(),
         "rss": rss(),
-        "gpu": null,
+        "gpu": gpu,
         "cache": null,
         "replaced": [],
     }))
@@ -286,7 +343,7 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Api
 
 async fn jobs(State(app): State<Arc<App>>) -> ApiResult<Response> {
     let rows = blocking(move || {
-        app.jobs
+        let mut rows=app.jobs
             .list()
             .into_iter()
             .map(|job| {
@@ -305,7 +362,18 @@ async fn jobs(State(app): State<Arc<App>>) -> ApiResult<Response> {
                 }
                 row
             })
-            .collect::<Vec<Value>>()
+            .collect::<Vec<Value>>();
+        let mut memory=app.scheduler.snapshot(&app).memory;
+        for (project,_,why) in crate::agent::first_prompt::waiting_all(&app) {
+            memory.retain(|one| one!=&project);
+            if let Some(why)=why {
+                rows.push(json!({"key":format!("agent:{project}:first-message"), "kind":"agent","project":project,"state":"waiting","step":"its first message waits for an agent slot","why":why,"updated_ms":crate::files::now_ms(),"short":short_id(&project)}));
+            }
+        }
+        for project in memory {
+            rows.push(json!({"key":format!("agent:{project}:memory"), "kind":"agent","project":project,"state":"waiting","step":"an agent turn waits for memory","why":"memory is short here","updated_ms":crate::files::now_ms(),"short":short_id(&project)}));
+        }
+        rows
     })
     .await?;
     Ok(Json(json!({ "jobs": rows })).into_response())
@@ -471,4 +539,20 @@ fn dropped_answer(key: &str, dropped: usize) -> Value {
         }
     }
     answer
+}
+
+#[cfg(test)]
+mod launch_tests {
+    #[test]
+    fn the_user_manager_is_not_edits_service() {
+        assert_eq!(
+            super::systemd_unit("0::/user.slice/user@1000.service"),
+            None
+        );
+        assert_eq!(super::systemd_unit("0::/user.slice/session-7.scope"), None);
+        assert_eq!(
+            super::systemd_unit("0::/user.slice/user@1000.service/app.slice/edit-once.service\n"),
+            Some("edit-once.service")
+        );
+    }
 }

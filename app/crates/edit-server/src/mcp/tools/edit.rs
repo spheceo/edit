@@ -5,8 +5,6 @@
 //! A clip added or changed is held to what Edit sets by itself, and the answer says so: a zoom capped at what its
 //! source's resolution holds (sharpness.rs), a box blur over a moving picture moving with it (checks/blurs.rs), and a
 //! sound that plays only a silent stretch of its file named (checks/sounds.rs).
-//!
-//! Not here yet: a project's background line.
 
 use std::collections::{HashMap, HashSet};
 
@@ -80,8 +78,9 @@ pub async fn get_project(call: ToolCall) -> Answer {
         "duration_seconds": total as f64 / fps,
         "track_labels": labels,
         "sections": serde_json::to_value(edit_core::sections(project)).unwrap_or(Value::Null),
-        "smoothing": [],
+        "smoothing": super::footage::smoothing_pending(&call.app, &call.project),
     });
+    super::work::report_background(&call.app, &call.project, &mut head);
     let mut whole = serde_json::to_value(&**project).unwrap_or(Value::Null);
     let with_clips = |whole: &mut Value, clips: &[&Clip]| {
         if let Some(fields) = whole.as_object_mut() {

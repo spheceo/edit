@@ -32,7 +32,7 @@ async fn check(State(app): State<Arc<App>>) -> ApiResult<Json<youtube_auth::Sign
     Ok(Json(blocking(move || youtube_auth::check(&home)).await?))
 }
 
-/// Nothing parks on YouTube until the downloads move here (youtube.ts `waiting`).
-async fn waiting() -> Json<Value> {
-    Json(json!({ "waiting": null }))
+/// The first retry across all parked imports and ideas.
+async fn waiting(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({ "waiting": app.ideas.downloads.status() }))
 }

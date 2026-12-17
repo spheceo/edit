@@ -53,6 +53,7 @@ fn merge(
     mut old: Transcript,
     spans: &[Span],
     lengths: &[f64],
+    source_length: f64,
     mut fresh: Transcript,
     names: &[String],
     again: bool,
@@ -105,9 +106,11 @@ fn merge(
         let (Some(&[from, to]), Some([left, right])) = (spans.get(i), inner.get_mut(i)) else {
             return false;
         };
-        // Keep the old words where the cut clipped a syllable.
-        let first = w.start <= from + 0.08;
-        let last = w.end >= to - 0.08;
+        // A cut can clip a syllable, the physical start and end of the
+        // recording cannot. Dropping either there loses real words when
+        // no rough transcript was available.
+        let first = from > 0. && w.start <= from + 0.08;
+        let last = to < source_length && w.end >= to - 0.08;
         if first {
             *left = left.max(w.end)
         }
@@ -149,7 +152,7 @@ fn merge(
                 || old
                     .keyterms
                     .iter()
-                    .any(|had| had.eq_ignore_ascii_case(name))
+                    .any(|had| had.to_lowercase() == name.to_lowercase())
         })
         .cloned()
         .collect();
@@ -226,7 +229,7 @@ pub(super) async fn refine(
     let next = if whole {
         result.0
     } else {
-        merge(now, &spans, &result.1, result.0, names, again)
+        merge(now, &spans, &result.1, length, result.0, names, again)
     };
     crate::files::write_atomic(target, next.serialize().as_bytes()).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(work);
@@ -294,6 +297,7 @@ mod tests {
             rough,
             &[[7., 33.], [97., 113.]],
             &[25.5, 16.],
+            120.,
             paid,
             &["Kim".into()],
             false,
@@ -318,6 +322,7 @@ mod tests {
             first,
             &[[33., 63.]],
             &[30.],
+            120.,
             next,
             &["Kim".into(), "Pat".into()],
             false,
@@ -327,6 +332,33 @@ mod tests {
         assert_eq!(second.keyterms, ["Kim"]);
         assert_eq!(second.heard, Some(vec![[7., 63.], [97., 113.]]));
         assert_eq!(second.rough.as_deref(), Some("apple-speech"));
+    }
+
+    #[test]
+    fn words_on_the_actual_recording_edges_are_not_cut_fragments() {
+        let original = Transcript {
+            heard: Some(vec![]),
+            ..Default::default()
+        };
+        let paid = Transcript {
+            words: vec![
+                voice("first", 0.),
+                voice("cut", 9.75),
+                voice("cut", 11.),
+                voice("last", 20.75),
+            ],
+            ..Default::default()
+        };
+        let edited = merge(
+            original,
+            &[[0., 10.], [90., 100.]],
+            &[10., 10.],
+            100.,
+            paid,
+            &[],
+            false,
+        );
+        assert_eq!(edited.words, vec![voice("first", 0.), voice("last", 99.75)]);
     }
 
     #[test]
@@ -341,7 +373,15 @@ mod tests {
             events: vec![event(4.)],
             ..Default::default()
         };
-        let repaired = merge(old, &[[30., 40.]], &[10.], fresh, &["Kim".into()], true);
+        let repaired = merge(
+            old,
+            &[[30., 40.]],
+            &[10.],
+            100.,
+            fresh,
+            &["Kim".into()],
+            true,
+        );
         assert_eq!(repaired.events, [event(2.), event(34.)]);
         assert_eq!(repaired.heard, None);
         assert_eq!(repaired.keyterms, ["Kim"]);

@@ -37,6 +37,24 @@ use crate::App;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
+        .route("/api/writer/scripts/{id}/playback", get(status).post(ask))
+        .route("/api/writer/scripts/{id}/playback/file", get(playback_file))
+        .route("/api/writer/scripts/{id}/playback.mp4", get(playback_file))
+        .route("/api/writer/scripts/{id}/playback/stream", get(stream))
+        .route(
+            "/api/writer/scripts/{id}/playback/live.m3u8",
+            get(live_playlist),
+        )
+        .route(
+            "/api/writer/scripts/{id}/playback/hls/{rev}/{key}",
+            get(hls_chunk),
+        )
+        .route(
+            "/api/writer/scripts/{id}/playback/segment/{key}",
+            get(segment),
+        )
+        .route("/api/writer/scripts/{id}/playback/sound", get(sound))
+        .route("/api/writer/scripts/{id}/cut", get(script_cut))
         .route("/api/projects/{id}/playback", get(status).post(ask))
         .route("/api/projects/{id}/playback/file", get(playback_file))
         .route("/api/projects/{id}/playback.mp4", get(playback_file))
@@ -82,7 +100,34 @@ fn gone() -> ApiError {
     )
 }
 
-async fn status(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn script_cut(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> ApiResult<Response> {
+    let rev = query
+        .as_deref()
+        .and_then(|q| query_param(q, "rev"))
+        .map(|r| r.parse::<u64>().map_err(|_| gone()))
+        .transpose()?;
+    let key = playback::cut::resolve(&app, id, true, true).await?;
+    let clock = blocking(move || playback::cut::clock(&app, &key, rev)).await??;
+    Ok(Json(clock).into_response())
+}
+async fn status(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let writer = request.uri().path().starts_with("/api/writer/scripts/");
+    let viewer = viewer_of(&request);
+    if writer {
+        if let Some(status) = playback::cut::waiting(&app, &id, viewer, None).await? {
+            return Ok(Json(status).into_response());
+        }
+    }
+    let id = playback::cut::resolve(&app, id, writer, false).await?;
+    playback::cut::watching(&app, &id, viewer);
     let status = blocking(move || playback::status(&app, &id)).await?;
     Ok(Json(status).into_response())
 }
@@ -92,6 +137,7 @@ async fn ask(
     Path(id): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
+    let writer = request.uri().path().starts_with("/api/writer/scripts/");
     let viewer = viewer_of(&request);
     let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
         .await
@@ -99,6 +145,13 @@ async fn ask(
     let frame = serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|body| body.get("frame").and_then(Value::as_f64));
+    if writer {
+        if let Some(status) = playback::cut::waiting(&app, &id, viewer, Some(frame)).await? {
+            return Ok(Json(status).into_response());
+        }
+    }
+    let id = playback::cut::resolve(&app, id, writer, false).await?;
+    playback::cut::watching(&app, &id, viewer);
     let status = blocking(move || playback::request(&app, &id, frame, Some(viewer)))
         .await?
         .ok_or_else(|| not_found("no such project"))?;
@@ -111,6 +164,13 @@ async fn playback_file(
     RawQuery(query): RawQuery,
     request: Request,
 ) -> ApiResult<Response> {
+    let id = playback::cut::resolve(
+        &app,
+        id,
+        request.uri().path().starts_with("/api/writer/scripts/"),
+        true,
+    )
+    .await?;
     let asked = query.as_deref().and_then(|query| query_param(query, "v"));
     let served = blocking({
         let app = Arc::clone(&app);
@@ -178,6 +238,13 @@ async fn stream(
     RawQuery(query): RawQuery,
     request: Request,
 ) -> ApiResult<Response> {
+    let id = playback::cut::resolve(
+        &app,
+        id,
+        request.uri().path().starts_with("/api/writer/scripts/"),
+        false,
+    )
+    .await?;
     let viewer = viewer_of(&request);
     let rev = number(query.as_deref(), "rev").unwrap_or(-1.0);
     let answer = blocking(move || {
@@ -199,6 +266,13 @@ async fn live_playlist(
     RawQuery(query): RawQuery,
     request: Request,
 ) -> ApiResult<Response> {
+    let id = playback::cut::resolve(
+        &app,
+        id,
+        request.uri().path().starts_with("/api/writer/scripts/"),
+        false,
+    )
+    .await?;
     let viewer = viewer_of(&request);
     let rev = number(query.as_deref(), "rev")
         .filter(|rev| *rev >= 0.0)
@@ -229,6 +303,13 @@ async fn hls_chunk(
     Path((id, rev, key)): Path<(String, String, String)>,
     request: Request,
 ) -> ApiResult<Response> {
+    let id = playback::cut::resolve(
+        &app,
+        id,
+        request.uri().path().starts_with("/api/writer/scripts/"),
+        false,
+    )
+    .await?;
     let viewer = viewer_of(&request);
     let rev: u64 = rev.parse().map_err(|_| gone())?;
     let key = key.strip_suffix(".ts").unwrap_or(&key).to_owned();
@@ -247,7 +328,15 @@ async fn hls_chunk(
 async fn segment(
     State(app): State<Arc<App>>,
     Path((id, key)): Path<(String, String)>,
+    request: Request,
 ) -> ApiResult<Response> {
+    let id = playback::cut::resolve(
+        &app,
+        id,
+        request.uri().path().starts_with("/api/writer/scripts/"),
+        false,
+    )
+    .await?;
     blocking(move || {
         let fps = app.store.get(&id).map_or(30.0, |live| live.project.fps());
         playback_stream::segment(
@@ -267,6 +356,13 @@ async fn sound(
     RawQuery(query): RawQuery,
     request: Request,
 ) -> ApiResult<Response> {
+    let id = playback::cut::resolve(
+        &app,
+        id,
+        request.uri().path().starts_with("/api/writer/scripts/"),
+        false,
+    )
+    .await?;
     let asked = query.as_deref().and_then(|query| query_param(query, "v"));
     let path = blocking(move || {
         playback_stream::sound_path(
@@ -288,16 +384,8 @@ async fn sound(
 }
 
 async fn ready(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
-    let (ready, keeping) = blocking(move || {
-        let ready = app
-            .store
-            .get(&id)
-            .map(|live| playback::ready_stretches(&live.project))
-            .unwrap_or_default();
-        (ready, app.blocks.keeping())
-    })
-    .await?;
-    let ready: Vec<[i64; 2]> = ready.into_iter().map(|(a, b)| [a, b]).collect();
+    let ready = crate::routes::media::readiness::playable(&app, &id).await?;
+    let keeping = app.blocks.keeping();
     Ok(Json(json!({ "ready": ready, "keeping": keeping })).into_response())
 }
 
@@ -311,9 +399,26 @@ async fn warm(
         .await
         .unwrap_or_default();
     let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
-    if let Some(playing) = body["playing"].as_bool() {
-        let holding = body["holding"].as_bool().unwrap_or(false);
-        let frame = body["frame"].as_f64().unwrap_or_default();
+    if let Some(frame) = body.get("frame").and_then(Value::as_f64) {
+        crate::routes::media::readiness::warm(&app, id.clone(), frame);
+        let (worker, project) = (Arc::clone(&app), id.clone());
+        tokio::spawn(async move {
+            if let Err(why) =
+                crate::cloud_media::prefetch(&worker, &project, Some(frame), None).await
+            {
+                crate::diag::warn("cloud", &why);
+            }
+        });
+    }
+    if let Some(playing) = body.get("playing").and_then(Value::as_bool) {
+        let holding = body
+            .get("holding")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let frame = body
+            .get("frame")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
         let blocks = Arc::clone(&app.blocks);
         let soon = blocking({
             let id = id.clone();

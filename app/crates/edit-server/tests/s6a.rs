@@ -575,6 +575,90 @@ async fn edit_tools_change_the_project_and_history_undoes_them() {
 }
 
 #[tokio::test]
+async fn restored_operations_preview_commit_and_undo_as_one_edit() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Eight operations").await;
+    let (before, ()) = client.app.store.update(&id, "test", |p| {
+        p.media = serde_json::from_value(json!([
+            {"id":"m1","name":"b.mp4","path":"/x/b.mp4","kind":"video","duration":600,"width":1920,"height":1080,"fps":30,"has_audio":true},
+            {"id":"vo","name":"vo.wav","path":"/x/vo.wav","kind":"audio","duration":20,"has_audio":true},
+            {"id":"photo","name":"face","kind":"image","width":1280,"height":720,"duration":0,"path":"face.jpg"}
+        ])).unwrap();
+        p.clips = serde_json::from_value(json!([
+            {"id":"card","track":"v1","start":300,"duration":300,"type":"solid","link":"l9"},
+            {"id":"words","track":"v2","start":300,"duration":300,"type":"text","text":"The building.","link":"l9"},
+            {"id":"voice","track":"a5","start":300,"duration":300,"type":"audio","media":"vo","name":"Voice-over"}
+        ])).unwrap();
+        p.script=Some(serde_json::from_value(json!({"blocks":[{"kind":"narration","text":"The building.","clip":"card","voiceover":"voice"}]})).unwrap());
+        Ok(())
+    }).unwrap();
+    let plan = json!([
+        {"op":"both_ears","select":{"ids":["voice"]},"side":"both"},
+        {"op":"cover_cut_in","cut_in":1,"shots":[{"media":"m1","source_in":10},{"media":"m1","source_in":100,"at":15}]},
+        {"op":"transition","at":30,"kind":"dip"},
+        {"op":"film_look","start":0,"end":60,"soft_edges":true,"tag":"hello"},
+        {"op":"call","start":60,"end":120},
+        {"op":"red_quote","face":[0,20],"text":"hello","start":120,"duration":60},
+        {"op":"annotate","notes":[{"point":[10,20],"text":"hello"}],"start":180,"duration":60},
+        {"op":"evidence_board","items":[{"media":"photo","at":250,"label":"one"},{"media":"photo","at":270,"label":"two"}],"start":240,"end":300,"illustrative":true,"title":"Photos"}
+    ]);
+    let mut invalid = plan.clone();
+    invalid
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"op":"both_ears","select":{"ids":["voice"]},"side":"bad"}));
+    let error = refused(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":before.rev,"operations":invalid}),
+    )
+    .await;
+    assert!(error.contains("side"), "{error}");
+    let dry = ok(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":before.rev,"dry_run":true,"operations":plan}),
+    )
+    .await;
+    assert!(dry.contains("\"saved\":false"), "{dry}");
+    assert_eq!(client.app.store.get(&id).unwrap().rev, before.rev);
+    let saved = ok(
+        &client,
+        &id,
+        "apply_edit_plan",
+        json!({"base_rev":before.rev,"operations":plan}),
+    )
+    .await;
+    assert!(saved.contains("\"saved\":true"), "{saved}");
+    let after = client.app.store.get(&id).unwrap();
+    assert_eq!(after.rev, before.rev + 1);
+    assert!(after.project.clip("card").is_none());
+    let markers: Vec<_> = after
+        .project
+        .markers
+        .iter()
+        .map(|m| (m.frame, m.name.as_str()))
+        .collect();
+    assert_eq!(
+        markers,
+        [
+            (180, "annotation"),
+            (250, "board photo"),
+            (270, "board photo")
+        ]
+    );
+    let voice = serde_json::to_value(after.project.clip("voice").unwrap()).unwrap();
+    assert_eq!(voice["channel"], "both");
+    ok(&client, &id, "undo_changes", json!({"revs":[after.rev]})).await;
+    let restored = client.app.store.get(&id).unwrap();
+    assert_eq!(restored.project.clips, before.project.clips);
+    assert_eq!(restored.project.markers, before.project.markers);
+}
+
+#[tokio::test]
 async fn a_plan_saves_whole_or_not_at_all() {
     let home = Home::new();
     let client = Client::open(&home);
@@ -959,4 +1043,65 @@ async fn effect_tools_and_cut_in_cover_answer_through_mcp() {
         words(&unknown.json()["result"]),
         "unknown tool no_such_tool"
     );
+}
+
+#[tokio::test]
+async fn background_media_refresh_and_restart_preserve_plan_revisions() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Changed in the background").await;
+    client.app.store.update(&id,"test",|p|{
+        p.media=serde_json::from_value(json!([{"id":"m1","name":"a.mp4","path":"/tmp/a.mp4","kind":"video","duration":10.0,"width":640,"height":360,"fps":30,"has_audio":false}])).unwrap();
+        Ok(())
+    }).unwrap();
+    let shown: Value =
+        serde_json::from_str(&ok(&client, &id, "get_edit_context", json!({})).await).unwrap();
+    let base = shown["rev"].as_u64().unwrap();
+    client
+        .app
+        .store
+        .update(&id, "cloud", |p| {
+            p.media.first_mut().unwrap().path = "/tmp/b.mp4".into();
+            Ok(())
+        })
+        .unwrap();
+    let add = |start| json!([{"op":"add","clip":{"type":"solid","track":"v1","start":start,"duration":30}}]);
+    let answer: Value = serde_json::from_str(
+        &ok(
+            &client,
+            &id,
+            "apply_edit_plan",
+            json!({"base_rev":base,"operations":add(0)}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(answer["rev"], base + 2);
+    let saved = client.app.store.get(&id).unwrap();
+    assert_eq!(saved.project.media("m1").unwrap().path, "/tmp/b.mp4");
+    assert_eq!(saved.project.clips.len(), 1);
+    drop(client);
+    let client = Client::open(&home);
+    let answer: Value = serde_json::from_str(
+        &ok(
+            &client,
+            &id,
+            "apply_edit_plan",
+            json!({"base_rev":saved.rev,"operations":add(30)}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(answer["rev"], saved.rev + 1);
+    assert_eq!(client.app.store.get(&id).unwrap().project.clips.len(), 2);
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let cancelled = edit_server::effects::ready::renders(
+        &client.app,
+        &id,
+        None,
+        std::time::Duration::from_secs(1),
+        Some(&stop),
+    )
+    .await;
+    assert!(cancelled.unwrap_err().contains("cancelled"));
 }

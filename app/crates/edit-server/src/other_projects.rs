@@ -529,23 +529,42 @@ pub async fn pointed_at(app: &App, note: &str, own: &str) -> Result<Vec<(Other, 
         .collect()
 }
 
+/// When guests supplied the instructions, allow references only within
+/// the current channel. No channel means no references.
+fn available(one: &Other, own: &str, review: bool, channel: Option<&str>) -> bool {
+    one.id != own
+        && (!review
+            || channel.is_some_and(|id| !id.is_empty() && one.channel.as_deref() == Some(id)))
+}
+
 /// The tool's answer: the project named (or by id) read back, the candidates when a name could mean several, or the
 /// most recent when nothing is named. `own`: the asking project, never offered.
 pub fn answer(app: &App, args: &Value, own: &str, asker: Asker) -> Result<String, String> {
+    let review = asker == Asker::Edit && app.mcp.review_guard.restricted(own);
+    let channel = if review {
+        app.store
+            .get(own)
+            .and_then(|live| live.project.channel.clone())
+    } else {
+        None
+    };
     let others: Vec<Other> = all(app, is_test(app, own))
         .into_iter()
-        .filter(|one| one.id != own)
+        .filter(|one| available(one, own, review, channel.as_deref()))
         .collect();
     let (id, name) = (
         store::text(args, "id").trim(),
         store::text(args, "name").trim(),
     );
     if !id.is_empty() {
-        // By id a hidden test project can be read too: the id was given.
+        // Only a team turn may name a hidden test project by id.
         let found = others
             .into_iter()
-            .chain(all(app, true))
-            .find(|one| one.id == id && one.id != own)
+            .find(|one| one.id == id)
+            .or_else(|| {
+                if review { return None; }
+                all(app, true).into_iter().find(|one| one.id == id && one.id != own)
+            })
             .ok_or_else(|| format!("No other project here has id {id}: call other_projects with its name, or none for the most recent."))?;
         return read(app, &found, asker, ANSWER_ROOM);
     }
@@ -596,6 +615,17 @@ mod tests {
             channel: None,
             updated,
         }
+    }
+
+    #[test]
+    fn review_references_need_a_matching_channel_even_with_an_explicit_id() {
+        let mut candidate = other("script", "s", "Example", 1);
+        assert!(!available(&candidate, "p", true, None));
+        assert!(available(&candidate, "p", false, None));
+        candidate.channel = Some("a".into());
+        assert!(!available(&candidate, "p", true, Some("b")));
+        assert!(available(&candidate, "p", true, Some("a")));
+        assert!(!available(&candidate, "s", true, Some("a")));
     }
 
     #[test]

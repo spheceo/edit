@@ -63,6 +63,7 @@ pub struct Ideas {
     pub restarting: AtomicBool,
     /// The waits before an idea asks YouTube again for its case's words, once YouTube turned Edit away.
     pub youtube_waits: Mutex<Vec<u64>>,
+    pub(crate) downloads: youtube::Downloads,
 }
 
 impl Default for Ideas {
@@ -76,6 +77,7 @@ impl Default for Ideas {
             naming: Mutex::new(HashSet::new()),
             hooks: Mutex::new(Hooks::default()),
             restarting: AtomicBool::new(false),
+            downloads: Default::default(),
             youtube_waits: Mutex::new(vec![2 * 60_000, 5 * 60_000, 10 * 60_000]),
         }
     }

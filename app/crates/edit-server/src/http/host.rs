@@ -25,13 +25,96 @@ pub const PLAYBACK_ROUTE: &str = "/api/cloud/preview";
 /// Where the cloud footage reader FFmpeg cuts through answers (cloud_media.ts `READER_ROUTE`).
 pub const READER_PREFIX: &str = "/api/cloud/reader/";
 
+/// Only names belonging to this computer, never the other devices in the
+/// status output. This does not change the bind address or API credentials.
+fn tailnet_hosts(status: &serde_json::Value) -> Vec<String> {
+    let mut hosts = Vec::new();
+    if let Some(name) = status
+        .pointer("/Self/DNSName")
+        .and_then(serde_json::Value::as_str)
+    {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        if crate::commands::support_url(&format!("https://{name}")).is_ok() {
+            hosts.push(name);
+        }
+    }
+    if let Some(ips) = status
+        .pointer("/Self/TailscaleIPs")
+        .and_then(serde_json::Value::as_array)
+    {
+        hosts.extend(
+            ips.iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|ip| tailnet_ip(ip))
+                .map(str::to_owned),
+        );
+    }
+    hosts
+}
+
+fn tailnet_ip(name: &str) -> bool {
+    name.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| matches!(ip.octets(), [100, 64..=127, _, _]))
+}
+
+async fn own_tailnet_host(name: &str) -> bool {
+    use std::time::{Duration, Instant};
+    if !name.ends_with(".ts.net") && !tailnet_ip(name) {
+        return false;
+    }
+    // Discover on demand, including when Tailscale starts after Edit. Cache
+    // failures too so many invalid Host headers cannot spawn many processes.
+    static LAST: tokio::sync::Mutex<Option<(Instant, Vec<String>)>> =
+        tokio::sync::Mutex::const_new(None);
+    let mut last = LAST.lock().await;
+    if let Some((at, hosts)) = last.as_ref() {
+        if at.elapsed() < Duration::from_secs(10) {
+            return hosts.iter().any(|one| one == name);
+        }
+    }
+    let mut hosts = Vec::new();
+    for executable in [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ] {
+        let argv = vec![
+            executable.to_owned(),
+            "status".to_owned(),
+            "--json".to_owned(),
+        ];
+        let Ok(answer) = crate::process::run_async(argv, Duration::from_secs(5)).await else {
+            continue;
+        };
+        if !answer.status.success() {
+            continue;
+        }
+        if let Ok(status) = serde_json::from_str(&answer.stdout_text()) {
+            hosts = tailnet_hosts(&status);
+            break;
+        }
+    }
+    let found = hosts.iter().any(|one| one == name);
+    *last = Some((Instant::now(), hosts));
+    found
+}
+
+/// Only the loopback router runs this guard. Even an authenticated
+/// tunnel request cannot ask the local CLI to reopen a desktop window.
+#[derive(Clone)]
+pub(crate) struct LocalWindow;
+
 /// Every request passes here first: refused, or let on with the headers every answer carries.
 pub async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let headers = request.headers().clone();
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let query = request.uri().query().map(str::to_owned);
-    let allowed = app.allowed_hosts.read().clone();
+    let mut allowed = app.allowed_hosts.read().clone();
+    if let Some((host, _)) = header(&headers, header::HOST).and_then(authority) {
+        if !allowed.contains(&host) && own_tailnet_host(&host).await {
+            allowed.push(host);
+        }
+    }
     // The effects' files (effects/mod.rs): their addresses hold a key made anew each start, told only to Edit's page.
     let keys = Some(app.effects.base());
     let mut response = if let Some(refused) = check_host(&method, &path, &headers, &allowed, keys) {
@@ -48,6 +131,16 @@ pub async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) ->
     ) {
         refused
     } else {
+        let mut request = request;
+        if cfg!(target_os = "linux") && path == "/api/notifications/reopen" {
+            let host = format!("edit.localhost:{}", app.port());
+            let origin = format!("http://{host}");
+            if header(&headers, header::HOST) == Some(host.as_str())
+                && header(&headers, header::ORIGIN) == Some(origin.as_str())
+            {
+                request.extensions_mut().insert(LocalWindow);
+            }
+        }
         let mut response = next.run(request).await;
         secure(response.headers_mut());
         response
@@ -465,6 +558,19 @@ fn with_sibling_cors(path: &str, request: &HeaderMap, response: &mut HeaderMap) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_devices_tailnet_addresses_are_eligible() {
+        let status = json!({
+            "Self":{"DNSName":"This.Tail123.TS.NET.", "TailscaleIPs":["100.64.1.2","192.168.0.1","100.128.0.1","::1"]},
+            "Peer":{"id":{"DNSName":"other.tail123.ts.net."}}
+        });
+        assert_eq!(
+            tailnet_hosts(&status),
+            ["this.tail123.ts.net", "100.64.1.2"]
+        );
+        assert!(tailnet_hosts(&json!({"Self":{"DNSName":"other.example"}})).is_empty());
+    }
 
     #[test]
     fn authorities_read_as_the_url_parser_reads_them() {

@@ -109,9 +109,16 @@ fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
         .unwrap_or_default()
 }
 
-fn kept_at(kept: &Path, name: &str, schema: &Value, system: &str, prompt: &str) -> PathBuf {
+fn kept_at(
+    kept: &Path,
+    name: &str,
+    model: &str,
+    schema: &Value,
+    system: &str,
+    prompt: &str,
+) -> PathBuf {
     let mut hash = Sha256::new();
-    for part in [OPUS, system, &schema.to_string(), prompt] {
+    for part in [model, system, &schema.to_string(), prompt] {
         hash.update(part.as_bytes());
     }
     let hex = crate::tunnel::hex(&hash.finalize());
@@ -129,12 +136,27 @@ async fn ask(
     schema: Value,
     prompt: String,
 ) -> Result<(Value, bool), String> {
-    let file = kept_at(kept, "", &schema, SYSTEM, &prompt);
+    ask_model(app, kept, schema, prompt, OPUS, "").await
+}
+
+async fn ask_model(
+    app: &App,
+    kept: &Path,
+    schema: Value,
+    prompt: String,
+    model: &str,
+    prefix: &str,
+) -> Result<(Value, bool), String> {
+    let file = kept_at(kept, prefix, model, &schema, SYSTEM, &prompt);
     if let Some(found) = read_kept(&file) {
         return Ok((found, true));
     }
-    let label = "Claude opus reading who says each line";
-    let question = Question::new(OPUS, SYSTEM, prompt, label).with_schema(schema);
+    let label = if model == OPUS {
+        "Claude opus reading who says each line"
+    } else {
+        "Claude sonnet reading who speaks"
+    };
+    let question = Question::new(model, SYSTEM, prompt, label).with_schema(schema);
     let answer = ask_claude::ask_json(app, question).await?;
     let _ = write_atomic(&file, answer.to_string().as_bytes());
     Ok((answer, false))
@@ -272,6 +294,151 @@ fn lines(words: &[Word], parts: &[Value]) -> Vec<Line> {
         }
     }
     out
+}
+
+// A joined hearing has one voice namespace, even across stretches. Keep
+// this evidence separate from the script's persistent person IDs.
+pub(super) type Voices = HashMap<String, String>;
+
+fn exact_lines(words: &[Word], spans: &[[f64; 2]], voices: &Voices) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    for (group, &[from, to]) in spans.iter().enumerate() {
+        let first = words.partition_point(|w| w.start < from);
+        let end = words.partition_point(|w| w.start < to);
+        for (i, word) in words.iter().enumerate().take(end).skip(first) {
+            if let Some(line) = out.last_mut() {
+                if line.group == group
+                    && words.get(line.last).is_some_and(|prior| {
+                        voices.get(&prior.id) == voices.get(&word.id)
+                            && prior.speaker == word.speaker
+                            && word.start - prior.end < PAUSE_MS
+                    })
+                {
+                    line.last = i;
+                    continue;
+                }
+            }
+            out.push(Line {
+                group,
+                first: i,
+                last: i,
+                mark: true,
+            });
+        }
+    }
+    out
+}
+
+// Resolve window-local aliases only within the answer that defined them.
+// Unknown or out-of-window assignments never overwrite the existing cast.
+fn place_exact(script: &mut Value, lines: &[Line], start: usize, answer: &Value) {
+    let mut known = script
+        .get("speakers")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut aliases = HashMap::new();
+    for person in list(answer, "newPeople") {
+        let alias = store::text(person, "id");
+        if alias.is_empty() || known.contains_key(alias) {
+            continue;
+        }
+        let role = label(person.get("role"));
+        let name = name_of(person.get("name"));
+        let title = match (name, role.is_empty()) {
+            (Some(name), true) => name,
+            (Some(name), false) => format!("{name} ({role})"),
+            (None, false) => role,
+            (None, true) => continue,
+        };
+        let existing = known
+            .iter()
+            .find(|(_, value)| {
+                value
+                    .as_str()
+                    .is_some_and(|label| label.eq_ignore_ascii_case(&title))
+            })
+            .map(|(id, _)| id.clone());
+        let id = existing.unwrap_or_else(|| {
+            let mut n = known.len() + 1;
+            while known.contains_key(&format!("p{n}")) {
+                n += 1;
+            }
+            let id = format!("p{n}");
+            known.insert(id.clone(), json!(title));
+            id
+        });
+        aliases.insert(alias, id);
+    }
+    let Some(words) = script.get_mut("words").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for given in list(answer, "lines") {
+        let Some(line) = given
+            .get("n")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_sub(start))
+            .and_then(|n| lines.get(n))
+        else {
+            continue;
+        };
+        let person = store::text(given, "person");
+        let id = aliases.get(person).map_or(person, String::as_str);
+        if !known.contains_key(id) {
+            continue;
+        }
+        if let Some(span) = words.get_mut(line.first..=line.last) {
+            for word in span {
+                store::object(word).insert("speaker".into(), json!(id));
+            }
+        }
+    }
+    store::object(script).insert("speakers".into(), Value::Object(known));
+}
+
+/// Reuse the conversation reader's existing instructions and schema. Never
+/// replace the cast or respell words during this second pass.
+pub(super) async fn exact_cast(
+    app: &App,
+    dir: &Path,
+    script: &mut Value,
+    spans: &[[f64; 2]],
+    voices: &Voices,
+    names: &[String],
+) -> Result<(), String> {
+    const BATCH: usize = 150;
+    let words = tidy::words_of(script);
+    let lines = exact_lines(&words, spans, voices);
+    let kept = dir.join("exact");
+    let cast = script.get("speakers").cloned().unwrap_or_default();
+    for (i, chunk) in lines.chunks(BATCH).enumerate() {
+        let start = i * BATCH;
+        let rows = chunk
+            .iter()
+            .enumerate()
+            .filter_map(|(j, line)| {
+                let first = words.get(line.first)?;
+                Some(json!({
+                    "n":start + j, "stretch":line.group + 1, "at":clock(first.start),
+                    "voice":voices.get(&first.id), "earlier":first.speaker,
+                    "text":shown(&words,line,start + j)
+                }))
+            })
+            .collect::<Vec<_>>();
+        let prompt = json!({"title":script.get("title"),"caseNames":names,"cast":cast,"task":LINES_TASK,"lines":rows}).to_string();
+        let (answer, _) = ask_model(
+            app,
+            &kept,
+            window_schema(),
+            prompt,
+            ask_claude::SONNET,
+            "who-",
+        )
+        .await?;
+        place_exact(script, chunk, start, &answer);
+    }
+    Ok(())
 }
 
 /// Windows of lines, within a recording, each starting `OVERLAP` lines before the last ended: start..end.
@@ -676,7 +843,11 @@ fn note(script: &mut Value, said: Option<String>) {
         .iter()
         .filter(|one| {
             let one = one.as_str().unwrap_or_default();
-            !one.starts_with("Who says each line") && !one.contains("Visual speaker checks")
+            !one.starts_with("Who says each line")
+                && !one.contains("Visual speaker checks")
+                && !one.contains("stretches of footage couldn't be watched")
+                && !one.starts_with("Writer couldn't watch the footage")
+                && !one.starts_with("Edit couldn't watch the footage")
         })
         .cloned()
         .collect();
@@ -898,6 +1069,40 @@ mod tests {
             end: start + 200.0,
             speaker: speaker.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn exact_windows_respect_voice_changes_existing_names_and_answer_bounds() {
+        let mut script = json!({"speakers":{"p1":"Ann","p3":"Judge"},"words":[
+            {"id":"a","startMs":0,"endMs":100,"speaker":"p1"},
+            {"id":"b","startMs":120,"endMs":200,"speaker":"p1"},
+            {"id":"c","startMs":210,"endMs":300,"speaker":"p1"},
+            {"id":"d","startMs":900,"endMs":1000,"speaker":"p1"}
+        ]});
+        let voices = Voices::from([
+            ("a".into(), "first".into()),
+            ("b".into(), "second".into()),
+            ("c".into(), "second".into()),
+        ]);
+        let lines = exact_lines(&tidy::words_of(&script), &[[0., 500.]], &voices);
+        assert_eq!(lines.len(), 2);
+        place_exact(
+            &mut script,
+            &lines,
+            150,
+            &json!({
+                "newPeople":[{"id":"new1","name":null,"role":"Officer"}],
+                "lines":[{"n":149,"person":"p3"},{"n":150,"person":"unknown"},{"n":151,"person":"new1"},{"n":152,"person":"p3"}]
+            }),
+        );
+        assert_eq!(script.pointer("/speakers/p4"), Some(&json!("Officer")));
+        assert_eq!(
+            store::words(&script)
+                .iter()
+                .map(|w| store::text(w, "speaker"))
+                .collect::<Vec<_>>(),
+            ["p1", "p4", "p4", "p1"]
+        );
     }
 
     #[test]

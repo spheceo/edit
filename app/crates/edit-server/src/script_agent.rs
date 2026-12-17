@@ -196,7 +196,7 @@ fn brings(script: &Value, urls: &[String], asked: &Message) -> bool {
 /// first (script/style_learn.rs), then builds in it; a note that may ask for more footage starts
 /// the footage search, which builds after (script/finder.rs). Reads and writes the script's JSON.
 pub fn start_build(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, NotStarted> {
-    let (data, dir, script) = script_of(app, id).map_err(NotStarted::Refused)?;
+    let (_, dir, script) = script_of(app, id).map_err(NotStarted::Refused)?;
     let note = asked.text.as_str();
     if let Some(kind) = &asked.kind {
         can::require_kind(&script, kind, app.store.signed.granted().as_deref())
@@ -268,21 +268,15 @@ pub fn start_build(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, N
         first_build_taken(app, &dir, &script);
         return Ok(started);
     }
-    let title = store::text(&script, "title").to_owned();
-    let work = Work {
-        kind: "build",
-        what: "writing the script".to_owned(),
-    };
-    let said = scripting::said_of(note, true);
-    let (app_run, asked, id_run, dir_run) =
-        (Arc::clone(app), asked.clone(), id.to_owned(), dir.clone());
-    let started = app
-        .script
-        .jobs
-        .start(&data, id, &title, work, move |job| async move {
-            scripting::build(&app_run, &job, &id_run, &dir_run, &asked, Some(&said)).await
-        })
-        .map_err(NotStarted::Refused)?;
+    let started = crate::script::recovery::start(
+        app,
+        id,
+        crate::script::recovery::Task::Build {
+            asked: asked.clone(),
+            say: true,
+        },
+    )
+    .map_err(NotStarted::Refused)?;
     first_build_taken(app, &dir, &script);
     Ok(started)
 }
@@ -353,27 +347,169 @@ pub fn start_revise(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, 
         }
         .to_owned());
     }
-    let title = store::text(&script, "title").to_owned();
-    let revision = Revision {
-        request: request.to_owned(),
-        focus: asked.focus.clone(),
-        said: Some(request.to_owned()),
-        own: false,
-    };
-    let (app_run, id_run, dir_run) = (Arc::clone(app), id.to_owned(), dir.clone());
-    let started =
-        app.script.jobs.start(
-            &data,
-            id,
-            &title,
-            Work {
-                kind: "revise",
-                what: "changing the script".to_owned(),
-            },
-            move |job| async move {
-                scripting::revise(&app_run, &job, &id_run, &dir_run, &revision).await
-            },
-        )?;
+    let kept = json!({
+        "kind":"revise",
+        "request":request,
+        "focus":asked.focus,
+        "revision":script.get("revision"),
+        "channel":script.get("channel"),
+        "clipsHash":clips_hash(&script),
+        "at":crate::files::now_ms(),
+        "attempts":0,
+    });
+    let started = run_revision(app, id, &data, &dir, &script, kept)?;
     clear_waits(app, &dir, &script);
     Ok(started)
+}
+
+// Keep build.json small even for long compilations.
+fn clips_hash(script: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&script.get("clips")).unwrap_or_default();
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// A revision is safe to reissue only against the script it was asked on.
+/// A save that landed just before a crash has already changed its revision.
+fn can_continue(kept: &Value, script: &Value, now: u64) -> bool {
+    let at = kept.get("at").and_then(Value::as_u64);
+    let revision = kept.get("revision").and_then(Value::as_u64);
+    store::text(kept, "kind") == "revise"
+        && !store::text(kept, "request").trim().is_empty()
+        && store::text(kept, "request").chars().count() <= 8_000
+        && at.is_some_and(|at| at <= now && now - at <= 6 * 3_600_000)
+        && kept
+            .get("attempts")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n <= 2) // jobs.rs IN_A_ROW
+        && revision.is_some()
+        && revision == script.get("revision").and_then(Value::as_u64)
+        && kept.get("channel").and_then(Value::as_str)
+            == script.get("channel").and_then(Value::as_str)
+        && store::text(kept, "clipsHash") == clips_hash(script)
+        && store::text(script, "status") == "ready"
+        && !store::truthy(script.get("stoppedAt"))
+        && store::written(script)
+}
+
+fn run_revision(
+    app: &Arc<App>,
+    id: &str,
+    data: &Path,
+    dir: &Path,
+    script: &Value,
+    kept: Value,
+) -> Result<Value, String> {
+    let title = store::text(script, "title");
+    let request = store::text(&kept, "request").to_owned();
+    let resumed = kept
+        .get("attempts")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0);
+    let revision = Revision {
+        request: request.clone(),
+        focus: kept.get("focus").cloned().unwrap_or(Value::Null),
+        said: (!resumed).then_some(request),
+        own: false,
+    };
+    let (doing, id_run, dir_run) = (Arc::clone(app), id.to_owned(), dir.to_owned());
+    app.script.jobs.start_with_recovery(
+        data,
+        id,
+        title,
+        Work {
+            kind: "revise",
+            what: if resumed {
+                "continuing the interrupted revision"
+            } else {
+                "changing the script"
+            }
+            .to_owned(),
+        },
+        Some(kept.clone()),
+        move |job| async move {
+            if resumed {
+                job.stage("Continuing the interrupted revision");
+                if doing.relay.cloud_enabled()
+                    && !crate::script::locks::may_push(
+                        &doing,
+                        &id_run,
+                        &crate::script::cloud::lock_holder(&doing),
+                    )
+                    .await
+                {
+                    return Err("The script is open elsewhere. Finish the revision there.".into());
+                }
+                job.check()?;
+                let (_, _, current) = script_of(&doing, &id_run)?;
+                if !can_continue(&kept, &current, crate::files::now_ms()) {
+                    return Err(
+                        "The script changed before the revision could continue. Ask again.".into(),
+                    );
+                }
+                crate::script::chat::asked(&dir_run, &revision.request, true, &[]);
+            }
+            scripting::revise(&doing, &job, &id_run, &dir_run, &revision).await
+        },
+    )
+}
+
+/// Called at startup before marking a stale running status interrupted.
+pub(crate) fn resume_revision(app: &Arc<App>, data: &Path, id: &str) -> bool {
+    let Ok(dir) = store::script_dir(data, id) else {
+        return false;
+    };
+    let Some(mut status) = std::fs::read(dir.join("build.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    if status.get("running") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    if app.script.jobs.running(id) {
+        return true;
+    }
+    let Some(mut kept) = store::object(&mut status).remove("resume") else {
+        return false;
+    };
+    let Some(attempts) = kept.get("attempts").and_then(Value::as_u64) else {
+        return false;
+    };
+    store::object(&mut kept).insert("attempts".into(), json!(attempts.saturating_add(1)));
+    let Ok((_, _, script)) = script_of(app, id) else {
+        return false;
+    };
+    can_continue(&kept, &script, crate::files::now_ms())
+        && run_revision(app, id, data, &dir, &script, kept).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_revision_only_resumes_on_unchanged_ready_work() {
+        let mut script =
+            json!({"status":"ready","revision":7,"clips":[],"builtAt":50,"channel":"a"});
+        let saved = json!({"kind":"revise","request":"Shorten this","focus":{"selected":["c1"]},"at":100,"attempts":1,"revision":7,"channel":"a","clipsHash":clips_hash(&script)});
+        assert!(can_continue(&saved, &script, 101));
+        assert!(!can_continue(&saved, &script, 100 + 7 * 3_600_000));
+        for (key, value) in [
+            ("revision", json!(8)),
+            ("clips", json!([{}])),
+            ("channel", json!("b")),
+            ("status", json!("importing")),
+            ("stoppedAt", json!(101)),
+        ] {
+            let original = script[key].clone();
+            script[key] = value;
+            assert!(!can_continue(&saved, &script, 101));
+            script[key] = original;
+        }
+        let mut exhausted = saved;
+        exhausted["attempts"] = json!(3);
+        assert!(!can_continue(&exhausted, &script, 101));
+    }
 }

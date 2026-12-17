@@ -45,6 +45,7 @@ pub mod config;
 pub mod diag;
 pub mod drive;
 pub mod drive_import;
+pub mod drives;
 mod earlier_videos;
 pub mod ears;
 pub mod edit_notes;
@@ -55,6 +56,7 @@ pub mod effect_sound;
 pub mod effect_tools;
 pub mod effects;
 mod effects_in;
+pub mod encoder;
 pub mod end_check;
 pub mod events;
 pub mod export_bar;
@@ -67,10 +69,12 @@ pub mod exports;
 pub mod faces;
 pub mod failure;
 pub mod feedback;
+pub mod file_pins;
 pub mod files;
 pub mod folder_access;
 pub mod folders;
 pub mod footage_map;
+mod google;
 pub mod headroom;
 pub mod hearing;
 pub mod hearing_log;
@@ -89,6 +93,7 @@ pub mod launcher;
 pub mod ledger;
 pub mod library;
 pub mod library_tools;
+mod limited;
 pub mod links;
 pub mod local;
 pub mod local_files;
@@ -108,6 +113,7 @@ pub mod names;
 pub mod native_sources;
 pub mod old_copies;
 pub mod other_projects;
+pub mod outages;
 pub mod paid;
 pub mod patch;
 pub mod people;
@@ -132,6 +138,7 @@ pub mod retry_after_update;
 pub mod reviews;
 pub mod routes;
 pub mod run_lease;
+pub mod scheduler;
 pub mod script;
 pub mod script_agent;
 pub mod script_auto_edit;
@@ -203,10 +210,12 @@ pub struct App {
     pub jobs: jobs::Jobs,
     pub feed: events::Feed,
     pub exports: exports::Exports,
+    pub scheduler: Arc<scheduler::Scheduler>,
     /// Smooth playback's renders (playback.rs).
     pub playback: playback::Playback,
     pub frames: render::Frames,
     pub waits: waits::Waits,
+    pub(crate) pace: Arc<coming::pace::Pace>,
     /// The machine's side: the window, memory, the cache, folders that may ask.
     pub platform: platform::Platform,
     /// This computer's name, as teammates see it.
@@ -226,6 +235,7 @@ pub struct App {
     /// Slice 3a: each file's previews and analysis, the sound library, and footage cleans.
     pub media: media::Processor,
     pub library: library::Library,
+    pub(crate) google: google::Google,
     pub cleans: clean::Cleans,
     /// Slice 6c: coded effects (their pages served, watched and rendered) and the browsers they're drawn in.
     pub effects: effects::Effects,
@@ -279,24 +289,30 @@ impl App {
         edit_engine::util::use_tools(config::tool("ffmpeg"));
         edit_engine::util::use_cache_dir(store.cache_dir());
         edit_engine::log::use_sink(Box::new(diag::EngineSink));
+        let google = google::Google::open(&home)?;
         let machine = config::machine_name().unwrap_or_else(|| "this computer".to_owned());
         let allowed = config::allowed_hosts(config.host.as_deref(), Some(&machine));
         let (accounts, relay, cloud) = accounts::open(&home, &store);
         let cloud_projects = Arc::new(cloud_projects::CloudProjects::open(&home, &machine));
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|weak| Self {
             accounts,
             relay,
             cloud,
             channels: channels::Channels::default(),
-            media: media::Processor::new(store.cache_dir(), store.events.clone()),
+            media: media::Processor::owned(store.cache_dir(), store.events.clone(), weak.clone()),
             library: library::Library::default(),
+            google,
             cleans: clean::Cleans::default(),
             effects: effects::Effects::new(&home),
             script: script::ScriptMode::new(Arc::clone(&cloud_projects)),
             project_scripts: project_script::ProjectScripts::default(),
             research: research::Research::default(),
             cloud_projects,
-            cloud_media: cloud_media::CloudMedia::new(),
+            cloud_media: {
+                let mut media = cloud_media::CloudMedia::new();
+                media.owner = weak.clone();
+                media
+            },
             blocks: Arc::new(cloud_blocks::Blocks::new(&store.cache_dir())),
             archive: archive::Archive::default(),
             footage: footage_map::Footage::default(),
@@ -314,12 +330,18 @@ impl App {
             ideas: ideas::Ideas::default(),
             thumbnails: thumbnails::Thumbnails::default(),
             skills: skills::Skills::default(),
-            jobs: jobs::Jobs::new(&home),
+            jobs: {
+                let jobs = jobs::Jobs::new(&home);
+                jobs.use_encoder_busy(encoder::busy);
+                jobs
+            },
             feed: events::Feed::default(),
             exports: exports::Exports::default(),
+            scheduler: Arc::default(),
             playback: playback::Playback::default(),
             frames: render::Frames::new(store.cache_dir()),
             waits: waits::Waits::default(),
+            pace: Arc::default(),
             platform: platform::Platform::new(&home),
             api_token: config.token.then(|| config::api_token(&home)),
             web: config
@@ -351,17 +373,51 @@ pub struct Server {
 impl Server {
     /// Stops taking requests, lets those in flight finish (a few seconds at most), and stops the work it started.
     pub async fn stop(mut self) {
+        self.app.cloud_media.stopping.store(true, Ordering::Release);
+        let replacing = self.app.platform.replacing.load(Ordering::Acquire);
+        let why = if replacing { "update" } else { "quit" };
+        self.app.feed.publish_about(
+            "server",
+            &format!("stopping: {why}"),
+            None,
+            events::Severity::Warn,
+            Some(serde_json::json!({"pid":std::process::id(),"why":why})),
+        );
         self.app.platform.close();
-        self.app.effects.renders.stop();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        self.app.jobs.stop();
+        if replacing && !paid::settle(Duration::from_secs(120)).await {
+            diag::warn(
+                "update",
+                &format!(
+                    "{} paid requests still unanswered at restart",
+                    paid::count()
+                ),
+            );
+        }
+        agent::shutdown(
+            &self.app,
+            replacing.then_some("Edit is updating. This turn carries on by itself once it's back."),
+        );
+        // Remove the queue before dropping running tasks, whose completion
+        // watchers would otherwise start the next import during shutdown.
+        let imports = self.app.script.progress();
+        for import in imports.iter().rev() {
+            if let Some(id) = import.get("id").and_then(serde_json::Value::as_str) {
+                self.app.script.imports_stop(id);
+            }
+        }
+        if replacing {
+            self.app.jobs.freeze(true);
+        }
+        self.app.effects.renders.stop();
         let task = &mut self.task;
         if tokio::time::timeout(STOP_WAIT, &mut *task).await.is_err() {
             // Streams that never end (a page's socket, `edit events --follow`): let go of them.
             task.abort();
         }
-        agent::shutdown(&self.app, None);
         ideas::stop(&self.app);
         thumbnails::stop(&self.app);
         teaching::stop_queue(&self.app);
@@ -369,7 +425,10 @@ impl Server {
         team_feed::stop(&self.app);
         self.app.machines.close_all();
         tokio::join!(
-            log_ship::finish(&self.app),
+            async {
+                let _ = tokio::task::spawn_blocking(trace::flush).await;
+                log_ship::finish(&self.app).await;
+            },
             cloud_projects::shutdown(&self.app),
             script::shutdown(&self.app)
         );
@@ -382,11 +441,13 @@ impl Server {
         let _ = tokio::task::spawn_blocking(move || app.frames.stop()).await;
         self.app.media.stop();
         self.app.hearing.stop();
-        self.app.jobs.stop();
         self.app.platform.stop();
         let _ = tokio::task::spawn_blocking(trace::flush).await;
         let app = Arc::clone(&self.app);
         let _ = tokio::task::spawn_blocking(move || app.agent.flush()).await;
+        if replacing {
+            self.app.jobs.planned_restart();
+        }
         if self.app.api_token.is_some() {
             config::mark_quit(self.app.store.home());
         }
@@ -426,7 +487,10 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         ),
     );
     events::attach(&app);
+    outages::attach(&app);
+    app.cloud.attach(&app);
     waits::connect(&app);
+    platform::wire_recovery(&app);
     waits::attach(&app);
     if config.sign_in_on_terminal {
         app.accounts.sign_in_on_terminal(true);
@@ -435,9 +499,13 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     exports::attach(&app);
     playback::attach(&app);
     refetch::attach(&app);
+    // Install handlers before any recovered job can enter a script workflow.
+    script_import::register(&app);
+    script_handoff::register(&app);
     tokio::spawn({
         let app = Arc::clone(&app);
         async move {
+            drives::warm().await;
             let mut resumers = exports::resumers(&app);
             resumers.extend(missing_media::resumers(&app));
             resumers.extend(clean::resumers(&app));
@@ -445,6 +513,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(reviews::resumers(&app));
             resumers.extend(feedback::resumers(&app));
             resumers.extend(drive_import::resumers(&app));
+            resumers.extend(drive::resumers(&app));
             resumers.extend(archive::resumers(&app));
             resumers.extend(refetch::resumers(&app));
             resumers.extend(agent::resumers(&app));
@@ -454,6 +523,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
             resumers.extend(script::imports::resumers(&app));
             resumers.extend(script::missing::resumers(&app));
             resumers.extend(script::finder::resumers(&app));
+            resumers.extend(watch::resumers(&app));
             cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }
@@ -462,8 +532,6 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     cloud_projects::start(&app);
     research_cloud::start(&app);
     script::start(&app);
-    script_import::register(&app);
-    script_handoff::register(&app);
     script_auto_edit::start(&app);
     effect_cloud::start(&app);
     ideas::start(&app);

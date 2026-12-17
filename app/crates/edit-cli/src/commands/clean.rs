@@ -728,8 +728,27 @@ fn read(args: &[String]) -> Res<Option<Asked>> {
     Ok(Some(asked))
 }
 
+/// The target was resolved by dispatch. This parser has its own grammar
+/// because --add, --range and --use are repeatable.
+fn clean_args(args: &[String]) -> Vec<String> {
+    let mut rest = Vec::new();
+    let mut input = args.iter();
+    while let Some(arg) = input.next() {
+        match arg.as_str() {
+            "--port" | "--home" => {
+                input.next();
+            }
+            "--dev" => {}
+            flag if flag.starts_with("--port=") || flag.starts_with("--home=") => {}
+            _ => rest.push(arg.clone()),
+        }
+    }
+    rest
+}
+
 /// `edit clean detect|remove|verify …`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
+    let args = clean_args(args);
     let sub = args.first().map(String::as_str);
     let Some(sub) = sub.filter(|sub| !matches!(*sub, "-h" | "--help" | "help")) else {
         out(USAGE);
@@ -738,7 +757,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     if !matches!(sub, "detect" | "remove" | "verify") {
         return Err(Fail::new(format!("unknown clean subcommand '{sub}' (use 'edit clean detect', 'edit clean remove' or 'edit clean verify')")));
     }
-    let Some(asked) = read(args)? else {
+    let Some(asked) = read(&args)? else {
         out(USAGE);
         return Ok(());
     };
@@ -1078,6 +1097,27 @@ async fn follow_clean(client: &Client, status: &str, key: &str, ticket: &str) ->
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_target_before_or_after_clean_leaves_the_project_and_options_alone() {
+        let args = [
+            "--dev",
+            "--port",
+            "7710",
+            "remove",
+            "p",
+            "--home=/tmp/edit-test",
+            "--wait",
+            "--device",
+            "cpu",
+            "--json",
+        ]
+        .map(String::from);
+        let rest = clean_args(&args);
+        assert_eq!(rest, ["remove", "p", "--wait", "--device", "cpu", "--json"]);
+        let request = read(&rest).unwrap().unwrap();
+        assert!(request.wait);
+        assert_eq!(request.target.as_deref(), Some("p"));
+    }
     #[test]
     fn reads_regions_ranges_and_times() {
         assert_eq!(parse_time("1:02").unwrap(), 62.0);

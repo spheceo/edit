@@ -778,6 +778,27 @@ async fn a_cut_that_clips_a_word_gets_its_time_back() {
 // ── Waiting on smoothing ──
 
 #[tokio::test]
+async fn project_reads_and_review_only_report_active_background_work() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Background").await;
+    let download =
+        edit_server::coming::begin(&client.app, edit_server::coming::Kind::Link, &id, "source");
+    download.say("downloading a source, 35%");
+    for name in ["get_project", "get_edit_context", "review_edit"] {
+        let report = json_after(&ok(&client, &id, name, json!({})).await);
+        let line = report["background"].as_str().unwrap();
+        assert!(line.contains("35%") && line.contains("60 s"), "{line}");
+        if name == "review_edit" {
+            assert_eq!(report["subtitle_coverage"]["checked_words"], 0);
+        }
+    }
+    drop(download);
+    let report = json_after(&ok(&client, &id, "get_project", json!({})).await);
+    assert!(report.get("background").is_none());
+}
+
+#[tokio::test]
 async fn wait_knows_smoothing() {
     let home = Home::new();
     let client = Client::open(&home);
@@ -975,18 +996,16 @@ async fn signed_out_the_library_says_so() {
     assert!(said.contains("signed in"), "{said}");
 }
 
-// ── What's left unported says so ──
+// ── Covering a cut-in ──
 
 #[tokio::test]
-async fn what_isnt_ported_says_so() {
+async fn cover_checks_its_input_before_touching_the_timeline() {
     let home = Home::new();
     let client = Client::open(&home);
     let id = client.new_project("Pending").await;
     let said = refused(&client, &id, "cover_cut_in", json!({})).await;
-    assert!(
-        said.contains("place the shots with the editing tools"),
-        "{said}"
-    );
+    assert!(said.contains("missing field `cut_in`"), "{said}");
+    assert!(client.app.store.get(&id).unwrap().project.clips.is_empty());
 }
 
 // ── What an effect is given: footage, its sound, and points followed ──

@@ -123,6 +123,7 @@ pub fn shared(dir: &Path) -> HashMap<String, String> {
         .map(|entries| {
             entries
                 .iter()
+                .filter(|entry| !store::truthy(entry.get("pending")))
                 .filter_map(|entry| {
                     Some((
                         entry.get("file")?.as_str()?.to_owned(),
@@ -348,6 +349,62 @@ async fn from_drive(
 fn making_beside(proxy: &Path) -> PathBuf {
     let short: String = crate::transcribe::uuid().chars().take(8).collect();
     proxy.with_file_name(format!(".proxy-making-{short}.mp4"))
+}
+
+/// Only invoked for an absent preview, never on a timeout or sign-in error.
+/// A path sent by another computer is usable only inside this script's own folder.
+pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Result<(), String> {
+    let dir = store::script_dir(data, id).map_err(|e| e.message)?;
+    let script = app.script.read_for(app, data, id).map_err(|e| e.message)?;
+    let proxy = store::proxy_path(&dir);
+    let _pins = crate::file_pins::pin([&dir]);
+    if proxy.is_file() {
+        return Ok(());
+    }
+    let original = in_folder(&dir, id, store::text(&script, "originalPath"))
+        .and_then(|name| cloud::inside(&dir, &name))
+        .filter(|p| {
+            p.is_file()
+                && p.canonicalize()
+                    .ok()
+                    .zip(dir.canonicalize().ok())
+                    .is_some_and(|(p, d)| p.starts_with(d))
+        });
+    if let Some(source) = original.filter(|_| store::parts(&script).len() <= 1) {
+        let duration = script
+            .get("durationMs")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
+        if duration <= 0. {
+            return Err("the recording has no length to check it by".into());
+        }
+        let partial = tempfile::Builder::new()
+            .prefix(".proxy-making-")
+            .suffix(".mp4")
+            .tempfile_in(&dir)
+            .map_err(|e| e.to_string())?
+            .into_temp_path();
+        crate::playback::cut::progress(app, id, 1, 2);
+        media::encode_proxy(&source, &partial, duration, None).await?;
+        let got = media::streams(&partial).await?;
+        if !got.video || differs(got.duration_ms, duration) {
+            return Err(not_the_same(
+                store::text(&script, "title"),
+                got.duration_ms,
+                duration,
+            ));
+        }
+        if store::read(&dir).map_err(|e| e.message)? != script {
+            return Err("the script changed while its preview was being made".into());
+        }
+        partial
+            .persist_noclobber(&proxy)
+            .map_err(|e| e.to_string())?;
+    } else {
+        rebuild(app, data, id, &dir, &script, None).await?;
+    }
+    cloud::forget_purged(data, id, "proxy.mp4");
+    Ok(())
 }
 
 /// The script's recordings back on this Mac (from the cloud, else from its YouTube link), then the preview: from the
@@ -749,6 +806,11 @@ fn origin_of(
 fn kept_copy(dir: &Path, origin: &Origin) -> (Option<PathBuf>, Vec<String>) {
     let usable = |path: &PathBuf| {
         path.is_file()
+            && path
+                .canonicalize()
+                .ok()
+                .zip(dir.canonicalize().ok())
+                .is_some_and(|(p, d)| p.starts_with(d))
             && is_footage(&path.to_string_lossy())
             && !store::in_the_making(&path.file_name().unwrap_or_default().to_string_lossy())
     };

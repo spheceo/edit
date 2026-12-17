@@ -44,6 +44,7 @@ pub mod map;
 pub mod ready;
 pub mod render;
 pub mod serve;
+pub(crate) mod versions;
 pub mod watch;
 
 use std::collections::HashMap;
@@ -511,6 +512,7 @@ pub struct Effects {
     pub watched: watch::Watchers,
     pub served: serve::Served,
     pub renders: render::Renders,
+    versions: versions::Versions,
     pub looks: look::Looks,
     /// The app, once it's started (`start`): what watchers and timers reach back to.
     app: OnceLock<Weak<App>>,
@@ -541,6 +543,7 @@ impl Effects {
             watched: watch::Watchers::default(),
             served: serve::Served::default(),
             renders: render::Renders::default(),
+            versions: versions::Versions::default(),
             looks: look::Looks::default(),
             app: OnceLock::new(),
             runtime: OnceLock::new(),
@@ -737,6 +740,14 @@ impl Effects {
         }
         for family in wanted {
             if let Some(font) = self.fonts_asked.fetch_named(store, project, &family).await {
+                if let Some(app) = self.app.get().and_then(Weak::upgrade) {
+                    if let Err(why) = fonts::project::send(&app, project, &font).await {
+                        crate::diag::warn(
+                            "effects",
+                            &format!("{project}: keeping {} in the cloud: {why}", font.family),
+                        );
+                    }
+                }
                 crate::diag::info(
                     "effects",
                     &format!(
@@ -837,10 +848,11 @@ impl Effects {
                 let current = effects.iter().find(|one| one.name == name).cloned();
                 let fresh = match &current {
                     None => media.effect_key.is_some(),
-                    Some(current) => media
-                        .effect_key
-                        .as_deref()
-                        .is_some_and(|key| key == current.key || key == current.old),
+                    Some(current) => media.effect_key.as_deref().is_some_and(|key| {
+                        key == current.key
+                            || key == current.old
+                            || self.versions.same(project, &name, key, &current.key)
+                    }),
                 };
                 Some(Needed {
                     name,
@@ -874,6 +886,30 @@ pub fn on_timeline(project: &Project) -> Vec<String> {
             names.push(effect.to_owned());
         }
     }
+    // Graphics that draw what's beneath them depend on the lower lanes.
+    let order: HashMap<_, _> = project
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, track)| (track.id.as_str(), i))
+        .collect();
+    let graphics: HashMap<_, _> = project
+        .media
+        .iter()
+        .filter_map(|m| m.effect.as_deref().map(|name| (m.id.as_str(), name)))
+        .collect();
+    let mut first = HashMap::new();
+    for clip in &project.clips {
+        if let Some(effect) = clip.media_id().and_then(|id| graphics.get(id)) {
+            let at = order
+                .get(clip.track.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let lane = first.entry(*effect).or_insert(at);
+            *lane = at.min(*lane);
+        }
+    }
+    names.sort_by_key(|name| first.get(name.as_str()).copied().unwrap_or(usize::MAX));
     names
 }
 
@@ -1054,6 +1090,12 @@ pub fn start(app: &Arc<App>) {
                 continue;
             }
             watch::watch(&app, &change.id);
+            if has_effects && !app.cloud_projects.holds_here(&change.id) {
+                let (app, id) = (app.clone(), change.id.clone());
+                tokio::spawn(async move {
+                    versions::bring(&app, &id).await;
+                });
+            }
             render::render_soon(&app, &change.id);
         }
     });

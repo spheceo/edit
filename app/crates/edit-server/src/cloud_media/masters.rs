@@ -1,0 +1,564 @@
+//! Disk imports retain the source under its content hash. Only a verified,
+//! smaller H.265 file (or one needed for size or rate) can replace it as the
+//! export original. All writes go to private cache files, never the input.
+pub(super) mod checkpoints;
+
+use edit_engine::media::Probe;
+use serde_json::Value;
+use std::{path::Path, time::Duration};
+
+pub(super) fn master_key(key: &str) -> String {
+    if key.ends_with(".master.mp4") {
+        return key.to_owned();
+    }
+    let stem = key
+        .rsplit_once('.')
+        .filter(|(base, ext)| !base.ends_with('/') && !ext.contains('/'))
+        .map_or(key, |(base, _)| base);
+    format!("{stem}.master.mp4")
+}
+pub(super) fn source_key(key: &str) -> String {
+    let (folder, name) = key.rsplit_once('/').unwrap_or(("", key));
+    format!("{folder}/source/{name}")
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct Rate(u32, u32);
+impl Rate {
+    fn parse(value: &str) -> Option<Self> {
+        let (n, d) = value
+            .split_once('/')
+            .or_else(|| value.split_once(':'))
+            .unwrap_or((value, "1"));
+        let rate = Self(n.parse().ok()?, d.parse().ok()?);
+        (rate.0 > 0 && rate.1 > 0).then_some(rate)
+    }
+    fn fps(self) -> f64 {
+        f64::from(self.0) / f64::from(self.1)
+    }
+}
+fn rate_for(stream: Rate, average: Rate) -> Rate {
+    const TARGETS: [Rate; 5] = [
+        Rate(24000, 1001),
+        Rate(24, 1),
+        Rate(25, 1),
+        Rate(30000, 1001),
+        Rate(30, 1),
+    ];
+    let mut nominal = stream;
+    let delta = (stream.fps() - average.fps()).abs() / stream.fps();
+    if delta > 0.005 || stream.fps() > 240. {
+        let standards = TARGETS.into_iter().chain([
+            Rate(48000, 1001),
+            Rate(48, 1),
+            Rate(50, 1),
+            Rate(60000, 1001),
+            Rate(60, 1),
+            Rate(100, 1),
+            Rate(120000, 1001),
+            Rate(120, 1),
+        ]);
+        let standard = standards
+            .clone()
+            .any(|r| (r.fps() - stream.fps()).abs() < 1e-6);
+        if !standard || delta > 0.015 {
+            let off = |r: Rate| (r.fps() - average.fps()).abs() / average.fps();
+            nominal = standards
+                .filter(|r| off(*r) <= 0.015)
+                .min_by(|a, b| off(*a).total_cmp(&off(*b)))
+                .unwrap_or_else(|| {
+                    if standard {
+                        stream
+                    } else {
+                        Rate(average.fps().round().max(1.) as u32, 1)
+                    }
+                });
+        }
+    }
+    let mut fps = nominal.fps();
+    if fps <= 30.001 {
+        return nominal;
+    }
+    while fps > 30.001 {
+        fps /= 2.;
+    }
+    TARGETS
+        .into_iter()
+        .find(|r| (fps - r.fps()).abs() < 1e-6)
+        .unwrap_or(Rate(30, 1))
+}
+
+fn master_size(width: u32, height: u32) -> (u32, u32) {
+    let (w, h) = if height > width {
+        (1080., 1920.)
+    } else {
+        (1920., 1080.)
+    };
+    let scale = (w / f64::from(width)).min(h / f64::from(height)).min(1.);
+    let even = |size| ((f64::from(size) * scale / 2.).floor() as u32).max(1) * 2;
+    (even(width), even(height))
+}
+fn working_size(width: u32, height: u32) -> (u32, u32) {
+    let scale = (720. / f64::from(width.min(height))).min(1.);
+    let even = |size| ((f64::from(size) * scale / 2.).round() as u32).max(1) * 2;
+    (even(width), even(height))
+}
+fn number(obj: &Value, name: &str) -> Option<f64> {
+    let v = obj.get(name)?;
+    v.as_f64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|v| v.is_finite())
+}
+
+struct Info {
+    hevc: bool,
+    h264: bool,
+    shown: (u32, u32),
+    rate: Rate,
+    average: Rate,
+    length: f64,
+    frames: Option<f64>,
+    bitrate: Option<f64>,
+    audio: Option<Audio>,
+}
+struct Audio {
+    aac: bool,
+    seconds: f64,
+    offset: f64,
+    hz: f64,
+}
+fn inspect(path: &Path) -> Result<Info, String> {
+    let argv = vec![
+        crate::config::tool("ffprobe")
+            .to_string_lossy()
+            .into_owned(),
+        "-v".into(),
+        "error".into(),
+        "-show_streams".into(),
+        "-show_format".into(),
+        "-of".into(),
+        "json".into(),
+        "-protocol_whitelist".into(),
+        "file,pipe".into(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let read = crate::process::run(&argv, Duration::from_secs(120)).map_err(|e| e.to_string())?;
+    if !read.status.success() {
+        return Err(read.stderr_text());
+    }
+    let info: Value = serde_json::from_slice(&read.stdout).map_err(|e| e.to_string())?;
+    let streams = info
+        .get("streams")
+        .and_then(Value::as_array)
+        .ok_or("no streams")?;
+    let kind = |stream: &Value| {
+        stream
+            .get("codec_type")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let video = streams
+        .iter()
+        .find(|s| {
+            kind(s).as_deref() == Some("video")
+                && s.pointer("/disposition/attached_pic")
+                    .and_then(Value::as_u64)
+                    != Some(1)
+        })
+        .ok_or("no picture")?;
+    let ratio = |name| {
+        video
+            .get(name)
+            .and_then(Value::as_str)
+            .and_then(Rate::parse)
+    };
+    let rate = ratio("r_frame_rate").ok_or("missing frame rate")?;
+    let length = number(video, "duration")
+        .or_else(|| number(info.get("format")?, "duration"))
+        .filter(|v| *v > 0.)
+        .ok_or("missing length")?;
+    let width = (number(video, "width").ok_or("missing width")?
+        * ratio("sample_aspect_ratio").unwrap_or(Rate(1, 1)).fps())
+    .round() as u32;
+    let height = number(video, "height").ok_or("missing height")? as u32;
+    let turn = video
+        .get("side_data_list")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|side| number(side, "rotation"))
+        .or_else(|| number(video.get("tags")?, "rotate"))
+        .unwrap_or(0.);
+    let shown = if ((turn / 90.).round().abs() as u32) % 2 == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let audio = streams
+        .iter()
+        .find(|s| kind(s).as_deref() == Some("audio"))
+        .map(|a| Audio {
+            aac: a.get("codec_name").and_then(Value::as_str) == Some("aac"),
+            seconds: number(a, "duration").unwrap_or(length),
+            offset: number(a, "start_time").unwrap_or(0.)
+                - number(video, "start_time").unwrap_or(0.),
+            hz: number(a, "sample_rate").unwrap_or(48000.),
+        });
+    Ok(Info {
+        hevc: video.get("codec_name").and_then(Value::as_str) == Some("hevc"),
+        h264: video.get("codec_name").and_then(Value::as_str) == Some("h264"),
+        shown,
+        rate,
+        average: ratio("avg_frame_rate").unwrap_or(rate),
+        length,
+        frames: number(video, "nb_frames"),
+        bitrate: number(video, "bit_rate"),
+        audio,
+    })
+}
+
+fn verify(
+    input: &Info,
+    path: &Path,
+    size: (u32, u32),
+    rate: Rate,
+    master: bool,
+) -> Result<(), String> {
+    let got = inspect(path)?;
+    let frame = (1. / rate.fps()).max(1. / input.average.fps()) + 1e-6;
+    if got.hevc != master
+        || (!master && !got.h264)
+        || got.shown != size
+        || (got.rate.fps() - rate.fps()).abs() > 0.001
+        || (got.length - input.length).abs() > frame
+        || got
+            .frames
+            .is_some_and(|frames| (frames - (got.length * rate.fps()).round()).abs() > 1.)
+    {
+        return Err("the encoded picture does not match its source".to_owned());
+    }
+    match (&input.audio, got.audio) {
+        (None, None) => Ok(()),
+        (Some(source), Some(audio))
+            if (audio.seconds - source.seconds).abs() <= 1024. / source.hz.max(8000.) + 0.001
+                && (audio.offset - source.offset).abs() <= frame =>
+        {
+            Ok(())
+        }
+        _ => Err("the encoded audio does not match its source".to_owned()),
+    }
+}
+
+/// Cache files can survive interrupted encodes, format upgrades and disk
+/// corruption. Check their streams before putting them back into a project.
+pub(super) fn reusable(source: &Path, path: &Path, master: bool) -> bool {
+    let Ok(info) = inspect(source) else {
+        return false;
+    };
+    let size = master_size(info.shown.0, info.shown.1);
+    let rate = rate_for(info.rate, info.average);
+    if master {
+        return verify(&info, path, size, rate, true).is_ok();
+    }
+    if verify(&info, path, working_size(size.0, size.1), rate, false).is_ok() {
+        return true;
+    }
+    let rate = if info.average.fps() > 30. {
+        Rate(30, 1)
+    } else {
+        info.average
+    };
+    verify(
+        &info,
+        path,
+        working_size(info.shown.0, info.shown.1),
+        rate,
+        false,
+    )
+    .is_ok()
+}
+
+fn needs_master(info: &Info) -> bool {
+    let rate = rate_for(info.rate, info.average);
+    !info.hevc
+        || master_size(info.shown.0, info.shown.1) != info.shown
+        || (rate.fps() - info.rate.fps()).abs() > 0.001
+        || (info.rate.fps() - info.average.fps()).abs() / info.rate.fps() > 0.005
+}
+pub(super) fn already_master(input: &Path) -> bool {
+    inspect(input).is_ok_and(|info| !needs_master(&info))
+}
+
+pub(super) fn converted(
+    app: &crate::App,
+    input: &Path,
+    master: Option<&Path>,
+    working: &Path,
+) -> Result<bool, String> {
+    let info = inspect(input)?;
+    let size = master_size(info.shown.0, info.shown.1);
+    let rate = rate_for(info.rate, info.average);
+    let resized = size != info.shown
+        || (rate.fps() - info.rate.fps()).abs() > 0.001
+        || (info.rate.fps() - info.average.fps()).abs() / info.rate.fps() > 0.005;
+    let master = master.filter(|_| !info.hevc || resized);
+    let picture = if master.is_some() { size } else { info.shown };
+    let work = working_size(picture.0, picture.1);
+    let desired = if master.is_some() {
+        rate
+    } else {
+        let r = info.average;
+        if r.fps() > 30. {
+            Rate(30, 1)
+        } else {
+            r
+        }
+    };
+    let bytes = input.metadata().map_err(|e| e.to_string())?.len();
+    let bps = ((bytes as f64 * 8. / info.length) - 128000.)
+        .clamp(400000., 1800000.)
+        .round() as u64;
+    let mut args = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
+    let mut add = |list: &[&str]| args.extend(list.iter().map(|s| (*s).to_owned()));
+    add(&[
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        &input.to_string_lossy(),
+        "-filter_complex_threads",
+        "2",
+    ]);
+    let fps = format!("fps={}/{}", desired.0, desired.1);
+    let scale = |(w, h)| format!("scale={w}:{h},setsar=1,format=yuv420p");
+    if let Some(master) = master {
+        let graph = format!(
+            "[0:V:0]{fps},{},split=2[m][w];[w]{}[p]",
+            scale(size),
+            scale(work)
+        );
+        add(&[
+            "-filter_complex",
+            &graph,
+            "-map",
+            "[m]",
+            "-map",
+            "0:a:0?",
+            "-map_chapters",
+            "-1",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-x265-params",
+            "pools=2:frame-threads=2:log-level=error",
+            "-tag:v",
+            "hvc1",
+            "-g",
+            &(rate.fps() * 5.).round().max(1.).to_string(),
+        ]);
+        if let Some(video) = info.bitrate {
+            let max = (video * 0.75).round().max(64000.) as u64;
+            add(&[
+                "-maxrate",
+                &max.to_string(),
+                "-bufsize",
+                &max.saturating_mul(2).to_string(),
+            ]);
+        }
+        if info.audio.as_ref().is_some_and(|a| a.aac) {
+            add(&["-c:a", "copy"]);
+        } else {
+            add(&["-c:a", "aac", "-b:a", "192k"]);
+        }
+        add(&[
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            &master.to_string_lossy(),
+            "-map",
+            "[p]",
+        ]);
+    } else {
+        add(&["-map", "0:V:0", "-vf", &format!("{fps},{}", scale(work))]);
+    }
+    add(&[
+        "-map",
+        "0:a:0?",
+        "-map_chapters",
+        "-1",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-preset",
+        "veryfast",
+        "-g",
+        &desired.fps().round().max(1.).to_string(),
+        "-b:v",
+        &bps.to_string(),
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        &working.to_string_lossy(),
+    ]);
+    run_encode(app, &args, master, working)?;
+    verify(&info, working, work, desired, false)?;
+    if let Some(master) = master {
+        verify(&info, master, size, rate, true)?;
+        return Ok(resized || master.metadata().map_err(|e| e.to_string())?.len() < bytes);
+    }
+    Ok(false)
+}
+
+fn run_encode(
+    app: &crate::App,
+    args: &[String],
+    master: Option<&Path>,
+    working: &Path,
+) -> Result<(), String> {
+    let encoder = crate::encoder::background_blocking(|| {
+        app.cloud_media
+            .stopping
+            .load(std::sync::atomic::Ordering::Acquire)
+    })?;
+    super::local_first::room(app, 0)?;
+    // A wedged encoder must not keep the next import or a quit waiting.
+    // Watch both files since FFmpeg can be moving the index for one of them.
+    let mut command = crate::process::Group::command(args).map_err(|e| e.to_string())?;
+    let log = tempfile::tempfile().map_err(|e| e.to_string())?;
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(log.try_clone().map_err(|e| e.to_string())?);
+    let mut child = crate::process::Group::spawn(command).map_err(|e| e.to_string())?;
+    let mut changed = std::time::Instant::now();
+    let mut sampled = changed;
+    let mut alone = Duration::ZERO;
+    let mut last = None;
+    loop {
+        if let Some(status) = child
+            .wait_until(std::time::Instant::now() + Duration::from_millis(500))
+            .map_err(|e| e.to_string())?
+        {
+            if !status.success() {
+                use std::io::{Read, Seek};
+                let mut log = log;
+                let _ = log.rewind();
+                let mut stderr = String::new();
+                let _ = log.take(4096).read_to_string(&mut stderr);
+                return Err(crate::process::last_line(
+                    &stderr,
+                    "video conversion failed",
+                ));
+            }
+            break;
+        }
+        if app
+            .cloud_media
+            .stopping
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("the server is stopping".to_owned());
+        }
+        super::local_first::room(app, 0)?;
+        let stamp = |p: &Path| p.metadata().ok().map(|m| (m.len(), m.modified().ok()));
+        let current = (stamp(working), master.and_then(stamp));
+        let now = std::time::Instant::now();
+        if last != Some(current) {
+            last = Some(current);
+            changed = now;
+            alone = Duration::ZERO;
+        } else if !encoder.shared() {
+            alone += now.saturating_duration_since(sampled);
+        }
+        sampled = now;
+        // Count only unshared time against this encoder's own allowance.
+        // A pair of stalled writers must still release their leases.
+        if alone >= Duration::from_secs(120) || changed.elapsed() >= Duration::from_secs(600) {
+            return Err("the video encoder made no progress in two minutes".to_owned());
+        }
+    }
+    super::local_first::room(app, 0)
+}
+
+/// The input itself makes a fast enough local preview only if we know its
+/// key frames are close together. A missing index asks for a working copy.
+pub(super) fn ownable(path: &Path, probe: &Probe) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if probe.width.min(probe.height) == 0
+        || probe.width.min(probe.height) > 1080
+        || probe.fps > 30.5
+        || probe.duration <= 0.
+        || meta.len() as f64 * 8. / probe.duration > 16_000_000.
+    {
+        return false;
+    }
+    let mut data = Vec::new();
+    if file.take(8 << 20).read_to_end(&mut data).is_err() {
+        return false;
+    }
+    let crate::mp4_index::Parsed::Index(index) = crate::mp4_index::parse(&data, meta.len()) else {
+        return false;
+    };
+    let keys = crate::mp4_index::keyframes(&index);
+    !keys.is_empty()
+        && keys.first().is_some_and(|at| *at <= 2.)
+        && keys.windows(2).all(|pair| {
+            pair.last()
+                .zip(pair.first())
+                .is_some_and(|(b, a)| b - a <= 2.)
+        })
+        && keys.last().is_some_and(|at| probe.duration - at <= 2.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rate_size_and_storage_match_existing_media() {
+        for (source, out) in [
+            (Rate(60000, 1001), Rate(30000, 1001)),
+            (Rate(120, 1), Rate(30, 1)),
+            (Rate(50, 1), Rate(25, 1)),
+            (Rate(45, 1), Rate(30, 1)),
+            (Rate(24000, 1001), Rate(24000, 1001)),
+        ] {
+            assert_eq!(rate_for(source, source), out);
+        }
+        assert_eq!(
+            rate_for(Rate(90000, 1), Rate(29978, 1000)),
+            Rate(30000, 1001)
+        );
+        assert_eq!(master_size(2160, 3840), (1080, 1920));
+        assert_eq!(master_size(701, 481), (700, 480));
+        assert_eq!(working_size(1920, 1080), (1280, 720));
+        assert_eq!(
+            master_key("edit/originals/one.two.mov"),
+            "edit/originals/one.two.master.mp4"
+        );
+        assert_eq!(
+            source_key("edit/originals/a.mp4"),
+            "edit/originals/source/a.mp4"
+        );
+    }
+}

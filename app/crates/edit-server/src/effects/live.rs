@@ -27,6 +27,10 @@ pub struct Shown {
 pub struct LiveEffect {
     pub effect: String,
     pub frames: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -201,12 +205,30 @@ pub async fn projects_for(
                     None => shown_live.push(LiveEffect {
                         effect: effect.clone(),
                         frames: vec![*frame],
+                        render: None,
+                        failed: None,
                     }),
                 }
             }
             copy
         })
         .collect();
+    for live in &mut shown_live {
+        if let Some(current) = stale
+            .iter()
+            .find(|one| one.name == live.effect)
+            .and_then(|one| one.current.as_ref())
+        {
+            live.render = app
+                .effects
+                .renders
+                .state(&project.id, &live.effect, &current.key);
+            live.failed = live
+                .render
+                .as_ref()
+                .map(|state| state.contains("failed") || state.contains("not made yet"));
+        }
+    }
     missing.retain(|one| !shown_live.iter().any(|live| live.effect == one.effect));
     Some((
         projects,
@@ -221,9 +243,20 @@ pub async fn projects_for(
 /// its code.
 pub fn note(shown: &Shown) -> Option<String> {
     let mut lines = Vec::new();
-    if !shown.live.is_empty() {
-        let one = shown.live.len() == 1;
-        let names: Vec<&str> = shown.live.iter().map(|live| live.effect.as_str()).collect();
+    let names: Vec<_> = shown
+        .live
+        .iter()
+        .filter(|one| one.failed != Some(true))
+        .map(|live| {
+            if let Some(state) = &live.render {
+                format!("{} (its render: {state})", live.effect)
+            } else {
+                live.effect.clone()
+            }
+        })
+        .collect();
+    if !names.is_empty() {
+        let one = names.len() == 1;
         lines.push(format!(
             "LIVE: {} drawn now from {} current code, {} done yet: the same page, size and inputs {}, so this is what the export will show.",
             names.join(", "),
@@ -231,6 +264,9 @@ pub fn note(shown: &Shown) -> Option<String> {
             if one { "its render not" } else { "their renders not" },
             if one { "its render draws" } else { "their renders draw" },
         ));
+    }
+    for item in shown.live.iter().filter(|one| one.failed == Some(true)) {
+        lines.push(format!("LIVE: {} drawn now from its current code, but {}. The export can't show it until that's fixed: this picture is what its code draws, not what's rendered.",item.effect,item.render.as_deref().unwrap_or("its render failed")));
     }
     if !shown.missing.is_empty() {
         let one = shown.missing.len() == 1;
@@ -247,4 +283,51 @@ pub fn note(shown: &Shown) -> Option<String> {
         ));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Supersample a sheet cell at most to its original long edge, with a
+/// 28-pixel allowance for the sheet composer's token grid.
+pub(crate) fn cell_side(width: u32, height: u32, count: usize, budget: u32) -> u32 {
+    let long = width.max(height);
+    let shape = f64::from(long) / f64::from(width.min(height).max(1));
+    let most = (f64::from(budget) * 28. * 28. * shape / count.max(1) as f64).sqrt() + 28.;
+    long.min(1988).min(most.ceil() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sheet_cells_cover_the_sheet_without_overshooting_the_source() {
+        assert!((360..480).contains(&cell_side(1920, 1080, 12, 1300)));
+        assert_eq!(cell_side(1920, 1080, 1, 4784), 1920);
+        assert_eq!(cell_side(3840, 2160, 1, 4784), 1988);
+    }
+    #[test]
+    fn live_frames_of_failed_renders_never_promise_the_export_will_show_them() {
+        assert!(note(&Shown::default()).is_none());
+        let mut shown = Shown {
+            live: vec![LiveEffect {
+                effect: "court".into(),
+                frames: vec![30],
+                render: Some("rendering, 12 of 180 frames".into()),
+                failed: Some(false),
+            }],
+            missing: vec![],
+        };
+        assert!(note(&shown)
+            .unwrap()
+            .contains("court (its render: rendering, 12 of 180 frames)"));
+        let item = shown.live.first_mut().unwrap();
+        item.failed = Some(true);
+        item.render = Some("its render failed: its page threw".into());
+        shown.missing.push(Missing {
+            effect: "map".into(),
+            why: "no WebGL".into(),
+        });
+        let line = note(&shown).unwrap();
+        assert!(line.contains("court drawn now from its current code, but its render failed"));
+        assert!(!line.contains("what the export will show"));
+        assert!(line.contains("NOT DRAWN: map (no WebGL)"));
+    }
 }

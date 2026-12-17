@@ -7,6 +7,8 @@
 //! A link has no usual length (19 s or three hours), so no time is guessed for it: only its stage and its share done.
 //! Kept in memory, per Edit home and project: a restart drops it, as it drops the download it said.
 
+pub(crate) mod pace;
+
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -44,6 +46,8 @@ impl Kind {
 struct Entry {
     kind: Kind,
     started: Instant,
+    first: Option<(Instant, u32)>,
+    done: u32,
     /// The stage in words; `None` before it says one.
     say: Option<String>,
 }
@@ -67,6 +71,8 @@ pub fn begin(app: &App, kind: Kind, project: &str, part: &str) -> Coming {
         .or_insert_with(|| Entry {
             kind,
             started: Instant::now(),
+            first: None,
+            done: 0,
             say: None,
         });
     Coming {
@@ -90,6 +96,22 @@ impl Coming {
             .and_then(|parts| parts.get_mut(&self.part))
         {
             entry.say = Some(words.into());
+            entry.first = None;
+            entry.done = 0;
+        }
+    }
+
+    pub(crate) fn downloading(&self, said: String, share: u32) {
+        if let Some(entry) = COMING
+            .lock()
+            .get_mut(&self.key)
+            .and_then(|parts| parts.get_mut(&self.part))
+        {
+            entry.say = Some(said);
+            if (1..=100).contains(&share) {
+                entry.first.get_or_insert_with(|| (Instant::now(), share));
+                entry.done = entry.done.max(share);
+            }
         }
     }
 }
@@ -126,6 +148,33 @@ pub fn lines(app: &App, project: &str, kinds: &[Kind]) -> Vec<String> {
             (Kind::Import, None) => "a B-roll import downloading".to_owned(),
         })
         .collect()
+}
+
+/// Never guess a link duration. A download needs two distinct progress measurements.
+pub(crate) fn remaining_ms(app: &App, project: &str, kinds: &[&str]) -> Option<u64> {
+    let now = Instant::now();
+    let coming = COMING.lock();
+    coming
+        .get(&key(app, project))?
+        .values()
+        .filter(|e| kinds.contains(&e.kind.word()))
+        .filter_map(|entry| {
+            if let Some((at, first)) = entry.first.filter(|(_, first)| *first < entry.done) {
+                return Some(pace::remaining(
+                    at,
+                    now,
+                    u64::from(entry.done - first),
+                    u64::from(100 - entry.done),
+                ));
+            }
+            if entry.kind == Kind::Import {
+                let elapsed =
+                    u64::try_from(entry.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Some(240_000u64.saturating_sub(elapsed).max(15_000));
+            }
+            None
+        })
+        .max()
 }
 
 /// Whether a link is coming into `project`.

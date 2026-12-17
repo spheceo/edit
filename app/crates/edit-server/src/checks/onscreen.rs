@@ -445,6 +445,13 @@ pub struct CreatorText {
 /// The first such stretch over [from, to): large lines and stacked captions anywhere, a large centred title in the
 /// file's opening. A bodycam's small clock in the corner is the footage's own record.
 pub fn creator_text(text: &Texts, (from, to): (f64, f64)) -> Option<CreatorText> {
+    creator_text_ranges(text)
+        .into_iter()
+        .find(|range| range.from < to && from < range.to)
+}
+
+/// Aggregate the samples once when searching multiple phrases in one source.
+pub(crate) fn creator_text_ranges(text: &Texts) -> Vec<CreatorText> {
     let mut out: Vec<CreatorText> = Vec::new();
     for (second, lines) in text {
         let (mut total, mut heavy) = (0.0, false);
@@ -487,8 +494,7 @@ pub fn creator_text(text: &Texts, (from, to): (f64, f64)) -> Option<CreatorText>
             }),
         }
     }
-    out.into_iter()
-        .find(|range| range.from < to && from < range.to)
+    out
 }
 
 // ---------------------------------------------------------------- the checks

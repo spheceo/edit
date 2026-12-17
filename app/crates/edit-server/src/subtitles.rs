@@ -1629,6 +1629,27 @@ fn spread_colours(voices: &mut BTreeMap<String, Voice>, lines: &[Line]) {
     }
 }
 
+/// Run this inside the store's write lock. Audio may have moved since
+/// the transcripts were read. Changes to text alone still go through
+/// HandFixes, so an editor's corrections survive a rebuild.
+pub(crate) fn check_inputs(
+    id: &str,
+    run: u64,
+    before: &Project,
+    now: &Project,
+) -> Result<(), String> {
+    if !latest_run(id, run) {
+        return Err("A newer subtitle run started. The earlier run saved nothing.".into());
+    }
+    if before.settings != now.settings
+        || before.segments != now.segments
+        || crate::watch::timeline_of(before) != crate::watch::timeline_of(now)
+    {
+        return Err("The footage changed while the subtitles were being prepared. Run subtitles again on the current timeline.".into());
+    }
+    Ok(())
+}
+
 /// Subtitles and mutes the Repack way for everything said in the footage
 /// between `from` and `to`: replaces subtitles made before in that span (by
 /// this or add_subtitles) and the mutes on the footage's sound there.
@@ -1844,6 +1865,7 @@ pub async fn repack_subtitles(
         return Ok(superseded());
     }
     let (live, done) = app.store.update(project_id, "agent", |project| {
+        check_inputs(project_id, run, project_ref, project)?;
         let mut done = Done::default();
         let before = subtitle_fixes::snapshots(project, 0, i64::MAX);
         let fixes = HandFixes::of(&app.store.changes, project_id, project);

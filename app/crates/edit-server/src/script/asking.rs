@@ -233,6 +233,11 @@ pub async fn ask(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
 }
 
 async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Trouble> {
+    let slot = tokio::select! {
+        biased;
+        () = job.until_stopped() => return Err(Trouble::new(STOPPED)),
+        slot = app.platform.memory.claude_turn(&turn.label) => slot,
+    };
     let binary = crate::agent::binary(app)
         .await
         .ok_or_else(|| Trouble::new(claude::NOT_INSTALLED))?;
@@ -286,6 +291,7 @@ async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
         }) => ran,
         () = job.until_stopped() => return Err(Trouble::new(STOPPED)),
     };
+    drop(slot);
     let result = ran.result.unwrap_or(Value::Null);
     let total = result
         .get("total_cost_usd")

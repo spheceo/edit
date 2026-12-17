@@ -13,7 +13,8 @@
 //!
 //! The latest report is kept in the cloud while Edit runs (`keep_latest`: looked at every five minutes, sent when
 //! what needs attention changed or nine minutes passed), and the log goes up on the same beat (log_ship.rs).
-//! Scripts and agent turns join these reports with their slices (S6, S7).
+
+mod edit_time;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -395,10 +396,9 @@ pub fn work(app: &App) -> Vec<String> {
 }
 
 /// Each project here: its name and cloud state, one line each.
-fn project_lines(app: &App) -> Vec<String> {
-    app.store
-        .list()
-        .into_iter()
+fn project_lines(app: &App, projects: &[crate::store::ProjectSummary]) -> Vec<String> {
+    projects
+        .iter()
         .map(|summary| {
             let status = app.cloud_projects.status(&summary.id);
             let where_ = if status.get("cloud") == Some(&Value::Bool(true)) {
@@ -564,7 +564,27 @@ pub async fn report(app: &App, why: &str) -> String {
         out.extend(errors);
     }
     out.extend([String::new(), "Projects:".to_owned()]);
-    out.extend(project_lines(app));
+    let projects = app.store.list();
+    out.extend(project_lines(app, &projects));
+    let chats = projects
+        .into_iter()
+        .map(|p| {
+            let path = app.store.chat_path(&p.id);
+            (p.id, p.name, path)
+        })
+        .collect();
+    let times = tokio::task::spawn_blocking(move || edit_time::report_lines(chats, now_ms()))
+        .await
+        .unwrap_or_default();
+    out.extend([
+        String::new(),
+        "Agent time (the last week's edits, every turn added up):".to_owned(),
+    ]);
+    if times.is_empty() {
+        out.push("none".to_owned());
+    } else {
+        out.extend(times);
+    }
     out.extend([String::new(), "Timings:".to_owned()]);
     out.extend(slow);
     out.extend([String::new(), "Log:".to_owned()]);
@@ -607,7 +627,12 @@ pub fn keep_latest(app: &Arc<App>) {
         tokio::time::sleep(Duration::from_secs(60)).await;
         loop {
             let Some(app) = weak.upgrade() else { return };
-            if app.cloud.enabled() {
+            if let Some(round) = app
+                .cloud
+                .enabled()
+                .then(|| app.relay.outages.transfer_poll())
+                .flatten()
+            {
                 let text = diag::scrub(
                     &report(
                         &app,
@@ -622,6 +647,7 @@ pub fn keep_latest(app: &Arc<App>) {
                             sent = needs;
                             sent_at = now_ms();
                         }
+                        Err(error) if round.quiet(&error) => {}
                         Err(error) => diag::warn(
                             "reports",
                             &format!("keeping this computer's latest report: {error}"),
@@ -632,6 +658,9 @@ pub fn keep_latest(app: &Arc<App>) {
             drop(app);
             tokio::time::sleep(LATEST_EVERY).await;
             let Some(app) = weak.upgrade() else { return };
+            let Some(_round) = app.relay.outages.transfer_poll() else {
+                continue;
+            };
             crate::log_ship::ship(&app).await;
         }
     });
@@ -723,19 +752,7 @@ pub async fn unstick(app: &Arc<App>) -> String {
 
 /// What a restart would cut off now.
 pub fn busy_with(app: &App) -> Vec<String> {
-    let mut out: Vec<String> = app
-        .exports
-        .running()
-        .into_iter()
-        .map(|id| format!("an export of {id}"))
-        .collect();
-    for job in app.jobs.list() {
-        if job.state == crate::jobs::State::Running
-            && matches!(job.kind.as_str(), "share" | "drive" | "footage")
-        {
-            out.push(format!("{} {}", job.kind, job.project));
-        }
-    }
+    let mut out = crate::waits::running_now(app);
     out.extend(
         app.effects
             .renders
@@ -745,7 +762,11 @@ pub fn busy_with(app: &App) -> Vec<String> {
     );
     // An agent turn someone may be watching as it's written (a queued message or a retry about to go counts), and a
     // script Claude works on (#195).
-    out.extend(crate::update::turns_running(app));
+    for turn in crate::update::turns_running(app) {
+        if !out.contains(&turn) {
+            out.push(turn);
+        }
+    }
     out
 }
 
@@ -823,13 +844,12 @@ pub fn update_when_idle(app: &Arc<App>) -> Result<String, String> {
 /// Looks every minute whether an update asked for "when idle" can go in; started at boot, so an intent survives
 /// restarts. Once per server.
 pub fn watch_idle(app: &Arc<App>) {
-    static WATCHING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let me = Arc::as_ptr(app) as usize;
-    if let Ok(mut watching) = WATCHING.lock() {
-        if watching.contains(&me) {
-            return;
-        }
-        watching.push(me);
+    if app
+        .updater
+        .watching_idle
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
     }
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
@@ -840,9 +860,12 @@ pub fn watch_idle(app: &Arc<App>) {
             // before it, starts again (the window opens the new app; a headless server becomes the new binary).
             let restart = app.store.home().join("restart-when-idle.json");
             if restart.exists() && idle_now(&app).0 {
-                let _ = std::fs::remove_file(&restart);
-                match std::env::current_exe() {
+                match crate::update::restart_program() {
                     Ok(exe) => {
+                        if let Err(error) = std::fs::remove_file(&restart) {
+                            diag::warn("remote", &format!("restart when idle: {error}"));
+                            continue;
+                        }
                         diag::info(
                             "remote",
                             "restart when idle: idle, starting again on the installed build",
@@ -856,7 +879,10 @@ pub fn watch_idle(app: &Arc<App>) {
             if !idle_intent(&app).exists() {
                 continue;
             }
-            let status = crate::update::status(&app).await;
+            let Ok(status) = crate::update::refreshed(&app).await else {
+                // Offline or the channel changed. The request is still pending.
+                continue;
+            };
             let latest = status.get("latest").and_then(Value::as_str).unwrap_or("");
             if status.get("enabled") != Some(&Value::Bool(true))
                 || latest.is_empty()
@@ -872,13 +898,28 @@ pub fn watch_idle(app: &Arc<App>) {
             if !idle_now(&app).0 {
                 continue;
             }
-            let _ = std::fs::remove_file(idle_intent(&app));
+            if status.get("phase").and_then(Value::as_str) != Some("idle") {
+                continue;
+            }
             diag::info(
                 "remote",
                 &format!("update when idle: idle, installing {latest}"),
             );
-            if let Err(error) = crate::update::install(&app, None).await {
-                let _ = std::fs::write(idle_intent(&app), json!({ "at": now_ms() }).to_string());
+            // The download happens asynchronously. Leave the marker for a
+            // retry on failure. Clear it only when the new build is installed
+            // and the machine is still idle.
+            let weak = Arc::downgrade(&app);
+            let can_restart = Arc::new(move || {
+                let Some(app) = weak.upgrade() else {
+                    return false;
+                };
+                if !idle_now(&app).0 {
+                    return false;
+                }
+                let _ = std::fs::remove_file(idle_intent(&app));
+                true
+            });
+            if let Err(error) = crate::update::install(&app, Some(can_restart)).await {
                 diag::warn(
                     "remote",
                     &format!("update when idle: {error}; trying again when idle"),

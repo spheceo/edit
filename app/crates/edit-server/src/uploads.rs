@@ -98,6 +98,10 @@ pub fn list(dir: &Path) -> Vec<Uploaded> {
 /// Remembers an upload (`JSON.stringify(…, null, 1)`, its last 500).
 pub fn remember(dir: &Path, entry: Uploaded) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    // write_atomic protects readers. Serialize the read/append/write too so
+    // two concurrent uploads cannot drop each other's history.
+    static WRITER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _held = WRITER.lock();
     let mut rows = list(dir);
     rows.push(entry);
     let skip = rows.len().saturating_sub(KEPT);
@@ -153,7 +157,7 @@ fn streams(path: &Path) -> (bool, bool, u64) {
     let video = info
         .streams
         .iter()
-        .find(|stream| stream.kind == edit_engine::probe::Kind::Video);
+        .find(|stream| stream.kind == edit_engine::probe::Kind::Video && !stream.attached_pic);
     let frames = video
         .and_then(|stream| stream.nb_frames)
         .and_then(|frames| u64::try_from(frames).ok())
@@ -168,14 +172,20 @@ fn streams(path: &Path) -> (bool, bool, u64) {
 }
 
 /// `dir/wanted`, or `dir/<stem> 2.<ext>`, ` 3`… when that's taken.
-fn free(dir: &Path, wanted: &str) -> PathBuf {
-    let mut made = dir.join(wanted);
-    let mut n = 2;
-    while made.exists() {
-        made = dir.join(numbered(wanted, n));
-        n += 1;
+fn free(dir: &Path, wanted: &str) -> Option<PathBuf> {
+    for n in 1..u32::MAX {
+        let dest = if n == 1 {
+            dir.join(wanted)
+        } else {
+            dir.join(numbered(wanted, n))
+        };
+        match std::fs::File::create_new(&dest) {
+            Ok(_) => return Some(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    made
+    None
 }
 
 /// `name` with ` n` before its extension (uploads.ts `name.replace(/(\.[^.]+)?$/, …)`).
@@ -219,7 +229,9 @@ pub fn plan(path: &Path, dir: &Path) -> Plan {
         from: Some(ext.clone()),
     };
     if PICTURES.contains(&ext.as_str()) {
-        let out = free(dir, &format!("{stem}.png"));
+        let Some(out) = free(dir, &format!("{stem}.png")) else {
+            return Plan::File;
+        };
         let target = out.to_string_lossy().into_owned();
         let argv: Vec<String> = if cfg!(target_os = "macos") {
             [
@@ -281,8 +293,10 @@ pub fn plan(path: &Path, dir: &Path) -> Plan {
         run(&argv)
     };
     if video && frames != 1 {
-        let out = free(dir, &format!("{stem}.mp4"));
-        let mut rest = vec!["-map", "0:v:0"];
+        let Some(out) = free(dir, &format!("{stem}.mp4")) else {
+            return Plan::File;
+        };
+        let mut rest = vec!["-map", "0:V:0"];
         if audio {
             rest.extend(["-map", "0:a:0", "-c:a", "aac", "-b:a", "256k"]);
         }
@@ -315,14 +329,18 @@ pub fn plan(path: &Path, dir: &Path) -> Plan {
         return Plan::File;
     }
     if video {
-        let out = free(dir, &format!("{stem}.png"));
+        let Some(out) = free(dir, &format!("{stem}.png")) else {
+            return Plan::File;
+        };
         if ffmpeg(&["-frames:v", "1"], &out).0 {
             return made_as(out);
         }
         let _ = std::fs::remove_file(&out);
     }
     if audio {
-        let out = free(dir, &format!("{stem}.m4a"));
+        let Some(out) = free(dir, &format!("{stem}.m4a")) else {
+            return Plan::File;
+        };
         let (ok, said) = ffmpeg(&["-vn", "-c:a", "aac", "-b:a", "256k"], &out);
         if ok {
             return made_as(out);
@@ -342,6 +360,7 @@ pub fn plan(path: &Path, dir: &Path) -> Plan {
 /// `dir/name`, or `dir/<stem>-2.<ext>`, `-3`… when taken, made empty so two uploads never pick one name (routes.ts
 /// `reserveUpload`).
 pub fn reserve(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    leaf(name)?;
     let path = Path::new(name);
     let stem = path
         .file_stem()
@@ -373,39 +392,110 @@ pub fn reserve(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 /// Keeps `from` as one of the project's files in `<dir>/files`, under `name` or the next free ` n` of it: moved
 /// (`moved`) or copied. Where it's kept.
 pub fn keep_file(dir: &Path, from: &Path, name: &str, moved: bool) -> std::io::Result<PathBuf> {
+    leaf(name)?;
     let files = dir.join("files");
     std::fs::create_dir_all(&files)?;
-    let mut n = 2;
-    let mut kept = files.join(name);
-    loop {
-        if moved {
-            if !kept.exists() {
-                std::fs::rename(from, &kept)?;
-                return Ok(kept);
-            }
+    let meta = from.symlink_metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // Both files are in the same private upload folder. hard_link publishes
+    // atomically without rename's overwrite race. A copy uses create_new too.
+    for n in 1..u32::MAX {
+        let dest = if n == 1 {
+            files.join(name)
         } else {
-            // Never over a file of the same name, even one another import is copying meanwhile.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&kept)
-            {
-                Ok(mut out) => {
-                    let mut input = std::fs::File::open(from)?;
-                    if let Err(error) = std::io::copy(&mut input, &mut out) {
-                        drop(out);
-                        let _ = std::fs::remove_file(&kept);
-                        return Err(error);
-                    }
-                    return Ok(kept);
+            files.join(numbered(name, n))
+        };
+        if moved {
+            match std::fs::hard_link(from, &dest) {
+                Ok(()) => {
+                    std::fs::remove_file(from)?;
+                    return Ok(dest);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {}
             }
         }
-        kept = files.join(numbered(name, n));
-        n += 1;
+        let mut input = std::fs::File::open(from)?;
+        let mut output = match std::fs::File::create_new(&dest) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
+            drop(output);
+            let _ = std::fs::remove_file(&dest);
+            return Err(e);
+        }
+        if moved {
+            std::fs::remove_file(from)?;
+        }
+        return Ok(dest);
     }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+fn leaf(name: &str) -> std::io::Result<()> {
+    if Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name) && !name.contains('\\') {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::InvalidInput.into())
+    }
+}
+
+/// Newest first. Files removed since the upload and media removed from
+/// the project must not be suggested to the editing agent.
+pub(crate) fn for_context(dir: &Path, project: &edit_core::Project, now: u64) -> Vec<String> {
+    let used: std::collections::HashSet<_> =
+        project.clips.iter().filter_map(|c| c.media_id()).collect();
+    list(dir)
+        .into_iter()
+        .rev()
+        .take(30)
+        .filter_map(|row| {
+            let minutes = now.saturating_sub(row.at) / 60_000;
+            let hours = (minutes + 30) / 60;
+            let ago = if minutes == 0 {
+                "just now".to_owned()
+            } else if minutes < 60 {
+                format!("{minutes} min ago")
+            } else if hours < 48 {
+                format!("{hours} h ago")
+            } else {
+                format!("{} days ago", (hours + 12) / 24)
+            };
+            let shown = serde_json::to_string(&row.name).ok()?;
+            if let Some(id) = row.media {
+                let media = project.media(&id)?;
+                let kind = match media.kind {
+                    edit_core::MediaKind::Image => "image",
+                    edit_core::MediaKind::Audio => "audio",
+                    edit_core::MediaKind::Video => "video",
+                };
+                let made = row
+                    .from
+                    .filter(|s| !s.is_empty())
+                    .map(|from| {
+                        let ext = extension(Path::new(&media.name));
+                        let ext = if ext.is_empty() { "media" } else { &ext };
+                        format!(" (made {ext} from {from})")
+                    })
+                    .unwrap_or_default();
+                let placed = if used.contains(id.as_str()) {
+                    "on the timeline"
+                } else {
+                    "NOT ON THE TIMELINE YET"
+                };
+                Some(format!("{id} {kind} {shown}{made} {placed}, {ago}"))
+            } else {
+                let file = row.file?;
+                Path::new(&file)
+                    .is_file()
+                    .then(|| format!("file {shown} (read_upload name {shown}), {ago}"))
+            }
+        })
+        .collect()
 }
 
 /// What a body's stream gives: bytes, or why it stopped.
@@ -549,5 +639,65 @@ mod tests {
                 from: None
             }
         );
+    }
+    #[test]
+    fn simultaneous_files_never_overwrite_or_hide_one_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        assert!(reserve(folder, "../outside").is_err());
+        std::thread::scope(|scope| {
+            for index in 0..8u8 {
+                scope.spawn(move || {
+                    let source = folder.join(format!("input{index}"));
+                    std::fs::write(&source, [index]).unwrap();
+                    let kept = keep_file(folder, &source, "brief.txt", true).unwrap();
+                    assert_eq!(std::fs::read(&kept).unwrap(), [index]);
+                    remember(
+                        folder,
+                        Uploaded::new(100, "brief.txt", None, Some(&kept), None),
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let rows = list(folder);
+        assert_eq!(rows.len(), 8);
+        assert_eq!(
+            rows.iter()
+                .filter_map(|r| r.file.as_deref())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            8
+        );
+    }
+
+    #[test]
+    fn context_has_the_newest_first_with_conversion_placement_and_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brief.txt");
+        std::fs::write(&path, b"brief").unwrap();
+        let mut project = edit_core::Project::new("p".into(), "demo".into(), Default::default());
+        for (id, name) in [("m1", "scene.jpg"), ("m2", "shot.png")] {
+            project.media.push(serde_json::from_value(serde_json::json!({"id":id,"name":name,"kind":"image","path":name,"duration":1})).unwrap());
+        }
+        project.clips.push(serde_json::from_value(serde_json::json!({"id":"c1","track":"v1","type":"video","media":"m1","duration":30,"start":0})).unwrap());
+        let now = 1_000_000_000;
+        for row in [
+            Uploaded::new(now - 180000, "scene.jpg", Some("m1"), None, None),
+            Uploaded::new(now - 60000, "shot.heic", Some("m2"), None, Some("heic")),
+            Uploaded::new(now - 30000, "brief.txt", None, Some(&path), None),
+        ] {
+            remember(dir.path(), row).unwrap();
+        }
+        assert_eq!(
+            for_context(dir.path(), &project, now),
+            [
+                r#"file "brief.txt" (read_upload name "brief.txt"), just now"#,
+                r#"m2 image "shot.heic" (made png from heic) NOT ON THE TIMELINE YET, 1 min ago"#,
+                r#"m1 image "scene.jpg" on the timeline, 3 min ago"#,
+            ]
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(for_context(dir.path(), &project, now).len(), 2);
     }
 }

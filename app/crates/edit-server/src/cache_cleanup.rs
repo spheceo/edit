@@ -25,7 +25,8 @@
 //! What this server doesn't do yet, as it can't reach R2 (S4/S5): an original
 //! (tier 2) never goes, nor a whole unused media folder (both need R2's word
 //! that it holds them), nor Script mode's recordings; Drive downloads,
-//! exports' retention and the farm's chunk cache are left to the Bun server.
+//! and the farm's chunk cache are outside this pass. Platform runs local
+//! export retention separately after a successful scheduled clean.
 //!
 //! Counted 30 s after the start, cleaned 10 minutes after, then hourly; one
 //! pass at a time, on the blocking pool.
@@ -39,6 +40,9 @@ use serde_json::{json, Value};
 
 use crate::files::now_ms;
 use crate::ledger::{self, Entry, Ledger};
+
+mod storage;
+pub(crate) use storage::{admit, ask_for_room, cache_floor, room_to_go_on, work_floor};
 
 /// What Edit keeps free on the cache's disk.
 pub const KEEP_FREE_BYTES: u64 = 15_000_000_000;
@@ -114,10 +118,23 @@ fn writer_gone(pid: u64) -> bool {
     }
 }
 
+/// A failed statvfs also reports zero. Never use an unknown reading to
+/// accelerate export retention.
+pub(crate) fn export_shortage(home: &Path) -> u64 {
+    match free_bytes(home) {
+        0 => 0,
+        free => KEEP_FREE_BYTES.saturating_sub(free),
+    }
+}
+
 /// The free bytes on the disk holding `dir` (its nearest folder that's there).
+pub fn free_bytes(dir: &Path) -> u64 {
+    measured_free(dir).unwrap_or(0)
+}
+
 // statvfs's fields are u64 on Linux, narrower on macOS.
 #[allow(clippy::useless_conversion)]
-pub fn free_bytes(dir: &Path) -> u64 {
+fn measured_free(dir: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -125,23 +142,23 @@ pub fn free_bytes(dir: &Path) -> u64 {
         while let Some(path) = at {
             if path.exists() {
                 let Ok(text) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-                    return 0;
+                    return None;
                 };
                 // SAFETY: statvfs fills the struct we own from a NUL-terminated path; zeroed is a valid statvfs.
                 let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
                 if unsafe { libc::statvfs(text.as_ptr(), &mut stat) } == 0 {
-                    return u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize));
+                    return Some(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)));
                 }
-                return 0;
+                return None;
             }
             at = path.parent();
         }
-        0
+        None
     }
     #[cfg(not(unix))]
     {
         let _ = dir;
-        0
+        None
     }
 }
 
@@ -384,6 +401,7 @@ struct Used {
     exact_keys: HashMap<String, HashSet<String>>,
     chunk_projects: HashMap<String, HashSet<String>>,
     named_originals: HashSet<String>,
+    working_in_use: HashSet<String>,
 }
 
 fn put(map: &mut HashMap<String, HashSet<String>>, key: &str, id: &str) {
@@ -430,17 +448,34 @@ fn used(home: &Path, pending: Option<&HashSet<String>>) -> Option<Used> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let playing: HashSet<_> = value
+            .get("clips")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|clip| clip.get("media")?.as_str())
+            .collect();
         for item in &media {
             let item_path = item.get("path").and_then(Value::as_str);
             let here = item_path.map(|path| {
                 let file = crate::files::expand_home(path);
-                let exists = file.exists();
+                let exists = crate::drives::answering(&file) && file.exists();
                 (exists, exists.then(|| edit_engine::media::media_key(&file)))
             });
             match item.get("cloud").filter(|cloud| cloud.is_object()) {
                 Some(cloud) => {
                     let original = cloud.get("original").and_then(Value::as_str);
                     let proxy = cloud.get("proxy").and_then(Value::as_str);
+                    if item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| playing.contains(id))
+                    {
+                        if let Some(key) = proxy.filter(|key| key.starts_with("edit/proxies/v720/"))
+                        {
+                            out.working_in_use.insert(key.to_owned());
+                        }
+                    }
                     for key in [original, proxy].into_iter().flatten() {
                         put(&mut out.exact_keys, key, &id);
                         if let Some(folder) = hash_folder_of(key) {
@@ -746,6 +781,10 @@ struct Pass<'a> {
 impl Pass<'_> {
     fn remove(&mut self, path: &Path) {
         let shown = text(path);
+        if crate::file_pins::pinned(path) {
+            self.why.insert(shown, "in use".to_owned());
+            return;
+        }
         if self.gone.contains(&shown) {
             return;
         }
@@ -1122,11 +1161,33 @@ impl Pass<'_> {
             .collect();
         order.sort_by_key(|group| (group.state.is_some(), group.last));
         for group in order {
-            for tier in [0u8, 1] {
+            // Spare working files used on any timeline until the unused
+            // copies are gone. Hold exact stretches and sound until last.
+            let cloud_root = self.ctx.cache.join("cloud");
+            let priority = |entry: &Entry| {
+                let key = Path::new(&entry.path)
+                    .strip_prefix(&cloud_root)
+                    .ok()
+                    .and_then(Path::to_str);
+                match key {
+                    Some(key) if key.starts_with("proxies/v720/") => {
+                        if used.working_in_use.contains(&format!("edit/{key}")) {
+                            Some(2)
+                        } else {
+                            Some(1)
+                        }
+                    }
+                    Some(key) if key.starts_with("sound/") || key.starts_with("excerpts/") => {
+                        Some(3)
+                    }
+                    _ => ledger::tier_of(entry.kind),
+                }
+            };
+            for tier in [0u8, 1, 2, 3] {
                 let files: Vec<PathBuf> = group
                     .files
                     .iter()
-                    .filter(|entry| ledger::tier_of(entry.kind) == Some(tier))
+                    .filter(|entry| priority(entry) == Some(tier))
                     .map(|entry| PathBuf::from(&entry.path))
                     .collect();
                 for path in files {
@@ -1207,11 +1268,28 @@ fn tmp_cell(name: &str) -> Option<u64> {
 /// The cleaner: the ledger, and one pass at a time.
 #[derive(Default)]
 pub struct Cleaner {
+    room_asked: parking_lot::Mutex<Option<u64>>,
+    worked: parking_lot::Mutex<HashMap<String, u64>>,
     pub ledger: Ledger,
+    pub(crate) owner: std::sync::OnceLock<std::sync::Weak<crate::App>>,
     lane: parking_lot::Mutex<()>,
 }
 
 impl Cleaner {
+    /// Editor heartbeats and tool calls give this project priority in the
+    /// render queue, even during a gap between two calls.
+    pub(crate) fn worked_on(&self, id: &str, now: u64) {
+        if !id.is_empty() {
+            self.worked.lock().insert(id.to_owned(), now);
+        }
+    }
+
+    pub(crate) fn recent(&self, now: u64) -> Vec<String> {
+        let mut worked = self.worked.lock();
+        worked.retain(|_, at| now.saturating_sub(*at) < 120_000);
+        worked.keys().cloned().collect()
+    }
+
     fn entries(&self, ctx: &Context) -> Vec<Entry> {
         self.ledger
             .use_roots(ledger::roots_of(&ctx.home, &ctx.cache));
@@ -1260,10 +1338,31 @@ impl Cleaner {
         let pending = pending_uploads(&ctx.home);
         let used = used(&ctx.home, pending.as_ref());
         pass.leftovers(&names, used.as_ref(), now);
+        #[cfg(unix)]
+        {
+            let freed = crate::research::prune_pool(&ctx.home, now);
+            if freed > 0 {
+                pass.report.files += 1;
+                pass.report.bytes += freed;
+                *pass.report.kinds.entry("research".to_owned()).or_default() += freed;
+                if pass.report.removed.len() < 50 {
+                    pass.report
+                        .removed
+                        .push(text(&ctx.home.join("research/.images")));
+                }
+            }
+        }
         if let Some(used) = used.as_ref() {
             pass.by_state(&mut entries, used, now);
         }
-        let Pass { report, why, .. } = pass;
+        let Pass {
+            report, why, gone, ..
+        } = pass;
+        if let Some(app) = self.owner.get().and_then(std::sync::Weak::upgrade) {
+            for path in gone {
+                app.media.evicted(&path);
+            }
+        }
         (report, entries, why)
     }
 
@@ -1534,7 +1633,44 @@ pub struct CleanAsk {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editor_heartbeats_refresh_activity_between_disk_writes() {
+        let cleaner = super::Cleaner::default();
+        cleaner.worked_on("first", 0);
+        cleaner.worked_on("first", 30_000);
+        cleaner.worked_on("second", 0);
+        cleaner.worked_on("", 40_000);
+        assert_eq!(cleaner.recent(120_000), ["first"]);
+        assert!(cleaner.recent(150_000).is_empty());
+    }
+
     use super::*;
+
+    #[test]
+    fn a_working_copy_used_by_any_timeline_is_held_after_unused_footage() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("projects");
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in ["first", "second"] {
+            let clips = if id == "first" {
+                json!([])
+            } else {
+                json!([{"type":"audio","media":"used"}])
+            };
+            let body = json!({"media":[
+                {"id":"used","cloud":{"proxy":"edit/proxies/v720/drive/x.mp4"}},
+                {"id":"unused","cloud":{"proxy":"edit/proxies/v720/drive/y.mp4"}}
+            ],"clips":clips});
+            std::fs::write(dir.join(format!("{id}.json")), body.to_string()).unwrap();
+        }
+        let state = used(home.path(), Some(&HashSet::new())).unwrap();
+        assert!(state
+            .working_in_use
+            .contains("edit/proxies/v720/drive/x.mp4"));
+        assert!(!state
+            .working_in_use
+            .contains("edit/proxies/v720/drive/y.mp4"));
+    }
 
     #[test]
     fn partials_and_rebuilt_files_are_told() {

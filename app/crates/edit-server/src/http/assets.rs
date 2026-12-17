@@ -10,7 +10,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -79,7 +79,7 @@ fn embedded_file(path: &str) -> Option<&'static [u8]> {
 }
 
 /// The file `path` names, else the shell: which was served and its bytes. From `root` on disk, else built in.
-fn read(root: Option<&Path>, path: String) -> Option<(String, Body)> {
+fn read(root: Option<&Path>, path: String) -> Option<(String, Bytes)> {
     let Some(root) = root else {
         let named = (!path.is_empty())
             .then(|| embedded_file(&path).map(|bytes| (path, bytes)))
@@ -88,7 +88,7 @@ fn read(root: Option<&Path>, path: String) -> Option<(String, Body)> {
             Some(found) => found,
             None => ("index.html".to_owned(), embedded_file("index.html")?),
         };
-        return Some((served, Body::from(bytes)));
+        return Some((served, Bytes::from_static(bytes)));
     };
     let named = (!path.is_empty()).then(|| file_in(root, &path)).flatten();
     let (served, file) = match named {
@@ -96,7 +96,7 @@ fn read(root: Option<&Path>, path: String) -> Option<(String, Body)> {
         None => ("index.html".to_owned(), file_in(root, "index.html")?),
     };
     let bytes = std::fs::read(&file).ok()?;
-    Some((served, Body::from(bytes)))
+    Some((served, Bytes::from(bytes)))
 }
 
 /// `path` (relative, from a URL) inside `root`, or `None` when it would leave it or isn't a file.
@@ -109,7 +109,8 @@ fn file_in(root: &Path, path: &str) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    full.is_file().then_some(full)
+    let file = full.canonicalize().ok()?;
+    (file.starts_with(root.canonicalize().ok()?) && file.is_file()).then_some(file)
 }
 
 /// Every path no route has: a UI file, else the shell; 405 for anything but GET and HEAD.
@@ -123,6 +124,7 @@ pub async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response
             .into_response();
     }
     let path = percent_decode(request.uri().path().trim_start_matches('/'));
+    let accepts = super::immutable::encoding(request.headers());
     let found = match app.web.clone() {
         None => read(None, path),
         Some(root) => tokio::task::spawn_blocking(move || read(Some(&root), path))
@@ -144,12 +146,34 @@ pub async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response
         "no-cache"
     };
     let kind = mime_of(&served);
+    let keep = served.starts_with("assets/")
+        && super::compressible(kind)
+        && body.len() >= usize::from(super::SMALLEST);
+    let compressed = if let (true, Some(codec)) = (keep && method == Method::GET, accepts) {
+        let plain = body.clone();
+        tokio::task::spawn_blocking(move || super::immutable::compressed(&plain, codec))
+            .await
+            .ok()
+            .flatten()
+            .map(|v| (v, codec))
+    } else {
+        None
+    };
+    let (body, encoding) = compressed.map_or((body, None), |(bytes, codec)| (bytes, Some(codec)));
+    let length = body.len();
     let mut response = Response::new(if method == Method::HEAD {
         Body::empty()
     } else {
-        body
+        Body::from(body)
     });
     let headers = response.headers_mut();
+    if keep {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if let Some(codec) = encoding {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(codec));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     if kind == "text/html" {
@@ -195,6 +219,17 @@ mod tests {
         assert!(file_in(root.path(), "index.html").is_some());
         assert!(file_in(root.path(), "../index.html").is_none());
         assert!(file_in(root.path(), "/etc/passwd").is_none());
+        #[cfg(unix)]
+        {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let secret = elsewhere.path().join("secret");
+            std::fs::write(&secret, "private").unwrap();
+            std::os::unix::fs::symlink(secret, root.path().join("link.js")).unwrap();
+            assert!(file_in(root.path(), "link.js").is_none());
+            let (name, body) = read(Some(root.path()), "link.js".to_owned()).unwrap();
+            assert_eq!(name, "index.html");
+            assert_eq!(body, "x");
+        }
         assert_eq!(mime_of("assets/app-1.js"), "text/javascript");
         assert_eq!(percent_decode("a%20b"), "a b");
         assert!(embedded_file("../index.html").is_none());

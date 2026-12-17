@@ -397,6 +397,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_place_search_escapes_punctuation_and_selects_a_building_not_a_point() {
+        assert_eq!(
+            urlencode("Kent Police, WA & co"),
+            "Kent+Police%2C+WA+%26+co"
+        );
+        let result = serde_json::json!({"destinations":[{"primary":{"structureType":"POINT"},"containingPlaces":[{"structureType":"BUILDING","displayPolygon":{"type":"Polygon","coordinates":[[[0.,0.],[1.,0.],[1.,1.],[0.,0.]]]}}]}]});
+        assert_eq!(outline_in(&result).unwrap().len(), 4);
+        assert!(outline_in(&serde_json::json!({"destinations":[]})).is_none());
+    }
+    #[test]
     fn the_helper_is_the_maps_page_with_its_glow() {
         assert!(!HELPER.starts_with("<script>"));
         assert!(!HELPER.contains("/*ROOF_GLOW*/"));

@@ -17,6 +17,8 @@
 //! in its look and its render's answer, and fetched from Google Fonts when
 //! Google has it (`fetch_named`), so it's drawn as asked, never in a stand-in.
 
+pub mod project;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -80,16 +82,26 @@ pub fn project_dir(store: &Store, project: &str) -> PathBuf {
 
 /// The family kept in `dir` (named `slug`), when its manifest is whole and a face of it is there.
 pub fn read(dir: &Path, slug: &str) -> Option<Font> {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+        || !std::fs::symlink_metadata(dir.join(MANIFEST)).is_ok_and(|meta| meta.is_file())
+    {
+        return None;
+    }
     let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
     let given: serde_json::Value = serde_json::from_str(&text).ok()?;
     let family = given.get("family")?.as_str()?.to_owned();
+    if family.contains(['<', '>', '"', '\\', '\n', '\r']) {
+        return None;
+    }
     let faces: Vec<Face> = given
         .get("faces")?
         .as_array()?
         .iter()
         .filter_map(|face| {
             let file = face.get("file")?.as_str()?.to_owned();
-            if !dir.join(&file).exists() {
+            if !project::filename(&file)
+                || !std::fs::symlink_metadata(dir.join(&file)).is_ok_and(|meta| meta.is_file())
+            {
                 return None;
             }
             Some(Face {
@@ -100,6 +112,7 @@ pub fn read(dir: &Path, slug: &str) -> Option<Font> {
                 style: face
                     .get("style")
                     .and_then(serde_json::Value::as_str)
+                    .filter(|style| matches!(*style, "normal" | "italic" | "oblique"))
                     .unwrap_or("normal")
                     .to_owned(),
                 file,
@@ -137,6 +150,7 @@ pub fn project_fonts(store: &Store, project: &str) -> Vec<Font> {
     names.sort();
     names
         .iter()
+        .filter(|name| !name.starts_with('.') && !name.ends_with(".partial"))
         .filter_map(|name| read(&root.join(name), name))
         .collect()
 }

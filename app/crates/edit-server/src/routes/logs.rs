@@ -158,29 +158,7 @@ fn since(query: &HashMap<String, String>, fallback: Option<u64>) -> ApiResult<u6
 const MAC_BACK_MS: u64 = 7 * 86_400_000;
 
 fn named_mac(name: &str, macs: &[String]) -> ApiResult<String> {
-    let wanted = crate::problem_reports::slug(name);
-    if macs.contains(&wanted) {
-        return Ok(wanted);
-    }
-    let found: Vec<_> = macs
-        .iter()
-        .filter(|mac| mac.contains(&wanted))
-        .map(String::as_str)
-        .collect();
-    match found.as_slice() {
-        [one] => Ok((*one).to_owned()),
-        [] => {
-            let names = if macs.is_empty() {
-                "none have".to_owned()
-            } else {
-                macs.join(", ")
-            };
-            Err(bad(format!(
-                "no Mac called {name} has sent a report: {names}"
-            )))
-        }
-        _ => Err(bad(format!("{name} could be {}", found.join(" or ")))),
-    }
+    log_read::named_mac(name, macs).map_err(bad)
 }
 
 async fn mac_of(app: &App, query: &HashMap<String, String>) -> ApiResult<Option<String>> {
@@ -208,15 +186,7 @@ async fn mac_of(app: &App, query: &HashMap<String, String>) -> ApiResult<Option<
         .map_err(|error| bad(error.message().to_owned()))?;
     let macs: Vec<_> = objects
         .iter()
-        .filter_map(|object| {
-            let mac = object.key.strip_prefix(prefix)?.strip_suffix(".txt")?;
-            // The cloud key becomes a directory name. Accept only machine slugs.
-            (!mac.is_empty()
-                && mac
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
-            .then(|| mac.to_owned())
-        })
+        .filter_map(|object| log_read::report_machine(&object.key))
         .collect();
     named_mac(name, &macs).map(Some)
 }
@@ -262,12 +232,7 @@ async fn remote_logs(app: &App, mac: &str, asked: LogQuery) -> ApiResult<log_rea
     };
     let from = job.as_ref().map_or(asked.from, |job| job.1.from);
     let paths = shipped(app, mac, from, ".log.gz").await?;
-    if paths.is_empty() {
-        return Err(bad(format!(
-            "{mac} sent no log since {}: Edit wasn't open there",
-            crate::jobs::iso(from)
-        )));
-    }
+    log_read::require_logs(&paths, mac, from).map_err(bad)?;
     blocking(move || log_read::sent_logs(&paths, &asked, job))
         .await?
         .map_err(bad)

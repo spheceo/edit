@@ -22,7 +22,7 @@
 //!   the card takes (`edit_engine::gpu::cap`: 3 when its PCI BAR1, read from
 //!   sysfs, is 256 MiB or less) is said once at the start.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -437,8 +437,60 @@ fn read_power() -> Power {
     linux_power(&supplies)
 }
 
-/// One `nvidia-smi` at a time in this server.
-static ASKING_SMI: AtomicBool = AtomicBool::new(false);
+/// A single driver probe across all running copies of Edit. The child
+/// inherits the advisory lock, so a process stuck in the driver still owns
+/// it after a server restart. A separate reaper handles a late exit.
+fn driver_load(
+    program: &std::path::Path,
+    folder: &std::path::Path,
+    limit: Duration,
+) -> Option<Result<String, &'static str>> {
+    use std::io::{Read, Seek};
+    use std::process::{Command, Stdio};
+    std::fs::create_dir_all(folder).ok()?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join("driver.lock"))
+        .ok()?;
+    lock.try_lock().ok()?;
+    let mut output = tempfile::tempfile().ok()?;
+    let mut child = Command::new(program)
+        .args([
+            "--query-gpu=utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdin(lock.try_clone().ok()?)
+        .stdout(output.try_clone().ok()?)
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let mut text = String::new();
+                output.rewind().ok()?;
+                output.take(4096).read_to_string(&mut text).ok()?;
+                return Some(Ok(text));
+            }
+            Ok(Some(_)) => return Some(Err("nvidia-smi failed")),
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = std::thread::Builder::new()
+                    .name("GPU probe reaper".to_owned())
+                    .spawn(move || {
+                        let _ = child.wait();
+                        drop(lock);
+                    });
+                return Some(Err("nvidia-smi did not answer in time"));
+            }
+        }
+    }
+}
 
 fn read_gpu() -> Option<f64> {
     if cfg!(target_os = "macos") {
@@ -447,20 +499,23 @@ fn read_gpu() -> Option<f64> {
     if !cfg!(target_os = "linux") {
         return None;
     }
-    let nvidia = std::path::Path::new("/dev/nvidiactl").exists();
-    if nvidia
-        && edit_engine::gpu::down().is_none()
-        && crate::process::which("nvidia-smi").is_some()
-        && !ASKING_SMI.swap(true, Ordering::AcqRel)
-    {
-        let said = output(&[
-            "nvidia-smi",
-            "--query-gpu=utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ]);
-        ASKING_SMI.store(false, Ordering::Release);
-        if let Some(busy) = percent_gpu(&said) {
-            return Some(busy);
+    if edit_engine::gpu::may_probe() {
+        if let Some(program) = crate::process::which("nvidia-smi") {
+            let since = now_ms();
+            if let Some(reply) =
+                driver_load(&program, &edit_engine::gpu::dir(), Duration::from_secs(10))
+            {
+                edit_engine::gpu::driver_answer(
+                    since,
+                    match &reply {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(*error),
+                    },
+                );
+                if let Some(busy) = reply.ok().and_then(|text| percent_gpu(&text)) {
+                    return Some(busy);
+                }
+            }
         }
     }
     let cards = std::fs::read_dir("/sys/class/drm").ok()?;
@@ -695,6 +750,33 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn driver_reads_are_exclusive_and_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("gpu");
+        let install = |source: &str| {
+            std::fs::write(&program, source).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        install("#!/bin/sh\necho 75\n");
+        let lock = std::fs::File::create(dir.path().join("driver.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let limit = Duration::from_secs(2);
+        assert!(driver_load(&program, dir.path(), limit).is_none());
+        drop(lock);
+        assert_eq!(
+            driver_load(&program, dir.path(), limit),
+            Some(Ok("75\n".into()))
+        );
+        install("#!/bin/sh\nexec sleep 5\n");
+        assert_eq!(
+            driver_load(&program, dir.path(), Duration::from_millis(75)),
+            Some(Err("nvidia-smi did not answer in time"))
+        );
+    }
 
     fn room() -> Headroom {
         Headroom {

@@ -1,7 +1,7 @@
 //! A thumbnail drawn on this computer for Claude to look at (and for the list), by the same drawing the editor runs
 //! (thumbnail_render.ts, as renderer.js), in a headless Chrome kept open a few minutes between looks: what Claude
 //! sees is what the person sees, fonts and all (thumbnails/render.ts). The page is this server's
-//! (`/api/thumbnails/renderer`); its pictures and fonts come from here too, each read carrying the API token.
+//! (`/api/thumbnails/renderer`); its pictures and fonts come from here too, authenticated with a path-scoped HttpOnly cookie.
 //!
 //! renderer.js is the drawing's TypeScript with its types taken off, made again whenever thumbnail_render.ts changes
 //! (a test holds them together) by, from `app/`:
@@ -244,14 +244,21 @@ fn launch(app: &App, origin: &str) -> Result<Page, String> {
         other => other.to_string(),
     })?;
     let wait = Duration::from_secs(15);
-    // Every read the page makes carries the token: the page, its fonts and pictures are this server's API.
+    // Graphics run in a sandboxed frame. A page-wide token header
+    // would also accompany a graphic's requests to unrelated sites.
     if let Some(token) = app.api_token.as_deref() {
         page.call("Network.enable", json!({}), wait)?;
-        page.call(
-            "Network.setExtraHTTPHeaders",
-            json!({ "headers": { crate::http::host::API_TOKEN_HEADER: token } }),
+        let answer = page.call(
+            "Network.setCookie",
+            json!({
+                "name":crate::http::host::SESSION_COOKIE,"value":token,"url":origin,
+                "path":"/api/thumbnails/","httpOnly":true,"sameSite":"Strict"
+            }),
             wait,
         )?;
+        if answer.get("success") == Some(&Value::Bool(false)) {
+            return Err("Chrome couldn't set the thumbnail session.".to_owned());
+        }
     }
     page.navigate(&format!("{origin}/api/thumbnails/renderer"), wait)?;
     let until = Instant::now() + wait;
@@ -279,6 +286,9 @@ async fn on_page<T: Send + 'static>(
             return Err("Edit is stopping.".to_owned());
         };
         let mut open = held.lock();
+        // Cancel any outstanding idle close before using this page again.
+        // Check and clear under the same lock as the actual close.
+        *app.thumbnails.renderer.used.lock() = None;
         let origin = origin(&app);
         for attempt in 0..2 {
             let warm = open
@@ -313,13 +323,15 @@ async fn on_page<T: Send + 'static>(
                     return Ok(answer);
                 }
                 // A drawing's own error (a graphic's code) is its caller's; Chrome gone is tried again once.
-                Err(error) if !page.closed() || attempt >= 1 => {
-                    if page.closed() {
-                        *open = None;
+                Err(error) => {
+                    if !lost_page(page.closed(), &error) {
+                        return Err(error);
                     }
-                    return Err(error);
+                    *open = None;
+                    if attempt >= 1 {
+                        return Err(error);
+                    }
                 }
-                Err(_) => *open = None,
             }
         }
         Err("Chrome drew nothing".to_owned())
@@ -342,15 +354,24 @@ async fn on_page<T: Send + 'static>(
             .is_some_and(|at| at.elapsed() >= IDLE);
         if idle {
             let held = Arc::clone(&app.thumbnails.renderer.page);
+            let used = Arc::clone(&app.thumbnails.renderer.used);
             let _ = tokio::task::spawn_blocking(move || {
                 if let Some(mut open) = held.try_lock() {
-                    open.take();
+                    if used.lock().is_some_and(|at| at.elapsed() >= IDLE) {
+                        open.take();
+                    }
                 }
             })
             .await;
         }
     });
     answer
+}
+
+fn lost_page(closed: bool, error: &str) -> bool {
+    closed
+        || error == "Chrome closed"
+        || (error.starts_with("Chrome ") && error.ends_with(" timed out"))
 }
 
 fn decoded(value: &Value) -> Result<Drawn, String> {
@@ -363,6 +384,9 @@ fn decoded(value: &Value) -> Result<Drawn, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data.get(comma..).unwrap_or(""))
         .map_err(|error| format!("Chrome's picture: {error}"))?;
+    if bytes.is_empty() {
+        return Err("Chrome drew nothing".into());
+    }
     let missing = value
         .get("missing")
         .and_then(Value::as_array)
@@ -507,6 +531,18 @@ pub type GraphicHook =
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn a_stalled_browser_is_reopened_but_a_broken_design_is_not_retried() {
+        assert!(lost_page(true, "pipe disconnected"));
+        assert!(lost_page(false, "Chrome Runtime.evaluate timed out"));
+        assert!(!lost_page(false, "Uncaught Error: bad layer"));
+        assert!(decoded(&json!({"data":"data:image/png;base64,"})).is_err());
+        let (bytes, missing) =
+            decoded(&json!({"data":"data:image/png;base64,QQ==","missing":["im2"]})).unwrap();
+        assert_eq!(bytes, b"A");
+        assert_eq!(missing, vec!["im2"]);
+    }
 
     #[test]
     fn the_drawing_is_the_editors() {

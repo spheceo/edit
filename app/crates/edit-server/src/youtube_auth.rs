@@ -284,6 +284,110 @@ pub fn ytdlp(home: &Path) -> Option<PathBuf> {
     which("yt-dlp")
 }
 
+/// An operator may independently pin a release digest to bootstrap or
+/// refresh Edit's own copy. Neither a PATH installation nor an explicit
+/// EDIT_YTDLP is overwritten. A checksum from the download server itself
+/// cannot establish trust in a replacement program.
+pub(crate) async fn download_binary(home: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let fallback = ytdlp(home);
+    let Ok(pin) = std::env::var("EDIT_YTDLP_SHA256") else {
+        return fallback;
+    };
+    if std::env::var_os("EDIT_YTDLP").is_some_and(|s| !s.is_empty()) {
+        return fallback;
+    }
+    if pin.len() != 64 || !pin.bytes().all(|c| c.is_ascii_hexdigit()) {
+        crate::diag::warn("youtube", "EDIT_YTDLP_SHA256 is not a SHA256 digest");
+        return None;
+    }
+    let pin = pin.to_ascii_lowercase();
+    let own = home.join("bin/yt-dlp");
+    static CHECKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = CHECKING.lock().await;
+    if let Ok(bytes) = tokio::fs::read(&own).await {
+        if format!("{:x}", Sha256::digest(&bytes)) == pin {
+            return Some(own);
+        }
+    }
+    let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", _) => "yt-dlp_macos",
+        ("linux", "aarch64") => "yt-dlp_linux_aarch64",
+        ("linux", "x86_64") => "yt-dlp_linux",
+        _ => return None,
+    };
+    let result = async {
+        let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .https_only(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut response = client
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            if bytes.len().saturating_add(chunk.len()) > 128 << 20 {
+                return Err("oversized yt-dlp release".to_owned());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let target = own.clone();
+        tokio::task::spawn_blocking(move || install_pinned(&target, &bytes, &pin))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    if let Err(error) = result {
+        crate::diag::warn(
+            "youtube",
+            &format!(
+                "could not install the pinned yt-dlp: {}",
+                crate::diag::scrub(&error)
+            ),
+        );
+        return None;
+    }
+    Some(own)
+}
+
+fn install_pinned(target: &Path, bytes: &[u8], pin: &str) -> std::io::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    if bytes.is_empty() || format!("{:x}", Sha256::digest(bytes)) != pin {
+        return Err(std::io::Error::other(
+            "the release does not match EDIT_YTDLP_SHA256",
+        ));
+    }
+    let folder = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing binary folder"))?;
+    std::fs::create_dir_all(folder)?;
+    let mut part = tempfile::NamedTempFile::new_in(folder)?;
+    part.write_all(bytes)?;
+    part.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    part.as_file().sync_all()?;
+    part.persist(target)?;
+    Ok(())
+}
+
+#[test]
+fn a_mismatched_binary_cannot_replace_the_managed_copy() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("bin/yt-dlp");
+    let pin = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    install_pinned(&target, b"abc", pin).unwrap();
+    assert!(install_pinned(&target, b"changed", pin).is_err());
+    assert_eq!(std::fs::read(target).unwrap(), b"abc");
+}
+
 /// yt-dlp's JavaScript runtime, for YouTube's player challenges.
 pub(crate) fn runtime_args() -> Vec<String> {
     [

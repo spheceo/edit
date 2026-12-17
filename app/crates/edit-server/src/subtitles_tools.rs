@@ -398,3 +398,33 @@ async fn words_route(
     });
     Ok(raw_json(StatusCode::OK, stable_stringify(&answer)))
 }
+
+#[test]
+fn position_lock_leaves_captions_and_drops_only_subtitle_position_keys() {
+    let mut p = Project::new("subtitle-lock".into(), "bodycam".into(), Default::default());
+    for (id, name, x, y) in [
+        ("kept", "Subtitle · Officer", 0, 432),
+        ("top", "Subtitle · Officer", 0, -331),
+        ("side", "Subtitle · Kenya", 390, 432),
+        ("cap", "Caption · Officer", 300, 200),
+    ] {
+        let mut text = json!({"id":id,"name":name,"track":"v1","type":"text","text":"Nader? Yeah,","start":0,"duration":30,
+        "style":{"font":"Geist","weight":600,"size":40,"color":[1,1,1,1]},"transform":{"x":x,"y":y,"scale":1,"rotation":0},"opacity":1});
+        if id == "side" {
+            text["keyframes"] =
+                json!({"x":[{"frame":0,"value":x}],"opacity":[{"frame":0,"value":1}]});
+        }
+        p.clips.push(serde_json::from_value(text).unwrap());
+    }
+    let run = subtitles::begin_run(&p.id);
+    let before = p.clone();
+    assert_eq!(lock_subtitles(&mut p, 0, 30), 2);
+    assert_eq!(lock_subtitles(&mut p, 0, 30), 0);
+    assert!(subtitles::check_inputs(&p.id, run, &before, &p).is_ok());
+    let side = p.clips.iter().find(|clip| clip.id == "side").unwrap();
+    assert!(!side.keyframes.contains_key("x"));
+    assert!(side.keyframes.contains_key("opacity"));
+    assert_eq!(p.clips.last(), before.clips.last());
+    p.settings.fps = 60;
+    assert!(subtitles::check_inputs(&p.id, run, &before, &p).is_err());
+}

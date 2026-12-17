@@ -8,6 +8,7 @@
 //! when none runs and stopped again when the window closes; the window's Chrome profile lets Edit's page show
 //! notifications without asking (linux_desktop.ts `allowNotifications`).
 
+mod desktop;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -130,10 +131,8 @@ pub async fn app(client: &Client, args: &[String]) -> Res<()> {
         .split_first()
         .ok_or_else(|| Fail::new("no window to open"))?;
     let opened = Instant::now();
-    let status = std::process::Command::new(program)
-        .args(rest)
-        .stdin(std::process::Stdio::null())
-        .status()
+    let status = desktop::run(program, rest, &client.home, client.port)
+        .await
         .map_err(|error| Fail::new(format!("couldn't open Edit's window: {error}")))?;
     // A window that stayed open, closed: the server this started goes with it. One handed to a Chrome already open
     // on Edit's profile returns at once and leaves the server to that window.
@@ -175,16 +174,23 @@ fn open_window(client: &Client) -> Res<()> {
 /// them for its origin, written before Chrome starts (it reads its profile only then). A block set in the window
 /// stays.
 pub fn allow_notifications(home: &str, port: u16) {
+    set_notifications(home, port, false);
+}
+
+fn set_notifications(home: &str, port: u16, again: bool) {
     let profile = Path::new(home).join("window");
     if chrome_on(&profile) {
         return;
     }
     let path = profile.join("Default").join("Preferences");
-    let mut prefs = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
+    let mut prefs = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) if value.is_object() => value,
+            _ => return, // Never replace an unreadable profile with an empty one.
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return,
+    };
     let origin = format!("http://edit.localhost:{port},*");
     let mut at = &mut prefs;
     for key in ["profile", "content_settings", "exceptions", "notifications"] {
@@ -196,16 +202,36 @@ pub fn allow_notifications(home: &str, port: u16) {
         let Some(next) = at.get_mut(key) else { return };
         at = next;
     }
-    if at.get(&origin).is_some() {
+    if at
+        .get(&origin)
+        .and_then(|setting| setting.get("setting"))
+        .is_some_and(|value| !again || value.as_u64() == Some(1))
+    {
         return;
     }
     if let Some(map) = at.as_object_mut() {
         map.insert(origin, serde_json::json!({ "setting": 1 }));
     }
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&path, prefs.to_string()));
+    let written = (|| -> std::io::Result<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        std::fs::create_dir_all(profile.join("Default"))?;
+        let stage = path.with_extension(format!("edit-{}", std::process::id()));
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&stage)?;
+        let written = out.write_all(prefs.to_string().as_bytes()).and_then(|()| {
+            if chrome_on(&profile) {
+                return Err(std::io::Error::other("Chrome has opened this profile"));
+            }
+            std::fs::rename(&stage, &path)
+        });
+        if written.is_err() {
+            let _ = std::fs::remove_file(stage);
+        }
+        written
+    })();
     if let Err(error) = written {
         err_raw(&format!(
             "edit: letting Edit's window show notifications: {error}\n"
@@ -355,7 +381,8 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
         );
         return Ok(());
     }
-    if let Some(says) = answer.get("says").str() {
+    let source = answer.get("says").str();
+    if let Some(says) = source.filter(|_| !restart) {
         say(given.json, &answer, says);
         return Ok(());
     }
@@ -377,6 +404,8 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
                 )
             }
         });
+    } else if let Some(source) = source {
+        words.push(source.to_owned());
     } else {
         words.push(format!("Edit is up to date ({current}, {channel} channel)"));
     }
@@ -401,7 +430,7 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
                 "Edit on :{port} is already running {current}{pid_words}"
             ));
         } else {
-            let (pid, build) = restart_running(client).await?;
+            let (pid, build) = restart_running(client, pid, &current).await?;
             value.set(
                 "restarted",
                 obj! { "pid" => pid, "build" => build.as_str() },
@@ -442,14 +471,44 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
 
 /// The running Edit stopped and started again on the build installed now (its login service's way in host mode):
 /// its pid and build once it answers.
-async fn restart_running(client: &Client) -> Res<(f64, String)> {
-    client.stop_server(Duration::from_secs(20)).await?;
-    client.server(true, true).await?;
-    let now = client
-        .api_wait("GET", "/api/host/status", None, Duration::from_secs(120))
-        .await?;
-    Ok((
-        now.get("pid").num().unwrap_or(0.0),
-        now.get("build").text().to_owned(),
-    ))
+async fn restart_running(client: &Client, old: Option<i32>, expected: &str) -> Res<(f64, String)> {
+    if !host::restart_service(&client.home, old) {
+        client.stop_server(Duration::from_secs(20)).await?;
+        client.server(true, true).await?;
+    }
+    let until = Instant::now() + Duration::from_secs(120);
+    let mut last = None;
+    while Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if !client.listening(Duration::from_secs(1)).await {
+            continue;
+        }
+        let Ok(now) = client
+            .api_wait("GET", "/api/host/status", None, Duration::from_secs(5))
+            .await
+        else {
+            continue;
+        };
+        let Some(pid) = now
+            .get("pid")
+            .num()
+            .filter(|n| *n > 1. && Some(*n as i32) != old)
+        else {
+            continue;
+        };
+        let Some(build) = now.get("build").str() else {
+            continue;
+        };
+        if build == expected {
+            return Ok((pid, build.to_owned()));
+        }
+        last = Some(build.to_owned());
+    }
+    Err(Fail::new(match last {
+        Some(build) => format!("Edit started on {build}, but the installed build is {expected}"),
+        None => format!(
+            "Edit on :{} did not answer on {expected} after restarting",
+            client.port
+        ),
+    }))
 }

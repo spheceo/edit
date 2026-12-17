@@ -2837,6 +2837,26 @@ pub fn export_file_of(
     cancel: &AtomicBool,
     progress: impl FnMut(f32),
 ) -> Result<(), String> {
+    export_with_archive(
+        project, options, plan, output, cache, sounds, contents, None, cancel, progress,
+    )
+}
+
+/// Like export_file_of, with a private copy of the preceding archived
+/// export. Recheck the manifest under the chunk lock before using it.
+#[allow(clippy::too_many_arguments)]
+pub fn export_with_archive(
+    project: &Project,
+    options: &ExportOptions,
+    plan: &Plan,
+    output: &Path,
+    cache: &Path,
+    sounds: &HashMap<String, PathBuf>,
+    contents: &HashMap<String, String>,
+    archive: Option<(&crate::chunks::Manifest, &Path)>,
+    cancel: &AtomicBool,
+    progress: impl FnMut(f32),
+) -> Result<(), String> {
     remove_stale_partials(output, &project.id, options.format);
     let path = partial_path(output, &project.id, options.format);
     std::fs::OpenOptions::new()
@@ -2878,6 +2898,7 @@ pub fn export_file_of(
                 held.dir(),
                 sounds,
                 contents,
+                archive,
                 reuse,
                 cancel,
                 &mut progress,
@@ -3010,6 +3031,7 @@ fn export_chunked(
     dir: &Path,
     sounds: &HashMap<String, PathBuf>,
     contents: &HashMap<String, String>,
+    archive: Option<(&crate::chunks::Manifest, &Path)>,
     reuse_last: bool,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
@@ -3025,7 +3047,7 @@ fn export_chunked(
     let list = crate::log::time_on("export", "export: chunks", &project.id, || {
         Ok::<_, String>(chunks::split(project, plan, &key, contents))
     })?;
-    let last = chunks::Manifest::load(dir, fps).filter(|_| reuse_last);
+    let last = chunks::Manifest::load_with_archive(dir, fps, archive).filter(|_| reuse_last);
     // A chunk kept from a run that stopped is reused only when it's whole: it
     // opens and has the frames its place in the plan says. A short or long one
     // went into every export of its stretch, failing each join ("joined 33826

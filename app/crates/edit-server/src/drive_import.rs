@@ -9,7 +9,7 @@
 //! Each file's media keeps where it came from (`origin`: `drive:<file id>`), so footage the cloud has cleared can be
 //! fetched again.
 //!
-//! Every request goes through the relay's Google gateway with the person's Edit sign-in. A public link's
+//! By default requests go through the relay's Google gateway with the person's Edit sign-in. A public link's
 //! virus-scan page (a file too big for Drive to scan, reached without a sign-in) is S7's (script.ts `download`).
 
 use std::collections::HashMap;
@@ -17,11 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+pub(crate) mod ranged;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 
 use crate::import::Imported;
 use crate::jobs::{self, Job, Resume, Resumers};
@@ -78,18 +77,7 @@ pub fn import_key(id: &str, url: &str) -> String {
     jobs::key_of("footage", id, &part(url))
 }
 
-fn through(app: &App, url: &str) -> String {
-    let rest = url.strip_prefix("https://").unwrap_or(url);
-    format!("{}/v1/google/{rest}", app.relay.url())
-}
-
-async fn signed(app: &App) -> Result<reqwest::header::HeaderMap, String> {
-    let headers = app.relay.signed_headers().await?;
-    if headers.is_empty() {
-        return Err("Google Drive needs you signed in to Edit.".to_owned());
-    }
-    Ok(headers)
-}
+use crate::google::{signed, through};
 
 fn drive_error(code: u16, body: &str) -> String {
     let message = serde_json::from_str::<Value>(body)
@@ -143,7 +131,7 @@ async fn listed_in(app: &App, folder: &str, mime: &str) -> Result<Vec<Listed>, S
             url.push_str(&format!("&pageToken={}", crate::library::encode(&page)));
         }
         let answer = app
-            .relay
+            .google
             .http()
             .get(through(app, &url))
             .headers(signed(app).await?)
@@ -207,7 +195,7 @@ pub(crate) async fn name_of(app: &App, id: &str) -> Result<String, String> {
         crate::library::encode(id)
     );
     let answer = app
-        .relay
+        .google
         .http()
         .get(through(app, &url))
         .headers(signed(app).await?)
@@ -251,6 +239,28 @@ fn safe(name: &str) -> String {
     }
 }
 
+/// Count bytes already present, not a sparse range download's announced length.
+pub(crate) fn missing(path: &Path, size: u64) -> u64 {
+    let held = |path: &Path| -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return 0;
+        };
+        if !meta.is_file() {
+            return 0;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.len().min(meta.blocks().saturating_mul(512))
+        }
+        #[cfg(not(unix))]
+        {
+            meta.len()
+        }
+    };
+    size.saturating_sub(held(path).max(held(&crate::cloud::partial_path(path))))
+}
+
 /// Downloads Drive file `id` into `dir` as `name`, carrying on from a `.partial` it kept; its path.
 pub(crate) async fn download(
     app: &App,
@@ -261,71 +271,56 @@ pub(crate) async fn download(
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<PathBuf, String> {
     let dest = dir.join(safe(name));
-    if dest.is_file() {
-        return Ok(dest);
+    // A script and a cloud refetch can need the very same recording. Don't
+    // open competing writers, including when the first caller is cancelled.
+    static WRITERS: std::sync::LazyLock<
+        Mutex<HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Mutex::default);
+    let lock = {
+        let mut writers = WRITERS.lock();
+        writers.retain(|_, w| w.strong_count() != 0);
+        let lock = writers
+            .get(&dest)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_default();
+        writers.insert(dest.clone(), Arc::downgrade(&lock));
+        lock
+    };
+    let _writer = lock.lock().await;
+    if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err("stopped".into());
+    }
+    let partial = crate::cloud::partial_path(&dest);
+    let _pins = crate::file_pins::pin([dir]);
+    if let Ok(meta) = tokio::fs::symlink_metadata(&dest).await {
+        if !meta.is_file() {
+            return Err("Drive destination is not a regular file".into());
+        }
+        if meta.len() > 0 && !ranged::unfinished(&dest).await {
+            return Ok(dest);
+        }
     }
     tokio::fs::create_dir_all(dir)
         .await
-        .map_err(|error| error.to_string())?;
-    let partial = dir.join(format!("{}.partial", safe(name)));
-    let from = tokio::fs::metadata(&partial)
-        .await
-        .map_or(0, |meta| meta.len());
-    let url = format!(
-        "{API}/files/{}?alt=media&supportsAllDrives=true",
-        crate::library::encode(id)
-    );
-    let mut request = app
-        .relay
-        .http()
-        .get(through(app, &url))
-        .headers(signed(app).await?)
-        .timeout(DOWNLOAD_MOST);
-    if from > 0 {
-        request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
-    }
-    let answer = request.send().await.map_err(|error| {
-        format!(
-            "Google Drive didn't answer: {}",
-            crate::service::words(&error)
-        )
-    })?;
-    let code = answer.status().as_u16();
-    if code != 200 && code != 206 {
-        return Err(drive_error(code, &answer.text().await.unwrap_or_default()));
-    }
-    // A server that sent it whole (no range taken): from the start.
-    let append = code == 206 && from > 0;
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(append)
-        .truncate(!append)
-        .open(&partial)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut pieces = answer.bytes_stream();
-    let mut last_beat = std::time::Instant::now();
-    while let Some(piece) = pieces.next().await {
-        // Told to stop: what it kept carries on next time.
-        if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire)) {
-            return Err("stopped".to_owned());
+        .map_err(|e| e.to_string())?;
+    if let Ok(meta) = tokio::fs::symlink_metadata(&partial).await {
+        if !meta.is_file() {
+            return Err("Drive partial is not a regular file".into());
         }
-        let piece = piece
-            .map_err(|error| format!("Download stopped: {}", crate::service::words(&error)))?;
-        file.write_all(&piece)
-            .await
-            .map_err(|error| error.to_string())?;
-        if last_beat.elapsed() > Duration::from_secs(30) {
-            app.jobs.beat(key);
-            last_beat = std::time::Instant::now();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err("Drive partial is shared with another file".into());
+            }
         }
     }
-    file.flush().await.map_err(|error| error.to_string())?;
-    drop(file);
+    ranged::read(app, &partial, id, key, stop).await?;
     tokio::fs::rename(&partial, &dest)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
+    ranged::complete(&partial).await;
+    ranged::complete(&dest).await;
     Ok(dest)
 }
 
@@ -399,6 +394,24 @@ async fn import_now(
         return Err("there's no video in that Drive folder".to_owned());
     }
     let root = app.store.uploads_dir(id).join("drive");
+    // The size scan and a possible foreground cleanup both do blocking disk I/O.
+    let owner = Arc::clone(app);
+    let (root, files) = tokio::task::spawn_blocking(move || {
+        let coming = files
+            .iter()
+            .map(|one| {
+                missing(
+                    &root.join(&one.id).join(safe(&one.name)),
+                    one.size.unwrap_or_default(),
+                )
+            })
+            .fold(0u64, u64::saturating_add);
+        let needed = coming.saturating_add(coming.div_ceil(4));
+        crate::cache_cleanup::admit(&owner, &root, needed, "This import", "import it again")?;
+        Ok::<_, String>((root, files))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let mut paths = Vec::new();
     let mut fetched = Vec::new();
     for one in &files {
@@ -445,9 +458,7 @@ async fn import_now(
             }
             Ok(())
         });
-        if let Ok((live, ())) = placed {
-            imported.rev = live.rev;
-        }
+        imported.rev = placed?.0.rev;
     }
     crate::import::remember_added(app, id, &imported.added);
     app.jobs.end(key);
@@ -490,6 +501,17 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_download_only_needs_its_unwritten_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("test.mp4");
+        assert_eq!(missing(&path, 100), 100);
+        std::fs::write(crate::cloud::partial_path(&path), [1u8; 60]).unwrap();
+        assert_eq!(missing(&path, 100), 40);
+        std::fs::write(&path, [1u8; 100]).unwrap();
+        assert_eq!(missing(&path, 100), 0);
+    }
 
     #[test]
     fn links_name_their_folder_or_file() {

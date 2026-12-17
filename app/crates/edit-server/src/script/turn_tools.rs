@@ -42,6 +42,7 @@ pub struct Session {
     app: Weak<App>,
     data: PathBuf,
     id: String,
+    title: String,
     /// A channel's script: its Script lane, which the lane's tools keep and read.
     place: Option<Place>,
     pulled: Mutex<Vec<Value>>,
@@ -58,6 +59,7 @@ impl Session {
             app: Arc::downgrade(app),
             data: data.to_path_buf(),
             id: store::text(script, "id").to_owned(),
+            title: store::text(script, "title").to_owned(),
             place: Place::of(
                 Some(store::text(script, "channel")),
                 "script",
@@ -279,7 +281,10 @@ async fn call(
                 .place
                 .as_ref()
                 .ok_or("This script isn't a channel's, so it has no lessons to keep or read.")?;
-            let said = lanes::call(app, place, name, args).await?;
+            let project = crate::agent_library::KeptFrom::new(&session.id, &session.title);
+            let said = crate::agent_library::KEPT_FROM
+                .scope(Some(project), lanes::call(app, place, name, args))
+                .await?;
             if name != "read_skill" {
                 session.touched.store(true, Ordering::Relaxed);
             }

@@ -144,8 +144,26 @@ fn read(dir: &Path) -> Result<Value, String> {
 }
 
 /// Saves the script after Claude's work on it, as a version of Claude's.
-fn save(app: &App, dir: &Path, change: impl FnOnce(&mut Value)) -> Result<(Value, Value), String> {
+fn save(
+    app: &App,
+    job: &Job,
+    dir: &Path,
+    expected: &Value,
+    change: impl FnOnce(&mut Value),
+) -> Result<(Value, Value), String> {
+    let gate = app.script.save_lock(dir);
+    let _held = gate.lock();
+    job.check()?;
     let before = read(dir)?;
+    if before.get("revision") != expected.get("revision")
+        || before.get("channel") != expected.get("channel")
+        || store::clips(&before) != store::clips(expected)
+        || store::words(&before) != store::words(expected)
+        || before.get("corrections") != expected.get("corrections")
+        || store::parts(&before) != store::parts(expected)
+    {
+        return Err(CHANGED.into());
+    }
     let after = app
         .script
         .update(dir, change, false)
@@ -290,20 +308,32 @@ async fn named_voices(app: &App, dir: &Path, script: Value, job: &Job) -> Result
     }
     job.stage("Naming the speakers");
     match or_stopped(job, naming::name_voices(app, &script)).await? {
-        Ok((speakers, suspects)) => app
-            .script
-            .update(
-                dir,
-                |now| {
-                    let fields = store::object(now);
-                    fields.insert("speakers".to_owned(), Value::Object(speakers));
-                    if let Some(suspects) = suspects {
-                        fields.insert("suspects".to_owned(), json!(suspects));
-                    }
-                },
-                true,
-            )
-            .map_err(|error| error.message),
+        Ok((speakers, suspects)) => {
+            let gate = app.script.save_lock(dir);
+            let _held = gate.lock();
+            job.check()?;
+            let current = read(dir)?;
+            if current.get("revision") != script.get("revision")
+                || current.get("channel") != script.get("channel")
+                || store::words(&script) != store::words(&current)
+                || current.get("speakers") != script.get("speakers")
+            {
+                return Err(CHANGED.into());
+            }
+            app.script
+                .update(
+                    dir,
+                    |now| {
+                        let fields = store::object(now);
+                        fields.insert("speakers".into(), Value::Object(speakers));
+                        if let Some(suspects) = suspects {
+                            fields.insert("suspects".into(), json!(suspects));
+                        }
+                    },
+                    true,
+                )
+                .map_err(|error| error.message)
+        }
         Err(error) => {
             diag::warn(
                 "script",
@@ -383,6 +413,7 @@ async fn build_once(
             )
             .map_err(|error| error.message)?;
     }
+    crate::clean::prepare::script(app, dir, &script, job.flag());
     let script = named_voices(app, dir, script, job).await?;
     let found = evidence_of(app, data, dir, &script, note, job).await?;
     let script = reuse::picked(app, job, dir, script).await?;
@@ -412,7 +443,7 @@ async fn build_once(
         .map_err(|error| failed(job, dir, error.message, Some(built.cost)))?;
     job.stage("Saving");
     let mut muted = 0;
-    save(app, dir, |script| {
+    let (_, saved) = save(app, job, dir, &brief.script, |script| {
         let fields = store::object(script);
         fields.insert("clips".to_owned(), json!(clips));
         fields.insert("proposals".to_owned(), json!([]));
@@ -424,11 +455,6 @@ async fn build_once(
     })
     .map_err(|error| failed(job, dir, error, Some(built.cost)))?;
     let mut report = Vec::new();
-    if let Err(error) = or_stopped(job, super::exact::refine(app, dir)).await? {
-        report.push(format!(
-            "The chosen footage still has rough timings: {error}"
-        ));
-    }
     if !brought.report.is_empty() {
         report.push(brought.report);
     }
@@ -441,6 +467,32 @@ async fn build_once(
             "Mute notes for the editor on {muted} footage clip{} (sex and rape-type words).",
             if muted == 1 { "" } else { "s" }
         ));
+    }
+    super::recovery::checkpoint(
+        job,
+        &saved,
+        Some(super::recovery::Task::Finish {
+            report: report.join("\n\n"),
+            cost: built.cost,
+            review: asked.review,
+        }),
+    );
+    // Preserve the accepted plan's positions only for the transcript it named.
+    let recut =
+        (store::words(&brief.script) == store::words(&saved)).then_some(super::exact::Build {
+            plan: built.plan,
+            revision: saved.get("revision").cloned().unwrap_or_default(),
+            peaks: brief.peaks,
+        });
+    match super::exact::refine_with(app, dir, recut, Some(job)).await {
+        Ok(Some(said)) => report.push(said),
+        Ok(None) => {}
+        Err(error) => {
+            job.check()?;
+            report.push(format!(
+                "The chosen footage still has rough timings: {error}"
+            ));
+        }
     }
     let report = report.join("\n\n");
     job.say(dir, &report, Some(built.cost), false);
@@ -479,6 +531,14 @@ pub(crate) async fn build(
     if let Some(said) = said {
         chat::asked(dir, said, false, &[]);
     }
+    super::recovery::checkpoint(
+        job,
+        &read(dir)?,
+        Some(super::recovery::Task::Build {
+            asked: asked.clone(),
+            say: false,
+        }),
+    );
     remember(dir, asked);
     let result = build_once(app, job, &data, dir, asked).await;
     let _ = std::fs::remove_file(dir.join(RESUME));
@@ -486,14 +546,37 @@ pub(crate) async fn build(
     if !asked.review {
         return Ok((report, cost));
     }
+    super::recovery::checkpoint(
+        job,
+        &read(dir)?,
+        Some(super::recovery::Task::Fresh {
+            report: report.clone(),
+            cost,
+        }),
+    );
+    fresh(app, job, id, dir, report, cost, false).await
+}
+
+pub(super) async fn fresh(
+    app: &Arc<App>,
+    job: &Job,
+    id: &str,
+    dir: &Path,
+    report: String,
+    cost: f64,
+    resumed: bool,
+) -> Outcome {
     job.check()?;
     job.stage("Reading it with fresh eyes");
     let built = read(dir)?;
     let taught = !store::text(&built, "channel").is_empty();
+    if resumed && store::written(&built) {
+        chat::asked(dir, chat::FRESH_EYES, true, &[]);
+    }
     let fresh = Revision {
         request: fresh_eyes_request(store::text(&built, "kind") == "courtroom", taught),
         focus: Value::Null,
-        said: Some(chat::FRESH_EYES.to_owned()),
+        said: (!resumed).then(|| chat::FRESH_EYES.to_owned()),
         own: true,
     };
     match revise(app, job, id, dir, &fresh).await {
@@ -606,6 +689,7 @@ async fn turn(
         .map_err(|error| failed(job, dir, error, None))?;
     job.check()?;
     let noted = revise::keep_lesson(app, script, done.lesson.as_ref()).await;
+    job.check()?;
     let cost = done.cost;
     // Starting over waits for the producer to confirm it in the chat.
     if done.start_over {
@@ -627,7 +711,7 @@ async fn turn(
         failed(job, dir, said, Some(cost))
     })?;
     let pending = done.proposals.len();
-    let (before, after) = save(app, dir, |script| {
+    let (before, after) = save(app, job, dir, script, |script| {
         let fields = store::object(script);
         fields.insert("clips".to_owned(), json!(clips));
         fields.insert("corrections".to_owned(), Value::Object(done.corrections));
@@ -699,7 +783,8 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
         return false;
     };
     let at = saved.get("at").and_then(Value::as_u64).unwrap_or_default();
-    if status.get("running") != Some(&Value::Bool(true))
+    if status.get("resume").is_some()
+        || status.get("running") != Some(&Value::Bool(true))
         || status
             .get("startedAt")
             .and_then(Value::as_u64)

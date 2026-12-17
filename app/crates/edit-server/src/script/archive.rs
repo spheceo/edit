@@ -312,19 +312,7 @@ pub fn start_restore(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Str
     if !archived(data, id) {
         return Err("That script isn't archived.".to_owned());
     }
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let title = store::read(&dir)
-        .map(|script| store::text(&script, "title").to_owned())
-        .map_err(|error| error.message)?;
-    let (working, data_owned, id_owned) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
-    // Nothing is written unless it starts: one that loses to a running job leaves the page as that job has it.
-    app.script.jobs.start(
-        data,
-        id,
-        &title,
-        jobs::Work::restore(),
-        move |job| async move { restore(&working, &data_owned, &id_owned, &job).await },
-    )
+    super::recovery::start(app, id, super::recovery::Task::Restore)
 }
 
 /// The footage the cloud names for the script at its own keys (`SCRIPT_KEYS` + `scripts/<id>/`), as this Mac last synced it:
@@ -383,7 +371,12 @@ fn preview_back(app: &App, data: &Path, id: &str) -> bool {
 
 /// Brings an archived script's footage back, as a job. One that can't come back is said on the page (`failure`), and
 /// the archive stays.
-async fn restore(app: &Arc<App>, data: &Path, id: &str, job: &jobs::Job) -> jobs::Outcome {
+pub(super) async fn restore(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    job: &jobs::Job,
+) -> jobs::Outcome {
     {
         let (data, id) = (data.to_path_buf(), id.to_owned());
         let _ = tokio::task::spawn_blocking(move || {

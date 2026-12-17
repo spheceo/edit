@@ -22,6 +22,7 @@ pub mod can;
 mod casefiles;
 pub mod chat;
 pub mod cloud;
+pub(crate) mod comments;
 pub mod docs;
 pub mod edits;
 pub mod exact;
@@ -37,8 +38,10 @@ pub mod missing;
 pub mod names;
 pub mod naming;
 pub mod plan;
+pub mod posts;
 pub mod preview;
 pub mod reading;
+pub(crate) mod recovery;
 pub mod research;
 pub mod reuse;
 pub mod reviews;
@@ -53,6 +56,7 @@ pub mod store;
 pub mod streamed;
 pub mod style_learn;
 pub mod styles;
+pub(crate) mod sync;
 pub mod tidy;
 pub mod trello;
 pub mod turn_tools;
@@ -79,6 +83,8 @@ type ShareState = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 type SharedKeys = Arc<dyn Fn(&Path, Value) -> Value + Send + Sync>;
 type EditProject = Arc<dyn Fn(&App, &str) -> Value + Send + Sync>;
 
+pub(crate) type SaveLock = parking_lot::ReentrantMutex<()>;
+
 /// Script mode's state on this server.
 pub struct ScriptMode {
     projects: Arc<CloudProjects>,
@@ -86,6 +92,7 @@ pub struct ScriptMode {
     pub locks: locks::Locks,
     pub sync: cloud::Sync,
     pub jobs: jobs::Jobs,
+    saves: Mutex<HashMap<PathBuf, std::sync::Weak<SaveLock>>>,
     exact: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub imports: imports::Imports,
     pub reviews: reviews::Reviews,
@@ -107,6 +114,7 @@ impl ScriptMode {
             locks: locks::Locks::default(),
             sync: cloud::Sync::default(),
             jobs: jobs::Jobs::default(),
+            saves: Mutex::default(),
             exact: Mutex::default(),
             imports: imports::Imports::default(),
             reviews: reviews::Reviews::default(),
@@ -134,8 +142,23 @@ impl ScriptMode {
         self.imports.importing(id)
     }
 
+    // Serialize the revision check, read and write on this machine. The cloud
+    // lock protects against other computers. An update calls write on this thread.
+    pub(crate) fn save_lock(&self, dir: &Path) -> Arc<SaveLock> {
+        let mut locks = self.saves.lock();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let gate = locks
+            .get(dir)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_default();
+        locks.insert(dir.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
     /// Saves a script's body: refused while another computer holds its lock; every listener told.
     pub fn write(&self, dir: &Path, script: &Value) -> ApiResult<()> {
+        let gate = self.save_lock(dir);
+        let _save = gate.lock();
         let id = store::text(script, "id").to_owned();
         self.locks.may_write(&id, &self.timing())?;
         std::fs::create_dir_all(dir).map_err(|error| failed(error.to_string()))?;
@@ -162,6 +185,8 @@ impl ScriptMode {
         change: impl FnOnce(&mut Value),
         keep_revision: bool,
     ) -> ApiResult<Value> {
+        let gate = self.save_lock(dir);
+        let _save = gate.lock();
         let mut script = store::read(dir)?;
         change(&mut script);
         let fields = store::object(&mut script);
@@ -179,6 +204,8 @@ impl ScriptMode {
 
     /// Relabels the saved body's channel without normalizing it.
     pub fn assign_channel(&self, dir: &Path, channel: &str) -> ApiResult<()> {
+        let gate = self.save_lock(dir);
+        let _save = gate.lock();
         let text = std::fs::read_to_string(dir.join("script.json"))
             .map_err(|_| not_found("That script is missing."))?;
         let mut script: Value =
@@ -324,6 +351,9 @@ impl ScriptMode {
                 Value::Null
             },
         );
+        if let Some(check) = work::speaker_check(&dir) {
+            fields.insert("speakerCheck".to_owned(), check);
+        }
         if let Some(archived) = archived {
             fields.insert("archive".to_owned(), archived);
         }
@@ -442,18 +472,24 @@ pub fn data_of(app: &App) -> PathBuf {
 /// Starts Script mode: the locks taken back, jobs a restart cut off said so, the sync, the storage rounds and the
 /// archive's reactions.
 pub fn start(app: &Arc<App>) {
+    let _ = app.script.jobs.owner.set(Arc::downgrade(app));
     let data = data_of(app);
     let _ = std::fs::create_dir_all(store::scripts_root(&data));
     app.script.locks.start(&data);
     for id in store::ids(&data) {
-        if !scripting::resume(app, &data, &id) {
+        if !recovery::resume(app, &data, &id)
+            && !crate::script_agent::resume_revision(app, &data, &id)
+            && !scripting::resume(app, &data, &id)
+        {
             app.script.jobs.mark_interrupted(&data, &id);
         }
     }
     // Imports a restart cut off before they had a row of their own carry on (a stopped one never does).
     imports::adopt_cut(app, &data);
     cloud::start(app);
+    sync::start(app);
     storage::start(app);
+    streamed::settle_pending(app);
     reviews::start(app);
     let weak = Arc::downgrade(app);
     // Archives and restores heard from the cloud, acted on after each pull.

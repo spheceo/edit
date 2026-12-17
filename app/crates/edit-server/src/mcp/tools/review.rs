@@ -454,6 +454,7 @@ fn context_for(
     let mut cut_ins: Vec<Value> = Vec::new();
     let mut footage: Vec<Value> = Vec::new();
     let mut comments: Vec<Value> = Vec::new();
+    let mut comment_times = crate::script::comments::Cached::default();
     if let Some(script) = &project.script {
         for (index, block) in script.blocks.iter().enumerate() {
             match block {
@@ -478,7 +479,19 @@ fn context_for(
                         let mut row = Map::new();
                         row.insert(
                             "at".to_owned(),
-                            placed.map_or(Value::Null, |placed| json!(placed.start)),
+                            placed.map_or(Value::Null, |placed| {
+                                let spoken = voiceover
+                                    .as_deref()
+                                    .and_then(|id| project.clip(id))
+                                    .unwrap_or(placed);
+                                json!(comment_times.at(
+                                    app,
+                                    project,
+                                    spoken,
+                                    Some(text),
+                                    comment.on.as_deref()
+                                ))
+                            }),
                         );
                         row.insert("cut_in".to_owned(), json!(number));
                         if let Some(on) = &comment.on {
@@ -513,7 +526,16 @@ fn context_for(
                     }
                     for comment in said {
                         let mut row = Map::new();
-                        row.insert("at".to_owned(), json!(placed.start));
+                        row.insert(
+                            "at".to_owned(),
+                            json!(comment_times.at(
+                                app,
+                                project,
+                                placed,
+                                None,
+                                comment.on.as_deref()
+                            )),
+                        );
                         row.insert("footage_block".to_owned(), json!(index));
                         if let Some(on) = &comment.on {
                             row.insert("on".to_owned(), json!(on));
@@ -629,8 +651,11 @@ fn context_for(
         "footage_blocks": footage,
         "cut_ins": cut_ins.into_iter().filter(|one| !one.is_null()).collect::<Vec<_>>(),
         "audit": audit_shown,
-        "smoothing": [],
+        "smoothing": app.map(|app| super::footage::smoothing_pending(app, &project.id)).unwrap_or_default(),
     });
+    if let Some(app) = app {
+        super::work::report_background(app, &project.id, &mut context);
+    }
     let marker_span =
         (from.is_some() || to.is_some()).then(|| (from.unwrap_or(0), to.unwrap_or(i64::MAX)));
     let marked = marker_listing(project, marker_span);
@@ -678,6 +703,16 @@ fn context_for(
                         }
                     }
                 }
+            }
+        }
+        if let Some(app) = app {
+            let uploads = crate::uploads::for_context(
+                &app.store.uploads_dir(&project.id),
+                project,
+                crate::files::now_ms(),
+            );
+            if !uploads.is_empty() {
+                fields.insert("uploads".into(), json!(uploads));
             }
         }
         if !comments.is_empty() {
@@ -737,6 +772,10 @@ fn context_for(
 }
 
 pub async fn get_edit_context(call: ToolCall) -> Answer {
+    let app = std::sync::Arc::clone(&call.app);
+    let id = call.project.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::script::sync::catch_up_comments(&app, &id))
+        .await;
     let found = live(&call.app, &call.project)?;
     call.app.mcp.show_agent(&found, true);
     // The first time, the timeline's footage is looked at for subtitles of its own.
@@ -800,6 +839,7 @@ pub async fn with_review(
             }
         }
     }
+    super::work::report_background(app, &found.project.id, &mut report);
     content.insert(0, Content::Text(stable_stringify(&report)));
     Ok(content)
 }
@@ -853,10 +893,18 @@ pub async fn review_edit(call: ToolCall) -> Answer {
     // Its footage's real sharpness measured first (bounded), so the audit's zoom check knows a soft source (#161).
     crate::sharpness::ensure(&call.app, &found.project).await;
     call.app.mcp.show_agent(&found, true);
+    let app = call.app.clone();
+    let project = found.project.clone();
+    let coverage = super::common::blocking(move || {
+        let heard = crate::checks::heard(&app, &project);
+        Ok(crate::checks::speech::subtitle_coverage(&project, &heard))
+    })
+    .await?;
     let report = json!({
         "rev": found.rev,
         "audit": crate::checks::audited(&call.app, &found).await?,
-        "smoothing": [],
+        "subtitle_coverage": coverage,
+        "smoothing": super::footage::smoothing_pending(&call.app, &call.project),
     });
     with_review(&call.app, &found, frames, report).await
 }

@@ -546,7 +546,7 @@ async fn project_row(app: &Arc<App>, id: &str) -> ApiResult<Value> {
 }
 
 /// A small file of the cloud's as text: `None` when it isn't there. Fetched into this Edit's cache, then let go.
-async fn cloud_text(app: &App, key: &str) -> Result<Option<String>, String> {
+pub(crate) async fn cloud_text(app: &App, key: &str) -> Result<Option<String>, String> {
     let dir = app.store.cache_dir().join("reads");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let safe: String = key

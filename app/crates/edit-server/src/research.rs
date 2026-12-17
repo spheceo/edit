@@ -29,7 +29,7 @@ const MAX_BYTES: usize = 25_000_000;
 /// Bing's pages of image results.
 const PAGE: usize = 35;
 const MAX_REDIRECTS: usize = 5;
-const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 const STOCK: [&str; 17] = [
     "dreamstime",
     "shutterstock",
@@ -64,7 +64,24 @@ pub struct Research {
     collecting: Mutex<HashSet<String>>,
 }
 
+struct Collection<'a>(&'a Research, &'a str);
+
+impl Drop for Collection<'_> {
+    fn drop(&mut self) {
+        self.0.collecting.lock().remove(self.1);
+    }
+}
+
 impl Research {
+    fn begin<'a>(&'a self, project: &'a str) -> Result<Collection<'a>, String> {
+        if !self.collecting.lock().insert(project.to_owned()) {
+            return Err(
+                "already collecting images for this project; wait for it to finish".to_owned(),
+            );
+        }
+        Ok(Collection(self, project))
+    }
+
     pub fn collecting(&self, project: &str) -> bool {
         self.collecting.lock().contains(project)
     }
@@ -216,6 +233,10 @@ pub fn is_private(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_private(IpAddr::V4(v4));
             }
+            // The well-known NAT64 prefix embeds the destination IPv4 address.
+            if let [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] = v6.segments() {
+                return is_private(IpAddr::V4(((u32::from(hi) << 16) | u32::from(lo)).into()));
+            }
             let first = v6.segments().first().copied().unwrap_or(0);
             v6.is_unspecified()
                 || v6.is_loopback()
@@ -226,18 +247,42 @@ pub fn is_private(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether `url` may be fetched: http(s) on the usual ports, every address its name gives public.
-async fn public(url: &reqwest::Url) -> Result<(), String> {
-    if SEARCH.read().is_some() {
-        return Ok(());
-    }
+pub(crate) fn mock_origin(url: &reqwest::Url) -> bool {
+    SEARCH
+        .read()
+        .as_deref()
+        .and_then(|base| reqwest::Url::parse(base).ok())
+        .is_some_and(|base| base.origin() == url.origin())
+}
+
+/// Use the checked addresses for the actual connection, even when DNS changes between
+/// the check and the request. Redirects get their own check and client.
+pub(crate) async fn public_client(url: &reqwest::Url) -> Result<reqwest::Client, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("only http and https pages can be read".to_owned());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("give the page's own address without a sign-in".to_owned());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    let host = url.host_str().ok_or("that address has no host")?;
+    if mock_origin(url) {
+        return client.build().map_err(|error| error.to_string());
     }
     if !matches!(url.port(), None | Some(80 | 443)) {
         return Err("only the usual web ports can be read".to_owned());
     }
-    let host = url.host_str().ok_or("that address has no host")?;
+    let name = host.trim_end_matches('.');
+    if name.is_empty()
+        || name == "localhost"
+        || [".local", ".localhost", ".internal", ".lan", ".home.arpa"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    {
+        return Err(format!("{host} isn't a public address"));
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     let found: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
@@ -247,15 +292,11 @@ async fn public(url: &reqwest::Url) -> Result<(), String> {
     if found.is_empty() || found.iter().any(|address| is_private(address.ip())) {
         return Err(format!("{host} isn't a public address"));
     }
-    Ok(())
-}
-
-static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    client
+        .resolve_to_addrs(host, &found)
         .build()
-        .ok()
-});
+        .map_err(|error| error.to_string())
+}
 
 /// GETs a public address, each redirect checked.
 pub(crate) async fn fetch(
@@ -263,10 +304,11 @@ pub(crate) async fn fetch(
     referer: Option<&str>,
     wait: Duration,
 ) -> Result<reqwest::Response, String> {
-    let client = CLIENT.as_ref().ok_or("no web client")?;
     let mut current = reqwest::Url::parse(url).map_err(|error| error.to_string())?;
     for _ in 0..=MAX_REDIRECTS {
-        public(&current).await?;
+        let client = tokio::time::timeout(wait, public_client(&current))
+            .await
+            .map_err(|_| "web address lookup timed out")??;
         let mut ask = client
             .get(current.clone())
             .header(reqwest::header::USER_AGENT, USER_AGENT)
@@ -473,6 +515,94 @@ pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Deduplicate legacy research images and remove old, unreferenced pool entries.
+/// Never follow a project or pool symlink, or replace a file based on its name alone.
+#[cfg(unix)]
+pub(crate) fn prune_pool(home: &Path, now: u64) -> u64 {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    fn folder(path: &Path) -> bool {
+        path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+    }
+
+    let root = home.join("research");
+    let pool = root.join(".images");
+    if !folder(&root) {
+        return 0;
+    }
+    let mut freed = 0;
+    for project in fs::read_dir(&root).into_iter().flatten().flatten() {
+        if project.file_name().to_string_lossy().starts_with('.') || !folder(&project.path()) {
+            continue;
+        }
+        for file in fs::read_dir(project.path()).into_iter().flatten().flatten() {
+            let name = file.file_name();
+            if !crate::research_cloud::is_image(&name.to_string_lossy()) {
+                continue;
+            }
+            let path = file.path();
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+                continue;
+            }
+            if fs::create_dir(&pool).is_err() && !folder(&pool) {
+                return freed;
+            }
+            let pooled = pool.join(&name);
+            let Ok(other) = pooled.symlink_metadata() else {
+                let _ = fs::hard_link(&path, &pooled);
+                continue;
+            };
+            if !other.is_file()
+                || other.len() != meta.len()
+                || (other.dev(), other.ino()) == (meta.dev(), meta.ino())
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            if !fs::read(&pooled).is_ok_and(|copy| copy == bytes) {
+                continue;
+            }
+            let temp = path.with_extension(format!(
+                "pool-{}-{}",
+                std::process::id(),
+                crate::files::next_file_id()
+            ));
+            if fs::hard_link(&pooled, &temp).is_err() {
+                continue;
+            }
+            if fs::rename(&temp, &path).is_err() {
+                let _ = fs::remove_file(temp);
+            } else if meta.nlink() == 1 {
+                freed += meta.len();
+            }
+        }
+    }
+    if folder(&pool) {
+        for file in fs::read_dir(&pool).into_iter().flatten().flatten() {
+            if !crate::research_cloud::is_image(&file.file_name().to_string_lossy()) {
+                continue;
+            }
+            let path = file.path();
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if meta.is_file()
+                && meta.nlink() == 1
+                && now.saturating_sub((meta.mtime().max(0) as u64).saturating_mul(1000))
+                    >= 3_600_000
+                && fs::remove_file(path).is_ok()
+            {
+                freed += meta.len();
+            }
+        }
+    }
+    freed
+}
+
 /// Writes an image once into the pool and links it into the project's folder (else the folder keeps a copy).
 fn link_pooled(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let pool = folder
@@ -493,7 +623,7 @@ fn link_pooled(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Downloads one found image into `folder`, if it's a real image big enough to use.
 pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) -> Option<Value> {
-    let answer = fetch(image, Some(page), Duration::from_secs(25))
+    let mut answer = fetch(image, Some(page), Duration::from_secs(25))
         .await
         .ok()?;
     if answer.status().as_u16() != 200
@@ -503,8 +633,14 @@ pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) ->
     {
         return None;
     }
-    let bytes = answer.bytes().await.ok()?;
-    if bytes.len() > MAX_BYTES || bytes.len() < 12 {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = answer.chunk().await.ok()? {
+        if chunk.len() > MAX_BYTES - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() < 12 {
         return None;
     }
     let extension = if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -516,6 +652,10 @@ pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) ->
     } else {
         return None;
     };
+    let (width, height) = image_dimensions(&bytes)?;
+    if width.min(height) < MIN_SIDE {
+        return None;
+    }
     let digest = Sha256::digest(&bytes);
     let id: String = digest
         .iter()
@@ -525,16 +665,11 @@ pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) ->
     let name = format!("{id}.{extension}");
     let path = folder.join(&name);
     if !path.exists() {
-        let (folder, name, bytes) = (folder.to_path_buf(), name.clone(), bytes.clone());
+        let (folder, name, bytes) = (folder.to_path_buf(), name.clone(), bytes);
         tokio::task::spawn_blocking(move || link_pooled(&folder, &name, &bytes))
             .await
             .ok()?
             .ok()?;
-    }
-    let (width, height) = image_dimensions(&bytes)?;
-    if width.min(height) < MIN_SIDE {
-        let _ = std::fs::remove_file(&path);
-        return None;
     }
     Some(json!({
         "id": id,
@@ -646,12 +781,8 @@ pub async fn collect(
     queries: &[String],
     per_query: usize,
 ) -> Result<(usize, usize, usize), String> {
-    if !app.research.collecting.lock().insert(project.to_owned()) {
-        return Err("already collecting images for this project; wait for it to finish".to_owned());
-    }
-    let done = collect_inner(app.store.home(), project, queries, per_query).await;
-    app.research.collecting.lock().remove(project);
-    done
+    let _guard = app.research.begin(project)?;
+    collect_inner(app.store.home(), project, queries, per_query).await
 }
 
 /// Marks a found image new, kept or rejected; kept, it goes into the media bin, named after its caption.
@@ -753,6 +884,75 @@ mod tests {
         assert!(is_private("::1".parse().unwrap()));
         assert!(!is_private("192.0.66.1".parse().unwrap()));
         assert!(!is_private("8.8.8.8".parse().unwrap()));
+        assert!(is_private("64:ff9b::7f00:1".parse().unwrap()));
+        assert!(is_private("::ffff:192.168.1.1".parse().unwrap()));
+        assert!(!is_private("64:ff9b::808:808".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn web_addresses_checked_on_each_hop() {
+        let start = reqwest::Url::parse("https://8.8.8.8/news").unwrap();
+        assert!(public_client(&start).await.is_ok());
+        for next in [
+            "//name:secret@8.8.8.8/",
+            "//box.home.arpa./",
+            "//localhost.",
+            "//pc.internal",
+            "//printer.local",
+            "//a.lan",
+            "//a.localhost",
+            "//127.0.0.1",
+            "//[64:ff9b::a00:1]/",
+            "//8.8.8.8:8080",
+            "file:///tmp/local",
+        ] {
+            assert!(
+                public_client(&start.join(next).unwrap()).await.is_err(),
+                "{next}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pool_preserves_live_images_and_skips_conflicts() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("research");
+        let name = "1234567890abcdef.jpg";
+        let pooled = root.join(".images").join(name);
+        let now = crate::files::now_ms();
+        for project in ["a", "b"] {
+            fs::create_dir_all(root.join(project)).unwrap();
+            fs::write(root.join(project).join(name), "same picture").unwrap();
+        }
+        assert_eq!(prune_pool(home.path(), now), 12);
+        assert_eq!(pooled.metadata().unwrap().nlink(), 3);
+        fs::create_dir(root.join("c")).unwrap();
+        fs::write(root.join("c").join(name), "other image!").unwrap();
+        symlink(&pooled, root.join("b/abcdef1234567890.png")).unwrap();
+        assert_eq!(prune_pool(home.path(), now + 7_200_000), 0);
+        assert_eq!(
+            fs::read(root.join("c").join(name)).unwrap(),
+            b"other image!"
+        );
+        assert!(!root.join(".images/abcdef1234567890.png").exists());
+        for project in ["a", "b"] {
+            fs::remove_file(root.join(project).join(name)).unwrap();
+        }
+        assert_eq!(prune_pool(home.path(), now), 0);
+        assert_eq!(prune_pool(home.path(), now + 7_200_000), 12);
+        assert!(!pooled.exists());
+    }
+
+    #[test]
+    fn cancelling_collection_releases_the_project() {
+        let research = Research::default();
+        let guard = research.begin("a").unwrap();
+        assert!(research.begin("a").is_err());
+        drop(guard);
+        assert!(research.begin("a").is_ok());
     }
 
     #[test]

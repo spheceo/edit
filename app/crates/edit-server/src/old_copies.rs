@@ -7,7 +7,8 @@
 //! original is gone takes its name again. A copy with work running is left for
 //! the next start.
 //!
-//! Not here yet: scripts' conflicted copies (script mode's store comes later).
+//! A script copy becomes a restorable version of its original. Preserve its
+//! folder under kept/ for recovery and record the cloud delete before moving it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,11 +62,14 @@ fn day(ms: u64) -> String {
 
 /// When a project id says it was made (`p<ms>-…`).
 fn made_at(id: &str) -> Option<u64> {
-    id.strip_prefix('p')?.split('-').next()?.parse().ok()
+    id.strip_prefix('p')?.split_once('-')?.0.parse().ok()
 }
 
 fn busy_here(app: &App, id: &str) -> bool {
-    app.exports.running().iter().any(|one| one == id)
+    app.agent.running_projects().iter().any(|one| one == id)
+        || app.project_scripts.working(id)
+        || (app.cloud_projects.is_cloud(id) && app.cloud_projects.holds_here(id))
+        || app.exports.running().iter().any(|one| one == id)
         || app
             .jobs
             .list()
@@ -98,6 +102,151 @@ fn worked_in(app: &App, id: &str, modified_ms: u64, cloud_rev: Option<u64>) -> b
 
 /// Folds the old conflicted copies; how many.
 pub async fn fold(app: &Arc<App>) -> usize {
+    let edits = fold_edits(app).await;
+    let app = Arc::clone(app);
+    edits
+        + tokio::task::spawn_blocking(move || fold_scripts(&app))
+            .await
+            .unwrap_or_else(|error| {
+                diag::warn("copies", &format!("checking old script copies: {error}"));
+                0
+            })
+}
+
+fn fold_scripts(app: &App) -> usize {
+    use crate::script::{archive, cloud, store, versions};
+    use serde_json::Value;
+    let data = store::data_dir(app.store.home());
+    let timing = app.script.timing();
+    let free = |id: &str| {
+        !app.script.working(id)
+            && !app.script.locks.open_here(id, &timing)
+            && app.script.locks.may_write(id, &timing).is_ok()
+            && !app
+                .jobs
+                .list()
+                .iter()
+                .any(|job| job.project == id && job.live())
+            && !archive::archived(&data, id)
+    };
+    let mut titles = std::collections::HashMap::new();
+    let mut copies = Vec::new();
+    // Newest first. Even if two originals have the same title, only
+    // the newest receives a version, as in the former script store.
+    for row in app.script.lists.list(&data, &|_| None) {
+        let id = store::text(&row, "id").to_owned();
+        let title = store::text(&row, "title").to_owned();
+        if !store::id_ok(&id) {
+            continue;
+        }
+        if let Some(name) = without_copy_marks(&title) {
+            if !name.is_empty() {
+                copies.push((id, title, name));
+            }
+        } else {
+            titles.entry(title).or_insert(id);
+        }
+    }
+    let mut folded = 0;
+    for (id, title, name) in copies {
+        let Ok(dir) = store::script_dir(&data, &id) else {
+            continue;
+        };
+        let gate = app.script.save_lock(&dir);
+        let Some(_saving) = gate.try_lock() else {
+            continue;
+        };
+        if !free(&id) {
+            continue;
+        }
+        let Ok(copy) = store::read(&dir) else {
+            continue;
+        };
+        if store::text(&copy, "title") != title || store::text(&copy, "id") != id {
+            continue;
+        }
+        let Some(original) = titles.get(&name) else {
+            if app
+                .script
+                .update(
+                    &dir,
+                    |script| {
+                        store::object(script).insert("title".into(), Value::String(name.clone()));
+                    },
+                    false,
+                )
+                .is_ok()
+            {
+                titles.insert(name, id);
+                folded += 1;
+            }
+            continue;
+        };
+        if original == &id || !free(original) {
+            continue;
+        }
+        let Ok(target) = store::script_dir(&data, original) else {
+            continue;
+        };
+        let gate = app.script.save_lock(&target);
+        let Some(_version) = gate.try_lock() else {
+            continue;
+        };
+        let Ok(body) = store::read(&target) else {
+            continue;
+        };
+        if store::text(&body, "title") != name || store::text(&body, "id") != original.as_str() {
+            continue;
+        }
+        let kept = data.join("kept").join(format!("{id}-conflict"));
+        if kept.exists() || std::fs::create_dir_all(data.join("kept")).is_err() {
+            continue;
+        }
+        let at = copy
+            .get("updatedAt")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(now_ms);
+        let line = format!("A conflicted copy from {}, kept here", day(at));
+        // A failed deletion should not create the same version on every restart.
+        let saved = versions::list(&target).iter().any(|entry| {
+            store::text(entry, "author") == "kept"
+                && store::text(entry, "summary") == line
+                && versions::read(&target, store::text(entry, "id"))
+                    .is_ok_and(|v| v == versions::snapshot_of(&copy))
+        });
+        if !saved && !versions::keep_overtaken(&target, &copy, &line) {
+            diag::warn(
+                "copies",
+                &format!("{id}: its restorable version could not be written"),
+            );
+            continue;
+        }
+        if !free(&id) || store::read(&dir).ok().as_ref() != Some(&copy) {
+            continue;
+        }
+        cloud::deleted(app, &data, &id);
+        if !cloud::being_deleted(&data).contains(&id) {
+            diag::warn(
+                "copies",
+                &format!("{id}: its deletion was not recorded, leaving the copy in place"),
+            );
+            continue;
+        }
+        match std::fs::rename(&dir, &kept) {
+            Ok(()) => {
+                app.script.lists.forget(&dir);
+                folded += 1;
+            }
+            Err(error) => diag::warn(
+                "copies",
+                &format!("{id}: keeping the script folder: {error}"),
+            ),
+        }
+    }
+    folded
+}
+
+async fn fold_edits(app: &Arc<App>) -> usize {
     let all = {
         let app = Arc::clone(app);
         tokio::task::spawn_blocking(move || app.store.list())
@@ -255,6 +404,82 @@ pub fn start(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn edit_copies_wait_for_live_jobs_and_are_kept_once() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let make = |title: &str| {
+            app.store
+                .create_as(
+                    title,
+                    edit_core::Style::Bodycam,
+                    edit_core::Settings::default(),
+                    false,
+                )
+                .unwrap()
+                .project
+                .id
+                .clone()
+        };
+        let original = make("Case");
+        let copy = make("Case (conflicted copy)");
+        let orphan = make("Other (restored copy) (conflicted copy)");
+        let key = app
+            .jobs
+            .begin("export", &copy, Default::default(), "", None);
+        assert_eq!(fold(&app).await, 1);
+        assert_eq!(app.store.get(&orphan).unwrap().project.name, "Other");
+        assert!(app.store.get(&copy).is_some());
+        app.jobs.end(&key);
+        assert_eq!(fold(&app).await, 1);
+        assert!(app.store.get(&copy).is_none());
+        assert_eq!(
+            crate::local::kept_version(home.path(), &original, &copy)
+                .unwrap()
+                .name,
+            "Case (conflicted copy)"
+        );
+        assert_eq!(fold(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_script_copy_is_a_restorable_version_and_a_missing_original_is_renamed() {
+        use crate::script::{cloud, store, versions};
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let data = store::data_dir(home.path());
+        let original = "aaaaaaaa-0000-4000-8000-000000000001";
+        let copy = "aaaaaaaa-0000-4000-8000-000000000002";
+        let orphan = "aaaaaaaa-0000-4000-8000-000000000003";
+        let dir = |id| store::script_dir(&data, id).unwrap();
+        for (id, title) in [
+            (original, "Case"),
+            (copy, "Case (conflicted copy)"),
+            (orphan, "Other (restored copy)"),
+        ] {
+            let value = serde_json::json!({"id":id,"title":title,"status":"ready","updatedAt":now_ms(),"revision":1,"heading":id,"clips":[]});
+            app.script.write(&dir(id), &value).unwrap();
+        }
+        assert_eq!(fold(&app).await, 2);
+        assert_eq!(fold(&app).await, 0);
+        assert!(cloud::being_deleted(&data).contains(copy));
+        assert!(!dir(copy).exists());
+        assert_eq!(
+            store::text(&store::read(&dir(orphan)).unwrap(), "title"),
+            "Other"
+        );
+        let versions = versions::list(&dir(original));
+        assert_eq!(versions.len(), 1);
+        let row = versions.first().unwrap();
+        assert_eq!(store::text(row, "author"), "kept");
+        let body = versions::read(&dir(original), store::text(row, "id")).unwrap();
+        assert_eq!(store::text(&body, "heading"), copy);
+        assert!(data
+            .join("kept")
+            .join(format!("{copy}-conflict/script.json"))
+            .exists());
+    }
 
     #[test]
     fn marks() {

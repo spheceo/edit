@@ -361,6 +361,9 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
                     .and_then(Value::as_array_mut)
                 {
                     list.retain(|one| !arrived.iter().any(|id| id == store::text(one, "id")));
+                    if list.is_empty() {
+                        store::object(script).remove("missing");
+                    }
                 }
                 for one in store::object(script)
                     .get_mut("missing")

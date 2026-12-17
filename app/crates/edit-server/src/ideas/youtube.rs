@@ -4,7 +4,7 @@
 //! Nov 10: "we can use the Mac ip but sparingly"). A case's words are its English captions, the best track chosen as
 //! youtube_words.ts chooses it, kept in `cache/youtube-captions/<id>/` for every later reader.
 //!
-//! Not here yet (Slice 7's): hearing a captionless video's sound, and bringing an outdated yt-dlp up to date.
+//! Managed yt-dlp updates require an independently pinned checksum (youtube_auth.rs).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -72,6 +72,57 @@ static STRAIGHT_LINE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::
 const TURNED_AWAY_MS: i64 = 10 * 60_000;
 const SPARING_REST_MS: u64 = 10_000;
 pub const PROXY_TRIES: usize = 3;
+
+/// One writer per destination, even when two imports ask for the same file.
+#[derive(Default)]
+pub(crate) struct Downloads {
+    writing: Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    waiting: Mutex<std::collections::HashMap<u64, u64>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) struct Waiting<'a>(&'a Downloads, u64);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.lock().remove(&self.1);
+    }
+}
+
+impl Downloads {
+    pub(crate) fn gate(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut writing = self.writing.lock();
+        writing.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = writing.get(path).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        writing.insert(path.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
+    pub(crate) fn park(&self, until: u64) -> Waiting<'_> {
+        let key = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.waiting.lock().insert(key, until);
+        Waiting(self, key)
+    }
+
+    pub(crate) fn status(&self) -> Value {
+        let waits = self.waiting.lock();
+        waits
+            .values()
+            .min()
+            .map_or(Value::Null, |at| json!({"count":waits.len(),"until":at}))
+    }
+}
+
+pub(crate) fn cooling_down() -> bool {
+    now().saturating_sub(*STRAIGHT_REFUSED.lock()) < TURNED_AWAY_MS
+}
+
+pub(crate) fn turned_away() {
+    *STRAIGHT_REFUSED.lock() = now();
+}
 
 /// The YouTube proxy the relay gives signed-in people; "" when there's none. Never logged.
 pub async fn proxy_url(app: &App) -> String {
@@ -163,7 +214,7 @@ pub struct Unanswered {
     pub gone: bool,
 }
 
-fn error_line(stderr: &str) -> String {
+pub(crate) fn error_line(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -171,10 +222,11 @@ fn error_line(stderr: &str) -> String {
     let error = lines
         .iter()
         .rev()
-        .find(|line| line.to_uppercase().contains("ERROR"))
+        .find(|line| line.trim_start().starts_with("ERROR:"))
         .or_else(|| lines.last())
         .copied()
-        .unwrap_or("yt-dlp failed");
+        .unwrap_or("yt-dlp failed")
+        .trim();
     let line = crate::team_docs::replaced(re!(r"^ERROR:\s*"), error, "");
     diag::scrub(&crate::team_docs::replaced(
         re!(r"https?://[^\s@]*@[^\s]*"),
@@ -193,7 +245,7 @@ pub(crate) fn gone(stderr: &str) -> bool {
     )
 }
 
-fn refused(stderr: &str) -> bool {
+pub(crate) fn refused(stderr: &str) -> bool {
     crate::team_docs::matches(
         re!(
             r"(?i)not a bot|HTTP Error 403|HTTP Error 429|Sign in to confirm|page needs to be reloaded"
@@ -216,7 +268,7 @@ pub async fn ask(
     } else {
         target.to_owned()
     };
-    let Some(binary) = crate::youtube_auth::ytdlp(app.store.home()) else {
+    let Some(binary) = crate::youtube_auth::download_binary(app.store.home()).await else {
         return Err(Unanswered {
             message: "yt-dlp isn't on this computer".to_owned(),
             gone: false,
@@ -750,6 +802,22 @@ pub(crate) async fn timed_words(app: &App, id: &str) -> Option<Transcript> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_is_scoped_to_its_download() {
+        let downloads = Downloads::default();
+        let one = downloads.park(200);
+        let two = downloads.park(100);
+        assert_eq!(downloads.status(), json!({"count":2,"until":100}));
+        drop(two);
+        assert_eq!(downloads.status(), json!({"count":1,"until":200}));
+        drop(one);
+        assert_eq!(downloads.status(), Value::Null);
+        let path = Path::new("clip.mp4");
+        let a = downloads.gate(path);
+        assert!(Arc::ptr_eq(&a, &downloads.gate(path)));
+        assert!(!Arc::ptr_eq(&a, &downloads.gate(Path::new("else.mp4"))));
+    }
 
     #[test]
     fn ids_come_from_every_kind_of_link() {

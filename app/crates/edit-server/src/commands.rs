@@ -31,7 +31,9 @@ use serde_json::{json, Value};
 use crate::config::{self, default_home, dev_home, Config, BUILD, DEFAULT_PORT};
 
 /// The first words that are the server program's (the window's `main` sends these here).
-pub const COMMANDS: [&str; 8] = [
+pub const COMMANDS: [&str; 10] = [
+    "usage",
+    "read-trace",
     "serve",
     "cloud",
     "update",
@@ -47,6 +49,7 @@ const USAGE: &str =
        edit-server cloud url|put|get|head|ls|rm|convex …
        edit-server update [--home DIR] [--channel nightly|stable] [--to TAG] [--check] [--quiet]
        edit-server support status|projects|diagnostics|chat|ask|stop … --url <url>
+       edit-server usage [--hours N] [--refresh | --watch] [--include-other-claude]
        edit-server launcher
        edit-server remote devices|latest|logs|crashes|reports|diagnostics|live-logs|call|… (remote help)
        edit-server --version";
@@ -55,6 +58,19 @@ const USAGE: &str =
 pub fn main(args: Vec<String>) -> ExitCode {
     let mut args = args.into_iter();
     match args.next().as_deref() {
+        // No runtime, sign-in or listening socket. The slim CLI uses the
+        // installed trace reader even when the server is stopped.
+        Some("read-trace") => match crate::log_read::offline(&args.collect::<Vec<_>>()) {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("edit: {error}");
+                ExitCode::from(1)
+            }
+        },
+        Some("usage") => on_runtime(crate::agent::plan_use::command(args.collect())),
         Some("serve") => serve(args.collect()),
         Some("cloud") => on_runtime(cloud(args.collect())),
         Some("update") => on_runtime(update(args.collect())),
@@ -402,7 +418,7 @@ async fn update(args: Vec<String>) -> Result<(), String> {
     let channel = asked
         .clone()
         .unwrap_or_else(|| crate::update::read_channel(&home));
-    if asked.is_some() {
+    if !check && asked.is_some() {
         crate::update::write_channel(&home, &channel)?;
     }
     let release = match &to {
@@ -538,6 +554,28 @@ fn redact_text(text: &str) -> String {
 }
 
 /// `edit support …` (support_cli.ts): one bounded HTTPS call per action, its answer as redacted JSON.
+/// Keep only Edit's own session from the supplied endpoint. It remains
+/// in memory for this invocation and is never included in command output.
+fn support_session(headers: &reqwest::header::HeaderMap) -> Option<reqwest::header::HeaderValue> {
+    let name = crate::http::host::SESSION_COOKIE;
+    headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .find_map(|header| {
+            let pair = header.to_str().ok()?.split(';').next()?.trim();
+            let (key, token) = pair.split_once('=')?;
+            if key != name
+                || !(32..=128).contains(&token.len())
+                || !token.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let mut value = reqwest::header::HeaderValue::from_str(pair).ok()?;
+            value.set_sensitive(true);
+            Some(value)
+        })
+}
+
 async fn support(args: Vec<String>) -> Result<(), String> {
     if args
         .first()
@@ -609,8 +647,21 @@ async fn support(args: Vec<String>) -> Result<(), String> {
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
+    // The owner's shared UI sets the same HttpOnly session used by Edit's
+    // own page. Stay on the one validated HTTPS host; never follow redirects.
+    let page = client.head(format!("{url}/")).send().await.map_err(|_| {
+        "The shared Edit could not be reached. Check the endpoint and Tailscale access."
+    })?;
+    if !page.status().is_success() {
+        return Err(format!(
+            "The shared Edit page refused the request ({}).",
+            page.status().as_u16()
+        ));
+    }
+    let session = support_session(page.headers());
     let request = |path: String, payload: Option<Value>| {
         let client = client.clone();
+        let session = session.clone();
         let url = url.clone();
         async move {
             let posting = payload.is_some();
@@ -620,6 +671,10 @@ async fn support(args: Vec<String>) -> Result<(), String> {
                     .post(format!("{url}{path}"))
                     .header("content-type", "application/json")
                     .body(body.to_string()),
+            };
+            let builder = match session {
+                Some(value) => builder.header(reqwest::header::COOKIE, value),
+                None => builder,
             };
             let answer = builder.header("accept", "application/json").send().await.map_err(|_| {
                 if posting {
@@ -730,6 +785,20 @@ mod tests {
         ] {
             assert!(support_url(wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn support_only_returns_the_shared_pages_edit_session_to_its_origin() {
+        use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, HeaderValue::from_static("other=abc"));
+        headers.append(SET_COOKIE, HeaderValue::from_static("edit_session=bad"));
+        assert!(support_session(&headers).is_none());
+        let value = "a".repeat(48);
+        headers.append(SET_COOKIE, crate::http::host::session_cookie(&value));
+        let got = support_session(&headers).unwrap();
+        assert!(got.is_sensitive());
+        assert_eq!(got.to_str().unwrap(), format!("edit_session={value}"));
     }
 
     #[test]

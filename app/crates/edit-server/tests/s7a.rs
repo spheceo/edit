@@ -1814,10 +1814,10 @@ async fn a_script_from_a_youtube_video_imports_its_footage_preview_and_words() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|turn| turn["role"] == "user")
+        .filter(|turn| turn["role"] == "producer")
         .collect();
     assert_eq!(asked.len(), 1, "{chat}");
-    assert_eq!(asked[0]["text"], "Keep it short");
+    assert_eq!(asked[0]["text"], "Build the script. Keep it short");
     let detail = client
         .get(&format!("/api/script/scripts/{id}"))
         .await

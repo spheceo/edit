@@ -408,11 +408,11 @@ describe("relay cloud endpoints", () => {
     expect((await read({ BURST: yes, CLOUD_BURST: no } as Partial<Env>)).status).toBe(429);
   });
 
-  it("publishes Script mode's capabilities with Edit's, their ids unchanged", async () => {
+  it("publishes only teaching: a channel given is all of a channel's work (Dec 17), so no kinds are offered", async () => {
     const answer = await relay.fetch(new Request("https://relay.test/.well-known/spheceo-app.json"), envOf());
     const ids = ((await answer.json()) as { capabilities: { id: string }[] }).capabilities.map((one) => one.id);
-    for (const id of ["edit.bodycam", "scripts.interrogation", "review.lessons"]) expect(ids).toContain(id);
-    expect(ids).not.toContain("review.share");
+    expect(ids).toEqual(["agent.teach"]);
+    for (const id of ["edit.bodycam", "scripts.interrogation", "ideas.bodycam", "review.share"]) expect(ids).not.toContain(id);
   });
 
   it("only touches keys under edit/", async () => {

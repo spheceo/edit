@@ -1,14 +1,16 @@
 // What Edit lets an admin grant, published for accounts.spheceo.com (its plan's
-// "Contract v2"): kinds of work, not infrastructure (the user: "this person can
-// do subtitles, but they can't do editing"). Served at
-// `GET /.well-known/spheceo-app.json`, public. Capability ids are forever:
-// rename a label, never an id; an id whose work Edit no longer does leaves the
-// list and is never given to other work (a token still carrying it is read
-// like any perm Edit doesn't know). Edit itself enforces them from the token's
-// `perms`; the relay needs only `use`, except voice generation, which is paid
-// and comes with editing (the user: "if someone has the permission to edit,
-// say bodycam, they should get full perms around voice generation"): any
-// `edit.*` capability. Ideas need `ideas.*` (ideas.ts).
+// "Contract v2"), served at `GET /.well-known/spheceo-app.json`, public.
+//
+// Channels, not niches (Sphe, Dec 17: "we work with channels now no
+// niches/kinds"): a channel given (`channel.<key>`, on the accounts site's
+// Channels rows, outside this list) is all a person needs for its edits,
+// scripts, ideas and thumbnails, voice-overs included. So this lists only what
+// isn't a channel's: the one Teacher switch. The kinds it used to list (RETIRED) are offered
+// no more; Edit and the relay still honour one a person already holds, for
+// work of no channel (V1's), and accounts shows it under "No longer offered"
+// for an admin to take away. Capability ids are forever: a retired id is never
+// given to other work. The relay itself needs only `use`, except voice
+// generation, which is paid: any `edit.*` capability or a channel.
 
 /** apps/../assets/brand/edit-icon.svg, the app icon (a test keeps it the same file). */
 export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
@@ -28,37 +30,21 @@ export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" he
 </svg>
 `;
 
-export const CAPABILITIES = {
-  subtitles: "video.subtitles",
-  bodycam: "edit.bodycam",
-  interrogation: "edit.interrogation",
-  courtroom: "edit.courtroom",
-  shorts: "edit.shorts",
-} as const;
-
-/** Script mode's kinds of work (Oct 29 2026: the ids are the ones grants were first made with, so they keep their meaning). */
-export const SCRIPT_CAPABILITIES = [
-  { id: "scripts.interrogation", label: "Interrogation", description: "One case's footage (YouTube, Google Drive or this Mac) into an interrogation script.", group: "Scripts from footage" },
-  { id: "scripts.interrogation-compilation", label: "Interrogation compilations", description: "2 to 20 cases in one interrogation script, standard (\"When…\") or hidden.", group: "Scripts from footage" },
-  { id: "scripts.foia", label: "FOIA", description: "One case's FOIA footage (bodycam and records) into a FOIA script.", group: "Scripts from footage" },
-  { id: "scripts.foia-compilation", label: "Bodycam compilations", description: "2 to 20 bodycam (FOIA) cases in one compilation script, standard (\"When…\") or hidden.", group: "Scripts from footage" },
-  { id: "scripts.courtroom", label: "Courtroom", description: "One case's hearing into a courtroom script, including one hearing split across several videos.", group: "Scripts from footage" },
-  { id: "scripts.courtroom-compilation", label: "Courtroom compilations", description: "Several cases' hearings in one courtroom script.", group: "Scripts from footage" },
-  { id: "review.lessons", label: "Teach the scripts from feedback", description: "Turn reviewers' feedback into lessons and keep them. Lessons are shared by every Mac and change everyone's builds.", group: "Teaching" },
-];
-
-/** Ideas (Oct 31 2026): a case repackaged into titles and a thumbnail guide, sent to the board. Interrogation, and bodycam (Nov 1). */
-export const IDEA_CAPABILITIES = [
-  { id: "ideas.interrogation", label: "Interrogation ideas", description: "Repackage cases (YouTube videos, articles) into titles and a thumbnail guide, send them to the Interrogation board's repackaging lanes, and make the changes reviewers ask for there.", group: "Ideas" },
-  { id: "ideas.bodycam", label: "Bodycam ideas", description: "Repackage bodycam cases (YouTube videos, articles) into titles and a thumbnail guide, send them to the Raw Channels board's Ideas - Sphe list, and make the changes reviewers ask for there.", group: "Ideas" },
-];
-
-/** Edit V2 (Nov 11, Sphe: a "teacher" permission, admins have it by default): who teaches the agent, by changing its skills and the shared templates in V2's cloud. */
+/** Edit V2 (Nov 11, Sphe: a "teacher" permission, admins have it by default; Dec 17: one switch for all teaching). */
 export const TEACH_CAPABILITIES = [
-  { id: "agent.teach", label: "Teach the agent", description: "Change the in-app agent's skills and the shared effect templates in Edit V2's cloud. What a teacher saves is what every Mac's agent reads next.", group: "Teaching" },
+  { id: "agent.teach", label: "Teacher", description: "Teaches the in-app agent and the scripts: its skills, the shared templates, and lessons from reviewers' feedback. Every Mac reads what a teacher saves." },
 ];
 
-/** Whether a capability id is one of the edit styles (voice-overs come with any of them). */
+/** Kinds once offered (Dec 17), never offered again nor given to other work. */
+export const RETIRED = [
+  "video.subtitles", "edit.bodycam", "edit.interrogation", "edit.courtroom", "edit.shorts",
+  "scripts.interrogation", "scripts.interrogation-compilation", "scripts.foia", "scripts.foia-compilation", "scripts.courtroom", "scripts.courtroom-compilation",
+  "ideas.interrogation", "ideas.bodycam",
+  // Teaching the scripts, now the one Teacher switch's.
+  "review.lessons",
+];
+
+/** Whether a capability id is one of the edit styles (voice-overs come with any of them, as with a channel). */
 export function isEditing(id: string): boolean {
   return id.startsWith("edit.");
 }
@@ -69,22 +55,7 @@ export function manifest() {
     version: 1,
     name: "Edit",
     icon: `data:image/svg+xml;base64,${btoa(ICON_SVG)}`,
-    capabilities: [
-      { id: CAPABILITIES.subtitles, label: "Subtitled videos", description: "Make subtitled videos from Drive footage: subtitles, speakers, mutes, export and the Drive upload.", group: "Kinds of video" },
-      { id: CAPABILITIES.bodycam, label: "Bodycam edits", description: "Full edits in the bodycam style: script import, cutting, voice-overs, the agent, research, maps, music, export and review.", group: "Kinds of video" },
-      { id: CAPABILITIES.interrogation, label: "Interrogation edits", description: "Full edits in the interrogation style, voice-overs included.", group: "Kinds of video" },
-      { id: CAPABILITIES.courtroom, label: "Courtroom edits", description: "Full edits in the courtroom style, voice-overs included.", group: "Kinds of video" },
-      { id: CAPABILITIES.shorts, label: "Shorts", description: "9:16 YouTube Shorts: a video's highlights cut to 45–60 seconds, reframed, subtitled and scored.", group: "Kinds of video" },
-      ...SCRIPT_CAPABILITIES,
-      ...IDEA_CAPABILITIES,
-      ...TEACH_CAPABILITIES,
-    ],
-    presets: [
-      { id: "subtitles", label: "Subtitles only", capabilities: [CAPABILITIES.subtitles] },
-      { id: "editor", label: "Editor", capabilities: [CAPABILITIES.bodycam, CAPABILITIES.interrogation, CAPABILITIES.courtroom, CAPABILITIES.shorts, CAPABILITIES.subtitles] },
-      { id: "scripts", label: "Script writer", capabilities: ["scripts.interrogation", "scripts.interrogation-compilation"] },
-      { id: "ideas", label: "Repackager", capabilities: IDEA_CAPABILITIES.map((one) => one.id) },
-      { id: "full", label: "Everything", capabilities: [...Object.values(CAPABILITIES), ...SCRIPT_CAPABILITIES.map((one) => one.id), ...IDEA_CAPABILITIES.map((one) => one.id), ...TEACH_CAPABILITIES.map((one) => one.id)] },
-    ],
+    capabilities: TEACH_CAPABILITIES,
+    presets: [] as { id: string; label: string; capabilities: string[] }[],
   };
 }

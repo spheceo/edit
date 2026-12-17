@@ -15,7 +15,8 @@ pub const FOIA: &str = "scripts.foia";
 pub const FOIA_COMPILATION: &str = "scripts.foia-compilation";
 pub const COURTROOM: &str = "scripts.courtroom";
 pub const COURTROOM_COMPILATION: &str = "scripts.courtroom-compilation";
-pub const LESSONS: &str = "review.lessons";
+/// Teaching Script mode from feedback: a teacher's (Dec 17: one Teacher switch, `agent.teach`, for every teaching).
+pub const LESSONS: &str = "agent.teach";
 
 pub const NOT_AVAILABLE: &str = "This script isn't available to your account.";
 
@@ -59,16 +60,11 @@ pub fn sees(script: &Value, given: Option<&HashSet<String>>) -> bool {
     }
 }
 
+/// What they can't do, never naming a kind of script (Sphe, Dec 17: no niche outside their permissions in an error).
 fn doing(id: &str) -> &'static str {
     match id {
-        INTERROGATION => "write interrogation scripts",
-        INTERROGATION_COMPILATION => "write interrogation compilations",
-        FOIA => "write bodycam (FOIA) scripts",
-        FOIA_COMPILATION => "write bodycam compilations",
-        COURTROOM => "write courtroom scripts",
-        COURTROOM_COMPILATION => "write courtroom compilations",
-        LESSONS => "teach Script mode from feedback",
-        _ => "do that",
+        LESSONS => "teach the scripts",
+        _ => "write this script",
     }
 }
 

@@ -188,6 +188,20 @@ async fn fetch_newest_shell(browsers: &Browsers, root: &Path) -> Result<(), Stri
     Ok(())
 }
 
+/// Google Storage can send CRC32C and MD5 in separate fields or in one comma-separated field.
+fn shell_md5(headers: &reqwest::header::HeaderMap) -> Option<&str> {
+    headers
+        .get_all("x-goog-hash")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find_map(|part| {
+            part.trim()
+                .strip_prefix("md5=")
+                .filter(|hash| !hash.is_empty())
+        })
+}
+
 /// The zip at `url` downloaded, checked (its size and MD5 as Google's storage gives them, the shell's signature) and
 /// unpacked into `dir`.
 async fn unpack_shell(
@@ -210,17 +224,8 @@ async fn unpack_shell(
         if !response.status().is_success() {
             return Err(format!("{} for {url}", response.status().as_u16()));
         }
-        let md5 = response
-            .headers()
-            .get("x-goog-hash")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .find_map(|one| one.strip_prefix("md5="))
-                    .map(str::to_owned)
-            })
+        let md5 = shell_md5(response.headers())
+            .map(str::to_owned)
             .ok_or("Google's storage gave no checksum for it")?;
         let length = response.content_length();
         let zip = part.join("shell.zip");
@@ -885,4 +890,18 @@ impl Drop for ChromePage {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+#[test]
+fn shell_md5_handles_repeated_and_combined_storage_headers() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.append("x-goog-hash", "crc32c=E4c/TQ==".parse().unwrap());
+    assert_eq!(shell_md5(&headers), None);
+    headers.append(
+        "x-goog-hash",
+        "md5=kgDu/RNAJ2Obo3csETrrBQ==".parse().unwrap(),
+    );
+    assert_eq!(shell_md5(&headers), Some("kgDu/RNAJ2Obo3csETrrBQ=="));
+    headers.insert("x-goog-hash", "crc32c=abcd, md5=abc=".parse().unwrap());
+    assert_eq!(shell_md5(&headers), Some("abc="));
 }

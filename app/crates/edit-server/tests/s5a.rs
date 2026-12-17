@@ -644,6 +644,32 @@ async fn ranged(client: &Client, path: &str, range: &str) -> common::Answer {
 
 // ── Cloud projects ──
 
+#[tokio::test]
+async fn shutdown_waits_for_the_in_flight_save_before_deciding_to_push() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let a = open(&home, &base, false);
+    let id = a.new_project("Closing").await;
+    let projects = &a.app.cloud_projects;
+    projects.adopt(&id);
+    projects.with(&id, |entry| {
+        entry.saved.token = Some("held".into());
+        entry.saved.dirty = true;
+        entry.busy = Some(cloud_projects::Step::Push);
+    });
+    let mut quit = Box::pin(cloud_projects::shutdown(&a.app));
+    assert!(tokio::time::timeout(Duration::from_millis(30), &mut quit).await.is_err());
+    projects.with(&id, |entry| {
+        entry.pushed(1, entry.edits);
+        entry.busy = None;
+    });
+    quit.await;
+    assert_eq!(called(&world, "edit:commitProject"), 0);
+    assert_eq!(cloud_projects::synced(&a.app, &id), Some((1, false)));
+    assert_eq!(called(&world, "edit:releaseLock"), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lock_is_leased_renewed_taken_over_and_released_between_two_machines() {
     let _turn = SERIAL.lock().await;

@@ -1771,6 +1771,9 @@ async fn run_loop(app: Arc<App>) {
             let mut alive = Vec::new();
             {
                 let mut entries = projects.entries.lock();
+                if projects.stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 for (id, entry) in entries.iter_mut() {
                     if entry.keep_alive_due(at, &t) {
                         entry.renewing = true;
@@ -2203,6 +2206,13 @@ async fn lost(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
 
 async fn push(app: &Arc<App>, id: &str) -> Result<(), String> {
     let projects = projects_of(app);
+    // Count edits before reading the body. A later edit must stay dirty even
+    // when it lands while the store read is finishing.
+    let Some((base, token, edits)) = projects.with(id, |entry| {
+        (entry.saved.rev, entry.saved.token.clone(), entry.edits)
+    }) else {
+        return Ok(());
+    };
     let worker = Arc::clone(app);
     let owned = id.to_owned();
     let live = tokio::task::spawn_blocking(move || worker.store.get(&owned))
@@ -2210,11 +2220,6 @@ async fn push(app: &Arc<App>, id: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let Some(live) = live else {
         projects.forget(id);
-        return Ok(());
-    };
-    let Some((base, token, edits)) = projects.with(id, |entry| {
-        (entry.saved.rev, entry.saved.token.clone(), entry.edits)
-    }) else {
         return Ok(());
     };
     let started = Instant::now();
@@ -2968,44 +2973,57 @@ pub async fn shutdown(app: &Arc<App>) {
     if !projects.on() {
         return;
     }
-    let held: Vec<(String, String, bool, u64, u64)> = projects
-        .entries()
-        .into_iter()
-        .filter_map(|(id, entry)| {
-            let token = entry.saved.token.clone()?;
-            Some((id, token, entry.saved.dirty, entry.saved.rev, entry.edits))
-        })
-        .collect();
+    let held = projects.entries().into_iter().filter_map(|(id, entry)| {
+        (entry.saved.token.is_some() || entry.busy == Some(Step::Acquire)).then_some(id)
+    });
     let call = projects.timing().quit_call;
     let budget = projects.timing().quit_budget;
-    let work =
-        futures_util::future::join_all(held.into_iter().map(|(id, token, dirty, base, edits)| {
-            let app = Arc::clone(app);
-            async move {
-                let projects = projects_of(&app);
-                if let (true, Some(live)) = (dirty, app.store.cached(&id)) {
-                    let body = live.json.to_string();
-                    projects.attempting(&id, base, &body);
-                    match remote_push(&app, &live.project, body, base, Some(&token), call, call)
-                        .await
-                    {
-                        Ok(rev) => {
-                            projects.with(&id, |entry| {
-                                entry.pushed(rev, edits);
-                                entry.saved.attempt = None;
-                            });
-                        }
-                        Err(failure) => diag::warn(
-                            "cloud",
-                            &format!("pushing {id} on exit: {}", failure.message()),
-                        ),
-                    }
-                }
-                let _ = remote_release(&app, &id, &token, call).await;
-                projects.with(&id, Entry::released);
-                projects.persist();
+    let work = futures_util::future::join_all(held.map(|id| {
+        let app = Arc::clone(app);
+        async move {
+            let projects = projects_of(&app);
+            // Wait inside the shared quit budget. An in-flight save can advance
+            // the base or clear dirty, and a release can remove our lock.
+            if take_turn(&app, &id, Step::Release).await.is_err() {
+                return;
             }
-        }));
+            let Some((token, dirty, base, edits)) = projects
+                .with(&id, |entry| {
+                    entry
+                        .saved
+                        .token
+                        .clone()
+                        .map(|token| (token, entry.saved.dirty, entry.saved.rev, entry.edits))
+                })
+                .flatten()
+            else {
+                projects.with(&id, |entry| entry.busy = None);
+                return;
+            };
+            if let (true, Some(live)) = (dirty, app.store.cached(&id)) {
+                let body = live.json.to_string();
+                projects.attempting(&id, base, &body);
+                match remote_push(&app, &live.project, body, base, Some(&token), call, call).await {
+                    Ok(rev) => {
+                        projects.with(&id, |entry| {
+                            entry.pushed(rev, edits);
+                            entry.saved.attempt = None;
+                        });
+                    }
+                    Err(failure) => diag::warn(
+                        "cloud",
+                        &format!("pushing {id} on exit: {}", failure.message()),
+                    ),
+                }
+            }
+            let _ = remote_release(&app, &id, &token, call).await;
+            projects.with(&id, |entry| {
+                entry.released();
+                entry.busy = None;
+            });
+            projects.persist();
+        }
+    }));
     let _ = tokio::time::timeout(ms(budget), work).await;
 }
 

@@ -445,6 +445,7 @@ pub struct Sync {
     pull_now: AtomicBool,
     wanted: Mutex<HashSet<String>>,
     backoff: Mutex<HashMap<String, (u64, u64)>>,
+    missing_bodies: Mutex<HashMap<String, (i64, String, u64)>>,
     refusals: Mutex<HashMap<String, String>>,
     ledger: Mutex<Option<(PathBuf, String, Ledger)>>,
     bodies: Mutex<HashMap<PathBuf, BodyFacts>>,
@@ -475,6 +476,7 @@ impl Default for Sync {
             pull_now: AtomicBool::new(true),
             wanted: Mutex::new(HashSet::new()),
             backoff: Mutex::new(HashMap::new()),
+            missing_bodies: Mutex::new(HashMap::new()),
             refusals: Mutex::new(HashMap::new()),
             ledger: Mutex::new(None),
             bodies: Mutex::new(HashMap::new()),
@@ -1582,6 +1584,26 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
             if !pulled.insert(id.clone()) || gone.contains(&id) {
                 continue;
             }
+            // A confirmed missing object must not stall every subsequent sync.
+            // A new revision, replacement key, explicit open or local recovery
+            // bypasses the cooldown. Keep unresolved scripts in the pending count.
+            if sync
+                .missing_bodies
+                .lock()
+                .get(&id)
+                .is_some_and(|(rev, key, until)| {
+                    *until > now_ms()
+                        && *rev == num(&row, "rev") as i64
+                        && *key == scalar(row.get("bodyKey"))
+                        && row.get("deletedAt").is_none_or(Value::is_null)
+                })
+                && !sync.wanted.lock().contains(&id)
+                && !store::script_dir(data, &id).is_ok_and(|dir| dir.join("script.json").is_file())
+            {
+                waiting += 1;
+                continue;
+            }
+            sync.missing_bodies.lock().remove(&id);
             let before = sync.with_ledger(data, |ledger| ledger.entry_of(&id));
             let outcome = pull_one(app, data, row.clone(), 0).await;
             if let Err(problem) = outcome {
@@ -2735,7 +2757,13 @@ fn pull_one<'a>(
         }
         let decision = decide_pull(&seen(Some(body.as_deref())));
         match decision {
-            PullDecision::Fail => return Err(Problem::new("Its body isn't in the cloud.")),
+            PullDecision::Fail => {
+                sync.missing_bodies.lock().insert(
+                    id.clone(),
+                    (rev, scalar(row.get("bodyKey")), now_ms() + BACKOFF_MAX),
+                );
+                return Err(Problem::new("Its body isn't in the cloud."));
+            }
             PullDecision::KeepOurs { theirs_missing } => {
                 diag::warn(
                     "script",

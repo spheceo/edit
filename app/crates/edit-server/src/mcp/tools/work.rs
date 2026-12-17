@@ -1,6 +1,6 @@
 //! Work that runs on after the tool answers (edit_tools.ts): `export` starts one into Edit's exports folder (never over
 //! a file Edit didn't make), and `wait` waits once for what's running on a project (its export, its effects' renders,
-//! its removal of burned-in text, its slowed clips smoothing) for as long as it says it has left, at most 240 s (below
+//! its scan for or removal of burned-in text, its slowed clips smoothing) for as long as it says it has left, at most 240 s (below
 //! the model's prompt-cache TTL), instead of the agent reading the project again and again.
 //!
 //! A pasted link coming in and a B-roll import (`link`, `import`: coming.rs) are waited on too, a link a minute at a
@@ -124,12 +124,16 @@ fn exporting(app: &App, project: &str) -> Option<String> {
     })
 }
 
-/// The project's removal of burned-in text under way (its `clean` job), in words (edit_tools.ts `cleaningLine`).
+/// The project's scan for or removal of burned-in text under way (its `clean` job), in words (edit_tools.ts `cleaningLine`).
 fn cleaning(app: &App, project: &str) -> Option<(String, Option<u64>)> {
-    let row = app.jobs.get(&key_of("clean", project, ""))?;
-    if !row.live() {
-        return None;
-    }
+    let (row, action) = [("", "removing"), ("detect", "detecting")]
+        .into_iter()
+        .find_map(|(part, action)| {
+            app.jobs
+                .get(&key_of("clean", project, part))
+                .filter(|row| row.live())
+                .map(|row| (row, action))
+        })?;
     let now = chunk_progress(&row, crate::files::now_ms());
     let share = row
         .args
@@ -140,7 +144,7 @@ fn cleaning(app: &App, project: &str) -> Option<(String, Option<u64>)> {
     let eta = now.as_ref().and_then(|now| now.eta_s);
     #[allow(clippy::cast_possible_truncation)]
     let said = format!(
-        "removing burned-in text{}{}{}",
+        "{action} burned-in text{}{}{}",
         row.step
             .as_deref()
             .filter(|step| !step.is_empty())
@@ -278,4 +282,23 @@ pub async fn wait(call: ToolCall) -> Answer {
 /// Seconds as the agent reads them.
 pub fn seconds(value: f64) -> String {
     format!("{} s", fixed(value, 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn agent_wait_tracks_clean_detection_until_settled() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let key = app
+            .jobs
+            .begin("clean", "p", Default::default(), "detect", Some("file 1"));
+        let (line, _) = cleaning(&app, "p").unwrap();
+        assert!(line.contains("detecting burned-in text"));
+        assert!(line.contains("file 1"));
+        app.jobs.settle(&key, crate::jobs::State::Done, None, None);
+        assert!(cleaning(&app, "p").is_none());
+    }
 }

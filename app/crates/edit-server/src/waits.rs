@@ -12,10 +12,10 @@
 //! can't get (the job table's `waiting`, other than its turn at the encoder), or nothing has moved for 15 minutes.
 //!
 //! An agent's turn is read from the agent here (`turn_now`); with `send` (`edit do --wait`'s message id, #195) the
-//! turn waited on is that message's own, queued behind another or not. What isn't in this server yet (effects'
-//! renders, reviews and their cloud versions, scripts, the import's questions) is asked through `Others`,
-//! whose defaults say there's none of it here; each slice that brings one plugs it in with `Waits::use_others`. `full` never hangs on a share or upload that isn't happening
-//! (#166): with no cloud versions to read, it says so and ends.
+//! turn waited on is that message's own, queued behind another or not.
+//! `connect` links waits to the same live state as the project, script and review routes.
+
+mod live;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -216,7 +216,13 @@ pub struct Shared {
     pub newest: Option<u64>,
 }
 
-/// What waits ask of areas this server doesn't have yet. Every default says there's none of it here.
+/// Keep the app alive only for a check, never through its own wait registry.
+pub fn connect(app: &Arc<App>) {
+    app.waits
+        .use_others(Arc::new(live::Live(Arc::downgrade(app))));
+}
+
+/// Live work observed by waits. Tests can supply just the pieces they exercise.
 pub trait Others: Send + Sync {
     fn render_states(&self, _project: &str) -> Vec<RenderState> {
         Vec::new()
@@ -229,7 +235,9 @@ pub trait Others: Send + Sync {
         None
     }
     /// Starts the waiting renders that aren't queued or running.
-    fn ensure_rendering(&self, _project: &str, _effect: Option<&str>) {}
+    fn ensure_rendering(&self, _project: &str, _effect: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
     /// Effects drawing now, in words (for `idle`).
     fn drawing(&self) -> Vec<String> {
         Vec::new()
@@ -781,7 +789,9 @@ fn render_project(app: &App, project: &str, effect: Option<&str>, start: bool) -
     let waiting: Vec<&RenderState> = mine.iter().copied().filter(|one| !one.fresh).collect();
     // Starts any waiting render that isn't queued or running, so a wait never sits idle (#53).
     if start && waiting.iter().any(|one| one.state.is_none()) {
-        others.ensure_rendering(project, effect);
+        if let Err(why) = others.ensure_rendering(project, effect) {
+            return Outcome::failed(why);
+        }
     }
     let waiting_names = names(&waiting);
     let line = others
@@ -909,6 +919,7 @@ fn busy_word(kind: &str) -> Option<&'static str> {
         "thumbnail" => "Claude on a thumbnail",
         "playback" => "a smooth playback render",
         "clean" => "cleaning overlays",
+        "writer" => "Claude on a script",
         "script" | "missing" => "a script's import",
         "hunt" => "a script's footage search",
         _ => return None,
@@ -1167,39 +1178,65 @@ fn check_full(app: &App, spec: &Spec, project: &str) -> Result<Outcome, String> 
 
 fn check_clean(app: &App, spec: &Spec, project: &str) -> Outcome {
     let key = key_of("clean", project, "");
-    let job = app.jobs.get(&key);
+    let detect = key_of("clean", project, "detect");
     let recent = spec.since.saturating_sub(RECENT_MS);
-    if job.is_none() {
-        if let Some((at, cancelled)) = app.jobs.crossed_off_lately(&key) {
-            if at >= recent {
-                return if cancelled {
-                    Outcome::failed("the removal was cancelled")
-                } else {
-                    Outcome::done("the removal is done")
-                };
-            }
-        }
+    // Either operation can be running while the other still has a result on disk.
+    let job = [&detect, &key]
+        .into_iter()
+        .filter_map(|key| app.jobs.get(key))
+        .filter(|job| job.live() || job.updated_ms >= recent)
+        .max_by_key(|job| (job.live(), job.updated_ms));
+    let off = [&detect, &key]
+        .into_iter()
+        .filter_map(|id| {
+            app.jobs
+                .crossed_off_lately(id)
+                .map(|(at, cancelled)| (at, cancelled, id))
+        })
+        .filter(|(at, _, _)| {
+            *at >= recent
+                && job
+                    .as_ref()
+                    .is_none_or(|row| !row.live() && row.updated_ms < *at)
+        })
+        .max_by_key(|(at, _, _)| *at);
+    if let Some((_, cancelled, id)) = off {
+        let what = if id == &detect {
+            "the scan"
+        } else {
+            "the removal"
+        };
+        return if cancelled {
+            Outcome::failed(format!("{what} was cancelled"))
+        } else {
+            Outcome::done(format!("{what} is done"))
+        };
     }
-    let Some(job) = job.filter(|job| job.live() || job.updated_ms >= recent) else {
+    let Some(job) = job else {
         return Outcome::none(
-            "no removal of it is running or just ended (edit clean remove starts one)",
+            "no scan or removal is running or just ended (edit clean detect or remove starts one)",
         );
+    };
+    let (what, doing) = if job.key == detect {
+        ("the scan", "detecting")
+    } else {
+        ("the removal", "removing")
     };
     match job.state {
         State::Done => Outcome::done(format!(
-            "the removal is done{}",
+            "{what} is done{}",
             job.step
                 .as_ref()
                 .map_or_else(String::new, |step| format!(": {step}"))
         ))
         .with(json!({ "job": job.key })),
         State::GivenUp => Outcome::failed(format!(
-            "the removal was given up: {}",
+            "{what} was given up: {}",
             job.given_up.as_deref().unwrap_or("?")
         ))
         .with(json!({ "job": job.key })),
-        _ => stalled(app, Some(&job), "the removal")
-            .unwrap_or_else(|| Outcome::pending(job_line(&job, "removing")).with(job_data(&job))),
+        _ => stalled(app, Some(&job), what)
+            .unwrap_or_else(|| Outcome::pending(job_line(&job, doing)).with(job_data(&job))),
     }
 }
 

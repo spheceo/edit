@@ -70,6 +70,8 @@ pub struct Renders {
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// Failed renders by `project/name/key`: what was said and when.
     failed: Mutex<HashMap<String, (String, Instant)>>,
+    /// Code failures awaiting the next message, independent of retries and the render cooldown.
+    untold: Mutex<HashMap<String, HashMap<String, String>>>,
     preparing: Mutex<Vec<(String, Arc<AtomicBool>)>>,
     settling: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     slot: Arc<tokio::sync::Semaphore>,
@@ -81,6 +83,7 @@ impl Default for Renders {
         Self {
             running: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
+            untold: Mutex::default(),
             preparing: Mutex::default(),
             settling: Mutex::new(HashMap::new()),
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -91,6 +94,55 @@ impl Default for Renders {
 
 fn id(project: &str, name: &str, key: &str) -> String {
     format!("{project}/{name}/{key}")
+}
+
+/// Only errors drawing the effect itself can be its code's. A failed lease, placement, encoder,
+/// connection or browser startup must never send the agent off to rewrite a working effect.
+fn code_failure(said: &str) -> bool {
+    !crate::export_bar::out_of_space(said)
+        && ![
+            "could not reach Edit's relay",
+            "asked for and unanswered",
+            "Edit's server didn't answer",
+            "tiles stopped coming",
+            "tiles didn't come",
+            "map's tiles failed",
+            "this computer's browser has no WebGL",
+            "Chrome didn't start",
+            "Chrome has no page",
+            "Chrome's connection",
+            "Chrome closed",
+            "timed out",
+            "lost its drawing",
+            "didn't load in Chrome",
+            "Chrome drew nothing",
+            "needs Google Chrome",
+            "frames didn't join into a video",
+            "ffmpeg:",
+            "the project is gone",
+            "Permission denied",
+        ]
+        .iter()
+        .any(|part| said.contains(*part))
+}
+
+/// Drain once per project, including obsolete failures. Only current timeline code still needing a render matters.
+pub fn untold_failures(app: &App, project: &str) -> Vec<String> {
+    let Some(failures) = app.effects.renders.untold.lock().remove(project) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for effect in app.effects.needed(&app.store, project) {
+        let Some(current) = effect.current.filter(|_| !effect.fresh) else {
+            continue;
+        };
+        let name = effect.name;
+        if let Some(said) = failures.get(&id(project, &name, &current.key)) {
+            let said = said.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+            lines.push(format!("The {name} effect's render failed: {said}. Fix its code, then check it with look_at_effect."));
+        }
+    }
+    lines
 }
 
 /// Preparing a batch or the timeline video beneath it. Drop also unregisters failed requests.
@@ -545,6 +597,7 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
         return Err(Ended::Failed(why));
     }
     render.started.store(true, Ordering::Release);
+    let since = crate::files::now_ms();
     let drawn = {
         let app = Arc::clone(app);
         let render = Arc::clone(render);
@@ -555,7 +608,30 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
     let out = match drawn {
         Ok(out) => out,
         Err(_) if render.cancelled() => return Err(Ended::Cancelled),
-        Err(said) => return Err(Ended::Failed(said)),
+        Err(said) => {
+            let reach = app.relay.reach();
+            if code_failure(&said)
+                && app
+                    .effects
+                    .served
+                    .network_trouble(
+                        &render.project,
+                        &render.name,
+                        since,
+                        Some((reach.failed_at, reach.failed)),
+                    )
+                    .is_none()
+            {
+                app.effects
+                    .renders
+                    .untold
+                    .lock()
+                    .entry(render.project.clone())
+                    .or_default()
+                    .insert(id(&render.project, &render.name, &render.key), said.clone());
+            }
+            return Err(Ended::Failed(said));
+        }
     };
     if render.cancelled() {
         return Err(Ended::Cancelled);
@@ -1221,6 +1297,16 @@ pub fn render_line(app: &App, project: &str, name: &str) -> Option<String> {
         .current
         .as_ref()
         .and_then(|current| app.effects.renders.state(project, name, &current.key));
+    if state
+        .as_deref()
+        .is_some_and(|line| line.starts_with("its render failed"))
+    {
+        if let Some(current) = &effect.current {
+            if let Some(pending) = app.effects.renders.untold.lock().get_mut(project) {
+                pending.remove(&id(project, name, &current.key));
+            }
+        }
+    }
     Some(with_fonts(match state {
         None => "Its render follows a few seconds after the code stops changing; until then the viewer plays the code live, and Edit's frames (render_frame, contact_sheet) draw it live from its code.".to_owned(),
         Some(state) => format!("Its render: {state}."),
@@ -1254,6 +1340,21 @@ pub fn engine_of(page: &Page) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_code_failures_ask_for_an_effect_fix() {
+        assert!(code_failure("its page has no window.seek(t)"));
+        for error in [
+            "ffmpeg: encoder refused the session",
+            "Chrome closed",
+            "the map's tiles failed",
+            "No space left on device (os error 28)",
+            "its window.ready was rejected (this computer's browser has no WebGL)",
+            "could not reach Edit's relay",
+        ] {
+            assert!(!code_failure(error), "{error}");
+        }
+    }
 
     #[test]
     fn encode_args_are_effects_ts() {

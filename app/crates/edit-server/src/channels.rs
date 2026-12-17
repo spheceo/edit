@@ -567,6 +567,10 @@ pub async fn active_channel(app: &App, key: &str) -> ApiResult<Value> {
     Ok(channel)
 }
 
+/// A channel their token doesn't carry, never named (Sphe, Dec 17: errors show no channel outside their permissions).
+pub const NOT_GIVEN: &str =
+    "That channel isn't given to your account yet: ask an admin to give it to you at accounts.spheceo.com.";
+
 /// Whether this person's token carries `keys` (a channel given since it was issued is in mamagi's grants at once
 /// but in the token only when it's renewed): a fresh token asked for once a minute at most when one is missing.
 pub async fn token_carries(app: &App, keys: &[String]) -> bool {
@@ -631,13 +635,7 @@ pub async fn create_channel_project(
     let style = style_of(&channel);
     let channel_key = key_of(&channel).to_owned();
     if !token_carries(app, std::slice::from_ref(&channel_key)).await {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            format!(
-                "{} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.",
-                title_of(&channel)
-            ),
-        ));
+        return Err(ApiError::new(StatusCode::FORBIDDEN, NOT_GIVEN));
     }
     let compilation = body.boolean("compilation")?;
     let form = body.string("form")?;

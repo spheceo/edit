@@ -127,7 +127,7 @@ export function workOf(summary: unknown): string | null {
 
 const refuse = (what: string) => json(403, { error: `Your account can't ${what}. Ask an admin at accounts.spheceo.com.` });
 
-export const SCRIPT_UNAVAILABLE = "This script isn't available to your account: an admin can give you its kind of script at accounts.spheceo.com.";
+export const SCRIPT_UNAVAILABLE = "This script isn't available to your account: ask an admin at accounts.spheceo.com.";
 
 /** The work a script is, exactly as Script mode's can.ts reads it (no kind, or one it doesn't know: an interrogation). */
 export function scriptWork(summary: unknown): string {

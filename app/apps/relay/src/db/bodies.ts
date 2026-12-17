@@ -77,7 +77,7 @@ export const uploadUrlPort: [string, Port] = [
     async run(ctx, args) {
       only(args, ["caller"]);
       const caller = callerOf(args);
-      if (caller && !editsVideo(caller)) throw forbidden("Your account doesn't edit video: an admin can give you a kind of video at accounts.spheceo.com.");
+      if (caller && !editsVideo(caller)) throw forbidden("Your account doesn't edit video: ask an admin for a channel at accounts.spheceo.com.");
       return await uploadUrl(ctx, caller?.sub ?? "");
     },
   },

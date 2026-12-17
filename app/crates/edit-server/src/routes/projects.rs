@@ -98,10 +98,9 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
         return made.await;
     }
     if !crate::kinds::may_start(style, app.store.signed.granted().as_deref()) {
-        let kind = format!("edit.{}", crate::kinds::style_name(style));
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            crate::kinds::cant_make(&kind),
+            crate::kinds::CANT_MAKE,
         ));
     }
     let live = blocking(move || {

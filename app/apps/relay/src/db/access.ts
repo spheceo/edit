@@ -74,7 +74,7 @@ export const holdsAnyChannel = (caller: Caller) => any(caller, "channel.");
 
 // ---------------------------------------------------------------- Edit's projects
 
-export const PROJECT_UNAVAILABLE = "This project isn't available to your account: an admin can give you its kind of video at accounts.spheceo.com.";
+export const PROJECT_UNAVAILABLE = "This project isn't available to your account: ask an admin at accounts.spheceo.com.";
 
 export type Shape = { style: string; subtitles: boolean; footageOnly: boolean; channel?: string };
 
@@ -129,11 +129,11 @@ export async function needProject(source: Source, caller: Caller | undefined, pr
 /** Footage (`editMedia`) is for who edits or writes (a channel's work included). */
 export const usesFootage = (caller: Caller) => editsVideo(caller) || any(caller, "scripts.");
 
-export const NO_FOOTAGE = "Your account doesn't edit video or write scripts, so it has no footage: an admin can give you a kind of video or script at accounts.spheceo.com.";
+export const NO_FOOTAGE = "Your account doesn't edit video or write scripts, so it has no footage: ask an admin for a channel at accounts.spheceo.com.";
 
 // ---------------------------------------------------------------- Scripts
 
-export const SCRIPT_UNAVAILABLE = "This script isn't available to your account: an admin can give you its kind of script at accounts.spheceo.com.";
+export const SCRIPT_UNAVAILABLE = "This script isn't available to your account: ask an admin at accounts.spheceo.com.";
 
 /** Some kind of script work. */
 export const writesScripts = (caller: Caller) => any(caller, "scripts.");
@@ -213,9 +213,9 @@ export async function scriptSummary(source: Source, scriptId: string): Promise<u
 
 export const WORKSPACES = new Set(["interrogation", "bodycam"]);
 
-export const NO_IDEAS = "Your account can't work on ideas yet: an admin can give you Interrogation or bodycam ideas at accounts.spheceo.com.";
-export const NOT_THIS_WORKSPACE = "This idea isn't available to your account: an admin can give you its workspace's ideas at accounts.spheceo.com.";
-export const THUMBNAIL_UNAVAILABLE = "This thumbnail isn't available to your account: an admin can give you its workspace's ideas at accounts.spheceo.com.";
+export const NO_IDEAS = "Your account can't work on ideas yet: ask an admin for a channel at accounts.spheceo.com.";
+export const NOT_THIS_WORKSPACE = "This idea isn't available to your account: ask an admin at accounts.spheceo.com.";
+export const THUMBNAIL_UNAVAILABLE = "This thumbnail isn't available to your account: ask an admin at accounts.spheceo.com.";
 
 /** Whether the caller works on ideas at all: an `ideas.*` capability, a channel given, or an admin. */
 export const mayIdeas = (caller: Caller) => any(caller, "ideas.") || holdsAnyChannel(caller);

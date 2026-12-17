@@ -739,15 +739,12 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         if !crate::channels::token_carries(app, &[crate::channels::key_of(channel).to_owned()])
             .await
         {
-            return Err(format!("{} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.",crate::channels::title_of(channel)));
+            return Err(crate::channels::NOT_GIVEN.to_owned());
         }
     }
     let granted = app.store.signed.granted();
     if channel.is_none() && !crate::kinds::may_edit(style, granted.as_deref()) {
-        return Err(crate::kinds::cant_make(&format!(
-            "edit.{}",
-            crate::kinds::style_name(style)
-        )));
+        return Err(crate::kinds::CANT_MAKE.to_owned());
     }
     let frame = match &channel {
         Some(channel) => crate::channels::frame_of(

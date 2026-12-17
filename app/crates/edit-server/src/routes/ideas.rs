@@ -39,8 +39,8 @@ use crate::ideas::policy::{
 };
 use crate::ideas::run::{self, Options};
 use crate::ideas::types::{
-    footage_in, footage_kind, fresh, short_id, workspace_name, Card, Changes, Duplicate, Footage,
-    Fresh, Idea, Image, Source, Title, WORKSPACES,
+    footage_in, footage_kind, fresh, short_id, Card, Changes, Duplicate, Footage, Fresh, Idea,
+    Image, Source, Title, WORKSPACES,
 };
 use crate::ideas::{
     board, by, cloud, frames, may_idea, may_ideas, may_workspace, sources, workspaces_of, youtube,
@@ -69,7 +69,11 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/ideas/{id}/images/{image}", get(image))
 }
 
-const NO_IDEAS: &str = "Your account can't work on ideas yet: an admin can give you Interrogation or bodycam ideas at accounts.spheceo.com.";
+const NO_IDEAS: &str =
+    "Your account can't work on ideas yet: ask an admin for a channel at accounts.spheceo.com.";
+/// An idea that isn't theirs, never naming its workspace or its channel.
+const NOT_THEIR_IDEA: &str =
+    "This idea isn't available to your account: ask an admin at accounts.spheceo.com.";
 const PICTURE_LIMIT: usize = 16 * 1024 * 1024;
 const JSON_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -85,13 +89,7 @@ fn guard_workspace(app: &App, workspace: &str) -> ApiResult<()> {
     if may_workspace(workspace, app.store.signed.granted().as_deref()) {
         return Ok(());
     }
-    Err(ApiError::new(
-        StatusCode::FORBIDDEN,
-        format!(
-            "Your account can't work on {} ideas: an admin can give you them at accounts.spheceo.com.",
-            workspace_name(workspace)
-        ),
-    ))
+    Err(ApiError::new(StatusCode::FORBIDDEN, NOT_THEIR_IDEA))
 }
 
 /// Refuses an idea that isn't theirs: of a channel not given to them, or of a workspace they don't work on.
@@ -102,7 +100,7 @@ fn guard_idea(app: &App, idea: &Idea) -> ApiResult<()> {
             idea.channel.as_deref(),
             app.store.signed.granted().as_deref(),
         ) {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "This idea is for a channel you haven't been given: an admin can give you it at accounts.spheceo.com."));
+            return Err(ApiError::new(StatusCode::FORBIDDEN, NOT_THEIR_IDEA));
         }
         return Ok(());
     }
@@ -423,15 +421,9 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> ApiResult<Resp
     };
     let channel_key = channel.as_ref().map(|one| channels::key_of(one).to_owned());
     match (&channel, &channel_key) {
-        (Some(channel), Some(key)) => {
+        (Some(_), Some(key)) => {
             if !channels::token_carries(&app, std::slice::from_ref(key)).await {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "{} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.",
-                        channels::title_of(channel)
-                    ),
-                ));
+                return Err(ApiError::new(StatusCode::FORBIDDEN, channels::NOT_GIVEN));
             }
         }
         _ => guard_workspace(&app, &workspace)?,

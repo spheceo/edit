@@ -476,7 +476,7 @@ impl Store {
         let shape = shape_of(&live.project);
         let given = self.signed.granted();
         (!crate::kinds::may_work(&shape, given.as_deref()))
-            .then(|| crate::kinds::unavailable(Some(&shape), given.as_deref()))
+            .then(|| crate::kinds::UNAVAILABLE.to_owned())
     }
 
     /// A change the signed-in person may not make to a project (kinds.rs `refusal_of`).

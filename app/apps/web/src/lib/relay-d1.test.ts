@@ -203,7 +203,7 @@ describe("the relay on D1", () => {
     // (Convex's forbidden, a 403 as the relay always made it.)
     const refused = await convexCall(env, "mutation", "edit:uploadUrl", {}, NO_VIDEO);
     expect(refused.status).toBe(403);
-    expect(await refused.json()).toEqual({ error: "Your account doesn't edit video: an admin can give you a kind of video at accounts.spheceo.com." });
+    expect(await refused.json()).toEqual({ error: "Your account doesn't edit video: ask an admin for a channel at accounts.spheceo.com." });
   });
 
   it("an upload URL lasts an hour", async () => {

@@ -82,7 +82,7 @@ export function mayWork(shape: Shape, given: Set<string> | null): boolean {
   return given.has("video.subtitles") && (shape.subtitles || shape.footageOnly);
 }
 
-export const UNAVAILABLE = "This project isn't available to your account: an admin can give you its kind of video at accounts.spheceo.com.";
+export const UNAVAILABLE = "This project isn't available to your account: ask an admin at accounts.spheceo.com.";
 
 /** The `edit:` functions Edit calls, each as its kind. */
 export const EDIT_CALLS = new Map<string, string>([
@@ -147,7 +147,7 @@ export const THUMBNAILS = "edit/thumbnails/";
  */
 export function ideaRefused(found: Caller, key: string): string | null {
   if ((!key.startsWith(IDEAS) && !key.startsWith(THUMBNAILS)) || found.kind !== "person" || found.admin || found.perms.some((perm) => perm.startsWith("ideas.")) || holdsAnyChannel(found.perms)) return null;
-  return "Your account can't work on ideas yet: an admin can give you Interrogation ideas at accounts.spheceo.com.";
+  return "Your account can't work on ideas yet: ask an admin for a channel at accounts.spheceo.com.";
 }
 
 /**

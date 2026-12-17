@@ -294,13 +294,7 @@ async fn move_project(
     if !has_channel {
         let channel = channels::active_channel(&app, &key).await?;
         if !channels::token_carries(&app, &[key_of(&channel).to_owned()]).await {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "{} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.",
-                    title_of(&channel)
-                ),
-            ));
+            return Err(ApiError::new(StatusCode::FORBIDDEN, channels::NOT_GIVEN));
         }
         let moved = channels::convert(&app, &id, &channel).await?;
         return Ok(ok(json!({ "project": moved })));
@@ -511,10 +505,7 @@ async fn restore(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiRes
     if channel.get("masked") == Some(&Value::Bool(true)) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            format!(
-                "Only someone who sees {} in full can bring it back: ask an admin.",
-                title_of(&channel)
-            ),
+            "Only someone who sees this channel in full can bring it back: ask an admin.",
         ));
     }
     let channel_key = key_of(&channel).to_owned();

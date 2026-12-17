@@ -97,10 +97,9 @@ async fn attach(
             live.project.channel.as_deref(),
             given.as_deref(),
         ) {
-            let style = crate::kinds::style_name(live.project.style);
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
-                crate::kinds::cant_make(&format!("edit.{style}")),
+                crate::kinds::CANT_MAKE,
             ));
         }
     }

@@ -2662,10 +2662,7 @@ async fn download(app: &Arc<App>, id: &str) -> Result<(), Refused> {
         let shape = cloud_shape(&meta.summary);
         let granted = app.store.signed.granted();
         if !crate::kinds::may_work(&shape, granted.as_deref()) {
-            return Err(Refused::new(
-                403,
-                crate::kinds::unavailable(Some(&shape), granted.as_deref()),
-            ));
+            return Err(Refused::new(403, crate::kinds::UNAVAILABLE));
         }
         let (project, _) = remote_download(app, &meta.body_url)
             .await

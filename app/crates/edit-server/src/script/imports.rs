@@ -425,15 +425,10 @@ async fn made_of(app: &App, body: &Value) -> ApiResult<Made> {
         });
     };
     let key = crate::channels::key_of(&found).to_owned();
-    let title = found
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or(&key)
-        .to_owned();
     if !crate::channels::token_carries(app, std::slice::from_ref(&key)).await {
         return Err(ApiError::new(
             axum::http::StatusCode::FORBIDDEN,
-            format!("{title} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com."),
+            crate::channels::NOT_GIVEN,
         ));
     }
     Ok(Made {

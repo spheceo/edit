@@ -33,7 +33,7 @@ function laterKey(key: string): string {
 }
 
 async function needLater(db: Parameters<typeof mayLater>[0], caller: PortCaller | undefined, key: string) {
-  if (caller && !(await mayLater(db, caller, key))) throw forbidden("That isn't available to your account: an admin can give you its kind at accounts.spheceo.com.");
+  if (caller && !(await mayLater(db, caller, key))) throw forbidden("That isn't available to your account: ask an admin at accounts.spheceo.com.");
 }
 
 const listLater: Port = {

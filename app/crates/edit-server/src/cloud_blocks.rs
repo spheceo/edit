@@ -84,6 +84,7 @@ pub type Sign = Arc<dyn Fn() -> BoxFuture<'static, Result<String, String>> + Sen
 pub struct Source {
     pub edge: Sign,
     pub direct: Option<Sign>,
+    pub missing: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// How long things wait (tests make them short).
@@ -923,10 +924,21 @@ impl Blocks {
         let priority = self.signing.lock().remove(id).unwrap_or(priority);
         let edge = edge?;
         let _slot = self.slot(id, priority, key).await?;
-        let got = self
+        let got = match self
             .fetch_block(&edge, source.direct.as_ref(), index * BLOCK, hedge)
             .await
-            .map_err(|error| error.message)?;
+        {
+            Ok(got) => got,
+            Err(error) => {
+                if error.status == Some(404) {
+                    if let Some(missing) = &source.missing {
+                        self.discard_blocks(key).await;
+                        missing();
+                    }
+                }
+                return Err(error.message);
+            }
+        };
         let folder = folder_of(&self.root, key);
         let keepable = self.keepable();
         let (bytes, key_owned) = (got.bytes.clone(), key.to_owned());
@@ -1133,6 +1145,21 @@ impl Blocks {
     /// The object's size, once its first block has said it. Blocking.
     pub fn size_of(&self, key: &str) -> Option<u64> {
         meta_of(&folder_of(&self.root, key)).map(|meta| meta.size)
+    }
+
+    /// A lost effect render may return with different bytes at the same key.
+    async fn discard_blocks(&self, key: &str) {
+        let _ = tokio::fs::remove_dir_all(folder_of(&self.root, key)).await;
+        let prefix = format!("{key}#");
+        let mut held = self.held.lock();
+        held.blocks.retain(|id, _| !id.starts_with(&prefix));
+        held.order.retain(|id| !id.starts_with(&prefix));
+        held.bytes = held.blocks.values().map(Bytes::len).sum();
+        let mut indexes = self.indexes.lock();
+        if let Some((_, index)) = indexes.known.remove(key) {
+            indexes.bytes -= index.map_or(0, |one| one.bytes);
+            indexes.order.retain(|one| one != key);
+        }
     }
 
     /// About how many of the object's bytes are kept here in blocks. Blocking.

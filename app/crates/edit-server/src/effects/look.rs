@@ -683,6 +683,78 @@ pub fn draw_frames(
     Ok((key, files))
 }
 
+/// A media look reads the render when available, or draws only the requested frames from code.
+#[derive(Clone)]
+pub(crate) struct MediaFrames {
+    pub media: edit_core::Media,
+    cache: PathBuf,
+    source: Option<(Arc<App>, String, String)>,
+}
+
+impl MediaFrames {
+    pub async fn new(app: &Arc<App>, project: &str, media: edit_core::Media) -> Self {
+        let source = if crate::effect_cloud::missing_for_look(app, project, &media).await {
+            super::versions::bring(app, project).await;
+            media
+                .effect
+                .as_ref()
+                .map(|name| (Arc::clone(app), project.to_owned(), name.clone()))
+        } else {
+            None
+        };
+        Self {
+            media,
+            cache: app.store.cache_dir(),
+            source,
+        }
+    }
+
+    pub fn draws_from_code(&self) -> bool {
+        self.source.is_some()
+    }
+
+    pub fn frames(
+        &self,
+        times: &[f64],
+        side: u32,
+    ) -> Result<Vec<edit_engine::render::RgbaImage>, String> {
+        use edit_engine::render::media_frames_at;
+        let Some((app, project, name)) = &self.source else {
+            return media_frames_at(&self.media, Some(&self.cache), times, side);
+        };
+        let live = app.store.get(project).ok_or("no such project")?;
+        let fps = live.project.fps();
+        let count = (self.media.duration * fps - 1e-6).ceil().max(1.0);
+        let indexes: Vec<_> = times
+            .iter()
+            .map(|time| (time * fps + 1e-6).floor().clamp(0.0, count - 1.0) as u64)
+            .collect();
+        let (_, frames) = draw_frames(app, project, name, &indexes)?;
+        let files: std::collections::HashMap<_, _> = frames.into_iter().collect();
+        let mut still = self.media.clone();
+        still.kind = edit_core::MediaKind::Image;
+        still.width = live.project.settings.width;
+        still.height = live.project.settings.height;
+        still.cloud = None;
+        still.stacked_alpha = false;
+        indexes
+            .into_iter()
+            .zip(times)
+            .map(|(index, time)| {
+                still.path = files
+                    .get(&index)
+                    .ok_or("effect drew no frame")?
+                    .to_string_lossy()
+                    .into_owned();
+                media_frames_at(&still, Some(&self.cache), &[*time], side)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "effect drew no frame".to_owned())
+            })
+            .collect()
+    }
+}
+
 /// The frames drawn on demand nobody will read again: `name`'s other versions after five minutes, any effect's after
 /// an hour untouched, any project's after a day.
 fn sweep_drawn(app: &App, project: &str, name: &str, key: &str) {

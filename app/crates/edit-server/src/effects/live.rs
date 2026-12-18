@@ -5,10 +5,11 @@
 //! What can't be drawn here (its code isn't on this computer, its page fails) is said in `Shown::missing`, and the
 //! frame is drawn as ever.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use edit_core::{ClipContent, MediaKind, Project};
+use futures_util::{stream, StreamExt};
 use serde::Serialize;
 
 use crate::store::Live;
@@ -48,7 +49,7 @@ pub async fn projects_for(
     frames: &[i64],
 ) -> Option<(Vec<Option<Project>>, Shown)> {
     let project = &live.project;
-    let graphics: std::collections::HashSet<&str> = project
+    let graphics: HashSet<&str> = project
         .media
         .iter()
         .filter(|media| media.effect.is_some())
@@ -67,6 +68,31 @@ pub async fn projects_for(
     if graphics.is_empty() || !project.clips.iter().any(shows) {
         return None;
     }
+    let visible: HashSet<_> = project
+        .clips
+        .iter()
+        .filter(|clip| shows(clip))
+        .filter_map(|clip| clip.media_id())
+        .collect();
+    let visible: Vec<_> = project
+        .media
+        .iter()
+        .filter(|media| visible.contains(media.id.as_str()))
+        .cloned()
+        .collect();
+    let lost: HashSet<_> = stream::iter(visible)
+        .map(|media| async move {
+            crate::effect_cloud::missing_for_look(app, &project.id, &media)
+                .await
+                .then_some(media.id)
+        })
+        .buffer_unordered(4)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+    if !lost.is_empty() {
+        super::versions::bring(app, &project.id).await;
+    }
     let stale: Vec<super::Needed> = {
         let app = Arc::clone(app);
         let id = project.id.clone();
@@ -74,7 +100,7 @@ pub async fn projects_for(
             .await
             .ok()?
             .into_iter()
-            .filter(|effect| !effect.fresh)
+            .filter(|effect| !effect.fresh || lost.contains(effect.media.id.as_str()))
             .collect()
     };
     if stale.is_empty() {

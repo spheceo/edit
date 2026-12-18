@@ -15,6 +15,7 @@ use edit_engine::sheet;
 use serde_json::Value;
 
 use super::common::{blocking, fixed, floor, live};
+use crate::effects::look::MediaFrames;
 use crate::mcp::registry::{image, int_of, text, Answer, Content, ToolCall};
 use crate::store::Live;
 use crate::App;
@@ -488,14 +489,14 @@ impl Zoom {
 
 /// A sheet of `media`'s frames at `times` (seconds of the file), budgeted and laid out as asked (blocking).
 fn media_sheet(
-    media: &Media,
-    cache: &Path,
+    source: &MediaFrames,
     times: &[f64],
     budget: u32,
     columns: Option<u32>,
     zoom: Option<Zoom>,
 ) -> Result<RgbaImage, String> {
     edit_engine::util::with_below(true, || {
+        let media = &source.media;
         let plan = sheet::plan(
             times.len().max(1),
             zoom.map_or((media.width.max(2), media.height.max(2)), |z| (z.w, z.h)),
@@ -507,20 +508,16 @@ fn media_sheet(
         let images = if let Some(z) = zoom {
             let mut cropped = Vec::new();
             for time in times {
-                let image = render::media_frames_at(
-                    media,
-                    Some(cache),
-                    &[*time],
-                    media.width.max(media.height),
-                )?
-                .into_iter()
-                .next()
-                .ok_or("no frame decoded")?;
+                let image = source
+                    .frames(&[*time], media.width.max(media.height))?
+                    .into_iter()
+                    .next()
+                    .ok_or("no frame decoded")?;
                 cropped.push(render::downscale(&z.crop(image)?, side));
             }
             cropped
         } else {
-            render::media_frames_at(media, Some(cache), times, side)?
+            source.frames(times, side)?
         };
         let labels: Vec<String> = (1..=images.len()).map(|n| n.to_string()).collect();
         Ok(sheet::compose(&images, &labels, Some(times), &plan))
@@ -595,12 +592,14 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
     )
     .unwrap_or(12);
     let zoom = Zoom::of(&call, &media)?;
+    let source = MediaFrames::new(&call.app, &call.project, media).await;
+    let media = &source.media;
     let cache = call.app.store.cache_dir();
     if call.flag("every_frame") == Some(true)
         || call.string("detail") == Some("full")
         || call.args.get("times").is_some_and(Value::is_array)
     {
-        return study(&call, media, cache, start, end, count).await;
+        return study(&call, source, start, end, count).await;
     }
     let (budget, columns) = sheet_args(&call, count);
     let fps = if media.kind == MediaKind::Video && media.fps > 0.0 {
@@ -623,7 +622,10 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
             }
         })
         .collect();
-    let raw = if call.string("pick") == Some("auto") && media.kind == MediaKind::Video {
+    let raw = if call.string("pick") == Some("auto")
+        && media.kind == MediaKind::Video
+        && !source.draws_from_code()
+    {
         let path = media.path.clone();
         let scan_cache = cache.clone();
         let picks = blocking(move || {
@@ -656,22 +658,16 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
             .join(", ")
     );
     Ok(blocking(move || {
-        let composed = media_sheet(&media, &cache, &decode, budget, columns, zoom)?;
+        let composed = media_sheet(&source, &decode, budget, columns, zoom)?;
         picture(&composed, caption)
     })
     .await?)
 }
 
 /// A reference studied frame by frame (edit_tools.ts `studyMedia`).
-async fn study(
-    call: &ToolCall,
-    media: Media,
-    cache: std::path::PathBuf,
-    start: f64,
-    end: f64,
-    count: usize,
-) -> Answer {
-    let zoom = Zoom::of(call, &media)?;
+async fn study(call: &ToolCall, source: MediaFrames, start: f64, end: f64, count: usize) -> Answer {
+    let media = &source.media;
+    let zoom = Zoom::of(call, media)?;
     let full = call.string("detail") == Some("full");
     let every = call.flag("every_frame") == Some(true);
     let most = if full {
@@ -759,13 +755,12 @@ async fn study(
     let mut out: Vec<Content> = Vec::new();
     if full {
         for time in times {
-            let media = media.clone();
-            let cache = cache.clone();
+            let source = source.clone();
             let at = decode_at(time);
             let caption = format!("{}: {}, at full size", media.id, said(time));
             out.extend(
                 blocking(move || {
-                    let composed = media_sheet(&media, &cache, &[at], FULL_BUDGET, None, zoom)?;
+                    let composed = media_sheet(&source, &[at], FULL_BUDGET, None, zoom)?;
                     picture(&composed, caption)
                 })
                 .await?,
@@ -804,11 +799,10 @@ async fn study(
                     .join(", ")
             };
             let caption = format!("{}: {what}, left-to-right then down", media.id);
-            let media = media.clone();
-            let cache = cache.clone();
+            let source = source.clone();
             out.extend(
                 blocking(move || {
-                    let composed = media_sheet(&media, &cache, &decoded, budget, columns, zoom)?;
+                    let composed = media_sheet(&source, &decoded, budget, columns, zoom)?;
                     picture(&composed, caption)
                 })
                 .await?,

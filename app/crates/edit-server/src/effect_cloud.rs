@@ -9,13 +9,13 @@
 //! start and hourly: a render replaced by one in the cloud, of an effect no longer on the timeline, or of a deleted
 //! project; and what a render that stopped left (its frames, a join cut short), an hour on.
 //!
-//! Repairs keep their source version in the media's effect_key but use a new
-//! cloud object. A rejected project save cannot damage a previously shared render.
+//! Manual replacements use a new cloud object. When R2 loses a named render,
+//! its project's lock holder can redraw it at the original key, at most once an hour.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -30,6 +30,119 @@ const WORK_LEFT_MS: u64 = 3_600_000;
 const SETTLED_MS: u64 = 3_600_000;
 /// How long a look for a render in the cloud may take.
 const LOOK: Duration = Duration::from_secs(5);
+const REPAIR_AGAIN: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+pub(crate) struct Repairs(parking_lot::Mutex<BTreeMap<String, Instant>>);
+
+/// A confirmed project lease, including one held while the project is only being viewed.
+pub(crate) fn may_repair(app: &App, project: &str) -> bool {
+    let projects = &app.cloud_projects;
+    let (now, timing) = (projects.now(), projects.timing());
+    projects.with(project, |entry| {
+        entry.lock == crate::cloud_projects::Lock::Held
+            && entry
+                .background_refusal(app.cloud.enabled(), true, now, &timing)
+                .is_none()
+    }) == Some(true)
+}
+
+pub(crate) fn render_project(key: &str) -> Option<&str> {
+    let (project, _) = key.strip_prefix("edit/exports/")?.split_once('/')?;
+    is_render(project, key).then_some(project)
+}
+
+/// A HEAD or range read missed. Check R2 itself before drawing, since the edge can also answer 404.
+pub(crate) fn lost(app: &Arc<App>, key: &str) {
+    let Some(project) = render_project(key) else {
+        return;
+    };
+    if !may_repair(app, project) {
+        return;
+    }
+    let Some(name) = effect_of(key) else {
+        return;
+    };
+    let Some(live) = app.store.cached(project) else {
+        return;
+    };
+    if !live
+        .project
+        .media
+        .iter()
+        .any(|media| names_render(media, &name, key))
+    {
+        return;
+    }
+    {
+        let mut tried = app.effects.renders.repairs.0.lock();
+        tried.retain(|_, at| at.elapsed() < REPAIR_AGAIN);
+        if tried.contains_key(key) {
+            return;
+        }
+        tried.insert(key.to_owned(), Instant::now());
+    }
+    let (app, project, key) = (Arc::clone(app), project.to_owned(), key.to_owned());
+    tokio::spawn(async move {
+        if missing(&app, &key).await {
+            crate::effects::render::repair_missing(&app, &project, &name, &key).await;
+        } else {
+            app.effects.renders.repairs.0.lock().remove(&key);
+        }
+    });
+}
+
+pub(crate) fn names_render(media: &edit_core::Media, name: &str, key: &str) -> bool {
+    media.effect.as_deref() == Some(name)
+        && media.effect_key.is_some()
+        && media
+            .cloud
+            .as_ref()
+            .is_some_and(|cloud| cloud.original == key)
+}
+
+pub(crate) async fn missing(app: &App, key: &str) -> bool {
+    matches!(
+        tokio::time::timeout(LOOK, head(app, key)).await,
+        Ok(Ok(None))
+    )
+}
+
+pub(crate) async fn head(
+    app: &App,
+    key: &str,
+) -> Result<Option<crate::cloud::Head>, crate::cloud::CloudError> {
+    match app.cloud.head(key).await {
+        Err(crate::cloud::CloudError::Service(error))
+            if error.status() == Some(404) && render_project(key).is_some() =>
+        {
+            Ok(None)
+        }
+        answer => answer,
+    }
+}
+
+/// A look can draw these frames from code even on a machine that does not hold the write lock.
+pub(crate) async fn missing_for_look(
+    app: &Arc<App>,
+    project: &str,
+    media: &edit_core::Media,
+) -> bool {
+    let Some(key) = media.cloud.as_ref().map(|cloud| cloud.original.as_str()) else {
+        return media.effect.is_some() && !crate::files::is_file(Path::new(&media.path));
+    };
+    if media.effect.is_none()
+        || !is_render(project, key)
+        || crate::files::is_file(Path::new(&media.path))
+        || crate::files::is_file(&cache_path(&app.store.cache_dir(), key))
+        || !app.cloud.enabled()
+        || !missing(app, key).await
+    {
+        return false;
+    }
+    lost(app, key);
+    true
+}
 
 type Known = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 

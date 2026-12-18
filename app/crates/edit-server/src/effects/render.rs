@@ -41,6 +41,8 @@ use serde_json::{json, Value};
 
 use super::{folder, look, Frame, ENTRY, FAST_ENTRY};
 use crate::browser::{self, Opening, Page, Stuck, WAITS};
+use crate::cloud_media::RenderUpload;
+use crate::effect_cloud::{self, names_render};
 use crate::events::Severity;
 use crate::App;
 
@@ -85,7 +87,7 @@ pub struct Running {
     pub project: String,
     pub name: String,
     pub key: String,
-    replacing: bool,
+    upload: RenderUpload,
     cancelled: AtomicBool,
     pub drawn: AtomicU64,
     pub frames: AtomicU64,
@@ -96,6 +98,17 @@ pub struct Running {
 }
 
 impl Running {
+    fn replacing(&self) -> bool {
+        !matches!(self.upload, RenderUpload::New)
+    }
+
+    fn holds_project(&self, app: &App) -> bool {
+        match &self.upload {
+            RenderUpload::Restore(_) => effect_cloud::may_repair(app, &self.project),
+            _ => app.cloud_projects.holds_here(&self.project),
+        }
+    }
+
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -104,6 +117,7 @@ impl Running {
 /// The renders here.
 pub struct Renders {
     running: Mutex<HashMap<String, Arc<Running>>>,
+    pub(crate) repairs: effect_cloud::Repairs,
     /// Failed renders by `project/name/key`: what was said and when.
     failed: Mutex<HashMap<String, (String, Instant)>>,
     /// Code failures awaiting the next message, independent of retries and the render cooldown.
@@ -118,6 +132,7 @@ impl Default for Renders {
     fn default() -> Self {
         Self {
             running: Mutex::new(HashMap::new()),
+            repairs: effect_cloud::Repairs::default(),
             failed: Mutex::new(HashMap::new()),
             untold: Mutex::default(),
             preparing: Mutex::default(),
@@ -508,7 +523,12 @@ pub async fn start_renders(
             }
         }
         super::versions::keep(app, project, &one.name, &current.key, "settled");
-        queue_render(app, project, &one.name, &current.key, force);
+        let upload = if force {
+            RenderUpload::Replace
+        } else {
+            RenderUpload::New
+        };
+        queue_render(app, project, &one.name, &current.key, upload);
         started.push(one.name.clone());
     }
     let mut answer =
@@ -554,7 +574,37 @@ pub fn renders_dir(app: &App, project: &str) -> PathBuf {
 
 /// Starts effect `name`'s render of code `key` (one at a time: it waits its turn), unless one is under way.
 pub fn render_now(app: &Arc<App>, project: &str, name: &str, key: &str) -> Option<Arc<Running>> {
-    queue_render(app, project, name, key, false)
+    queue_render(app, project, name, key, RenderUpload::New)
+}
+
+/// Keep the existing lease while finding and queuing the code for the lost render.
+pub(crate) async fn repair_missing(app: &Arc<App>, project: &str, name: &str, key: &str) {
+    let Ok(_work) = app.effects.renders.begin_preparation(project) else {
+        return;
+    };
+    if !effect_cloud::may_repair(app, project) {
+        return;
+    }
+    super::versions::bring(app, project).await;
+    let (app, project, name, key) = (
+        Arc::clone(app),
+        project.to_owned(),
+        name.to_owned(),
+        key.to_owned(),
+    );
+    let _ = tokio::task::spawn_blocking(move || {
+        if !effect_cloud::may_repair(&app, &project) { return; }
+        let Some(live) = app.store.get(&project) else { return; };
+        let Some(media) = live.project.media.iter().find(|media| names_render(media, &name, &key)) else { return; };
+        let Some(source) = media.effect_key.as_deref() else { return; };
+        let effect = app.effects.list(&app.store, &project).into_iter()
+            .find(|effect| effect.name == name && app.effects.matches_render(&project, effect, source));
+        let Some(effect) = effect else {
+            crate::diag::warn("effects", &format!("{project}: cannot redraw {key} until the code for {name} version {source} is here"));
+            return;
+        };
+        queue_render(&app, &project, &name, &effect.key, RenderUpload::Restore(key));
+    }).await;
 }
 
 fn queue_render(
@@ -562,7 +612,7 @@ fn queue_render(
     project: &str,
     name: &str,
     key: &str,
-    replacing: bool,
+    upload: RenderUpload,
 ) -> Option<Arc<Running>> {
     let renders = &app.effects.renders;
     if renders.stopped() {
@@ -580,7 +630,7 @@ fn queue_render(
             project: project.to_owned(),
             name: name.to_owned(),
             key: key.to_owned(),
-            replacing,
+            upload,
             cancelled: AtomicBool::new(false),
             drawn: AtomicU64::new(0),
             frames: AtomicU64::new(0),
@@ -630,7 +680,7 @@ fn queue_render(
                     .failed
                     .lock()
                     .insert(slot.clone(), (said.clone(), at));
-                if !code_failure(&said) && !render.replacing && !said.contains("drawing limit") {
+                if !code_failure(&said) && !render.replacing() && !said.contains("drawing limit") {
                     let (weak, project, slot) =
                         (Arc::downgrade(&app), render.project.clone(), slot.clone());
                     tokio::spawn(async move {
@@ -674,7 +724,7 @@ enum Ended {
 async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
     let dir = renders_dir(app, &render.project);
     let stem = format!("{}-{}", render.name, render.key);
-    let _pins = if render.replacing {
+    let _pins = if render.replacing() {
         crate::file_pins::pin([dir.join(format!(".{stem}.replacing"))])
     } else {
         crate::file_pins::pin([
@@ -684,7 +734,7 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
     };
     // Another machine may already have rendered this exact code and
     // project size. Fetching it needs no turn on the graphics card.
-    if !render.replacing && crate::cloud_media::cloud_project(app, &render.project) {
+    if !render.replacing() && crate::cloud_media::cloud_project(app, &render.project) {
         let file = format!("{}-{}.mp4", render.name, render.key);
         let out = renders_dir(app, &render.project).join(&file);
         if !out.exists()
@@ -781,7 +831,7 @@ async fn draw_turn(
         return Err(Ended::Cancelled);
     }
     // Ownership can change while another project is using the browser.
-    if !app.cloud_projects.holds_here(&render.project) {
+    if !render.holds_project(app) {
         // Ownership changed after admission. A completed file is reusable
         // when the project comes back and this isn't a failed render.
         return Err(Ended::Cancelled);
@@ -1027,7 +1077,7 @@ fn draw(
         .ok_or("the project is gone")?;
     let frame = Frame::of(&live.project);
     let mut renders = renders_dir(app, &render.project);
-    if render.replacing {
+    if render.replacing() {
         renders = renders.join(format!(".{}-{}.replacing", render.name, render.key));
     }
     std::fs::create_dir_all(&renders).map_err(|error| error.to_string())?;
@@ -1299,7 +1349,7 @@ fn current(app: &App, render: &Running) -> Result<(), Ended> {
     if render.cancelled() {
         return Err(Ended::Cancelled);
     }
-    if !app.cloud_projects.holds_here(&render.project) {
+    if !render.holds_project(app) {
         // Ownership changed after admission. A completed file is reusable
         // when the project comes back and this isn't a failed render.
         return Err(Ended::Cancelled);
@@ -1331,7 +1381,7 @@ fn check(app: &App, render: &Running, out: &Path) -> Result<Checked, Ended> {
     let probe = edit_engine::media::probe(out).map_err(|error| {
         // A retry can resume a valid staged file. A broken one would
         // otherwise be picked up repeatedly without drawing again.
-        if render.replacing {
+        if render.replacing() {
             let _ = std::fs::remove_file(out);
         }
         Ended::Failed(format!("its render isn't a video Edit can read ({error})"))
@@ -1355,12 +1405,10 @@ fn check(app: &App, render: &Running, out: &Path) -> Result<Checked, Ended> {
             render.frames.load(Ordering::Acquire)
         )));
     }
-    if !live
-        .project
-        .media
-        .iter()
-        .any(|media| media.effect.as_deref() == Some(render.name.as_str()))
-    {
+    if !live.project.media.iter().any(|media| match &render.upload {
+        RenderUpload::Restore(key) => names_render(media, &render.name, key),
+        _ => media.effect.as_deref() == Some(render.name.as_str()),
+    }) {
         return Err(Ended::Cancelled);
     }
     current(app, render)?;
@@ -1386,7 +1434,7 @@ async fn place(app: &Arc<App>, render: &Arc<Running>, out: PathBuf) -> Result<()
                 &out,
                 &checked.probe,
                 &render.name,
-                render.replacing,
+                &render.upload,
             )
             .await
             .map_err(Ended::Failed)?,
@@ -1398,6 +1446,16 @@ async fn place(app: &Arc<App>, render: &Arc<Running>, out: PathBuf) -> Result<()
         .as_ref()
         .and_then(|made| made.cloud.as_ref())
         .map(|cloud| cloud.original.clone());
+    if let RenderUpload::Restore(key) = &render.upload {
+        crate::diag::info(
+            "effects",
+            &format!(
+                "{}: redrew {} and restored {key}",
+                render.project, render.name
+            ),
+        );
+        app.media.preview_landed(key);
+    }
     let placed = {
         let (app, render) = (Arc::clone(app), Arc::clone(render));
         tokio::task::spawn_blocking(move || place_checked(&app, &render, &out, checked, made))
@@ -1407,7 +1465,7 @@ async fn place(app: &Arc<App>, render: &Arc<Running>, out: PathBuf) -> Result<()
     if let Some(key) = cloud_key {
         if matches!(placed, Ok(true)) {
             crate::effect_cloud::in_use(app, &render.project, &render.name, &key).await;
-        } else {
+        } else if !matches!(render.upload, RenderUpload::Restore(_)) {
             crate::effect_cloud::replaced(app.store.home(), &render.project, &render.name, &key);
         }
     }
@@ -1440,17 +1498,26 @@ fn place_checked(
     let mut previous = None;
     let name = render.name.clone();
     let key = render.key.clone();
+    let restoring = matches!(render.upload, RenderUpload::Restore(_));
+    // A restore already checked the lease and can write while its holder only has the edit open.
+    let origin = if restoring { "cloud" } else { "effects" };
     let placed = app
         .store
-        .update(&render.project, "effects", |edited| {
+        .update(&render.project, origin, |edited| {
             if Frame::of(edited) != frame || render.cancelled() {
                 return Err("the edit changed while rendering".to_owned());
+            }
+            if restoring && !effect_cloud::may_repair(app, &render.project) {
+                return Err("the project lock was lost while restoring the render".to_owned());
             }
             let mut placed = false;
             for media in edited
                 .media
                 .iter_mut()
-                .filter(|media| media.effect.as_deref() == Some(name.as_str()))
+                .filter(|media| match &render.upload {
+                    RenderUpload::Restore(key) => names_render(media, &name, key),
+                    _ => media.effect.as_deref() == Some(name.as_str()),
+                })
             {
                 media.path.clone_from(&path);
                 media.kind = probe.kind;
@@ -1459,7 +1526,9 @@ fn place_checked(
                 media.height = if stacked { frame.height } else { probe.height };
                 media.fps = probe.fps;
                 media.has_audio = probe.has_audio;
-                media.effect_key = Some(key.clone());
+                if !restoring {
+                    media.effect_key = Some(key.clone());
+                }
                 media.stacked_alpha = stacked;
                 if let Some(copy) = &media.cloud {
                     previous = Some(copy.original.clone());
@@ -1467,7 +1536,7 @@ fn place_checked(
                 media.cloud.clone_from(&cloud);
                 placed = true;
             }
-            if placed && render.replacing {
+            if placed && render.replacing() {
                 swap = Some(replace::Swap::begin(out, &target)?);
             }
             Ok(placed)
@@ -1476,6 +1545,9 @@ fn place_checked(
         .1;
     if !placed {
         return Ok(false);
+    }
+    if restoring {
+        app.cloud_projects.wrote(&render.project, false);
     }
     if let Some(swap) = swap {
         swap.finish();

@@ -148,25 +148,29 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
     let p = &live.project;
     let fps = p.fps();
     let beside = call.args.get("beside").filter(|v| !v.is_null());
-    let reference = beside
-        .map(|v| {
-            let id = v
-                .get("media_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let mut media = p.media(id).cloned().ok_or_else(|| {
-                format!("beside.media_id: no media {id} (the reference's, from look_at_media)")
-            })?;
-            // Prefer the full-resolution original. A cloud-only media may have
-            // a complete local copy or need this server's playback URL.
-            if !Path::new(&media.path).is_file() {
-                media.path =
-                    crate::timeline_media::picture_input(&call.app.media, call.app.port(), &media)
-                        .ok_or_else(|| format!("beside.media_id: no picture available for {id}"))?;
-            }
-            Ok::<_, String>(media)
-        })
-        .transpose()?;
+    let reference = if let Some(v) = beside {
+        let id = v
+            .get("media_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let media = p.media(id).cloned().ok_or_else(|| {
+            format!("beside.media_id: no media {id} (the reference's, from look_at_media)")
+        })?;
+        // Prefer the full-resolution original. A cloud-only media may have
+        // a complete local copy or need this server's playback URL.
+        let mut source = look::MediaFrames::new(&call.app, &call.project, media).await;
+        if !source.draws_from_code() && !Path::new(&source.media.path).is_file() {
+            source.media.path = crate::timeline_media::picture_input(
+                &call.app.media,
+                call.app.port(),
+                &source.media,
+            )
+            .ok_or_else(|| format!("beside.media_id: no picture available for {id}"))?;
+        }
+        Some(source)
+    } else {
+        None
+    };
     let offset = beside
         .and_then(|v| v.get("start"))
         .and_then(Value::as_f64)
@@ -238,7 +242,8 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
                 std::fs::write(dir.join(format!("ours{i:03}.png")), &still.picture)
                     .map_err(|e| e.to_string())?;
                 let mut label = format!("{:.2}s f{:.0}", still.time, still.time * fps);
-                if let Some(media) = &reference {
+                if let Some(source) = &reference {
+                    let media = &source.media;
                     let t = if media.kind == MediaKind::Image {
                         0.
                     } else {
@@ -257,12 +262,10 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
                         }
                     } else {
                         label.push_str(&format!(" (ref {t:.2}s)"));
-                        read_reference(&media.path, || {
-                            render::media_frames_at(media, Some(&cache), &[t], w.max(h))
-                        })?
-                        .into_iter()
-                        .next()
-                        .ok_or("reference has no picture")?
+                        read_reference(&media.path, || source.frames(&[t], w.max(h)))?
+                            .into_iter()
+                            .next()
+                            .ok_or("reference has no picture")?
                     };
                     std::fs::write(
                         dir.join(format!("ref{i:03}.png")),

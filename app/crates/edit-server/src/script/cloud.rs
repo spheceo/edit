@@ -1355,6 +1355,7 @@ pub async fn stream(
     let source = Source {
         edge: sign,
         direct: None,
+        missing: None,
     };
     if let Some(served) = app.blocks.serve(&key, range, &source).await {
         return Some(served);

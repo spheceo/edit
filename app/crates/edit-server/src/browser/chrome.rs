@@ -49,6 +49,20 @@ const FIRST_ANSWER: Duration = Duration::from_secs(15);
 /// The fonts Google Chrome on a Mac gives CSS's generic families: the shell has no settings of its own.
 const CHROME_FONTS: &str = r#"{"standard":"Times","fixed":"Menlo","serif":"Times","sansSerif":"Helvetica","cursive":"Apple Chancery","fantasy":"Papyrus"}"#;
 
+// Chrome can round an exact frame boundary down at 30 fps. Use the same seek as edit-webkit-linux.js,
+// before an effect loads, outside the runtime hashed into its render key.
+const EFFECT_SEEK_SHIM: &str = r#"
+(() => {
+  const time = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+  Object.defineProperty(HTMLMediaElement.prototype, "currentTime", {
+    ...time,
+    set(value) {
+      time.set.call(this, Number(value) + 0.0001);
+    },
+  });
+})();
+"#;
+
 fn shell_platform() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "mac-arm64"
@@ -637,6 +651,13 @@ pub fn open(
     page.read_from(from_chrome);
     let ready = page.first_page().and_then(|()| {
         page.call("Page.enable", json!({}), FIRST_ANSWER)?;
+        if opening.profile.starts_with(crate::effects::look::PROFILE) {
+            page.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": EFFECT_SEEK_SHIM }),
+                FIRST_ANSWER,
+            )?;
+        }
         if is_shell(&binary) && cfg!(target_os = "macos") {
             let fonts: Value = serde_json::from_str(CHROME_FONTS).unwrap_or(Value::Null);
             page.call("Page.setFontFamilies", json!({ "fontFamilies": fonts }), FIRST_ANSWER)?;

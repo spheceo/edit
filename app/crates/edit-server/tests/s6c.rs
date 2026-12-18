@@ -975,7 +975,7 @@ fn psnrs(a: &Path, b: &Path) -> Vec<f64> {
 }
 
 /// An effect over footage rendered in Linux's own WebKit (off the card: its page has no WebGL) shows the clip's own
-/// frame on every frame, and Chrome's picture wherever Chrome shows the right one (Dec 18: WebKitGTK loaded no video in its offscreen
+/// frame on every frame, as does Chrome (Dec 18: WebKitGTK loaded no video in its offscreen
 /// window, and drew one its page hides as nothing, so every footage effect was drawn in Chrome at a third the speed).
 /// Skips without a display, the helper, Chrome, FFmpeg's x264, or an H.264 decoder for WebKit (gst-libav).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1115,13 +1115,10 @@ async fn footage_is_drawn_in_webkit_as_in_chrome() {
         webkit.len() == 60 && chrome.len() == 60 && between.len() == 60,
         "{said}"
     );
-    // Every one of WebKit's frames is the clip's own (40-42 dB against it, on the card or off it; the frame before or
-    // after is 24); Chrome's, where it isn't the frame before (it rounds every third frame's time at 30 a second below
-    // the frame's start), is WebKit's.
+    // The clip's own frame scores 40–42 dB. An adjacent frame scores around 24 dB.
     assert!(worst(&webkit) > 35.0, "{said}");
-    let right: Vec<usize> = (0..60).filter(|&at| chrome[at] > 35.0).collect();
-    assert!(right.len() >= 30, "{said}");
-    assert!(right.iter().all(|&at| between[at] > 35.0), "{said}");
+    assert!(worst(&chrome) > 35.0, "{said}");
+    assert!(worst(&between) > 35.0, "{said}");
     server.stop().await;
 }
 

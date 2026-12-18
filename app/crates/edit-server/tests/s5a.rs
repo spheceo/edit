@@ -949,6 +949,160 @@ async fn a_headless_export_places_the_graphic_before_encoding() {
     assert_ne!(live.media[0].effect_key.as_deref().unwrap(), "old");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder() {
+    if common::ffmpeg().is_none() || edit_engine::render::new_renderer(64, 64).is_err() {
+        eprintln!("skipped: the graphic needs FFmpeg and Edit's compositor");
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, true);
+    let app = &client.app;
+    let id = client.new_project("A missing graphic").await;
+    let name = "title";
+    let folder = edit_server::effects::folder(&app.store, &id, name).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("scene.json"), r#"{"width":320,"height":180,"fps":30,"duration":0.5,"background":[1.0,0.0,0.0,1.0],"layers":[]}"#).unwrap();
+    change(&client, &id, |project| {
+        project.settings.width = 320;
+        project.settings.height = 180;
+        project.settings.fps = 30;
+    })
+    .await;
+    let code = app.effects.code_now(&app.store, &id, name, true).unwrap();
+    // A previous manual repair can give the object a different suffix from its code key.
+    let key = edit_server::effect_cloud::key_of(&id, "title-0123456789ab.mp4");
+    let uploads = || {
+        world
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(route, body)| route == "mock:objectPut" && body["key"] == key)
+            .count()
+    };
+    let path = cloud_media::playback_path(&key, app.port());
+    let (saved_key, saved_code) = (key.clone(), code.clone());
+    change(&client, &id, move |project| {
+        project
+            .tracks
+            .push(serde_json::from_value::<Track>(json!({"id":"t1","kind":"video"})).unwrap());
+        project.media.push(media(json!({
+            "id":"m1", "name":name, "effect":name, "effect_key":saved_code, "path":path,
+            "kind":"video", "width":320, "height":180, "fps":30, "duration":0.5,
+            "cloud":{"original":saved_key,"proxy":saved_key,"source":"sha256:lost","size":42}
+        })));
+        project.clips.push(
+            serde_json::from_value::<Clip>(json!({
+                "id":"c1","track":"t1","start":0,"duration":15,"type":"video","media":"m1"
+            }))
+            .unwrap(),
+        );
+    })
+    .await;
+    until("the edit saved and released its lease", || {
+        !app.cloud_projects.dirty(&id)
+            && lock_of(&world.lock().unwrap(), &id).is_none()
+            && app
+                .cloud_projects
+                .with(&id, |e| e.lock == cloud_projects::Lock::Unknown)
+                == Some(true)
+    })
+    .await;
+    let reader = cloud_media::reader_url(app, &key, "title.mp4");
+    let reader = reqwest::Url::parse(&reader).unwrap().path().to_owned();
+    assert_eq!(
+        ranged(&client, &reader, "bytes=0-99").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // The agent can inspect the reference even though the project's shared video is missing.
+    for (tool, args) in [
+        ("look_at_media", json!({"media_id":"m1","times":[0.0]})),
+        ("render_frame", json!({"frame":0})),
+    ] {
+        let look = client.post(&format!("/mcp?project={id}&by=edit"), json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}
+        })).await;
+        assert_eq!(look.status, StatusCode::OK, "{}", look.text());
+        let answer = look.json();
+        assert_eq!(
+            answer.pointer("/result/content/0/type"),
+            Some(&json!("image")),
+            "{answer}"
+        );
+        if tool == "render_frame" {
+            assert!(
+                look.text().contains("drawn now from its current code"),
+                "{answer}"
+            );
+        }
+    }
+    assert!(!app.cloud_projects.holds_here(&id));
+    assert_eq!(uploads(), 0);
+    assert!(edit_server::effects::render::under_way(app).is_empty());
+
+    let _view = view(&client, &id, "holder");
+    until("the editor's lease", || {
+        app.cloud_projects
+            .with(&id, |e| e.lock == cloud_projects::Lock::Held)
+            == Some(true)
+    })
+    .await;
+    // A block's 404 by itself queues the redraw, even if no player retries the request.
+    let missing = cloud_media::fetch_whole_copy(app, &key).await.unwrap_err();
+    assert!(missing.message().contains("404"), "{missing:?}");
+    until("the redraw uploaded at the key the project names", || {
+        world.lock().unwrap().objects.contains_key(&key)
+    })
+    .await;
+    until("the redraw finished placing", || {
+        let live = project_of(&client, &id).unwrap();
+        live.media[0]
+            .cloud
+            .as_ref()
+            .is_some_and(|cloud| cloud.size > 42)
+            && edit_server::effects::render::under_way(app).is_empty()
+    })
+    .await;
+    let live = project_of(&client, &id).unwrap();
+    assert_eq!(live.media[0].effect_key.as_deref(), Some(code.as_str()));
+    assert_eq!(live.media[0].cloud.as_ref().unwrap().original, key);
+    assert_eq!(uploads(), 1);
+    assert_eq!(
+        ranged(&client, &reader, "bytes=0-99").await.status,
+        StatusCode::PARTIAL_CONTENT
+    );
+
+    world.lock().unwrap().objects.remove(&key);
+    std::fs::remove_file(edit_server::effect_cloud::cache_path(
+        &app.store.cache_dir(),
+        &key,
+    ))
+    .unwrap();
+    let preview = format!(
+        "/api/cloud/preview?key={}",
+        cloud_media::encode_component(&key)
+    );
+    assert_eq!(
+        ranged(&client, &preview, "bytes=0-99").await.status,
+        StatusCode::NOT_FOUND
+    );
+    // A new queue entry or upload would make this wait finish early.
+    assert!(tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if !edit_server::effects::render::under_way(app).is_empty() || uploads() > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_err());
+}
+
 #[tokio::test]
 async fn shutdown_waits_for_the_in_flight_save_before_deciding_to_push() {
     let _turn = SERIAL.lock().await;

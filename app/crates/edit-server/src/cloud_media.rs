@@ -1633,27 +1633,32 @@ pub async fn upload_render(
     probe: &Probe,
     name: &str,
 ) -> Result<Made, String> {
-    upload_render_version(app, project, path, probe, name, false).await
+    upload_render_version(app, project, path, probe, name, &RenderUpload::New).await
 }
 
-/// A forced repair gets an independent cloud object. Even if saving the
-/// project fails or ownership changes mid-upload, its old bytes stay intact.
+pub(crate) enum RenderUpload {
+    New,
+    Replace,
+    Restore(String),
+}
+
+/// A manual replacement gets an independent object. A lost render returns to its original key.
 pub(crate) async fn upload_render_version(
     app: &Arc<App>,
     project: &str,
     path: &Path,
     probe: &Probe,
     name: &str,
-    replacing: bool,
+    upload: &RenderUpload,
 ) -> Result<Made, String> {
     let file = path
         .file_name()
         .map(|file| file.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let key = if replacing {
-        crate::effect_cloud::repair_key(project, &file)?
-    } else {
-        crate::effect_cloud::key_of(project, &file)
+    let key = match upload {
+        RenderUpload::New => crate::effect_cloud::key_of(project, &file),
+        RenderUpload::Replace => crate::effect_cloud::repair_key(project, &file)?,
+        RenderUpload::Restore(key) => key.clone(),
     };
     let size = size_of(path);
     let hex = {
@@ -1662,18 +1667,27 @@ pub(crate) async fn upload_render_version(
             .await
             .map_err(|error| error.to_string())??
     };
-    let exists = app
-        .cloud
-        .has(&key)
+    let exists = crate::effect_cloud::head(app, &key)
         .await
-        .map_err(|e| e.message().to_owned())?;
-    if exists && replacing {
-        return Err("the replacement render's object key is already taken".into());
+        .map_err(|e| e.message().to_owned())?
+        .is_some();
+    if exists && !matches!(upload, RenderUpload::New) {
+        return Err(format!("the render's object key {key} is already taken"));
     }
     if !exists {
+        if matches!(upload, RenderUpload::Restore(_))
+            && !crate::effect_cloud::may_repair(app, project)
+        {
+            return Err("the project lock was lost before the render could be restored".into());
+        }
         upload_now(app, path, &key).await?;
+        forget_key(app, &key);
     }
     let cache = app.store.cache_dir();
+    if matches!(upload, RenderUpload::Restore(_)) {
+        // The old whole copy can still be here when a HEAD discovered the loss.
+        let _ = tokio::fs::remove_file(crate::effect_cloud::cache_path(&cache, &key)).await;
+    }
     crate::effect_cloud::link_into(path, &cache, &key);
     let made = playback_path(&key, app.port());
     carry_analysis(&cache, &path.to_string_lossy(), &made);
@@ -1745,6 +1759,15 @@ pub fn block_source(app: &Arc<App>, key: &str) -> Source {
     Source {
         edge: sign(true),
         direct: Some(sign(false)),
+        missing: crate::effect_cloud::render_project(key).map(|_| {
+            let (app, key) = (Arc::downgrade(app), key.to_owned());
+            let missing: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Some(app) = app.upgrade() {
+                    crate::effect_cloud::lost(&app, &key);
+                }
+            });
+            missing
+        }),
     }
 }
 
@@ -1796,6 +1819,7 @@ pub async fn stream_key_from_cloud(
     let answer = straight(app, key, range.as_deref(), true).await;
     // R2 hasn't it: the footage of open projects that uses it, fetched back (refetch.rs).
     if answer.status() == StatusCode::NOT_FOUND {
+        crate::effect_cloud::lost(app, key);
         crate::refetch::lost(app, key);
     }
     Some(answer)
@@ -1888,9 +1912,7 @@ async fn size_in_cloud(app: &App, key: &str) -> Result<Option<u64>, String> {
     if let Some(size) = state(app).sizes.lock().get(key) {
         return Ok(Some(*size));
     }
-    let head = app
-        .cloud
-        .head(key)
+    let head = crate::effect_cloud::head(app, key)
         .await
         .map_err(|error| error.message().to_owned())?;
     if let Some(head) = &head {
@@ -1952,6 +1974,7 @@ pub(crate) async fn answer_window(
     let size = match size_in_cloud(app, &key).await {
         Ok(Some(size)) => size,
         Ok(None) => {
+            crate::effect_cloud::lost(app, &key);
             crate::refetch::lost(app, &key);
             return plain(StatusCode::NOT_FOUND, "it isn't in the cloud");
         }
@@ -1991,6 +2014,10 @@ pub(crate) async fn answer_window(
         return unsatisfiable(Some(size));
     }
     let answer = straight(app, &key, Some(&format!("bytes={from}-{end}")), false).await;
+    if answer.status() == StatusCode::NOT_FOUND {
+        state(app).sizes.lock().remove(&key);
+        crate::effect_cloud::lost(app, &key);
+    }
     if !answer.status().is_success() {
         return answer;
     }
@@ -3249,7 +3276,7 @@ async fn check_originals(app: &Arc<App>, id: &str) -> Value {
         if size == 0 {
             continue;
         }
-        match app.cloud.head(key).await {
+        match crate::effect_cloud::head(app, key).await {
             Err(error) => {
                 unknown.push(media.name.clone());
                 diag::warn(
@@ -3259,6 +3286,12 @@ async fn check_originals(app: &Arc<App>, id: &str) -> Value {
             }
             Ok(Some(there)) if there.size == size => held.push(media.name.clone()),
             Ok(Some(_)) => differs.push(media.name.clone()),
+            Ok(None) if crate::effect_cloud::is_render(id, key) => {
+                crate::effect_cloud::lost(app, key);
+                if crate::effect_cloud::may_repair(app, id) {
+                    going_up.push(media.name.clone());
+                }
+            }
             Ok(None) => {
                 going_up.push(media.name.clone());
                 upload_later(

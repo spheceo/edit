@@ -848,11 +848,10 @@ impl Effects {
                 let current = effects.iter().find(|one| one.name == name).cloned();
                 let fresh = match &current {
                     None => media.effect_key.is_some(),
-                    Some(current) => media.effect_key.as_deref().is_some_and(|key| {
-                        key == current.key
-                            || key == current.old
-                            || self.versions.same(project, &name, key, &current.key)
-                    }),
+                    Some(current) => media
+                        .effect_key
+                        .as_deref()
+                        .is_some_and(|key| self.matches_render(project, current, key)),
                 };
                 Some(Needed {
                     name,
@@ -862,6 +861,12 @@ impl Effects {
                 })
             })
             .collect()
+    }
+
+    fn matches_render(&self, project: &str, effect: &Effect, key: &str) -> bool {
+        key == effect.key
+            || key == effect.old
+            || self.versions.same(project, &effect.name, key, &effect.key)
     }
 }
 

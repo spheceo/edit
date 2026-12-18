@@ -19,6 +19,7 @@ use crate::diag;
 use crate::files::is_file;
 
 pub const SMOOTHED: &str = "smoothed slow motion";
+const MAC_SMOOTHER: &str = "vt-frame-rate-conversion-v3";
 
 /// What a smoothed render's marker says.
 #[derive(Clone, Debug, PartialEq)]
@@ -572,7 +573,7 @@ pub fn mac_supported() -> bool {
 /// The smoother renders are made with now: a new one makes every older render stale.
 pub fn current_smoother() -> &'static str {
     if mac_supported() {
-        "vt-frame-rate-conversion-v2"
+        MAC_SMOOTHER
     } else if rife().is_some() {
         "rife-v4.6-v1"
     } else {
@@ -620,7 +621,7 @@ pub fn render(ask: &Ask) -> Result<&'static str, String> {
             bitrate,
             &partial,
         ) {
-            Ok(()) => return landed("vt-frame-rate-conversion-v2"),
+            Ok(()) => return landed(MAC_SMOOTHER),
             Err(error) => {
                 let _ = std::fs::remove_file(&partial);
                 diag::warn(

@@ -1204,6 +1204,68 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn native_reader_chooses_the_later_picture_at_a_midpoint() {
+        let dir = temp_dir("native-midpoints");
+        let ntsc_step = 1001.0 / 30000.0;
+        let seeks_25 = [(0.02, 1), (0.059, 1), (0.06, 2), (0.061, 2), (0.10, 3)];
+        let seeks_ntsc = [
+            (ntsc_step * 0.5, 1),
+            (ntsc_step * 1.5, 2),
+            (ntsc_step * 2.5 - 1e-7, 2),
+            (ntsc_step * 2.5, 3),
+            (ntsc_step * 2.5 + 1e-7, 3),
+        ];
+        let cases = [
+            ("25", 1.0 / 25.0, seeks_25.as_slice()),
+            ("30000/1001", ntsc_step, seeks_ntsc.as_slice()),
+        ];
+        let mut mismatches = Vec::new();
+        for (index, (rate, step, seeks)) in cases.into_iter().enumerate() {
+            let path = dir.join(format!("{index}.mp4"));
+            let made = crate::util::ffmpeg_command()
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "nullsrc=size=64x32:rate={rate}:duration=1,geq=lum='24+7*N':cb=128:cr=128"
+                ))
+                .args(["-pix_fmt", "yuv420p", "-c:v", "libx264"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                made.status.success(),
+                "{}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+
+            let mut pixels = vec![0; 64 * 32 * 4];
+            let mut reader = Reader::open(&path, 64, 32).unwrap();
+            let levels: Vec<_> = (0..4)
+                .map(|frame| {
+                    reader
+                        .frame(f64::from(frame) * step, &mut pixels, Order::Rgba, false)
+                        .unwrap();
+                    pixels[0]
+                })
+                .collect();
+            assert!(
+                levels.windows(2).all(|pair| pair[0] < pair[1]),
+                "{rate} fps: {levels:?}"
+            );
+
+            let mut reader = Reader::open(&path, 64, 32).unwrap();
+            for &(time, expected) in seeks {
+                reader.frame(time, &mut pixels, Order::Rgba, false).unwrap();
+                let actual = levels.iter().position(|&level| level == pixels[0]);
+                if actual != Some(expected) {
+                    mismatches.push(format!("{rate} fps at {time:.12} s: expected frame {expected}, got {actual:?} (grey {})", pixels[0]));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
     /// A clip whose sound runs on past its last picture: reading near the end
     /// holds the last picture instead of failing (the range used to run to
     /// the longer sound track's end).

@@ -18,6 +18,17 @@ static CMTime frame_time(int64_t index, double fps) {
     return CMTimeMake((int64_t)llround((double)index * (600000.0 / fps)), 600000);
 }
 
+// Compare twice the requested time to the sum of the source timestamps.
+// A fine multiple of the sum's timescale represents the tie exactly. Rounding
+// the request to that scale absorbs sub-nanosecond floating-point error at a midpoint.
+static BOOL at_or_after_midpoint(double time, CMTime before, CMTime after) {
+    CMTime sum = CMTimeAdd(before, after);
+    if (!CMTIME_IS_NUMERIC(sum)) return NO;
+    CMTimeScale scale = (kCMTimeMaxTimescale / sum.timescale) * sum.timescale;
+    CMTime twice = CMTimeMake((int64_t)llround(2.0 * time * scale), scale);
+    return CMTimeCompare(twice, sum) >= 0;
+}
+
 static void fail(char *error, size_t capacity, NSString *message) {
     if (capacity) snprintf(error, capacity, "%s", message.UTF8String ?: "AVFoundation failed");
 }
@@ -504,13 +515,11 @@ static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, 
             fail(error, capacity, r.reader.error.localizedDescription ?: @"No native frame at this time");
             return 0;
         }
-        // The nearest picture: right for variable frame rates and for sources
-        // whose rate differs from the timeline's.
+        // Choose the nearest picture by source PTS, preferring the later one on a tie.
         CMSampleBufferRef chosen = r.held;
-        if (r.next) {
-            double before = time - CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(r.held));
-            double after = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(r.next)) - time;
-            if (after < before) chosen = r.next;
+        if (r.next && at_or_after_midpoint(time, CMSampleBufferGetPresentationTimeStamp(r.held),
+                                               CMSampleBufferGetPresentationTimeStamp(r.next))) {
+            chosen = r.next;
         }
         if (if_changed && chosen == r.shown) return 2;
         CVPixelBufferRef pixel = CMSampleBufferGetImageBuffer(chosen);
@@ -1335,17 +1344,18 @@ static int smooth_inner(const char *path, double start, double length, double sp
         if (ok) { [writer addInput:input]; writer.shouldOptimizeForNetworkUse = YES; ok = [writer startWriting]; }
         if (ok) [writer startSessionAtSourceTime:kCMTimeZero];
         NSString *why = ok ? nil : (writeProblem.localizedDescription ?: writer.error.localizedDescription ?: @"Encoder unavailable");
-        // Two real frames either side of the moment: `before` at t0, `after` at t1.
+        // Two real frames either side of the moment, with their source PTS.
         CVPixelBufferRef before = NULL, after = NULL;
-        double t0 = NAN, t1 = NAN;
+        CMTime beforePTS = kCMTimeInvalid, afterPTS = kCMTimeInvalid;
         BOOL ended = NO, cut = NO;
-        CVPixelBufferRef (^next)(double *) = ^CVPixelBufferRef(double *at) {
+        CVPixelBufferRef (^next)(CMTime *) = ^CVPixelBufferRef(CMTime *at) {
             for (;;) {
                 CMSampleBufferRef sample = [out copyNextSampleBuffer];
                 if (!sample) return NULL;
                 CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample);
-                if (!image) { CFRelease(sample); continue; }
-                *at = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
+                CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+                if (!image || !CMTIME_IS_NUMERIC(pts)) { CFRelease(sample); continue; }
+                *at = pts;
                 CVPixelBufferRef fitted = NULL;
                 CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, sourcePool, &fitted);
                 if (fitted && VTPixelTransferSessionTransferImage(transfer, image, fitted) != noErr) { CVPixelBufferRelease(fitted); fitted = NULL; }
@@ -1354,23 +1364,26 @@ static int smooth_inner(const char *path, double start, double length, double sp
             }
         };
         if (ok) {
-            before = next(&t0);
-            if (before) after = next(&t1);
+            before = next(&beforePTS);
+            if (before) after = next(&afterPTS);
             if (!after) ended = YES;
             if (before && after) cut = edit_luma_difference(before, after) > 28;
         }
         if (ok && !before) { ok = NO; why = reader.error.localizedDescription ?: @"No frames in that stretch"; }
+        double t1 = CMTimeGetSeconds(afterPTS);
         int64_t frames = (int64_t)ceil(length / speed * fps);
         for (int64_t k = 0; ok && k < frames; ) {
             if (pause) pause();
             double t = start + (double)k / fps * speed;
             // Move the pair up to the moment.
             while (!ended && t >= t1) {
-                CVPixelBufferRelease(before); before = after; t0 = t1;
-                after = next(&t1);
+                CVPixelBufferRelease(before); before = after; beforePTS = afterPTS;
+                after = next(&afterPTS);
                 if (!after) { ended = YES; break; }
+                t1 = CMTimeGetSeconds(afterPTS);
                 cut = edit_luma_difference(before, after) > 28;
             }
+            double t0 = CMTimeGetSeconds(beforePTS);
             // Every output moment inside this pair, in one request.
             NSMutableArray<NSNumber *> *phases = [NSMutableArray array];
             NSMutableArray<NSNumber *> *slots = [NSMutableArray array];
@@ -1437,11 +1450,16 @@ static int smooth_inner(const char *path, double start, double length, double sp
             for (NSUInteger i = 0; ok && i < slots.count; i++) {
                 double phase = slots[i].doubleValue;
                 CVPixelBufferRef picture;
-                if (!ended && !cut && phase > 0.02 && phase < 0.98) picture = made[used++].buffer;
-                else picture = (ended || phase < 0.5) ? before : after;
+                int64_t frame = first + (int64_t)i;
+                if (ended) picture = before;
+                else if (!cut && phase > 0.02 && phase < 0.98) picture = made[used++].buffer;
+                else {
+                    double at = start + (double)frame / fps * speed;
+                    picture = at_or_after_midpoint(at, beforePTS, afterPTS) ? after : before;
+                }
                 NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:30];
                 while (!input.readyForMoreMediaData && writer.status == AVAssetWriterStatusWriting && deadline.timeIntervalSinceNow > 0) usleep(1000);
-                if (writer.status != AVAssetWriterStatusWriting || ![adaptor appendPixelBuffer:picture withPresentationTime:frame_time(first + (int64_t)i, fps)]) {
+                if (writer.status != AVAssetWriterStatusWriting || ![adaptor appendPixelBuffer:picture withPresentationTime:frame_time(frame, fps)]) {
                     ok = NO; why = writer.error.localizedDescription ?: @"Encoder stalled";
                 }
             }

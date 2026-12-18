@@ -1503,6 +1503,17 @@ async fn prepare(
         .filter(|code| !crate::languages::ready_in(&live.project, code));
     let only = graphics_in(&live.project, options.range);
     let mut waits: Vec<String> = Vec::new();
+    if crate::cloud_media::cloud_project(app, id) {
+        let (home, project) = (app.store.home().to_path_buf(), Arc::clone(&live.project));
+        if let Some(line) =
+            tokio::task::spawn_blocking(move || crate::export_footage::held(&home, &project))
+                .await
+                .map_err(|error| error.to_string())?
+        {
+            crate::missing_media::keep_trying(app, id);
+            waits.push(line);
+        }
+    }
     if let Some(code) = &language {
         let name = crate::in_language::language_name(code);
         waits.push(format!("making it in {name}"));
@@ -1552,8 +1563,7 @@ async fn prepare(
     if let Some(note) = &extra.note {
         args.insert("note".into(), json!(note));
     }
-    app.jobs
-        .begin("export", id, args, "", Some("waiting for its graphics"));
+    app.jobs.begin("export", id, args, "", Some(&first));
     say_unstarted(app, id, &expected, "queued", Some(first));
     let shown = expected.clone();
     tokio::spawn(async move {
@@ -1594,16 +1604,34 @@ async fn prepare(
             if preparing.stop.load(Ordering::Acquire) {
                 return Err(WAIT_CANCELLED.to_owned());
             }
-            let (worker, own) = (Arc::clone(&app), id.clone());
+            let mut edit = (*app.store.get(&id).ok_or("the project is gone")?.project).clone();
+            let ready = crate::cloud_media::recover::wait(
+                &app,
+                &mut edit,
+                true,
+                || preparing.stop.load(Ordering::Acquire),
+                |line| {
+                    say_unstarted(&app, &id, &shown, "queued", Some(line.to_owned()));
+                    app.jobs.queued(&key, line, Map::new());
+                },
+            )
+            .await;
+            if !ready || preparing.stop.load(Ordering::Acquire) {
+                return Err(WAIT_CANCELLED.to_owned());
+            }
+            let worker = Arc::clone(&app);
             tokio::task::spawn_blocking(move || {
                 // The edit as it is now: its renders landed in it while this waited.
                 let extra = Extra { rev: None, ..extra };
-                start_live(&worker, &own, options, &output, extra, mark)
+                start(&worker, edit, options, &output, extra, mark)
             })
             .await
             .map_err(|error| error.to_string())?
         }
         .await;
+        if app.cloud_media.stopping.load(Ordering::Acquire) {
+            return;
+        }
         let cancelled = preparing.stop.load(Ordering::Acquire);
         if let Err(why) = &made {
             if app.jobs.get(&key).is_some_and(|j| graphics_wait(&j)) {

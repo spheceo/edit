@@ -37,6 +37,7 @@ pub(crate) mod drive_copy;
 pub(crate) mod local_first;
 mod masters;
 mod reader;
+pub(crate) mod recover;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -135,6 +136,7 @@ pub struct CloudMedia {
     backfill_queued: Mutex<HashSet<String>>,
     backfill_failed: Mutex<HashMap<String, u64>>,
     backfill_slot: tokio::sync::Mutex<()>,
+    recover: recover::Recovery,
     analysis_checked: Mutex<HashMap<String, u64>>,
     fetching: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     ensuring: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -188,6 +190,7 @@ impl CloudMedia {
             backfill_queued: Mutex::default(),
             backfill_failed: Mutex::default(),
             backfill_slot: tokio::sync::Mutex::new(()),
+            recover: recover::Recovery::default(),
             analysis_checked: Mutex::default(),
             fetching: Mutex::default(),
             ensuring: Mutex::default(),
@@ -1818,7 +1821,7 @@ async fn straight(app: &App, key: &str, range: Option<&str>, uncached: bool) -> 
                         "couldn't reach the cloud: {}",
                         diag::scrub(&error.to_string())
                     ),
-                )
+                );
             }
         };
         if answer.status() == StatusCode::FORBIDDEN && attempt == 0 {
@@ -2576,6 +2579,20 @@ pub fn stranded(project: &Project) -> Vec<String> {
         .collect()
 }
 
+fn stranded_line(names: &[&str]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!(
+            "1 file isn't on this machine and not in the cloud ({one}): open the project on the machine that made it so it uploads"
+        )),
+        _ => Some(format!(
+            "{} files aren't on this machine and not in the cloud ({}): open the project on the machine that made them so they upload",
+            names.len(),
+            names.join(", ")
+        )),
+    }
+}
+
 /// Makes cloud project `id` playable here (one at a time a project): each medium pointed at its proxy's stream,
 /// pictures fetched, the shared analysis fetched, and what only another machine has said on the project's status.
 pub async fn ensure_local(app: &Arc<App>, id: &str) -> Result<(), String> {
@@ -2599,20 +2616,11 @@ pub async fn ensure_local(app: &Arc<App>, id: &str) -> Result<(), String> {
         .await
         .unwrap_or_default()
     };
-    let missing = match left.len() {
-        0 => None,
-        1 => Some(format!(
-            "1 file isn't on this machine and not in the cloud ({}): open the project on the machine that made it so it uploads",
-            left.join(", ")
-        )),
-        count => Some(format!(
-            "{count} files aren't on this machine and not in the cloud ({}): open the project on the machine that made them so they upload",
-            left.join(", ")
-        )),
-    };
+    let missing = stranded_line(&left.iter().map(String::as_str).collect::<Vec<_>>());
     app.cloud_projects.set_missing(id, missing.clone());
     if let Some(missing) = &missing {
         diag::warn("cloud", &format!("{id}: {missing}"));
+        crate::missing_media::keep_trying(app, id);
     }
     match (fetched, missing) {
         (None, None) => Ok(()),
@@ -2910,7 +2918,7 @@ pub fn backfill_soon(app: &Arc<App>, id: &str) {
     tokio::spawn(async move {
         let _slot = state(&app).backfill_slot.lock().await;
         state(&app).backfill_queued.lock().remove(&id);
-        match backfill_now(&app, &id, false).await {
+        match backfill_now(&app, &id, BackfillMode::Background).await {
             Ok(_) => {}
             Err(Backfill::NotHeld(why)) => {
                 diag::info("cloud", &format!("backfill {id} waits: {why}"))
@@ -2924,6 +2932,13 @@ enum Backfill {
     /// Not this machine's to change now: it goes up when this machine edits it again.
     NotHeld(String),
     Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackfillMode {
+    Background,
+    Manual,
+    Peer,
 }
 
 impl From<String> for Backfill {
@@ -2950,7 +2965,7 @@ pub async fn backfill(app: &Arc<App>, id: &str) -> Result<Value, String> {
         return Err("this project is only on this machine, not in the cloud: POST /api/projects/{id}/cloud/upload puts it there first".to_owned());
     }
     let _slot = state(app).backfill_slot.lock().await;
-    backfill_now(app, id, true)
+    backfill_now(app, id, BackfillMode::Manual)
         .await
         .map_err(|error| match error {
             Backfill::NotHeld(why) | Backfill::Failed(why) => why,
@@ -2965,7 +2980,22 @@ struct Todo {
     render: Option<String>,
 }
 
-async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Value, Backfill> {
+/// A teammate who asked through the relay may already hold the edit lock. In that case the same backfill
+/// leaves its files in R2 for that teammate, without trying to save the timeline from this computer.
+async fn backfill_for_peer(app: &Arc<App>, id: &str) -> Result<(), Backfill> {
+    let (home, project) = (app.store.home().to_path_buf(), id.to_owned());
+    if tokio::task::spawn_blocking(move || no_footage(&home).contains(&project))
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(());
+    }
+    // The active backfill releases its slot when its file uploads finish or it stops.
+    let _slot = state(app).backfill_slot.lock().await;
+    backfill_now(app, id, BackfillMode::Peer).await.map(|_| ())
+}
+
+async fn backfill_now(app: &Arc<App>, id: &str, mode: BackfillMode) -> Result<Value, Backfill> {
     let live = {
         let (app, id) = (Arc::clone(app), id.to_owned());
         tokio::task::spawn_blocking(move || app.store.get(&id))
@@ -2973,6 +3003,16 @@ async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Va
             .map_err(|error| error.to_string())?
     }
     .ok_or_else(|| "no such project".to_owned())?;
+    let peer_body = if mode == BackfillMode::Peer {
+        Some(
+            crate::cloud_projects::cloud_body(app, id)
+                .await?
+                .ok_or_else(|| "no cloud project".to_owned())?,
+        )
+    } else {
+        None
+    };
+    let retry_failed = mode != BackfillMode::Background;
     let at = now_ms();
     state(app)
         .backfill_failed
@@ -2983,6 +3023,15 @@ async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Va
     for media in &live.project.media {
         if media.cloud.is_some() || !is_file(Path::new(&media.path)) {
             continue;
+        }
+        if let Some(body) = &peer_body {
+            if !body
+                .project
+                .media(&media.id)
+                .is_some_and(|peer| peer.cloud.is_none() && peer.path == media.path)
+            {
+                continue;
+            }
         }
         if !retry_failed && state(app).backfill_failed.lock().contains_key(&media.path) {
             continue;
@@ -2999,7 +3048,7 @@ async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Va
         });
     }
     let missing = stranded(&live.project);
-    if !todo.is_empty() {
+    if !todo.is_empty() && mode != BackfillMode::Peer {
         if retry_failed {
             let (projects, id) = (Arc::clone(&app.cloud_projects), id.to_owned());
             tokio::task::spawn_blocking(move || projects.may_write_blocking(&id, false, false))
@@ -3041,6 +3090,24 @@ async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Va
                 continue;
             }
         };
+        // Another computer may already have taken a share snapshot with this exact local path.
+        if let (Some(media), Some(copy)) = (live.project.media(&one.media), &made.cloud) {
+            match recover::leave_copy(app, id, media, copy).await {
+                Ok(()) if mode == BackfillMode::Peer => {
+                    uploaded.push(json!({ "media": one.media, "name": one.name }));
+                }
+                Ok(()) => {}
+                Err(why) => {
+                    diag::warn(
+                        "cloud",
+                        &format!("{id}: noting the backfill of {}: {why}", one.name),
+                    );
+                }
+            }
+        }
+        if mode == BackfillMode::Peer {
+            continue;
+        }
         let mut saved = None;
         let mut problem = None;
         for tries in 1.. {
@@ -3120,7 +3187,11 @@ async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Va
             ),
         );
     }
-    let shared = share_analysis(app, id).await;
+    let shared = if mode == BackfillMode::Peer {
+        0
+    } else {
+        share_analysis(app, id).await
+    };
     let mut answer = json!({
         "analysis_shared": shared,
         "failed": failed,
@@ -3128,7 +3199,7 @@ async fn backfill_now(app: &Arc<App>, id: &str, retry_failed: bool) -> Result<Va
         "skipped": skipped,
         "uploaded": uploaded,
     });
-    if retry_failed && !no_footage(app.store.home()).contains(id) {
+    if mode == BackfillMode::Manual && !no_footage(app.store.home()).contains(id) {
         if let Some(map) = answer.as_object_mut() {
             map.insert("originals".to_owned(), check_originals(app, id).await);
         }

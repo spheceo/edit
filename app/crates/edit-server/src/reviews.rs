@@ -1315,7 +1315,7 @@ async fn export_step(
             edit
         }
         None if args.contains_key("snapshot") => {
-            return Err("the edit this share took is gone: share again".into())
+            return Err("the edit this share took is gone: share again".into());
         }
         None => {
             // Never a clear picture where a graphic is, or a slowed shot half smoothed.
@@ -1361,10 +1361,47 @@ async fn export_step(
 async fn export_once(
     app: &Arc<App>,
     project: &str,
-    edit: Project,
+    mut edit: Project,
     options: edit_engine::export::ExportOptions,
     extra: Extra,
 ) -> Result<String, String> {
+    let copies = |edit: &Project| {
+        edit.media
+            .iter()
+            .filter(|media| media.cloud.is_some())
+            .count()
+    };
+    let before = copies(&edit);
+    let ready = until_cancelled(
+        app,
+        project,
+        crate::cloud_media::recover::wait(
+            app,
+            &mut edit,
+            false,
+            || false,
+            |line| {
+                app.reviews.say(project, line);
+                app.jobs.queued(&share_key(project), line, Map::new());
+            },
+        ),
+    )
+    .await?;
+    if !ready {
+        return Err("Edit is stopping before the footage arrived".to_owned());
+    }
+    app.reviews.halted(project)?;
+    if copies(&edit) != before {
+        let path = snapshot_path(app, project);
+        edit = tokio::task::spawn_blocking(move || {
+            let text = serde_json::to_vec(&edit).map_err(|error| error.to_string())?;
+            write_atomic(&path, &text).map_err(|error| error.to_string())?;
+            Ok::<_, String>(edit)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        step(app, project, "exporting", Map::new());
+    }
     let began = Instant::now();
     let mut silent = 0;
     loop {
@@ -1617,8 +1654,14 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             crate::diag::info(
                 "review",
                 &match unheard {
-                    Some(why) => format!("{}: the notes couldn't be heard before replacing a version ({why}), so this goes up as the next one", live.project.name),
-                    None => format!("{}: a note came in on the latest version, so this goes up as the next one instead of replacing it", live.project.name),
+                    Some(why) => format!(
+                        "{}: the notes couldn't be heard before replacing a version ({why}), so this goes up as the next one",
+                        live.project.name
+                    ),
+                    None => format!(
+                        "{}: a note came in on the latest version, so this goes up as the next one instead of replacing it",
+                        live.project.name
+                    ),
                 },
             );
         }
@@ -1640,7 +1683,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             && chosen.timeline.as_deref()
                 != Some(exports::timeline_hash(&in_language(&live.project, &own)).as_str()) =>
         {
-            return Err("the edit this share took is gone: share again".into())
+            return Err("the edit this share took is gone: share again".into());
         }
         None => (*live.project).clone(),
     };
@@ -1868,7 +1911,10 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         app.reviews.halted(project)?;
         crate::diag::info(
             "review",
-            &format!("{}: v{n} replaced in place with {} at {url} (no notes on it: same number, a new video)", live.project.name, chosen.name),
+            &format!(
+                "{}: v{n} replaced in place with {} at {url} (no notes on it: same number, a new video)",
+                live.project.name, chosen.name
+            ),
         );
         return Ok(published(app, &hand, n, &url, false, true));
     }
@@ -3054,15 +3100,15 @@ pub async fn full_behind(
                 }) {
                     match app.cloud.copy(from, key).await {
                         Ok(Some(size)) if size > 0 && (total == 0 || size == total) => {
-                            return Ok(())
+                            return Ok(());
                         }
                         Ok(None) if !here => {
-                            return Err("the cloud could not copy the archived export".to_owned())
+                            return Err("the cloud could not copy the archived export".to_owned());
                         }
                         Ok(Some(_)) if !here => {
                             return Err(
                                 "the cloud copy did not match the archived export".to_owned()
-                            )
+                            );
                         }
                         Err(error) if !here => return Err(error.to_string()),
                         _ => {}
@@ -3111,7 +3157,12 @@ pub async fn full_behind(
                     version,
                     tell(json!({ "fullKey": key, "fullUpload": null })).await,
                 ) {
-                    crate::diag::warn("review", &format!("{name}: the full-quality file is up, but v{version} couldn't be told: {error}; trying again"));
+                    crate::diag::warn(
+                        "review",
+                        &format!(
+                            "{name}: the full-quality file is up, but v{version} couldn't be told: {error}; trying again"
+                        ),
+                    );
                     app.jobs.patch(&job, one("up", json!(true)));
                     app.jobs.put_off(
                         &job,
@@ -3160,7 +3211,12 @@ pub async fn full_behind(
                 return;
             }
             Err(why) if why == "nowhere" => {
-                crate::diag::warn("review", &format!("{name}: the full-quality file isn't on this computer or in the cloud any more, so the review has no Download; export and share again for one"));
+                crate::diag::warn(
+                    "review",
+                    &format!(
+                        "{name}: the full-quality file isn't on this computer or in the cloud any more, so the review has no Download; export and share again for one"
+                    ),
+                );
                 let _ = tell(json!({ "fullUpload": { "folder": key.rsplit_once('/').map(|(folder, _)| folder), "sent": 0, "total": total, "at": now_ms(), "failed": "The export isn't on this computer any more. Share again for a download." } })).await;
                 app.jobs.end(&job);
                 return;
@@ -3257,7 +3313,13 @@ async fn language_full(
             told.map(|_| ()).map_err(|error| error.message())
         }
         Err(()) => {
-            crate::diag::warn("review", &format!("{source}: v{version} has no {} beside {key} any more, so its full-quality file isn't named", language_name(code)));
+            crate::diag::warn(
+                "review",
+                &format!(
+                    "{source}: v{version} has no {} beside {key} any more, so its full-quality file isn't named",
+                    language_name(code)
+                ),
+            );
             Ok(())
         }
     }
@@ -3946,7 +4008,10 @@ async fn rescue_export(
                         record.name
                     )
                 } else {
-                    format!("This link may be the only copy of {}. Its cloud backup could not be made, so the link was kept.", record.name)
+                    format!(
+                        "This link may be the only copy of {}. Its cloud backup could not be made, so the link was kept.",
+                        record.name
+                    )
                 });
             };
             app.cloud

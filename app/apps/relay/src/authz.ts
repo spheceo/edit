@@ -171,6 +171,7 @@ export function channelRefused(found: Caller, op: "read" | "write", key: string)
 
 /** The farm's snapshots of an export (`<prefix><project>/<sha256>.json`, and its watermark's picture beside it): a project's own keys. */
 export const FARM_SNAPSHOTS = "edit/farm-snapshots/";
+export const FOOTAGE_RECOVERY = "edit/footage-recovery/";
 
 /** Older installed builds can still read their subtitle model. */
 export const READ_ONLY = ["edit/models/"];
@@ -198,7 +199,7 @@ export const WRITABLE = [
   "edit/render-chunks/",
   // A split export's frozen edit and its watermark's picture (export_farm.ts), by project: one prefix, so an R2
   // lifecycle rule expires them (Nov 30; they were under the project's exports).
-  FARM_SNAPSHOTS,
+  FARM_SNAPSHOTS, FOOTAGE_RECOVERY,
   REPORTS, IDEAS, THUMBNAILS, CHANNELS,
 ];
 
@@ -241,6 +242,7 @@ export function projectOfKey(key: string): string | null {
     /^edit\/exports\/(?!playback\/)([^/]+)\//,
     /^edit\/research\/projects\/([^/]+)\//,
     /^edit\/farm-snapshots\/([^/]+)\//,
+    /^edit\/footage-recovery\/([^/]+)\//,
   ];
   for (const pattern of patterns) {
     const found = pattern.exec(key)?.[1];

@@ -77,6 +77,37 @@ describe("/v1/machines/socket", () => {
   });
 });
 
+describe("/v1/machines/backfill", () => {
+  it("requires a signed-in caller with access to the existing cloud project", async () => {
+    useKeys(createLocalJWKSet({ keys: [jwk] }));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const forward = vi.fn(async (request: Request) => {
+      expect(new URL(request.url).pathname).toBe("/backfill");
+      return Response.json({ asked: [] });
+    });
+    const MACHINES = { idFromName: (name: string) => name, get: () => ({ fetch: forward }) };
+    const DB = {
+      prepare: () => ({ bind: (id: string) => id }),
+      batch: async ([id]: string[]) => [
+        { results: id !== "p1-1" ? [] : [{ projectId: id, summary: '{"style":"bodycam"}', archived: null, restore: null, createdBy: null, footageCleared: null }] },
+        { results: [] },
+        { results: [] },
+      ],
+    } as unknown as NonNullable<Env["DB"]>;
+    const request = (project: string, bearer?: string) => relay.fetch(new Request("https://relay/v1/machines/backfill", {
+      method: "POST",
+      headers: bearer === undefined ? {} : { authorization: `Bearer ${bearer}` },
+      body: JSON.stringify({ project, holder: null, roots: ["a".repeat(64)], fallback: false }),
+    }), env({ DB, MACHINES }));
+    const editor = await token({ perms: ["use", "edit.bodycam"] });
+    expect((await request("p1-1")).status).toBe(401);
+    expect((await request("p1-1", await token())).status).toBe(403);
+    expect((await request("p1-2", editor)).status).toBe(403);
+    expect((await request("p1-1", editor)).status).toBe(200);
+    expect(forward).toHaveBeenCalledTimes(1);
+  });
+});
+
 /** A store's session for the hub: each watch's callbacks, held for the test to answer. */
 function fakeStore() {
   const watches = new Map<string, { onValue: (value: unknown) => void; onError: (message: string) => void; stopped: boolean }>();
@@ -114,6 +145,33 @@ function fakeSocket() {
 }
 
 describe("the Machines hub", () => {
+  it("routes a backfill only to a signed-in machine that announces the exact storage root", async () => {
+    const store = fakeStore();
+    const hub = new Hub({ session: (auth) => store.session(auth), verify: async (token) => token === "expired" ? null : token });
+    const legacy = fakeSocket();
+    hub.open(legacy.socket, "older", "older");
+    const source = fakeSocket();
+    const connection = hub.open(source.socket, "source", "source");
+    const root = "a".repeat(64);
+    await hub.message(connection, JSON.stringify({ t: "backfill-address", root, holder: "source-mac #0123456789ab", machine: "source-mac" }));
+    const request = { project: "p1-1", roots: [root], holder: null, fallback: false };
+    expect(await hub.askBackfill(request)).toEqual([{ root, machine: "source-mac" }]);
+    expect(source.sent).toEqual([{ t: "backfill", project: "p1-1" }]);
+    expect(legacy.sent).toEqual([]);
+
+    const other = fakeSocket();
+    const duplicate = hub.open(other.socket, "other", "other");
+    await hub.message(duplicate, JSON.stringify({ t: "backfill-address", root, holder: "other #0123456789ab", machine: "other" }));
+    expect(await hub.askBackfill(request)).toEqual([]);
+    expect(await hub.askBackfill({ ...request, holder: "source-mac #0123456789ab" })).toEqual([{ root, machine: "source-mac" }]);
+    expect(other.sent).toEqual([]);
+
+    connection.token = "expired";
+    hub.closed(duplicate);
+    expect(await hub.askBackfill(request)).toEqual([]);
+    expect(source.sent).toHaveLength(2);
+  });
+
   it("numbers each watch's answers, sends the last again when asked, and says in each pong how far each is and whether its store line is up", async () => {
     const store = fakeStore();
     const hub = new Hub({ session: (auth) => store.session(auth), verify: async () => "person-1" });

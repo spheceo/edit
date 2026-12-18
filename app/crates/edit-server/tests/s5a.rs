@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -78,6 +79,8 @@ struct World {
     calls: Vec<(String, Value)>,
     /// Google Drive's files, by id: name and bytes.
     drive: HashMap<String, (String, Vec<u8>)>,
+    backfill_sockets: HashMap<String, tokio::sync::mpsc::UnboundedSender<Value>>,
+    backfill_file: Option<(PathBuf, PathBuf)>,
 }
 
 type Shared = Arc<StdMutex<World>>;
@@ -178,6 +181,11 @@ async fn object_put(
     remote
         .calls
         .push(("mock:objectPut".to_owned(), json!({"key":key})));
+    if key.starts_with("edit/footage-recovery/") {
+        if let Some((fixture, file)) = remote.backfill_file.take() {
+            std::fs::rename(file, fixture).unwrap();
+        }
+    }
     remote.objects.insert(key, bytes.to_vec());
     ([(header::ETAG, etag)], "").into_response()
 }
@@ -533,6 +541,52 @@ async fn drive_job(
     }
 }
 
+/// The upgraded machines line registers a storage root and receives backfill frames.
+async fn backfill_socket(State(world): State<Shared>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |mut socket| async move {
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        loop {
+            tokio::select! {
+                incoming = socket.recv() => match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        if frame["t"] == "backfill-address" {
+                            let root = frame["root"].as_str().unwrap().to_owned();
+                            world.lock().unwrap().backfill_sockets.insert(root, send.clone());
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                },
+                frame = receive.recv() => {
+                    let Some(frame) = frame else { break };
+                    if socket.send(Message::Text(frame.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn ask_backfill(State(world): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
+    let mut world = world.lock().unwrap();
+    world.calls.push(("mock:askBackfill".into(), body.clone()));
+    let Some(root) = body["roots"].get(0).and_then(Value::as_str) else {
+        return Json(json!({"asked":[]}));
+    };
+    let Some(send) = world.backfill_sockets.get(root) else {
+        return Json(json!({"asked":[]}));
+    };
+    if let Some((fixture, file)) = &world.backfill_file {
+        // Both Apps share the test's filesystem. Make the file visible for A's upload only.
+        std::fs::rename(fixture, file).unwrap();
+    }
+    send.send(json!({"t":"backfill","project":body["project"]}))
+        .unwrap();
+    Json(json!({"asked":[{"root":root,"machine":"source-mac"}]}))
+}
+
 /// The mock, listening on loopback: its base URL and its world.
 async fn mock() -> (String, Shared) {
     let world: Shared = Arc::default();
@@ -541,6 +595,8 @@ async fn mock() -> (String, Shared) {
         .route("/v1/cloud/jobs/{route}", post(drive_job))
         .route("/v1/cloud/convex", post(convex))
         .route("/v1/cloud/scripts/convex", post(convex))
+        .route("/v1/machines/socket", get(backfill_socket))
+        .route("/v1/machines/backfill", post(ask_backfill))
         .route("/r2/{*key}", put(object_put).get(object_get))
         .route("/part/{id}/{n}", put(part_put))
         .route("/upload", post(storage_post))
@@ -1248,6 +1304,137 @@ async fn the_cloud_state_reads_as_the_ts_server_kept_it_and_survives_a_restart()
 }
 
 // ── Cloud media ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_export_asks_the_source_machine_and_finishes_without_giving_up_its_lock() {
+    let _turn = SERIAL.lock().await;
+    assert!(common::ffmpeg().is_some());
+    let (base, world) = mock().await;
+    let (home_a, home_b) = (Home::new(), Home::new());
+    let a = open(&home_a, &base, true);
+    let b = open(&home_b, &base, true);
+    a.app.accounts.signed_in_for_tests(&["use"], true);
+    a.app.accounts.hold_token_for_tests("test-token");
+    let _line = edit_server::machines_line::line(&a.app, &base).follow(Arc::new(|_| {}));
+    until("A announces its backfill address", || {
+        !world.lock().unwrap().backfill_sockets.is_empty()
+    })
+    .await;
+
+    let id = a.new_project("Footage recovery").await;
+    let file = home_a
+        .path()
+        .join("media")
+        .join(&id)
+        .join("maps")
+        .join("map.png");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let fixture = home_a.path().join("held-map.png");
+    assert!(std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=320x240",
+            "-frames:v",
+            "1",
+            "-threads",
+            "1"
+        ])
+        .arg(&fixture)
+        .status()
+        .unwrap()
+        .success());
+    world.lock().unwrap().backfill_file = Some((fixture, file.clone()));
+    let missing = file.clone();
+    change(&a, &id, move |project| {
+        project.settings.width = 320;
+        project.settings.height = 240;
+        project.settings.fps = 30;
+        project.tracks.push(serde_json::from_value::<Track>(json!({"id":"t1","kind":"video"})).unwrap());
+        project.media.push(media(json!({"id":"m1","name":"map.png","path":missing,"kind":"image","width":320,"height":240,"duration":1})));
+        project.clips.push(serde_json::from_value::<Clip>(json!({"id":"c1","track":"t1","start":0,"duration":30,"type":"video","media":"m1"})).unwrap());
+    }).await;
+    until(
+        "the project with the missing footage pushed, and A released it",
+        || {
+            let world = world.lock().unwrap();
+            world
+                .projects
+                .get(&id)
+                .and_then(|row| world.storage.get(&row.storage))
+                .is_some_and(|body| body.contains("map.png"))
+                && lock_of(&world, &id).is_none()
+        },
+    )
+    .await;
+    cloud_projects::fetch_here(&b.app, &id).await.unwrap();
+    let _viewer = view(&b, &id, "exporter");
+    until("B has the edit lock", || {
+        b.app.cloud_projects.background_refusal(&id, true).is_none()
+    })
+    .await;
+    assert!(!file.exists());
+    assert!(project_of(&b, &id).unwrap().media[0].cloud.is_none());
+
+    let route = format!("/api/projects/{id}/export");
+    let output = home_b.path().join("recovered.mp4");
+    let asked = b.post(&route, json!({"path":output})).await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+    assert_eq!(asked.json()["started"], true);
+    until_async("B's export says who it asked", || async {
+        b.get(&route)
+            .await
+            .json()
+            .pointer("/export/waiting")
+            .and_then(Value::as_str)
+            .is_some_and(|line| line.contains("Asked source-mac for map.png"))
+    })
+    .await;
+    until("the source backfill landed in R2", || {
+        world
+            .lock()
+            .unwrap()
+            .objects
+            .keys()
+            .any(|key| key.starts_with("edit/footage-recovery/"))
+    })
+    .await;
+    until_async("the original export finished on B", || async {
+        let state = b.get(&route).await.json()["export"].clone();
+        assert_ne!(state["state"], "failed", "{state}");
+        state["state"] == "done"
+    })
+    .await;
+    let frame = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&output)
+        .args([
+            "-vf",
+            "scale=1:1",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(frame.status.success());
+    assert!(
+        matches!(frame.stdout.as_slice(), [red, green, blue] if *red > 200 && *green < 40 && *blue < 40)
+    );
+    assert!(!file.exists());
+    assert_eq!(called(&world, "mock:askBackfill"), 1);
+    assert_eq!(
+        lock_of(&world.lock().unwrap(), &id).unwrap().holder,
+        b.app.cloud_projects.holder()
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_backfill_puts_footage_and_its_analysis_up_and_another_machine_streams_it() {

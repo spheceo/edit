@@ -286,6 +286,8 @@ pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
 /// Tries `id`'s missing footage again: asked again, and tried later if anything is still missing.
 pub async fn try_again(app: &Arc<App>, id: &str) -> Option<Value> {
     let live = app.store.get(id)?;
+    let mut project = (*live.project).clone();
+    crate::cloud_media::recover::check(app, &mut project).await;
     for (file, name, why) in crate::project_state::unanswered_files(&live.project) {
         if broken(&why) {
             continue;

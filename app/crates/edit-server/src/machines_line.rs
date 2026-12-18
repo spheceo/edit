@@ -20,6 +20,8 @@
 //! `{t: "changed", topics}` after each write. `follow` hears them (and keeps the line open as a watch does);
 //! `feed_live` says whether they can be trusted now. A socket opened again after a drop tells its followers that
 //! anything may have changed (`None`).
+//! A signed-in Edit also announces its own storage root and project holder on that socket. A backfill frame asks
+//! that Edit to upload missing footage for a cloud project it already has. Older relays ignore the announcement.
 //!
 //! Each line is one task (its actor) holding the socket; every wait in it names what ends it: the ticker's next tick,
 //! the socket's next message or close, a command, the reconnect timer, a read's answer.
@@ -797,6 +799,9 @@ impl Actor {
             shown.pong_at = now;
             shown.feed = false;
         });
+        if let Some(app) = self.backfill_app() {
+            self.send(crate::cloud_media::recover::address(&app)).await;
+        }
         let subs: Vec<Value> = self
             .watches
             .iter_mut()
@@ -847,6 +852,14 @@ impl Actor {
         self.later();
     }
 
+    fn backfill_app(&self) -> Option<Arc<App>> {
+        let line = self.line.upgrade()?;
+        let app = line.app.upgrade()?;
+        let person = app.accounts.person()?;
+        (line.base == app.relay.url() && self.as_person.as_deref() == Some(&person.sub))
+            .then_some(app)
+    }
+
     async fn heard(&mut self, heard: Option<Result<Message, String>>) {
         let message = match heard {
             Some(Ok(Message::Text(text))) => text.to_string(),
@@ -878,6 +891,14 @@ impl Actor {
             .unwrap_or("")
             .to_owned();
         match kind {
+            "backfill" => {
+                if let (Some(app), Some(project)) = (
+                    self.backfill_app(),
+                    message.get("project").and_then(Value::as_str),
+                ) {
+                    crate::cloud_media::recover::received(&app, project);
+                }
+            }
             "value" => {
                 let Some(seq) = message.get("seq").and_then(Value::as_u64) else {
                     return;

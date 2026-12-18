@@ -8,6 +8,8 @@
 //   GET  /v1/machines/socket  a WebSocket to the `Machines` Durable Object (one per environment), which pushes the
 //                             answers of the queries an Edit watches (its farm work, a parent export's chunks, its
 //                             remote-support commands)
+//   POST /v1/machines/backfill {project, holder, roots, fallback} → {asked: [{root, machine}]} for signed-in teammates with
+//                             project access. The receiver copies its footage to R2, which the requester reads.
 //   POST /v1/admin/machines/sql  the object's SQLite for an admin (db/machines/remote.ts): the switch's loader fills
 //                             it and the way back reads it; writes only while the backend state isn't d1
 //
@@ -40,11 +42,13 @@
 // machines_line.ts.
 
 import { allow, burstKey, caller, KeysUnread, type AuthEnv, type Caller } from "./auth";
+import { grantedTo, mayWork, shapeOf } from "./authz";
 import { type Area, type BackendEnv, type Kind, type Session, type SessionAuth } from "./backend";
 import type { D1 } from "./db/d1";
 import type { SqlAnswer, SqlCall } from "./db/machines/remote";
 import { objectSql, type ObjectStorage, type SqlValue } from "./db/machines/sql";
 import { ALARM_MS, MachinesStore, whoOf } from "./db/machines/store";
+import { projectCard } from "./db/ports/projects";
 
 declare const WebSocketPair: { new (): { 0: WorkerSocket; 1: WorkerSocket } };
 
@@ -91,7 +95,8 @@ export function callable(area: unknown, kind: unknown, name: unknown): area is A
 const MAX_BODY = 1024 * 1024;
 
 export async function machinesRoute(request: Request, url: URL, env: MachinesEnv): Promise<Response> {
-  if (url.pathname !== "/v1/machines/call" && url.pathname !== "/v1/machines/socket") return json(404, { error: "not found" });
+  const backfill = url.pathname === "/v1/machines/backfill";
+  if (!backfill && url.pathname !== "/v1/machines/call" && url.pathname !== "/v1/machines/socket") return json(404, { error: "not found" });
   const found = await allow(request, env, "use", url.pathname.slice("/v1/".length));
   if (found instanceof Response) return found;
   if (found.kind !== "person") return json(401, { error: "Sign in to Edit." });
@@ -102,7 +107,7 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
     const machines = env.MACHINES.get(env.MACHINES.idFromName("machines"));
     return machines.fetch(new Request("https://machines/socket", { headers: { upgrade: "websocket", "x-edit-sub": found.sub, "x-edit-token": token } }));
   }
-  if (request.method !== "POST") return json(405, { error: "POST JSON to /v1/machines/call" });
+  if (request.method !== "POST") return json(405, { error: `POST JSON to ${url.pathname}` });
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "Request too large." });
   let body: Record<string, unknown>;
   try {
@@ -111,6 +116,20 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
     body = parsed as Record<string, unknown>;
   } catch {
     return json(400, { error: "Send a JSON object." });
+  }
+  if (backfill) {
+    const asked = backfillOf(body);
+    if (asked === null) return json(400, { error: "Send a project and the machine identifiers from its missing media." });
+    if (env.CLOUD_BURST !== undefined && !(await env.CLOUD_BURST.limit({ key: `machines:${burstKey(request, found)}` })).success) return json(429, { error: "Too many requests at once; try again in a minute." });
+    if (env.MACHINES === undefined || env.DB === undefined) return json(503, { error: "The machines' line isn't set up on this relay yet." });
+    try {
+      const row = await projectCard(env.DB, asked.project);
+      if (row === null || !mayWork(shapeOf(row.summary), grantedTo(found))) return json(403, { error: "That project isn't available to this account." });
+    } catch {
+      return json(502, { error: "The relay couldn't check access to the project." });
+    }
+    const machines = env.MACHINES.get(env.MACHINES.idFromName("machines"));
+    return machines.fetch(new Request("https://machines/backfill", { method: "POST", body: JSON.stringify(asked) }));
   }
   const { area, kind, name } = body;
   if (!callable(area, kind, name)) return json(403, { error: "Only the farm's and remote support's functions Edit calls can be called." });
@@ -183,6 +202,23 @@ interface Watch {
   last: string | null;
 }
 
+interface Backfill {
+  project: string;
+  holder: string | null;
+  roots: string[];
+  fallback: boolean;
+}
+
+const rootHash = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
+function backfillOf(body: Record<string, unknown>): Backfill | null {
+  const { project, holder, roots, fallback } = body;
+  if (typeof project !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(project)) return null;
+  if (holder !== null && (typeof holder !== "string" || holder.length > 160)) return null;
+  if (typeof fallback !== "boolean" || !Array.isArray(roots) || roots.length > MAX_WATCHES || !roots.every(rootHash)) return null;
+  return { project, holder, roots: [...new Set(roots)], fallback };
+}
+
 export interface Connection {
   socket: LineSocket;
   sub: string;
@@ -194,6 +230,7 @@ export interface Connection {
   checkedAt: number;
   waiting: ((token: string | null) => void)[];
   closed: boolean;
+  backfill?: { root: string; holder: string; machine: string };
 }
 
 export class Hub {
@@ -203,6 +240,29 @@ export class Hub {
 
   private now(): number {
     return this.deps.now?.() ?? Date.now();
+  }
+
+  /** Only upgraded sockets announce a backfill address. A duplicate root needs the project's exact last writer. */
+  async askBackfill(asked: Backfill): Promise<{ root: string | null; machine: string }[]> {
+    const registered = [...this.connections].filter((connection) => !connection.closed && connection.backfill !== undefined);
+    const byHolder = registered.filter((connection) => connection.backfill?.holder === asked.holder);
+    const targets = new Map<Connection, (string | null)[]>();
+    for (const root of asked.roots) {
+      const exact = registered.filter((connection) => connection.backfill?.root === root);
+      const matches = exact.length > 1 ? exact.filter((connection) => byHolder.includes(connection)) : exact;
+      const [target] = matches;
+      if (matches.length === 1 && target !== undefined) targets.set(target, [...(targets.get(target) ?? []), root]);
+    }
+    const [writer] = byHolder;
+    if (asked.fallback && writer !== undefined && byHolder.length === 1) targets.set(writer, [...(targets.get(writer) ?? []), null]);
+    const delivered: { root: string | null; machine: string }[] = [];
+    for (const [target, roots] of targets) {
+      const address = target.backfill;
+      if (address === undefined || await this.stillSignedIn(target.token) !== target.sub || target.closed) continue;
+      this.send(target, { t: "backfill", project: asked.project });
+      if (!target.closed) delivered.push(...roots.map((root) => ({ root, machine: address.machine })));
+    }
+    return delivered;
   }
 
   /** `feed`: whether this relay tells the connection of the team's changes (`changed`), said to it at once when it does. */
@@ -322,6 +382,14 @@ export class Hub {
     }
     const id = typeof message.id === "string" && message.id.length <= 64 ? message.id : null;
     switch (message.t) {
+      case "backfill-address": {
+        const { root, holder, machine } = message;
+        if (rootHash(root) && typeof holder === "string" && holder.length <= 160 &&
+            typeof machine === "string" && machine.length > 0 && machine.length <= 160 && !/[\p{Cc}]/u.test(machine)) {
+          connection.backfill = { root, holder, machine };
+        }
+        return;
+      }
       case "sub": {
         if (id === null) return;
         const { area, name } = message;
@@ -463,6 +531,10 @@ export class Machines {
 
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
+    if (path === "/backfill" && request.method === "POST") {
+      const asked = backfillOf(await request.json() as Record<string, unknown>);
+      return asked === null ? json(400, { error: "Invalid backfill request." }) : json(200, { asked: await this.hub.askBackfill(asked) });
+    }
     if (path === "/sql") return this.sql(request);
     if (path === "/changed") return this.changed(request);
     if (path === "/call") return this.call(request);

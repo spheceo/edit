@@ -78,8 +78,11 @@ pub fn use_stored_login(value: bool) {
 /// The environment changes every child gets: the auto-updater off, and inherited credentials either dropped (a
 /// working stored login) or with their whitespace taken out (a pasted `setup-token` carries line breaks).
 pub fn environment() -> Vec<(String, Option<String>)> {
+    environment_for(STORED_LOGIN.load(Ordering::Relaxed))
+}
+
+pub(crate) fn environment_for(stored: bool) -> Vec<(String, Option<String>)> {
     let mut out = vec![("DISABLE_AUTOUPDATER".to_owned(), Some("1".to_owned()))];
-    let stored = STORED_LOGIN.load(Ordering::Relaxed);
     for key in CREDENTIALS {
         if stored {
             out.push((key.to_owned(), None));

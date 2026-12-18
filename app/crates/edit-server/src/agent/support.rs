@@ -482,7 +482,7 @@ impl Support {
             inner.status.path = Some(binary.to_string_lossy().into_owned());
             inner.status.checks.clear();
         }
-        let (ok, auth_failed, error) = self.probe(&binary, cancel).await;
+        let (ok, auth_failed, error) = self.probe(&binary, cancel, claude::environment()).await;
         if cancel.load(Ordering::Acquire) {
             return;
         }
@@ -594,7 +594,12 @@ impl Support {
     }
 
     /// A real one-line request: ok, or whether the sign-in is what failed.
-    async fn probe(&self, binary: &Path, cancel: &AtomicBool) -> (bool, bool, Option<String>) {
+    async fn probe(
+        &self,
+        binary: &Path,
+        cancel: &AtomicBool,
+        env: Vec<(String, Option<String>)>,
+    ) -> (bool, bool, Option<String>) {
         let argv: Vec<String> = [
             binary.to_string_lossy().as_ref(),
             "-p",
@@ -624,7 +629,7 @@ impl Support {
         .map(|one| (*one).to_owned())
         .collect();
         let (code, out) = self
-            .run(&argv, cancel, Duration::from_secs(90), |_| {})
+            .run_with_env(&argv, cancel, Duration::from_secs(90), |_| {}, env)
             .await
             .unwrap_or_else(|error| (Some(1), error));
         let trimmed = out.trim();
@@ -748,10 +753,33 @@ impl Support {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown"),
         );
-        let (ok, auth_failed, error) = self.probe(&binary, cancel).await;
+        let (ok, auth_failed, error) = self.probe(&binary, cancel, claude::environment()).await;
         if ok {
             self.success(app);
             return Ok(());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Dec 18: An inherited token that Claude rejected sent users straight to browser login.
+        if auth_failed && !claude::overrides().is_empty() {
+            let (recovered, _, _) = self
+                .probe(&binary, cancel, claude::environment_for(true))
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if recovered {
+                self.inner.lock().stored = true;
+                claude::use_stored_login(true);
+                self.check(
+                    "Credential recovery",
+                    true,
+                    "Edit now uses the working browser sign-in.",
+                );
+                self.success(app);
+                return Ok(());
+            }
         }
         if !auth_failed {
             if !self.passed(app, error.as_deref(), cancel).await && !cancel.load(Ordering::Acquire)
@@ -769,7 +797,6 @@ impl Support {
             );
             return Ok(());
         }
-        claude::use_stored_login(true);
         self.set(
             app,
             "signing_in",
@@ -777,7 +804,7 @@ impl Support {
             None,
         );
         let (code, out) = self
-            .run(
+            .run_with_env(
                 &[path, "auth".into(), "login".into()],
                 cancel,
                 Duration::from_secs(600),
@@ -791,10 +818,13 @@ impl Support {
                         }
                     }
                 },
+                claude::environment_for(true),
             )
             .await?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if code != Some(0) {
-            claude::use_stored_login(self.inner.lock().stored);
             self.set(
                 app,
                 "needs_login",
@@ -809,12 +839,17 @@ impl Support {
             "Sign-in complete. Checking a real Claude request…",
             None,
         );
-        let (ok, auth_failed, error) = self.probe(&binary, cancel).await;
+        let (ok, auth_failed, error) = self
+            .probe(&binary, cancel, claude::environment_for(true))
+            .await;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if ok {
             self.inner.lock().stored = true;
+            claude::use_stored_login(true);
             self.success(app);
         } else {
-            claude::use_stored_login(self.inner.lock().stored);
             if cancel.load(Ordering::Acquire)
                 || (!auth_failed && self.passed(app, error.as_deref(), cancel).await)
             {
@@ -865,6 +900,36 @@ fn changed(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_clean_probe_removes_all_inherited_credentials() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let support = Support::open(home.path());
+        let fake = home.path().join("claude");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+if [ "${CLAUDE_CODE_OAUTH_TOKEN+x}${ANTHROPIC_AUTH_TOKEN+x}${ANTHROPIC_API_KEY+x}" ]; then
+    echo "401 Invalid API key"
+    exit 1
+fi
+echo '{"type":"result","result":"OK"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let inherited = vec![("ANTHROPIC_API_KEY".into(), Some("stale-test-value".into()))];
+        let cancel = AtomicBool::new(false);
+        let (_, auth, _) = support.probe(&fake, &cancel, inherited).await;
+        assert!(auth);
+        let (ok, _, _) = support
+            .probe(&fake, &cancel, claude::environment_for(true))
+            .await;
+        assert!(ok);
+    }
 
     #[test]
     fn claude_transient_failures_wait_for_network_or_plan_reset() {

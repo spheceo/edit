@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{middleware, Json, Router};
 use serde_json::json;
 use tower_http::catch_panic::CatchPanicLayer;
-use tower_http::compression::predicate::{Predicate, SizeAbove};
+use tower_http::compression::predicate::{And, Predicate, SizeAbove};
 use tower_http::compression::CompressionLayer;
 
 use crate::App;
@@ -30,7 +30,7 @@ const SMALLEST: u16 = 1024;
 /// WASM, SVG or a manifest; never a range, and never a stream that has to
 /// go out as it's written.
 #[derive(Clone, Copy)]
-struct Compressible;
+pub(crate) struct Compressible;
 
 impl Predicate for Compressible {
     fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool
@@ -69,6 +69,11 @@ fn compressible(kind: &str) -> bool {
         || base == "application/manifest+json"
 }
 
+/// What every answer goes out through.
+pub(crate) fn compression() -> CompressionLayer<And<Compressible, SizeAbove>> {
+    CompressionLayer::new().compress_when(Compressible.and(SizeAbove::new(SMALLEST)))
+}
+
 /// A route that panicked (guard.ts `panicResponse`).
 fn panicked(payload: Box<dyn Any + Send + 'static>) -> Response {
     let said = payload
@@ -96,7 +101,7 @@ pub fn router(app: Arc<App>) -> Router {
             crate::folder_access::before_route,
         ))
         .fallback(assets::fallback)
-        .layer(CompressionLayer::new().compress_when(Compressible.and(SizeAbove::new(SMALLEST))))
+        .layer(compression())
         .layer(CatchPanicLayer::custom(panicked))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&app),

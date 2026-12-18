@@ -379,7 +379,9 @@ fn stream(path: PathBuf, start: u64, length: u64) -> Body {
             Err(_) => None,
         }
     });
-    Body::from_stream(pieces)
+    // Fused: the compression layer polls once more after the end, and `unfold` panics when it is, which dropped
+    // the connection before the compressor's last bytes (CesiumJS came short to Chrome, so no map drew, Dec 18).
+    Body::from_stream(futures_util::StreamExt::fuse(pieces))
 }
 
 #[cfg(test)]
@@ -402,6 +404,41 @@ mod tests {
         assert_eq!(parse_range("bytes=a-b", 1000), Range::Unsatisfiable);
         assert_eq!(parse_range("items=0-1", 1000), Range::Whole);
         assert_eq!(parse_range("bytes=0-", 0), Range::Unsatisfiable);
+    }
+
+    #[tokio::test]
+    async fn a_compressed_file_arrives_whole() {
+        use std::io::Read as _;
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.js");
+        let text: String = (0..300_000).map(|n| format!("v{n};")).collect();
+        std::fs::write(&path, &text).unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/big.js",
+                axum::routing::get(move |method: Method, headers: HeaderMap| {
+                    let path = path.clone();
+                    async move { serve_file(&method, &headers, path).await }
+                }),
+            )
+            .layer(super::super::compression());
+        let request = axum::http::Request::get("/big.js")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("the body ends cleanly")
+            .to_bytes();
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(&body[..])
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out.len(), text.len());
+        assert!(out == text);
     }
 
     #[test]

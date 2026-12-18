@@ -28,7 +28,7 @@ pub fn use_web(base: Option<String>) {
 }
 
 /// One web result: its title, address and what it says.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Found {
     pub title: String,
     pub url: String,
@@ -148,7 +148,89 @@ async fn html(url: &str) -> Result<String, String> {
 }
 
 /// The web's results for `query`.
-pub async fn search_web(query: &str) -> Result<Vec<Found>, String> {
+pub async fn search_web(app: &crate::App, query: &str) -> Result<Vec<Found>, String> {
+    search_fallback(duck_duck_go(query).await, || claude_search(app, query)).await
+}
+
+// Dec 18. The port stopped searching when DuckDuckGo challenged the team's Macs or returned no hits.
+async fn search_fallback<F: std::future::Future<Output = Result<Vec<Found>, String>>>(
+    primary: Result<Vec<Found>, String>,
+    fallback: impl FnOnce() -> F,
+) -> Result<Vec<Found>, String> {
+    if primary.as_ref().is_ok_and(|rows| !rows.is_empty()) {
+        return primary;
+    }
+    match fallback().await {
+        Ok(rows) => Ok(rows),
+        Err(error) => {
+            crate::diag::warn("research", &format!("searching with Claude: {error}"));
+            primary
+        }
+    }
+}
+
+async fn claude_search(app: &crate::App, query: &str) -> Result<Vec<Found>, String> {
+    use crate::ask_claude::{self, Question};
+    let mut question = Question::new(
+        "haiku",
+        "Use WebSearch for the query as given. Return up to ten results from the tool with their exact URLs, titles and short snippets. Never invent results.",
+        query,
+        "Claude haiku searching the web",
+    ).with_schema(serde_json::json!({
+        "type": "object", "required": ["results"], "properties": {
+            "results": {"type": "array", "maxItems": 10, "items": {
+                "type": "object", "required": ["title", "url", "snippet"],
+                "properties": {
+                    "title": {"type": "string"}, "url": {"type": "string"},
+                    "snippet": {"type": "string"}
+                }
+            }}
+        }
+    }));
+    question.timeout = Some(std::time::Duration::from_secs(120));
+    question.web_search = true;
+    let value = ask_claude::ask_json(app, question).await?;
+    let mut rows: Vec<Found> =
+        serde_json::from_value(value["results"].clone()).map_err(|error| error.to_string())?;
+    rows.retain(|row| {
+        !row.title.trim().is_empty()
+            && reqwest::Url::parse(&row.url)
+                .is_ok_and(|url| matches!(url.scheme(), "https" | "http"))
+    });
+    rows.truncate(10);
+    Ok(rows)
+}
+
+#[tokio::test]
+async fn web_search_uses_fallback_only_when_needed() {
+    let hit = Found {
+        title: "Story".into(),
+        url: "https://example.com".into(),
+        snippet: String::new(),
+    };
+    assert_eq!(
+        search_fallback(Ok(vec![hit.clone()]), || async {
+            panic!("unexpected fallback")
+        })
+        .await,
+        Ok(vec![hit.clone()])
+    );
+    for primary in [Ok(vec![]), Err("bot check".into())] {
+        assert_eq!(
+            search_fallback(primary, || async { Ok(vec![hit.clone()]) }).await,
+            Ok(vec![hit.clone()])
+        );
+    }
+    assert_eq!(
+        search_fallback(Err("bot check".into()), || async {
+            Err("Claude failed".into())
+        })
+        .await,
+        Err("bot check".into())
+    );
+}
+
+async fn duck_duck_go(query: &str) -> Result<Vec<Found>, String> {
     let base = WEB
         .read()
         .clone()

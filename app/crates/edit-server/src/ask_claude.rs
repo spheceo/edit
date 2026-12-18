@@ -39,6 +39,7 @@ pub struct Question {
     pub label: String,
     /// How long it may take (40 minutes when none).
     pub timeout: Option<Duration>,
+    pub web_search: bool,
 }
 
 impl Question {
@@ -216,6 +217,15 @@ async fn ask_patiently(app: &App, question: &Question, waits: [u64; 2]) -> Resul
         if !question.images.is_empty() {
             options.tools = Some(vec!["Read".into()]);
             options.allowed_tools = vec![format!("Read(/{}/**)", folder.path().display())];
+        }
+        // Dec 18. One-shot questions lost Claude's WebSearch fallback in the port.
+        if question.web_search {
+            options
+                .tools
+                .get_or_insert_with(Vec::new)
+                .push("WebSearch".into());
+            options.allowed_tools.push("WebSearch".into());
+            options.max_turns = Some(6);
         }
         let began = now_ms();
         let message = claude::user_message(&prompt, &[]);

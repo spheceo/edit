@@ -228,7 +228,7 @@ async fn call(
             }
         }
         "search_web" => {
-            let found = research_web::search_web(needed(args, "query")?).await?;
+            let found = research_web::search_web(app, needed(args, "query")?).await?;
             listed(found.iter().enumerate().map(|(index, hit)| {
                 format!(
                     "{}. {}\n   {}\n   {}",

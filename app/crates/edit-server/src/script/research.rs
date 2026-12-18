@@ -173,7 +173,7 @@ async fn find_case(
     let mut urls: Vec<String> = Vec::new();
     let mut problem: Option<String> = None;
     for query in &queries {
-        match crate::research_web::search_web(query).await {
+        match crate::research_web::search_web(app, query).await {
             Ok(found) => {
                 for hit in found
                     .into_iter()

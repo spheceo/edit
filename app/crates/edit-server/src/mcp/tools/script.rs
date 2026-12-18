@@ -84,7 +84,7 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 
 async fn search_web(call: ToolCall) -> Answer {
     let query = call.string("query").ok_or("query is required")?;
-    let found = crate::research_web::search_web(query).await?;
+    let found = crate::research_web::search_web(&call.app, query).await?;
     if found.is_empty() {
         return Ok(text("nothing found"));
     }

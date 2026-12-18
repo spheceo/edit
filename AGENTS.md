@@ -47,7 +47,7 @@ When I hand you a project to take through Edit, pass on the team's feedback on t
 - Do not edit this AGENTS.md file unless explicitly given permission to do so.
 
 # Development environment
-You are most likely on our Linux machine, `mandalorian` (Ubuntu, NVIDIA RTX 4060), running inside T3 Code. That can change, but assume it unless you see otherwise.
+You are most likely on our Linux machine, `mandalorian` (Omarchy, which is Arch Linux: packages come from `pacman`, not `apt`; NVIDIA RTX 4060), running inside T3 Code. That can change, but assume it unless you see otherwise.
 
 The team mainly uses macOS, so a Mac is linked to this machine for anything Mac-specific: the native window and player, the Keychain, VideoToolbox, signing. Reach it through T3 Code's linked environments. Its tools are loaded on demand, so search for them by what they do (linked environments, delegating a task) rather than by a name that may change:
 - List the linked environments to get the Mac's environment id and check that it answers.
@@ -56,7 +56,7 @@ The team mainly uses macOS, so a Mac is linked to this machine for anything Mac-
 
 The usual case is a feature built here that then needs doing or checking on macOS: commit and push here, have the Mac's agent rebase onto `origin` and push (never force-push), then pull here, so both machines stay on the same commits.
 
-T3 Code can also render an HTML page inline in the chat, which is the way to show a UI prototype before building it. Its preview check, which screenshots the page first, needs the browser sandbox allowed on this machine once (`sudo env "PATH=$PATH" t3 browser setup --base-dir ~/.t3`); until then it fails on Ubuntu's AppArmor, and only the inline render works.
+T3 Code can also render an HTML page inline in the chat, which is the way to show a UI prototype before building it. Its preview check screenshots the page first. Omarchy has no AppArmor, so the browser sandbox runs here as it is; on an Ubuntu machine it has to be allowed once (`sudo env "PATH=$PATH" t3 browser setup --base-dir ~/.t3`), and until then only the inline render works.
 
 You may be running in a worktree. Don't create worktrees yourself; I make them. If you're not in one, work on the branch you find yourself on and commit as the rules above say. If you are, you're probably on a separate branch: commit when you're done, and once we're happy with the work we'll open a pull request.
 

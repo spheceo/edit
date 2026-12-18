@@ -111,20 +111,24 @@ pub struct Listed {
 
 /// A folder's videos, by name.
 pub async fn videos_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
-    listed_in(app, folder, "video/").await
+    collect_folder(app, folder, None).await
 }
 
 pub(crate) async fn pdfs_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
-    listed_in(app, folder, "application/pdf").await
+    collect_folder(app, folder, Some(true)).await
 }
 
-async fn listed_in(app: &App, folder: &str, mime: &str) -> Result<Vec<Listed>, String> {
+pub(crate) async fn recordings_in(app: &App, folder: &str) -> Result<Vec<Listed>, String> {
+    collect_folder(app, folder, Some(false)).await
+}
+
+async fn folder_entries(app: &App, folder: &str) -> Result<Vec<Value>, String> {
     let mut files: Vec<Value> = Vec::new();
     let mut page = String::new();
     loop {
         let query = format!("'{folder}' in parents and trashed = false");
         let mut url = format!(
-            "{API}/files?q={}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,mimeType,size)",
+            "{API}/files?q={}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,mimeType,size,md5Checksum,shortcutDetails(targetId,targetMimeType))",
             crate::library::encode(&query)
         );
         if !page.is_empty() {
@@ -162,30 +166,155 @@ async fn listed_in(app: &App, folder: &str, mime: &str) -> Result<Vec<Listed>, S
             None => break,
         }
     }
-    let mut videos: Vec<Listed> = files
-        .iter()
-        .filter(|file| {
-            file.get("mimeType")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.starts_with(mime))
-        })
-        .filter_map(|file| {
-            Some(Listed {
-                id: file.get("id")?.as_str()?.to_owned(),
-                name: file.get("name")?.as_str()?.to_owned(),
-                size: file
-                    .get("size")
-                    .and_then(|size| {
-                        size.as_str()
-                            .and_then(|text| text.parse().ok())
-                            .or_else(|| size.as_u64())
-                    })
-                    .filter(|size| *size > 0),
-            })
-        })
-        .collect();
-    videos.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(videos)
+    Ok(files)
+}
+
+// Dec 18. The Rust port dropped nested case recordings, audio and Drive shortcuts.
+async fn collect_folder(
+    app: &App,
+    folder: &str,
+    pdfs: Option<bool>,
+) -> Result<Vec<Listed>, String> {
+    use std::collections::HashSet;
+    let mut pending = vec![folder.to_owned()];
+    let mut folders = HashSet::new();
+    let mut ids = HashSet::new();
+    let mut copies = HashSet::new();
+    let mut found = Vec::new();
+    let mut count = 0;
+    while let Some(folder) = pending.pop() {
+        if !folders.insert(folder.clone()) {
+            continue;
+        }
+        let files = folder_entries(app, &folder).await?;
+        count += files.len();
+        if pdfs.is_some() && count > 1000 {
+            return Err("That folder holds more than 1,000 items.".into());
+        }
+        for file in files {
+            let shortcut = &file["shortcutDetails"];
+            let (id, kind) = if pdfs.is_some() && shortcut["targetId"].is_string() {
+                (&shortcut["targetId"], &shortcut["targetMimeType"])
+            } else {
+                (&file["id"], &file["mimeType"])
+            };
+            let Some(id) = id.as_str() else { continue };
+            let kind = kind.as_str().unwrap_or_default();
+            if pdfs.is_some() && kind == "application/vnd.google-apps.folder" {
+                pending.push(id.to_owned());
+                continue;
+            }
+            let Some(name) = file["name"].as_str() else {
+                continue;
+            };
+            if !case_file(pdfs, name, kind) {
+                continue;
+            }
+            let size = file["size"]
+                .as_u64()
+                .or_else(|| file["size"].as_str()?.parse().ok())
+                .filter(|size| *size > 0);
+            if pdfs.is_some()
+                && (!ids.insert(id.to_owned())
+                    || file["md5Checksum"]
+                        .as_str()
+                        .is_some_and(|md5| !copies.insert((md5.to_owned(), size))))
+            {
+                continue;
+            }
+            found.push(Listed {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                size,
+            });
+        }
+    }
+    if pdfs.is_some() {
+        found.sort_by_cached_key(|file| (file.name.to_lowercase(), file.id.clone()));
+    } else {
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Ok(found)
+}
+
+fn case_file(pdfs: Option<bool>, name: &str, kind: &str) -> bool {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match pdfs {
+        None => kind.starts_with("video/"),
+        Some(true) => kind == "application/pdf" || extension == "pdf",
+        Some(false) => {
+            kind.starts_with("video/")
+                || kind.starts_with("audio/")
+                || edit_engine::media::VIDEO_EXTENSIONS.contains(&extension.as_str())
+                || edit_engine::media::AUDIO_EXTENSIONS.contains(&extension.as_str())
+                || matches!(extension.as_str(), "wmv" | "oga" | "wma" | "amr")
+        }
+    }
+}
+
+#[test]
+fn case_files_include_audio_and_generic_drive_types() {
+    assert!(case_file(
+        Some(false),
+        "Call.WAV",
+        "application/octet-stream"
+    ));
+    assert!(case_file(Some(false), "Call", "audio/mpeg"));
+    assert!(case_file(
+        Some(true),
+        "Report.PDF",
+        "application/octet-stream"
+    ));
+    assert!(!case_file(None, "Call.WAV", "audio/wav"));
+}
+
+#[tokio::test]
+async fn case_folders_follow_shortcuts_without_listing_copies_or_cycles() {
+    use axum::{extract::Query, routing::get, Json, Router};
+
+    let home = tempfile::tempdir().unwrap();
+    let app = App::open(&crate::Config::new(home.path())).unwrap();
+    app.accounts.hold_token_for_tests("test-access");
+    let route = Router::new().route(
+        "/v1/google/www.googleapis.com/drive/v3/files",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let query = &params["q"];
+            let page = if query.starts_with("'root'") {
+                json!({"files": [
+                    {"id":"first", "name":"Bodycam.mp4", "mimeType":"video/mp4", "size":"40", "md5Checksum":"same"},
+                    {"id":"shortcut", "name":"Day 1", "shortcutDetails":{"targetId":"nested", "targetMimeType":"application/vnd.google-apps.folder"}},
+                    {"id":"shortcut2", "name":"Call.WAV", "shortcutDetails":{"targetId":"call", "targetMimeType":"application/octet-stream"}}
+                ]})
+            } else if params.contains_key("pageToken") {
+                json!({"files": [
+                    {"id":"pdf", "name":"Report.PDF", "mimeType":"application/octet-stream"}
+                ]})
+            } else {
+                assert!(query.starts_with("'nested'"), "{query}");
+                json!({"nextPageToken":"next", "files": [
+                    {"id":"copy", "name":"Duplicate.mp4", "mimeType":"video/mp4", "size":"40", "md5Checksum":"same"},
+                    {"id":"call", "name":"Call.WAV", "mimeType":"audio/wav"},
+                    {"id":"cycle", "name":"Root", "shortcutDetails":{"targetId":"root", "targetMimeType":"application/vnd.google-apps.folder"}}
+                ]})
+            };
+            Json(page)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    app.relay
+        .set_url(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let ids = |files: Vec<Listed>| files.into_iter().map(|file| file.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(recordings_in(&app, "root").await.unwrap()),
+        ["first", "call"]
+    );
+    assert_eq!(ids(pdfs_in(&app, "root").await.unwrap()), ["pdf"]);
+    assert_eq!(ids(videos_in(&app, "root").await.unwrap()), ["first"]);
+    server.abort();
 }
 
 /// A file's name, as Drive has it (a file link names only its id).

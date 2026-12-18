@@ -2517,7 +2517,7 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
         }
         let files: Vec<(String, String)> = if source.kind == "folder" {
             let folder = crate::drive_import::folder_id(&source.url).unwrap_or_default();
-            crate::drive_import::videos_in(app, &folder)
+            crate::drive_import::recordings_in(app, &folder)
                 .await?
                 .into_iter()
                 .map(|file| {

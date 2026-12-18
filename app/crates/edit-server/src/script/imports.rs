@@ -1740,7 +1740,7 @@ pub(super) async fn drive_recordings(
     let (folder, id) = drive_of(url)?;
     let name = crate::drive_import::name_of(app, &id).await?;
     if folder {
-        let videos = crate::drive_import::videos_in(app, &id).await?;
+        let videos = crate::drive_import::recordings_in(app, &id).await?;
         return Ok((name, videos));
     }
     Ok((

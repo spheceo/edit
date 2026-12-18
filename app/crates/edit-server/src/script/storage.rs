@@ -890,7 +890,7 @@ async fn fetch_stretch(
         }
         Origin::Drive { id: file, .. } | Origin::Folder { id: file, .. } => {
             let file = if matches!(stretch.origin, Origin::Folder { .. }) {
-                crate::drive_import::videos_in(app, file)
+                crate::drive_import::recordings_in(app, file)
                     .await
                     .map_err(|why| format!("{title} didn't come back from Drive: {why}"))?
                     .first()

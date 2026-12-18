@@ -396,7 +396,7 @@ impl ExportBar {
             }
         }
         let partial = self.partial.clone();
-        if let Some(join) = self.join.as_mut().filter(|join| join.copied.is_none()) {
+        if let Some(join) = self.join.as_mut() {
             let now = now_ms_f();
             let written = std::fs::metadata(&partial).map_or(0, |meta| meta.len());
             if written > join.written {
@@ -404,10 +404,19 @@ impl ExportBar {
                 join.grew = now;
             }
             let still = join.written > 0 && now - join.grew >= 3.0 * LOOK_EVERY_MS as f64;
-            if join.expected <= 0.0 || join.written as f64 >= join.expected * 0.98 || still {
+            if join.copied.is_none()
+                && (join.expected <= 0.0 || join.written as f64 >= join.expected * 0.98 || still)
+            {
                 join.copied = Some(now);
             }
         }
+    }
+
+    /// The bytes the join has written so far (0 before it starts): the engine says nothing while it joins, so its
+    /// watcher counts the file growing as the export moving. A 2.5-hour export joined onto a USB disk at ~25 MB/s
+    /// took 6 minutes of the 8 its watcher allowed (JJ, Dec 18).
+    pub fn joined_bytes(&self) -> u64 {
+        self.join.as_ref().map_or(0, |join| join.written)
     }
 }
 
@@ -796,6 +805,31 @@ mod tests {
             ..last
         };
         assert_eq!(expected_bytes(&options, &plan, 30.0, Some(&mov)), estimate);
+    }
+
+    #[test]
+    fn a_join_growing_is_heard_after_its_copy_is_called_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let since = now_ms_f() - 1_000.0;
+        std::fs::write(
+            dir.path().join("plan-v1.json"),
+            r#"{"version":1,"extension":"mp4","chunks":[{"start":0,"end":100,"key":"a"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("a.mp4"), b"x").unwrap();
+        let partial = dir.path().join("out.partial.mp4");
+        std::fs::write(dir.path().join("out.partial.mp4.chunks.txt"), b"").unwrap();
+        let mut bar = ExportBar::new(dir.path().to_path_buf(), false);
+        bar.engine_begins(since, partial.clone());
+        bar.look();
+        assert_eq!(bar.joined_bytes(), 0);
+        // Past what its chunks hold (its copy said done), still written to: the index, the rest of a slow disk.
+        std::fs::write(&partial, vec![0u8; 10]).unwrap();
+        bar.look();
+        assert_eq!(bar.phase(), Some(JOINING));
+        std::fs::write(&partial, vec![0u8; 20]).unwrap();
+        bar.look();
+        assert_eq!(bar.joined_bytes(), 20);
     }
 
     #[test]

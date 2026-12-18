@@ -14,11 +14,11 @@
 //! to the cache and a later render can replace it while the encoder is still opening clips. Links live on
 //! the engine thread through its last read, even if the watcher has already given up on a stalled attempt.
 //!
-//! The engine's render is watched (`watch_engine`): nothing new for 8 minutes stops it and starts it again from the
-//! chunks it made, three times at most; told to stop, it has a minute to end before it's left to itself (a stuck
-//! encoder session), and the export waits and goes again by itself on a fresh job (a second time in a run says to
-//! quit Edit). Its bar is `export_bar::ExportBar`'s, never going back. A failure that passes (the disk's room, the
-//! cloud's allowance, Drive's limit, a sign-in, the encoder, a dropped connection) waits in the job table and goes
+//! The engine's render is watched (`watch_engine`): nothing new (its progress, or its join's file growing) for 8
+//! minutes stops it and starts it again from the chunks it made, three times at most; told to stop, it has a minute
+//! to end before it's left to itself (a stuck encoder session), and the export waits and goes again by itself on a
+//! fresh job (a second time in a run says to quit Edit). Its bar is `export_bar::ExportBar`'s, never going back. A
+//! failure that passes (the disk's room, the cloud's allowance, Drive's limit, a sign-in, the encoder, a dropped connection) waits in the job table and goes
 //! again by itself (`resumers`: the same resumer a restart uses, from the timeline kept); anything else fails with
 //! Retry (`replay`); retry_after_update tries eligible failures once on a new build.
 //!
@@ -3108,6 +3108,7 @@ fn watch_engine(
     let mut sent_at: Option<Instant> = None;
     let mut stalled = false;
     let mut last: f32 = -1.0;
+    let mut joined: u64 = 0;
     let mut said = (Instant::now() - PROGRESS_EVERY, None::<&'static str>);
     let beats = app
         .exports
@@ -3170,6 +3171,10 @@ fn watch_engine(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 bar.look();
+                if bar.joined_bytes() > joined {
+                    joined = bar.joined_bytes();
+                    moved = Instant::now();
+                }
                 say(&bar, &mut said, false);
                 let told = stop.load(Ordering::Acquire) || stalled;
                 if told {

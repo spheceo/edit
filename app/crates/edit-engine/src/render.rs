@@ -3433,7 +3433,11 @@ fn export_chunked(
             seconds,
         )
     })?;
-    let frames = chunks::frames_in(output)?;
+    // Counted from its index, not packet by packet: an export with chapters isn't read natively, and FFmpeg reading
+    // every packet of a 2.5-hour, 8.7 GB file on a USB disk (~40 MB/s) passed the 120 s a probe gets, so the join
+    // failed and went again for nothing (JJ, Dec 18). FFmpeg wrote the index after the last packet, so it says them.
+    let frames = chunks::frames_indexed(output)
+        .map_err(|error| format!("couldn't count the export's frames ({error})"))?;
     if frames != plan.end - plan.start {
         // Which piece is off, and where it came from (rendered now, kept from a run that stopped, or copied out of
         // the last export), so a report names it rather than only the total.
@@ -6529,6 +6533,58 @@ mod tests {
         assert!(made.chunks.len() >= 2, "{:?}", made.chunks);
         assert_eq!(made.output, output, "made of chunks, not exported whole");
         shows(&output, |frame| (frame / 30) % 2 == 1, 3000);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_chunked_export_with_chapters_is_counted_from_its_index() {
+        // Its chapter track sends the file to FFmpeg's reader; the join's check reads the index, not every packet
+        // (JJ's 2.5-hour export on a USB disk, Dec 18).
+        let dir = temp_dir("chaptered");
+        let red = source(&dir, "red.mp4", "red", 0.5);
+        let blue = source(&dir, "blue.mp4", "blue", 1.0);
+        let options = ExportOptions {
+            chapters: vec![
+                crate::export::Chapter {
+                    start: 0,
+                    title: "One".to_owned(),
+                },
+                crate::export::Chapter {
+                    start: 1500,
+                    title: "Two".to_owned(),
+                },
+            ],
+            ..ExportOptions::default()
+        };
+        let cache = dir.join("cache");
+        let project = cuts(&red, &blue, &[], 0);
+        let plan = export_plan(&project, &options).unwrap();
+        let output = dir.join("chaptered.mp4");
+        export_file(
+            &project,
+            &options,
+            &plan,
+            &output,
+            &cache,
+            &HashMap::new(),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            manifest(&cache).output,
+            output,
+            "made of chunks, not exported whole"
+        );
+        assert!(crate::probe::not_native(&output).is_some_and(|why| why.contains("chapter")));
+        assert_eq!(
+            crate::chunks::frames_indexed(&output).unwrap(),
+            plan.end - plan.start
+        );
+        assert_eq!(
+            crate::chunks::frames_in(&output).unwrap(),
+            plan.end - plan.start
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

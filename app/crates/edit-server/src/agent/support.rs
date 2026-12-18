@@ -4,6 +4,24 @@
 //! checking, signing_in, ready, needs_login or error. A turn waits while one runs; once it ends ready, the messages
 //! waiting for a sign-in go (`agent::resume_after_login`).
 
+// Dec 18: The Rust port stopped repairing Claude Code after a nightly and always used its native updater.
+fn updater(binary: &Path, resolved: &Path) -> Vec<String> {
+    let path = resolved.to_string_lossy();
+    if let Some((_, rest)) = path.split_once("/Caskroom/") {
+        if let Some((cask @ ("claude-code" | "claude-code@latest"), _)) = rest.split_once('/') {
+            return ["brew", "upgrade", "--cask", cask]
+                .map(str::to_owned)
+                .to_vec();
+        }
+    }
+    if path.contains("/node_modules/@anthropic-ai/claude-code/") {
+        return ["npm", "install", "-g", "@anthropic-ai/claude-code@latest"]
+            .map(str::to_owned)
+            .to_vec();
+    }
+    vec![binary.to_string_lossy().into_owned(), "update".into()]
+}
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -194,7 +212,31 @@ impl Support {
         }
     }
 
-    pub fn attach(&self, _app: &Arc<App>) {}
+    pub fn attach(&self, app: &Arc<App>) {
+        let build = crate::config::BUILD;
+        if !crate::update::release_build()
+            || !build
+                .strip_prefix("nightly-")
+                .is_some_and(|n| n.parse::<u64>().is_ok())
+            || std::env::var_os("CI").is_some()
+            || std::env::var("EDIT_CLAUDE_MAINTENANCE").as_deref() == Ok("0")
+        {
+            return;
+        }
+        if self.mark_build(build) {
+            self.start(app, "repair");
+        }
+    }
+
+    fn mark_build(&self, build: &str) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.build.as_deref() == Some(build) {
+            return false;
+        }
+        inner.build = Some(build.to_owned());
+        self.persist(&inner);
+        true
+    }
 
     fn persist(&self, inner: &Inner) {
         let mut state = serde_json::to_value(&inner.status).unwrap_or(Value::Null);
@@ -348,7 +390,19 @@ impl Support {
         argv: &[String],
         cancel: &AtomicBool,
         time: Duration,
+        output: impl FnMut(&str),
+    ) -> Result<(Option<i32>, String), String> {
+        self.run_with_env(argv, cancel, time, output, claude::environment())
+            .await
+    }
+
+    async fn run_with_env(
+        &self,
+        argv: &[String],
+        cancel: &AtomicBool,
+        time: Duration,
         mut output: impl FnMut(&str),
+        env: Vec<(String, Option<String>)>,
     ) -> Result<(Option<i32>, String), String> {
         let (program, args) = argv
             .split_first()
@@ -361,7 +415,7 @@ impl Support {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for (key, value) in claude::environment() {
+        for (key, value) in env {
             match value {
                 Some(value) => command.env(key, value),
                 None => command.env_remove(key),
@@ -500,15 +554,24 @@ impl Support {
                     "-c".into(),
                     "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash".into(),
                 ],
-                Some(binary) => vec![binary.to_string_lossy().into_owned(), "update".into()],
+                Some(binary) => {
+                    let resolved = tokio::fs::canonicalize(binary)
+                        .await
+                        .unwrap_or_else(|_| binary.clone());
+                    updater(binary, &resolved)
+                }
             };
             let name = if found.is_none() {
                 "Installation"
             } else {
                 "Update"
             };
+            let mut env = claude::environment();
+            if found.is_some() {
+                env.push(("DISABLE_AUTOUPDATER".into(), None));
+            }
             match self
-                .run(&argv, cancel, Duration::from_secs(180), |_| {})
+                .run_with_env(&argv, cancel, Duration::from_secs(180), |_| {}, env)
                 .await
             {
                 Ok((code, out)) => self.check(name, code == Some(0), &out),
@@ -651,6 +714,40 @@ fn changed(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_nightly_attempt_is_saved_once_per_build() {
+        let home = tempfile::tempdir().unwrap();
+        let support = Support::open(home.path());
+        assert!(support.mark_build("nightly-12"));
+        assert!(!support.mark_build("nightly-12"));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&support.file).unwrap()).unwrap();
+        assert_eq!(saved["build"], "nightly-12");
+        assert!(support.mark_build("nightly-13"));
+    }
+
+    #[test]
+    fn claude_update_respects_the_installation_source() {
+        let binary = Path::new("/bin/claude");
+        assert_eq!(
+            updater(
+                binary,
+                Path::new("/opt/homebrew/Caskroom/claude-code@latest/1/claude")
+            ),
+            ["brew", "upgrade", "--cask", "claude-code@latest"]
+        );
+        assert_eq!(
+            updater(
+                binary,
+                Path::new("/lib/node_modules/@anthropic-ai/claude-code/cli.js")
+            ),
+            ["npm", "install", "-g", "@anthropic-ai/claude-code@latest"]
+        );
+        assert_eq!(
+            updater(binary, Path::new("/lib/claude/1")),
+            ["/bin/claude", "update"]
+        );
+    }
 
     #[test]
     fn the_sign_in_page_is_found_in_what_login_printed() {

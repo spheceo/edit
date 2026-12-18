@@ -1615,9 +1615,12 @@ async fn remote_delete(app: &App, id: &str, token: Option<&str>) -> Result<bool,
     Ok(answer.get("deleted") == Some(&Value::Bool(true)))
 }
 
-/// Uploads `project` and commits it as the rev after `base`: the new rev.
+const PENDING_PROXY: &str = "pending_proxy";
+
+/// Uploads `project` and commits it as the rev after `base`: the new rev. A project remains editable on this machine
+/// while its import uploads. Its shared body can name the new proxy as soon as R2 confirms the object.
 async fn remote_push(
-    app: &App,
+    app: &Arc<App>,
     project: &Project,
     body: String,
     base: u64,
@@ -1632,6 +1635,24 @@ async fn remote_push(
             Some("locked".to_owned()),
             Value::Null,
         ));
+    }
+    for key in crate::cloud_media::pending_proxies(app, project)
+        .await
+        .map_err(|why| ConvexFailure::relay(&why, None))?
+    {
+        if app
+            .cloud
+            .head(&key)
+            .await
+            .map_err(|err| ConvexFailure::relay(err.message(), None))?
+            .is_none()
+        {
+            return Err(ConvexFailure::function(
+                "Waiting for the new footage preview to upload",
+                Some(PENDING_PROXY.to_owned()),
+                Value::Null,
+            ));
+        }
     }
     let size = body.len();
     let url = convex_call(app, "mutation", "edit:uploadUrl", json!({}), quick).await?;
@@ -1924,6 +1945,11 @@ pub fn decide_failure(failure: &ConvexFailure, me: &str) -> FailureDecision {
 /// Handles a failed call: offline is a retry, a refused lock is someone else's turn, anything else an error.
 async fn failure(app: &Arc<App>, id: &str, given: ConvexFailure) -> Result<(), String> {
     let projects = projects_of(app);
+    if given.code.as_deref() == Some(PENDING_PROXY) {
+        let next = projects.now() + projects.timing().renew_retry;
+        projects.with(id, |entry| entry.retry_at = Some(next));
+        return Ok(());
+    }
     match decide_failure(&given, projects.holder()) {
         FailureDecision::Offline => {
             let (now, t) = (projects.now(), projects.timing());

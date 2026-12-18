@@ -33,6 +33,7 @@ fn working_key(source: &str) -> Option<String> {
         .then(|| format!("{WORKING}{kind}/{id}.mp4"))
 }
 
+#[derive(Clone)]
 pub(crate) struct Prepared {
     pub local_video: bool,
     pub cloud: CloudMedia,

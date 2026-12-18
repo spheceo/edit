@@ -84,7 +84,15 @@ pub type Sign = Arc<dyn Fn() -> BoxFuture<'static, Result<String, String>> + Sen
 pub struct Source {
     pub edge: Sign,
     pub direct: Option<Sign>,
-    pub missing: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub missing: Option<Arc<dyn Fn(u16) + Send + Sync>>,
+    pub etag: Option<String>,
+    pub current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl Source {
+    fn current(&self) -> bool {
+        self.current.as_ref().is_none_or(|current| current())
+    }
 }
 
 /// How long things wait (tests make them short).
@@ -494,7 +502,8 @@ impl Blocks {
     }
 
     pub fn is_soon(&self, key: &str) -> bool {
-        self.soon.lock().contains(key)
+        let raw = key.rsplit_once("#\"").map_or(key, |(raw, _)| raw);
+        self.soon.lock().contains(raw)
             || self
                 .hurried
                 .lock()
@@ -924,17 +933,18 @@ impl Blocks {
         let priority = self.signing.lock().remove(id).unwrap_or(priority);
         let edge = edge?;
         let _slot = self.slot(id, priority, key).await?;
-        let got = match self
-            .fetch_block(&edge, source.direct.as_ref(), index * BLOCK, hedge)
-            .await
-        {
+        if !source.current() {
+            return Err("R2 answered 404 to a block read".to_owned());
+        }
+        let got = match self.fetch_block(&edge, source, index * BLOCK, hedge).await {
             Ok(got) => got,
             Err(error) => {
-                if error.status == Some(404) {
-                    if let Some(missing) = &source.missing {
+                if let (Some(status @ (404 | 412)), Some(missing)) = (error.status, &source.missing)
+                {
+                    if source.etag.is_none() && status == 404 {
                         self.discard_blocks(key).await;
-                        missing();
                     }
+                    missing(status);
                 }
                 return Err(error.message);
             }
@@ -981,23 +991,42 @@ impl Blocks {
         }
     }
 
-    async fn read_range(&self, url: &str, from: u64, to: u64) -> Result<Got, ReadError> {
-        let asked = self
+    async fn read_range(
+        &self,
+        url: &str,
+        from: u64,
+        to: u64,
+        etag: Option<&str>,
+    ) -> Result<Got, ReadError> {
+        let mut request = self
             .http
             .get(url)
             .header(header::RANGE, format!("bytes={from}-{to}"))
-            .timeout(self.timing().read)
-            .send()
-            .await
-            .map_err(|error| ReadError {
-                status: None,
-                message: format!("reading a block from R2: {error}"),
-            })?;
+            .timeout(self.timing().read);
+        if let Some(etag) = etag {
+            request = request.header(header::IF_MATCH, etag);
+        }
+        let asked = request.send().await.map_err(|error| ReadError {
+            status: None,
+            message: format!("reading a block from R2: {error}"),
+        })?;
         let status = asked.status().as_u16();
         if status != 206 {
             return Err(ReadError {
                 status: Some(status),
                 message: format!("R2 answered {status} to a block read"),
+            });
+        }
+        if etag.is_some_and(|etag| {
+            asked
+                .headers()
+                .get(header::ETAG)
+                .and_then(|got| got.to_str().ok())
+                != Some(etag)
+        }) {
+            return Err(ReadError {
+                status: Some(412),
+                message: "the proxy changed during a block read".into(),
             });
         }
         let total = content_range_total(asked.headers().get(header::CONTENT_RANGE));
@@ -1013,27 +1042,24 @@ impl Blocks {
         Ok(Got { bytes, total, kind })
     }
 
-    async fn read_once(&self, url: String, start: u64) -> Result<Got, ReadError> {
-        self.read_range(&url, start, start + BLOCK - 1).await
-    }
-
     /// From the edge, and for someone waiting, from R2's own URL too once the edge is slow: the first answer wins.
     async fn read_hedged(
         &self,
         edge_url: &str,
-        direct: Option<&Sign>,
+        source: &Source,
         start: u64,
         hedge: bool,
     ) -> Result<Got, ReadError> {
-        let mut edge = Box::pin(self.read_once(edge_url.to_owned(), start));
-        let Some(direct) = direct.filter(|_| hedge) else {
+        let (end, etag) = (start + BLOCK - 1, source.etag.as_deref());
+        let mut edge = Box::pin(self.read_range(edge_url, start, end, etag));
+        let Some(direct) = source.direct.as_ref().filter(|_| hedge || etag.is_some()) else {
             return edge.await;
         };
         let late = tokio::time::sleep(self.timing().hedge);
         tokio::pin!(late);
         let early = tokio::select! {
             result = &mut edge => Some(result),
-            () = &mut late => None,
+            () = &mut late, if hedge => None,
         };
         let other = async {
             let url = self
@@ -1043,7 +1069,7 @@ impl Blocks {
                     status: None,
                     message,
                 })?;
-            self.read_once(url, start).await
+            self.read_range(&url, start, end, etag).await
         };
         match early {
             Some(Ok(got)) => Ok(got),
@@ -1082,14 +1108,14 @@ impl Blocks {
     async fn fetch_block(
         &self,
         edge: &str,
-        direct: Option<&Sign>,
+        source: &Source,
         start: u64,
         hedge: bool,
     ) -> Result<Got, ReadError> {
         let waits = self.timing().retry_waits;
         let mut attempt = 0;
         loop {
-            match self.read_hedged(edge, direct, start, hedge).await {
+            match self.read_hedged(edge, source, start, hedge).await {
                 Ok(got) => {
                     let size = u64::try_from(got.bytes.len()).unwrap_or(0);
                     self.received.fetch_add(size, Ordering::Relaxed);
@@ -1315,6 +1341,9 @@ impl Blocks {
         source: &Source,
         hedge: bool,
     ) {
+        if !source.current() {
+            return;
+        }
         for n in 1..=reach {
             let next = after + n;
             if next * BLOCK >= total || self.is_here(key, next) {
@@ -1324,7 +1353,9 @@ impl Blocks {
             let (key, source) = (key.to_owned(), source.clone());
             tokio::spawn(async move {
                 if let Err(why) = me.block(&key, next, &source, Priority::Ahead, hedge).await {
-                    diag::warn("cloud", &format!("reading ahead in {key}: {why}"));
+                    if source.current() {
+                        diag::warn("cloud", &format!("reading ahead in {key}: {why}"));
+                    }
                 }
             });
         }
@@ -1336,10 +1367,11 @@ impl Blocks {
         direct: &Sign,
         from: u64,
         to: u64,
+        etag: Option<&str>,
     ) -> Result<(Bytes, u64, String), String> {
         let url = self.signed(direct, true).await?;
         let got = self
-            .read_range(&url, from, to)
+            .read_range(&url, from, to, etag)
             .await
             .map_err(|error| error.message)?;
         let size = got
@@ -1393,7 +1425,9 @@ impl Blocks {
                 } else {
                     to.min(from + PEEK - 1)
                 };
-                self.peek_at(direct, from, end).await.ok()
+                self.peek_at(direct, from, end, source.etag.as_deref())
+                    .await
+                    .ok()
             }
             _ => None,
         };
@@ -1430,7 +1464,7 @@ impl Blocks {
         let mut at = from;
         let mut pending: Option<Bytes> = peek.map(|(bytes, _, _)| bytes);
         let me = Arc::clone(self);
-        let (key_owned, source) = (key.to_owned(), source.clone());
+        let (key_owned, source_for_stream) = (key.to_owned(), source.clone());
         let stream = async_stream(move |sender| async move {
             if let Some(bytes) = pending.take() {
                 let room = usize::try_from(to - at + 1).unwrap_or(usize::MAX);
@@ -1445,9 +1479,9 @@ impl Blocks {
                 if index > last {
                     break;
                 }
-                me.read_ahead(&key_owned, index, reach, size, &source, open);
+                me.read_ahead(&key_owned, index, reach, size, &source_for_stream, open);
                 let bytes = match me
-                    .block(&key_owned, index, &source, Priority::Asked, true)
+                    .block(&key_owned, index, &source_for_stream, Priority::Asked, true)
                     .await
                 {
                     Ok(bytes) => bytes,
@@ -1476,16 +1510,16 @@ impl Blocks {
         } else {
             StatusCode::PARTIAL_CONTENT
         };
-        Some(
-            Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, kind)
-                .header(header::CONTENT_RANGE, format!("bytes {from}-{to}/{size}"))
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CACHE_CONTROL, "no-cache")
-                .body(Body::from_stream(stream))
-                .unwrap_or_default(),
-        )
+        let mut response = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, kind)
+            .header(header::CONTENT_RANGE, format!("bytes {from}-{to}/{size}"))
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CACHE_CONTROL, "no-cache");
+        if let Some(etag) = &source.etag {
+            response = response.header(header::ETAG, etag);
+        }
+        Some(response.body(Body::from_stream(stream)).unwrap_or_default())
     }
 
     /// Whether block `index` is on disk now, written there if it was held in memory and the disk has room again.

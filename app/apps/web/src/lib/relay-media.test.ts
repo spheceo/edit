@@ -27,8 +27,8 @@ describe("proxies through the relay's edge (media.ts)", () => {
 
   it("serves a range from R2 once, then from the edge for anyone with a valid address; refuses a bad signature or a lapsed one", async () => {
     const reads: string[] = [];
-    vi.stubGlobal("fetch", async (_url: string, init: { headers: Record<string, string> }) => {
-      reads.push(init.headers.range!);
+    vi.stubGlobal("fetch", async (_url: string, init: { headers: Headers }) => {
+      reads.push(init.headers.get("range")!);
       return new Response(new Uint8Array(10), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-9/100" } });
     });
     const cache = edge();
@@ -52,5 +52,32 @@ describe("proxies through the relay's edge (media.ts)", () => {
     const lapsed = new URL((await mediaUrl(env, KEY, 10, now - 3_600_000))!);
     expect((await ask(lapsed)).status).toBe(403);
     expect((await media(new Request(address), address, env, r2, cache, now)).status).toBe(416);
+  });
+
+  it("keeps replacement proxy ranges apart at the same key", async () => {
+    let etag = '"first"';
+    let reads = 0;
+    vi.stubGlobal("fetch", async (_url: string, { headers }: { headers: Headers }) => {
+      reads++;
+      if (headers.get("if-match") !== etag) return new Response(null, { status: 412 });
+      return new Response(etag, { status: 206, headers: { etag, "content-range": "bytes 0-9/100" } });
+    });
+    const cache = edge();
+    const now = 1_000_000_000;
+    const address = new URL((await mediaUrl(env, KEY, 3600, now))!);
+    const ask = (version: string) => {
+      const url = new URL(address);
+      url.searchParams.set("etag", version);
+      return media(new Request(url, { headers: { range: "bytes=0-9" } }), url, env, r2, cache, now);
+    };
+    expect(await (await ask(etag)).text()).toBe(etag);
+    etag = '"replacement"';
+    const restored = await ask(etag);
+    expect(restored.headers.get("etag")).toBe(etag);
+    expect(restored.headers.get("x-edit-edge")).toBe("MISS");
+    expect(await restored.text()).toBe(etag);
+    expect((await ask(etag)).headers.get("x-edit-edge")).toBe("HIT");
+    expect((await ask('"unknown"')).status).toBe(412);
+    expect(reads).toBe(3);
   });
 });

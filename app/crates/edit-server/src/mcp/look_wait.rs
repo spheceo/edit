@@ -138,7 +138,9 @@ pub(super) async fn until<T>(
                         away.into_iter()
                             .filter_map(|one| {
                                 let cloud = one.cloud?;
-                                let (key, size) = match owner.blocks.size_of(&cloud.key) {
+                                let cached =
+                                    crate::cloud_media::block_cache_key(&owner, &cloud.key);
+                                let (key, size) = match owner.blocks.size_of(&cached) {
                                     Some(size) => (&cloud.key, size),
                                     None if cloud.original_size > 0
                                         && crate::cloud::valid_key(&cloud.original) =>
@@ -152,7 +154,8 @@ pub(super) async fn until<T>(
                                 let whole = std::fs::metadata(&local).map_or(0, |meta| meta.len());
                                 let partial = std::fs::metadata(crate::cloud::partial_path(&local))
                                     .map_or(0, |meta| meta.len());
-                                let done = owner.blocks.bytes_here(key).max(whole).max(partial);
+                                let cached = crate::cloud_media::block_cache_key(&owner, key);
+                                let done = owner.blocks.bytes_here(&cached).max(whole).max(partial);
                                 let size = size.max(whole);
                                 Some(with_progress(&one.name, done, size))
                             })

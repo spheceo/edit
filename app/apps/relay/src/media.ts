@@ -12,8 +12,8 @@
  * relay for that key and time (no sign-in on each read), and each byte range
  * asked for (Edit asks in fixed 2 MiB blocks) kept at the edge for a year, so
  * the team's second read of a block comes from Johannesburg's cache. Only
- * proxies (`edit/proxies/…`): they're named by what they hold and never
- * change. Without both settings nothing changes: presigned URLs, as before.
+ * proxies (`edit/proxies/…`). Edit includes the object's ETag when it reads a
+ * proxy, so a repaired key uses a separate cache entry. Without both settings nothing changes: presigned URLs, as before.
  */
 import { objectUrl, type R2 } from "./r2";
 
@@ -80,12 +80,20 @@ export async function media(request: Request, url: URL, env: MediaEnv, r2: R2 | 
   const [from, to] = [Number(asked[1]), Number(asked[2])];
   if (!(to >= from) || to - from > 8 * 1024 * 1024) return new Response("ranges of up to 8 MiB", { status: 416 });
   // One entry per object and range, whoever signed the URL: the signature isn't part of what's kept.
-  const keyed = new Request(`${url.origin}/v1/media/${encodePath(key)}?range=${from}-${to}`);
+  const version = url.searchParams.get("etag");
+  if (version !== null && !/^"[A-Za-z0-9-]{1,128}"$/.test(version)) return new Response("invalid object ETag", { status: 400 });
+  const suffix = version === null ? "" : `&etag=${encodeURIComponent(version)}`;
+  const keyed = new Request(`${url.origin}/v1/media/${encodePath(key)}?range=${from}-${to}${suffix}`);
   const kept = await cache?.match(keyed);
   if (kept !== undefined) {
     return new Response(request.method === "HEAD" ? null : kept.body, { status: 206, headers: rangeHeaders(kept.headers, "HIT") });
   }
-  const answer = await fetch(await objectUrl(r2, "GET", key, {}, 60), { headers: { range: `bytes=${from}-${to}` } });
+  const requestHeaders = new Headers({ range: `bytes=${from}-${to}` });
+  if (version !== null) requestHeaders.set("if-match", version);
+  const answer = await fetch(await objectUrl(r2, "GET", key, {}, 60), { headers: requestHeaders });
+  if (answer.status === 412 || (answer.status === 206 && version !== null && answer.headers.get("etag") !== version)) {
+    return new Response("the proxy changed", { status: 412 });
+  }
   if (answer.status !== 206) {
     return new Response(answer.status === 404 ? "no such proxy" : `R2 answered ${answer.status}`, { status: answer.status === 404 ? 404 : 502 });
   }
@@ -95,17 +103,22 @@ export async function media(request: Request, url: URL, env: MediaEnv, r2: R2 | 
     "content-range": answer.headers.get("content-range") ?? `bytes ${from}-${from + body.byteLength - 1}/*`,
     "cache-control": "public, max-age=31536000, immutable",
   });
+  const etag = answer.headers.get("etag");
+  if (etag !== null) headers.set("etag", etag);
   // The Cache API keeps 200s only: the range rides in its own header.
   await cache?.put(keyed, new Response(body.slice(0), { status: 200, headers: { ...Object.fromEntries(headers), "x-content-range": headers.get("content-range")! } })).catch(() => {});
   return new Response(request.method === "HEAD" ? null : body, { status: 206, headers: rangeHeaders(headers, "MISS") });
 }
 
 function rangeHeaders(from: Headers, state: "HIT" | "MISS"): Headers {
-  return new Headers({
+  const headers = new Headers({
     "content-type": from.get("content-type") ?? "video/mp4",
     "content-range": from.get("x-content-range") ?? from.get("content-range") ?? "",
     "accept-ranges": "bytes",
     "cache-control": "private, max-age=31536000, immutable",
     "x-edit-edge": state,
   });
+  const etag = from.get("etag");
+  if (etag !== null) headers.set("etag", etag);
+  return headers;
 }

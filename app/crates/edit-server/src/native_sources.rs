@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::files::is_file;
 use crate::http::host::PLAYBACK_ROUTE;
-use crate::media::{cloud_local_path, stream_key};
+use crate::media::cloud_local_path;
 use crate::App;
 
 fn encode(text: &str) -> String {
@@ -138,7 +138,7 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
                 continue;
             }
         }
-        if let Some(key) = stream_key(media.cloud.as_ref(), "proxy") {
+        if let Some(key) = crate::cloud_media::playable_key(app, media) {
             let local = cloud_local_path(&cache, &key);
             let source = if present(&local) {
                 local.to_string_lossy().into_owned()

@@ -8,7 +8,8 @@
 //! marked ready, which drops it) and this machine's own copy (the file it was imported from, a whole copy).
 //!
 //! Checked before it goes up: a `sha256:` source must hash to the same value. Then it's put back at its own original
-//! key (`cloud_media::put_back`); a proxy made again goes to a key of its own (`proxy_again`: blocks of the old one are
+//! key (`cloud_media::put_back`); a proxy made as part of restoring the original goes to a key of its own
+//! (`proxy_again`: blocks of the old one are
 //! kept on Macs and at the relay's edge by its key), and the project's media are pointed at it. When R2 still has the
 //! original and only its proxy is gone, the original is read from R2, never fetched from where it came from. A Drive
 //! file comes back byte for byte, and an excerpt
@@ -32,6 +33,10 @@
 //! anything ready: a project the sweep cleared is the person's to bring back (FootageBack), an archived one its
 //! restore's.
 //!
+//! A proxy read's 404 also starts a smaller repair, once an hour per key on the Mac holding the edit lease.
+//! It rebuilds the proxy at the saved key from a local or cloud original or the recorded source. The proxy's ETag
+//! keeps the replacement's byte ranges apart from previously cached ranges.
+//!
 //! Downloads go where a script's import keeps them (`<home>/media/drive/`: `<file id>/`, `youtube/<id>/`,
 //! `posts/<hash>/`), so a file already here is used as it is and a Drive download carries on from what it kept.
 
@@ -39,6 +44,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+mod proxy;
 
 use edit_core::{Media, MediaKind};
 use edit_engine::media::Probe;
@@ -144,8 +152,8 @@ pub fn of_link(url: &str) -> Option<String> {
     crate::script::preview::post_file(url)
 }
 
-/// Where a medium is fetched again from: a link given for it, its `origin`, else a cloud source that names its place
-/// (whole: an excerpt of one from before imports were hashed isn't cut here).
+/// Where a medium is fetched again from: a link given for it, its `origin` in seconds, or its registry source.
+/// Drive and YouTube excerpts from older projects store their cut in milliseconds on the registry source.
 pub fn origin_of(media: &Media, link: Option<&str>) -> Option<Origin> {
     if let Some(link) = link {
         return parse(link);
@@ -153,11 +161,17 @@ pub fn origin_of(media: &Media, link: Option<&str>) -> Option<Origin> {
     if let Some(origin) = media.origin.as_deref().and_then(parse) {
         return Some(origin);
     }
-    let source = media.cloud.as_ref()?.source.as_str();
-    (!source.contains('#'))
-        .then(|| place_of(source))
-        .flatten()
-        .map(|place| Origin { place, cut: None })
+    let source = &media.cloud.as_ref()?.source;
+    let Some((base, range)) = source.split_once('#') else {
+        return parse(source);
+    };
+    let (from, to) = range.split_once('-')?;
+    let from = Duration::from_millis(from.parse().ok()?).as_secs_f64();
+    let to = Duration::from_millis(to.parse().ok()?).as_secs_f64();
+    (to > from).then_some(Origin {
+        place: place_of(base)?,
+        cut: Some((from, to)),
+    })
 }
 
 /// Whether a medium can be fetched again as it is (no link needed).
@@ -948,7 +962,11 @@ async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
 /// R2 has no `key` (a stream's or an export's read answered 404): the footage that uses it in the projects this Mac
 /// is editing, fetched back once it's sure it's gone (looked into once in a while a key).
 pub fn lost(app: &Arc<App>, key: &str) {
-    if !key.starts_with("edit/originals/") && !key.starts_with("edit/proxies/") {
+    if cloud_media::is_footage_proxy(key) {
+        cloud_media::repair_proxy(app, key);
+        return;
+    }
+    if !key.starts_with("edit/originals/") {
         return;
     }
     let now = now_ms();
@@ -1009,6 +1027,27 @@ pub fn lost(app: &Arc<App>, key: &str) {
             }
         }
     });
+}
+
+pub(crate) async fn restore_proxy(app: &Arc<App>, id: &str, media: &Media, key: &str) {
+    let Some(cloud) = &media.cloud else {
+        return;
+    };
+    let result = one_at_a_time(&cloud.source, proxy::restore(app, id, media, key)).await;
+    if let Err(why) = result {
+        diag::warn(
+            "cloud",
+            &format!("{id}: couldn't restore proxy {key}: {why}"),
+        );
+    }
+}
+
+pub(crate) fn proxy_writer(app: &App, id: &str) -> bool {
+    may_heal_here(app, id)
+        && app
+            .cloud_projects
+            .with(id, |entry| entry.lock == crate::cloud_projects::Lock::Held)
+            == Some(true)
 }
 
 fn stale(record: &Record) -> bool {

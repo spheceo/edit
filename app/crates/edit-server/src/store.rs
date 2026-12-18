@@ -230,6 +230,21 @@ impl Store {
         self.projects.lock().get(id).cloned()
     }
 
+    /// Loaded footage that names this proxy. Opening a project loads its body before reading its media.
+    pub(crate) fn proxy_users(&self, key: &str) -> Vec<(String, edit_core::Media)> {
+        let projects = self.projects.lock();
+        projects
+            .iter()
+            .flat_map(|(id, live)| {
+                live.project.media.iter().filter_map(move |media| {
+                    let cloud = media.cloud.as_ref()?;
+                    (cloud.original != key && cloud.proxy.as_deref() == Some(key))
+                        .then(|| (id.clone(), media.clone()))
+                })
+            })
+            .collect()
+    }
+
     /// The project as saved now, loaded from its file the first time.
     pub fn get(&self, id: &str) -> Option<Live> {
         if !valid_id(id) {

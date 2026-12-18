@@ -36,7 +36,9 @@
 pub(crate) mod drive_copy;
 pub(crate) mod local_first;
 mod masters;
+mod proxy_reads;
 mod reader;
+pub(crate) use proxy_reads::{block_cache_key, is_footage_proxy, repair_proxy};
 pub(crate) mod recover;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -144,6 +146,7 @@ pub struct CloudMedia {
     readers: Mutex<HashMap<String, Reader>>,
     read_indexes: Mutex<VecDeque<(String, u64, Arc<crate::mp4_index::Mp4Index>)>>,
     sizes: Mutex<HashMap<String, u64>>,
+    proxies: proxy_reads::Proxies,
     secret: String,
     hashes: Mutex<()>,
     previews: Mutex<PreviewQueue>,
@@ -198,6 +201,7 @@ impl CloudMedia {
             readers: Mutex::default(),
             read_indexes: Default::default(),
             sizes: Mutex::default(),
+            proxies: Default::default(),
             secret: hex(&seed),
             hashes: Mutex::new(()),
 
@@ -827,6 +831,39 @@ fn upload_part(upload: &Upload) -> String {
     }
 }
 
+/// Proxy keys still being prepared or uploaded by this machine. The job is journaled before a local edit names it.
+pub(crate) async fn pending_proxies(
+    app: &Arc<App>,
+    project: &Project,
+) -> Result<Vec<String>, String> {
+    let keys: HashSet<String> = project
+        .media
+        .iter()
+        .filter_map(|media| {
+            let cloud = media.cloud.as_ref()?;
+            cloud.proxy.clone().filter(|proxy| *proxy != cloud.original)
+        })
+        .collect();
+    let worker = Arc::clone(app);
+    tokio::task::spawn_blocking(move || {
+        worker
+            .jobs
+            .list_kind("upload")
+            .into_iter()
+            .filter(Job::live)
+            .filter_map(|row| {
+                row.args
+                    .get("proxy")?
+                    .as_str()
+                    .filter(|key| keys.contains(*key))
+                    .map(str::to_owned)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
 /// Sends `upload` up in the background, as a job started again after a restart.
 pub fn upload_later(app: &Arc<App>, upload: Upload) {
     launch_upload(app, upload, None);
@@ -1158,6 +1195,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                 return Err("the cloud did not confirm the working copy's size".to_owned());
             }
         }
+        proxy_available(app, proxy);
         app.media.uploaded(proxy);
         // The shared proxy belongs to legacy projects. A local-first
         // working copy is named only by the project which chose it.
@@ -1757,35 +1795,77 @@ fn forget_streams(app: &App, key: &str) {
 pub(crate) fn forget_key(app: &App, key: &str) {
     forget_streams(app, key);
     state(app).sizes.lock().remove(key);
+    proxy_reads::forget(app, key);
 }
 
 /// What `key`'s blocks are read from: the relay's edge, else R2.
-pub fn block_source(app: &Arc<App>, key: &str) -> Source {
+fn block_source(app: &Arc<App>, key: &str, etag: Option<String>) -> Source {
     use futures_util::FutureExt;
     let sign = |edge: bool| -> Sign {
-        let (app, key) = (Arc::downgrade(app), key.to_owned());
+        let (app, key, etag) = (Arc::downgrade(app), key.to_owned(), etag.clone());
         Arc::new(move || {
-            let (app, key) = (app.clone(), key.clone());
+            let (app, key, etag) = (app.clone(), key.clone(), etag.clone());
             async move {
                 let app = app.upgrade().ok_or_else(|| "Edit is stopping".to_owned())?;
-                streaming_url(&app, &key, edge).await
+                let signed = streaming_url(&app, &key, edge).await?;
+                if let Some(etag) = etag.filter(|_| edge) {
+                    let mut url = reqwest::Url::parse(&signed).map_err(|err| err.to_string())?;
+                    if url.path().starts_with("/v1/media/") {
+                        url.query_pairs_mut().append_pair("etag", &etag);
+                        return Ok(url.into());
+                    }
+                }
+                Ok(signed)
             }
             .boxed()
         })
     };
+    let lost = is_footage_proxy(key) || crate::effect_cloud::render_project(key).is_some();
+    let current = etag.as_ref().map(|etag| {
+        let (app, key, etag) = (Arc::downgrade(app), key.to_owned(), etag.clone());
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            app.upgrade()
+                .is_some_and(|app| proxy_reads::current(&app, &key, &etag))
+        });
+        current
+    });
     Source {
         edge: sign(true),
         direct: Some(sign(false)),
-        missing: crate::effect_cloud::render_project(key).map(|_| {
-            let (app, key) = (Arc::downgrade(app), key.to_owned());
-            let missing: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        missing: lost.then(|| {
+            let (app, key, etag) = (Arc::downgrade(app), key.to_owned(), etag.clone());
+            let missing: Arc<dyn Fn(u16) + Send + Sync> = Arc::new(move |status| {
                 if let Some(app) = app.upgrade() {
-                    crate::effect_cloud::lost(&app, &key);
+                    if is_footage_proxy(&key) {
+                        if status == 404 {
+                            proxy_reads::missing(&app, &key, etag.as_deref());
+                        } else {
+                            proxy_reads::changed(&app, &key, etag.as_deref());
+                        }
+                    } else if status == 404 {
+                        crate::effect_cloud::lost(&app, &key);
+                    }
                 }
             });
             missing
         }),
+        etag,
+        current,
     }
+}
+
+pub async fn blocks_for(app: &Arc<App>, key: &str) -> Result<(String, Source), String> {
+    if !is_footage_proxy(key) {
+        return Ok((key.to_owned(), block_source(app, key, None)));
+    }
+    let Some(etag) = proxy_reads::generation(app, key).await? else {
+        repair_proxy(app, key);
+        return Err("R2 answered 404 to a proxy read".to_owned());
+    };
+    Ok((
+        proxy_reads::versioned(key, &etag),
+        block_source(app, key, Some(etag)),
+    ))
 }
 
 fn plain(status: StatusCode, message: &str) -> Response {
@@ -1802,11 +1882,36 @@ pub async fn stream_from_cloud(
     kind: &str,
 ) -> Option<Response> {
     let key = stream_key(cloud, kind)?;
-    stream_key_from_cloud(app, method, headers, &key).await
+    let answer = stream_object(app, method, headers, &key).await?;
+    if answer.status() == StatusCode::NOT_FOUND && is_footage_proxy(&key) {
+        return Some(
+            proxy_reads::fallback(app, method, headers, &key, cloud)
+                .await
+                .unwrap_or(answer),
+        );
+    }
+    Some(answer)
 }
 
 /// `key`'s bytes, the range asked passed through: never a redirect (the bucket has no CORS policy for the page).
 pub async fn stream_key_from_cloud(
+    app: &Arc<App>,
+    method: &Method,
+    headers: &HeaderMap,
+    key: &str,
+) -> Option<Response> {
+    let answer = stream_object(app, method, headers, key).await?;
+    if answer.status() == StatusCode::NOT_FOUND && is_footage_proxy(key) {
+        return Some(
+            proxy_reads::fallback(app, method, headers, key, None)
+                .await
+                .unwrap_or(answer),
+        );
+    }
+    Some(answer)
+}
+
+async fn stream_object(
     app: &Arc<App>,
     method: &Method,
     headers: &HeaderMap,
@@ -1827,29 +1932,55 @@ pub async fn stream_key_from_cloud(
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let (block_key, source) = match blocks_for(app, key).await {
+        Ok(blocks) => blocks,
+        Err(_) if proxy_reads::missing_recently(app, key) => {
+            return Some(plain(StatusCode::NOT_FOUND, "the proxy isn't in the cloud"));
+        }
+        Err(why) => return Some(plain(StatusCode::BAD_GATEWAY, &diag::scrub(&why))),
+    };
     hurry(app, key);
-    let source = block_source(app, key);
-    if let Some(served) = app.blocks.serve(key, range.as_deref(), &source).await {
+    if let Some(served) = app
+        .blocks
+        .serve(&block_key, range.as_deref(), &source)
+        .await
+    {
         return Some(served);
     }
+    if proxy_reads::missing_recently(app, key) {
+        return Some(plain(StatusCode::NOT_FOUND, "the proxy isn't in the cloud"));
+    }
     app.blocks.note_viewer_miss();
-    let answer = straight(app, key, range.as_deref(), true).await;
+    let answer = straight(app, key, range.as_deref(), true, source.etag.as_deref()).await;
     // R2 hasn't it: the footage of open projects that uses it, fetched back (refetch.rs).
     if answer.status() == StatusCode::NOT_FOUND {
         crate::effect_cloud::lost(app, key);
-        crate::refetch::lost(app, key);
+        if is_footage_proxy(key) {
+            proxy_reads::missing(app, key, source.etag.as_deref());
+        } else {
+            crate::refetch::lost(app, key);
+        }
     }
     Some(answer)
 }
 
 /// `key` read from R2 itself (signed again once when R2 refuses a lapsed URL), its answer passed through.
-async fn straight(app: &App, key: &str, range: Option<&str>, uncached: bool) -> Response {
+async fn straight(
+    app: &App,
+    key: &str,
+    range: Option<&str>,
+    uncached: bool,
+    etag: Option<&str>,
+) -> Response {
     for attempt in 0..2 {
         let url = match streaming_url(app, key, false).await {
             Ok(url) => url,
             Err(why) => return plain(StatusCode::BAD_GATEWAY, &diag::scrub(&why)),
         };
         let mut ask = app.relay.http().get(&url);
+        if let Some(etag) = etag {
+            ask = ask.header(header::IF_MATCH, etag);
+        }
         if let Some(range) = range {
             ask = ask.header(header::RANGE, range);
         }
@@ -1988,6 +2119,12 @@ pub(crate) async fn answer_window(
             "cloud footage needs Edit's cloud connection",
         );
     }
+    // Export audio sometimes reads a proxy. Give it the same generation checks and fallback as playback.
+    if is_footage_proxy(&key) {
+        return stream_key_from_cloud(app, &Method::GET, headers, &key)
+            .await
+            .unwrap_or_else(|| plain(StatusCode::NOT_FOUND, "the proxy isn't in the cloud"));
+    }
     let size = match size_in_cloud(app, &key).await {
         Ok(Some(size)) => size,
         Ok(None) => {
@@ -2030,7 +2167,7 @@ pub(crate) async fn answer_window(
     if end < from {
         return unsatisfiable(Some(size));
     }
-    let answer = straight(app, &key, Some(&format!("bytes={from}-{end}")), false).await;
+    let answer = straight(app, &key, Some(&format!("bytes={from}-{end}")), false, None).await;
     if answer.status() == StatusCode::NOT_FOUND {
         state(app).sizes.lock().remove(&key);
         crate::effect_cloud::lost(app, &key);
@@ -2336,7 +2473,75 @@ fn preview_retry(error: &str, tries: usize) -> Option<u64> {
     }
 }
 
+pub(crate) fn proxy_available(app: &App, key: &str) {
+    forget_key(app, key);
+    let mut previews = state(app).previews.lock();
+    if matches!(previews.states.get(key), Some(PreviewState::Stopped(_))) {
+        previews.states.remove(key);
+    }
+    drop(previews);
+    // The window may have switched to the original and stopped watching the proxy's download.
+    for (id, _) in app.store.proxy_users(key) {
+        app.store
+            .events
+            .emit_value(&json!({"type":"native-sources","id":id}));
+    }
+}
+
+pub(crate) fn encode_restored_proxy(
+    app: &App,
+    key: &str,
+    from: &Path,
+    out: &Path,
+) -> Result<(), String> {
+    if key.starts_with(local_first::WORKING) {
+        return masters::converted(app, from, None, out).map(|_| ());
+    }
+    let probe = edit_engine::media::probe(from)?;
+    if probe.kind == MediaKind::Audio {
+        let encoded = edit_engine::util::ffmpeg_command()
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(from)
+            .args([
+                "-vn",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-ac",
+                "2",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(out)
+            .output()
+            .map_err(|err| err.to_string())?;
+        return if encoded.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&encoded.stderr).trim().to_owned())
+        };
+    }
+    edit_engine::media::make_cloud_proxy(from, &probe, out)
+}
+
+pub(crate) fn playable_key(app: &App, media: &Media) -> Option<String> {
+    let cloud = media.cloud.as_ref()?;
+    let key = stream_key(Some(cloud), "proxy")?;
+    if proxy_reads::missing_recently(app, &key)
+        && valid_key(&cloud.original)
+        && previewable(&cloud.original)
+        && !is_file(&local_path(&app.store.cache_dir(), &key))
+    {
+        return Some(cloud.original.clone());
+    }
+    Some(key)
+}
+
 pub(crate) fn preview_failed(app: &App, key: &str) -> bool {
+    if proxy_reads::missing_recently(app, key) {
+        return true;
+    }
     matches!(state(app).previews.lock().states.get(key),Some(PreviewState::Stopped(until)) if *until > now_ms())
 }
 
@@ -2472,7 +2677,7 @@ fn hurry(app: &Arc<App>, key: &str) {
             return;
         }
     }
-    app.blocks.hurry_copy(key);
+    app.blocks.hurry_copy(&block_cache_key(app, key));
     run_queue(app, Some(key));
 }
 
@@ -2487,7 +2692,7 @@ fn wait_for_room(app: &Arc<App>, key: String) {
         .blocks
         .size_of(&key)
         .unwrap_or(crate::cloud_blocks::BLOCK)
-        .saturating_sub(app.blocks.bytes_here(&key));
+        .saturating_sub(app.blocks.bytes_here(&block_cache_key(app, &key)));
     let wanted = preview_floor(app, &key)
         .saturating_add(need)
         .saturating_add(claimed_bytes(app));
@@ -2508,7 +2713,7 @@ fn wait_for_room(app: &Arc<App>, key: String) {
                 .blocks
                 .size_of(&key)
                 .unwrap_or(crate::cloud_blocks::BLOCK)
-                .saturating_sub(app.blocks.bytes_here(&key));
+                .saturating_sub(app.blocks.bytes_here(&block_cache_key(&app, &key)));
             let target = preview_floor(&app, &key)
                 .saturating_add(missing)
                 .saturating_add(claimed_bytes(&app));
@@ -2565,7 +2770,9 @@ fn run_queue(app: &Arc<App>, urgent: Option<&str>) {
                 Err(error) => {
                     let message = error.message();
                     let wait = preview_retry(
-                        if key.starts_with(local_first::WORKING) {
+                        if key.starts_with(local_first::WORKING)
+                            && !proxy_reads::missing_recently(&app, &key)
+                        {
                             ""
                         } else {
                             &message
@@ -2612,8 +2819,9 @@ pub async fn fetch_whole_copy(
         let available = crate::cache_cleanup::free_bytes(&cache).saturating_sub(floor);
         state(app).previews.lock().reserve(key, left, available)
     };
+    let (block_key, source) = blocks_for(app, key).await?;
     app.blocks
-        .fetch_whole(key, &local, &block_source(app, key), &room)
+        .fetch_whole(&block_key, &local, &source, &room)
         .await
 }
 

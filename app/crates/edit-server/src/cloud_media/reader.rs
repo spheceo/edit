@@ -29,7 +29,14 @@ pub(super) fn exact(answer: &Response, from: u64, end: u64, size: u64) -> bool {
 
 async fn get(app: &App, key: &str, size: u64, from: u64, to: u64) -> Result<axum::body::Bytes, ()> {
     let len = usize::try_from(to - from).map_err(|_| ())?;
-    let answer = straight(app, key, Some(&format!("bytes={from}-{}", to - 1)), false).await;
+    let answer = straight(
+        app,
+        key,
+        Some(&format!("bytes={from}-{}", to - 1)),
+        false,
+        None,
+    )
+    .await;
     if !exact(&answer, from, to - 1, size) {
         return Err(());
     }

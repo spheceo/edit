@@ -70,6 +70,7 @@ struct World {
     gets: Vec<(String, String)>,
     storage: HashMap<String, String>,
     slow_body_started: Option<tokio::sync::oneshot::Sender<()>>,
+    pause_put: Option<(String, tokio::sync::oneshot::Receiver<()>)>,
     stored: u32,
     projects: BTreeMap<String, Row>,
     locks: HashMap<String, Lock>,
@@ -109,12 +110,17 @@ async fn r2(
     let base = world.base.clone();
     let answer = match route.as_str() {
         "url" => json!({ "url": format!("{base}/r2/{key}") }),
-        "head" => match world.objects.get(&key) {
-            Some(bytes) => {
-                json!({ "exists": true, "size": bytes.len(), "etag": format!("\"e{}\"", bytes.len()) })
+        "head" => {
+            world
+                .calls
+                .push(("mock:head".to_owned(), json!({"key":key})));
+            match world.objects.get(&key) {
+                Some(bytes) => {
+                    json!({ "exists": true, "size": bytes.len(), "etag": format!("\"e{}\"", bytes.len()) })
+                }
+                None => json!({ "exists": false }),
             }
-            None => json!({ "exists": false }),
-        },
+        }
         "list" => {
             let prefix = body["prefix"].as_str().unwrap_or_default();
             let mut objects: Vec<Value> = world
@@ -177,6 +183,21 @@ async fn object_put(
     bytes: Bytes,
 ) -> Response {
     let etag = format!("\"e{}\"", bytes.len());
+    let release = {
+        let mut remote = world.lock().unwrap();
+        if remote
+            .pause_put
+            .as_ref()
+            .is_some_and(|(wait, _)| *wait == key)
+        {
+            remote.pause_put.take().map(|(_, release)| release)
+        } else {
+            None
+        }
+    };
+    if let Some(release) = release {
+        let _ = release.await;
+    }
     let mut remote = world.lock().unwrap();
     remote
         .calls
@@ -207,6 +228,12 @@ async fn object_get(
         return StatusCode::NOT_FOUND.into_response();
     };
     let etag = format!("\"e{}\"", bytes.len());
+    if headers
+        .get(header::IF_MATCH)
+        .is_some_and(|expected| expected != etag.as_str())
+    {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
     let size = bytes.len() as u64;
     let Some((from, to)) = range
         .strip_prefix("bytes=")
@@ -1807,11 +1834,13 @@ async fn previews_blocks_and_the_reader_read_cloud_ranges() {
     );
 
     // A block asked twice at once is read from R2 once, and kept on disk in its 2 MiB file.
-    let source = cloud_media::block_source(&app, &proxy);
+    let (cache_key, source) = cloud_media::blocks_for(&app, &proxy).await.unwrap();
     let before = world.lock().unwrap().gets.len();
     let (one, two) = tokio::join!(
-        app.blocks.block(&proxy, 1, &source, Priority::Asked, false),
-        app.blocks.block(&proxy, 1, &source, Priority::Asked, false),
+        app.blocks
+            .block(&cache_key, 1, &source, Priority::Asked, false),
+        app.blocks
+            .block(&cache_key, 1, &source, Priority::Asked, false),
     );
     let (one, two) = (one.unwrap(), two.unwrap());
     assert_eq!(one, two);
@@ -1824,7 +1853,7 @@ async fn previews_blocks_and_the_reader_read_cloud_ranges() {
     assert_eq!(second, 1, "{asked:?}");
     until("the block kept on disk", || {
         app.blocks
-            .blocks_here(&proxy)
+            .blocks_here(&cache_key)
             .is_some_and(|(_, here)| here.contains(&1))
     })
     .await;
@@ -2298,6 +2327,184 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_proxy_uses_its_original_and_only_the_writer_restores_the_saved_key() {
+    assert!(
+        common::ffmpeg().is_some(),
+        "this regression test needs FFmpeg"
+    );
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = &client.app;
+    let id = client.new_project("Missing Drive excerpt proxy").await;
+    app.cloud_projects.adopt(&id);
+    let file = video(home.path(), "excerpt.mp4", 2, 27);
+    let (mut media, _) = cleared_media(&world, app.port(), "m1", &file, None);
+    let proxy = "edit/proxies/drive/LOSTfile00000001/1000-3000.mp4";
+    let path = format!(
+        "/api/cloud/preview?key={}",
+        cloud_media::encode_component(proxy)
+    );
+    let cloud = media.cloud.as_mut().unwrap();
+    cloud.source = "drive:LOSTfile00000001#1000-3000".into();
+    cloud.proxy = Some(proxy.into());
+    media.path = cloud_media::playback_path(proxy, app.port());
+    let original = std::fs::read(file).unwrap();
+    {
+        let mut world = world.lock().unwrap();
+        world
+            .objects
+            .insert(cloud.original.clone(), original.clone());
+        world.objects.insert(proxy.into(), vec![5; 6 * 1024 * 1024]);
+    }
+    change(&client, &id, move |project| project.media.push(media)).await;
+    app.cloud_projects.with(&id, |entry| {
+        entry.lock = cloud_projects::Lock::Elsewhere("Studio Mac".into());
+    });
+    assert!(!app.cloud_projects.holds_here(&id));
+    let old = ranged(&client, &path, "bytes=0-99").await;
+    assert_eq!(old.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(old.bytes, vec![5; 100]);
+    world.lock().unwrap().objects.remove(proxy);
+
+    // Start a whole-copy fill after the first positive HEAD, so a block read discovers the 404.
+    let missing = cloud_media::fetch_whole_copy(app, proxy).await.unwrap_err();
+    assert!(missing.message().contains("404"), "{missing:?}");
+    let counts = || {
+        let world = world.lock().unwrap();
+        (
+            world
+                .calls
+                .iter()
+                .filter(|(route, body)| route == "mock:head" && body["key"] == proxy)
+                .count(),
+            world.gets.iter().filter(|(key, _)| key == proxy).count(),
+            world
+                .calls
+                .iter()
+                .filter(|(route, body)| route == "mock:objectPut" && body["key"] == proxy)
+                .count(),
+        )
+    };
+    let before = counts();
+    assert_eq!(before.2, 0);
+    for _ in 0..6 {
+        for route in [&path, &format!("/api/projects/{id}/media/m1/proxy")] {
+            let answer = ranged(&client, route, "bytes=0-99").await;
+            assert_eq!(
+                answer.status,
+                StatusCode::PARTIAL_CONTENT,
+                "{}",
+                answer.text()
+            );
+            assert_eq!(answer.bytes, original[..100]);
+        }
+    }
+    assert_eq!(counts(), before);
+    assert!(!world.lock().unwrap().objects.contains_key(proxy));
+
+    // Retrying with the write lease starts one repair, even with the 404 still remembered.
+    // Attach to the mock cloud while keeping the periodic sync loop out of the test.
+    app.cloud_projects.stop();
+    cloud_projects::start(app);
+    cloud_projects::run_step(app, &id, cloud_projects::Step::Acquire).await;
+    app.cloud_projects.with(&id, |entry| entry.worked_on());
+    assert!(app.cloud_projects.holds_here(&id));
+    let reads = (0..4).map(|_| ranged(&client, &path, "bytes=0-99"));
+    futures_util::future::join_all(reads).await;
+    until(
+        "the repaired proxy is being served at its saved key",
+        || counts().2 == 1 && !world.lock().unwrap().objects[proxy].is_empty(),
+    )
+    .await;
+    let new_size = world.lock().unwrap().objects[proxy].len();
+    let new_range = format!("bytes 0-99/{new_size}");
+    let began = std::time::Instant::now();
+    loop {
+        let response = ranged(&client, &path, "bytes=0-99").await;
+        if response.header("content-range") == Some(new_range.as_str()) {
+            let repaired = world.lock().unwrap().objects[proxy][..100].to_vec();
+            assert_eq!(response.bytes, repaired);
+            assert_ne!(response.bytes, old.bytes);
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "still streaming the original"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let saved = project_of(&client, &id).unwrap();
+    assert_eq!(
+        saved.media[0].cloud.as_ref().unwrap().proxy.as_deref(),
+        Some(proxy)
+    );
+    world.lock().unwrap().objects.remove(proxy);
+    let _ = ranged(&client, &path, "bytes=2097152-2097251").await;
+    for _ in 0..4 {
+        let _ = ranged(&client, &path, "bytes=0-99").await;
+    }
+    assert_eq!(counts().2, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_drive_proxy_is_cut_again_when_its_original_is_also_missing() {
+    assert!(
+        common::ffmpeg().is_some(),
+        "this regression test needs FFmpeg"
+    );
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = &client.app;
+    let id = client.new_project("Lost excerpt").await;
+    app.cloud_projects.adopt(&id);
+    let from = video(home.path(), "recording.mp4", 4, 23);
+    let excerpt = edit_server::script_import::excerpt_again(&from, 1.0, 3.0)
+        .await
+        .unwrap();
+    let (mut media, _) = cleared_media(&world, app.port(), "m1", &excerpt, None);
+    let drive = "LOSTfile00000001";
+    let proxy = format!("edit/proxies/drive/{drive}/1000-3000.mp4");
+    let cloud = media.cloud.as_mut().unwrap();
+    cloud.source = format!("drive:{drive}#1000-3000");
+    cloud.proxy = Some(proxy.clone());
+    let original = cloud.original.clone();
+    let duration = media.duration;
+    media.path = cloud_media::playback_path(&proxy, app.port());
+    world.lock().unwrap().drive.insert(
+        drive.into(),
+        ("recording.mp4".into(), std::fs::read(from).unwrap()),
+    );
+    change(&client, &id, move |project| project.media.push(media)).await;
+    // Attach to the mock cloud while keeping the periodic sync loop out of the test.
+    app.cloud_projects.stop();
+    cloud_projects::start(app);
+    cloud_projects::run_step(app, &id, cloud_projects::Step::Acquire).await;
+    app.cloud_projects.with(&id, |entry| entry.worked_on());
+    assert!(cloud_media::unfetchable(app, &id).await.unwrap().is_empty());
+    let miss = cloud_media::fetch_whole_copy(app, &proxy)
+        .await
+        .unwrap_err();
+    assert!(miss.message().contains("404"), "{miss:?}");
+    until(
+        "the Drive excerpt's replacement lands at its saved key",
+        || world.lock().unwrap().objects.contains_key(&proxy),
+    )
+    .await;
+    let recovered = home.path().join("recovered.mp4");
+    {
+        let remote = world.lock().unwrap();
+        assert!(!remote.objects.contains_key(&original));
+        std::fs::write(&recovered, &remote.objects[&proxy]).unwrap();
+    }
+    let probe = edit_engine::media::probe(&recovered).unwrap();
+    assert!((probe.duration - duration).abs() < 0.25, "{probe:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
     if common::ffmpeg().is_none() {
         return;
@@ -2406,9 +2613,9 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
             .unwrap()
     };
 
-    // Playing m1 finds R2 hasn't it: it's fetched back from Drive, its original at its own key, its proxy made again
+    // Reading m1's original finds R2 hasn't it: it's fetched back from Drive, its original at its own key, its proxy made again
     // at a key of its own (the old one is never written: Macs keep its blocks by the key), the media pointed at it.
-    let first = ranged(&client, &preview(&proxy_of(&m1)), "bytes=0-99").await;
+    let first = ranged(&client, &preview(&original_of(&m1)), "bytes=0-99").await;
     assert_eq!(first.status, StatusCode::NOT_FOUND);
     until("m1 back in the cloud", || {
         world
@@ -2440,31 +2647,17 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
         again.text()
     );
 
-    // m5's original is still in R2, only its proxy is gone: read from R2 (it came from a disk: nothing else has it).
-    let gone5 = ranged(&client, &preview(&proxy_of(&m5)), "bytes=0-99").await;
-    assert_eq!(gone5.status, StatusCode::NOT_FOUND);
-    until("m5's proxy made again", || {
-        proxy_of(&now_of(&m5)) != proxy_of(&m5)
-    })
-    .await;
-    until("its fetch ended", || heals(&app).is_empty()).await;
-    assert!(world
-        .lock()
-        .unwrap()
-        .objects
-        .contains_key(&proxy_of(&now_of(&m5))));
-
     // m4 (nothing has it), m6 (YouTube never comes back the same) and m7 (another Mac edits the project): their losses
     // are noted, and no job starts.
     for one in [&m4, &m6] {
-        let gone = ranged(&client, &preview(&proxy_of(one)), "bytes=0-99").await;
+        let gone = ranged(&client, &preview(&original_of(one)), "bytes=0-99").await;
         assert_eq!(gone.status, StatusCode::NOT_FOUND);
     }
     app.cloud_projects.with(&id, |entry| {
         entry.lock = edit_server::cloud_projects::Lock::Elsewhere("Studio Mac".into());
     });
     assert!(!app.cloud_projects.holds_here(&id));
-    let gone = ranged(&client, &preview(&proxy_of(&m7)), "bytes=0-99").await;
+    let gone = ranged(&client, &preview(&original_of(&m7)), "bytes=0-99").await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
     refetch::look(&app, &id).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2541,7 +2734,7 @@ async fn a_live_projects_footage_the_cloud_lost_is_fetched_back_by_itself() {
             ..Row::default()
         },
     );
-    let gone = ranged(&client, &preview(&proxy_of(&m8)), "bytes=0-99").await;
+    let gone = ranged(&client, &preview(&original_of(&m8)), "bytes=0-99").await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
     until("a fetch started and stopped", || {
         archive::cleared_of(&app, &id).is_some() && heals(&app).is_empty()
@@ -3313,6 +3506,9 @@ async fn local_first_video_import_retains_the_source_and_publishes_verified_copi
     assert!(made.success());
     let bytes = std::fs::read(&input).unwrap();
     let hash = hex_of(&bytes);
+    let proxy = format!("edit/proxies/v720/sha256/{hash}.mp4");
+    let (release, held) = tokio::sync::oneshot::channel();
+    world.lock().unwrap().pause_put = Some((proxy.clone(), held));
     let worker = Arc::clone(&client.app);
     let project = id.clone();
     let path = input.to_string_lossy().into_owned();
@@ -3330,7 +3526,6 @@ async fn local_first_video_import_retains_the_source_and_publishes_verified_copi
     assert_ne!(media.path, input.to_string_lossy());
     assert_eq!(imported.by_input.get(&input), Some(&media.id));
     let cloud = media.cloud.as_ref().unwrap();
-    let proxy = format!("edit/proxies/v720/sha256/{hash}.mp4");
     let source = format!("edit/originals/sha256/{hash}/source/untouched.mp4");
     assert_eq!(cloud.source, format!("sha256:{hash}"));
     assert_eq!(
@@ -3348,6 +3543,24 @@ async fn local_first_video_import_retains_the_source_and_publishes_verified_copi
         to_export.media[0].path,
         cloud_media::local_path(&client.app.store.cache_dir(), &cloud.original).to_string_lossy()
     );
+    until("sharing waits for the proxy PUT", || {
+        let remote = world.lock().unwrap();
+        remote.pause_put.is_none()
+            && remote
+                .calls
+                .iter()
+                .filter(|(route, value)| route == "mock:head" && value["key"] == proxy)
+                .count()
+                >= 2
+    })
+    .await;
+    {
+        let remote = world.lock().unwrap();
+        let row = &remote.projects[&id];
+        assert!(!remote.storage[&row.storage].contains(&proxy));
+        assert!(!remote.objects.contains_key(&proxy));
+    }
+    release.send(()).unwrap();
     until("verified originals and preview", || {
         let remote = world.lock().unwrap();
         remote.objects.contains_key(&source)
@@ -3357,6 +3570,11 @@ async fn local_first_video_import_retains_the_source_and_publishes_verified_copi
                 .media
                 .get(&cloud.source)
                 .is_some_and(|m| m["originalReady"] == true)
+    })
+    .await;
+    until("the shared project names the confirmed proxy", || {
+        let remote = world.lock().unwrap();
+        remote.storage[&remote.projects[&id].storage].contains(&proxy)
     })
     .await;
     // Working copies must not replace the shared proxy of older projects.

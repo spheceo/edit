@@ -218,10 +218,11 @@ pub fn import_from(
             }
         });
     }
-    let (rev, added) = add_prepared(app, id, &items, place, origin, &fetched, &prepared)?;
-    for one in prepared.into_values() {
-        one.queue(app);
+    // Journal the uploads before any saved revision can name their keys.
+    for one in prepared.values() {
+        one.clone().queue(app);
     }
+    let (rev, added) = add_prepared(app, id, &items, place, origin, &fetched, &prepared)?;
     let by_input = inputs
         .into_iter()
         .flatten()

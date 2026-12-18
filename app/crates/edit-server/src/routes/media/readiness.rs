@@ -171,7 +171,10 @@ fn preview(app: &App, media: &Media, key: &str) -> Preview {
     let (size, done, blocks, here) =
         if let Some(meta) = std::fs::metadata(&local).ok().filter(|m| m.is_file()) {
             (meta.len(), meta.len(), HashSet::new(), true)
-        } else if let Some((size, blocks)) = app.blocks.blocks_here(key) {
+        } else if let Some((size, blocks)) = app
+            .blocks
+            .blocks_here(&cloud_media::block_cache_key(app, key))
+        {
             let done = blocks
                 .iter()
                 .map(|n| size.saturating_sub(n.saturating_mul(BLOCK)).min(BLOCK))
@@ -292,7 +295,7 @@ fn inventory(app: &App, project: &edit_core::Project) -> (f64, BTreeMap<String, 
             {
                 continue;
             }
-            let Some(key) = stream_key(media.cloud.as_ref(), "proxy") else {
+            let Some(key) = cloud_media::playable_key(app, media) else {
                 continue;
             };
             let to = (from + clip.duration as f64 / fps * speed).min(media.duration);
@@ -367,7 +370,15 @@ async fn available(app: &Arc<App>, id: &str) -> ApiResult<(f64, f64, BTreeMap<St
     };
     for (key, file) in &mut files {
         if file.done < file.size && file.blocks.contains(&0) {
-            match app.blocks.index_from(key, None, Priority::Ahead).await {
+            match app
+                .blocks
+                .index_from(
+                    &cloud_media::block_cache_key(app, key),
+                    None,
+                    Priority::Ahead,
+                )
+                .await
+            {
                 Some(Some(index)) => {
                     let blocks = std::mem::take(&mut file.blocks);
                     file.spans = blocking(move || {
@@ -461,7 +472,7 @@ pub(crate) fn warm(app: &Arc<App>, id: String, frame: f64) {
                 let Some(media) = project.media(id) else {
                     continue;
                 };
-                let Some(key) = stream_key(media.cloud.as_ref(), "proxy") else {
+                let Some(key) = cloud_media::playable_key(&worker, media) else {
                     continue;
                 };
                 if !crate::drives::present_blocking(std::path::Path::new(&media.path))
@@ -494,11 +505,12 @@ pub(crate) fn warm(app: &Arc<App>, id: String, frame: f64) {
         cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         cuts.dedup();
         for (_, key, from, to, duration) in cuts {
-            let source = cloud_media::block_source(&app, &key);
-            let _ = app
-                .blocks
-                .warm(&key, from, to, duration, &source, Priority::Ahead)
-                .await;
+            if let Ok((block_key, source)) = cloud_media::blocks_for(&app, &key).await {
+                let _ = app
+                    .blocks
+                    .warm(&block_key, from, to, duration, &source, Priority::Ahead)
+                    .await;
+            }
         }
     });
 }

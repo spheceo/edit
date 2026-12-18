@@ -1008,6 +1008,13 @@ def turn(message):
         if phase["when"] in text_of(message):
             script = phase
             break
+    if arg("--effort") in script.get("overthinkAt", []):
+        # Claude Code 2.1.346 when a reply's thinking meets the output limit: it says so and thinks on, for minutes.
+        emit({"type": "assistant", "session_id": session, "parent_tool_use_id": None,
+              "message": {"id": "msg_0", "role": "assistant", "model": arg("--model"), "content": [{"type": "thinking", "thinking": ""}]}})
+        emit({"type": "user", "session_id": session, "isSynthetic": True, "parent_tool_use_id": None,
+              "message": {"role": "user", "content": [{"type": "text", "text": "Output token limit hit. Resume directly."}]}})
+        time.sleep(600)
     for tool, arguments in script["calls"]:
         call(tool, arguments)
     time.sleep(script.get("sleep", 0))
@@ -1229,6 +1236,85 @@ async fn a_short_follow_up_keeps_legacy_feedback_and_a_long_transcript() {
     let chat = read_json(&dir.join("chat.json"));
     assert_eq!(chat[0]["role"], "producer");
     assert_eq!(chat[1]["role"], "editor");
+}
+
+/// JJ's 19-hour case at Max (Dec 18): the outline's thinking met the output limit and Claude Code thought on until the
+/// turn's 40 minutes ran out. Stopped there and asked a level lower, the build carries on at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outline_that_thinks_through_its_whole_output_is_asked_again_a_level_lower() {
+    let _turn = SERIAL.lock().await;
+    if !python() || !media_tools() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    put_script(
+        &edit.app,
+        &footage_script(SCRIPT, "Jane Doe Interview"),
+        true,
+    );
+    let (status, picked) = edit
+        .send(Method::PUT, "/api/models", Some(json!({ "effort": "max" })))
+        .await;
+    assert_eq!(status, 200, "{picked}");
+    edit.phases(&json!([
+        { "when": "YOUR PHASE: THE OUTLINE", "overthinkAt": ["max"], "answer": "Outlined.", "calls": [["set_outline", {
+            "opening": "one-run",
+            "report": "One cut-in before the interview.",
+            "sections": [{ "title": "Opening", "plan": "Her first answer, w00000 to w00002.", "seconds": 2 }],
+        }]] },
+        { "when": "YOUR PHASE: SECTION 1 OF 1", "answer": "Written.", "calls": [
+            ["add_section", { "items": [
+                { "kind": "clip", "firstWordId": "w00000", "lastWordId": "w00002" },
+                { "kind": "cut-in", "narration": "She came in on a Monday." },
+                { "kind": "clip", "firstWordId": "w00000", "lastWordId": "w00007" },
+                { "kind": "cut-in", "narration": "Her answer never changed." },
+            ] }],
+            ["finish_section", {}],
+        ] },
+        { "when": "YOUR PHASE: THE FINISH", "answer": "Finished.", "calls": [
+            ["finish", { "report": "One cut-in before the interview." }],
+        ] },
+        { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [] } },
+    ]));
+    let began = Instant::now();
+    let (status, started) = edit
+        .send(
+            Method::POST,
+            &format!("/api/script/scripts/{SCRIPT}/build"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, 200, "{started}");
+    let job = edit.job_ended(SCRIPT).await;
+    assert!(job["error"].is_null(), "{job}");
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        began.elapsed()
+    );
+
+    // Each outline asked, at the level its Claude Code was started with.
+    let mut effort = String::new();
+    let mut outlines = Vec::new();
+    for entry in edit.log() {
+        if let Some(argv) = entry["start"].as_array() {
+            let at = argv.iter().position(|one| one == "--effort");
+            effort = at
+                .and_then(|at| argv.get(at + 1))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+        }
+        if entry["prompt"]
+            .as_str()
+            .is_some_and(|prompt| prompt.contains("YOUR PHASE: THE OUTLINE"))
+        {
+            outlines.push(effort.clone());
+        }
+    }
+    assert_eq!(outlines, ["max", "xhigh"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

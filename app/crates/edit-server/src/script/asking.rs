@@ -5,6 +5,10 @@
 //!   than six hours off fails the work instead.
 //! - Claude busy, or the connection to it lost for a moment, is asked twice more (20 s, then a minute later), unless a
 //!   tool already changed something (`Turn::touched`).
+//! - A reply spent wholly on thinking that reaches the output limit, before a tool changed anything, is stopped there
+//!   and asked again a thinking level lower (`Overthought`). Claude Code would carry on thinking instead: JJ's 19-hour
+//!   case at Max (Dec 18) thought 128k tokens twice, ~17 min each, wrote nothing and met `TURN_TIME`, and its steps
+//!   build after it the same.
 //! - A failure is said plainly (`explain`). Each ends with the answer, the job's stop, or `TURN_TIME`.
 //! - A long case's transcript is taken whole: past ~120k tokens the window Claude Code compacts at grows with it.
 
@@ -65,6 +69,8 @@ pub struct Trouble {
     pub said: String,
     pub again: bool,
     pub limit: bool,
+    /// Stopped for thinking through its whole output (`Overthought`): asked again a level lower.
+    pub overthought: bool,
 }
 
 impl Trouble {
@@ -73,6 +79,62 @@ impl Trouble {
             said: said.into(),
             again: false,
             limit: false,
+            overthought: false,
+        }
+    }
+}
+
+/// What Claude Code tells the model when a reply reached the output limit, before it carries on (2.1.346).
+const OUTPUT_LIMIT_HIT: &str = "Output token limit hit";
+
+/// The thinking level below `effort`, if any.
+pub fn lower_effort(effort: &str) -> Option<&'static str> {
+    let at = claude::EFFORTS.iter().position(|one| *one == effort)?;
+    claude::EFFORTS.get(at.checked_sub(1)?).copied()
+}
+
+/// Hears a turn's stream for a reply spent wholly on thinking that reached the output limit: Claude Code streams each
+/// of a reply's blocks as an `assistant` message under the reply's id, then says the limit as a synthetic user message.
+#[derive(Default)]
+pub struct Overthought {
+    reply: Option<String>,
+    said: bool,
+}
+
+impl Overthought {
+    /// Whether `message` is the limit met by a reply that said nothing but its thinking.
+    pub fn hear(&mut self, message: &Value) -> bool {
+        match store::text(message, "type") {
+            "assistant" => {
+                let id = message.pointer("/message/id").and_then(Value::as_str);
+                if id.is_none() || id != self.reply.as_deref() {
+                    self.reply = id.map(str::to_owned);
+                    self.said = id.is_none();
+                }
+                let blocks = message
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                self.said |= blocks
+                    .iter()
+                    .any(|block| !store::text(block, "type").ends_with("thinking"));
+                false
+            }
+            "user" => {
+                let synthetic = message.get("isSynthetic").and_then(Value::as_bool) == Some(true);
+                let limit = message
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| {
+                        blocks
+                            .iter()
+                            .any(|block| store::text(block, "text").starts_with(OUTPUT_LIMIT_HIT))
+                    });
+                let met = synthetic && limit && self.reply.is_some() && !self.said;
+                self.reply = None;
+                met
+            }
+            _ => false,
         }
     }
 }
@@ -197,14 +259,28 @@ async fn room(app: &App, job: &Job) -> Result<(), Trouble> {
 
 /// One question, asked again as the module says.
 pub async fn ask(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Trouble> {
+    let mut turn = turn.clone();
     let (mut tries, mut waits) = (0, 0);
     loop {
         job.check().map_err(Trouble::new)?;
         room(app, job).await?;
-        let trouble = match ask_now(app, job, turn).await {
+        let trouble = match ask_now(app, job, &turn).await {
             Ok(answer) => return Ok(answer),
             Err(trouble) => trouble,
         };
+        if trouble.overthought {
+            if let Some(lower) = lower_effort(&turn.effort) {
+                diag::warn(
+                    "script",
+                    &format!(
+                        "{}: thought through its whole output at {} without answering; asking again at {lower}",
+                        turn.label, turn.effort
+                    ),
+                );
+                lower.clone_into(&mut turn.effort);
+                continue;
+            }
+        }
         let touched = turn.touched.as_ref().is_some_and(|touched| touched());
         if trouble.limit && waits < LIMIT_WAITS && !touched {
             waits += 1;
@@ -284,12 +360,37 @@ async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
     let began = now_ms();
     let time = *crate::script_agent::TURN_TIME.lock();
     let (hears, locks) = (job.clone(), Arc::clone(app));
+    let overthought = Arc::new(tokio::sync::Notify::new());
+    let (mut thinking, says, touched) = (
+        lower_effort(&turn.effort).map(|_| Overthought::default()),
+        Arc::clone(&overthought),
+        turn.touched.clone(),
+    );
     let ran = tokio::select! {
         ran = claude::run_turn(&options, &message, time, move |message| {
             locks.script.locks.touch(&hears.id);
             hears.hear(message);
+            if thinking.as_mut().is_some_and(|thinking| thinking.hear(message))
+                && !touched.as_ref().is_some_and(|touched| touched())
+            {
+                says.notify_one();
+            }
         }) => ran,
         () = job.until_stopped() => return Err(Trouble::new(STOPPED)),
+        () = overthought.notified() => {
+            diag::warn(
+                "script",
+                &format!(
+                    "{}: stopped after {} s: its reply was all thinking when it met the output limit",
+                    turn.label,
+                    now_ms().saturating_sub(began) / 1_000
+                ),
+            );
+            return Err(Trouble {
+                overthought: true,
+                ..Trouble::new("Claude thought through its whole reply without writing it. Build again; nothing was changed.")
+            });
+        }
     };
     drop(slot);
     let result = ran.result.unwrap_or(Value::Null);
@@ -389,5 +490,45 @@ mod tests {
             stopped_short(&json!({ "subtype": "success", "stop_reason": "end_turn" })),
             None
         );
+    }
+
+    #[test]
+    fn a_thinking_level_steps_down_to_low() {
+        assert_eq!(lower_effort("max"), Some("xhigh"));
+        assert_eq!(lower_effort("xhigh"), Some("high"));
+        assert_eq!(lower_effort("low"), None);
+        assert_eq!(lower_effort(""), None);
+    }
+
+    /// Claude Code 2.1.346's stream (its blocks one message each, under the reply's id), as heard on Dec 18.
+    #[test]
+    fn only_a_reply_of_thinking_that_meets_the_limit_is_overthought() {
+        let reply = |id: &str, kind: &str| json!({ "type": "assistant", "message": { "id": id, "content": [{ "type": kind }] } });
+        let limit = json!({ "type": "user", "isSynthetic": true, "message": { "role": "user", "content": [{
+            "type": "text",
+            "text": "Output token limit hit. Resume directly — no apology, no recap of what you were doing."
+        }] } });
+        let mut heard = Overthought::default();
+        assert!(!heard.hear(
+            &json!({ "type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50 })
+        ));
+        assert!(!heard.hear(&reply("msg_1", "thinking")));
+        assert!(heard.hear(&limit));
+
+        // A reply that wrote or called something past its thinking was working: Claude Code carries it on.
+        let mut heard = Overthought::default();
+        assert!(!heard.hear(&reply("msg_2", "thinking")));
+        assert!(!heard.hear(&reply("msg_2", "tool_use")));
+        assert!(!heard.hear(&limit));
+        assert!(!heard.hear(&reply("msg_3", "redacted_thinking")));
+        assert!(heard.hear(&limit));
+
+        // Only Claude Code's own word counts, after a reply: not the person's, nor a tool's result.
+        let mut heard = Overthought::default();
+        assert!(!heard.hear(&limit));
+        assert!(!heard.hear(&reply("msg_4", "thinking")));
+        let mut said = limit.clone();
+        said["isSynthetic"] = json!(false);
+        assert!(!heard.hear(&said));
     }
 }

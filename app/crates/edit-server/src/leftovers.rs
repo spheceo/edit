@@ -25,11 +25,14 @@ fn our_agent(command: &str, port: u16, token: &str) -> bool {
     let Some(Ok(config)) = values.next() else {
         return false;
     };
-    let edit = &config["mcpServers"]["edit"];
-    edit["url"]
-        .as_str()
-        .is_some_and(|url| url.starts_with(&format!("http://127.0.0.1:{port}/mcp?")))
-        && edit["headers"]["X-Edit-Token"].as_str() == Some(token)
+    let url = config
+        .pointer("/mcpServers/edit/url")
+        .and_then(serde_json::Value::as_str);
+    let header = config
+        .pointer("/mcpServers/edit/headers/X-Edit-Token")
+        .and_then(serde_json::Value::as_str);
+    url.is_some_and(|url| url.starts_with(&format!("http://127.0.0.1:{port}/mcp?")))
+        && header == Some(token)
 }
 
 fn matching<'a>(
@@ -113,7 +116,7 @@ mod tests {
             )
         };
         let list = format!(
-            "1 0 /sbin/init\n22 1 /bin/edit\n23 22 /usr/bin/ffmpeg -i in\n24 22 cloudflared-1.2\n25 22 cat /opt/ffprobe\n26 22 edit-ffprobe\n27 1 {}\n28 1 {}\n29 1 {}\n30 35 {}\n31 32 {}\n32 1 /usr/lib/systemd/systemd --user\n33 22 claude\n34 1 /usr/bin/ffmpeg\n35 1 /bin/edit\n36 1 cat {}",
+            "1 0 /sbin/init\n22 1 /bin/edit\n23 22 /usr/bin/ffmpeg -i in\n24 22 cloudflared-1.2\n25 22 cat /opt/ffprobe\n26 22 edit-ffprobe\n27 1 {}\n28 1 {}\n29 1 {}\n30 35 {}\n31 32 {}\n32 1 /usr/lib/systemd/systemd --user\n33 22 claude\n34 1 /usr/bin/ffmpeg\n35 1 /bin/edit\n36 1 cat {}\n37 1 claude --mcp-config {{}}",
             agent(7700, "ours"), agent(7701, "ours"), agent(7700, "other"),
             agent(7700, "ours"), agent(7700, "ours"), agent(7700, "ours"),
         );

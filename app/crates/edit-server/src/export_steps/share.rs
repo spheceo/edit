@@ -42,7 +42,9 @@ impl Review {
             None if graphics => return "graphic",
             None => return "video",
         };
-        if line == "waiting for map shots" || line.starts_with("Waiting for its graphics to render")
+        if line == "waiting for map shots"
+            || line.starts_with("Waiting for its graphics to render")
+            || super::waiting_for_graphics(line)
         {
             "graphic"
         } else if matches!(line, "review copy" | "copy check")

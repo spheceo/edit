@@ -32,6 +32,21 @@ pub fn language_name(code: &str) -> String {
         .map_or_else(|| code.to_uppercase(), |(_, name)| (*name).to_owned())
 }
 
+/// Names used in English status messages.
+pub(crate) fn english_name(code: &str) -> &str {
+    match code {
+        "en" => "English",
+        "es" => "Spanish",
+        "de" => "German",
+        "fr" => "French",
+        "pt" => "Portuguese",
+        "it" => "Italian",
+        "nl" => "Dutch",
+        "pl" => "Polish",
+        _ => code,
+    }
+}
+
 /// Whether `code` is a language Edit makes edits in (other than the edit's own).
 pub fn known(code: &str) -> bool {
     code != ORIGINAL && LANGUAGE_NAMES.iter().any(|(known, _)| *known == code)

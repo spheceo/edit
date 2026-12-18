@@ -1528,6 +1528,10 @@ async fn prepare(
         .filter(|code| !crate::languages::ready_in(&live.project, code));
     let only = graphics_in(&live.project, options.range);
     let mut waits: Vec<String> = Vec::new();
+    if let Some(code) = &language {
+        let name = crate::in_language::english_name(code);
+        waits.push(format!("making the {name} version"));
+    }
     if crate::cloud_media::cloud_project(app, id) {
         let (home, project) = (app.store.home().to_path_buf(), Arc::clone(&live.project));
         if let Some(line) =
@@ -1538,10 +1542,6 @@ async fn prepare(
             crate::missing_media::keep_trying(app, id);
             waits.push(line);
         }
-    }
-    if let Some(code) = &language {
-        let name = crate::in_language::language_name(code);
-        waits.push(format!("making it in {name}"));
     }
     let undrawn = ready::unready(app, id, only.as_ref()).await?;
     if preparing.stop.load(Ordering::Acquire) {
@@ -1600,7 +1600,9 @@ async fn prepare(
             let stop = Some(preparing.stop.as_ref());
             let undrawn = ready::unready(&app, &id, only.as_ref()).await?;
             if !undrawn.is_empty() {
-                say_unstarted(&app, &id, &shown, "queued", Some(undrawn_line(&undrawn)));
+                let line = undrawn_line(&undrawn);
+                app.jobs.step(&key, &line, Map::new());
+                say_unstarted(&app, &id, &shown, "queued", Some(line));
                 let drawing = ready::renders(&app, &id, only.as_ref(), ready::MOST, stop);
                 tokio::pin!(drawing);
                 let mut previous = Vec::new();
@@ -1623,6 +1625,7 @@ async fn prepare(
             }
             if ready::smoothing_now(&app, &id) {
                 let line = "waiting for slowed shots to smooth".to_owned();
+                app.jobs.step(&key, &line, Map::new());
                 say_unstarted(&app, &id, &shown, "queued", Some(line));
                 ready::smoothing(&app, &id, ready::MOST, stop).await?;
             }

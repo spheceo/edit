@@ -436,6 +436,11 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
   // only as it really ended: a share once its version is published, a save once its file is there.
   const doneBatch = showBatch && batch.finished && !batch.error && !batch.cancelled && batch.outputs.length > 0;
   const doneShare = ran?.share === true && !doneBatch && lastShare?.state === "done" && link !== null;
+  const languageFailures = lastShare?.state === "done"
+    ? Object.entries(lastShare.languageFailures ?? {}).map(([code, reason]) => (
+        <p key={code} className="mt-2 text-[13px] text-danger">{reason}</p>
+      ))
+    : null;
   const doneSave = ran !== null && !ran.share && !doneBatch && exportState?.state === "done" && typeof exportState.path === "string";
   const done = !running && !problem && (doneShare || doneSave || doneBatch);
   // Its Done seen (`seenBatch`): once the dialog closes, it doesn't come back for this export.
@@ -544,6 +549,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
                     : `${batch.outputs.length} videos saved to ${folder?.shown ?? "your exports folder"}`
                   : `Saved to ${folderOf(exportState!.path!)}`}
             </h2>
+            {doneShare && languageFailures}
             {doneSteps !== null && !doneBatch && <ExportSteps steps={doneSteps.steps} className="mt-4" />}
             {doneShare && link && (
               <div className="mt-4 flex items-center gap-2.5 rounded-[10px] border border-line bg-panel px-3 py-2.5">
@@ -610,6 +616,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
                 onCopy={() => void navigator.clipboard?.writeText(link.url).then(() => toast("Link copied", "info"))}
               />
             )}
+            {where === "feedback" && languageFailures}
 
             {where === "feedback" && languagesOf(project).length > 0 && (
               <div className="mt-4 flex flex-wrap items-center gap-1.5 rounded-[10px] border border-line bg-panel px-3 py-2.5 text-[13px]">

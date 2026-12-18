@@ -23,6 +23,7 @@
 //! and are listed in the version's meta as `languages: [{code, original: true}, {code, key, posterKey, waveformKey,
 //! …}]` (no clip map: one timeline, the version's own holds), its full-quality file named there once it's up
 //! (`language_full`). `Asked::into`: the version goes up on another project's review instead, as its next.
+//! Languages that couldn't be prepared are recorded on the share job, and only the remaining languages go up.
 //!
 //! The edit is taken once its graphics and slowed shots are ready (effects/ready.rs); graphics still rendering after
 //! 20 minutes put the share off, and it goes on as the last one lands.
@@ -486,6 +487,9 @@ pub fn share_now(
             "url",
             published.get("url").cloned().unwrap_or(Value::Null),
         );
+    }
+    if let Some(failed) = job.args.get("languageFailures") {
+        put(&mut share, "languageFailures", failed.clone());
     }
     if !going && job.state != State::Done {
         if let Some(error) = error {
@@ -991,7 +995,7 @@ fn one(name: &str, value: Value) -> Map<String, Value> {
 
 /// The languages a share goes up in, the version's own first.
 fn languages_in(args: &Map<String, Value>) -> Vec<String> {
-    let asked: Vec<String> = args
+    let mut asked: Vec<String> = args
         .get("languages")
         .and_then(Value::as_array)
         .into_iter()
@@ -999,11 +1003,15 @@ fn languages_in(args: &Map<String, Value>) -> Vec<String> {
         .filter_map(|code| code.as_str().map(str::to_owned))
         .collect();
     if asked.is_empty() {
-        vec![ORIGINAL.to_owned()]
-    } else {
-        asked
+        asked.push(ORIGINAL.to_owned());
     }
+    if let Some(failed) = args.get("languageFailures") {
+        asked.retain(|code| failed.get(code).is_none());
+    }
+    asked
 }
+
+const NO_SHARE_LANGUAGES: &str = "None of the requested languages could be shared.";
 
 /// What a share keeps by language under `name` (`inLanguages`: each one's export; `translated`: its entry), with
 /// `code`'s added.
@@ -1095,7 +1103,21 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
     };
     match &ran {
         Ok(published) => {
-            tell("Shared for review", format!(" v{}", published.version));
+            let failed = share_job(app, project).and_then(|job| {
+                let failed = job.args.get("languageFailures")?.as_object()?;
+                Some(
+                    failed
+                        .values()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )
+            });
+            let detail = match failed {
+                Some(failed) => format!(" v{}. {failed}", published.version),
+                None => format!(" v{}", published.version),
+            };
+            tell("Shared for review", detail);
             span.end("ok", None)
         }
         Err(message) => {
@@ -1112,6 +1134,7 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                     || message.starts_with("that isn't one of this project's")
                     || message.starts_with("nothing shared yet")
                     || message.starts_with("the edit this share took is gone")
+                    || message.starts_with(NO_SHARE_LANGUAGES)
                     || message.starts_with("no such project")
                     || message.starts_with("the review copy came out wrong");
                 if !person && kind.is_none_or(crate::failure::waits_by_itself) {
@@ -1174,24 +1197,55 @@ async fn run_share_steps(app: &Arc<App>, project: &str) -> Result<Published, Str
         .unwrap_or_else(|| "sharing".to_owned());
     app.reviews.say(project, &at);
     if first.contains_key("export") && !first.contains_key("path") {
+        let languages = languages_in(&first);
+        let mut failed = first
+            .get("languageFailures")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let already_failed = failed.len();
         // Each language brought up to date before the edit is taken: the edit taken is then every language's.
-        for code in languages_in(&first) {
+        for code in &languages {
             if first.contains_key("snapshot") || code == ORIGINAL {
                 continue;
             }
+            let name = crate::in_language::english_name(code);
             app.reviews
-                .say(project, &format!("putting it in {}", language_name(&code)));
+                .say(project, &format!("making the {name} version"));
             let made = until_cancelled(
                 app,
                 project,
-                crate::languages::translate(app, project, &code),
+                crate::languages::translate(app, project, code),
             )
             .await;
             if made.is_err() {
                 crate::languages::told(app, project);
             }
-            made??;
+            if let Err(why) = made? {
+                failed.insert(code.clone(), json!(format!("{name}: {why}")));
+            }
         }
+        app.reviews.halted(project)?;
+        if languages.iter().all(|code| failed.contains_key(code)) {
+            let why = failed
+                .values()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("{NO_SHARE_LANGUAGES} {why}"));
+        }
+        let first = if failed.len() > already_failed {
+            let failed = Value::Object(failed);
+            app.jobs
+                .patch(&share_key(project), one("languageFailures", failed.clone()));
+            let saved = args_of(app, project)?;
+            if saved.get("languageFailures") != Some(&failed) {
+                return Err("couldn't save which languages failed".to_owned());
+            }
+            saved
+        } else {
+            first
+        };
         let path = export_step(app, project, &first).await?;
         app.reviews.halted(project)?;
         step(app, project, "review copy", one("path", json!(path)));
@@ -1320,10 +1374,12 @@ async fn export_step(
         None => {
             // Never a clear picture where a graphic is, or a slowed shot half smoothed.
             let stop = app.reviews.stop_of(project);
-            app.reviews.say(project, "waiting for its graphics");
-            let drawn = ready::renders(app, project, None, ready::MOST, Some(&stop.flag)).await;
-            app.reviews.halted(project)?;
-            drawn?;
+            if !ready::unready(app, project, None).await?.is_empty() {
+                app.reviews.say(project, "waiting for its graphics");
+                let drawn = ready::renders(app, project, None, ready::MOST, Some(&stop.flag)).await;
+                app.reviews.halted(project)?;
+                drawn?;
+            }
             app.reviews.say(project, "waiting for slowed shots");
             let swapped = ready::smoothing(app, project, ready::MOST, Some(&stop.flag)).await;
             app.reviews.halted(project)?;
@@ -1779,7 +1835,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         });
         entries.push(entry);
     }
-    if others.is_empty() {
+    if others.is_empty() && !args.contains_key("languageFailures") {
         entries.clear();
     }
     if args_of(app, project)?.get("uploaded") != Some(&Value::Bool(true)) {

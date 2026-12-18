@@ -7,8 +7,8 @@
 //! language itself first (its own earlier videos too), only as far as it's played (`played_to`), then exported that
 //! far into `<uploads>/<project>/languages/<title> (<code>, <end>, <hash of its edit in the language>).mp4`, added to
 //! the edit's media, and named by each clip's entry: one changed since is exported again, one that hasn't is as it is.
-//! Footage cleared from the cloud is brought back once (archive.rs) and the export tried again. Whatever fails stays
-//! in English, said in the report's `left`.
+//! Footage cleared from the cloud is brought back once (archive.rs) and the export tried again. A failed part fails
+//! the language so an export or a share can't present the English fallback as a finished translation.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -136,7 +136,7 @@ fn candidates<'a>(project: &'a Project, code: &str) -> Vec<(&'a Media, Vec<&'a C
         };
         let by_hand = language
             .and_then(|language| language.clips.get(&clip.id))
-            .is_some_and(|entry| entry.own);
+            .is_some_and(|entry| entry.own && entry.from == media.id);
         let titled = title_of(&media.name).contains(char::is_whitespace);
         if media.kind != MediaKind::Video || media.effect.is_some() || by_hand || !titled {
             continue;
@@ -271,11 +271,11 @@ type Made = Result<BTreeMap<String, InLanguage>, String>;
 
 /// The team's earlier videos the edit plays, in the language, as entries by clip id. `until`: the frame of the edit
 /// past which nothing is played. Boxed: an earlier video may play one of its own.
-pub fn made<'a>(
+pub(crate) fn made<'a>(
     app: &'a Arc<App>,
     id: &'a str,
     code: &'a str,
-    left: &'a mut Vec<String>,
+    cards: &'a mut languages::CardTranslations,
     until: Option<i64>,
 ) -> Pin<Box<dyn Future<Output = Made> + Send + 'a>> {
     Box::pin(async move {
@@ -286,7 +286,11 @@ pub fn made<'a>(
             return Ok(entries);
         }
         let all = every_project(app).await;
-        for (media, clips) in played {
+        for (media, mut clips) in played {
+            clips.retain(|clip| until.is_none_or(|end| clip.start < end));
+            if clips.is_empty() {
+                continue;
+            }
             let title = title_of(&media.name);
             let key = title_key(&title);
             let mut ids: Vec<String> = all
@@ -301,22 +305,20 @@ pub fn made<'a>(
                 continue;
             }
             let kept = project.languages.get(code).map(|language| &language.clips);
-            match earlier_in(app, &project, &ids, media, &clips, code, until).await {
-                Err(why) => left.push(format!("\"{title}\" stays in English: {why}")),
-                Ok(made) => {
-                    for clip in clips {
-                        let had = kept.and_then(|kept| kept.get(&clip.id));
-                        if had.and_then(|had| had.media.as_ref()) == Some(&made) {
-                            continue;
-                        }
-                        let entry = InLanguage {
-                            from: media.id.clone(),
-                            media: Some(made.clone()),
-                            ..InLanguage::default()
-                        };
-                        entries.insert(clip.id.clone(), entry);
-                    }
+            let made = earlier_in(app, &project, &ids, media, (&clips, until), code, cards)
+                .await
+                .map_err(|why| format!("the \"{title}\" part: {why}"))?;
+            for clip in clips {
+                let had = kept.and_then(|kept| kept.get(&clip.id));
+                if had.and_then(|had| had.media.as_ref()) == Some(&made) {
+                    continue;
                 }
+                let entry = InLanguage {
+                    from: media.id.clone(),
+                    media: Some(made.clone()),
+                    ..InLanguage::default()
+                };
+                entries.insert(clip.id.clone(), entry);
             }
         }
         Ok(entries)
@@ -347,15 +349,15 @@ async fn same_cut(app: &Arc<App>, ids: &[String], media: &Media) -> Result<Strin
 }
 
 /// The first of projects `ids` whose edit is `media`'s cut, made in `code` and exported from its start to as far as
-/// `clips` play it: the export's media in `project`.
+/// the selected clips play it: the export's media in `project`.
 async fn earlier_in(
     app: &Arc<App>,
     project: &Project,
     ids: &[String],
     media: &Media,
-    clips: &[&Clip],
+    (clips, until): (&[&Clip], Option<i64>),
     code: &str,
-    until: Option<i64>,
+    cards: &mut languages::CardTranslations,
 ) -> Result<String, String> {
     let other = same_cut(app, ids, media).await?;
     let theirs = || {
@@ -364,7 +366,7 @@ async fn earlier_in(
     };
     let own = theirs()?;
     let end = played_to(clips, project.fps(), own.fps(), until).min(own.duration());
-    languages::translate_until(app, &other, code, Some(end)).await?;
+    languages::translate_until(app, &other, code, Some(end), cards).await?;
     let own = theirs()?;
     let title: String = title_of(&media.name)
         .chars()
@@ -417,7 +419,7 @@ async fn earlier_in(
             }
             done = export(app, &other, code, end, &output).await;
         }
-        done.map_err(|why| format!("its export didn't finish: {why}"))?;
+        done.map_err(|why| format!("export failed: {why}"))?;
     }
     let (worker, id) = (Arc::clone(app), project.id.clone());
     let path = output.to_string_lossy().into_owned();

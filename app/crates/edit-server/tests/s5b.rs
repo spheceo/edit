@@ -1123,6 +1123,179 @@ async fn interrupted_multilingual_share_keeps_its_order_downloads_and_destinatio
 // ── Reviews and shares ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn earlier_videos_reuse_the_same_countdown_translation() {
+    let _turn = SERIAL.lock().await;
+    let (base, _) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let Some(path) = footage(home.path(), "camera.mp4", 1) else {
+        eprintln!("no FFmpeg here: the earlier videos aren't exported");
+        return;
+    };
+    let whole = client.new_project("Compilation").await;
+    let part_names = ["First story", "Second story"];
+    let mut parts = Vec::new();
+    let app = &client.app;
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&count);
+    app.asks.stand_in(Arc::new(move |question| {
+        let asked: Value = serde_json::from_str(&question.prompt).unwrap();
+        assert_eq!(asked["items"][0]["text"], "INTERROGATION STARTS IN");
+        let text = match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => "INTERROGATORIO EN",
+            _ => "EL INTERROGATORIO EMPIEZA EN",
+        };
+        Ok(json!({"items":[{"n":0,"text":text}]}).to_string())
+    }));
+    for (index, name) in part_names.into_iter().enumerate() {
+        let part = client.new_project(name).await;
+        app.store
+            .update(&part, "test", |edit| {
+                edit.settings.width = 320;
+                edit.settings.height = 240;
+                edit.media.push(
+                    serde_json::from_value(json!({
+                        "id":"camera","kind":"video","path":path,"name":"camera.mp4","duration":1,
+                        "width":320,"height":240,"fps":30
+                    }))
+                    .unwrap(),
+                );
+                edit.clips.push(serde_json::from_value(json!({
+                "id":"picture","type":"video","media":"camera","track":"v1","start":0,"duration":30
+            })).unwrap());
+                edit.clips.push(serde_json::from_value(json!({
+                "id":"card","type":"text","name":"Countdown","text":"INTERROGATION STARTS IN",
+                "track":"v2","start":0,"duration":30,"style":{"size":18}
+            })).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        app.store
+            .update(&whole, "test", |edit| {
+                let media = format!("part-{index}");
+                edit.media.push(serde_json::from_value(json!({
+                        "id":media,"kind":"video","path":path,"name":format!("{name}.mp4"),"duration":1,
+                        "width":320,"height":240,"fps":30
+            })).unwrap());
+                edit.clips.push(serde_json::from_value(json!({
+                "id":media,"type":"video","media":media,"track":"v1","start":index*30,"duration":30
+            })).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        parts.push(part);
+    }
+
+    let report = edit_server::languages::translate(app, &whole, "es")
+        .await
+        .unwrap();
+    assert_eq!(report.earlier, 2, "{report:?}");
+    for part in parts {
+        let live = app.store.get(&part).unwrap();
+        let translated = &live.project.languages["es"].clips["card"];
+        assert_eq!(translated.text.as_deref(), Some("INTERROGATORIO EN"));
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_share_keeps_english_when_an_earlier_parts_spanish_export_fails() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let Some(path) = footage(home.path(), "Predator Teacher.mp4", 2) else {
+        eprintln!("no FFmpeg here: the multilingual share isn't tried");
+        return;
+    };
+    let part = client.new_project("Predator Teacher").await;
+    let whole = client.new_project("Compilation").await;
+    let app = &client.app;
+    app.asks
+        .stand_in(Arc::new(|_| Err("unexpected Claude request".into())));
+    let original = json!({
+        "id":"original","kind":"video","path":path,"name":"Predator Teacher.mp4","duration":2,
+        "width":320,"height":240,"fps":30
+    });
+    let clip = json!({
+        "id":"picture","type":"video","media":"original","track":"v1","start":0,"duration":60
+    });
+    for id in [&part, &whole] {
+        app.store
+            .update(id, "test", |edit| {
+                edit.settings.width = 320;
+                edit.settings.height = 240;
+                edit.media
+                    .push(serde_json::from_value(original.clone()).unwrap());
+                edit.clips
+                    .push(serde_json::from_value(clip.clone()).unwrap());
+                Ok(())
+            })
+            .unwrap();
+    }
+    app.store
+        .update(&part, "test", |edit| {
+            edit.media.push(
+                serde_json::from_value(json!({
+                    "id":"dub","kind":"video","path":home.path().join("missing-dub.mp4"),
+                    "name":"Spanish shot.mp4","duration":2,"width":320,"height":240,"fps":30
+                }))
+                .unwrap(),
+            );
+            edit.languages = serde_json::from_value(json!({
+                "es":{"clips":{"picture":{"from":"original","media":"dub","own":true}}}
+            }))
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    let started = client
+        .post(
+            &format!("/api/projects/{whole}/share"),
+            json!({"languages":["es","en"]}),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let key = reviews::share_key(&whole);
+    until("the share reaches publication", || {
+        let job = app.jobs.get(&key).unwrap();
+        assert_ne!(job.state, edit_server::jobs::State::Failed, "{job:?}");
+        job.state == edit_server::jobs::State::Done
+    })
+    .await;
+    let review = client
+        .get(&format!("/api/projects/{whole}/review"))
+        .await
+        .json();
+    assert_eq!(review["share"]["state"], "done", "{review}");
+    assert!(review["share"]["url"].is_string(), "{review}");
+    let reason = review["share"]["languageFailures"]["es"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Spanish: the \"Predator Teacher\" part: export failed:"),
+        "{reason}"
+    );
+    assert!(reason.contains("Spanish shot.mp4"), "{reason}");
+    let job = app.jobs.get(&key).unwrap();
+    assert!(job
+        .args
+        .get("inLanguages")
+        .and_then(|languages| languages.get("es"))
+        .is_none());
+    let published = called(&mock, "reviews:publish");
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(
+        published[0]["meta"]["languages"],
+        json!([{"code":"en","original":true}])
+    );
+    let world = mock.world.lock().unwrap();
+    assert!(world
+        .objects
+        .contains_key(published[0]["key"].as_str().unwrap()));
+    assert!(!world.objects.keys().any(|key| key.contains("/es/")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
     let _turn = SERIAL.lock().await;
     let (base, mock) = mock().await;

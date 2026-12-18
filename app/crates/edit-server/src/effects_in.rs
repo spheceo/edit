@@ -351,6 +351,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_graphic_prompt_preserves_proper_names_in_every_language() {
+        for code in ["es", "de"] {
+            assert!(system(code).contains(
+                "Proper names of agencies, units, departments and places stay exactly as written in the source, in every language."
+            ));
+        }
+    }
+
+    #[test]
     fn only_words_a_viewer_sees_are_replaced() {
         assert!(!only_words("'Arrested'", "'x'; hack('"));
         assert!(!only_words(">Text<", ">Text<script><"));

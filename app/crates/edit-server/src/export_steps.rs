@@ -11,7 +11,8 @@
 //! (`STILL_MS`): the bar stops where it is and its step says so. Never back within a run; an ended run's steps are kept
 //! done, with their times, for ten minutes (the dialog's Done).
 //!
-//! A pending request lists its graphics in timeline order. Frame counters give each render its own pace.
+//! A pending request says when it's making a language version and lists graphics in timeline order when it waits
+//! for their renders. Frame counters give each render its own pace.
 
 mod share;
 use std::collections::{HashMap, HashSet};
@@ -269,19 +270,31 @@ fn graphic_steps(run: &Run, now: u64, measured: Option<f64>, maps: Option<f64>) 
         .collect()
 }
 
+fn waiting_for_graphics(line: &str) -> bool {
+    line == "waiting for its graphics"
+        || line.starts_with("waiting for a graphic to render:")
+        || line.starts_with("waiting for its graphics to render:")
+}
+
 /// The steps of project `id`'s export under way here, or `None` when none is. `job`: its row in the registry.
 pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> {
     let live = app.store.get(id)?;
     // Reading effect code may touch disk. Do it on the route's blocking worker, outside the runs lock.
-    let wait = (job.state == "queued")
+    let pending = (job.state == "queued")
         .then(|| app.jobs.get(&crate::jobs::key_of("export", id, "")))
         .flatten()
         .filter(|j| j.live() && crate::exports::graphics_wait(j));
+    let wait = pending.as_ref().filter(|pending| {
+        job.waiting
+            .as_deref()
+            .or(pending.step.as_deref())
+            .is_some_and(waiting_for_graphics)
+    });
     let review = share::Review::read(app, id, now);
     let feedback = job.share == Some(true) || review.line.is_some();
     let stage = review.stage(wait.is_some());
     let needed = if stage == "graphic" {
-        let range = wait.as_ref().and_then(|j| {
+        let range = wait.and_then(|j| {
             crate::exports::options_of(j.args.get("options"))
                 .ok()
                 .and_then(|o| o.range)
@@ -322,7 +335,7 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
     let since = review
         .started
         .or(job.started_ms)
-        .or_else(|| wait.as_ref().map(|j| j.started_ms))
+        .or_else(|| pending.as_ref().map(|j| j.started_ms))
         .unwrap_or(now);
     let fresh = all
         .going
@@ -464,7 +477,11 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
     if stage == "graphic" && graphics.is_empty() {
         video.state = "current";
         video.progress = Some(0.);
-        video.note = Some("waiting for the map shots".into());
+        video.note = Some(if review.line.as_deref() == Some("waiting for map shots") {
+            "waiting for the map shots".into()
+        } else {
+            "waiting for its graphics".into()
+        });
     } else if video.state == "current" {
         match review.line.as_deref() {
             Some("waiting for slowed shots") => {
@@ -472,6 +489,9 @@ pub fn steps_of(app: &App, id: &str, job: &Activity, now: u64) -> Option<Steps> 
             }
             Some("waiting for this project's other export") => {
                 video.note = Some("waiting for its other export".into())
+            }
+            Some(line) if line.starts_with("making the ") && line.ends_with(" version") => {
+                video.note = Some(line.to_owned())
             }
             _ => {}
         }
@@ -736,11 +756,15 @@ fn table_rows(app: &App) -> HashMap<String, Activity> {
             );
         } else {
             row.state = "queued";
-            row.waiting = Some(if job.state == State::Running {
-                "waiting for its graphics".into()
-            } else {
-                waiting_line(&job)
-            });
+            row.waiting = Some(
+                if job.state == State::Running || job.state == State::Queued {
+                    job.step
+                        .clone()
+                        .unwrap_or_else(|| "preparing the export".into())
+                } else {
+                    waiting_line(&job)
+                },
+            );
         }
         rows.insert(job.project.clone(), row);
     }
@@ -835,6 +859,49 @@ pub fn export_now(app: &App, id: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparing_a_language_and_waiting_for_renders_show_different_steps() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let live = app
+            .store
+            .create_as(
+                "Film",
+                edit_core::Style::Bodycam,
+                edit_core::Settings::default(),
+                false,
+            )
+            .unwrap();
+        let id = &live.project.id;
+        let args = json!({"graphics":true,"output":"edit.mp4","options":{}});
+        let key = app.jobs.begin(
+            "export",
+            id,
+            args.as_object().unwrap().clone(),
+            "",
+            Some("making the Spanish version"),
+        );
+        let translating = export_now(&app, id).unwrap();
+        assert_eq!(translating["waiting"], "making the Spanish version");
+        assert_eq!(
+            translating["steps"]["steps"][0]["note"],
+            "making the Spanish version"
+        );
+        assert_eq!(translating["steps"]["queued"], true);
+
+        app.jobs.step(
+            &key,
+            "waiting for its graphics to render: card, map",
+            Default::default(),
+        );
+        let rendering = export_now(&app, id).unwrap();
+        assert_eq!(
+            rendering["steps"]["steps"][0]["note"],
+            "waiting for its graphics"
+        );
+        assert_eq!(rendering["steps"]["queued"], false);
+    }
 
     #[test]
     fn graphics_time_left_uses_drawn_frames_and_counts_finished_steps() {

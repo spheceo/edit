@@ -19,6 +19,7 @@
 //! Only what isn't up to date is done again (`untranslated`), so a revision costs only its own lines, and every export
 //! in a language runs this first (routes/exports.rs). The page reads which languages are being made and why one
 //! failed (`GET /api/projects/{id}/languages`, the `languages` event) and starts one (`POST`, body `{language}`).
+//! The language's cached card text is shared by the edit and its earlier videos for the duration of that export.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -70,6 +71,9 @@ pub struct Translated {
     /// What's left as the edit has it, and why.
     pub left: Vec<String>,
 }
+
+/// One export's automatic card translations, by exact source text. Each language makes its own memo.
+pub(crate) type CardTranslations = HashMap<String, String>;
 
 fn codes() -> String {
     LANGUAGE_NAMES
@@ -222,16 +226,17 @@ impl Drop for Going {
 /// Makes `code` of project `id`, or brings it up to date with the edit: one at a time per language, the page told as
 /// it goes.
 pub async fn translate(app: &Arc<App>, id: &str, code: &str) -> Result<Translated, String> {
-    translate_until(app, id, code, None).await
+    translate_until(app, id, code, None, &mut CardTranslations::new()).await
 }
 
 /// `translate`, where nothing past frame `until` of the edit is played (an earlier video another edit plays only so
 /// far): its own earlier videos are exported only that far.
-pub async fn translate_until(
+pub(crate) async fn translate_until(
     app: &Arc<App>,
     id: &str,
     code: &str,
     until: Option<i64>,
+    cards: &mut CardTranslations,
 ) -> Result<Translated, String> {
     let key = format!("{id} {code}");
     let turn = Arc::clone(TURNS.lock().entry(key.clone()).or_default());
@@ -248,7 +253,7 @@ pub async fn translate_until(
         } else {
             turn.lock().await
         };
-        translate_now(app, id, code, until).await
+        translate_now(app, id, code, until, cards).await
     };
     match &done {
         Ok(report) => {
@@ -293,6 +298,7 @@ async fn translate_now(
     id: &str,
     code: &str,
     until: Option<i64>,
+    cards: &mut CardTranslations,
 ) -> Result<Translated, String> {
     if !known(code) {
         return Err(format!(
@@ -307,12 +313,57 @@ async fn translate_now(
     let project = live.project;
     let all = narration(&project);
     let narrated: HashSet<String> = all.iter().map(|line| line.clip.id.clone()).collect();
-    let texts: Vec<Clip> = untranslated(&project, code, |clip| {
-        matches!(clip.content, ClipContent::Text { .. })
-    })
-    .into_iter()
-    .cloned()
-    .collect();
+    let kept = project.languages.get(code);
+    for clip in &project.clips {
+        let entry = kept.and_then(|language| language.clips.get(&clip.id));
+        if let (Some(source), Some(entry)) = (card_text(clip), entry) {
+            if !entry.own && up_to_date(clip, Some(entry), None) {
+                if let Some(text) = &entry.text {
+                    cards.entry(source.to_owned()).or_insert_with(|| {
+                        // A saved translation may have been wrapped to fit this part's frame.
+                        if source.contains('\n') {
+                            text.clone()
+                        } else {
+                            text.replace('\n', " ")
+                        }
+                    });
+                }
+            }
+        }
+    }
+    let texts: Vec<Clip> = project
+        .clips
+        .iter()
+        .filter(|clip| {
+            if !matches!(clip.content, ClipContent::Text { .. }) {
+                return false;
+            }
+            let entry = kept.and_then(|language| language.clips.get(&clip.id));
+            if !up_to_date(clip, entry, None) {
+                return true;
+            }
+            entry.is_some_and(|entry| {
+                !entry.own
+                    && card_text(clip)
+                        .and_then(|source| cards.get(source))
+                        .is_some_and(|text| {
+                            let kept = entry.text.as_deref();
+                            kept != Some(text.as_str())
+                                && kept
+                                    != Some(
+                                        wrapped(
+                                            clip,
+                                            text,
+                                            &width_of,
+                                            f64::from(project.settings.width),
+                                        )
+                                        .as_str(),
+                                    )
+                        })
+            })
+        })
+        .cloned()
+        .collect();
     let lines: Vec<Line> = all
         .iter()
         .filter(|line| !untranslated(&project, code, |clip| clip.id == line.clip.id).is_empty())
@@ -332,13 +383,13 @@ async fn translate_now(
             lines.len()
         ),
     );
-    let words = on_screen(app, code, &texts, &labels_in(&project, code)).await?;
+    let words = on_screen(app, code, &texts, &labels_in(&project, code), cards).await?;
     report.texts = keep(app, id, code, words)?;
     fitted(app, id, code).await?;
     placed(app, id, code)?;
     let effects = crate::effects_in::made(app, id, code, &mut report.left).await?;
     report.effects = keep(app, id, code, effects)?;
-    let earlier = crate::earlier_videos::made(app, id, code, &mut report.left, until).await?;
+    let earlier = crate::earlier_videos::made(app, id, code, cards, until).await?;
     report.earlier = keep(app, id, code, earlier)?;
     spoken(app, &project, code, &all, &lines, &mut report).await?;
     // Voice-overs that aren't the script's cut-ins stay as they are.
@@ -424,7 +475,7 @@ pub fn rules(code: &str) -> String {
             "Write it the way a native {name} narrator or subtitler would: natural, idiomatic, the same tone and register (police radio stays clipped, swearing stays swearing, a calm narrator stays calm). Use the forms viewers across the language's countries understand, never one country's slang{}.",
             neutral(code).map_or_else(String::new, |form| format!(": {form}"))
         ),
-        "Names of people, towns, streets, agencies' own names, usernames and brands stay as they are. Facts, numbers, dates and quotes keep their meaning exactly: never add, drop or soften a fact.".to_owned(),
+        "Proper names of agencies, units, departments and places stay exactly as written in the source, in every language. Names of people, usernames and brands also stay as written. Facts, numbers, dates and quotes keep their meaning exactly: never add, drop or soften a fact.".to_owned(),
         "A word censored with asterisks (f***, sh*t, r*pe, s*x) is censored the same way in the translation: the translated word's first letter, then asterisks.".to_owned(),
     ]
     .join("\n")
@@ -468,6 +519,16 @@ fn text_parts(clip: &Clip) -> Option<(&str, &TextStyle, &edit_core::Transform, &
         } => Some((text, style, transform, word_times)),
         _ => None,
     }
+}
+
+/// Standalone text without a speaker, word timing or typed-note fitting can be reused verbatim.
+fn card_text(clip: &Clip) -> Option<&str> {
+    let (text, style, _, times) = text_parts(clip)?;
+    (clip.person.is_none()
+        && style.label.is_none()
+        && times.is_empty()
+        && !text.trim_start().starts_with("- "))
+    .then_some(text)
 }
 
 /// What Claude said for one on-screen item.
@@ -516,16 +577,28 @@ async fn on_screen(
     code: &str,
     clips: &[Clip],
     labels: &HashMap<String, String>,
+    cards: &mut CardTranslations,
 ) -> Result<BTreeMap<String, InLanguage>, String> {
     let mut ordered: Vec<Clip> = clips.to_vec();
     ordered.sort_by_key(|clip| clip.start);
     // The same words once (a subtitle said twice, a label on every line), in the order they're first seen.
     let mut keys: Vec<String> = Vec::new();
     let mut unique: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut answers = HashMap::new();
     for clip in &ordered {
         let (Some((words, style, _, _)), Some(key)) = (text_parts(clip), says_now(clip)) else {
             continue;
         };
+        if let Some(text) = card_text(clip).and_then(|source| cards.get(source)) {
+            answers.insert(
+                key,
+                Said {
+                    text: text.clone(),
+                    label: None,
+                },
+            );
+            continue;
+        }
         if !unique.contains_key(&key) {
             keys.push(key.clone());
         }
@@ -553,7 +626,7 @@ async fn on_screen(
         json!({ "n": { "type": "integer" }, "text": { "type": "string" }, "label": { "type": "string" } }),
         &["n", "text"],
     );
-    let mut answers: HashMap<String, Said> = HashMap::new();
+    keys.retain(|key| !answers.contains_key(key));
     let batches: Vec<&[String]> = keys.chunks(BATCH).collect();
     for group in batches.chunks(AT_ONCE) {
         let asked = futures_util::future::join_all(group.iter().map(|batch| {
@@ -606,6 +679,11 @@ async fn on_screen(
         let Some(said) = answers.get(&from) else {
             continue;
         };
+        if let Some(source) = card_text(clip) {
+            cards
+                .entry(source.to_owned())
+                .or_insert_with(|| said.text.clone());
+        }
         let mut entry = InLanguage {
             from,
             text: Some(said.text.clone()),
@@ -797,7 +875,7 @@ async fn tighter(
         rules(code),
         String::new(),
         "Each item is a typed note in a window on screen (a line starting \"- \") or a picture's label in one (in brackets), translated too long: the window is only as wide as it is.".to_owned(),
-        "Say each again so it's no longer than `at_most_characters`, meaning exactly what it says (a legal term stays the legal term, a person's name stays whole), with its leading \"- \" or its brackets and its line breaks. Drop a filler word or take a shorter word; never abbreviate a word that isn't abbreviated in the English, and never leave a word in English.".to_owned(),
+        "Say each again so it's no longer than `at_most_characters`, meaning exactly what it says (a legal term stays the legal term, a proper name stays whole), with its leading \"- \" or its brackets and its line breaks. Drop a filler word or take a shorter word; never abbreviate a word that isn't abbreviated in the English.".to_owned(),
         "Answer every item by its `n`, with `text`.".to_owned(),
     ]
     .join("\n");

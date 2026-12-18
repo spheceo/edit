@@ -196,6 +196,7 @@ async fn metadata(app: &App, id: &str) -> Result<Remote, String> {
 struct Transfer<'a> {
     app: &'a App,
     url: String,
+    public: bool,
     path: &'a Path,
     key: &'a str,
     stop: Option<&'a AtomicBool>,
@@ -263,26 +264,32 @@ impl Transfer<'_> {
         } else {
             None
         };
-        let mut req = self
-            .app
-            .google
-            .http()
-            .get(&self.url)
-            .headers(signed(self.app).await.map_err(Refused)?)
-            .timeout(super::DOWNLOAD_MOST);
-        if parallel || from > 0 {
-            req = req.header(
-                RANGE,
-                format!(
-                    "bytes={from}-{}",
-                    last.map(|v| v.to_string()).unwrap_or_default()
-                ),
-            );
-        }
-        let mut answer = tokio::time::timeout(IDLE, req.send())
-            .await
-            .map_err(|_| Retry("Google Drive timed out".into()))?
-            .map_err(|e| Retry(crate::service::words(&e)))?;
+        let range = (parallel || from > 0).then(|| {
+            format!(
+                "bytes={from}-{}",
+                last.map(|v| v.to_string()).unwrap_or_default()
+            )
+        });
+        let mut answer = if self.public {
+            super::public_file(self.app, &self.url, range.as_deref())
+                .await
+                .map_err(Retry)?
+        } else {
+            let mut req = self
+                .app
+                .google
+                .http()
+                .get(&self.url)
+                .headers(signed(self.app).await.map_err(Refused)?)
+                .timeout(super::DOWNLOAD_MOST);
+            if let Some(range) = range {
+                req = req.header(RANGE, range);
+            }
+            tokio::time::timeout(IDLE, req.send())
+                .await
+                .map_err(|_| Retry("Google Drive timed out".into()))?
+                .map_err(|e| Retry(crate::service::words(&e)))?
+        };
         let status = answer.status().as_u16();
         if status == 206 {
             let header = answer
@@ -474,7 +481,17 @@ pub(super) async fn read(
     key: &str,
     stop: Option<&AtomicBool>,
 ) -> Result<(), String> {
-    let remote = metadata(app, id).await?;
+    let (remote, public) = match metadata(app, id).await {
+        Ok(remote) => (remote, false),
+        Err(_) => (
+            Remote {
+                size: None,
+                md5: None,
+                version: String::new(),
+            },
+            true,
+        ),
+    };
     let url = through(
         app,
         &format!(
@@ -482,7 +499,9 @@ pub(super) async fn read(
             crate::library::encode(id)
         ),
     );
+    let url = if public { super::public_url(id) } else { url };
     let transfer = Transfer {
+        public,
         app,
         path,
         url,
@@ -620,6 +639,7 @@ mod tests {
         .await
         .unwrap();
         let run = Transfer {
+            public: false,
             app: &app,
             path: &path,
             url,

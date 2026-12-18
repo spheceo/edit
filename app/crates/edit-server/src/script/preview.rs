@@ -410,7 +410,7 @@ impl Para {
 }
 
 /// An attribute's raw value in a tag (` name="…"`).
-fn attribute(tag: &str, name: &str) -> Option<String> {
+pub(crate) fn attribute(tag: &str, name: &str) -> Option<String> {
     let needle = format!(" {name}=\"");
     let rest = tag.get(tag.find(&needle)? + needle.len()..)?;
     rest.get(..rest.find('"')?).map(str::to_owned)

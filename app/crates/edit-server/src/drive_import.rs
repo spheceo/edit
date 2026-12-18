@@ -9,8 +9,7 @@
 //! Each file's media keeps where it came from (`origin`: `drive:<file id>`), so footage the cloud has cleared can be
 //! fetched again.
 //!
-//! By default requests go through the relay's Google gateway with the person's Edit sign-in. A public link's
-//! virus-scan page (a file too big for Drive to scan, reached without a sign-in) is S7's (script.ts `download`).
+//! Dec 18. The port lost public Drive downloads when the signed-in API could not see a shared file.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -319,6 +318,167 @@ async fn case_folders_follow_shortcuts_without_listing_copies_or_cycles() {
 
 /// A file's name, as Drive has it (a file link names only its id).
 pub(crate) async fn name_of(app: &App, id: &str) -> Result<String, String> {
+    match signed_name(app, id).await {
+        Ok(name) => Ok(name),
+        Err(signed_error) => {
+            let response = public_file(app, &public_url(id), Some("bytes=0-0"))
+                .await
+                .map_err(|_| signed_error)?;
+            Ok(response
+                .headers()
+                .get(reqwest::header::CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(crate::script::preview::disposition_name)
+                .unwrap_or_else(|| id.to_owned()))
+        }
+    }
+}
+
+fn public_url(id: &str) -> String {
+    format!(
+        "{PUBLIC_DOWNLOAD}?id={}&export=download&confirm=t",
+        crate::library::encode(id)
+    )
+}
+
+const PUBLIC_DOWNLOAD: &str = "https://drive.usercontent.google.com/download";
+
+fn confirm_link(page: &str) -> Option<String> {
+    use crate::{research_web::decode, script::preview::attribute};
+    let form = page.split("<form").skip(1).find(|part| {
+        part.split_once('>')
+            .is_some_and(|(tag, _)| attribute(tag, "id").as_deref() == Some("download-form"))
+    })?;
+    let (tag, body) = form.split_once('>')?;
+    if decode(&attribute(tag, "action")?) != PUBLIC_DOWNLOAD {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(PUBLIC_DOWNLOAD).ok()?;
+    for input in body.split("</form>").next()?.split("<input").skip(1) {
+        let Some((tag, _)) = input.split_once('>') else {
+            continue;
+        };
+        if attribute(tag, "type").as_deref() == Some("hidden") {
+            if let Some(name) = attribute(tag, "name") {
+                url.query_pairs_mut()
+                    .append_pair(&name, &decode(&attribute(tag, "value").unwrap_or_default()));
+            }
+        }
+    }
+    Some(url.into())
+}
+
+async fn public_file(
+    app: &App,
+    url: &str,
+    range: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RANGE};
+    let mut url = url.to_owned();
+    for attempt in 0..2 {
+        let mut request = match app.google.public_mock(&url)? {
+            Some(mock) => app.google.http().get(mock),
+            None => app.relay.http().get(&url),
+        }
+        .timeout(DOWNLOAD_MOST);
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+        let mut response = tokio::time::timeout(Duration::from_secs(60), request.send())
+            .await
+            .map_err(|_| "Google Drive timed out".to_owned())?
+            .map_err(|error| crate::service::words(&error))?;
+        let status = response.status().as_u16();
+        if !matches!(status, 200 | 206 | 416) {
+            return Err(drive_error(status, ""));
+        }
+        let html = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|kind| kind.starts_with("text/html"));
+        if status == 416 || !html || response.headers().contains_key(CONTENT_DISPOSITION) {
+            return Ok(response);
+        }
+        if attempt == 1 {
+            break;
+        }
+        let page = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut page = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+                if page.len() + chunk.len() > 5_000_000 {
+                    return Err("Google Drive sent a page instead of the file.".to_owned());
+                }
+                page.extend_from_slice(&chunk);
+            }
+            Ok(page)
+        })
+        .await
+        .map_err(|_| "Google Drive timed out".to_owned())??;
+        let page = String::from_utf8_lossy(&page);
+        if page.contains("Too many users") || page.contains("quota") {
+            return Err("Google Drive's download limit is used up for this file (403)".into());
+        }
+        url = confirm_link(&page).ok_or("Google Drive sent a page instead of the file.")?;
+    }
+    Err("Google Drive sent a page instead of the file.".into())
+}
+
+#[test]
+fn drive_confirmation_uses_only_googles_download_endpoint() {
+    let page = r#"<form action="https://drive.usercontent.google.com/download" id="download-form"><input type="hidden" name="uuid" value="a&amp;b"></form>"#;
+    assert_eq!(
+        confirm_link(page).as_deref(),
+        Some("https://drive.usercontent.google.com/download?uuid=a%26b")
+    );
+    assert!(confirm_link(&page.replace("drive.usercontent.google.com", "example.com")).is_none());
+}
+
+#[tokio::test]
+async fn public_drive_uses_confirmation_for_name_and_download() {
+    use axum::{
+        extract::Query,
+        http::{header, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::get,
+        Router,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let app = App::open(&crate::Config::new(home.path())).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    app.google.mock_public_at(&base);
+    app.relay.set_url(&base);
+    app.accounts.hold_token_for_tests("test-access");
+    let route = Router::new()
+        .route("/v1/google/www.googleapis.com/drive/v3/files/shared", get(|| async { StatusCode::NOT_FOUND }))
+        .route("/drive.usercontent.google.com/download", get(
+            |Query(query): Query<HashMap<String, String>>, headers: HeaderMap| async move {
+                assert!(!headers.contains_key(header::AUTHORIZATION));
+                if !query.contains_key("uuid") {
+                    return ([(header::CONTENT_TYPE, "text/html")], r#"<form id="download-form" action="https://drive.usercontent.google.com/download"><input type="hidden" name="uuid" value="a&amp;b"></form>"#).into_response();
+                }
+                assert_eq!(query["uuid"], "a&b");
+                let disposition = [(header::CONTENT_DISPOSITION, r#"attachment; filename="911.wav""#)];
+                if headers.get(header::RANGE).is_some_and(|value| value == "bytes=0-0") {
+                    (StatusCode::PARTIAL_CONTENT, disposition, "a").into_response()
+                } else {
+                    (StatusCode::OK, disposition, "audio").into_response()
+                }
+            },
+        ));
+    let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let name = name_of(&app, "shared").await.unwrap();
+    assert_eq!(name, "911.wav");
+    let path = download(&app, home.path(), "shared", &name, "", None)
+        .await
+        .unwrap();
+    assert_eq!(tokio::fs::read(path).await.unwrap(), b"audio");
+    server.abort();
+}
+
+async fn signed_name(app: &App, id: &str) -> Result<String, String> {
     let url = format!(
         "{API}/files/{}?fields=name&supportsAllDrives=true",
         crate::library::encode(id)

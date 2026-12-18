@@ -93,6 +93,8 @@ impl Route {
 
 pub(crate) struct Google {
     route: Route,
+    #[cfg(test)]
+    public_test_route: std::sync::OnceLock<Route>,
     http: reqwest::Client,
     token: tokio::sync::Mutex<Option<(Instant, HeaderValue)>>,
 }
@@ -128,6 +130,8 @@ impl Google {
         }
         Ok(Self {
             route,
+            #[cfg(test)]
+            public_test_route: Default::default(),
             http: http.build().map_err(std::io::Error::other)?,
             token: Default::default(),
         })
@@ -136,8 +140,16 @@ impl Google {
         &self.http
     }
 
+    #[cfg(test)]
+    pub(crate) fn mock_public_at(&self, base: &str) {
+        assert!(self.public_test_route.set(Route::Mock(mock_base(base).expect("loopback Google mock"))).is_ok());
+    }
+
     pub(crate) fn public_mock(&self, url: &str) -> Result<Option<String>, String> {
-        match &self.route {
+        let route = &self.route;
+        #[cfg(test)]
+        let route = self.public_test_route.get().unwrap_or(route);
+        match route {
             Route::Invalid => Err(
                 "The Google test server requires a loopback URL and isolated debug home.".into(),
             ),

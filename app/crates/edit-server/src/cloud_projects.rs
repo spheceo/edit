@@ -3071,6 +3071,38 @@ pub async fn release_all(app: &Arc<App>) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn quit_starts_cloud_shutdown_while_a_connection_is_still_draining() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = crate::Config::new(home.path());
+        config.token = false;
+        let app = App::open(&config).unwrap();
+        let (release, drain) = tokio::sync::oneshot::channel();
+        // Stand in for the listener task without binding a socket or starting cloud sync.
+        let server = crate::Server {
+            app: Arc::clone(&app),
+            addr: ([127, 0, 0, 1], 0).into(),
+            stop: None,
+            task: tokio::spawn(async move {
+                let _ = drain.await;
+                Ok(())
+            }),
+        };
+        let quit = tokio::spawn(server.stop());
+        let began = tokio::time::timeout(Duration::from_secs(1), async {
+            while !app.cloud_projects.stopped.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let _ = release.send(());
+        quit.await.unwrap();
+        assert!(
+            began.is_ok(),
+            "cloud shutdown waited for the listener to drain"
+        );
+    }
+
     #[test]
     fn parallel_cloud_saves_reopen_with_every_project_and_private_permissions() {
         let dir = tempfile::tempdir().unwrap();

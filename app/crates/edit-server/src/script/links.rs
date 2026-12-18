@@ -619,6 +619,8 @@ async fn prepare(
     job.check()?;
     job.stage(&format!("Downloading “{}”", piece.named()));
     let got = scripting::or_stopped(job, fetch(app, dir, piece)).await??;
+    // Dec 18: a room check can now evict a confirmed recording. Hold it while preparing the piece.
+    let _recording = crate::file_pins::pin([&got.read]);
     let title = piece.title.clone().unwrap_or_else(|| title_of(&got.name));
     let found = media::streams(&got.read)
         .await

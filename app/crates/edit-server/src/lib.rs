@@ -294,7 +294,7 @@ impl App {
         let allowed = config::allowed_hosts(config.host.as_deref(), Some(&machine));
         let (accounts, relay, cloud) = accounts::open(&home, &store);
         let cloud_projects = Arc::new(cloud_projects::CloudProjects::open(&home, &machine));
-        Ok(Arc::new_cyclic(|weak| Self {
+        let app = Arc::new_cyclic(|weak| Self {
             accounts,
             relay,
             cloud,
@@ -353,7 +353,9 @@ impl App {
             allowed_hosts: RwLock::new(allowed),
             machine,
             store,
-        }))
+        });
+        let _ = app.platform.cleaner.owner.set(Arc::downgrade(&app));
+        Ok(app)
     }
 
     /// The port it answers on.

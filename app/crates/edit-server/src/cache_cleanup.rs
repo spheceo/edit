@@ -22,11 +22,11 @@
 //! make (transcripts, analysis) stays. Nothing written in the last hours
 //! goes, nor anything an upload hasn't landed, nor a file of the person's.
 //!
-//! What this server doesn't do yet, as it can't reach R2 (S4/S5): an original
-//! (tier 2) never goes, nor a whole unused media folder (both need R2's word
-//! that it holds them), nor Script mode's recordings; Drive downloads,
-//! and the farm's chunk cache are outside this pass. Platform runs local
-//! export retention separately after a successful scheduled clean.
+//! Dec 18: the Rust port stopped asking R2 about originals. Done projects
+//! give up confirmed originals at each pass. Under disk pressure, unused
+//! originals, completed Script recordings and resting projects' originals can
+//! go too. Recently opened projects must still have a whole local proxy.
+//! Unused media folders go after 30 days once their paid analysis is backed up.
 //!
 //! Counted 30 s after the start, cleaned 10 minutes after, then hourly; one
 //! pass at a time, on the blocking pool.
@@ -46,6 +46,8 @@ pub(crate) use storage::{admit, ask_for_room, cache_floor, room_to_go_on, work_f
 
 /// What Edit keeps free on the cache's disk.
 pub const KEEP_FREE_BYTES: u64 = 15_000_000_000;
+const CONFIRM_MOST: usize = 200;
+const CONFIRM_WAIT: Duration = Duration::from_secs(30);
 const DAY: u64 = 24 * 3600 * 1000;
 /// Recently touched: maybe in use right now.
 const RECENT: u64 = 2 * DAY;
@@ -387,6 +389,7 @@ struct UsedProject {
     tokens: HashSet<String>,
     /// Something of it isn't in R2 yet: in work.
     unconfirmed: bool,
+    local_first: HashSet<String>,
 }
 
 /// Every saved project's media and their media keys, read from the project files.
@@ -402,6 +405,8 @@ struct Used {
     chunk_projects: HashMap<String, HashSet<String>>,
     named_originals: HashSet<String>,
     working_in_use: HashSet<String>,
+    originals: HashMap<String, HashSet<String>>,
+    proxies: HashMap<String, HashSet<String>>,
 }
 
 fn put(map: &mut HashMap<String, HashSet<String>>, key: &str, id: &str) {
@@ -409,21 +414,27 @@ fn put(map: &mut HashMap<String, HashSet<String>>, key: &str, id: &str) {
 }
 
 /// What every project here uses; `None` when a project file won't read (then everything counts as used).
-fn used(home: &Path, pending: Option<&HashSet<String>>) -> Option<Used> {
+fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<Used> {
     let mut out = Used::default();
     let dir = home.join("projects");
+    let names = match std::fs::read_dir(&dir) {
+        Ok(read) => read.collect::<Result<Vec<_>, _>>().ok()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return None,
+    };
     let home_text = format!("{}/", text(home));
     let not_up = |one: Option<&str>| {
         one.is_some_and(|one| pending.is_none_or(|pending| pending.contains(one)))
     };
-    for name in names_in(&dir)
-        .into_iter()
-        .filter(|name| name.ends_with(".json"))
-    {
-        let path = dir.join(&name);
-        let Ok(meta) = std::fs::metadata(&path) else {
+    for file in names {
+        let Ok(name) = file.file_name().into_string() else {
             continue;
         };
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let path = file.path();
+        let meta = std::fs::metadata(&path).ok()?;
         if !meta.is_file() {
             continue;
         }
@@ -448,6 +459,13 @@ fn used(home: &Path, pending: Option<&HashSet<String>>) -> Option<Used> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let local = value.get("local_media").and_then(Value::as_bool) == Some(true)
+            || media.iter().any(|item| {
+                item.get("cloud")
+                    .and_then(|cloud| cloud.get("proxy"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| key.starts_with("edit/proxies/v720/"))
+            });
         let playing: HashSet<_> = value
             .get("clips")
             .and_then(Value::as_array)
@@ -466,6 +484,15 @@ fn used(home: &Path, pending: Option<&HashSet<String>>) -> Option<Used> {
                 Some(cloud) => {
                     let original = cloud.get("original").and_then(Value::as_str);
                     let proxy = cloud.get("proxy").and_then(Value::as_str);
+                    if let Some(proxy) = proxy.filter(|key| crate::cloud::valid_key(key)) {
+                        let local = crate::cloud_media::local_path(cache, proxy);
+                        let playback = crate::cloud_media::playback_path(proxy, 0);
+                        for path in [local.as_path(), Path::new(&playback)] {
+                            let key = edit_engine::media::media_key(path);
+                            out.keys.insert(key.clone());
+                            put(&mut out.key_projects, &key, &id);
+                        }
+                    }
                     if item
                         .get("id")
                         .and_then(Value::as_str)
@@ -485,6 +512,19 @@ fn used(home: &Path, pending: Option<&HashSet<String>>) -> Option<Used> {
                             project.tokens.insert(token);
                         }
                     }
+                    if let Some(original) = original {
+                        if local
+                            && item.get("kind").and_then(Value::as_str) == Some("video")
+                            && proxy.is_some_and(|key| {
+                                key == original || key.starts_with("edit/proxies/v720/")
+                            })
+                        {
+                            project.local_first.insert(original.to_owned());
+                        }
+                        if let Some(proxy) = proxy.filter(|proxy| *proxy != original) {
+                            put(&mut out.proxies, original, proxy);
+                        }
+                    }
                     if let Some(source) = cloud.get("source").and_then(Value::as_str) {
                         put(
                             &mut out.chunk_projects,
@@ -492,6 +532,9 @@ fn used(home: &Path, pending: Option<&HashSet<String>>) -> Option<Used> {
                             &id,
                         );
                         if let Some(token) = source_token(source) {
+                            if let Some(original) = original {
+                                put(&mut out.originals, &token, original);
+                            }
                             project.tokens.insert(token);
                         }
                     }
@@ -529,6 +572,14 @@ fn used(home: &Path, pending: Option<&HashSet<String>>) -> Option<Used> {
             }
         }
         out.projects.insert(id, project);
+    }
+    let mut keys: Vec<_> = out.keys.iter().cloned().collect();
+    while let Some(key) = keys.pop() {
+        for alias in crate::cloud_media::watch_keys(&cache.join(key)) {
+            if ledger::is_key_folder(&alias) && out.keys.insert(alias.clone()) {
+                keys.push(alias);
+            }
+        }
     }
     Some(out)
 }
@@ -613,7 +664,12 @@ fn standings(
 }
 
 /// Whose each file is, from the projects' media.
-fn attribute(entries: &mut [Entry], ctx: &Context, used: &Used) {
+fn attribute(
+    entries: &mut [Entry],
+    ctx: &Context,
+    used: &Used,
+    downloads: &HashMap<String, String>,
+) {
     let cloud_dir = format!("{}/", text(&ctx.cache.join("cloud")));
     let chunks_dir = format!("{}/", text(&ctx.cache.join("clean-chunks")));
     let media_dir = format!("{}/", text(&ctx.home.join("media")));
@@ -625,17 +681,6 @@ fn attribute(entries: &mut [Entry], ctx: &Context, used: &Used) {
         }
         put(&mut by_token, &format!("playback:{id}"), id);
     }
-    // Drive downloads by their path: what original each is.
-    let downloads: HashMap<String, String> =
-        std::fs::read_to_string(ctx.cache.join("cloud").join("local-originals.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Map<String, Value>>(&text).ok())
-            .map(|map| {
-                map.into_iter()
-                    .filter_map(|(key, entry)| Some((entry.get("path")?.as_str()?.to_owned(), key)))
-                    .collect()
-            })
-            .unwrap_or_default();
     let mut block_tokens: HashMap<String, Option<String>> = HashMap::new();
     for entry in entries.iter_mut() {
         let mut owners: Vec<String> = entry.project.iter().cloned().collect();
@@ -745,8 +790,7 @@ pub struct HeldFiles {
 }
 
 const NOT_SAID: &str = "kept by the pass for a reason it didn't say (see edit log grep=cache)";
-const ORIGINALS_KEPT: &str =
-    "an original: it goes only once R2 says it holds it, which this server doesn't ask yet";
+const ORIGINALS_KEPT: &str = "an original: R2 has not confirmed a whole copy";
 
 fn is_copy(entry: &Entry) -> bool {
     entry.evictable && ledger::tier_of(entry.kind).is_some()
@@ -767,9 +811,136 @@ fn size_of(path: &Path, seen: &mut HashSet<(u64, u64)>) -> u64 {
         .sum()
 }
 
+fn old_folder(path: &Path, cutoff: u64) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if mtime(&meta) >= cutoff || meta.is_symlink() {
+        return false;
+    }
+    !meta.is_dir()
+        || std::fs::read_dir(path).is_ok_and(|mut children| {
+            children.all(|child| child.is_ok_and(|child| old_folder(&child.path(), cutoff)))
+        })
+}
+
+fn downloads(cache: &Path) -> HashMap<String, String> {
+    crate::cloud_media::read_local_originals(cache)
+        .into_iter()
+        .map(|(key, entry)| (entry.path, key))
+        .collect()
+}
+
+struct OriginalCandidates<'a> {
+    groups: &'a [Group],
+    standing: &'a HashMap<String, Standing>,
+    used: &'a Used,
+    downloads: &'a HashMap<String, String>,
+    now: u64,
+}
+
+fn whole_copy(expected: u64, remote: Option<u64>) -> bool {
+    expected > 0 && remote == Some(expected)
+}
+
+fn original_key(ctx: &Context, candidates: &OriginalCandidates<'_>, path: &str) -> Option<String> {
+    let relative = Path::new(path).strip_prefix(ctx.cache.join("cloud")).ok();
+    if let Some(relative) = relative.and_then(Path::to_str) {
+        return relative
+            .starts_with("originals/")
+            .then(|| format!("edit/{relative}"));
+    }
+    if let Some(key) = candidates.downloads.get(path) {
+        return Some(key.clone());
+    }
+    let token = download_token(&ctx.home, path)?;
+    let keys = candidates.used.originals.get(&token)?;
+    if keys.len() != 1 {
+        return None;
+    }
+    keys.iter().next().cloned()
+}
+
+fn projects_current(home: &Path, used: &Used) -> bool {
+    let projects = home.join("projects");
+    let mut count = 0;
+    let Ok(files) = std::fs::read_dir(&projects) else {
+        return used.projects.is_empty() && !projects.exists();
+    };
+    for file in files {
+        let Ok(file) = file else { return false };
+        let name = file.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(file.path()) else {
+            return false;
+        };
+        if meta.is_file() {
+            count += 1;
+            if used
+                .projects
+                .get(id)
+                .is_none_or(|project| project.saved != mtime(&meta))
+            {
+                return false;
+            }
+        }
+    }
+    count == used.projects.len()
+}
+
+fn proxy_here(cache: &Path, used: &Used, key: &str) -> bool {
+    used.proxies.get(key).into_iter().flatten().any(|proxy| {
+        crate::cloud::valid_key(proxy)
+            && std::fs::symlink_metadata(crate::cloud_media::local_path(cache, proxy))
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
+}
+
+fn read_rows(path: &Path) -> Vec<Value> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn script_candidate(dir: &Path, relative: &str, now: u64) -> Option<(String, Option<u64>)> {
+    let shared = read_rows(&dir.join("edit-shared.json"));
+    if let Some(row) = shared
+        .iter()
+        .find(|row| row.get("file").and_then(Value::as_str) == Some(relative))
+    {
+        if row.get("pending").is_some_and(|pending| pending != false) {
+            return None;
+        }
+        return Some((row.get("key")?.as_str()?.to_owned(), None));
+    }
+    read_rows(&dir.join(".originals/held.json"))
+        .into_iter()
+        .find_map(|row| {
+            let used = row.get("usedAt").and_then(Value::as_u64);
+            if row.get("path").and_then(Value::as_str) == Some(relative)
+                && row.get("landed").and_then(Value::as_bool) == Some(true)
+                && row.get("up").and_then(Value::as_bool) == Some(true)
+                && row.get("piece").and_then(Value::as_bool) == Some(true)
+                && used.is_none_or(|at| now.saturating_sub(at) > 3_600_000)
+            {
+                Some((row.get("key")?.as_str()?.to_owned(), used))
+            } else {
+                None
+            }
+        })
+}
+
 /// One pass at a time, with what it read.
 struct Pass<'a> {
     ctx: &'a Context,
+    app: Option<&'a crate::App>,
+    asked: &'a parking_lot::Mutex<HashMap<String, u64>>,
+    checks_left: usize,
+    confirm_by: Option<tokio::time::Instant>,
+    scripts_using: std::cell::OnceCell<HashSet<String>>,
     ledger: &'a Ledger,
     limits: &'a Limits,
     report: Report,
@@ -779,6 +950,297 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
+    fn confirm(&mut self, asks: &[(&Entry, String)]) -> HashSet<String> {
+        use futures_util::{stream, StreamExt};
+        let (Some(app), Ok(runtime)) = (self.app, tokio::runtime::Handle::try_current()) else {
+            return HashSet::new();
+        };
+        if !app.cloud.enabled() || asks.is_empty() {
+            return HashSet::new();
+        }
+        self.checks_left -= asks.len();
+        let cloud = &app.cloud;
+        let deadline = *self
+            .confirm_by
+            .get_or_insert_with(|| tokio::time::Instant::now() + CONFIRM_WAIT);
+        runtime.block_on(async {
+            let mut answers = stream::iter(asks.iter().map(|(entry, key)| async move {
+                let size = cloud.head(key).await.ok().flatten().map(|head| head.size);
+                whole_copy(entry.bytes, size).then(|| entry.path.clone())
+            }))
+            .buffer_unordered(3)
+            .filter_map(std::future::ready);
+            let mut confirmed = HashSet::new();
+            // Stop when the relay answers or the pass has spent its time on HEADs.
+            let _ = tokio::time::timeout_at(deadline, async {
+                while let Some(path) = answers.next().await {
+                    confirmed.insert(path);
+                }
+            })
+            .await;
+            confirmed
+        })
+    }
+
+    fn remove_original(&mut self, entry: &Entry, key: &str) {
+        let Some(app) = self.app else { return };
+        let in_use = self
+            .scripts_using
+            .get_or_init(|| crate::script::store::originals(&crate::script::data_of(app)));
+        if in_use.contains(&entry.path) {
+            return;
+        }
+        let path = Path::new(&entry.path);
+        let unchanged = std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_file()
+                && meta.len() == entry.bytes
+                && mtime(&meta) == entry.at
+                && ledger::file_id(&meta).0 == entry.file
+        });
+        if unchanged
+            && pending_uploads(&self.ctx.home)
+                .is_some_and(|pending| !pending.contains(&entry.path) && !pending.contains(key))
+            && !app
+                .cloud_media
+                .uploads_now()
+                .iter()
+                .any(|(file, original, _, _)| file == &entry.path || original == key)
+        {
+            self.remove(path);
+        }
+    }
+
+    fn originals(
+        &mut self,
+        candidates: &OriginalCandidates<'_>,
+        pressure: bool,
+        state: Option<State>,
+    ) {
+        let OriginalCandidates {
+            groups,
+            standing,
+            used,
+            now,
+            ..
+        } = candidates;
+        if self.checks_left == 0
+            || self
+                .confirm_by
+                .is_some_and(|by| by <= tokio::time::Instant::now())
+            || (pressure && !self.short())
+        {
+            return;
+        }
+        if self.app.is_none_or(|app| !app.cloud.enabled()) {
+            return;
+        }
+        let pending = pending_uploads(&self.ctx.home);
+        let mut asks = Vec::new();
+        for group in groups
+            .iter()
+            .filter(|group| group.state == state || (!pressure && group.state.is_none()))
+        {
+            for entry in group
+                .files
+                .iter()
+                .filter(|entry| entry.kind == ledger::Kind::Original)
+            {
+                if self.gone.contains(&entry.path) {
+                    continue;
+                }
+                let Some(key) = original_key(self.ctx, candidates, &entry.path).filter(|key| {
+                    key.starts_with("edit/originals/") && crate::cloud::valid_key(key)
+                }) else {
+                    self.why
+                        .insert(entry.path.clone(), ORIGINALS_KEPT.to_owned());
+                    continue;
+                };
+                let eligible = match group.state {
+                    Some(State::Done) => !pressure,
+                    None => {
+                        pressure
+                            || self.limits.unused
+                            || (Path::new(&entry.path).starts_with(self.ctx.cache.join("cloud"))
+                                && now.saturating_sub(entry.at) >= LET_GO_MS)
+                            || download_token(&self.ctx.home, &entry.path).is_some()
+                    }
+                    Some(State::Work) => {
+                        pressure
+                            && entry.owners.iter().all(|id| {
+                                standing.get(id).is_some_and(|state| {
+                                    !state.active
+                                        && used.projects.get(id).is_some_and(|project| {
+                                            // Local-first playback also needs its used stretches available.
+                                            !project.unconfirmed
+                                                && !project.local_first.contains(&key)
+                                        })
+                                        && (now.saturating_sub(state.opened) >= IN_WORK_MS
+                                            || proxy_here(&self.ctx.cache, used, &key))
+                                })
+                            })
+                    }
+                    Some(State::Idle) => false,
+                };
+                if eligible
+                    && pending
+                        .as_ref()
+                        .is_some_and(|pending| !pending.contains(&key))
+                    && !crate::file_pins::pinned(&entry.path)
+                {
+                    asks.push((entry, key));
+                }
+            }
+        }
+        {
+            let mut asked = self.asked.lock();
+            asked.retain(|_, at| now.saturating_sub(*at) <= LET_GO_MS);
+            if !self.limits.unused && self.limits.evict.is_empty() {
+                asks.retain(|(entry, _)| {
+                    asked
+                        .get(&entry.path)
+                        .is_none_or(|at| now.saturating_sub(*at) >= DAY)
+                });
+            }
+            asks.sort_by_key(|(entry, _)| {
+                let manual = entry
+                    .owners
+                    .iter()
+                    .any(|owner| self.limits.evict.contains(owner));
+                (
+                    !manual,
+                    asked.get(&entry.path).copied().unwrap_or(0),
+                    entry.at,
+                )
+            });
+            asks.truncate(self.checks_left);
+            for (entry, _) in &asks {
+                asked.insert(entry.path.clone(), *now);
+            }
+        }
+        let confirmed = self.confirm(&asks);
+        if confirmed.is_empty() {
+            for (entry, _) in asks {
+                self.why
+                    .insert(entry.path.clone(), ORIGINALS_KEPT.to_owned());
+            }
+            return;
+        }
+        if !projects_current(&self.ctx.home, used) {
+            return;
+        }
+        let opened = opened_times(&self.ctx.home);
+        let busy = self.app.map(|app| crate::platform::cache_context(app).busy);
+        for (entry, key) in asks {
+            if pressure && !self.short() {
+                break;
+            }
+            if confirmed.contains(&entry.path) {
+                if state == Some(State::Work)
+                    && entry.owners.iter().any(|id| {
+                        standing
+                            .get(id)
+                            .is_some_and(|state| now.saturating_sub(state.opened) < IN_WORK_MS)
+                    })
+                    && !proxy_here(&self.ctx.cache, used, &key)
+                {
+                    continue;
+                }
+                if entry.owners.iter().any(|id| {
+                    busy.as_ref().is_some_and(|busy| busy.contains(id))
+                        || opened
+                            .get(id)
+                            .is_some_and(|at| now_ms().saturating_sub(*at) < OPEN_NOW)
+                }) {
+                    continue;
+                }
+                self.remove_original(entry, &key);
+            } else {
+                self.why
+                    .insert(entry.path.clone(), ORIGINALS_KEPT.to_owned());
+            }
+        }
+    }
+
+    fn script_copies(&mut self, entries: &[Entry], used: Option<&Used>, now: u64) {
+        if self.checks_left == 0
+            || self
+                .confirm_by
+                .is_some_and(|by| by <= tokio::time::Instant::now())
+        {
+            return;
+        }
+        let Some(app) = self.app.filter(|app| app.cloud.enabled() && self.short()) else {
+            return;
+        };
+        let root = ledger::scripts_of(&self.ctx.home);
+        let mut candidates = Vec::new();
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.evictable && entry.kind == ledger::Kind::Original)
+        {
+            let Ok(relative) = Path::new(&entry.path).strip_prefix(&root) else {
+                continue;
+            };
+            let Some((id, relative)) = relative.to_str().and_then(|path| path.split_once('/'))
+            else {
+                continue;
+            };
+            let busy = app.script.imports.importing(id) || app.script.jobs.running(id);
+            let named = used.is_none_or(|used| used.paths.contains(&entry.path));
+            if busy
+                || named
+                || now.saturating_sub(entry.at) <= 3_600_000
+                || crate::file_pins::pinned(&entry.path)
+            {
+                continue;
+            }
+            if let Some((key, used_at)) = script_candidate(&root.join(id), relative, now) {
+                if key.starts_with("edit/originals/") && crate::cloud::valid_key(&key) {
+                    candidates.push((entry, key, used_at.unwrap_or(entry.at), id, relative));
+                }
+            }
+        }
+        {
+            let asked = self.asked.lock();
+            candidates.retain(|candidate| {
+                asked
+                    .get(&candidate.0.path)
+                    .is_none_or(|at| now.saturating_sub(*at) >= DAY)
+            });
+        }
+        candidates.sort_by_key(|candidate| candidate.2);
+        let asks: Vec<_> = candidates
+            .iter()
+            .take(self.checks_left)
+            .map(|(entry, key, ..)| (*entry, key.clone()))
+            .collect();
+        {
+            let mut asked = self.asked.lock();
+            for (entry, _) in &asks {
+                asked.insert(entry.path.clone(), now);
+            }
+        }
+        let confirmed = self.confirm(&asks);
+        if used.is_none_or(|used| !projects_current(&self.ctx.home, used)) {
+            return;
+        }
+        let before = self.free();
+        let counted = self.report.bytes;
+        for (entry, key, _, id, relative) in candidates {
+            if self.free().max(before + self.report.bytes - counted) >= self.limits.free_bytes {
+                break;
+            }
+            if confirmed.contains(&entry.path)
+                && !app.script.imports.importing(id)
+                && !app.script.jobs.running(id)
+                && script_candidate(&root.join(id), relative, now)
+                    .is_some_and(|(current, _)| current == key)
+            {
+                self.remove_original(entry, &key);
+            }
+        }
+    }
+
     fn remove(&mut self, path: &Path) {
         let shown = text(path);
         if crate::file_pins::pinned(path) {
@@ -829,7 +1291,11 @@ impl Pass<'_> {
     }
 
     fn short(&self) -> bool {
-        self.free() < self.limits.free_bytes
+        self.ctx
+            .free
+            .map(|free| free + self.report.bytes)
+            .or_else(|| measured_free(&self.ctx.cache))
+            .is_some_and(|free| free < self.limits.free_bytes)
     }
 
     /// Half-written and abandoned files, old chunks and review copies, wherever they are.
@@ -940,9 +1406,26 @@ impl Pass<'_> {
             }
         }
         // Media folders: half-written files, and what's made again cheaply of media no project uses.
+        let pending = pending_uploads(&self.ctx.home);
         for name in names.iter().filter(|name| ledger::is_key_folder(name)) {
             let dir = cache.join(name);
             let unused = used.is_some_and(|used| used.missing == 0 && !used.keys.contains(name));
+            if let Some(used) = used.filter(|used| !used.keys.contains(name)) {
+                if pending.as_ref().is_some_and(|pending| {
+                    !pending.iter().any(|path| Path::new(path).starts_with(&dir))
+                }) && dir.is_dir()
+                    && (!cleaning || !dir.join("clean-chunks").exists())
+                    && old_folder(&dir, now.saturating_sub(30 * DAY))
+                {
+                    let (files, held) = crate::cloud_media::analysis_held(&dir);
+                    if held && (used.missing == 0 || files > 0) {
+                        let before = self.report.files;
+                        self.remove(&dir);
+                        self.report.folders += u64::from(before != self.report.files);
+                        continue;
+                    }
+                }
+            }
             let mut touched = false;
             for entry in names_in(&dir) {
                 let path = dir.join(&entry);
@@ -982,7 +1465,8 @@ impl Pass<'_> {
     /// By project state: done projects' copies at each pass, then for room nobody's and idle projects' copies.
     fn by_state(&mut self, entries: &mut [Entry], used: &Used, now: u64) {
         let done: HashSet<String> = self.limits.evict.clone();
-        attribute(entries, self.ctx, used);
+        let downloads = downloads(&self.ctx.cache);
+        attribute(entries, self.ctx, used, &downloads);
         let owners: Vec<(String, Vec<String>)> = entries
             .iter()
             .map(|entry| (entry.path.clone(), entry.owners.clone()))
@@ -1013,10 +1497,6 @@ impl Pass<'_> {
                     &mut self.why,
                     "Script mode's copy of a recording: goes for room once R2 holds it",
                 );
-                continue;
-            }
-            if entry.kind == ledger::Kind::Original {
-                stays(&mut self.why, ORIGINALS_KEPT);
                 continue;
             }
             let name = entry.path.rsplit('/').next().unwrap_or("");
@@ -1055,6 +1535,9 @@ impl Pass<'_> {
                 );
                 continue;
             }
+            if entry.kind == ledger::Kind::Original {
+                stays(&mut self.why, ORIGINALS_KEPT);
+            }
             let (id, state, last) = if entry.owners.is_empty() {
                 (String::new(), None, 0)
             } else {
@@ -1068,14 +1551,6 @@ impl Pass<'_> {
                             opened: 0,
                             active: false,
                         });
-                        let standing = if self.limits.evict.contains(id) && !standing.active {
-                            Standing {
-                                state: State::Done,
-                                ..standing
-                            }
-                        } else {
-                            standing
-                        };
                         (id.clone(), standing)
                     })
                     .collect();
@@ -1130,12 +1605,21 @@ impl Pass<'_> {
                 }
             }
         }
+        let original_candidates = OriginalCandidates {
+            groups: &groups,
+            standing: &standing,
+            used,
+            downloads: &downloads,
+            now,
+        };
+        self.originals(&original_candidates, false, Some(State::Done));
         // Done projects' copies go at each pass; nobody's under `cloud/` a week on (or now, by hand).
         let cloud = format!("{}/", text(&self.ctx.cache.join("cloud")));
         for group in &groups {
             let files: Vec<PathBuf> = group
                 .files
                 .iter()
+                .filter(|entry| entry.kind != ledger::Kind::Original)
                 .filter(|entry| match group.state {
                     Some(State::Done) => true,
                     None => {
@@ -1160,7 +1644,13 @@ impl Pass<'_> {
             .filter(|group| matches!(group.state, None | Some(State::Idle)))
             .collect();
         order.sort_by_key(|group| (group.state.is_some(), group.last));
+        let mut script_pending = true;
         for group in order {
+            if group.state.is_some() && script_pending {
+                self.originals(&original_candidates, true, None);
+                self.script_copies(entries, Some(used), now);
+                script_pending = false;
+            }
             // Spare working files used on any timeline until the unused
             // copies are gone. Hold exact stretches and sound until last.
             let cloud_root = self.ctx.cache.join("cloud");
@@ -1187,7 +1677,9 @@ impl Pass<'_> {
                 let files: Vec<PathBuf> = group
                     .files
                     .iter()
-                    .filter(|entry| priority(entry) == Some(tier))
+                    .filter(|entry| {
+                        entry.kind != ledger::Kind::Original && priority(entry) == Some(tier)
+                    })
                     .map(|entry| PathBuf::from(&entry.path))
                     .collect();
                 for path in files {
@@ -1198,6 +1690,11 @@ impl Pass<'_> {
                 }
             }
         }
+        if script_pending {
+            self.originals(&original_candidates, true, None);
+            self.script_copies(entries, Some(used), now);
+        }
+        self.originals(&original_candidates, true, Some(State::Work));
     }
 
     /// The copies `owns` that stayed (still in the ledger), by why, the most bytes first.
@@ -1273,6 +1770,7 @@ pub struct Cleaner {
     pub ledger: Ledger,
     pub(crate) owner: std::sync::OnceLock<std::sync::Weak<crate::App>>,
     lane: parking_lot::Mutex<()>,
+    asked: parking_lot::Mutex<HashMap<String, u64>>,
 }
 
 impl Cleaner {
@@ -1324,9 +1822,15 @@ impl Cleaner {
         if home.trim().is_empty() || home == "/" {
             return (Report::default(), Vec::new(), HashMap::new());
         }
+        let app = self.owner.get().and_then(std::sync::Weak::upgrade);
         let mut entries = self.entries(ctx);
         let mut pass = Pass {
             ctx,
+            app: app.as_deref(),
+            asked: &self.asked,
+            checks_left: CONFIRM_MOST,
+            confirm_by: None,
+            scripts_using: std::cell::OnceCell::new(),
             ledger: &self.ledger,
             limits,
             report: Report::default(),
@@ -1336,7 +1840,7 @@ impl Cleaner {
         };
         let names = names_in(&ctx.cache);
         let pending = pending_uploads(&ctx.home);
-        let used = used(&ctx.home, pending.as_ref());
+        let used = used(&ctx.home, &ctx.cache, pending.as_ref());
         pass.leftovers(&names, used.as_ref(), now);
         #[cfg(unix)]
         {
@@ -1408,10 +1912,10 @@ impl Cleaner {
         } else {
             self.ledger.rebuild()
         };
-        let used = used(&ctx.home, pending_uploads(&ctx.home).as_ref());
+        let used = used(&ctx.home, &ctx.cache, pending_uploads(&ctx.home).as_ref());
         let standing = match used.as_ref() {
             Some(used) => {
-                attribute(&mut entries, ctx, used);
+                attribute(&mut entries, ctx, used, &downloads(&ctx.cache));
                 standings(ctx, used, &HashSet::new(), now, None)
             }
             None => HashMap::new(),
@@ -1531,6 +2035,11 @@ impl Cleaner {
                 }
                 let pass = Pass {
                     ctx,
+                    app: None,
+                    asked: &self.asked,
+                    checks_left: CONFIRM_MOST,
+                    confirm_by: None,
+                    scripts_using: std::cell::OnceCell::new(),
                     ledger: &self.ledger,
                     limits: &limits,
                     report: Report::default(),
@@ -1561,6 +2070,11 @@ impl Cleaner {
                 bytes = report.bytes;
                 let pass = Pass {
                     ctx,
+                    app: None,
+                    asked: &self.asked,
+                    checks_left: CONFIRM_MOST,
+                    confirm_by: None,
+                    scripts_using: std::cell::OnceCell::new(),
                     ledger: &self.ledger,
                     limits: &limits,
                     report: Report::default(),
@@ -1634,6 +2148,15 @@ pub struct CleanAsk {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_original_requires_a_nonempty_exact_size_from_r2() {
+        assert!(whole_copy(42, Some(42)));
+        assert!(!whole_copy(42, None));
+        assert!(!whole_copy(42, Some(41)));
+        assert!(!whole_copy(42, Some(43)));
+        assert!(!whole_copy(0, Some(0)));
+    }
+
+    #[test]
     fn editor_heartbeats_refresh_activity_between_disk_writes() {
         let cleaner = super::Cleaner::default();
         cleaner.worked_on("first", 0);
@@ -1663,7 +2186,12 @@ mod tests {
             ],"clips":clips});
             std::fs::write(dir.join(format!("{id}.json")), body.to_string()).unwrap();
         }
-        let state = used(home.path(), Some(&HashSet::new())).unwrap();
+        let state = used(
+            home.path(),
+            &home.path().join("cache"),
+            Some(&HashSet::new()),
+        )
+        .unwrap();
         assert!(state
             .working_in_use
             .contains("edit/proxies/v720/drive/x.mp4"));

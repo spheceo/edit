@@ -2613,3 +2613,166 @@ async fn a_restarted_download_does_not_publish_a_same_size_replacement() {
         .all(|args| !args["meta"]["fullKey"].is_string()));
     assert_eq!(std::fs::read(&path).unwrap(), b"new!");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_cleanup_frees_only_whole_confirmed_originals_and_unused_folders() {
+    use edit_server::cache_cleanup::{Context, Limits};
+    use std::time::SystemTime;
+
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = client.app;
+    let cache = app.store.cache_dir();
+    let day = Duration::from_secs(86_400);
+    let old = |path: &std::path::Path, days| {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - day * days)
+            .unwrap();
+    };
+    let file = |path: &std::path::Path, bytes: &[u8], days| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        old(path, days);
+    };
+    let recording = |id: &str, remote: Option<&[u8]>| {
+        let relative = format!("originals/youtube/{id}/clip.mp4");
+        let key = format!("edit/{relative}");
+        let path = cache.join("cloud").join(relative);
+        file(&path, b"whole recording", 2);
+        if let Some(remote) = remote {
+            mock.world
+                .lock()
+                .unwrap()
+                .objects
+                .insert(key.clone(), remote.to_vec());
+        }
+        (key, path)
+    };
+    let project = |id: &str, original: &str, proxy: Option<&str>, days| {
+        file(
+            &home.path().join("projects").join(format!("{id}.json")),
+            &serde_json::to_vec(&json!({
+                "media": [{"id":"clip","cloud":{"original":original, "proxy":proxy}}]
+            }))
+            .unwrap(),
+            days,
+        );
+    };
+    let (done, done_path) = recording("done-id", Some(b"whole recording"));
+    let (short, short_path) = recording("short-id", Some(b"short"));
+    let (absent, absent_path) = recording("absent-id", None);
+    let (resting, resting_path) = recording("resting-id", Some(b"whole recording"));
+    let (recent, recent_path) = recording("recent-id", Some(b"whole recording"));
+    let (queued, queued_path) = recording("queued-id", Some(b"whole recording"));
+    let (held, held_path) = recording("held-id", Some(b"whole recording"));
+    let (active, active_path) = recording("active-id", Some(b"whole recording"));
+    project("done", &done, None, 8);
+    project("short", &short, None, 8);
+    project("absent", &absent, None, 8);
+    project("resting", &resting, None, 0);
+    project("recent", &recent, None, 0);
+    project("active", &active, None, 0);
+    project("queued", &queued, None, 8);
+    project("held", &held, None, 8);
+    file(
+        &home.path().join("jobs.json"),
+        &serde_json::to_vec(&json!([
+            {"kind":"upload","state":"queued","args":{"originalKey":queued}}
+        ]))
+        .unwrap(),
+        0,
+    );
+    let _pin = edit_server::file_pins::pin([&held_path]);
+    file(
+        &home.path().join("opened.json"),
+        &serde_json::to_vec(&json!({
+            "recent": edit_server::files::now_ms() - 3_600_000
+        }))
+        .unwrap(),
+        0,
+    );
+
+    let old_folder = cache.join("0123456789abcdef");
+    let paid = cache.join("1123456789abcdef");
+    file(&old_folder.join("preview.mp4"), b"preview", 31);
+    file(&paid.join("transcript.json"), b"paid analysis", 31);
+    old(&old_folder, 31);
+    old(&paid, 31);
+
+    let script = home.path().join("script/scripts/test-script");
+    let local = ".originals/youtube-script-id/clip.mp4";
+    let script_key = "edit/originals/youtube/script-id/clip.mp4";
+    let script_path = script.join(local);
+    file(&script_path, b"whole recording", 2);
+    file(
+        &script.join("edit-shared.json"),
+        &serde_json::to_vec(&json!([
+            {"source":"youtube:script-id","key":script_key,"file":local}
+        ]))
+        .unwrap(),
+        2,
+    );
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(script_key.to_owned(), b"whole recording".to_vec());
+
+    let context = Context {
+        home: home.path().to_owned(),
+        cache,
+        busy: ["active".to_owned()].into(),
+        free: Some(0),
+        ..Context::default()
+    };
+    let pass = |free_bytes| {
+        let app = Arc::clone(&app);
+        let context = context.clone();
+        tokio::task::spawn_blocking(move || {
+            app.platform.cleaner.pass(
+                &context,
+                &Limits {
+                    free_bytes,
+                    unused: true,
+                    ..Limits::default()
+                },
+                edit_server::files::now_ms(),
+            );
+        })
+    };
+    pass(0).await.unwrap();
+    assert!(!done_path.exists());
+    assert!(!old_folder.exists());
+    assert!(paid.exists());
+    assert!(resting_path.exists());
+    assert!(script_path.exists());
+
+    pass(1_000_000).await.unwrap();
+    assert!(!resting_path.exists());
+    assert!(!script_path.exists());
+    for held in [
+        &short_path,
+        &absent_path,
+        &recent_path,
+        &active_path,
+        &queued_path,
+        &held_path,
+    ] {
+        assert!(held.exists(), "kept {}", held.display());
+    }
+    let proxy = "edit/proxies/youtube/recent-id/clip.mp4";
+    project("recent", &recent, Some(proxy), 0);
+    file(
+        &edit_server::cloud_media::local_path(&context.cache, proxy),
+        b"proxy",
+        2,
+    );
+    pass(1_000_000).await.unwrap();
+    assert!(
+        !recent_path.exists(),
+        "a recently opened project can give up its original once its proxy is here"
+    );
+}

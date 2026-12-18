@@ -108,7 +108,6 @@ impl Platform {
     /// Starts the machine's loops for `app`'s server.
     pub fn start(app: &Arc<App>) {
         let platform = &app.platform;
-        let _ = platform.cleaner.owner.set(Arc::downgrade(app));
         let mut loops = platform.loops.lock();
         loops.push(tokio::task::spawn_blocking(crate::process::prepare));
         let cache = app.store.cache_dir();

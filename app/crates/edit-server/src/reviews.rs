@@ -3774,7 +3774,8 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
 /// Says this computer is open, who is signed in and whether it's busy, for accounts' Computers page.
 pub async fn check_in(app: &Arc<App>) -> Result<(), String> {
     let email = app.accounts.person().map(|person| person.email);
-    let busy = !app.reviews.going().is_empty() || !app.exports.running().is_empty();
+    // Dec 18: agent turns and imports were reported as idle.
+    let busy = !crate::remote_actions::busy_with(app).is_empty() || !app.reviews.going().is_empty();
     app.cloud
         .mutation(
             "reviews:checkIn",

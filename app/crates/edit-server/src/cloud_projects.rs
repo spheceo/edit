@@ -33,7 +33,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use edit_core::{Creator, Project};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -675,7 +675,8 @@ impl Entry {
             return false;
         }
         match self.busy {
-            None | Some(Step::Renew | Step::Release | Step::Acquire) => false,
+            // Acquisition can still be downloading the project after the lease is held.
+            None | Some(Step::Renew | Step::Release) => false,
             Some(_) => self
                 .renewed_at
                 .is_none_or(|at| since(now, at) >= t.renew_every),
@@ -1014,6 +1015,7 @@ pub struct CloudProjects {
     home: PathBuf,
     holder: String,
     entries: Mutex<HashMap<String, Entry>>,
+    step_finished: Condvar,
     writing: Mutex<()>,
     notify: Notify,
     stopped: AtomicBool,
@@ -1023,6 +1025,27 @@ pub struct CloudProjects {
     runtime: OnceLock<tokio::runtime::Handle>,
     bodies: Mutex<VecDeque<(String, CloudBody)>>,
     made_on: Mutex<HashMap<String, Option<String>>>,
+}
+
+/// Clears the busy step even if the operation unwinds or an async caller is cancelled.
+struct BusyStep {
+    projects: Arc<CloudProjects>,
+    id: String,
+}
+
+impl BusyStep {
+    fn new(projects: &Arc<CloudProjects>, id: &str) -> Self {
+        Self {
+            projects: Arc::clone(projects),
+            id: id.to_owned(),
+        }
+    }
+}
+
+impl Drop for BusyStep {
+    fn drop(&mut self) {
+        self.projects.with(&self.id, |entry| entry.busy = None);
+    }
 }
 
 impl CloudProjects {
@@ -1043,6 +1066,7 @@ impl CloudProjects {
             home: home.to_path_buf(),
             holder,
             entries: Mutex::new(entries),
+            step_finished: Condvar::new(),
             writing: Mutex::new(()),
             notify: Notify::new(),
             stopped: AtomicBool::new(false),
@@ -1087,7 +1111,14 @@ impl CloudProjects {
     }
 
     pub fn with<T>(&self, id: &str, change: impl FnOnce(&mut Entry) -> T) -> Option<T> {
-        self.entries.lock().get_mut(id).map(change)
+        let mut entries = self.entries.lock();
+        let entry = entries.get_mut(id)?;
+        let was_busy = entry.busy.is_some();
+        let result = change(entry);
+        if was_busy && entry.busy.is_none() {
+            self.step_finished.notify_all();
+        }
+        Some(result)
     }
 
     /// A copy of every entry (tests, `edit hold`).
@@ -1226,10 +1257,9 @@ impl CloudProjects {
             return Ok(());
         }
         let t = self.timing();
-        let began = Instant::now();
-        loop {
-            let decided = {
-                let mut entries = self.entries.lock();
+        {
+            let mut entries = self.entries.lock();
+            loop {
                 let Some(entry) = entries.get_mut(id) else {
                     return Ok(());
                 };
@@ -1237,24 +1267,23 @@ impl CloudProjects {
                 let unconfirmed = confirm
                     && ((entry.lock == Lock::Provisional && entry.saved.rev > 0)
                         || entry.busy == Some(Step::Release));
+                // An acquired lease can be visible before the claim saves the latest body.
+                let claiming = entry.busy == Some(Step::Acquire);
                 match permission {
-                    Permission::Allow if !unconfirmed => return Ok(()),
+                    Permission::Allow if !unconfirmed && !claiming => return Ok(()),
                     Permission::Refuse(why) => return Err(why),
                     _ if entry.busy.is_none() => {
                         entry.busy = Some(Step::Acquire);
-                        true
+                        break;
                     }
-                    _ => false,
+                    // The running step wakes us when it clears busy. A claim ends after
+                    // acquireLock and getProject (quick per call), the body download (slow),
+                    // and any local save.
+                    _ => self.step_finished.wait(&mut entries),
                 }
-            };
-            if decided {
-                break;
             }
-            if began.elapsed() > ms(t.quick + 5_000) {
-                return Err("still checking who's editing this project; try again".to_owned());
-            }
-            std::thread::sleep(Duration::from_millis(100));
         }
+        let busy = BusyStep::new(self, id);
         let result = match (self.app(), self.runtime.get()) {
             (Some(app), Some(runtime)) => {
                 let (send, receive) = std::sync::mpsc::channel();
@@ -1262,15 +1291,15 @@ impl CloudProjects {
                 runtime.spawn(async move {
                     let _ = send.send(claim(&app, &id_owned).await);
                 });
-                receive
-                    .recv_timeout(ms(t.quick * 2 + 5_000))
-                    .unwrap_or_else(|_| {
-                        Err("still checking who's editing this project; try again".to_owned())
-                    })
+                // The claim answers after acquireLock and getProject (quick per call), the body
+                // download (slow), and any local save. A stopped task closes the channel.
+                receive.recv().unwrap_or_else(|_| {
+                    Err("still checking who's editing this project; try again".to_owned())
+                })
             }
             _ => Ok(()),
         };
-        self.with(id, |entry| entry.busy = None);
+        drop(busy);
         self.persist();
         self.emit(id);
         self.wake();
@@ -1338,7 +1367,10 @@ impl CloudProjects {
         if !self.on() {
             return;
         }
-        self.entries.lock().insert(id.to_owned(), Entry::fresh());
+        let previous = self.entries.lock().insert(id.to_owned(), Entry::fresh());
+        if previous.is_some_and(|entry| entry.busy.is_some()) {
+            self.step_finished.notify_all();
+        }
         self.persist();
         self.wake();
     }
@@ -1376,7 +1408,10 @@ impl CloudProjects {
 
     /// Forgets a project (deleted, or deleted from the cloud).
     pub fn forget(&self, id: &str) {
-        self.entries.lock().remove(id);
+        let removed = self.entries.lock().remove(id);
+        if removed.is_some_and(|entry| entry.busy.is_some()) {
+            self.step_finished.notify_all();
+        }
         self.persist();
     }
 
@@ -1806,6 +1841,7 @@ async fn run_loop(app: Arc<App>) {
             }
             for (id, step) in due {
                 let app = Arc::clone(&app);
+                let busy = BusyStep::new(&projects, &id);
                 tokio::spawn(async move {
                     let projects = projects_of(&app);
                     if matches!(step, Step::Push | Step::Pull) {
@@ -1813,10 +1849,12 @@ async fn run_loop(app: Arc<App>) {
                     }
                     let _ = tokio::spawn({
                         let (app, id) = (Arc::clone(&app), id.clone());
-                        async move { run_step(&app, &id, step).await }
+                        async move {
+                            run_step(&app, &id, step).await;
+                            drop(busy);
+                        }
                     })
                     .await;
-                    projects.with(&id, |entry| entry.busy = None);
                     persist(&app).await;
                     projects.emit(&id);
                     projects.wake();
@@ -2459,11 +2497,14 @@ pub fn held_here(app: &App) -> Vec<Value> {
     out
 }
 
-/// Waits (up to QUICK + 5 s) for `id`'s running step to end, then marks it busy with `step`.
-async fn take_turn(app: &App, id: &str, step: Step) -> Result<(), Refused> {
-    let projects = projects_of(app);
+/// Waits up to `most` for `id`'s running step to end, then reserves `step`.
+async fn take_turn(
+    projects: &Arc<CloudProjects>,
+    id: &str,
+    step: Step,
+    most: Duration,
+) -> Result<BusyStep, Refused> {
     let began = Instant::now();
-    let most = ms(projects.timing().quick + 5_000);
     loop {
         let taken = projects.with(id, |entry| {
             if entry.busy.is_none() {
@@ -2475,7 +2516,7 @@ async fn take_turn(app: &App, id: &str, step: Step) -> Result<(), Refused> {
         });
         match taken {
             None => return Err(Refused::new(409, "this isn't a cloud project")),
-            Some(true) => return Ok(()),
+            Some(true) => return Ok(BusyStep::new(projects, id)),
             Some(false) => {}
         }
         if began.elapsed() > most {
@@ -2503,9 +2544,9 @@ pub async fn release_here(app: &Arc<App>, id: &str) -> Result<Value, Refused> {
             "an agent turn or an import runs on it here: stop it first (edit agents, edit jobs)",
         ));
     }
-    take_turn(app, id, Step::Push).await?;
-    let now = projects.now();
     let t = projects.timing();
+    let busy = take_turn(projects, id, Step::Push, ms(t.quick + 5_000)).await?;
+    let now = projects.now();
     let (viewers, closing, watched) = projects
         .with(id, |entry| {
             let kept = (entry.viewers.clone(), entry.closing, entry.watched(now, &t));
@@ -2541,17 +2582,17 @@ pub async fn release_here(app: &Arc<App>, id: &str) -> Result<Value, Refused> {
         Ok(())
     }
     .await;
-    projects.with(id, |entry| {
-        if done.is_err() {
+    if done.is_err() {
+        projects.with(id, |entry| {
             for (client, seen) in &viewers {
                 entry.viewers.entry(client.clone()).or_insert(*seen);
             }
             if entry.closing {
                 entry.closing = closing;
             }
-        }
-        entry.busy = None;
-    });
+        });
+    }
+    drop(busy);
     persist(app).await;
     projects.emit(id);
     projects.wake();
@@ -2632,8 +2673,9 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
         .flatten();
     projects.wake();
     if let Some(step) = step {
+        let busy = BusyStep::new(projects, id);
         run_step(app, id, step).await;
-        projects.with(id, |entry| entry.busy = None);
+        drop(busy);
         persist(app).await;
         projects.emit(id);
     }
@@ -2808,15 +2850,9 @@ pub async fn take_over(app: &Arc<App>, id: &str) -> Result<Value, Refused> {
     if !projects.on() || !projects.is_cloud(id) {
         return Err(Refused::new(409, "this isn't a cloud project"));
     }
-    let began = Instant::now();
-    while projects.with(id, |entry| entry.busy.is_some()) == Some(true)
-        && began.elapsed() < Duration::from_secs(30)
-    {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    projects.with(id, |entry| entry.busy = Some(Step::Acquire));
+    let busy = take_turn(projects, id, Step::Acquire, Duration::from_secs(30)).await?;
     let result = acquire(app, id, true).await;
-    projects.with(id, |entry| entry.busy = None);
+    drop(busy);
     persist(app).await;
     projects.emit(id);
     result.map_err(|message| Refused::new(409, message))?;
@@ -3001,17 +3037,19 @@ pub async fn shutdown(app: &Arc<App>) {
     let held = projects.entries().into_iter().filter_map(|(id, entry)| {
         (entry.saved.token.is_some() || entry.busy == Some(Step::Acquire)).then_some(id)
     });
-    let call = projects.timing().quit_call;
-    let budget = projects.timing().quit_budget;
+    let t = projects.timing();
+    let call = t.quit_call;
+    let budget = t.quit_budget;
+    let wait = ms(t.quick + 5_000);
     let work = futures_util::future::join_all(held.map(|id| {
         let app = Arc::clone(app);
         async move {
             let projects = projects_of(&app);
             // Wait inside the shared quit budget. An in-flight save can advance
             // the base or clear dirty, and a release can remove our lock.
-            if take_turn(&app, &id, Step::Release).await.is_err() {
+            let Ok(busy) = take_turn(projects, &id, Step::Release, wait).await else {
                 return;
-            }
+            };
             let Some((token, dirty, base, edits)) = projects
                 .with(&id, |entry| {
                     entry
@@ -3022,7 +3060,6 @@ pub async fn shutdown(app: &Arc<App>) {
                 })
                 .flatten()
             else {
-                projects.with(&id, |entry| entry.busy = None);
                 return;
             };
             if let (true, Some(live)) = (dirty, app.store.cached(&id)) {
@@ -3042,10 +3079,8 @@ pub async fn shutdown(app: &Arc<App>) {
                 }
             }
             let _ = remote_release(&app, &id, &token, call).await;
-            projects.with(&id, |entry| {
-                entry.released();
-                entry.busy = None;
-            });
+            projects.with(&id, Entry::released);
+            drop(busy);
             projects.persist();
         }
     }));

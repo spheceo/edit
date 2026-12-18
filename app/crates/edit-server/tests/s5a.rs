@@ -68,9 +68,11 @@ struct World {
     /// R2 reads: (key, range asked).
     gets: Vec<(String, String)>,
     storage: HashMap<String, String>,
+    slow_body_started: Option<tokio::sync::oneshot::Sender<()>>,
     stored: u32,
     projects: BTreeMap<String, Row>,
     locks: HashMap<String, Lock>,
+    lease_ms: Option<u64>,
     tokens: u32,
     media: BTreeMap<String, Value>,
     calls: Vec<(String, Value)>,
@@ -256,9 +258,25 @@ async fn storage_post(State(world): State<Shared>, body: String) -> Json<Value> 
 }
 
 async fn storage_get(State(world): State<Shared>, Path(id): Path<String>) -> Response {
-    match world.lock().unwrap().storage.get(&id) {
-        Some(body) => body.clone().into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+    let (body, slow) = {
+        let mut world = world.lock().unwrap();
+        (
+            world.storage.get(&id).cloned(),
+            world.slow_body_started.take(),
+        )
+    };
+    match (body, slow) {
+        (Some(body), Some(started)) => {
+            let body = futures_util::stream::once(async move {
+                let _ = started.send(());
+                // The old blocking deadline was 2 × quick + 5 s, or 5.4 s in this test.
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                Ok::<_, std::convert::Infallible>(body)
+            });
+            axum::body::Body::from_stream(body).into_response()
+        }
+        (Some(body), None) => body.into_response(),
+        (None, _) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -302,6 +320,7 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
     let args = body["args"].clone();
     world.calls.push((path.clone(), args.clone()));
     let id = args["projectId"].as_str().unwrap_or_default().to_owned();
+    let lock_until = now_ms() + world.lease_ms.unwrap_or(3_000);
     let value = match path.as_str() {
         "edit:acquireLock" => {
             let holder = args["holder"].as_str().unwrap_or_default().to_owned();
@@ -317,7 +336,7 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
                         Lock {
                             holder,
                             token: token.clone(),
-                            until: now_ms() + 3_000,
+                            until: lock_until,
                         },
                     );
                     json!({ "acquired": true, "token": token })
@@ -328,7 +347,7 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
             let token = args["lockToken"].as_str().unwrap_or_default();
             match world.locks.get_mut(&id) {
                 Some(lock) if lock.token == token => {
-                    lock.until = now_ms() + 3_000;
+                    lock.until = lock_until;
                     json!({ "renewed": true })
                 }
                 Some(lock) => {
@@ -691,6 +710,61 @@ async fn ranged(client: &Client, path: &str, range: &str) -> common::Answer {
 }
 
 // ── Cloud projects ──
+
+#[tokio::test]
+async fn concurrent_writes_wait_for_one_claim_and_its_slow_body() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = &client.app;
+    let id = client.new_project("Local copy").await;
+    app.cloud_projects.adopt(&id);
+    app.cloud_projects.with(&id, |entry| {
+        *entry = cloud_projects::Entry::new(cloud_projects::Saved::default());
+    });
+    app.cloud_projects.set_timing(|t| {
+        t.quick = 200;
+        t.slow = 15_000;
+    });
+    cloud_projects::start(app);
+    // Register the runtime without a sync loop to independently acquire the lock.
+    app.cloud_projects.stop();
+    let (started, downloading) = tokio::sync::oneshot::channel();
+    {
+        let mut row = world.lock().unwrap();
+        row.lease_ms = Some(15_000);
+        let mut project = (*project_of(&client, &id).unwrap()).clone();
+        project.name = "Newer cloud copy".to_owned();
+        row.storage
+            .insert("body".to_owned(), serde_json::to_string(&project).unwrap());
+        row.projects.insert(
+            id.clone(),
+            Row {
+                rev: 1,
+                storage: "body".to_owned(),
+                ..Row::default()
+            },
+        );
+        row.slow_body_started = Some(started);
+    }
+    let write = || {
+        let (projects, id) = (Arc::clone(&app.cloud_projects), id.clone());
+        tokio::task::spawn_blocking(move || {
+            projects.may_write_blocking(&id, false, false)?;
+            Ok::<_, String>(projects.saved_rev(&id))
+        })
+    };
+    let first = write();
+    tokio::time::timeout(PATIENCE, downloading)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = write();
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!((first.unwrap(), second.unwrap()), (Ok(1), Ok(1)));
+    assert_eq!(called(&world, "edit:acquireLock"), 1);
+}
 
 #[tokio::test]
 async fn requested_graphics_hold_a_cloud_project_without_an_editor_or_a_timeline_edit() {

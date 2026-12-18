@@ -2526,6 +2526,33 @@ async fn deleting_a_review_preserves_a_legacy_exports_last_copy() {
     assert!(key.starts_with("edit/exports/legacy/"));
     assert_eq!(mock.world.lock().unwrap().objects[&key], vec![3, 4, 5, 6]);
     assert!(!mock.world.lock().unwrap().objects.contains_key(old));
+
+    let second_home = Home::new();
+    let second = open(&second_home, &base);
+    let record: ExportRecord = serde_json::from_value(json!({
+        "path":second_home.path().join("video.mp4"),"name":"video.mp4","finished_ms":1,
+        "seconds":1,"bytes":4,"frames":30,"whole":true,"format":"mp4","cloudKey":old
+    }))
+    .unwrap();
+    second
+        .app
+        .exports
+        .remember(second.app.store.home(), id, record);
+    reviews::update(&second.app, |state| {
+        state.insert(
+            "shared".into(),
+            json!({"legacy":{"url":"https://review.local/r/old","reviewId":"old","versions":[]}}),
+        );
+    });
+    reviews::poll(&second.app).await.unwrap();
+    until("the second Mac finds the verified archive", || {
+        second.app.exports.list(second.app.store.home(), id)[0]
+            .0
+            .cloud_key
+            .as_ref()
+            == Some(&key)
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -2775,4 +2802,62 @@ async fn cache_cleanup_frees_only_whole_confirmed_originals_and_unused_folders()
         !recent_path.exists(),
         "a recently opened project can give up its original once its proxy is here"
     );
+}
+
+#[tokio::test]
+async fn review_poll_rearchives_a_local_export_when_its_link_is_gone() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    let path = home.path().join("video.mp4");
+    let bytes = vec![3, 4, 5, 6];
+    std::fs::write(&path, &bytes).unwrap();
+    let record: ExportRecord = serde_json::from_value(json!({
+        "path":path,"name":"video.mp4","finished_ms":1,"seconds":1,"bytes":4,
+        "frames":30,"whole":true,"format":"mp4","cloudKey":"edit/reviews/remote/old/full.mp4"
+    }))
+    .unwrap();
+    app.exports.remember(app.store.home(), "remote", record);
+    reviews::update(app, |state| {
+        state.insert(
+            "shared".into(),
+            json!({"remote":{"url":"https://review.local/r/old","reviewId":"old","versions":[]}}),
+        );
+    });
+    reviews::poll(app).await.unwrap();
+    let key = || {
+        app.exports.list(app.store.home(), "remote")[0]
+            .0
+            .cloud_key
+            .clone()
+            .unwrap()
+    };
+    until("the export gets its own archive", || {
+        key().starts_with("edit/exports/remote/")
+    })
+    .await;
+    assert_eq!(mock.world.lock().unwrap().objects[&key()], bytes);
+}
+
+#[tokio::test]
+async fn check_in_reports_a_cloud_import_as_busy() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    reviews::check_in(app).await.unwrap();
+    app.jobs.begin(
+        "media",
+        "project",
+        serde_json::Map::new(),
+        "",
+        Some("importing footage"),
+    );
+    reviews::check_in(app).await.unwrap();
+    let calls = called(&mock, "reviews:checkIn");
+    assert_eq!(calls[0]["busy"], false);
+    assert_eq!(calls[1]["busy"], true);
 }

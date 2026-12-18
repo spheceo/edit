@@ -3594,7 +3594,9 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
         .query("reviews:open", &json!({}))
         .await
         .map_err(|error| error.message())?;
-    let rows = rows.as_array().cloned().unwrap_or_default();
+    let Some(rows) = rows.as_array() else {
+        return Err("the open reviews list was invalid".to_owned());
+    };
     // A link deleted on another computer or the review page: forgotten here too (only from a whole list).
     if rows.len() < 1000 {
         let alive: HashSet<&str> = rows
@@ -3617,6 +3619,10 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
             {
                 continue;
             }
+            // Dec 18: links deleted elsewhere left local exports pointing to review downloads.
+            if app.reviews.removing.lock().contains(project) {
+                continue;
+            }
             forget(app, project);
             crate::diag::info(
                 "review",
@@ -3625,9 +3631,20 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
                     text_of(was, "url").unwrap_or_default()
                 ),
             );
+            let app = Arc::clone(app);
+            let project = project.clone();
+            tokio::spawn(async move {
+                let prefix = format!("edit/reviews/{project}/");
+                if let Err(error) = rescue_exports(&app, &project, &prefix, None).await {
+                    crate::diag::warn(
+                        "review",
+                        &format!("{project}: rescuing review exports: {error}"),
+                    );
+                }
+            });
         }
     }
-    for row in &rows {
+    for row in rows {
         let Some(project) = text_of(row, "sourceId") else {
             continue;
         };
@@ -3879,11 +3896,89 @@ pub async fn approve(app: &Arc<App>, project: &str) -> Result<Value, String> {
 /// Older servers kept a local export's sole cloud copy as a review download.
 /// Its record must point at an independent, verified archive before the
 /// remote mutation is allowed to schedule deletion of that download.
+async fn rescue_export(
+    app: &Arc<App>,
+    project: &str,
+    record: &ExportRecord,
+    from: &str,
+    removed: bool,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+
+    let name = file_name(&record.path).unwrap_or_else(|| "export.mp4".to_owned());
+    // Dec 18: a second Mac needs to find the archive the deleting Mac made.
+    let key = format!("edit/exports/{project}/{:x}/{name}", Sha256::digest(from));
+    let legacy = format!("edit/exports/{project}/{name}");
+    for archive in std::iter::once(&key).chain(removed.then_some(&legacy)) {
+        if app
+            .cloud
+            .head(archive)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some_and(|head| {
+                head.size > 0 && record.bytes.is_none_or(|bytes| bytes == head.size)
+            })
+        {
+            app.exports
+                .repoint(app.store.home(), project, record, archive.clone())?;
+            return Ok(());
+        }
+    }
+    let saved = app
+        .cloud
+        .copy(from, &key)
+        .await
+        .map_err(|e| e.to_string())?;
+    let size = match saved {
+        Some(bytes) => bytes,
+        None => {
+            let path = Path::new(&record.path);
+            crate::drives::require(path).await?;
+            let meta = tokio::fs::symlink_metadata(path)
+                .await
+                .ok()
+                .filter(|m| m.is_file() && m.len() > 0 && record.bytes == Some(m.len()));
+            let Some(meta) = meta else {
+                return Err(if removed {
+                    format!(
+                        "{} is unavailable locally and its review download is gone.",
+                        record.name
+                    )
+                } else {
+                    format!("This link may be the only copy of {}. Its cloud backup could not be made, so the link was kept.", record.name)
+                });
+            };
+            app.cloud
+                .upload_file(path, &key, None, Some(&app.cloud_media.stopping))
+                .await
+                .map_err(|error| error.to_string())?;
+            meta.len()
+        }
+    };
+    if size == 0
+        || record.bytes.is_some_and(|bytes| bytes != size)
+        || !app
+            .cloud
+            .head(&key)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some_and(|head| head.size == size)
+    {
+        let message = format!("The backup of {} was not verified", record.name);
+        return Err(if removed {
+            message
+        } else {
+            format!("{message}, so the link was kept.")
+        });
+    }
+    app.exports.repoint(app.store.home(), project, record, key)
+}
+
 async fn rescue_exports(
     app: &Arc<App>,
     project: &str,
     prefix: &str,
-    shared: &Value,
+    shared: Option<&Value>,
 ) -> Result<(), String> {
     let listed = app.exports.list(app.store.home(), project);
     for (record, _) in &listed {
@@ -3894,57 +3989,19 @@ async fn rescue_exports(
         else {
             continue;
         };
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|error| error.to_string())?;
-        let name = file_name(&record.path).unwrap_or_else(|| "export.mp4".to_owned());
-        let key = format!(
-            "edit/exports/{project}/{:032x}/{name}",
-            u128::from_le_bytes(nonce)
-        );
-        let saved = app
-            .cloud
-            .copy(from, &key)
-            .await
-            .map_err(|e| e.to_string())?;
-        let size = match saved {
-            Some(bytes) => bytes,
-            None => {
-                let path = Path::new(&record.path);
-                crate::drives::require(path).await?;
-                let meta = tokio::fs::symlink_metadata(path)
-                    .await
-                    .ok()
-                    .filter(|m| m.is_file() && m.len() > 0 && record.bytes == Some(m.len()));
-                let Some(meta) = meta else {
-                    return Err(format!("This link may be the only copy of {}. Its cloud backup could not be made, so the link was kept.",record.name));
-                };
-                app.cloud
-                    .upload_file(path, &key, None, Some(&app.cloud_media.stopping))
-                    .await
-                    .map_err(|error| error.to_string())?;
-                meta.len()
+        if let Err(error) = rescue_export(app, project, record, from, shared.is_none()).await {
+            if shared.is_some() {
+                return Err(error);
             }
-        };
-        if size == 0
-            || record.bytes.is_some_and(|bytes| bytes != size)
-            || !app
-                .cloud
-                .head(&key)
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some_and(|head| head.size == size)
-        {
-            return Err(format!(
-                "The backup of {} was not verified, so the link was kept.",
-                record.name
-            ));
+            crate::diag::warn(
+                "review",
+                &format!("{project}: rescuing review exports: {error}"),
+            );
         }
-        app.exports
-            .repoint(app.store.home(), project, record, key)?;
     }
     // A different computer's legacy records use the original basename.
     // Never overwrite an existing archive at that address.
-    for version in versions_of(Some(shared)) {
+    for version in versions_of(shared) {
         let (Some(path), Some(timeline)) =
             (text_of(&version, "path"), text_of(&version, "timeline"))
         else {
@@ -4008,7 +4065,7 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
     let _guard = Removing(app, project);
     async {
         let prefix = format!("edit/reviews/{project}/");
-        rescue_exports(app, project, &prefix, &shared).await?;
+        rescue_exports(app, project, &prefix, Some(&shared)).await?;
         let answer = app
             .cloud
             .mutation("reviews:remove", &json!({ "sourceId": project }))

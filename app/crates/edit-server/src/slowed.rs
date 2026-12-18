@@ -146,10 +146,18 @@ pub struct Rife {
 /// RIFE as the look at start found it.
 static PROBE: LazyLock<Probe> = LazyLock::new(Probe::default);
 
-#[derive(Default)]
 struct Probe {
     started: Once,
     found: Arc<OnceLock<Option<Rife>>>,
+}
+
+impl Default for Probe {
+    fn default() -> Self {
+        Self {
+            started: Once::new(),
+            found: Arc::default(),
+        }
+    }
 }
 
 impl Probe {

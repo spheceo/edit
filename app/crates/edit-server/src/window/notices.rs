@@ -73,6 +73,10 @@ impl Viewer<'_> {
 }
 
 impl Window {
+    pub(crate) fn has_viewers(&self) -> bool {
+        !self.viewers.lock().pages.is_empty()
+    }
+
     pub(crate) fn viewer(&self) -> Viewer<'_> {
         let (send, inbox) = mpsc::channel(32);
         let mut state = self.viewers.lock();

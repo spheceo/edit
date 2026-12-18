@@ -489,7 +489,14 @@ pub async fn report(app: &App, why: &str) -> String {
     let relay_ms = now_ms().saturating_sub(began);
     let status = app.accounts.status_json();
     let free = free_disk(app);
-    let needs = attention(app, &setup, relay_ok);
+    let mut needs = attention(app, &setup, relay_ok);
+    // Dec 18: remote diagnostics stopped reporting when the GPU stopped answering.
+    if let Some(since) = edit_engine::gpu::down() {
+        needs.push(format!(
+            "GPU not responding since {}. Restart this computer.",
+            crate::events::clock(since)
+        ));
+    }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let perms: Vec<String> = status
         .get("perms")

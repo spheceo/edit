@@ -117,11 +117,16 @@ impl Platform {
         loops.push(tokio::spawn(reach_data_folder(Arc::downgrade(app))));
         let used_at = Arc::clone(&platform.used_at);
         let record = Arc::clone(&platform.record);
+        let owner = Arc::downgrade(app);
+        let maintenance = Mutex::new(Maintenance::default());
         loops.push(tokio::spawn(Arc::clone(&platform.headroom).run(
             move || Some(used_at.load(Ordering::Relaxed)).filter(|at| *at > 0),
             move |sample| {
                 if sample.memory.level != crate::memory::Level::Ok {
                     crate::http::immutable::release();
+                }
+                if let Some(app) = owner.upgrade() {
+                    maintenance.lock().sample(&app, sample.memory.level);
                 }
                 record.on_sample(sample, now_ms())
             },
@@ -137,6 +142,96 @@ impl Platform {
             one.abort();
         }
         self.awake.release(false);
+    }
+}
+
+// Dec 18: cloud blocks stayed in memory under pressure and after Edit went idle.
+#[derive(Default)]
+struct Maintenance {
+    quiet_since: Option<std::time::Instant>,
+    shed_idle: bool,
+    gpu_down: Option<u64>,
+}
+
+impl Maintenance {
+    fn idle_release(&mut self, quiet: bool, now: std::time::Instant) -> bool {
+        if !quiet {
+            self.quiet_since = None;
+            self.shed_idle = false;
+            return false;
+        }
+        let since = *self.quiet_since.get_or_insert(now);
+        if !self.shed_idle && now.duration_since(since).as_secs() >= 120 {
+            self.shed_idle = true;
+            return true;
+        }
+        false
+    }
+
+    fn sample(&mut self, app: &App, level: crate::memory::Level) {
+        let window = &app.platform.window;
+        let quiet = !window.attached()
+            && !window.has_viewers()
+            && crate::remote_actions::busy_with(app).is_empty();
+        let idle_release = self.idle_release(quiet, std::time::Instant::now());
+        if level != crate::memory::Level::Ok || idle_release {
+            app.blocks.let_go_of_held();
+        }
+        // Dec 18: a stalled GPU was visible only in edit status.
+        if let Some(since) = self.new_gpu_outage(edit_engine::gpu::down()) {
+            let title = "GPU not responding";
+            let body = format!(
+                "Since {}: restart the computer. Work runs on the CPU meanwhile.",
+                crate::events::clock(since)
+            );
+            window.notify(crate::window::Notice {
+                key: "gpu-down".into(),
+                title: title.into(),
+                body: body.clone(),
+                path: "/".into(),
+            });
+            app.feed.publish_about(
+                "gpu",
+                &format!("{title}. {body}"),
+                None,
+                crate::events::Severity::Warn,
+                None,
+            );
+        }
+    }
+
+    fn new_gpu_outage(&mut self, down: Option<u64>) -> Option<u64> {
+        let previous = std::mem::replace(&mut self.gpu_down, down);
+        down.filter(|_| previous.is_none())
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::Maintenance;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn idle_memory_release_waits_two_minutes_and_rearms_after_activity() {
+        let mut state = Maintenance::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(120);
+        assert!(!state.idle_release(true, now));
+        assert!(!state.idle_release(true, later - Duration::from_secs(1)));
+        assert!(state.idle_release(true, later));
+        assert!(!state.idle_release(true, later));
+        assert!(!state.idle_release(false, later));
+        assert!(!state.idle_release(true, later));
+        assert!(state.idle_release(true, later + Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn gpu_notice_fires_once_until_the_gpu_recovers() {
+        let mut state = Maintenance::default();
+        assert_eq!(state.new_gpu_outage(Some(42)), Some(42));
+        assert_eq!(state.new_gpu_outage(Some(42)), None);
+        assert_eq!(state.new_gpu_outage(None), None);
+        assert_eq!(state.new_gpu_outage(Some(43)), Some(43));
     }
 }
 

@@ -440,6 +440,23 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
         };
         Some(json!({ "state": state, "progress": progress, "line": line }))
     });
+    // Dec 18: active projects stopped saying that a stalled GPU may hold up work.
+    if let Some(since) = edit_engine::gpu::down() {
+        if (job.is_some() && !matches!(job_state, "done" | "failed"))
+            || exporting.is_some()
+            || app
+                .effects
+                .renders
+                .busy_projects()
+                .iter()
+                .any(|project| project == id)
+        {
+            waiting.push(format!(
+                "GPU not responding since {}. Restart this computer.",
+                crate::events::clock(since)
+            ));
+        }
+    }
     let line = running.then(|| {
         let status = crate::agent::slots::turn_status(app, id);
         crate::agent::slots::working_line(

@@ -917,6 +917,54 @@ async fn first_prompts_wait_for_a_slot_and_go_oldest_first() {
 // ── Models, status, setup ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_setup_stays_ready_while_a_saved_failure_is_rechecked() {
+    let home = Home::new();
+    let saved = home.path().join("agent/claude-support.json");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(
+        &saved,
+        r#"{"state":{"phase":"error","error":"network unavailable"}}"#,
+    )
+    .unwrap();
+    let live = Live::start(&home, |_| {}).await;
+    live.app
+        .agent
+        .use_claude(Some(write_setup_probe(home.path())));
+    let setup = "/api/agent/claude";
+    assert_eq!(live.get(setup).await["phase"], "idle");
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let status = live.get(setup).await;
+            if status["phase"] == "ready" {
+                assert_eq!(status["error"], Value::Null);
+                break;
+            }
+            assert_eq!(status["phase"], "idle", "{status:#}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the quiet five-second launch retry published ready");
+    let state: Value = serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
+    assert_eq!(state["unverified"], true);
+    live.stop().await;
+}
+
+fn write_setup_probe(home: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake = home.join("setup-probe");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.1.99; exit 0; fi\necho 'getaddrinfo ENOTFOUND'\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fake
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn models_status_and_what_a_message_may_ask_for() {
     if !python() {
         return;

@@ -4,6 +4,21 @@
 //! checking, signing_in, ready, needs_login or error. A turn waits while one runs; once it ends ready, the messages
 //! waiting for a sign-in go (`agent::resume_after_login`).
 
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
+
+use crate::claude;
+use crate::{diag, App};
+
 // Dec 18: The Rust port stopped repairing Claude Code after a nightly and always used its native updater.
 fn updater(binary: &Path, resolved: &Path) -> Vec<String> {
     let path = resolved.to_string_lossy();
@@ -21,21 +36,6 @@ fn updater(binary: &Path, resolved: &Path) -> Vec<String> {
     }
     vec![binary.to_string_lossy().into_owned(), "update".into()]
 }
-
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-
-use parking_lot::Mutex;
-use serde::Serialize;
-use serde_json::{json, Value};
-use tokio::io::AsyncReadExt;
-use tokio::sync::watch;
-
-use crate::claude;
-use crate::{diag, App};
 
 const PHASES: [&str; 7] = [
     "idle",
@@ -88,6 +88,8 @@ struct Inner {
     build: Option<String>,
     stored: bool,
     unverified: bool,
+    recheck_on_launch: bool,
+    recheck: Option<Arc<AtomicBool>>,
     /// The setup running now: `true` sent once it's over.
     job: Option<watch::Receiver<bool>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -176,6 +178,7 @@ impl Support {
                 if ["updating", "checking", "signing_in", "error"]
                     .contains(&inner.status.phase.as_str())
                 {
+                    inner.recheck_on_launch = true;
                     inner.status.phase = "idle".to_owned();
                     inner.status.message.clear();
                     inner.status.error = None;
@@ -214,17 +217,24 @@ impl Support {
 
     pub fn attach(&self, app: &Arc<App>) {
         let build = crate::config::BUILD;
-        if !crate::update::release_build()
-            || !build
-                .strip_prefix("nightly-")
-                .is_some_and(|n| n.parse::<u64>().is_ok())
-            || std::env::var_os("CI").is_some()
-            || std::env::var("EDIT_CLAUDE_MAINTENANCE").as_deref() == Ok("0")
-        {
+        if std::env::var("EDIT_CLAUDE_MAINTENANCE").as_deref() == Ok("0") {
             return;
         }
-        if self.mark_build(build) {
+        if crate::update::release_build()
+            && build
+                .strip_prefix("nightly-")
+                .is_some_and(|n| n.parse::<u64>().is_ok())
+            && std::env::var_os("CI").is_none()
+            && self.mark_build(build)
+        {
             self.start(app, "repair");
+        } else {
+            let inner = self.inner.lock();
+            let recheck = inner.recheck_on_launch || inner.unverified;
+            drop(inner);
+            if recheck {
+                self.recheck_in(app, Duration::from_secs(5));
+            }
         }
     }
 
@@ -297,6 +307,7 @@ impl Support {
             if inner.job.is_some() {
                 return serde_json::to_value(&inner.status).unwrap_or(Value::Null);
             }
+            Self::stop_recheck(&mut inner);
             let (done, job) = watch::channel(false);
             let cancel = Arc::new(AtomicBool::new(false));
             inner.job = Some(job);
@@ -338,15 +349,15 @@ impl Support {
 
     /// The setup under way stopped.
     pub fn cancel(&self, app: &Arc<App>) -> Value {
-        if let Some(cancel) = self.inner.lock().cancel.clone() {
-            cancel.store(true, Ordering::Release);
-        }
+        self.close();
         self.set(app, "idle", "Claude setup cancelled.", None);
         self.status()
     }
 
     pub fn close(&self) {
-        if let Some(cancel) = self.inner.lock().cancel.clone() {
+        let mut inner = self.inner.lock();
+        Self::stop_recheck(&mut inner);
+        if let Some(cancel) = &inner.cancel {
             cancel.store(true, Ordering::Release);
         }
     }
@@ -378,10 +389,120 @@ impl Support {
     fn success(&self, app: &Arc<App>) {
         {
             let mut inner = self.inner.lock();
+            Self::stop_recheck(&mut inner);
             inner.unverified = false;
             inner.status.checked_at = Some(crate::files::now_ms());
         }
         self.set(app, "ready", "Claude is ready.", None);
+    }
+
+    // Dec 18: Busy, offline and plan-limit responses left setup in error and held messages waiting.
+    async fn passed(&self, app: &Arc<App>, error: Option<&str>, cancel: &AtomicBool) -> bool {
+        let said = error.unwrap_or_default();
+        let plan = super::plan::is_limit(said);
+        if !plan && !claude::busy_model(said) && !offline(said) {
+            return false;
+        }
+        let offset = if plan {
+            super::plan::offset_for(said).await
+        } else {
+            0
+        };
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = crate::files::now_ms();
+        let until = if plan {
+            app.agent.limit.note(said, now, offset);
+            app.agent.limit.until(now)
+        } else {
+            None
+        };
+        {
+            let mut inner = self.inner.lock();
+            inner.unverified = true;
+            inner.status.checked_at = Some(now);
+        }
+        let message = until.map_or_else(
+            || "Claude is ready.".to_owned(),
+            |at| {
+                format!(
+                    "Claude is ready. Your Claude plan is used up until {}.",
+                    super::plan::when(at, now)
+                )
+            },
+        );
+        self.set(app, "ready", &message, None);
+        self.recheck_in(app, retry_delay(now, until));
+        true
+    }
+
+    fn stop_recheck(inner: &mut Inner) {
+        if let Some(cancel) = inner.recheck.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn recheck_in(&self, app: &Arc<App>, delay: Duration) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut inner = self.inner.lock();
+            Self::stop_recheck(&mut inner);
+            inner.recheck = Some(Arc::clone(&cancel));
+        }
+        let app = Arc::downgrade(app);
+        tokio::spawn(async move {
+            // The delay ends at the launch retry, five minutes, or the plan reset.
+            tokio::time::sleep(delay).await;
+            if let Some(app) = app.upgrade() {
+                app.agent.support.recheck(&app, &cancel).await;
+            }
+        });
+    }
+
+    async fn recheck(&self, app: &Arc<App>, cancel: &AtomicBool) {
+        if cancel.load(Ordering::Acquire) || self.busy() {
+            return;
+        }
+        let binary = super::binary(app).await;
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(binary) = binary else {
+            self.set(
+                app,
+                "error",
+                "Claude Code is not installed. Choose Set up Claude to install it.",
+                None,
+            );
+            return;
+        };
+        {
+            let mut inner = self.inner.lock();
+            inner.status.path = Some(binary.to_string_lossy().into_owned());
+            inner.status.checks.clear();
+        }
+        let (ok, auth_failed, error) = self.probe(&binary, cancel).await;
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        if ok {
+            self.success(app);
+            super::resume_after_login(app).await;
+        } else if auth_failed {
+            self.set(
+                app,
+                "needs_login",
+                "Sign in to Claude to continue. Your message is saved.",
+                error,
+            );
+        } else if !self.passed(app, error.as_deref(), cancel).await {
+            if !cancel.load(Ordering::Acquire) {
+                self.set(app, "error", "Claude's test request failed.", error);
+            }
+        } else {
+            super::resume_after_login(app).await;
+        }
     }
 
     /// A command, its output (stdout and stderr) as it comes to `output`, stopped by `cancel` or after `time`.
@@ -633,7 +754,10 @@ impl Support {
             return Ok(());
         }
         if !auth_failed {
-            self.set(app, "error", "Claude's test request failed.", error);
+            if !self.passed(app, error.as_deref(), cancel).await && !cancel.load(Ordering::Acquire)
+            {
+                self.set(app, "error", "Claude's test request failed.", error);
+            }
             return Ok(());
         }
         if action == "diagnose" {
@@ -691,6 +815,11 @@ impl Support {
             self.success(app);
         } else {
             claude::use_stored_login(self.inner.lock().stored);
+            if cancel.load(Ordering::Acquire)
+                || (!auth_failed && self.passed(app, error.as_deref(), cancel).await)
+            {
+                return Ok(());
+            }
             self.set(
                 app,
                 if auth_failed { "needs_login" } else { "error" },
@@ -700,6 +829,28 @@ impl Support {
         }
         Ok(())
     }
+}
+
+fn offline(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "fetch failed",
+        "enotfound",
+        "getaddrinfo",
+        "econnrefused",
+        "etimedout",
+        "enetunreach",
+        "network",
+        "did not finish in",
+        "timed out",
+        "it didn't exit",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
+}
+
+fn retry_delay(now: u64, until: Option<u64>) -> Duration {
+    Duration::from_millis(until.unwrap_or(now).saturating_sub(now).max(300_000))
 }
 
 /// Every open panel hears the setup's status.
@@ -714,6 +865,18 @@ fn changed(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_transient_failures_wait_for_network_or_plan_reset() {
+        assert!(offline("getaddrinfo ENOTFOUND"));
+        assert!(offline("-p did not finish in 90 seconds"));
+        assert!(claude::busy_model("529 overloaded"));
+        assert!(super::super::plan::is_limit("You've hit your limit"));
+        assert!(!offline("Invalid API key"));
+        assert_eq!(retry_delay(0, None), Duration::from_secs(300));
+        assert_eq!(retry_delay(0, Some(600_000)), Duration::from_secs(600));
+        assert_eq!(retry_delay(100, Some(50)), Duration::from_secs(300));
+    }
 
     #[test]
     fn claude_nightly_attempt_is_saved_once_per_build() {

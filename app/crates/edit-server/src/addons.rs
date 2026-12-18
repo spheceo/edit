@@ -360,6 +360,21 @@ pub fn of_channel(channel: &str, which: &str) -> Vec<Effective> {
     lane(channel, which, channel_style(channel))
 }
 
+/// Dec 18: The channel page lost the titles of its active, explicitly set add-ons in the port.
+pub fn names_on(channel: &str) -> Value {
+    let forms = forms_of(channel);
+    let titles = |lane| -> Vec<_> {
+        of_channel(channel, lane)
+            .into_iter()
+            .filter(|item| item.on && item.from != "default")
+            .filter_map(|item| built_in(item.name))
+            .filter(|item| item.form == "any" || forms.contains(&item.form))
+            .map(|item| item.title)
+            .collect()
+    };
+    json!({"edit": titles("edit"), "script": titles("script")})
+}
+
 fn makes_shorts(channel: &str) -> bool {
     items_at(channel, "edit")
         .get("short-form")
@@ -550,6 +565,31 @@ pub fn parse(name: &str, text: &str) -> Result<(bool, Map<String, Value>), Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn channel_addon_names_exclude_defaults_and_unused_forms() {
+        let key = "addon-names-test";
+        let place = lane_key(key, "edit");
+        assert_eq!(names_on(key), json!({"edit": [], "script": []}));
+        let items = ["short-form", "case-research"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    Item {
+                        on: true,
+                        settings: Map::new(),
+                        from: "channel",
+                        key: place.clone(),
+                        latest: None,
+                    },
+                )
+            })
+            .collect();
+        index().write().at.insert(place.clone(), items);
+        assert_eq!(names_on(key), json!({"edit": ["Shorts"], "script": []}));
+        index().write().at.remove(&place);
+    }
+
     use super::*;
 
     #[test]

@@ -683,7 +683,7 @@ async fn channels_list_and_change_and_projects_are_made_on_them() {
 
     let page = client.get("/api/channels/case-files").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text());
-    assert_eq!(page.json()["addons"], json!([]));
+    assert_eq!(page.json()["addons"], json!({"edit": [], "script": []}));
 
     let videos = client
         .get("/api/channels/case-files/videos?order=recent")

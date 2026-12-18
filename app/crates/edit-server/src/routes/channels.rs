@@ -389,11 +389,12 @@ async fn read(State(app): State<Arc<App>>, Path(key): Path<String>) -> ApiResult
         }
         None => Value::Null,
     };
+    tokio::join!(channels::refresh(&app), crate::skills::refresh(&app));
     Ok(ok(json!({
         "channel": channels::with_made(channel),
         "taught": taught,
         "group": group,
-        "addons": [],
+        "addons": crate::addons::names_on(&own),
         "teacher": channels::teacher(&app),
     })))
 }

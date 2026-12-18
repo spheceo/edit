@@ -1,6 +1,8 @@
 //! Disk imports retain the source under its content hash. Only a verified,
 //! smaller H.265 file (or one needed for size or rate) can replace it as the
 //! export original. All writes go to private cache files, never the input.
+//! Dec 18: The Rust port still called ffprobe to inspect cloud masters after
+//! Edit stopped shipping it. Read the same fields with the engine probe.
 pub(super) mod checkpoints;
 
 use edit_engine::media::Probe;
@@ -128,25 +130,7 @@ struct Audio {
     hz: f64,
 }
 fn inspect(path: &Path) -> Result<Info, String> {
-    let argv = vec![
-        crate::config::tool("ffprobe")
-            .to_string_lossy()
-            .into_owned(),
-        "-v".into(),
-        "error".into(),
-        "-show_streams".into(),
-        "-show_format".into(),
-        "-of".into(),
-        "json".into(),
-        "-protocol_whitelist".into(),
-        "file,pipe".into(),
-        path.to_string_lossy().into_owned(),
-    ];
-    let read = crate::process::run(&argv, Duration::from_secs(120)).map_err(|e| e.to_string())?;
-    if !read.status.success() {
-        return Err(read.stderr_text());
-    }
-    let info: Value = serde_json::from_slice(&read.stdout).map_err(|e| e.to_string())?;
+    let info = edit_engine::probe::info(path)?.to_json(&path.to_string_lossy());
     let streams = info
         .get("streams")
         .and_then(Value::as_array)
@@ -534,6 +518,33 @@ pub(super) fn ownable(path: &Path, probe: &Probe) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn master_inspection_reads_local_video_with_the_engine_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.mp4");
+        let Ok(status) = std::process::Command::new(edit_engine::util::ffmpeg())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x48:r=25:d=1",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&path)
+            .status()
+        else {
+            return;
+        };
+        assert!(status.success());
+        let info = inspect(&path).unwrap();
+        assert_eq!(info.shown, (64, 48));
+        assert_eq!(info.rate, Rate(25, 1));
+        assert_eq!(info.length, 1.);
+    }
+
     #[test]
     fn rate_size_and_storage_match_existing_media() {
         for (source, out) in [

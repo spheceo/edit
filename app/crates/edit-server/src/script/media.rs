@@ -438,6 +438,7 @@ fn read_peaks(
     Ok(out)
 }
 
+// Dec 18: The Rust port used the unshipped ffprobe to check for truncated footage.
 // The last packet may be minutes before a truncated recording's advertised
 // duration. Seek to its tail first. Never scan a cloud original over HTTP.
 pub(super) async fn playable_ms(path: &Path, claimed: f64) -> f64 {
@@ -446,39 +447,22 @@ pub(super) async fn playable_ms(path: &Path, claimed: f64) -> f64 {
     }
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
+        let Ok(info) = edit_engine::probe::info_within(&path, Duration::from_secs(20)) else {
+            return claimed;
+        };
         let end = |seek: bool| {
-            let mut args = vec![tool("ffprobe"), "-v".into(), "error".into()];
-            if seek {
-                args.extend([
-                    "-read_intervals".into(),
-                    format!("{}%+3", claimed / 1000. - 2.),
-                ]);
-            }
-            args.extend([
-                "-show_entries".into(),
-                "packet=pts_time,duration_time".into(),
-                "-of".into(),
-                "csv=p=0".into(),
-                path.to_string_lossy().into_owned(),
-            ]);
-            let output =
-                crate::process::run(&args, Duration::from_secs(if seek { 20 } else { 300 }))
-                    .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            output
-                .stdout
-                .split(|b| *b == b'\n')
-                .filter_map(|line| {
-                    let mut parts = std::str::from_utf8(line).ok()?.split(',');
-                    let start = parts.next()?.parse::<f64>().ok()?;
-                    let span = parts
-                        .next()
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or_default();
-                    Some(((start + span) * 1000.).round())
+            let from = seek.then_some(claimed / 1000. - 2.);
+            let deadline =
+                std::time::Instant::now() + Duration::from_secs(if seek { 20 } else { 300 });
+            info.streams
+                .iter()
+                .filter_map(|stream| {
+                    let limit = deadline.checked_duration_since(std::time::Instant::now())?;
+                    edit_engine::probe::packets_end(&path, &stream.index.to_string(), from, limit)
+                        .ok()
+                        .flatten()
                 })
+                .map(|seconds| (seconds * 1000.).round())
                 .reduce(f64::max)
         };
         if end(true).is_some_and(|ms| ms + 2000. >= claimed) {
@@ -490,4 +474,23 @@ pub(super) async fn playable_ms(path: &Path, claimed: f64) -> f64 {
     })
     .await
     .unwrap_or(claimed)
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn playable_ms_uses_packets_instead_of_an_overstated_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sound.wav");
+        let Ok(status) = std::process::Command::new(edit_engine::util::ffmpeg())
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=3"])
+            .arg(&path)
+            .status()
+        else {
+            return;
+        };
+        assert!(status.success());
+        assert_eq!(super::playable_ms(&path, 3000.).await, 3000.);
+        assert_eq!(super::playable_ms(&path, 8000.).await, 3000.);
+    }
 }

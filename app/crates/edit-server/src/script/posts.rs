@@ -183,6 +183,7 @@ async fn download_using(
     let errors = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     let mut command = Command::new(binary);
     command
+        .args(crate::youtube_auth::runtime_args())
         .args(args(&url))
         .arg("-o")
         .arg(temp.path().join(format!("{key}.%(ext)s")))

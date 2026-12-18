@@ -76,7 +76,7 @@ pub async fn transcript(
     id: &str,
     stop: &Stop,
 ) -> Result<(String, usize, bool), NoWords> {
-    let found = youtube::words(app, id, stop).await?;
+    let found = youtube::idea_words(app, id, stop).await?;
     let text = readable(&found);
     let truncated = text.chars().count() > TRANSCRIPT_CHARS;
     let text = if truncated {

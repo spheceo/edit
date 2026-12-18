@@ -2499,7 +2499,10 @@ async fn research_collects_found_images_for_review() {
 
 #[tokio::test]
 async fn new_script_uses_relay_then_proxy_and_does_not_block_on_a_bot_check() {
-    use edit_server::script::{imports::check_videos, sources::fetch_video};
+    use edit_server::script::{
+        imports::check_videos,
+        sources::{fetch_sound, fetch_video},
+    };
     let _turn = SERIAL.lock().await;
     let (base, _world) = mock().await;
     let home = Home::new();
@@ -2518,6 +2521,8 @@ case "$*" in
 esac
 case "$*" in
   *--skip-download*) echo '{"title":"Checked","duration":120}'; exit 0 ;;
+  *--proxy*eeeeeeeeeee*) ;;
+  *eeeeeeeeeee*) echo "ERROR: Connection lost" >&2; exit 1 ;;
   *--proxy*) echo "ERROR: HTTP Error 403" >&2; exit 1 ;;
 esac
 while [ "$1" != "-o" ]; do [ "$#" -gt 0 ] || exit 2; shift; done
@@ -2541,6 +2546,56 @@ echo footage > "$2"
         .await
         .unwrap();
     assert_eq!(std::fs::read_to_string(dest).unwrap().trim(), "footage");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let footage: Vec<_> = calls
+        .lines()
+        .filter(|line| line.contains("--newline"))
+        .collect();
+    assert_eq!(footage.len(), 1);
+    assert!(!footage[0].contains("--proxy"));
+    assert!(footage[0].contains("height<=1080"));
+    // Both entry points use the same runtime when Edit finds one.
+    let question = calls
+        .lines()
+        .find(|line| line.contains("--skip-download"))
+        .unwrap();
+    assert_eq!(
+        question.contains("--js-runtimes"),
+        footage[0].contains("--js-runtimes")
+    );
+
+    fetch_video(
+        &client.app,
+        "https://youtu.be/eeeeeeeeeee",
+        &scratch.path().join("retry.mp4"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let retry: Vec<_> = calls
+        .lines()
+        .filter(|line| line.contains("eeeeeeeeeee"))
+        .collect();
+    assert_eq!(retry.len(), 3);
+    assert!(retry[..2].iter().all(|line| !line.contains("--proxy")));
+    assert!(retry[2].contains("--proxy") && retry[2].contains("height<=720"));
+
+    let sound = fetch_sound(&client.app, "aaaaaaaaaaa", &scratch.path().join("sound"))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(sound).unwrap().trim(), "footage");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let audio: Vec<_> = calls
+        .lines()
+        .filter(|line| line.contains("ba[ext=m4a]/ba/b"))
+        .collect();
+    assert_eq!(audio.len(), 4);
+    assert!(audio[..3]
+        .iter()
+        .all(|line| line.contains("--proxy") && line.contains("--newline")));
+    assert!(!audio[3].contains("--proxy"));
     let refused = check_videos(&client.app, &["https://youtu.be/bbbbbbbbbbb".into()])
         .await
         .unwrap();
@@ -2575,12 +2630,17 @@ echo footage > "$2"
         .filter(|line| line.contains("--cookies-from-browser"))
         .collect();
     assert_eq!(signed.len(), 2);
+    // The bot check on the question also cools down anonymous direct downloads.
+    let gated_downloads: Vec<_> = all
+        .lines()
+        .filter(|line| line.contains("--newline") && line.contains("ccccccccccc"))
+        .collect();
+    assert_eq!(gated_downloads.len(), 2);
+    assert!(gated_downloads[0].contains("--proxy"));
+    assert!(gated_downloads[1].contains("--cookies-from-browser"));
     assert!(signed
         .iter()
         .all(|line| !line.contains("--proxy") && line.contains("ccccccccccc")));
-    assert!(calls
-        .lines()
-        .any(|line| line.contains("--proxy") && line.contains("--newline")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

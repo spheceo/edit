@@ -4,7 +4,7 @@
 //! Nov 10: "we can use the Mac ip but sparingly"). A case's words are its English captions, the best track chosen as
 //! youtube_words.ts chooses it, kept in `cache/youtube-captions/<id>/` for every later reader.
 //!
-//! Managed yt-dlp updates require an independently pinned checksum (youtube_auth.rs).
+//! Managed yt-dlp updates verify the release checksum (youtube_auth.rs).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -256,6 +256,8 @@ pub(crate) fn refused(stderr: &str) -> bool {
 
 /// Asks YouTube about `target` with yt-dlp `args`, through the proxy first, then straight (sparing of this machine's
 /// address), until `answered` says a try was.
+// Dec 18: The Rust port omitted the player challenge runtime and never
+// refreshed managed yt-dlp when a question exposed an outdated extractor.
 pub async fn ask(
     app: &App,
     target: &str,
@@ -275,19 +277,19 @@ pub async fn ask(
         });
     };
     let base = proxy_url(app).await;
-    let refused_lately = || now() - *STRAIGHT_REFUSED.lock() < TURNED_AWAY_MS;
     let mut queue: Vec<Way> = Vec::new();
     if !base.is_empty() {
         queue.extend(std::iter::repeat_n(Way::Proxy, PROXY_TRIES));
     }
-    if !refused_lately() {
+    if !cooling_down() {
         queue.push(Way::Straight);
     }
-    let mut last = if refused_lately() {
+    let mut last = if cooling_down() {
         "YouTube turned this computer away a few minutes ago".to_owned()
     } else {
         "the YouTube proxy isn't available".to_owned()
     };
+    let mut refreshed = false;
     for (at, way) in queue.iter().enumerate() {
         if stop.is_some_and(Stop::stopped) {
             return Err(Unanswered {
@@ -305,49 +307,69 @@ pub async fn ask(
         } else {
             None
         };
-        if *way == Way::Straight && refused_lately() {
+        if *way == Way::Straight && cooling_down() {
             last = "YouTube turned this computer away a few minutes ago".to_owned();
             continue;
         }
-        let mut command = tokio::process::Command::new(&binary);
-        if *way == Way::Proxy {
-            command.arg("--proxy").arg(&proxy);
-        }
-        command
-            .args(args)
-            .arg(&url)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let run = tokio::time::timeout(Duration::from_secs(120), command.output());
-        let output = match stop {
-            Some(stop) => tokio::select! {
-                output = run => output,
-                () = stop.wait() => return Err(Unanswered { message: "Stopped.".to_owned(), gone: false }),
-            },
-            None => run.await,
-        };
-        let asked = match output {
-            Ok(Ok(output)) => Asked {
-                way: *way,
-                proxy,
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                code: output.status.code().unwrap_or(-1),
-            },
-            Ok(Err(error)) => Asked {
-                way: *way,
-                proxy,
-                stdout: String::new(),
-                stderr: format!("ERROR: {error}"),
-                code: -1,
-            },
-            Err(_) => Asked {
-                way: *way,
-                proxy,
-                stdout: String::new(),
-                stderr: "ERROR: YouTube took too long to answer and was timed out".to_owned(),
-                code: -1,
-            },
+        let (asked, answered) = loop {
+            let mut command = tokio::process::Command::new(&binary);
+            if *way == Way::Proxy {
+                command.arg("--proxy").arg(&proxy);
+            }
+            command
+                .args(crate::youtube_auth::runtime_args())
+                .args(args)
+                .arg(&url)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let run = tokio::time::timeout(Duration::from_secs(120), command.output());
+            let output = match stop {
+                Some(stop) => tokio::select! {
+                    output = run => output,
+                    () = stop.wait() => return Err(Unanswered { message: "Stopped.".to_owned(), gone: false }),
+                },
+                None => run.await,
+            };
+            let asked = match output {
+                Ok(Ok(output)) => Asked {
+                    way: *way,
+                    proxy: proxy.clone(),
+                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    code: output.status.code().unwrap_or(-1),
+                },
+                Ok(Err(error)) => Asked {
+                    way: *way,
+                    proxy: proxy.clone(),
+                    stdout: String::new(),
+                    stderr: format!("ERROR: {error}"),
+                    code: -1,
+                },
+                Err(_) => Asked {
+                    way: *way,
+                    proxy: proxy.clone(),
+                    stdout: String::new(),
+                    stderr: "ERROR: YouTube took too long to answer and was timed out".to_owned(),
+                    code: -1,
+                },
+            };
+            let accepted = answered(&asked);
+            if !accepted && !refreshed {
+                if let Some(refresh) = crate::youtube_auth::after_failure(&binary, &asked.stderr) {
+                    refreshed = true;
+                    let result = match stop {
+                        Some(stop) => tokio::select! {
+                            result = refresh => result,
+                            () = stop.wait() => return Err(Unanswered { message: "Stopped.".to_owned(), gone: false }),
+                        },
+                        None => refresh.await,
+                    };
+                    if result.unwrap_or(false) {
+                        continue;
+                    }
+                }
+            }
+            break (asked, accepted);
         };
         if line.is_some() {
             // The next straight ask a rest after this one.
@@ -357,7 +379,7 @@ pub async fn ask(
             });
             drop(rest);
         }
-        if answered(&asked) {
+        if answered {
             if *way == Way::Straight {
                 *STRAIGHT_REFUSED.lock() = i64::MIN / 2;
             }
@@ -365,7 +387,7 @@ pub async fn ask(
         }
         last = error_line(&asked.stderr);
         if *way == Way::Straight && refused(&asked.stderr) {
-            *STRAIGHT_REFUSED.lock() = now();
+            turned_away();
         }
         if gone(&asked.stderr) {
             return Err(Unanswered {
@@ -763,14 +785,55 @@ async fn read(app: &App, id: &str, stop: &Stop) -> Result<Option<Transcript>, Un
     Ok(have())
 }
 
-/// The video's words: its captions, else why there are none (gone, turned away for now, or none to be had).
+// Dec 18: The Rust port stopped at missing English captions. Ideas can
+// still use the video's words by hearing its downloaded sound.
+pub(super) async fn idea_words(
+    app: &Arc<App>,
+    id: &str,
+    stop: &Stop,
+) -> Result<Transcript, NoWords> {
+    words_with(app, id, stop, true).await
+}
+
 pub async fn words(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Transcript, NoWords> {
+    words_with(app, id, stop, false).await
+}
+
+async fn words_with(app: &App, id: &str, stop: &Stop, hear: bool) -> Result<Transcript, NoWords> {
     let hook = app.ideas.hooks.lock().words.clone();
     if let Some(hook) = hook {
         return hook(id.to_owned()).await;
     }
-    match read(app, id, stop).await {
+    words_or_hear(read(app, id, stop).await, hear, || async {
+        let result = tokio::select! {
+            result = hear_sound(app, id) => result,
+            () = stop.wait() => Err("Stopped.".to_owned()),
+        };
+        match result {
+            Ok(words) => words,
+            Err(error) => {
+                diag::warn(
+                    "ideas",
+                    &format!("{id}: hearing it in place of captions: {error}"),
+                );
+                None
+            }
+        }
+    })
+    .await
+}
+
+async fn words_or_hear(
+    captions: Result<Option<Transcript>, Unanswered>,
+    listen: bool,
+    hear: impl AsyncFnOnce() -> Option<Transcript>,
+) -> Result<Transcript, NoWords> {
+    match captions {
         Ok(Some(found)) => Ok(found),
+        Ok(None) if listen => hear().await.ok_or_else(|| NoWords {
+            message: "This video has no English captions, and nothing was heard in its sound.".to_owned(),
+            turned_away: false,
+        }),
         Ok(None) => Err(NoWords {
             message: "This video has no English captions.".to_owned(),
             turned_away: false,
@@ -784,6 +847,41 @@ pub async fn words(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Transcript, 
             turned_away: true,
         }),
     }
+}
+
+async fn hear_sound(app: &App, id: &str) -> Result<Option<Transcript>, String> {
+    let folder = app.store.home().join("cache/youtube-captions").join(id);
+    let target = folder.join("heard-v1.json");
+    let _writer = app.ideas.downloads.gate(&target).lock_owned().await;
+    let kept = || Transcript::read(&target).filter(|found| !found.words.is_empty());
+    if let Some(words) = kept() {
+        return Ok(Some(words));
+    }
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .map_err(|error| error.to_string())?;
+    let sound = tempfile::tempdir_in(&folder).map_err(|error| error.to_string())?;
+    let path = crate::script::sources::fetch_sound(app, id, sound.path()).await?;
+    use crate::script::speech;
+    let audio = path.clone();
+    let apple_length = tokio::task::spawn_blocking(move || {
+        speech::helper()?;
+        let duration = edit_engine::probe::info(&audio)
+            .ok()
+            .and_then(|info| info.format.duration)
+            .unwrap_or_default();
+        Some(duration * 1000.)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Some(length_ms) = apple_length {
+        speech::hear(&path, &target, length_ms, None).await?;
+    } else {
+        crate::transcribe::transcribe_file(app, &path.to_string_lossy(), &target, &[], false)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+    }
+    Ok(kept())
 }
 
 /// Scripts cut at individual words. Line-timed cues are useful only for reading.
@@ -802,6 +900,32 @@ pub(crate) async fn timed_words(app: &App, id: &str) -> Option<Transcript> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_an_idea_with_confirmed_missing_captions_hears_the_sound() {
+        let heard = parse(&json!({
+            "events": [{
+                "tStartMs": 0,
+                "dDurationMs": 1000,
+                "segs": [{ "utf8": "Hello", "tOffsetMs": 0 }]
+            }]
+        }))
+        .unwrap();
+        let found = words_or_hear(Ok(None), true, || async { Some(heard) }).await;
+        assert_eq!(found.ok().unwrap().words.len(), 1);
+        assert!(words_or_hear(Ok(None), false, || async {
+            panic!("heard a captions-only use")
+        })
+        .await
+        .is_err());
+        let refused = Err(Unanswered {
+            message: "bot check".into(),
+            gone: false,
+        });
+        let found =
+            words_or_hear(refused, true, || async { panic!("heard a refused video") }).await;
+        assert!(found.err().unwrap().turned_away);
+    }
 
     #[test]
     fn a_wait_is_scoped_to_its_download() {

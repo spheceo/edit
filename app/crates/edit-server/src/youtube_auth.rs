@@ -280,9 +280,10 @@ pub fn ytdlp(home: &Path) -> Option<PathBuf> {
     }
     let own = home.join("bin").join("yt-dlp");
     if stale(&own) {
-        freshen_soon(&own, false);
+        let _ = freshen_soon(&own, false);
     }
     if own.is_file() {
+        OWN.lock().insert(own.clone());
         return Some(own);
     }
     which("yt-dlp")
@@ -300,8 +301,10 @@ pub(crate) async fn download_binary(home: &Path) -> Option<PathBuf> {
     }
     let own = home.join("bin").join("yt-dlp");
     if own.is_file() {
+        // The installed copy is managed even before the first refresh after a restart.
+        OWN.lock().insert(own.clone());
         if stale(&own) {
-            freshen_soon(&own, false);
+            let _ = freshen_soon(&own, false);
         }
         return Some(own);
     }
@@ -325,12 +328,26 @@ pub(crate) async fn download_binary(home: &Path) -> Option<PathBuf> {
     }
 }
 
-/// After a failed run: when yt-dlp's words say it's too old for what YouTube does now and it was Edit's own copy,
-/// the newest release is fetched at once, so the download's next try has it.
-pub(crate) fn after_failure(binary: &Path, said: &str) {
-    if outdated(said) && OWN.lock().contains(binary) {
-        freshen_soon(binary, true);
+#[tokio::test]
+async fn a_previously_installed_downloader_is_managed_on_first_use() {
+    if std::env::var_os("EDIT_YTDLP").is_some() {
+        return;
     }
+    let home = tempfile::tempdir().unwrap();
+    let own = home.path().join("bin/yt-dlp");
+    std::fs::create_dir_all(home.path().join("bin")).unwrap();
+    std::fs::write(&own, b"stand-in").unwrap();
+    assert_eq!(download_binary(home.path()).await, Some(own.clone()));
+    assert!(OWN.lock().remove(&own));
+}
+
+/// Starts a refresh when a failed run says Edit's copy of yt-dlp is outdated.
+/// A question can await it before retrying the same route.
+pub(crate) fn after_failure(binary: &Path, said: &str) -> Option<tokio::task::JoinHandle<bool>> {
+    if outdated(said) && OWN.lock().contains(binary) {
+        return freshen_soon(binary, true);
+    }
+    None
 }
 
 /// Whether yt-dlp's words say it's out of date for what YouTube does now (a newer yt-dlp is the fix).
@@ -362,19 +379,19 @@ fn stale(path: &Path) -> bool {
 }
 
 /// `freshen` in the background, when there's a runtime to run it on.
-fn freshen_soon(own: &Path, force: bool) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
+fn freshen_soon(own: &Path, force: bool) -> Option<tokio::task::JoinHandle<bool>> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
     let own = own.to_owned();
-    runtime.spawn(async move {
+    Some(runtime.spawn(async move {
         if let Err(error) = freshen(&own, force).await {
             diag::warn(
                 "youtube",
                 &format!("checking for a newer yt-dlp: {}", diag::scrub(&error)),
             );
+            return false;
         }
-    });
+        true
+    }))
 }
 
 /// Brings Edit's yt-dlp at `own` up to the newest release, checked against the release's SHA2-256SUMS: only that small

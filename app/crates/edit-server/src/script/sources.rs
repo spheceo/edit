@@ -300,7 +300,6 @@ pub(super) async fn probe(app: &App, url: &str) -> Result<Details, String> {
         }
     }
     let mut args = base_args();
-    args.extend(crate::youtube_auth::runtime_args());
     args.extend(["--skip-download".into(), "--dump-single-json".into()]);
     let read = |s: &str| {
         serde_json::from_str::<Value>(s)
@@ -330,6 +329,7 @@ pub(super) async fn probe(app: &App, url: &str) -> Result<Details, String> {
         Err(_) => {}
     }
     let mut argv = vec![binary(app).await?.to_string_lossy().into_owned()];
+    argv.extend(crate::youtube_auth::runtime_args());
     argv.extend(args);
     argv.extend(sign_in().await?);
     argv.push(format!("https://www.youtube.com/watch?v={id}"));
@@ -408,18 +408,45 @@ async fn pause(ms: u64, stop: Option<&AtomicBool>) -> Result<(), String> {
     }
 }
 
-/// Downloads the YouTube video at `url` to `dest` once per destination: through the proxy (a fresh address each
-/// try), then straight. A wave retry is only for a refusal on every route. When every route met YouTube's bot check,
-/// one try with this computer's Chrome sign-in, straight: Dec 18, the proxy's addresses met it 3 times in 3 for
-/// "When Cops Made Unforgivable Mistakes!"'s footage (six of its eight videos) and the sign-in got through. Only then,
-/// so a person's account is used for the videos nothing else gets, never through the proxy, and never for a missing
-/// format, a network error or a rate limit.
+// Dec 18: The Rust port put the paid 720p proxy first for footage and timed
+// sound out as a question. Downloads share the stall watch and route policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Download {
+    Video,
+    Sound,
+}
+
+impl Download {
+    fn direct_attempt(self, attempt: usize, proxies: usize) -> bool {
+        match self {
+            Self::Video => attempt < 2,
+            Self::Sound => attempt == proxies,
+        }
+    }
+
+    fn attempts(self, proxies: usize) -> usize {
+        proxies + if self == Self::Video { 2 } else { 1 }
+    }
+}
+
+/// Downloads the YouTube video at `url` to `dest` once per destination.
 pub async fn fetch_video(
     app: &App,
     url: &str,
     dest: &Path,
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    fetch(app, url, dest, on_percent, stop, Download::Video).await
+}
+
+async fn fetch(
+    app: &App,
+    url: &str,
+    dest: &Path,
+    on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    stop: Option<Arc<AtomicBool>>,
+    download: Download,
 ) -> Result<(), String> {
     let _writer = app.ideas.downloads.gate(dest).lock_owned().await;
     if dest.is_file() && std::fs::metadata(dest).is_ok_and(|meta| meta.len() > 0) {
@@ -438,17 +465,37 @@ pub async fn fetch_video(
     let mut signed_in_tried = false;
     for pass in 0..=4 {
         let mut all_refused = true;
-        for attempt in 0..=attempts {
+        for attempt in 0..download.attempts(attempts) {
             pause(0, stop.as_deref()).await?;
-            let proxy = (attempt < attempts).then(|| youtube::session(&base));
+            let proxy =
+                (!download.direct_attempt(attempt, attempts)).then(|| youtube::session(&base));
             if proxy.is_none() && youtube::cooling_down() {
                 continue;
             }
             let route = proxy.as_deref().map_or(Route::Direct, Route::Proxy);
-            match fetch_through(app, &url, dest, on_percent.clone(), stop.clone(), route).await {
+            match fetch_through(
+                app,
+                &url,
+                dest,
+                on_percent.clone(),
+                stop.clone(),
+                route,
+                download,
+            )
+            .await
+            {
                 Ok(()) => return Ok(()),
-                Err(error) if restricted(&error) => {
-                    return fetch_through(app, &url, dest, on_percent, stop, Route::SignedIn).await;
+                Err(error) if download == Download::Video && restricted(&error) => {
+                    return fetch_through(
+                        app,
+                        &url,
+                        dest,
+                        on_percent,
+                        stop,
+                        Route::SignedIn,
+                        download,
+                    )
+                    .await;
                 }
                 Err(error) => {
                     last = crate::links::scrubbed(&error);
@@ -463,10 +510,25 @@ pub async fn fetch_video(
                 }
             }
         }
-        if all_refused && !signed_in_tried && bot_check(&last) && signed_in().await {
+        if download == Download::Video
+            && all_refused
+            && !signed_in_tried
+            && bot_check(&last)
+            && signed_in().await
+        {
             signed_in_tried = true;
             let route = Route::SignedIn;
-            match fetch_through(app, &url, dest, on_percent.clone(), stop.clone(), route).await {
+            match fetch_through(
+                app,
+                &url,
+                dest,
+                on_percent.clone(),
+                stop.clone(),
+                route,
+                download,
+            )
+            .await
+            {
                 Ok(()) => {
                     crate::diag::info(
                         "youtube",
@@ -489,7 +551,7 @@ pub async fn fetch_video(
         let Some(minutes) = [2, 5, 10, 15].get(pass) else {
             break;
         };
-        if !all_refused {
+        if !all_refused || download == Download::Sound {
             break;
         }
         let wait = minutes * 60_000u64;
@@ -515,7 +577,16 @@ pub async fn fetch_with_ytdlp(
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     let _writer = app.ideas.downloads.gate(dest).lock_owned().await;
-    fetch_through(app, url, dest, on_percent, stop, Route::Direct).await
+    fetch_through(
+        app,
+        url,
+        dest,
+        on_percent,
+        stop,
+        Route::Direct,
+        Download::Video,
+    )
+    .await
 }
 
 enum Route<'a> {
@@ -531,6 +602,7 @@ async fn fetch_through(
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
     route: Route<'_>,
+    download: Download,
 ) -> Result<(), String> {
     if tokio::fs::metadata(dest)
         .await
@@ -546,15 +618,22 @@ async fn fetch_through(
     // A changed source or format must not resume an unrelated partial file.
     use sha2::{Digest, Sha256};
     let proxy = matches!(route, Route::Proxy(_));
-    let (format, retries) = if proxy {
+    let (format, retries) = if download == Download::Sound {
+        ("ba[ext=m4a]/ba/b", if proxy { "1" } else { "5" })
+    } else if proxy {
         ("bv*[vcodec^=avc1][height<=720][protocol=https]+ba[ext=m4a][protocol=https]/b[vcodec^=avc1][ext=mp4][height<=720]/bv*[height<=720]+ba/b[height<=720][vcodec!=none]","1")
     } else if video_id(url).is_some() {
-        ("bv*[vcodec^=avc1][height<=1080][protocol=https]+ba[ext=m4a][protocol=https]/b[vcodec^=avc1][ext=mp4]/bv*[height<=1080]+ba/b[vcodec!=none]","5")
+        ("bv*[vcodec^=avc1][height<=1080][protocol=https]+ba[ext=m4a][protocol=https]/b[vcodec^=avc1][ext=mp4][height<=1080]/bv*[height<=1080]+ba/b[height<=1080][vcodec!=none]","5")
     } else {
         ("bv*+ba/b", "5")
     };
     let digest = Sha256::digest(format!("{url}\0{format}").as_bytes());
-    let partial = dest.with_extension(format!("downloading-{digest:x}.mp4"));
+    let partial_extension = if download == Download::Video {
+        "mp4"
+    } else {
+        "media"
+    };
+    let partial = dest.with_extension(format!("downloading-{digest:x}.{partial_extension}"));
     let _ = tokio::fs::remove_file(&partial).await;
     let mut argv = vec![binary(app).await?.to_string_lossy().into_owned()];
     argv.extend(base_args());
@@ -704,10 +783,10 @@ async fn download_once(
                 .await
                 .map_err(|error| error.to_string())
         }
-        Ok(status) if status.success() => Err("yt-dlp did not produce a video".to_owned()),
+        Ok(status) if status.success() => Err("yt-dlp did not produce a media file".to_owned()),
         Ok(_) => {
             if let Some(binary) = argv.first() {
-                crate::youtube_auth::after_failure(Path::new(binary), &said);
+                let _ = crate::youtube_auth::after_failure(Path::new(binary), &said);
             }
             Err(youtube::error_line(&said))
         }
@@ -719,49 +798,37 @@ async fn download_once(
     landed
 }
 
-/// YouTube video `id`'s sound alone, into `folder`: the file it made. Asked as the ideas' videos are (the proxy
-/// first, this computer's address sparingly), each try two minutes at most.
+/// YouTube sound uses the sparing download routes for research and ideas.
 pub async fn fetch_sound(app: &App, id: &str, folder: &Path) -> Result<PathBuf, String> {
-    tokio::fs::create_dir_all(folder)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut args = base_args();
-    args.extend([
-        "-f".to_owned(),
-        "ba[ext=m4a]/ba/b".to_owned(),
-        "--continue".to_owned(),
-        "-o".to_owned(),
-        folder.join("%(id)s.%(ext)s").to_string_lossy().into_owned(),
-    ]);
-    crate::ideas::youtube::ask(app, id, &args, |tried| tried.code == 0, None)
-        .await
-        .map_err(|error| error.message)?;
-    let mut files = tokio::fs::read_dir(folder)
-        .await
-        .map_err(|error| error.to_string())?;
-    while let Ok(Some(file)) = files.next_entry().await {
-        if file.path().file_stem().is_none_or(|stem| stem != id)
-            || file
-                .path()
-                .extension()
-                .is_none_or(|ext| ext == "part" || ext == "json")
-        {
-            continue;
-        }
-        if file
-            .metadata()
-            .await
-            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-        {
-            return Ok(file.path());
-        }
-    }
-    Err(format!("YouTube video {id}'s sound couldn't be downloaded"))
+    let url = format!("https://www.youtube.com/watch?v={id}");
+    let id = video_id(&url)
+        .filter(|found| found == id)
+        .ok_or("Invalid YouTube video ID.")?;
+    // yt-dlp chooses the original audio container and FFmpeg detects it from the bytes.
+    let dest = folder.join(format!("{id}.media"));
+    fetch(app, &url, &dest, None, None, Download::Sound).await?;
+    Ok(dest)
 }
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
+    #[test]
+    fn footage_tries_direct_twice_before_the_proxy_and_sound_is_sparing() {
+        use super::Download;
+        let direct = |download: Download, proxies| {
+            (0..download.attempts(proxies))
+                .map(|attempt| download.direct_attempt(attempt, proxies))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            direct(Download::Video, 3),
+            [true, true, false, false, false]
+        );
+        assert_eq!(direct(Download::Video, 0), [true, true]);
+        assert_eq!(direct(Download::Sound, 3), [false, false, false, true]);
+    }
+
     #[test]
     fn ten_minutes_of_silence_excludes_suspension_and_resets_on_progress() {
         let mut watch = DownloadWatch::default();

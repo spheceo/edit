@@ -162,9 +162,10 @@ pub(super) struct Movie {
 /// Whether a file starts like an MP4 or MOV (its first box's type).
 pub(super) fn looks_like(path: &Path) -> bool {
     let mut head = [0u8; 8];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(&mut head))
-        .is_ok()
+    path.is_file()
+        && File::open(path)
+            .and_then(|mut file| file.read_exact(&mut head))
+            .is_ok()
         && matches!(
             &head[4..8],
             b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide" | b"skip" | b"pnot"
@@ -246,6 +247,17 @@ fn rescale(a: i64, b: i64, c: i64) -> i64 {
 
 impl Movie {
     pub(super) fn open(path: &Path) -> Result<Movie, Unsure> {
+        Self::open_tracks(path, false)
+    }
+
+    /// The first video track's sample table, including its edit list. Chapters
+    /// and other tracks need no demuxing to read an export's picture index.
+    pub(super) fn picture_index(path: &Path) -> Result<Movie, Unsure> {
+        Self::open_tracks(path, true)
+    }
+
+    fn open_tracks(path: &Path, picture_only: bool) -> Result<Movie, Unsure> {
+        crate::util::check_cancel()?;
         let mut file = File::open(path).map_err(|error| error.to_string())?;
         let size = file.metadata().map_err(|error| error.to_string())?.len();
         let mut at = 0u64;
@@ -253,6 +265,7 @@ impl Movie {
         let mut isom = false;
         let mut qt_brand = false;
         while at + 8 <= size {
+            crate::util::check_cancel()?;
             let mut head = [0u8; 16];
             file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
             let want = (size - at).min(16) as usize;
@@ -306,7 +319,11 @@ impl Movie {
                     let mut body = vec![0u8; (box_size - header) as usize];
                     file.seek(SeekFrom::Start(at + header))
                         .map_err(|e| e.to_string())?;
-                    file.read_exact(&mut body).map_err(|e| e.to_string())?;
+                    // A large index on external storage can take several reads.
+                    for block in body.chunks_mut(256 * 1024) {
+                        crate::util::check_cancel()?;
+                        file.read_exact(block).map_err(|e| e.to_string())?;
+                    }
                     moov = Some(body);
                 }
                 b"mdat" | b"free" | b"skip" | b"wide" | b"pnot" | b"junk" | b"PICT" => {}
@@ -348,10 +365,13 @@ impl Movie {
                     }
                 }
                 b"trak" => {
-                    let track = read_trak(body, isom, qt_brand, &movie_matrix)?;
+                    if picture_only && (!movie.tracks.is_empty() || !has_video_handler(body)?) {
+                        continue;
+                    }
+                    let track = read_trak(body, isom, qt_brand, &movie_matrix, picture_only)?;
                     movie.tracks.push(track);
                 }
-                b"udta" | b"meta" => check_metadata(body)?,
+                b"udta" | b"meta" if !picture_only => check_metadata(body)?,
                 b"mvex" => return Err("a fragmented file".into()),
                 b"cmov" => return Err("a compressed moov".into()),
                 b"uuid" => return Err("a uuid box in moov".into()),
@@ -365,7 +385,11 @@ impl Movie {
         for track in &mut movie.tracks {
             finish_trak(track, global_scale)?;
         }
+        if picture_only {
+            return Ok(movie);
+        }
         for track in &mut movie.tracks {
+            crate::util::check_cancel()?;
             read_codec(&mut file, track)?;
         }
         // mov_read_header's last word on the frame rate (ff_rfps_calculate).
@@ -411,61 +435,70 @@ impl Movie {
     /// whole recording, and reading stops there). `None`: not read this way
     /// (`select` names several streams, or one FFmpeg re-parses).
     fn packets(&self, select: &str) -> Option<Vec<Packet>> {
+        Some(self.indexed_packets(select)?.collect())
+    }
+
+    pub(super) fn indexed_packets(
+        &self,
+        select: &str,
+    ) -> Option<impl Iterator<Item = Packet> + '_> {
         let index = self.by_select(select)?;
         let track = self.plain(select)?;
         let tb = 1.0 / track.time_scale as f64;
-        let mut out = Vec::with_capacity(track.entries.len());
         let (mut tts_index, mut tts_sample) = (0usize, 0i64);
-        for (current, entry) in track.entries.iter().enumerate() {
-            if entry.pos >= self.size {
-                break;
-            }
-            let dts = entry.timestamp;
-            let mut duration = 0i64;
-            let tts = track.tts.get(tts_index).copied();
-            if track.stts_present {
-                if let Some(tts) = tts {
-                    duration = tts.duration;
-                }
-            }
-            let pts = match tts {
-                Some(tts) if track.ctts_present => dts + track.dts_shift + tts.offset,
-                _ => {
-                    if duration == 0 {
-                        let next = track
-                            .entries
-                            .get(current + 1)
-                            .map_or(track.duration, |next| next.timestamp);
-                        if next >= dts {
-                            duration = next - dts;
+        Some(
+            track
+                .entries
+                .iter()
+                .take_while(|entry| entry.pos < self.size && !crate::util::cancelled())
+                .enumerate()
+                .map(move |(current, entry)| {
+                    let dts = entry.timestamp;
+                    let mut duration = 0i64;
+                    let tts = track.tts.get(tts_index).copied();
+                    if track.stts_present {
+                        if let Some(tts) = tts {
+                            duration = tts.duration;
                         }
                     }
-                    dts
-                }
-            };
-            if let Some(tts) = tts {
-                tts_sample += 1;
-                if tts.count == tts_sample {
-                    tts_index += 1;
-                    tts_sample = 0;
-                }
-            }
-            out.push(Packet {
-                stream: index,
-                pts: Some(super::six(pts as f64 * tb)),
-                dts: Some(super::six(dts as f64 * tb)),
-                duration: Some(super::six(duration as f64 * tb)),
-                key: entry.flags & KEYFRAME != 0,
-                discard: entry.flags & DISCARD != 0,
-            });
-        }
-        Some(out)
+                    let pts = match tts {
+                        Some(tts) if track.ctts_present => dts + track.dts_shift + tts.offset,
+                        _ => {
+                            if duration == 0 {
+                                let next = track
+                                    .entries
+                                    .get(current + 1)
+                                    .map_or(track.duration, |next| next.timestamp);
+                                if next >= dts {
+                                    duration = next - dts;
+                                }
+                            }
+                            dts
+                        }
+                    };
+                    if let Some(tts) = tts {
+                        tts_sample += 1;
+                        if tts.count == tts_sample {
+                            tts_index += 1;
+                            tts_sample = 0;
+                        }
+                    }
+                    Packet {
+                        stream: index,
+                        pts: Some(super::six(pts as f64 * tb)),
+                        dts: Some(super::six(dts as f64 * tb)),
+                        duration: Some(super::six(duration as f64 * tb)),
+                        key: entry.flags & KEYFRAME != 0,
+                        discard: entry.flags & DISCARD != 0,
+                    }
+                }),
+        )
     }
 
     /// The first packet of `select` ffprobe reads (its times: its key flag
     /// can be the parser's, which isn't read here).
     pub(super) fn first_packet(&self, select: &str) -> Option<Option<Packet>> {
-        Some(self.packets(select)?.into_iter().next())
+        Some(self.indexed_packets(select)?.next())
     }
 
     /// Where the last of `select`'s packets ends (pts + duration, the most of
@@ -526,11 +559,23 @@ fn check_metadata(body: &[u8]) -> Result<(), Unsure> {
     Ok(())
 }
 
+fn has_video_handler(track: &[u8]) -> Result<bool, Unsure> {
+    for (kind, body) in boxes(track)? {
+        if &kind == b"mdia" {
+            return Ok(boxes(body)?
+                .iter()
+                .any(|(kind, body)| kind == b"hdlr" && body.get(8..12) == Some(b"vide")));
+        }
+    }
+    Ok(false)
+}
+
 fn read_trak(
     body: &[u8],
     isom: bool,
     qt_brand: bool,
     movie_matrix: &[[i64; 3]; 3],
+    picture_only: bool,
 ) -> Result<Track, Unsure> {
     let mut track = Track {
         kind: Kind::Data,
@@ -672,14 +717,14 @@ fn read_trak(
                     }
                 }
             }
-            b"tref" => {
+            b"tref" if !picture_only => {
                 for (kind, _) in boxes(body)? {
                     if &kind == b"chap" {
                         return Err("a chapter track reference".into());
                     }
                 }
             }
-            b"udta" | b"meta" => check_metadata(body)?,
+            b"udta" | b"meta" if !picture_only => check_metadata(body)?,
             _ => {}
         }
     }
@@ -1417,6 +1462,7 @@ fn build_index(track: &mut Track, global_scale: i64) -> Result<(), Unsure> {
         let mut entries = Vec::with_capacity(sample_count);
         let (mut stsc_index, mut stss_index, mut current_sample) = (0usize, 0usize, 0usize);
         for (i, &chunk) in track.chunks.iter().enumerate() {
+            crate::util::check_cancel()?;
             let mut offset = chunk;
             while track
                 .stsc
@@ -1539,7 +1585,7 @@ fn build_index(track: &mut Track, global_scale: i64) -> Result<(), Unsure> {
         track.stts_present = false;
         track.entries = entries;
     }
-    fix_index(track, global_scale);
+    fix_index(track, global_scale)?;
     // A video track's start is its first picture's (mov_build_index); any
     // other's is its first packet's, as reading it says
     // (update_initial_timestamps): the same sum, as a packet's pts is.
@@ -1653,9 +1699,9 @@ fn prev_closest(
 }
 
 /// mov_fix_index: the edit list applied to the index.
-fn fix_index(track: &mut Track, global_scale: i64) {
+fn fix_index(track: &mut Track, global_scale: i64) -> Result<(), Unsure> {
     if track.elst.is_empty() || track.entries.is_empty() {
-        return;
+        return Ok(());
     }
     let old = std::mem::take(&mut track.entries);
     let old_tts = std::mem::take(&mut track.tts);
@@ -1711,6 +1757,7 @@ fn fix_index(track: &mut Track, global_scale: i64) {
         let mut edit_list_start_encountered = false;
         let mut found_keyframe_after_edit = false;
         while let Some(&current) = usize::try_from(index).ok().and_then(|at| old.get(at)) {
+            crate::util::check_cancel()?;
             let frame_duration = old
                 .get(index as usize + 1)
                 .map_or(duration, |next| next.timestamp - current.timestamp);
@@ -1818,6 +1865,7 @@ fn fix_index(track: &mut Track, global_scale: i64) {
     let _ = skip_samples;
     track.entries = entries;
     track.tts = tts;
+    Ok(())
 }
 
 /// fix_index_entry_timestamps: the discarded run before an edit's start

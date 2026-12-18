@@ -19,7 +19,8 @@ use crate::diag;
 use crate::files::is_file;
 
 pub const SMOOTHED: &str = "smoothed slow motion";
-const MAC_SMOOTHER: &str = "vt-frame-rate-conversion-v3";
+// Kept at v2 through the tie fix (bf527d34): only a frame exactly between two pictures changes, not worth smoothing every slowed clip again.
+const MAC_SMOOTHER: &str = "vt-frame-rate-conversion-v2";
 
 /// What a smoothed render's marker says.
 #[derive(Clone, Debug, PartialEq)]

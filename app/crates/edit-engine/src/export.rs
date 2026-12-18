@@ -172,8 +172,11 @@ pub fn encoders_here() -> Vec<EncoderProfile> {
 /// from a two-frame encode's own SEI; "unknown" where it can't be told.
 pub fn x264_build() -> &'static str {
     static BUILD: OnceLock<String> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let output = crate::util::ffmpeg_command()
+    if let Some(build) = BUILD.get() {
+        return build;
+    }
+    let output = crate::util::watched_output(
+        crate::util::ffmpeg_command()
             .args([
                 "-hide_banner",
                 "-v",
@@ -189,17 +192,21 @@ pub fn x264_build() -> &'static str {
                 "h264",
                 "pipe:1",
             ])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let text = output
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_default();
-        text.find("core ")
-            .and_then(|at| text.get(at..))
-            .and_then(|rest| rest.split(" - ").next())
-            .map_or_else(|| "unknown".to_owned(), |build| build.trim().to_owned())
-    })
+            .stdin(std::process::Stdio::null()),
+    );
+    // A stopped export leaves capability discovery to the next caller.
+    if crate::util::cancelled() {
+        return "unknown";
+    }
+    let text = output
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let build = text
+        .find("core ")
+        .and_then(|at| text.get(at..))
+        .and_then(|rest| rest.split(" - ").next())
+        .map_or_else(|| "unknown".to_owned(), |build| build.trim().to_owned());
+    BUILD.get_or_init(|| build)
 }
 
 /// YouTube's loudness (LUFS), unless the export asks for another.
@@ -734,10 +741,18 @@ pub struct Encoders {
 /// tests), so every encoder choice below leaves a card that stopped answering.
 pub fn encoders() -> Encoders {
     static FOUND: OnceLock<Encoders> = OnceLock::new();
-    let mut found = *FOUND.get_or_init(|| {
-        let listing = crate::util::ffmpeg_command()
-            .args(["-hide_banner", "-encoders"])
-            .output()
+    let mut found = if let Some(found) = FOUND.get() {
+        *found
+    } else {
+        let output = crate::util::watched_output(
+            crate::util::ffmpeg_command()
+                .args(["-hide_banner", "-encoders"])
+                .stdin(std::process::Stdio::null()),
+        );
+        if crate::util::cancelled() {
+            return Encoders::default();
+        }
+        let listing = output
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
             .unwrap_or_default();
         let has = |name: &str| {
@@ -745,15 +760,15 @@ pub fn encoders() -> Encoders {
                 .lines()
                 .any(|line| line.split_whitespace().nth(1) == Some(name))
         };
-        Encoders {
+        *FOUND.get_or_init(|| Encoders {
             videotoolbox: has("h264_videotoolbox") && has("hevc_videotoolbox"),
             nvenc: !cfg!(target_os = "macos") && has("h264_nvenc") && has("hevc_nvenc"),
             hevc: has("libx265"),
             prores: has("prores_ks"),
             mp3: has("libmp3lame"),
             x264: has("libx264"),
-        }
-    });
+        })
+    };
     found.nvenc = found.nvenc && crate::gpu::nvenc();
     found
 }

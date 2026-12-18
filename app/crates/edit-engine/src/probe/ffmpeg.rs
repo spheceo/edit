@@ -50,6 +50,7 @@ fn run(
     limit: Duration,
     mut keep: impl FnMut(&str) -> bool,
 ) -> Result<Run, String> {
+    crate::util::check_cancel()?;
     let mut command = crate::util::ffmpeg_command();
     // A periodic frame counter ends with a carriage return, so the next
     // showinfo packet can otherwise share its line and disappear from a probe.
@@ -72,13 +73,14 @@ fn run(
         .map_err(|error| format!("ffmpeg: {error}"))?;
     let stderr = child.stderr.take().ok_or("ffmpeg: no log")?;
     let output = child.stdout.take();
-    let child = Arc::new(Mutex::new(child));
-    // The watch: FFmpeg killed once `limit` passes without the run ending.
+    // Stop kills a blocked input or log read. The probe deadline also
+    // covers FFmpeg's exit, including after it has closed the log.
+    let child = Arc::new(Mutex::new(crate::util::Watched::new(child)));
     let (done, ended) = mpsc::channel::<()>();
     let watched = Arc::clone(&child);
     let watch = std::thread::spawn(move || {
         if ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
-            let _ = watched.lock().map(|mut child| child.kill());
+            let _ = watched.lock().map(|mut child| child.child.kill());
             return true;
         }
         false
@@ -102,23 +104,34 @@ fn run(
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_end_matches(['\n', '\r']);
-        let more = keep(text);
+        let more = !crate::util::cancelled() && keep(text);
         if worth_keeping(text) {
             lines.push(text.to_owned());
         }
         if !more {
             stopped = true;
-            let _ = child.lock().map(|mut child| child.kill());
+            let _ = child.lock().map(|mut child| child.child.kill());
             break;
         }
     }
     drop(log);
+    loop {
+        let exited = child
+            .lock()
+            .map_err(|error| error.to_string())?
+            .try_wait()
+            .map_err(|error| format!("ffmpeg: {error}"))?;
+        if exited.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = done.send(());
     let timed_out = watch.join().unwrap_or(false);
-    let _ = child.lock().map(|mut child| child.wait());
     let stdout = reader
         .and_then(|reader| reader.join().ok())
         .unwrap_or_default();
+    crate::util::check_cancel()?;
     if timed_out {
         return Err(format!("reading it took over {} s", limit.as_secs()));
     }

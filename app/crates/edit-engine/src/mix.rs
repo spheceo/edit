@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -530,7 +530,7 @@ impl Sources {
                             reader,
                             mutes: segment.mutes.clone(),
                             time: segment.source_in,
-                        }))
+                        }));
                     }
                     Err(error) => crate::log::warn(
                         "export",
@@ -918,7 +918,7 @@ impl Sink for crate::mac_media::SoundWriter {
 }
 
 struct FfmpegSink {
-    child: Child,
+    child: crate::util::Watched,
     stdin: Option<BufWriter<std::process::ChildStdin>>,
     stderr: Option<std::thread::JoinHandle<String>>,
     bytes: Vec<u8>,
@@ -948,7 +948,7 @@ impl FfmpegSink {
         });
         let stdin = child.stdin.take().ok_or("the sound encoder has no input")?;
         Ok(Self {
-            child,
+            child: crate::util::Watched::new(child),
             stdin: Some(BufWriter::with_capacity(1 << 20, stdin)),
             stderr: Some(stderr),
             bytes: Vec::new(),
@@ -991,16 +991,6 @@ impl Sink for FfmpegSink {
                 .to_owned());
         }
         Ok(())
-    }
-}
-
-impl Drop for FfmpegSink {
-    fn drop(&mut self) {
-        // Unfinished (an error or a cancel): stop the encoder.
-        if self.stdin.is_some() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -1085,17 +1075,26 @@ impl Kept {
 /// Whether this FFmpeg has AudioToolbox's AAC encoder (a Mac's).
 pub fn has_audiotoolbox() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    if let Some(found) = FOUND.get() {
+        return *found;
+    }
+    let output = crate::util::watched_output(
+        crate::util::ffmpeg_command()
+            .args(["-hide_banner", "-encoders"])
+            .stdin(Stdio::null()),
+    );
+    if crate::util::cancelled() {
+        return false;
+    }
     *FOUND.get_or_init(|| {
-        cfg!(target_os = "macos")
-            && crate::util::ffmpeg_command()
-                .args(["-hide_banner", "-encoders"])
-                .stdin(Stdio::null())
-                .output()
-                .is_ok_and(|output| {
-                    String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .any(|line| line.split_whitespace().nth(1) == Some("aac_at"))
-                })
+        output.is_ok_and(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some("aac_at"))
+        })
     })
 }
 
@@ -1262,8 +1261,8 @@ fn encode_block(
         }
         Ok(())
     });
-    let output = child
-        .wait_with_output()
+    let output = crate::util::Watched::new(child)
+        .output()
         .map_err(|error| format!("ffmpeg: {error}"))?;
     writer
         .join()
@@ -1821,12 +1820,14 @@ fn render_kept_in(
     }
     // The minutes' frames end to end, put in an .m4a as they are.
     let joined = output.with_extension("adts.partial");
-    {
+    let made = (|| {
         let mut file = BufWriter::with_capacity(
             1 << 20,
             std::fs::File::create(&joined).map_err(|error| error.to_string())?,
         );
         for one in &plan {
+            // Each block is bounded to one minute of AAC.
+            crate::util::check_cancel()?;
             file.write_all(
                 &std::fs::read(one.encoded_path(blocks, how, gain))
                     .map_err(|error| error.to_string())?,
@@ -1834,26 +1835,27 @@ fn render_kept_in(
             .map_err(|error| error.to_string())?;
         }
         file.flush().map_err(|error| error.to_string())?;
-    }
-    let made = crate::util::ffmpeg_command()
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            // The first block's frame before its own, the encoder's delay: an edit list skips it.
-            "-itsoffset",
-            &format!("-{:.9}", LEAD_IN as f64 / RATE as f64),
-            "-f",
-            "aac",
-            "-i",
-        ])
-        .arg(&joined)
-        .args(["-c:a", "copy", "-f", "mp4", "-movflags", "+faststart"])
-        .arg(output)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("ffmpeg: {error}"));
+
+        crate::util::watched_output(
+            crate::util::ffmpeg_command()
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    // The first block's frame before its own, the encoder's delay: an edit list skips it.
+                    "-itsoffset",
+                    &format!("-{:.9}", LEAD_IN as f64 / RATE as f64),
+                    "-f",
+                    "aac",
+                    "-i",
+                ])
+                .arg(&joined)
+                .args(["-c:a", "copy", "-f", "mp4", "-movflags", "+faststart"])
+                .arg(output)
+                .stdin(Stdio::null()),
+        )
+    })();
     std::fs::remove_file(&joined).ok();
     let made = made?;
     if !made.status.success() {

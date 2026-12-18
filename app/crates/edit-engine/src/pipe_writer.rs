@@ -13,7 +13,7 @@ use crate::export::EncoderProfile;
 
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{ChildStdin, Stdio};
 
 use crate::render::Order;
 
@@ -47,7 +47,7 @@ impl From<WriterOptions> for crate::mac_media::WriterOptions {
 }
 
 pub struct Writer {
-    child: Child,
+    child: crate::util::Watched,
     /// Its place in the machine's GPU budget while it encodes on NVENC (gpu.rs `hold`), given back as it goes.
     _card: Option<crate::gpu::Slot>,
     stdin: Option<BufWriter<ChildStdin>>,
@@ -200,7 +200,7 @@ impl Writer {
             })
         });
         Ok(Self {
-            child,
+            child: crate::util::Watched::new(child),
             _card: card,
             stdin: Some(BufWriter::with_capacity(1 << 20, stdin)),
             stderr,
@@ -294,10 +294,8 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         // Cut short (cancelled, or the chunk failed): FFmpeg is stopped, its partial file is the caller's to remove.
-        if self.stdin.take().is_some() {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
+        self.child.stop();
+        self.stdin.take();
     }
 }
 

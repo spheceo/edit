@@ -17,7 +17,8 @@
 //! The engine's render is watched (`watch_engine`): nothing new (its progress, or its join's file growing) for 8
 //! minutes stops it and starts it again from the chunks it made, three times at most; told to stop, it has a minute
 //! to end before it's left to itself (a stuck encoder session), and the export waits and goes again by itself on a
-//! fresh job (a second time in a run says to quit Edit). Its bar is `export_bar::ExportBar`'s, never going back. A
+//! fresh job. On a Mac the rest of the run uses software video encoding after an abandonment. Its bar is
+//! `export_bar::ExportBar`'s, never going back. A
 //! failure that passes (the disk's room, the cloud's allowance, Drive's limit, a sign-in, the encoder, a dropped connection) waits in the job table and goes
 //! again by itself (`resumers`: the same resumer a restart uses, from the timeline kept); anything else fails with
 //! Retry (`replay`); retry_after_update tries eligible failures once on a new build.
@@ -81,9 +82,6 @@ const SPEED_FRAMES: i64 = 1800;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// What an export of footage only the cloud has says while this Edit is signed out.
 pub const SIGN_IN_TO_EXPORT: &str = "Sign in to Edit to go on: the export reads its footage from the cloud, and goes by itself once you're signed in.";
-/// The engine given up on twice in this run: only quitting Edit frees it.
-pub const STUCK_ENGINE: &str =
-    "The video encoder stopped answering. Quit Edit and open it again, then press Retry.";
 
 /// The watch's clocks (exports.ts `stall`, `abandon`); tests shorten them.
 pub struct Tunables {
@@ -301,7 +299,7 @@ pub struct Exports {
     /// exports.json is read, changed and written under this.
     records: Mutex<()>,
     pub tune: Tunables,
-    /// Engine jobs given up on in this run (`STUCK_ENGINE` past one).
+    /// Engine jobs given up on in this run. A Mac uses software video after the first.
     abandoned: AtomicU64,
     /// Exports at once when set (tests; the Bun server's EDIT_LOCAL_EXPORTS).
     most: Mutex<Option<usize>>,
@@ -933,7 +931,12 @@ fn located(snapshot: &Project, live: Option<&Project>) -> Project {
 pub(crate) const GRAPHICS_PREFIX: &str = "export-graphics-";
 
 /// Keep the exact render bytes without changing the saved timeline or the engine's effect content keys.
-fn pin_graphics(cache: &Path, project: &mut Project) -> Result<Option<tempfile::TempDir>, String> {
+fn pin_graphics(
+    cache: &Path,
+    project: &mut Project,
+    cancel: &AtomicBool,
+) -> Result<Option<tempfile::TempDir>, String> {
+    use std::io::{Read, Write};
     let shown: HashSet<_> = project
         .clips
         .iter()
@@ -941,6 +944,9 @@ fn pin_graphics(cache: &Path, project: &mut Project) -> Result<Option<tempfile::
         .collect();
     let mut pins: Option<tempfile::TempDir> = None;
     for (index, media) in project.media.iter_mut().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
+        }
         if media.effect_key.is_none()
             || media.effect.is_none()
             || !shown.contains(media.id.as_str())
@@ -960,11 +966,28 @@ fn pin_graphics(cache: &Path, project: &mut Project) -> Result<Option<tempfile::
         let source = Path::new(&media.path);
         let dest = dir.path().join(format!("{index}.mp4"));
         // An external media volume may not support hard links into the cache.
-        std::fs::hard_link(source, &dest)
-            .or_else(|_| std::fs::copy(source, &dest).map(|_| ()))
-            .map_err(|error| {
+        if std::fs::hard_link(source, &dest).is_err() {
+            let copy = || -> std::io::Result<()> {
+                let mut input = std::fs::File::open(source)?;
+                let mut output = std::fs::File::create(&dest)?;
+                let mut buffer = vec![0; 256 * 1024];
+                // Stop between reads when the render has to cross volumes.
+                while !cancel.load(Ordering::Acquire) {
+                    let count = input.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    output.write_all(buffer.get(..count).unwrap_or_default())?;
+                }
+                Ok(())
+            };
+            copy().map_err(|error| {
                 format!("couldn't keep {} for the export: {error}", source.display())
             })?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("cancelled".to_owned());
+            }
+        }
         media.path = dest.to_string_lossy().into_owned();
     }
     Ok(pins)
@@ -1469,7 +1492,9 @@ fn claim_preparation(
         return Err("this project already has an export waiting for its graphics: cancel it first to start another".to_owned());
     }
     if let Some((into, _, _)) = app.exports.running_for(id) {
-        return Err(format!("this project already has an export running (into {into}): wait for it (wait {{for: [\"export\"]}}) or cancel it"));
+        return Err(format!(
+            "this project already has an export running (into {into}): wait for it (wait {{for: [\"export\"]}}) or cancel it"
+        ));
     }
     if current.is_some() && resume.is_none() {
         return Err("this project already has an export in the queue".to_owned());
@@ -2263,7 +2288,9 @@ fn begin(
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            return Err(format!("this project already has an export running (into {file}): wait for it (wait {{for: [\"export\"]}}) or cancel it"));
+            return Err(format!(
+                "this project already has an export running (into {file}): wait for it (wait {{for: [\"export\"]}}) or cancel it"
+            ));
         }
         if reg.jobs.values().any(|one| one.output == shown_path) {
             return Err("another export is writing this output path".to_owned());
@@ -3006,8 +3033,12 @@ fn render_all(
             }
             Ended::Abandoned => {
                 let count = app.exports.abandoned.fetch_add(1, Ordering::Relaxed) + 1;
-                return Err(if count > 1 {
-                    Failure::new(STUCK_ENGINE)
+                return Err(if stop.load(Ordering::Acquire) {
+                    Failure::new("cancelled")
+                } else if count > 1 {
+                    Failure::new(
+                        "The export did not stop after its render stalled. Press Retry to run it again.",
+                    )
                 } else {
                     Failure::of(
                         Kind::Passing,
@@ -3084,30 +3115,59 @@ fn watch_engine(
     let (sender, heard) = mpsc::channel::<Heard>();
     let mut bar = ExportBar::new(chunk_dir.to_path_buf(), plan.audio);
     bar.engine_begins(export_bar::now_ms_f(), partial.to_path_buf());
+    let mut options = options.clone();
+    // A call wedged inside VideoToolbox can retain its encoder even after Stop.
+    // Retrying via FFmpeg's VideoToolbox path would hit the same media engine.
+    if cfg!(target_os = "macos")
+        && app.exports.abandoned.load(Ordering::Relaxed) > 0
+        && matches!(options.format, Format::H264 | Format::Hevc)
+        && edit_engine::render::chunk_profile(&options)
+            == edit_engine::export::EncoderProfile::HwVideotoolbox
+    {
+        options.hardware = false;
+        // The abandoned job may still own the project's chunk folder.
+        options.encoder = None;
+        crate::diag::warn(
+            "export",
+            &format!(
+                "{}: using software video encoding after an earlier render failed to stop",
+                reading.name
+            ),
+        );
+    }
     let spawned = std::thread::Builder::new()
         .name(format!("export engine {id}"))
         .spawn({
-            let (mut project, options, plan, output) = (
+            let (mut project, options, plan, output, partial) = (
                 reading.clone(),
-                options.clone(),
+                options,
                 plan.clone(),
                 output.to_path_buf(),
+                partial.to_path_buf(),
             );
             let cache = app.store.cache_dir();
             let cancel = Arc::clone(&cancel);
             let rendering = rendering.clone();
             move || {
                 let claim = crate::trace::engine_into(&project.id, &rendering);
-                let contents = contents_of(&project);
+                let contents = project
+                    .media
+                    .iter()
+                    .take_while(|_| !cancel.load(Ordering::Acquire))
+                    .filter_map(|media| {
+                        content_of(media).map(|content| (media.id.clone(), content))
+                    })
+                    .collect();
                 let _inputs = (cuts, sounds.pins);
                 let progress_to = sender.clone();
                 let result = edit_engine::util::catch("the export", || {
-                    let _pins = pin_graphics(&cache, &mut project)?;
+                    let _pins = pin_graphics(&cache, &mut project, &cancel)?;
                     edit_engine::render::export_with_archive(
                         &project,
                         &options,
                         &plan,
                         &output,
+                        &partial,
                         &cache,
                         &sounds.paths,
                         &contents,
@@ -3169,12 +3229,37 @@ fn watch_engine(
             extra,
         );
     };
+    let mut looked = Instant::now();
     let ended = loop {
-        // A busy encoder may send progress more frequently than the receive timeout.
-        if stop.load(Ordering::Acquire) {
-            cancel.store(true, Ordering::Release);
+        // Repeated progress messages can keep recv_timeout from ever expiring.
+        if looked.elapsed() >= look {
+            looked = Instant::now();
+            bar.look();
+            if bar.joined_bytes() > joined {
+                joined = bar.joined_bytes();
+                moved = looked;
+            }
+            say(&bar, &mut said, false);
+            if sent_at.is_none() && !stop.load(Ordering::Acquire) && moved.elapsed() >= stall {
+                stalled = true;
+            }
         }
-        match heard.recv_timeout(look) {
+        if stop.load(Ordering::Acquire) || stalled {
+            cancel.store(true, Ordering::Release);
+            let since = *sent_at.get_or_insert_with(Instant::now);
+            if since.elapsed() >= abandon {
+                crate::diag::warn(
+                    "export",
+                    &format!(
+                        "{}: the engine didn't end its job within {} s of being stopped; left to itself",
+                        reading.name,
+                        abandon.as_secs()
+                    ),
+                );
+                break Ended::Abandoned;
+            }
+        }
+        match heard.recv_timeout(look.saturating_sub(looked.elapsed())) {
             Ok(Heard::Progress(progress)) => {
                 if progress != last {
                     last = progress;
@@ -3197,34 +3282,7 @@ fn watch_engine(
                     Err(error) => Ended::Failed(error),
                 };
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                bar.look();
-                if bar.joined_bytes() > joined {
-                    joined = bar.joined_bytes();
-                    moved = Instant::now();
-                }
-                say(&bar, &mut said, false);
-                let told = stop.load(Ordering::Acquire) || stalled;
-                if told {
-                    cancel.store(true, Ordering::Release);
-                    let since = *sent_at.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= abandon {
-                        crate::diag::warn(
-                            "export",
-                            &format!(
-                                "{}: the engine didn't end its job within {} s of being stopped; left to itself. It may still hold a thread and the encoder: quitting and reopening Edit frees them",
-                                reading.name,
-                                abandon.as_secs()
-                            ),
-                        );
-                        break Ended::Abandoned;
-                    }
-                } else if moved.elapsed() >= stall {
-                    stalled = true;
-                    sent_at = Some(Instant::now());
-                    cancel.store(true, Ordering::Release);
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 break Ended::Failed("the export's render ended without a word".to_owned());
             }
@@ -3663,7 +3721,9 @@ mod tests {
             "clips":[{"id":"c1","track":"v1","type":"video","media":"m1","start":0,"duration":30,"source_in":0}]
         })).unwrap();
         let keys = contents_of(&project);
-        let pins = pin_graphics(home.path(), &mut project).unwrap().unwrap();
+        let pins = pin_graphics(home.path(), &mut project, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
         let pinned = Path::new(&project.media[0].path);
         std::fs::remove_file(&source).unwrap();
         std::fs::write(&source, b"new render").unwrap();

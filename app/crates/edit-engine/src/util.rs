@@ -4,10 +4,10 @@
 
 use std::any::Any;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -378,15 +378,15 @@ pub fn now_ms() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Decoders a cancel kills
+// Media processes a cancel kills
 
-/// The FFmpeg decoders an export started. A decoder blocked in a read (a
-/// stalled network, a hung FFmpeg) never looks at the cancel flag, so
-/// [`killed_on_cancel`] kills them: the blocked read ends and the export
-/// stops. A pid is listed only until its child is reaped (taken out first,
-/// under the same lock), so a kill never reaches a reused pid.
+/// The media processes an export started. FFmpeg can block reading a source,
+/// writing a file or flushing an encoder. [`killed_on_cancel`] kills it so each
+/// blocked pipe and process wait ends. Reaping and removing a PID from the
+/// list share a lock with signalling, so a kill never reaches a reused PID.
 #[derive(Default)]
 pub struct Decoders {
+    cancelled: AtomicBool,
     pids: parking_lot::Mutex<std::collections::HashSet<u32>>,
 }
 
@@ -409,6 +409,23 @@ std::thread_local! {
 /// This thread's export's decoders, to carry into the threads it starts.
 pub fn decoders() -> Option<std::sync::Arc<Decoders>> {
     DECODERS.with(|current| current.borrow().clone())
+}
+
+/// Whether this thread's export has been told to stop.
+pub(crate) fn cancelled() -> bool {
+    DECODERS.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(|run| run.cancelled.load(Ordering::Acquire))
+    })
+}
+
+pub(crate) fn check_cancel() -> Result<(), String> {
+    if cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    Ok(())
 }
 
 /// Runs `work` with the decoders it starts listed in `decoders`.
@@ -463,11 +480,15 @@ pub fn killed_on_cancel<T>(cancel: &std::sync::atomic::AtomicBool, work: impl Fn
         }
     }
     let decoders = std::sync::Arc::new(Decoders::default());
-    let done = std::sync::atomic::AtomicBool::new(false);
+    decoders
+        .cancelled
+        .store(cancel.load(Ordering::Acquire), Ordering::Release);
+    let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Ordering::Acquire) {
                 if cancel.load(Ordering::Acquire) {
+                    decoders.cancelled.store(true, Ordering::Release);
                     decoders.kill_all();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -536,10 +557,69 @@ impl Watched {
         }
     }
 
-    /// Waits for it to exit (it's no longer killed on cancel).
+    /// Reap under the same lock that guards signals so a reused PID is safe.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = if let Some(decoders) = &self.decoders {
+            let mut pids = decoders.pids.lock();
+            let status = self.child.try_wait()?;
+            if status.is_some() {
+                pids.remove(&self.child.id());
+            }
+            status
+        } else {
+            self.child.try_wait()?
+        };
+        if status.is_some() {
+            self.decoders = None;
+            self.unlist();
+        }
+        Ok(status)
+    }
+
+    /// Ends on child exit or when cancellation kills it, including after EOF.
     pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.unlist();
-        self.child.wait()
+        if self.decoders.is_none() {
+            self.unlist();
+            return self.child.wait();
+        }
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Drain both pipes while the child runs. Cancellation closes them by
+    /// killing the child, including when a worker is feeding its stdin.
+    pub fn output(&mut self) -> std::io::Result<std::process::Output> {
+        let stdout = self.child.stdout.take();
+        let stderr = self.child.stderr.take();
+        drop(self.child.stdin.take());
+        fn drain(pipe: Option<impl Read>) -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes)?;
+            }
+            Ok(bytes)
+        }
+        std::thread::scope(|scope| {
+            let stdout = stdout.map(|pipe| scope.spawn(move || drain(Some(pipe))));
+            let stderr = drain(stderr);
+            let status = self.wait()?;
+            Ok(std::process::Output {
+                status,
+                stdout: stdout.map_or_else(
+                    || Ok(Vec::new()),
+                    |thread| {
+                        thread
+                            .join()
+                            .map_err(|_| std::io::Error::other("FFmpeg's output reader stopped"))?
+                    },
+                )?,
+                stderr: stderr?,
+            })
+        })
     }
 
     pub fn stop(&mut self) {
@@ -553,6 +633,22 @@ impl Drop for Watched {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// FFmpeg's output, with its input, output and exit waits covered by the
+/// current export's cancellation watcher.
+pub(crate) fn watched_output(
+    command: &mut std::process::Command,
+) -> Result<std::process::Output, String> {
+    check_cancel()?;
+    let child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("ffmpeg: {error}"))?;
+    let result = Watched::new(child).output();
+    check_cancel()?;
+    result.map_err(|error| format!("ffmpeg: {error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,7 +1212,9 @@ mod tests {
 ";
         assert_eq!(
             super::ffmpeg_said(stderr).as_deref(),
-            Some("h264_nvenc: InitializeEncoder failed: invalid param (8): Invalid Level.; Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.")
+            Some(
+                "h264_nvenc: InitializeEncoder failed: invalid param (8): Invalid Level.; Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height."
+            )
         );
         // Only knock-on lines: the last, as before.
         assert_eq!(

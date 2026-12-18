@@ -1741,7 +1741,8 @@ impl Pass<'_> {
     }
 }
 
-/// `<id>.mp4.<pid>-<rest>.playback.partial.mp4[.sound.m4a]`: its id, writer and the rest.
+/// A playback partial's project and writer, accepting both legacy names and
+/// names with an attempt serial after the PID.
 fn playback_partial(name: &str) -> Option<(&str, u64, &str)> {
     let base = name.strip_suffix(".sound.m4a").unwrap_or(name);
     let base = base.strip_suffix(".playback.partial.mp4")?;
@@ -1749,7 +1750,13 @@ fn playback_partial(name: &str) -> Option<(&str, u64, &str)> {
     if !ledger::is_id(id) {
         return None;
     }
-    let (pid, rest) = after.split_once('-')?;
+    let (owner, rest) = after.split_once('-')?;
+    let pid = if let Some((pid, serial)) = owner.split_once('.') {
+        serial.parse::<u64>().ok()?;
+        pid
+    } else {
+        owner
+    };
     if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) || rest.is_empty() {
         return None;
     }
@@ -2248,6 +2255,10 @@ mod tests {
         );
         assert_eq!(
             playback_partial("p1.mp4.123-p1.playback.partial.mp4"),
+            Some(("p1", 123, "p1"))
+        );
+        assert_eq!(
+            playback_partial("p1.mp4.123.4-p1.playback.partial.mp4.sound.m4a"),
             Some(("p1", 123, "p1"))
         );
         assert_eq!(tmp_cell("cell-99-0a1b2c3d.mov"), Some(99));

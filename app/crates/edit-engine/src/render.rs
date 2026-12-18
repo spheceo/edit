@@ -899,36 +899,36 @@ impl VideoReader {
     fn decode_still_ffmpeg(&mut self) -> Result<(), String> {
         self.stop();
         let path = &self.source.key.path;
-        let output = crate::util::ffmpeg_command()
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-protocol_whitelist",
-                crate::util::protocols(path),
-            ])
-            .args(crate::util::url_args(path))
-            .arg("-i")
-            .arg(path)
-            .args([
-                "-an",
-                "-frames:v",
-                "1",
-                "-vf",
-                &format!("scale={}:{}:flags=bicubic", self.width, self.height),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                match self.source.key.order {
-                    Order::Rgba => "rgba",
-                    Order::Bgra => "bgra",
-                    Order::Yuv420 => "yuv420p",
-                },
-                "pipe:1",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("ffmpeg: {error}"))?;
+        let output = crate::util::watched_output(
+            crate::util::ffmpeg_command()
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-protocol_whitelist",
+                    crate::util::protocols(path),
+                ])
+                .args(crate::util::url_args(path))
+                .arg("-i")
+                .arg(path)
+                .args([
+                    "-an",
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &format!("scale={}:{}:flags=bicubic", self.width, self.height),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    match self.source.key.order {
+                        Order::Rgba => "rgba",
+                        Order::Bgra => "bgra",
+                        Order::Yuv420 => "yuv420p",
+                    },
+                    "pipe:1",
+                ])
+                .stdin(Stdio::null()),
+        )?;
         if output.stdout.len() != self.frame.len() {
             let why = String::from_utf8_lossy(&output.stderr);
             let why = why.trim();
@@ -1123,6 +1123,7 @@ impl VideoReader {
     }
 
     fn read_ffmpeg(&mut self, time: f64) -> Result<(), String> {
+        crate::util::check_cancel()?;
         let fps = self.source.fps;
         // Index 0 is the frame at `start`; the one wanted is the nearest to `time`.
         let target = |reader: &Self| reader.nearest(time) - (reader.start * fps).round() as i64;
@@ -1184,7 +1185,7 @@ impl VideoReader {
                     return Err(format!(
                         "could not decode {}: {error}",
                         self.source.key.path.display()
-                    ))
+                    ));
                 }
             }
         }
@@ -2703,15 +2704,14 @@ pub fn export_plan(project: &Project, options: &ExportOptions) -> Result<Plan, S
     Ok(plan)
 }
 
-/// The file an export of project `id` writes beside `output` while it
-/// runs: only a complete export replaces `output`, so a failed or cancelled
-/// one can't destroy an older file.
+/// A fresh path for one attempt. The worker and its watcher share this path.
+/// A previous attempt may still be unwinding after the watcher gave up on it.
 pub fn partial_path(output: &Path, id: &str, format: Format) -> PathBuf {
     let mut name = output.as_os_str().to_owned();
     name.push(format!(
-        ".{}-{}.partial.{}",
+        ".{}.{}-{id}.partial.{}",
         std::process::id(),
-        id,
+        crate::util::next_file_id(),
         format.extension()
     ));
     PathBuf::from(name)
@@ -2736,19 +2736,31 @@ fn remove_stale_partials(output: &Path, id: &str, format: Format) {
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
         // The partial file, or what was beside it (its sound, chapters, concat list).
-        let Some(pid) = file
+        let Some((owner, _)) = file
             .strip_prefix(&prefix)
             .and_then(|rest| rest.split_once(&suffix))
             .filter(|(_, after)| after.is_empty() || after.starts_with('.'))
-            .and_then(|(pid, _)| pid.parse::<i32>().ok())
         else {
             continue;
         };
-        // This process exports one thing at a time, so its own is left over too.
-        // SAFETY: signal 0 only asks whether the process exists.
-        let alive = pid != std::process::id() as i32
-            && (unsafe { libc::kill(pid, 0) } == 0
-                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
+        let (pid, serial) = owner
+            .split_once('.')
+            .map_or((owner, None), |(pid, serial)| (pid, Some(serial)));
+        let Ok(pid) = pid.parse::<i32>() else {
+            continue;
+        };
+        if serial.is_some_and(|serial| serial.parse::<u64>().is_err()) {
+            continue;
+        }
+        let alive = if pid == std::process::id() as i32 {
+            // Earlier builds used a path without a serial. A live attempt
+            // always owns its unique partial until its worker drops it.
+            serial.is_some()
+        } else {
+            // SAFETY: signal 0 only asks whether the process exists.
+            (unsafe { libc::kill(pid, 0) } == 0)
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        };
         if !alive {
             crate::log::info(
                 "export",
@@ -2837,19 +2849,21 @@ pub fn export_file_of(
     cancel: &AtomicBool,
     progress: impl FnMut(f32),
 ) -> Result<(), String> {
+    let partial = partial_path(output, &project.id, options.format);
     export_with_archive(
-        project, options, plan, output, cache, sounds, contents, None, cancel, progress,
+        project, options, plan, output, &partial, cache, sounds, contents, None, cancel, progress,
     )
 }
 
 /// Like export_file_of, with a private copy of the preceding archived
-/// export. Recheck the manifest under the chunk lock before using it.
+/// export, at the attempt's `partial` path. Recheck the manifest under the chunk lock.
 #[allow(clippy::too_many_arguments)]
 pub fn export_with_archive(
     project: &Project,
     options: &ExportOptions,
     plan: &Plan,
     output: &Path,
+    partial: &Path,
     cache: &Path,
     sounds: &HashMap<String, PathBuf>,
     contents: &HashMap<String, String>,
@@ -2857,14 +2871,36 @@ pub fn export_with_archive(
     cancel: &AtomicBool,
     progress: impl FnMut(f32),
 ) -> Result<(), String> {
+    crate::util::killed_on_cancel(cancel, || {
+        export_with_archive_watched(
+            project, options, plan, output, partial, cache, sounds, contents, archive, cancel,
+            progress,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_with_archive_watched(
+    project: &Project,
+    options: &ExportOptions,
+    plan: &Plan,
+    output: &Path,
+    partial: &Path,
+    cache: &Path,
+    sounds: &HashMap<String, PathBuf>,
+    contents: &HashMap<String, String>,
+    archive: Option<(&crate::chunks::Manifest, &Path)>,
+    cancel: &AtomicBool,
+    progress: impl FnMut(f32),
+) -> Result<(), String> {
+    crate::util::check_cancel()?;
     remove_stale_partials(output, &project.id, options.format);
-    let path = partial_path(output, &project.id, options.format);
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(partial)
         .map_err(|error| error.to_string())?;
-    let temporary = ExportFile(path);
+    let temporary = ExportFile(partial.to_path_buf());
     let mut progress = progress;
     let settings = native_options(project, options, plan, false)?;
     let mut made = None;
@@ -2908,7 +2944,7 @@ pub fn export_with_archive(
                     break;
                 }
                 Err(error) if error == "cancelled" || cancel.load(Ordering::Acquire) => {
-                    return Err("cancelled".to_owned())
+                    return Err("cancelled".to_owned());
                 }
                 // The same file missing twice is the file: a third try would only render what it could copy.
                 Err(error) if !reuse || tries >= 3 || (tries == 2 && missing_file(&error)) => {
@@ -2974,7 +3010,10 @@ pub fn export_with_archive(
             {
                 crate::log::warn(
                     "export",
-                    format!("the whole export failed ({error}); exporting it again with FFmpeg's encoder{}", tried.first()),
+                    format!(
+                        "the whole export failed ({error}); exporting it again with FFmpeg's encoder{}",
+                        tried.first()
+                    ),
                 );
                 tried.failed("the whole export", error);
                 whole(false, &mut progress)
@@ -3071,7 +3110,9 @@ fn export_chunked(
             .map(|file| (file, chunk.frames()))
         })
         .collect();
-    for (file, why) in chunks::not_whole(&kept) {
+    let incomplete = chunks::not_whole(&kept);
+    crate::util::check_cancel()?;
+    for (file, why) in incomplete {
         crate::log::warn(
             "export",
             format!(
@@ -3199,42 +3240,45 @@ fn export_chunked(
         // Direct 100% GPU NVENC fast-path for plain single-clip chunks (zero wgpu upload/readback/pipe):
         // ~550 fps vs ~190 fps composited, identical nvenc_args/BT.709/key_interval for seamless concat.
         if framed.is_none() && chunk_opts.profile == EncoderProfile::HwNvenc {
-            for &chunk in these {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("cancelled".to_owned());
-                }
-                let out = chunks::made(dir, &chunk.key, extension);
-                if let Some((src, source_in)) =
-                    plain_direct_chunk(project, chunk, plan.width, plan.height)
-                {
-                    match direct_nvenc_chunk(
-                        &src,
-                        source_in,
-                        chunk.frames(),
-                        fps,
-                        &out,
-                        chunk_opts,
-                        cancel,
-                    ) {
-                        Ok(()) => {
-                            done_direct += chunk.frames();
-                            progress(from + (done_direct as f32 / total_these) * share);
-                            continue;
-                        }
-                        Err(err) if err == "cancelled" => return Err(err),
-                        Err(err) => {
-                            crate::log::warn(
-                                "export",
-                                format!(
-                                    "direct GPU chunk {} fell back to compositor: {err}",
-                                    chunk.key
-                                ),
-                            );
+            crate::util::killed_on_cancel(cancel, || {
+                for &chunk in these {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("cancelled".to_owned());
+                    }
+                    let out = chunks::made(dir, &chunk.key, extension);
+                    if let Some((src, source_in)) =
+                        plain_direct_chunk(project, chunk, plan.width, plan.height)
+                    {
+                        match direct_nvenc_chunk(
+                            &src,
+                            source_in,
+                            chunk.frames(),
+                            fps,
+                            &out,
+                            chunk_opts,
+                            cancel,
+                        ) {
+                            Ok(()) => {
+                                done_direct += chunk.frames();
+                                progress(from + (done_direct as f32 / total_these) * share);
+                                continue;
+                            }
+                            Err(err) if err == "cancelled" => return Err(err),
+                            Err(err) => {
+                                crate::log::warn(
+                                    "export",
+                                    format!(
+                                        "direct GPU chunk {} fell back to compositor: {err}",
+                                        chunk.key
+                                    ),
+                                );
+                            }
                         }
                     }
+                    composited.push(chunk);
                 }
-                composited.push(chunk);
-            }
+                Ok::<_, String>(())
+            })?;
         } else {
             composited.extend_from_slice(these);
         }
@@ -3443,6 +3487,7 @@ fn export_chunked(
         // the last export), so a report names it rather than only the total.
         let scratch = beside(output, ".piece.txt");
         let off = chunks::pieces_off(&pieces, fps, &old, &scratch.0);
+        crate::util::check_cancel()?;
         let named: Vec<String> = off
             .iter()
             .take(4)
@@ -3590,7 +3635,11 @@ pub fn render_chunks(
             .iter()
             .map(|chunk| (chunks::made(&dir, &chunk.key, extension), chunk.frames()))
             .collect();
-        if let Some((file, why)) = chunks::not_whole(&made).into_iter().next() {
+        let incomplete = crate::util::killed_on_cancel(cancel, || chunks::not_whole(&made));
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
+        }
+        if let Some((file, why)) = incomplete.into_iter().next() {
             let _ = std::fs::remove_file(&file);
             return Err(format!(
                 "a chunk came out wrong ({why}): {}",
@@ -3624,11 +3673,21 @@ fn join_chunks(
     seconds: f64,
 ) -> Result<(), String> {
     if matches!(options.format, Format::H264 | Format::Hevc) {
-        match join_chunks_as(options, list, sound, chapters, output, Some(index_room(frames, seconds))) {
+        match join_chunks_as(
+            options,
+            list,
+            sound,
+            chapters,
+            output,
+            Some(index_room(frames, seconds)),
+        ) {
             Ok(()) => return Ok(()),
+            Err(error) if error == "cancelled" => return Err(error),
             Err(error) => crate::log::warn(
                 "export",
-                format!("the chunks couldn't be joined a second at a time ({error}); joining them frame by frame"),
+                format!(
+                    "the chunks couldn't be joined a second at a time ({error}); joining them frame by frame"
+                ),
             ),
         }
     }
@@ -3713,12 +3772,8 @@ fn join_chunks_as(
         ]),
         None => command.args(["-movflags", "+faststart"]),
     };
-    let result = command
-        .args(["-f", "mp4"])
-        .arg(output)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("ffmpeg: {error}"))?;
+    let result =
+        crate::util::watched_output(command.args(["-f", "mp4"]).arg(output).stdin(Stdio::null()))?;
     if !result.status.success() {
         return Err(
             crate::util::ffmpeg_said(&String::from_utf8_lossy(&result.stderr))
@@ -3754,17 +3809,19 @@ pub fn export(
     cancel: &AtomicBool,
     progress: impl FnMut(f32),
 ) -> Result<(), String> {
-    export_with(
-        project,
-        options,
-        plan,
-        output,
-        cache,
-        &HashMap::new(),
-        true,
-        cancel,
-        progress,
-    )
+    crate::util::killed_on_cancel(cancel, || {
+        export_with(
+            project,
+            options,
+            plan,
+            output,
+            cache,
+            &HashMap::new(),
+            true,
+            cancel,
+            progress,
+        )
+    })
 }
 
 /// The file each heard media's sound is mixed from: its copy in `sounds`, else its own.
@@ -4012,11 +4069,7 @@ fn join(
     if matches!(options.format, Format::H264 | Format::Hevc) {
         command.args(["-movflags", "+faststart"]);
     }
-    let result = command
-        .arg(output)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("ffmpeg: {error}"))?;
+    let result = crate::util::watched_output(command.arg(output).stdin(Stdio::null()))?;
     if !result.status.success() {
         return Err(
             crate::util::ffmpeg_said(&String::from_utf8_lossy(&result.stderr))
@@ -4117,11 +4170,13 @@ fn render_picture(
         .any(|arg| arg.to_str().is_some_and(|arg| arg.ends_with("_nvenc")))
         .then(|| crate::gpu::hold("an export"))
         .flatten();
-    let mut encoder = command
-        .spawn()
-        .map_err(|error| format!("ffmpeg: {error}"))?;
-    let stdin = encoder.stdin.take().ok_or("ffmpeg stdin")?;
-    let stderr = encoder.stderr.take();
+    let mut encoder = crate::util::Watched::new(
+        command
+            .spawn()
+            .map_err(|error| format!("ffmpeg: {error}"))?,
+    );
+    let stdin = encoder.child.stdin.take().ok_or("ffmpeg stdin")?;
+    let stderr = encoder.child.stderr.take();
     let stderr_thread = std::thread::spawn(move || {
         let mut text = String::new();
         if let Some(mut stderr) = stderr {
@@ -4145,7 +4200,7 @@ fn render_picture(
         )
     });
     if result.is_err() {
-        let _ = encoder.kill();
+        encoder.stop();
     }
     let status = encoder.wait().map_err(|error| error.to_string())?;
     let stderr = stderr_thread.join().unwrap_or_default();
@@ -4420,7 +4475,7 @@ impl ChunkSink {
         Ok(())
     }
 
-    /// Waits for any previously-finishing chunk to land and propagates its error.
+    /// Waits for the previous writer to finish or observe Stop, then propagates its error.
     fn join_closing(&mut self) -> Result<(), String> {
         if let Some(handle) = self.closing.take() {
             handle
@@ -4441,8 +4496,10 @@ impl ChunkSink {
             let _ = std::fs::remove_file(&partial);
             return Err("the export stopped part-way through a chunk".to_owned());
         }
+        let decoders = crate::util::decoders();
         self.closing = Some(std::thread::spawn(move || {
-            if let Err(error) = writer.finish(written) {
+            let result = crate::util::with_decoders(decoders, || writer.finish(written));
+            if let Err(error) = result {
                 drop(writer);
                 let _ = std::fs::remove_file(&partial);
                 return Err(error);
@@ -5047,6 +5104,21 @@ struct Readback {
     mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
+/// The next item from an export worker. Its sender closing ends the stream,
+/// and Stop releases the receiver even while the sender is inside a media call.
+fn receive_frame<T>(rx: &mpsc::Receiver<T>, cancel: &AtomicBool) -> Result<Option<T>, String> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".to_owned());
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(item) => return Ok(Some(item)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 /// Renders the frames of `ranges` (timeline frames `[from, to)`, in order)
 /// into `sink`, finishing it.
 fn render_frames(
@@ -5111,49 +5183,61 @@ fn render_frames_watched(
             outputs.push(out_rx);
             recyclers.push(recycle_tx);
         }
-        scope.spawn(move || planner(project, ranges, job_senders, planned_tx, cancel));
+        let decoders = crate::util::decoders();
+        let planning = decoders.clone();
+        scope.spawn(move || {
+            crate::util::with_decoders(planning, || {
+                planner(project, ranges, job_senders, planned_tx, cancel)
+            })
+        });
         let (free_tx, free) = mpsc::sync_channel::<usize>(READBACKS);
         for slot in 0..READBACKS {
             let _ = free_tx.send(slot);
         }
         let (readback_tx, readbacks) = mpsc::sync_channel::<Readback>(READBACKS);
         let buffers = &buffers;
-        let encoder = scope.spawn(move || -> Result<(), String> {
-            let mut written = 0;
-            for readback in readbacks {
-                let buffer = buffers.get(readback.slot).ok_or("no readback buffer")?;
-                let mapped = readback.mapped;
-                loop {
-                    match mapped.try_recv() {
-                        Ok(result) => {
-                            result.map_err(|error| format!("GPU readback failed: {error}"))?;
-                            break;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => {
-                            let _ = device.poll(wgpu::PollType::Wait {
-                                submission_index: Some(readback.submission.clone()),
-                                timeout: Some(Duration::from_secs(1)),
-                            });
-                        }
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            return Err("GPU readback was dropped".to_owned())
+        // The writer and chunk closer share the render's Stop signal.
+        let encoder = scope.spawn(move || {
+            crate::util::with_decoders(decoders, || {
+                let mut written = 0;
+                while let Some(readback) = receive_frame(&readbacks, cancel)? {
+                    let buffer = buffers.get(readback.slot).ok_or("no readback buffer")?;
+                    let mapped = readback.mapped;
+                    loop {
+                        // A GPU map arrives after its submission or Stop ends the wait.
+                        crate::util::check_cancel()?;
+                        match mapped.try_recv() {
+                            Ok(result) => {
+                                result.map_err(|error| format!("GPU readback failed: {error}"))?;
+                                break;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {
+                                let _ = device.poll(wgpu::PollType::Wait {
+                                    submission_index: Some(readback.submission.clone()),
+                                    timeout: Some(Duration::from_secs(1)),
+                                });
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                return Err("GPU readback was dropped".to_owned());
+                            }
                         }
                     }
+                    let view = buffer
+                        .slice(..)
+                        .get_mapped_range()
+                        .map_err(|error| format!("GPU readback failed: {error}"))?;
+                    let wrote = sink.write(readback.frame, &view, row);
+                    drop(view);
+                    buffer.unmap();
+                    wrote?;
+                    written += 1;
+                    if free_tx.send(readback.slot).is_err() {
+                        break;
+                    }
                 }
-                let view = buffer
-                    .slice(..)
-                    .get_mapped_range()
-                    .map_err(|error| format!("GPU readback failed: {error}"))?;
-                let wrote = sink.write(readback.frame, &view, row);
-                drop(view);
-                buffer.unmap();
-                wrote?;
-                written += 1;
-                if free_tx.send(readback.slot).is_err() {
-                    break;
-                }
-            }
-            sink.finish(written)
+                crate::util::check_cancel()?;
+                sink.finish(written)
+            })
         });
         let composited = (|| -> Result<(), String> {
             let mut inline_pool = ReaderPool::new(4, 2);
@@ -5200,11 +5284,10 @@ fn render_frames_watched(
                 Duration::ZERO,
                 Duration::ZERO,
             );
-            let mut planned = planned.into_iter();
             let mut done = 0;
             loop {
                 let waiting = Instant::now();
-                let Some(planned) = planned.next() else {
+                let Some(planned) = receive_frame(&planned, cancel)? else {
                     break;
                 };
                 on_plan += waiting.elapsed();
@@ -5229,11 +5312,9 @@ fn render_frames_watched(
                     match decode {
                         Decode::Worker(index) => {
                             let waiting = Instant::now();
-                            let decoded = outputs
-                                .get(*index)
-                                .ok_or("no such decoder")?
-                                .recv()
-                                .map_err(|_| "a decoder stopped".to_owned())??;
+                            let output = outputs.get(*index).ok_or("no such decoder")?;
+                            let decoded =
+                                receive_frame(output, cancel)?.ok_or("a decoder stopped")??;
                             on_decode += waiting.elapsed();
                             if decoded.frame != planned.frame || decoded.clip != *clip {
                                 return Err("decoding fell out of step".to_owned());
@@ -5310,7 +5391,7 @@ fn render_frames_watched(
                 }
                 renderer.render(&planned.scene);
                 let waiting = Instant::now();
-                let slot = free.recv().map_err(|_| "the encoder stopped".to_owned())?;
+                let slot = receive_frame(&free, cancel)?.ok_or("the encoder stopped")?;
                 on_encode += waiting.elapsed();
                 let buffer = buffers.get(slot).ok_or("no readback buffer")?;
                 let submission = if yuv420 {
@@ -5366,6 +5447,7 @@ fn render_frames_watched(
         // export stopped part-way through a chunk", three times over, the
         // compositor's reason never logged).
         match (composited, encoded) {
+            _ if cancel.load(Ordering::Acquire) => Err("cancelled".to_owned()),
             (Err(error), _) if error == "cancelled" => Err(error),
             (Err(error), Err(encoder)) if error == "the encoder stopped" => Err(encoder),
             (Err(error), _) => Err(error),
@@ -6350,7 +6432,10 @@ mod tests {
             "VideoToolbox: the encoder stalled".to_owned(),
         );
         assert_eq!(
-            tried.said("the whole export with FFmpeg's encoder", "Cannot allocate memory".to_owned()),
+            tried.said(
+                "the whole export with FFmpeg's encoder",
+                "Cannot allocate memory".to_owned()
+            ),
             "the chunked export failed: the joined export has 33826 frames, not 33786: chunk 3 of 9 (frames 600–900, kept from an earlier run) has 340 frames, not 300; then the chunks again: the sound's mix stopped; then the whole export: VideoToolbox: the encoder stalled; then the whole export with FFmpeg's encoder: Cannot allocate memory"
         );
         assert!(tried
@@ -6533,6 +6618,95 @@ mod tests {
         assert!(made.chunks.len() >= 2, "{:?}", made.chunks);
         assert_eq!(made.output, output, "made of chunks, not exported whole");
         shows(&output, |frame| (frame / 30) % 2 == 1, 3000);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_a_join_blocked_on_input_leaves_the_next_export_free_to_finish() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = temp_dir("stop-join");
+        let fifo = dir.join("slow.mp4");
+        let list = dir.join("chunks.txt");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(&list, format!("file '{}'", fifo.display())).unwrap();
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let job_cancel = cancel.clone();
+        let output = dir.join("first.mp4");
+        let (done, finished) = mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let result = crate::util::killed_on_cancel(&job_cancel, || {
+                join_chunks(
+                    &ExportOptions::default(),
+                    &list,
+                    None,
+                    None,
+                    &output,
+                    30,
+                    1.0,
+                )
+            });
+            done.send(result).ok();
+        });
+        // Opening the writer only succeeds once FFmpeg has opened the input.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let writer = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(writer) => break writer,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ENXIO)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("the join never opened its input: {error}"),
+            }
+        };
+        // The input stays open without ever delivering a packet or EOF.
+        cancel.store(true, Ordering::Release);
+        let result = finished.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        assert_eq!(
+            result.expect("the join was still waiting on its input 5 s after Stop"),
+            Err("cancelled".to_owned())
+        );
+        job.join().unwrap();
+
+        let red = source(&dir, "red.mp4", "red", 0.5);
+        let blue = source(&dir, "blue.mp4", "blue", 1.0);
+        let mut project = cuts(&red, &blue, &[], 99);
+        project.id = "next-project".to_owned();
+        let options = ExportOptions {
+            hardware: false,
+            ..ExportOptions::default()
+        };
+        let plan = export_plan(&project, &options).unwrap();
+        let output = dir.join("next.mp4");
+        export_file(
+            &project,
+            &options,
+            &plan,
+            &output,
+            &dir.join("cache"),
+            &HashMap::new(),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            crate::chunks::frames_indexed(&output).unwrap(),
+            plan.end - plan.start
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -6969,6 +7143,7 @@ mod tests {
         let own = std::process::id();
         for name in [
             "out.mp4.999999-p.partial.mp4".to_owned(),
+            "out.mp4.999999.12-p.partial.mp4".to_owned(),
             format!("out.mp4.{own}-p.partial.mp4"),
             "out.mp4.999999-p.partial.mp4.sound.m4a".to_owned(),
             "out.mp4.1-p.partial.mp4".to_owned(),
@@ -6977,7 +7152,16 @@ mod tests {
         ] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
+        let first = partial_path(&output, "p", Format::H264);
+        let retry = partial_path(&output, "p", Format::H264);
+        assert_ne!(first, retry);
+        std::fs::write(&first, b"owned by the first attempt").unwrap();
         remove_stale_partials(&output, "p", Format::H264);
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            b"owned by the first attempt"
+        );
+        std::fs::remove_file(first).unwrap();
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()

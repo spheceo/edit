@@ -33,6 +33,36 @@ static void fail(char *error, size_t capacity, NSString *message) {
     if (capacity) snprintf(error, capacity, "%s", message.UTF8String ?: "AVFoundation failed");
 }
 
+// The synchronous bridge runs on the export's thread, which owns the Stop signal.
+extern int edit_export_cancelled(void);
+
+static BOOL export_cancelled(char *error, size_t capacity) {
+    if (!edit_export_cancelled()) return NO;
+    fail(error, capacity, @"cancelled");
+    return YES;
+}
+
+// End on completion, Stop or the original finish deadline. AVFoundation's
+// completion block owns the semaphore even if Stop returns first.
+static BOOL finish_export_writer(AVAssetWriter *writer, NSString *encoder, char *error, size_t capacity) {
+    if (export_cancelled(error, capacity)) return NO;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60];
+    while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC))) {
+        if (export_cancelled(error, capacity)) return NO;
+        if (deadline.timeIntervalSinceNow < 0) {
+            fail(error, capacity, [encoder stringByAppendingString:@" finish timed out"]);
+            return NO;
+        }
+    }
+    if (writer.status != AVAssetWriterStatusCompleted) {
+        fail(error, capacity, writer.error.localizedDescription);
+        return NO;
+    }
+    return YES;
+}
+
 // AVFoundation, VideoToolbox, Vision and ImageIO can throw an Objective-C
 // exception (an AVAssetWriter asked to end a session it has failed or
 // finished, a frame processor that gives up), and one can't cross into Rust:
@@ -417,7 +447,8 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
 // The next sample with a picture: marker and empty samples, and empty edits'
 // filler, are skipped.
 - (CMSampleBufferRef)copyNextPicture {
-    for (;;) {
+    // Stop between reads. A call already inside AVFoundation must return itself.
+    while (!edit_export_cancelled()) {
         CMSampleBufferRef sample = [_output copyNextSampleBuffer];
         if (!sample) return NULL;
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
@@ -425,6 +456,7 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
             return sample;
         CFRelease(sample);
     }
+    return NULL;
 }
 @end
 
@@ -511,6 +543,7 @@ static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, 
             r.held = r.next;
             r.next = [r copyNextPicture];
         }
+        if (export_cancelled(error, capacity)) return 0;
         if (!r.held || r.reader.status == AVAssetReaderStatusFailed) {
             fail(error, capacity, r.reader.error.localizedDescription ?: @"No native frame at this time");
             return 0;
@@ -680,6 +713,7 @@ static int edit_sound_read_unguarded(void *handle, float *out, size_t frames, si
         EditSoundReader *r = (__bridge EditSoundReader *)handle;
         size_t done = 0;
         while (done < frames) {
+            if (export_cancelled(error, capacity)) return 0;
             if (r.lead) {
                 size_t n = MIN(r.lead, frames - done);
                 memset(out + done * 2, 0, n * 2 * sizeof(float));
@@ -979,9 +1013,12 @@ static int edit_sound_writer_write_unguarded(void *handle, const float *samples,
         EditSoundWriter *w = (__bridge EditSoundWriter *)handle;
         // A second at a time: bounded buffers and the writer's readiness obeyed.
         for (size_t done = 0; done < frames;) {
+            if (export_cancelled(error, capacity)) return 0;
             size_t n = MIN((size_t)48000, frames - done);
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:30];
+            // Wait for readiness, writer failure, the deadline, or Stop.
             while (!w.input.readyForMoreMediaData) {
+                if (export_cancelled(error, capacity)) return 0;
                 if (w.writer.status != AVAssetWriterStatusWriting || deadline.timeIntervalSinceNow < 0) {
                     fail(error, capacity, w.writer.error.localizedDescription ?: @"Native sound encoder stalled"); return 0;
                 }
@@ -1019,14 +1056,9 @@ static int edit_sound_writer_finish_unguarded(void *handle, char *error, size_t 
             fail(error, capacity, w.writer.error.localizedDescription ?: [NSString stringWithFormat:@"Native sound encoder isn't writing (status %ld)", (long)w.writer.status]);
             return 0;
         }
+        if (export_cancelled(error, capacity)) return 0;
         [w.input markAsFinished];
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        [w.writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC))) {
-            [w.writer cancelWriting]; fail(error, capacity, @"Native sound encoder finish timed out"); return 0;
-        }
-        if (w.writer.status != AVAssetWriterStatusCompleted) { fail(error, capacity, w.writer.error.localizedDescription); return 0; }
-        return 1;
+        return finish_export_writer(w.writer, @"Native sound encoder", error, capacity);
     }
 }
 int edit_sound_writer_finish(void *handle, char *error, size_t capacity) {
@@ -1145,7 +1177,9 @@ static int edit_writer_frame_unguarded(void *handle, int64_t frame, const uint8_
         // exports at once) held a whole export's encoder past 30 s.
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:90];
         CVPixelBufferRef pixel = NULL;
+        // Wait for readiness and a free buffer, bounded by failure, the deadline or Stop.
         while (!pixel) {
+            if (export_cancelled(error, capacity)) return 0;
             if (w.writer.status != AVAssetWriterStatusWriting || deadline.timeIntervalSinceNow < 0) {
                 fail(error, capacity, w.writer.error.localizedDescription ?: @"Native encoder stalled"); return 0;
             }
@@ -1218,15 +1252,10 @@ static int edit_writer_finish_unguarded(void *handle, int64_t frames, char *erro
             fail(error, capacity, w.writer.error.localizedDescription ?: [NSString stringWithFormat:@"Native encoder isn't writing (status %ld)", (long)w.writer.status]);
             return 0;
         }
+        if (export_cancelled(error, capacity)) return 0;
         [w.writer endSessionAtSourceTime:frame_time(frames, w.fps)];
         [w.input markAsFinished];
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        [w.writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC))) {
-            [w.writer cancelWriting]; fail(error, capacity, @"Native encoder finish timed out"); return 0;
-        }
-        if (w.writer.status != AVAssetWriterStatusCompleted) { fail(error, capacity, w.writer.error.localizedDescription); return 0; }
-        return 1;
+        return finish_export_writer(w.writer, @"Native encoder", error, capacity);
     }
 }
 int edit_writer_finish(void *handle, int64_t frames, char *error, size_t capacity) {

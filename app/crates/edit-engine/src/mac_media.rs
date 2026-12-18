@@ -5,6 +5,13 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr::NonNull;
 
+/// Called synchronously on the media thread. It sees the same Stop signal
+/// as the Rust export worker, including on the thread closing a chunk.
+#[unsafe(no_mangle)]
+extern "C" fn edit_export_cancelled() -> i32 {
+    i32::from(crate::util::cancelled())
+}
+
 unsafe extern "C" {
     fn edit_smooth_supported() -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -963,7 +970,7 @@ impl Writer {
 /// own words don't say so), so an export knows to try FFmpeg's.
 fn encoder_said(error: &[c_char; 1024]) -> String {
     let said = message(error);
-    if said.to_lowercase().contains("native encoder") {
+    if said == "cancelled" || said.to_lowercase().contains("native encoder") {
         said
     } else {
         format!("Native encoder: {said}")

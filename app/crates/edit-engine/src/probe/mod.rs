@@ -485,10 +485,37 @@ pub fn info_within(path: &Path, limit: Duration) -> Result<Info, String> {
     }
 }
 
+/// Read an export's first picture track without reading any media payload.
+fn picture_index(path: &Path) -> Result<mp4::Movie, String> {
+    crate::util::check_cancel()?;
+    if crate::util::is_url(path) || !mp4::looks_like(path) {
+        return Err("not an MP4 or MOV on disk".to_owned());
+    }
+    mp4::Movie::picture_index(path)
+}
+
+/// The first picture track's indexed frame count.
+pub(crate) fn indexed_picture_count(path: &Path) -> Result<i64, String> {
+    let count = picture_index(path)?.count("v:0").filter(|&count| count > 0);
+    count
+        .map(|count| count as i64)
+        .ok_or("it has no picture".to_owned())
+}
+
+/// Presentation and decode times and the sync-sample flags of the video index.
+pub(crate) fn with_indexed_picture<T>(
+    path: &Path,
+    read: impl FnOnce(&mut dyn Iterator<Item = Packet>) -> Result<T, String>,
+) -> Result<T, String> {
+    let movie = picture_index(path)?;
+    let mut packets = movie.indexed_packets("v:0").ok_or("it has no picture")?;
+    read(&mut packets)
+}
+
 /// The MP4 or MOV at `path`, read here; `None` when it's not one (or a URL),
 /// `Some(Err)` with why FFmpeg should read it instead.
 fn native(path: &Path) -> Option<Result<mp4::Movie, String>> {
-    if crate::util::is_url(path) || !mp4::looks_like(path) {
+    if crate::util::cancelled() || crate::util::is_url(path) || !mp4::looks_like(path) {
         return None;
     }
     Some(mp4::Movie::open(path))

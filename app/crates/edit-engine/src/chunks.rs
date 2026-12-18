@@ -67,7 +67,7 @@ pub const CUT_EVERY: u64 = 4;
 /// makes an export look different (the compositor, effects, text, colour,
 /// encoder settings): every chunk is made again. A change that doesn't leaves
 /// every kept chunk good, whatever the build.
-pub const RENDER_VERSION: u32 = 2;
+pub const RENDER_VERSION: u32 = 1;
 /// A new layout of the manifest or the keys is a new version.
 const VERSION: u32 = 1;
 const MANIFEST: &str = "manifest-v1.json";
@@ -519,11 +519,30 @@ pub struct OldFile {
     pub keyframes: Vec<f64>,
 }
 
-/// Reads `file`'s picture packets (not decoded) for [`OldFile`].
+/// Use the MP4/MOV sync samples and timing tables to locate the cuts in the
+/// last export, without reading its picture data. Fragmented files and
+/// unsupported indexes still use the cancellable FFmpeg probe.
 pub fn old_file(file: &Path) -> Result<OldFile, String> {
-    let packets = crate::probe::packets(file, "v:0", crate::probe::PROBE_LIMIT)?;
+    match crate::probe::with_indexed_picture(file, |packets| old_picture(packets)) {
+        Ok(old) => Ok(old),
+        Err(_) => old_file_from_packets(file),
+    }
+}
+
+fn old_file_from_packets(file: &Path) -> Result<OldFile, String> {
+    old_picture(crate::probe::packets(
+        file,
+        "v:0",
+        crate::probe::PROBE_LIMIT,
+    )?)
+}
+
+fn old_picture(packets: impl IntoIterator<Item = crate::probe::Packet>) -> Result<OldFile, String> {
     let mut old = OldFile::default();
-    for (index, packet) in packets.iter().enumerate() {
+    for (index, packet) in packets.into_iter().enumerate() {
+        if index % 4096 == 0 {
+            crate::util::check_cancel()?;
+        }
         let Some(pts) = packet.pts else { continue };
         if index == 0 {
             old.lead = (pts - packet.dts.unwrap_or(pts)).max(0.0);
@@ -532,6 +551,7 @@ pub fn old_file(file: &Path) -> Result<OldFile, String> {
             old.keyframes.push(pts);
         }
     }
+    crate::util::check_cancel()?;
     if old.keyframes.is_empty() {
         return Err("the last export has no picture".to_owned());
     }
@@ -614,6 +634,9 @@ pub fn pieces_off(
 ) -> Vec<(usize, String)> {
     let mut off = Vec::new();
     for (index, (piece, frames)) in pieces.iter().enumerate() {
+        if crate::util::cancelled() {
+            break;
+        }
         let found = match piece {
             Piece::File(path) => frames_indexed(path),
             Piece::Old { .. } => concat_list(&[(piece.clone(), *frames)], fps, old)
@@ -648,6 +671,10 @@ pub fn frames_in(file: &Path) -> Result<i64, String> {
 /// index (the sample table: nothing demuxed or decoded, a few ms); a file
 /// with no picture, or one that won't open, has none to give.
 pub fn frames_indexed(file: &Path) -> Result<i64, String> {
+    if let Ok(frames) = crate::probe::indexed_picture_count(file) {
+        return Ok(frames);
+    }
+    crate::util::check_cancel()?;
     let info = crate::probe::info(file).map_err(|_| "it doesn't open".to_owned())?;
     let video = info.selected("v:0").ok_or("it has no picture")?;
     match video.nb_frames.filter(|&frames| frames != 0) {
@@ -665,16 +692,23 @@ pub fn frames_indexed(file: &Path) -> Result<i64, String> {
 pub fn not_whole(kept: &[(PathBuf, i64)]) -> Vec<(PathBuf, String)> {
     let mut bad = Vec::new();
     for batch in kept.chunks(8) {
+        if crate::util::cancelled() {
+            break;
+        }
+        let decoders = crate::util::decoders();
         let found: Vec<Option<(PathBuf, String)>> = std::thread::scope(|scope| {
             let running: Vec<_> = batch
                 .iter()
                 .map(|(file, frames)| {
-                    scope.spawn(move || match frames_indexed(file) {
-                        Ok(count) if count == *frames => None,
-                        Ok(count) => {
-                            Some((file.clone(), format!("it has {count} frames, not {frames}")))
-                        }
-                        Err(error) => Some((file.clone(), error)),
+                    let decoders = decoders.clone();
+                    scope.spawn(move || {
+                        crate::util::with_decoders(decoders, || match frames_indexed(file) {
+                            Ok(count) if count == *frames => None,
+                            Ok(count) => {
+                                Some((file.clone(), format!("it has {count} frames, not {frames}")))
+                            }
+                            Err(error) => Some((file.clone(), error)),
+                        })
                     })
                 })
                 .collect();
@@ -1083,14 +1117,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_last_exports_index_gives_the_same_keyframes_and_lead_as_packets() {
+        let dir = std::env::temp_dir().join(format!("edit-old-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chapters = dir.join("chapters.txt");
+        // Cover the MP4 Edit actually makes: FFmpeg writes a chapter track,
+        // which the general-purpose native probe hands back to FFmpeg.
+        std::fs::write(
+            &chapters,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=10000\ntitle=One\n",
+        )
+        .unwrap();
+        let file = dir.join("export.mp4");
+        assert!(crate::util::ffmpeg_command()
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=30:duration=10",
+                "-i"
+            ])
+            .arg(&chapters)
+            .args([
+                "-map",
+                "0:v",
+                "-map_chapters",
+                "1",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "15",
+                "-keyint_min",
+                "15",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "2",
+                "-movflags",
+                "+faststart"
+            ])
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success());
+        assert!(crate::probe::not_native(&file).is_some_and(|reason| reason.contains("chapter")));
+
+        let start = std::time::Instant::now();
+        let indexed =
+            crate::probe::with_indexed_picture(&file, |packets| old_picture(packets)).unwrap();
+        let index_time = start.elapsed();
+        let start = std::time::Instant::now();
+        let demuxed = old_file_from_packets(&file).unwrap();
+        eprintln!(
+            "MP4 index: {index_time:?}, packet probe: {:?}",
+            start.elapsed()
+        );
+
+        assert!(indexed.lead > 0.0, "the fixture must have reordered frames");
+        assert_eq!(indexed.keyframes.len(), 20);
+        assert_eq!(indexed, demuxed);
+        assert_eq!(old_file(&file).unwrap(), demuxed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The code that draws and encodes an export, as build.rs hashes it, when
     /// [`RENDER_VERSION`] was last looked at. A failure here means that code
     /// changed: if exports now look different (a fix in the compositor, an
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "f76f2d7d0200141d";
-    const SOUND_SOURCE_SEEN: &str = "2b7647753be6bf85";
+    const RENDER_SOURCE_SEEN: &str = "4e17729c5e1a8cd8";
+    const SOUND_SOURCE_SEEN: &str = "07173192853adfd8";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

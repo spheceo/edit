@@ -388,8 +388,42 @@ fn a_mismatched_binary_cannot_replace_the_managed_copy() {
     assert_eq!(std::fs::read(target).unwrap(), b"abc");
 }
 
-/// yt-dlp's JavaScript runtime, for YouTube's player challenges.
+/// yt-dlp's JavaScript runtime, for YouTube's player challenges: without one YouTube hands back only storyboard
+/// images for the clients a sign-in uses, and yt-dlp says "Requested format is not available". The qjs (QuickJS-ng)
+/// Edit ships in its Resources first (`scripts/fetch-quickjs.sh`, the Bun server's `tools.qjs`), so a packaged Edit
+/// always has one; then one installed on this computer. Dec 18: the Rust port looked only on PATH, which an Edit
+/// opened from the Dock has none of on a Mac with no deno or node, so JJ's sign-in route for a 5-hour video behind
+/// the bot check failed every time.
 pub(crate) fn runtime_args() -> Vec<String> {
+    runtime_of(bundled_qjs(), which)
+        .map(|(name, path)| {
+            vec![
+                "--js-runtimes".to_owned(),
+                format!("{name}:{}", path.display()),
+            ]
+        })
+        .unwrap_or_default()
+}
+
+/// The qjs shipped with this build, `qjs-<target>` (named as the bundle names it).
+fn bundled_qjs() -> Option<PathBuf> {
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => return None,
+    };
+    crate::config::shipped(&format!("qjs-{target}"))
+}
+
+fn runtime_of(
+    bundled: Option<PathBuf>,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<(&'static str, PathBuf)> {
+    if let Some(path) = bundled {
+        return Some(("quickjs", path));
+    }
     [
         ("deno", "deno"),
         ("node", "node"),
@@ -398,9 +432,24 @@ pub(crate) fn runtime_args() -> Vec<String> {
         ("quickjs", "quickjs"),
     ]
     .into_iter()
-    .find_map(|(name, program)| which(program).map(|path| format!("{name}:{}", path.display())))
-    .map(|runtime| vec!["--js-runtimes".to_owned(), runtime])
-    .unwrap_or_default()
+    .find_map(|(name, program)| find(program).map(|path| (name, path)))
+}
+
+#[test]
+fn the_shipped_quickjs_comes_before_anything_installed() {
+    let shipped =
+        PathBuf::from("/Applications/Edit.app/Contents/Resources/qjs-aarch64-apple-darwin");
+    let installed =
+        |program: &str| (program == "node").then(|| PathBuf::from("/opt/homebrew/bin/node"));
+    assert_eq!(
+        runtime_of(Some(shipped.clone()), installed),
+        Some(("quickjs", shipped))
+    );
+    assert_eq!(
+        runtime_of(None, installed),
+        Some(("node", PathBuf::from("/opt/homebrew/bin/node")))
+    );
+    assert_eq!(runtime_of(None, |_| None), None);
 }
 
 /// Whether yt-dlp's cookie file holds a YouTube sign-in with a value.

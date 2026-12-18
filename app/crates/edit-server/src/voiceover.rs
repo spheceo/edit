@@ -764,11 +764,20 @@ async fn for_project(
     project: &Project,
     name: &str,
     lines: &[(String, Option<String>)],
+    case: Option<&str>,
 ) -> Result<VoiceProject, String> {
     let voices = Voices::of(app);
     let wanted = crate::channels::voice_of(app, project).await;
     let found = voices.list().into_iter().find(|own| {
         own.source.as_deref() == Some(project.id.as_str())
+            && case.map_or_else(
+                || {
+                    !own.lines
+                        .first()
+                        .is_some_and(|line| line.label.as_deref() == Some("Added case line 1"))
+                },
+                |case| own.name.ends_with(case),
+            )
             && own.lines.len() == lines.len()
             && own
                 .lines
@@ -856,6 +865,52 @@ pub(crate) async fn generate_for(
     missing_only: bool,
     selected: Option<(&Project, &HashSet<String>)>,
 ) -> Result<Value, String> {
+    generate_selected(app, id, missing_only, selected, None).await
+}
+
+// Dec 18: inserting a case voiced unvoiced cut-ins from the rest of the compilation.
+pub async fn generate_case(app: &Arc<App>, id: &str, request: &str) -> Result<Value, String> {
+    generate_selected(app, id, true, None, Some(request)).await
+}
+
+fn case_cut_ins(project: &Project, request: &str) -> Result<Vec<usize>, String> {
+    let tag = format!("{}{request}", crate::script_layout::CASE);
+    let blocks = project
+        .script
+        .iter()
+        .flat_map(|script| &script.blocks)
+        .collect::<Vec<_>>();
+    cut_ins(project)
+        .iter()
+        .enumerate()
+        .filter_map(|(number, (index, card, _))| {
+            let ScriptBlock::Narration {
+                notes, voiceover, ..
+            } = blocks.get(*index)?
+            else {
+                return None;
+            };
+            notes.contains(&tag).then(|| {
+                if !card
+                    .iter()
+                    .chain(voiceover)
+                    .any(|id| project.clip(id).is_some())
+                {
+                    return Err("Lay out the new case's cut-ins before voicing them.".into());
+                }
+                Ok(number + 1)
+            })
+        })
+        .collect()
+}
+
+async fn generate_selected(
+    app: &Arc<App>,
+    id: &str,
+    missing_only: bool,
+    selected: Option<(&Project, &HashSet<String>)>,
+    case: Option<&str>,
+) -> Result<Value, String> {
     let live = app.store.get(id).ok_or("no such project")?;
     if let Some((expected, _)) = selected {
         unchanged_cut(&live.project, expected)?;
@@ -863,28 +918,51 @@ pub(crate) async fn generate_for(
     if crate::project_script::held_for(app.store.home(), &live.project).is_some() {
         return Ok(json!({"media": [], "narration_held": true}));
     }
-    let lines = crate::script_layout::narration_lines(&live.project);
+    let mut lines = crate::script_layout::narration_lines(&live.project);
+    let targets = if let Some(case) = case {
+        let targets = case_cut_ins(&live.project, case)?;
+        lines = targets
+            .iter()
+            .filter_map(|number| lines.get(number - 1))
+            .enumerate()
+            .map(|(index, (text, _))| {
+                (text.clone(), Some(format!("Added case line {}", index + 1)))
+            })
+            .collect();
+        targets
+    } else {
+        (1..=lines.len()).collect()
+    };
     if lines.is_empty() {
         return Ok(json!({"media": []}));
     }
     let state = narration_recovery(&live.project);
     let numbers = lines_to_speak(&state, missing_only, selected.map(|(_, cards)| cards));
-    if numbers.is_empty() {
+    if !targets.iter().any(|number| numbers.contains(number)) {
         return Ok(json!({"media": [], "narration": state}));
     }
     can_speak(app, id, &live.project)?;
-    let name = format!("{} (voice-over)", live.project.name);
-    let voice = for_project(app, &live.project, &name, &lines).await?;
+    let suffix = case.map(|request| format!("(case {request})"));
+    let name = format!(
+        "{} {}",
+        live.project.name,
+        suffix.as_deref().unwrap_or("(voice-over)")
+    );
+    let voice = for_project(app, &live.project, &name, &lines, suffix.as_deref()).await?;
     let voices = Voices::of(app);
     // One at a time, in order: each line carries on from the one before.
     for (index, line) in voice.lines.iter().enumerate() {
-        if numbers.contains(&(index + 1)) && line.chosen.is_none() {
+        if targets
+            .get(index)
+            .is_some_and(|number| numbers.contains(number))
+            && line.chosen.is_none()
+        {
             can_speak(app, id, &live.project)?;
             voices.generate(app, &voice.id, &line.id).await?;
         }
     }
     can_speak(app, id, &live.project)?;
-    let report = send(app, &voice.id, id, &numbers, &live.project).await?;
+    let report = send(app, &voice.id, id, &numbers, &targets, &live.project).await?;
     let now = app
         .store
         .get(id)
@@ -899,6 +977,7 @@ async fn send(
     voice_id: &str,
     id: &str,
     numbers: &HashSet<usize>,
+    targets: &[usize],
     expected: &Project,
 ) -> Result<Value, String> {
     let voices = Voices::of(app);
@@ -907,7 +986,9 @@ async fn send(
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let mut takes: Vec<(usize, String)> = Vec::new();
     for (index, line) in voice.lines.iter().enumerate() {
-        let number = index + 1;
+        let Some(&number) = targets.get(index) else {
+            continue;
+        };
         let Some(chosen) = line.chosen.as_ref().filter(|_| numbers.contains(&number)) else {
             continue;
         };
@@ -920,7 +1001,7 @@ async fn send(
         let label = line
             .label
             .clone()
-            .unwrap_or_else(|| format!("Line {number}"));
+            .unwrap_or_else(|| format!("Line {}", index + 1));
         let label = label.replace(['/', '\\'], "-");
         let file = dir.join(format!(
             "{} - {label} ({chosen}).mp3",
@@ -975,7 +1056,13 @@ async fn send(
         }
         Ok(report)
     })?;
-    voiced(app, id);
+    if app
+        .store
+        .get(id)
+        .is_some_and(|live| !unvoiced(&live.project))
+    {
+        voiced(app, id);
+    }
     diag::info(
         "voice",
         &format!(
@@ -1090,6 +1177,7 @@ pub(crate) async fn revoice_for(
                 &live.project,
                 &format!("{} (voice-over)", live.project.name),
                 &lines,
+                None,
             )
             .await?
         }
@@ -1491,6 +1579,25 @@ mod tests {
         let mut newer = p.clone();
         newer.channel = Some("other".into());
         assert!(unchanged_cut(&newer, &p).is_err());
+    }
+
+    #[test]
+    fn compilation_case_selects_only_its_laid_out_lines() {
+        let mut project = Project::new("p".into(), "Test".into(), Default::default());
+        project.script = Some(edit_core::Script {
+            source: None,
+            blocks: vec![],
+        });
+        crate::script_layout::add_cut_in(&mut project, "Old line.", 0).unwrap();
+        crate::script_layout::add_cut_in(&mut project, "Case line.", 0).unwrap();
+        let block = project.script.as_mut().unwrap().blocks.first_mut().unwrap();
+        if let ScriptBlock::Narration { notes, .. } = block {
+            notes.push(format!("{}case-2", crate::script_layout::CASE));
+        }
+        assert_eq!(case_cut_ins(&project, "case-2").unwrap(), vec![1]);
+        assert!(case_cut_ins(&project, "case-1").unwrap().is_empty());
+        project.clips.clear();
+        assert!(case_cut_ins(&project, "case-2").is_err());
     }
 
     #[test]

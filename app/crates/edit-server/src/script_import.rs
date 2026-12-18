@@ -225,7 +225,14 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
     let Some(live) = app.store.get(&id) else {
         return;
     };
-    let inserting = pending_case(&live.project);
+    let case = match crate::script_layout::pending_case_id(&live.project) {
+        Ok(case) => case,
+        Err(error) => {
+            fail(&app, &id, &error);
+            return;
+        }
+    };
+    let inserting = case.is_some();
     if recut && inserting {
         fail(
             &app,
@@ -237,7 +244,7 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
     // A finished import is never resumed (only a Re-cut lays it out again): only cut-ins its voice-over never voiced.
     if !recut && laid_out(&live.project) && !inserting {
         if crate::voiceover::unvoiced(&live.project) {
-            follow_on(&app, &id, recut, inserting).await;
+            follow_on(&app, &id, recut, case.as_deref()).await;
         }
         finish(&app, &id);
         return;
@@ -256,7 +263,7 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
     let key = app.jobs.begin(KIND, &id, args, "", Some("downloading"));
     match import(&app, &key, &id, recut).await {
         Ok(None) => {
-            follow_on(&app, &id, recut, inserting).await;
+            follow_on(&app, &id, recut, case.as_deref()).await;
             finish(&app, &id);
             app.jobs.end(&key);
             diag::info(
@@ -1736,7 +1743,7 @@ pub fn narration_of(app: &App, project: &Project) -> &'static str {
 
 /// The recording placed or the cut-ins voiced, then the case's research asked for. Each says how it went on its
 /// own line; none fails the import.
-async fn follow_on(app: &Arc<App>, id: &str, recut: bool, inserting: bool) {
+async fn follow_on(app: &Arc<App>, id: &str, recut: bool, case: Option<&str>) {
     set_state(app, id, "voicing");
     let Some(live) = app.store.get(id) else {
         return;
@@ -1762,7 +1769,11 @@ async fn follow_on(app: &Arc<App>, id: &str, recut: bool, inserting: bool) {
         }
         "house" => {
             after_line(app, id, "voiceover", "running", None);
-            match crate::voiceover::generate(app, id, true).await {
+            let result = match case {
+                Some(request) => crate::voiceover::generate_case(app, id, request).await,
+                None => crate::voiceover::generate(app, id, true).await,
+            };
+            match result {
                 Ok(done) if done.get("narration_held") == Some(&Value::Bool(true)) => after_line(
                     app,
                     id,
@@ -1799,7 +1810,7 @@ async fn follow_on(app: &Arc<App>, id: &str, recut: bool, inserting: bool) {
         .store
         .get(id)
         .is_some_and(|live| crate::addons::has(&live.project, "case-research"));
-    if !recut && !inserting && !researched && wants {
+    if !recut && case.is_none() && !researched && wants {
         match crate::agent::send(app, id, RESEARCH, None, None, "", Vec::new()).await {
             Ok(()) => after_line(
                 app,

@@ -654,7 +654,7 @@ async fn insert_compilation_case(call: ToolCall) -> Answer {
     if pending {
         crate::project_script::start(&call.app, &call.project, false);
     } else {
-        crate::voiceover::generate(&call.app, &call.project, true).await?;
+        crate::voiceover::generate_case(&call.app, &call.project, &request).await?;
     }
     let saved = live(&call.app, &call.project)?;
     Ok(text(stable_stringify(&json!({

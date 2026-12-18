@@ -673,6 +673,10 @@ fn pending(project: &Project) -> Result<Option<Insertion>, String> {
     Ok(Some(value))
 }
 
+pub(crate) fn pending_case_id(project: &Project) -> Result<Option<String>, String> {
+    Ok(pending(project)?.map(|case| case.id))
+}
+
 fn valid_request(id: &str) -> bool {
     (1..=80).contains(&id.len())
         && id

@@ -250,6 +250,19 @@ impl Renders {
         ids
     }
 
+    /// A cleanup takes the current projects or skips project files for this
+    /// pass. The render registry has no wait budget.
+    pub(crate) fn projects_for_cleanup(&self) -> Option<Vec<String>> {
+        let mut ids: Vec<_> = self
+            .running
+            .try_lock()?
+            .values()
+            .map(|one| one.project.clone())
+            .collect();
+        ids.extend(self.preparing.try_lock()?.iter().map(|(id, _)| id.clone()));
+        Some(ids)
+    }
+
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
@@ -1688,6 +1701,15 @@ pub fn engine_of(page: &Page) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_cleanup_does_not_wait_for_a_render_registry_update() {
+        let renders = Renders::default();
+        let _work = renders.begin_preparation("p1").unwrap();
+        assert_eq!(renders.projects_for_cleanup(), Some(vec!["p1".into()]));
+        let _update = renders.running.lock();
+        assert!(renders.projects_for_cleanup().is_none());
+    }
 
     #[test]
     fn transient_draws_retry_and_only_advancing_checkpoints_extend_the_limit() {

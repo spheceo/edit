@@ -136,8 +136,10 @@ async fn open(State(app): State<Arc<App>>, request: Request) -> ApiResult<Respon
 }
 
 async fn cache(State(app): State<Arc<App>>) -> ApiResult<Response> {
+    let done = crate::cache_cleanup::Cleaner::done_on_home(&app).await;
     let view = blocking(move || {
-        let ctx = cache_context(&app);
+        let mut ctx = cache_context(&app);
+        ctx.done = done;
         app.platform.cleaner.view(&ctx, now_ms())
     })
     .await?;
@@ -173,8 +175,10 @@ async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> ApiResult
         older_than_ms: positive(body.as_ref().and_then(|body| field(body, "older_than_ms"))),
         need_bytes: positive(body.as_ref().and_then(|body| field(body, "need_bytes"))),
     };
+    let done = crate::cache_cleanup::Cleaner::done_on_home(&app).await;
     let answer = blocking(move || {
-        let ctx = cache_context(&app);
+        let mut ctx = cache_context(&app);
+        ctx.done = done;
         if let Some(project) = &ask.project {
             if !ctx.names.contains_key(project) {
                 return Err(bad(format!("no project {project} here")));

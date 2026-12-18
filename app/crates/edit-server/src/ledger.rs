@@ -30,10 +30,16 @@ pub enum Kind {
     Chunks,
     Clean,
     Derived,
+    LanguageRenders,
+    EffectAssets,
+    ProjectMedia,
+    Analysis,
+    CacheSupport,
+    Scratch,
     Other,
 }
 
-pub const KINDS: [Kind; 10] = [
+pub const KINDS: [Kind; 16] = [
     Kind::Original,
     Kind::Proxy,
     Kind::Pieces,
@@ -43,6 +49,12 @@ pub const KINDS: [Kind; 10] = [
     Kind::Chunks,
     Kind::Clean,
     Kind::Derived,
+    Kind::LanguageRenders,
+    Kind::EffectAssets,
+    Kind::ProjectMedia,
+    Kind::Analysis,
+    Kind::CacheSupport,
+    Kind::Scratch,
     Kind::Other,
 ];
 
@@ -58,6 +70,12 @@ impl Kind {
             Self::Chunks => "chunks",
             Self::Clean => "clean",
             Self::Derived => "derived",
+            Self::LanguageRenders => "language renders",
+            Self::EffectAssets => "effect assets",
+            Self::ProjectMedia => "project media",
+            Self::Analysis => "analysis",
+            Self::CacheSupport => "cache support",
+            Self::Scratch => "scratch",
             Self::Other => "other",
         }
     }
@@ -70,7 +88,14 @@ pub fn tier_of(kind: Kind) -> Option<u8> {
         Kind::Chunks | Kind::Pieces | Kind::Excerpts | Kind::Clean | Kind::Derived => Some(0),
         Kind::Proxy | Kind::Effects => Some(1),
         Kind::Original => Some(2),
-        Kind::Strips | Kind::Other => None,
+        Kind::Strips
+        | Kind::LanguageRenders
+        | Kind::EffectAssets
+        | Kind::ProjectMedia
+        | Kind::Analysis
+        | Kind::CacheSupport
+        | Kind::Scratch
+        | Kind::Other => None,
     }
 }
 
@@ -146,7 +171,7 @@ fn is_chunk_note(name: &str) -> bool {
 }
 
 /// An export chunk folder's project (`<id>_playback`, `<id>_part-<from>-<to>`).
-fn chunk_project(folder: &str) -> &str {
+pub(crate) fn chunk_project(folder: &str) -> &str {
     let folder = folder.strip_suffix("_playback").unwrap_or(folder);
     if let Some(at) = folder.rfind("_part-") {
         let rest = folder.get(at + "_part-".len()..).unwrap_or("");
@@ -176,6 +201,9 @@ pub fn classify_cache(relative: &str) -> Class {
             Some("pieces") => own(Kind::Pieces, None),
             Some("excerpts") => own(Kind::Excerpts, None),
             Some("sound" | "scrub") => own(Kind::Derived, None),
+            Some("analysis") => keep(Kind::Analysis),
+            Some("tmp") => keep(Kind::Scratch),
+            Some("local-originals.json") => keep(Kind::CacheSupport),
             Some("exports") => {
                 if third == Some("playback") {
                     own(Kind::Derived, parts.get(3).copied())
@@ -193,7 +221,7 @@ pub fn classify_cache(relative: &str) -> Class {
     if top == "export-chunks" && parts.len() >= 3 {
         if let Some(second) = second {
             if parts.len() == 3 && third.is_some_and(is_chunk_note) {
-                return keep(Kind::Other);
+                return keep(Kind::CacheSupport);
             }
             return own(Kind::Chunks, Some(chunk_project(second)));
         }
@@ -218,14 +246,35 @@ pub fn classify_cache(relative: &str) -> Class {
     if top == "clean-chunks" && parts.len() >= 3 {
         return own(Kind::Clean, None);
     }
-    if is_key_folder(top) && second == Some("clean-chunks") && parts.len() >= 3 {
-        return own(Kind::Clean, None);
+    if is_key_folder(top) {
+        if second == Some("clean-chunks") && parts.len() >= 3 {
+            return own(Kind::Clean, None);
+        }
+        if parts.len() == 2 && second.is_some_and(|name| name.starts_with("preview")) {
+            return own(Kind::Proxy, None);
+        }
+        return keep(Kind::Analysis);
     }
-    if is_key_folder(top)
-        && parts.len() == 2
-        && second.is_some_and(|name| name.starts_with("preview"))
+    if top.starts_with("export-graphics-") || top == "effect-frames" {
+        return keep(Kind::Scratch);
+    }
+    if matches!(
+        top,
+        "avatars"
+            | "beneath"
+            | "label-font"
+            | "map-tiles"
+            | "reads"
+            | "thumbnails"
+            | "tool-pictures"
+            | "turns"
+            | "v2-fonts"
+            | "watch-cast"
+            | "watch-projects"
+            | "youtube-captions"
+    ) || top.starts_with("cesium-")
     {
-        return own(Kind::Proxy, None);
+        return keep(Kind::CacheSupport);
     }
     keep(Kind::Other)
 }
@@ -252,6 +301,19 @@ pub fn classify_media(relative: &str) -> Class {
         }
         ["drive", rest @ ..] if drive_tail(rest) => return own(Kind::Original, None),
         _ => {}
+    }
+    // Script imports keep cut excerpts beside the Drive or YouTube download.
+    // These are separate from the disposable R2 excerpt cache.
+    let download = match parts.as_slice() {
+        ["drive", rest @ ..] | [_, "drive", rest @ ..] => rest,
+        _ => &[],
+    };
+    if matches!(
+        download,
+        ["youtube", id, "excerpts", file] | [id, "excerpts", file]
+            if id.len() >= 6 && is_id(id) && file.ends_with(".mp4")
+    ) {
+        return keep(Kind::Excerpts);
     }
     let project = parts.first().copied().filter(|id| is_id(id));
     let folder = parts.get(1).copied();
@@ -281,7 +343,16 @@ pub fn classify_media(relative: &str) -> Class {
     if folder == Some("smooth") {
         return class(Kind::Derived, false);
     }
-    class(Kind::Other, false)
+    // Language renders can be imported into other edits. Effect assets
+    // include source images, fonts and code loaded by the renderer.
+    class(
+        match folder {
+            Some("languages") => Kind::LanguageRenders,
+            Some("effects" | "effect-stills" | "fonts") => Kind::EffectAssets,
+            _ => Kind::ProjectMedia,
+        },
+        false,
+    )
 }
 
 /// What a file at `relative` under Script mode's scripts is.
@@ -299,7 +370,7 @@ pub fn classify_scripts(relative: &str) -> Class {
         kind: if originals && parts.get(2) == Some(&"read-here") {
             Kind::Original
         } else {
-            Kind::Other
+            Kind::CacheSupport
         },
         project: None,
         evictable: false,
@@ -399,8 +470,13 @@ pub fn area_of(cache: &Path, home: &Path, path: &str) -> String {
     if path.starts_with(&format!("{}/", text(&scripts_of(home)))) {
         return "script copies".to_owned();
     }
-    if path.starts_with(&format!("{}/", text(&home.join("media")))) {
-        return "media".to_owned();
+    if let Some(relative) = path.strip_prefix(&format!("{}/", text(&home.join("media")))) {
+        return match relative.split('/').nth(1) {
+            Some("languages") => "language renders",
+            Some("effects" | "effect-stills" | "fonts") => "effect assets",
+            _ => "media",
+        }
+        .to_owned();
     }
     "other".to_owned()
 }
@@ -650,19 +726,33 @@ impl Ledger {
 
     /// A file or a folder removed: it and everything under it.
     pub fn forget(&self, path: &str) {
+        self.forget_many(std::iter::once(path), std::iter::empty());
+    }
+
+    pub(crate) fn forget_many<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+        directories: impl IntoIterator<Item = &'a str>,
+    ) {
         let mut inner = self.inner.lock();
-        if inner.entries.remove(path).is_none() {
-            let inside = inner.roots.is_empty()
-                || inner.roots.iter().any(|root| {
-                    let dir = text(&root.dir);
-                    path == dir
-                        || path.starts_with(&format!("{dir}/"))
-                        || dir.starts_with(&format!("{path}/"))
-                });
-            if inside {
-                let under = format!("{path}/");
-                inner.entries.retain(|key, _| !key.starts_with(&under));
+        let mut prefixes: HashSet<String> = directories.into_iter().map(str::to_owned).collect();
+        for path in paths {
+            if inner.entries.remove(path).is_none()
+                && (inner.roots.is_empty()
+                    || inner.roots.iter().any(|root| {
+                        let path = Path::new(path);
+                        path.starts_with(&root.dir) || root.dir.starts_with(path)
+                    }))
+            {
+                prefixes.insert(path.to_owned());
             }
+        }
+        if !prefixes.is_empty() {
+            inner.entries.retain(|key, _| {
+                !Path::new(key)
+                    .ancestors()
+                    .any(|at| at.to_str().is_some_and(|at| prefixes.contains(at)))
+            });
         }
         let Inner { order, entries, .. } = &mut *inner;
         order.retain(|key| entries.contains_key(key));
@@ -771,7 +861,7 @@ mod tests {
             (Kind::Original, None, true)
         );
         assert_eq!(class("cloud/blocks/abc/0"), (Kind::Proxy, None, true));
-        assert_eq!(class("cloud/tmp/x"), (Kind::Other, None, false));
+        assert_eq!(class("cloud/tmp/x"), (Kind::Scratch, None, false));
         assert_eq!(
             class("cloud/exports/p1/effect-a.mp4"),
             (Kind::Effects, Some("p1".into()), true)
@@ -790,7 +880,7 @@ mod tests {
         );
         assert_eq!(
             class("export-chunks/p3/manifest-v2.json"),
-            (Kind::Other, None, false)
+            (Kind::CacheSupport, None, false)
         );
         assert_eq!(
             class("playback/p4.mp4"),
@@ -802,7 +892,7 @@ mod tests {
         );
         assert_eq!(
             class("0123456789abcdef/transcript.json"),
-            (Kind::Other, None, false)
+            (Kind::Analysis, None, false)
         );
         assert_eq!(
             class("0123456789abcdef/clean-chunks/0.mp4"),
@@ -827,7 +917,7 @@ mod tests {
         );
         assert_eq!(
             class("p1/drive/abc/clip.mp4"),
-            (Kind::Other, Some("p1".into()), false)
+            (Kind::ProjectMedia, Some("p1".into()), false)
         );
         assert_eq!(
             class("p1/cleaned/x (cleaned 1).mp4"),
@@ -843,7 +933,7 @@ mod tests {
         );
         assert_eq!(
             class("p1/upload.mp4"),
-            (Kind::Other, Some("p1".into()), false)
+            (Kind::ProjectMedia, Some("p1".into()), false)
         );
         assert_eq!(
             classify_scripts("s1/.originals/abc/take.mov").kind,

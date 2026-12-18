@@ -156,7 +156,18 @@ pub(crate) fn admit(
 
 #[cfg(test)]
 mod tests {
+    use super::super::retention_floor;
     use super::*;
+    #[test]
+    fn the_cache_starts_making_room_at_ten_percent_free_with_a_bounded_reserve() {
+        let gb = 1_000_000_000;
+        for (capacity, target) in [(0, 15), (128, 15), (245, 24), (512, 30), (1000, 30)] {
+            assert_eq!(retention_floor(capacity * gb) / gb, target);
+        }
+        assert_eq!(retention_floor(245_100_000_000), 24_510_000_000);
+        assert!(24 * gb < retention_floor(245_100_000_000));
+    }
+
     #[test]
     fn work_and_footage_reserves_follow_ram_and_claims_not_disk_size() {
         assert_eq!(KEEP_FREE_BYTES, 15 * GB);

@@ -742,6 +742,8 @@ pub struct Cloud {
     not_up_yet: Mutex<HashSet<String>>,
     never_up: Mutex<HashSet<String>>,
     asked_r2: Mutex<HashMap<String, u64>>,
+    /// R2 sizes used by cache eviction. Backfill and cleanup share answers.
+    pub(crate) original_checks: crate::cache_cleanup::Originals,
 }
 
 impl Cloud {
@@ -760,6 +762,7 @@ impl Cloud {
             not_up_yet: Mutex::new(HashSet::new()),
             never_up: Mutex::new(HashSet::new()),
             asked_r2: Mutex::new(HashMap::new()),
+            original_checks: Default::default(),
         }
     }
 
@@ -847,6 +850,9 @@ impl Cloud {
     }
 
     pub fn note_landed_at(&self, key: &str, at: u64) {
+        if key.starts_with("edit/originals/") {
+            self.original_checks.note(key, None);
+        }
         let mut landed = self.landed.lock();
         let (times, order) = &mut *landed;
         if times.insert(key.to_owned(), at).is_some() {
@@ -994,7 +1000,12 @@ impl Cloud {
     pub async fn head(&self, key: &str) -> Result<Option<Head>, CloudError> {
         check_key(key)?;
         let answer = self.relay_json("r2/head", &json!({ "key": key })).await?;
-        Ok(parse_head(&answer))
+        let found = parse_head(&answer);
+        if key.starts_with("edit/originals/") {
+            self.original_checks
+                .note(key, found.as_ref().map(|head| head.size));
+        }
+        Ok(found)
     }
 
     /// Whether `key` is in the cloud.
@@ -1046,6 +1057,12 @@ impl Cloud {
         for batch in keys.chunks(DELETE_BATCH) {
             self.relay_json("r2/delete", &json!({ "keys": batch }))
                 .await?;
+            for key in batch
+                .iter()
+                .filter(|key| key.starts_with("edit/originals/"))
+            {
+                self.original_checks.note(key, None);
+            }
         }
         Ok(())
     }

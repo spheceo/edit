@@ -297,11 +297,15 @@ async fn watch_wake(app: Weak<App>) {
     }
 }
 
-/// What a cache pass needs of the server (blocking: the projects are listed).
-pub fn cache_context(app: &App) -> Context {
-    let mut busy: std::collections::HashSet<String> = app.exports.running().into_iter().collect();
+/// Projects with work under way. A contended render registry makes the
+/// snapshot incomplete, so the cleaner skips project-owned files this pass.
+pub(crate) fn cache_activity(app: &App) -> (std::collections::HashSet<String>, bool) {
+    let exporting = app.exports.projects_for_cleanup();
+    let rendering = app.effects.renders.projects_for_cleanup();
+    let incomplete = exporting.is_none() || rendering.is_none();
+    let mut busy: std::collections::HashSet<String> = exporting.into_iter().flatten().collect();
+    busy.extend(rendering.into_iter().flatten());
     busy.extend(app.agent.running_projects());
-    busy.extend(app.effects.renders.busy_projects());
     let now = now_ms();
     busy.extend(
         app.jobs
@@ -310,10 +314,18 @@ pub fn cache_context(app: &App) -> Context {
             .filter(|job| holds_footage(job, now))
             .map(|job| job.project),
     );
+    (busy, incomplete)
+}
+
+/// What a cache pass needs of the server (blocking: the projects are listed).
+pub fn cache_context(app: &App) -> Context {
+    let (busy, render_activity_unknown) = cache_activity(app);
     Context {
         home: app.store.home().to_path_buf(),
         cache: app.store.cache_dir(),
         busy,
+        render_activity_unknown,
+        done: Default::default(),
         names: app
             .store
             .list()
@@ -377,13 +389,19 @@ async fn cache_pass(app: &Weak<App>, clean: bool) {
         return;
     };
     let access = Arc::clone(&strong.platform.access);
+    let projects_done = if clean {
+        Cleaner::done_on_home(&strong).await
+    } else {
+        Default::default()
+    };
     let done = tokio::task::spawn_blocking(move || {
         let cache = strong.store.cache_dir().to_string_lossy().into_owned();
         let open = strong.platform.access.unanswered(&[cache]);
         if !open.is_empty() {
             return Err(open);
         }
-        let ctx = cache_context(&strong);
+        let mut ctx = cache_context(&strong);
+        ctx.done = projects_done;
         let cleaner = &strong.platform.cleaner;
         Ok(if clean {
             cleaner.clean(&ctx)

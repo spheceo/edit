@@ -1,0 +1,166 @@
+//! Cache retention uses temporary Edit homes and a relay that can stop answering HEADs.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use axum::{extract::State, routing::post, Json, Router};
+use common::{Client, Home};
+use edit_server::cache_cleanup::{Context, Limits};
+use serde_json::{json, Value};
+
+const ORIGINAL: &[u8] = b"a full recording";
+const DAY: Duration = Duration::from_secs(86_400);
+
+#[derive(Default)]
+struct Relay {
+    done: std::sync::Mutex<String>,
+    slow: AtomicBool,
+    heads: AtomicUsize,
+}
+
+async fn head(State(relay): State<Arc<Relay>>) -> Json<Value> {
+    relay.heads.fetch_add(1, Ordering::Relaxed);
+    if relay.slow.load(Ordering::Relaxed) {
+        std::future::pending::<()>().await;
+    }
+    Json(json!({"exists": true, "size": ORIGINAL.len(), "etag": "original"}))
+}
+
+async fn query(State(relay): State<Arc<Relay>>, Json(body): Json<Value>) -> Json<Value> {
+    let rows = if body["path"] == "edit:listLater" {
+        json!([{ "key": format!("edit:{}", relay.done.lock().unwrap()), "done": true, "at": 1 }])
+    } else {
+        json!([])
+    };
+    Json(json!({"status": "success", "value": rows}))
+}
+
+async fn open(home: &Home) -> (Client, Arc<Relay>) {
+    let relay = Arc::new(Relay::default());
+    let router = Router::new()
+        .route("/v1/cloud/r2/head", post(head))
+        .route("/v1/cloud/convex", post(query))
+        .with_state(Arc::clone(&relay));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let client = Client::open(home);
+    let app = &client.app;
+    app.accounts.configure(|settings| {
+        settings.url = base.clone();
+        settings.relay_token = Some("test-token".to_owned());
+    });
+    app.relay.set_url(&base);
+    app.relay.set_unchecked_wait(Duration::ZERO);
+    (client, relay)
+}
+
+fn original_file(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, ORIGINAL).unwrap();
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - DAY * 2)
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_done_edit_reuses_backfills_confirmation_even_with_a_recent_save() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Done on Home").await;
+    let original = "edit/originals/youtube/clip-id/footage.mp4";
+    let path = edit_server::cloud_media::local_path(&client.app.store.cache_dir(), original);
+    original_file(&path);
+    let media = serde_json::from_value(json!({
+        "id": "clip", "name": "footage.mp4", "kind": "video", "path": path,
+        "duration": 1.0, "cloud": { "source": "youtube:clip-id", "original": original },
+    }))
+    .unwrap();
+    client
+        .app
+        .store
+        .update(&id, "test", |project| {
+            project.media.push(media);
+            Ok(())
+        })
+        .unwrap();
+    drop(client);
+    let cloud = home.path().join("cloud");
+    std::fs::create_dir_all(&cloud).unwrap();
+    std::fs::write(
+        cloud.join("projects.json"),
+        json!({ &id: { "rev": 1 } }).to_string(),
+    )
+    .unwrap();
+
+    let (client, relay) = open(&home).await;
+    *relay.done.lock().unwrap() = id.clone();
+    let backfill = edit_server::cloud_media::backfill(&client.app, &id)
+        .await
+        .unwrap();
+    assert_eq!(backfill["uploaded"], json!([]));
+    assert_eq!(backfill["missing"], json!([]));
+    assert_eq!(backfill["originals"]["held"], json!(["footage.mp4"]));
+    assert_eq!(relay.heads.load(Ordering::Relaxed), 1);
+
+    relay.slow.store(true, Ordering::Relaxed);
+    let response = client.post("/api/host/cache/clean", json!({})).await;
+    assert_eq!(
+        response.status,
+        axum::http::StatusCode::OK,
+        "{}",
+        response.text()
+    );
+    assert_eq!(response.json()["bytes"], ORIGINAL.len());
+    assert!(!path.exists());
+    assert_eq!(relay.heads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn five_hundred_originals_with_slow_r2_keep_cleanup_bounded() {
+    let home = Home::new();
+    let (client, relay) = open(&home).await;
+    relay.slow.store(true, Ordering::Relaxed);
+    let cache = client.app.store.cache_dir();
+    for n in 0..500 {
+        original_file(&cache.join(format!("cloud/originals/youtube/clip-{n}/video.mp4")));
+    }
+
+    let ctx = Context {
+        home: home.path().to_path_buf(),
+        cache,
+        free: Some(0),
+        ..Context::default()
+    };
+    let began = Instant::now();
+    let (report, _, _) = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::task::spawn_blocking(move || {
+            client.app.platform.cleaner.pass(
+                &ctx,
+                &Limits {
+                    unused: true,
+                    ..Limits::default()
+                },
+                edit_server::files::now_ms(),
+            )
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let heads = relay.heads.load(Ordering::Relaxed);
+    assert!(
+        (1..=32).contains(&heads),
+        "{heads} requests in {:?}",
+        began.elapsed()
+    );
+    assert_eq!(report.bytes, 0);
+}

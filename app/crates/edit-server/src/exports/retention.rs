@@ -14,6 +14,14 @@ const WEEK: u64 = 7 * 24 * 3600 * 1000;
 const STAMP: &str = "localExportIdentity";
 type Records = BTreeMap<String, Vec<ExportRecord>>;
 
+impl super::Exports {
+    /// Cache retention uses a snapshot if the export registry is available
+    /// now. During a registry update, the cleaner keeps project files.
+    pub(crate) fn projects_for_cleanup(&self) -> Option<Vec<String>> {
+        Some(self.reg.try_lock()?.jobs.keys().cloned().collect())
+    }
+}
+
 /// Called only at the end of a successful render. Do not backfill this from
 /// exports.json, which could now point to a different file with the same name.
 pub(super) fn identity(path: &Path, protected: bool) -> Map<String, Value> {

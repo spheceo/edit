@@ -95,6 +95,15 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 
 /// Sends a report to the team (and keeps a copy here); where it went.
 pub async fn send(app: &App, report: &str) -> Result<String, String> {
+    send_report(app, report, true).await
+}
+
+/// Dec 18: Agent reports had no sender after the port. The caller keeps the report if upload fails.
+pub async fn send_agent(app: &App, report: &str) -> Result<String, String> {
+    send_report(app, report, false).await
+}
+
+async fn send_report(app: &App, report: &str, keep_copy: bool) -> Result<String, String> {
     if report.trim().is_empty() {
         return Err("the report is empty".to_owned());
     }
@@ -104,22 +113,22 @@ pub async fn send(app: &App, report: &str) -> Result<String, String> {
     let now = now_ms();
     let text = body(app, report, now);
     let key = format!("{PREFIX}{}/{}-{now}.txt", day(now), slug(&app.machine));
-    let local = app
-        .store
-        .home()
-        .join("reports-sent")
-        .join(format!("{}-{now}.txt", day(now)));
-    write(&local, &text)?;
+    if keep_copy {
+        let local = app
+            .store
+            .home()
+            .join("reports-sent")
+            .join(format!("{}-{now}.txt", day(now)));
+        write(&local, &text)?;
+    }
+    let length = text.chars().count();
     app.cloud
-        .upload_bytes(text.clone().into_bytes(), &key)
+        .upload_bytes(text.into_bytes(), &key)
         .await
         .map_err(|error| error.message().to_owned())?;
     diag::info(
         "reports",
-        &format!(
-            "sent a problem report ({} characters)",
-            text.chars().count()
-        ),
+        &format!("sent a problem report ({} characters)", length),
     );
     Ok(key)
 }

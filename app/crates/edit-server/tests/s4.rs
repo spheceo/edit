@@ -517,6 +517,45 @@ async fn a_device_code_signs_in_and_a_refused_token_is_renewed_once() {
 // ── R2 and Convex ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_problem_report_uploads_diagnostics_without_a_local_copy() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    sign_in_with_code(&client, &world, &[], false).await;
+    let id = client.new_project("Reported edit").await;
+    let answer = client
+        .post(
+            &format!("/mcp?project={id}&by=edit"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "report_problem",
+                    "arguments": {"tool": "place_label", "error": "test failure"}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    let result = answer.json();
+    let said = result["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(said.starts_with("reported to the team"), "{said}");
+    assert!(!home.path().join("reports-sent").exists());
+    let world = world.lock().unwrap();
+    let (key, report) = world
+        .objects
+        .iter()
+        .find(|(key, _)| key.starts_with("edit/reports/"))
+        .unwrap();
+    assert!(said.contains(key), "{said}");
+    let report = std::str::from_utf8(report).unwrap();
+    assert!(report.contains("Error: test failure"), "{report}");
+    assert!(report.contains("Work under way:"), "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r2_presigns_heads_lists_downloads_and_removes() {
     let _turn = SERIAL.lock().await;
     let (base, world) = mock().await;

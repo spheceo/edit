@@ -152,10 +152,11 @@ fn today() -> String {
         .collect()
 }
 
-/// `report_problem`.
+/// Dec 18: The port kept agent reports locally with only a version line. Send them with this machine’s diagnostics.
 pub async fn report_problem(call: ToolCall) -> Answer {
     let given = problem_from(&call.args)?;
-    let project = call.app.store.get(&call.project);
+    let (app, id) = (call.app.clone(), call.project.clone());
+    let project = blocking(move || Ok(app.store.get(&id))).await?;
     let error_head: String = given.error.chars().take(200).collect();
     let key = format!("{}|{}|{}|{error_head}", today(), call.project, given.tool);
     if let Some(before) = filed().lock().get(&key) {
@@ -184,14 +185,18 @@ pub async fn report_problem(call: ToolCall) -> Answer {
         head.push(format!("Note: {}", given.note));
     }
     head.push(String::new());
-    let body = format!(
-        "Edit {} on {} ({}).",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
+    let body =
+        crate::remote_actions::report(&call.app, "Diagnostics with the agent's report.").await;
     let report = crate::diag::scrub(&format!("{}\n{body}", head.join("\n")));
-    let why = "sending reports to the team comes with cloud sync, Slice 5";
+    let why = match crate::problem_reports::send_agent(&call.app, &report).await {
+        Ok(where_sent) => {
+            filed().lock().insert(key, where_sent.clone());
+            return Ok(text(format!(
+                "reported to the team ({where_sent}), with {THIS_MACHINE}'s diagnostics. Carry on with the rest, and say it's FAILED in your summary."
+            )));
+        }
+        Err(why) => crate::diag::scrub(&why),
+    };
     let dir = call.app.store.home().join("reports-sent");
     let local = dir.join(format!("{}-agent-{}.txt", today(), crate::files::now_ms()));
     let written = local.clone();

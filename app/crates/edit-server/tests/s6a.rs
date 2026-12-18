@@ -989,7 +989,8 @@ async fn effect_tools_and_cut_in_cover_answer_through_mcp() {
         "{addons}"
     );
 
-    // A problem report is kept on this machine until reports are sent (S5), once a day per tool and error.
+    // A signed-out report keeps its diagnostics on this machine, once a day per tool and error.
+    client.app.relay.set_url("offline://test");
     let reported = ok(
         &client,
         &id,
@@ -1001,10 +1002,12 @@ async fn effect_tools_and_cut_in_cover_answer_through_mcp() {
         reported.starts_with("couldn't send it to the team"),
         "{reported}"
     );
-    let kept = std::fs::read_dir(home.path().join("reports-sent"))
-        .unwrap()
-        .count();
-    assert_eq!(kept, 1);
+    assert!(reported.contains("Sign in to Edit"), "{reported}");
+    let mut kept = std::fs::read_dir(home.path().join("reports-sent")).unwrap();
+    let report = std::fs::read_to_string(kept.next().unwrap().unwrap().path()).unwrap();
+    assert!(kept.next().is_none());
+    assert!(report.contains("Error: needs a clip id"), "{report}");
+    assert!(report.contains("Work under way:"), "{report}");
     let again = ok(
         &client,
         &id,

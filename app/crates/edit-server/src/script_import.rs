@@ -4,9 +4,10 @@
 //! cut out (`excerpts`: whole when it uses most of it), the excerpts are imported, each range is matched to the media
 //! it plays from and cut at its first and last words as the transcript times them (`align`), and the script is laid
 //! out (`script_layout::lay_out`). What follows the layout has its own lines (`after`): the team's recording placed
-//! on the cut-ins it reads (uploaded before the import starts, or fetched from the Doc), or the cut-ins voiced
-//! in the project's voice, then the case's research asked of the
-//! agent when the project has the `case-research` add-on. None of them fails the import: the edit is laid out.
+//! on the cut-ins it reads (uploaded before the import starts, or fetched from the Doc), then any unvoiced
+//! cut-ins spoken in the project's voice. On recording channels, those takes stand in until a recording reads
+//! their lines. Projects with the `case-research` add-on then ask the agent to research the case. The edit stays
+//! laid out if any of those steps fail.
 //!
 //! Each excerpt's media keeps where its file came from and which seconds of it it holds (`origin`), so it can be
 //! fetched and cut again once the cloud's copy is cleared.
@@ -1918,6 +1919,7 @@ async fn place_recording(app: &Arc<App>, id: &str, project: &Project, from_doc: 
     let has_audio = project.media.iter().any(|media| {
         media.kind == edit_core::MediaKind::Audio
             && media.library.is_none()
+            && !crate::voiceover::is_stand_in(media)
             && !project
                 .clips
                 .iter()
@@ -1980,65 +1982,60 @@ async fn follow_on(
     set_state(app, id, "voicing");
     let live = app.store.get(id)?;
     let mut wait = None;
-    match narration_of(app, &live.project) {
-        "recording" => {
+    if let narration @ ("recording" | "house") = narration_of(app, &live.project) {
+        if narration == "recording" {
             place_recording(app, id, &live.project, case.is_none()).await;
         }
-        "house" => {
-            after_line(app, id, "voiceover", "running", None);
-            let result = match case {
-                Some(request) => crate::voiceover::generate_case(app, id, request).await,
-                None => crate::voiceover::generate(app, id, true).await,
-            };
-            let result = result.and_then(|done| {
-                if let Some(error) = done.pointer("/result/errors/0").and_then(Value::as_str) {
-                    return Err(error.to_owned());
-                }
-                Ok(done)
-            });
-            match result {
-                Ok(done) if done.get("narration_held") == Some(&Value::Bool(true)) => after_line(
-                    app,
-                    id,
-                    "voiceover",
-                    "waiting",
-                    Some(
-                        "Narration is held for approval: no voice is paid for until it's approved.",
-                    ),
-                ),
-                Ok(_) => after_line(app, id, "voiceover", "done", None),
-                Err(error) => {
-                    let error = diag::scrub(&error);
-                    let cloud_down = [
-                        crate::outages::Destination::Relay,
-                        crate::outages::Destination::R2,
-                    ]
-                    .iter()
-                    .any(|dest| app.relay.outages.down(*dest));
-                    if let Some((at, line, step, on)) =
-                        voice_wait(&error, tries, now_ms(), cloud_down, case.is_some())
-                    {
-                        after_line(app, id, "voiceover", "waiting", Some(&line));
-                        change(app, id, |job| {
-                            job.insert("state".into(), json!("waiting"));
-                            job.insert("error".into(), json!(line));
-                        });
-                        let mut args = voice_args(case, tries.saturating_add(1));
-                        args.insert("waiting_on".into(), json!(on));
-                        wait = Some(Settled {
-                            args,
-                            retry_at: Some(at),
-                            step: Some(step.into()),
-                            ..Settled::default()
-                        });
-                    } else {
-                        diag::warn("script", &format!("{id}: the voice-over: {error}"));
-                        after_line(app, id, "voiceover", "failed", Some(&error));
-                    }
+        after_line(app, id, "voiceover", "running", None);
+        let result = match case {
+            Some(request) => crate::voiceover::generate_case(app, id, request).await,
+            None => crate::voiceover::generate(app, id, true).await,
+        };
+        let result = result.and_then(|done| {
+            if let Some(error) = done.pointer("/result/errors/0").and_then(Value::as_str) {
+                return Err(error.to_owned());
+            }
+            Ok(done)
+        });
+        match result {
+            Ok(done) if done.get("narration_held") == Some(&Value::Bool(true)) => after_line(
+                app,
+                id,
+                "voiceover",
+                "waiting",
+                Some("Narration is held for approval: no voice is paid for until it's approved."),
+            ),
+            Ok(_) => after_line(app, id, "voiceover", "done", None),
+            Err(error) => {
+                let error = diag::scrub(&error);
+                let cloud_down = [
+                    crate::outages::Destination::Relay,
+                    crate::outages::Destination::R2,
+                ]
+                .iter()
+                .any(|dest| app.relay.outages.down(*dest));
+                if let Some((at, line, step, on)) =
+                    voice_wait(&error, tries, now_ms(), cloud_down, case.is_some())
+                {
+                    after_line(app, id, "voiceover", "waiting", Some(&line));
+                    change(app, id, |job| {
+                        job.insert("state".into(), json!("waiting"));
+                        job.insert("error".into(), json!(line));
+                    });
+                    let mut args = voice_args(case, tries.saturating_add(1));
+                    args.insert("waiting_on".into(), json!(on));
+                    wait = Some(Settled {
+                        args,
+                        retry_at: Some(at),
+                        step: Some(step.into()),
+                        ..Settled::default()
+                    });
+                } else {
+                    diag::warn("script", &format!("{id}: the voice-over: {error}"));
+                    after_line(app, id, "voiceover", "failed", Some(&error));
                 }
             }
         }
-        _ => {}
     }
     let home = app.store.home();
     let researched = !crate::research::articles(home, id).is_empty()

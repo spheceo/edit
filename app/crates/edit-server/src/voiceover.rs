@@ -9,7 +9,8 @@
 //!   it was spoken for. A narration hold (`project_script::held_for`) never pays for voice.
 //! - `place` lays recordings (audio in the project not on the timeline) on the cut-ins they read: each cut-in's words
 //!   found in a recording's transcript (a local alignment: `find`), and cut-ins read in the narrator's own words
-//!   given what's said between the readings either side, shared by their length (`readings`).
+//!   given what's said between the readings either side, shared by their length (`readings`). A cut-in the recording
+//!   does not read keeps its stand-in.
 //! - `revoice` speaks one cut-in again (new words, or the project's voice) at the speed that fits its cut-in;
 //!   `speed_up` plays a stretch of voice-over faster; `tighten` shortens its long pauses.
 //!
@@ -592,6 +593,10 @@ fn preview(text: &str) -> String {
 
 // ------------------------------------------------------------------------------------------------- recordings
 
+pub(crate) fn is_stand_in(media: &edit_core::Media) -> bool {
+    media.name.contains(STAND_IN)
+}
+
 /// A recording's words: its transcript, heard first when it has none (waited for up to `WORDS_WAIT`).
 async fn words_of_media(app: &Arc<App>, media: &edit_core::Media) -> Result<Vec<Word>, String> {
     if let Some(found) = crate::hearing::transcript_of(app, &media.path) {
@@ -642,11 +647,9 @@ fn can_place_chat_recording(project: &Project) -> bool {
         .flat_map(|script| &script.blocks)
         .any(|block| matches!(block, ScriptBlock::Narration { clip: Some(id), .. } if project.clip(id).is_some()));
     has_cut_ins
-        && placed_voiceovers(project).iter().all(|id| {
-            project
-                .media(id)
-                .is_some_and(|media| media.name.contains(STAND_IN))
-        })
+        && placed_voiceovers(project)
+            .iter()
+            .all(|id| project.media(id).is_some_and(is_stand_in))
 }
 
 /// A recording dropped in the editor chat fills its cut-ins as soon as the audio lands.
@@ -708,7 +711,7 @@ async fn place_recordings(
             // Edit's own stand-in takes read the script word for word: with the team's recording there, they stand aside.
             let real: Vec<edit_core::Media> = all
                 .iter()
-                .filter(|media| !media.name.contains(STAND_IN))
+                .filter(|media| !is_stand_in(media))
                 .cloned()
                 .collect();
             if real.is_empty() {
@@ -750,7 +753,7 @@ async fn place_recordings(
             }
             let shown = preview(text);
             let prior_media = prior.as_ref().and_then(|id| project.clip(id)).and_then(Clip::media_id).and_then(|media| project.media(media));
-            let stand_in = prior_media.is_some_and(|media| media.name.contains(STAND_IN));
+            let stand_in = prior_media.is_some_and(is_stand_in);
             let unread = |project: &mut Project, report: &mut Vec<Value>| {
                 let keep = (given_by_hand || stand_in) && prior.as_ref().is_some_and(|id| project.clip(id).is_some());
                 if keep {
@@ -1037,6 +1040,7 @@ async fn send(
     let voice = voices.get(voice_id)?;
     let dir = app.store.uploads_dir(id).join("voice-over");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let stand_in = crate::script_import::narration_of(app, expected) == "recording";
     let mut takes: Vec<(usize, String)> = Vec::new();
     for (index, line) in voice.lines.iter().enumerate() {
         let Some(&number) = targets.get(index) else {
@@ -1051,15 +1055,16 @@ async fn send(
         if !path.is_file() {
             continue;
         }
-        let label = line
-            .label
-            .clone()
-            .unwrap_or_else(|| format!("Line {}", index + 1));
-        let label = label.replace(['/', '\\'], "-");
-        let file = dir.join(format!(
-            "{} - {label} ({chosen}).mp3",
-            voice.name.replace(['/', '\\'], "-")
-        ));
+        let name = if stand_in {
+            format!("{} {STAND_IN}{number}", expected.name)
+        } else {
+            let label = line
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("Line {}", index + 1));
+            format!("{} - {label}", voice.name)
+        };
+        let file = dir.join(format!("{} ({chosen}).mp3", name.replace(['/', '\\'], "-")));
         std::fs::copy(&path, &file).map_err(|error| error.to_string())?;
         takes.push((number, file.to_string_lossy().into_owned()));
     }

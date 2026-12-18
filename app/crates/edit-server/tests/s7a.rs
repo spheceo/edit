@@ -85,6 +85,8 @@ struct World {
     moves: Vec<Value>,
     /// Docs a script is read from: id → (name, HTML).
     docs: HashMap<String, (String, String)>,
+    spoken_audio: HashMap<String, Vec<u8>>,
+    speech_requests: Vec<Value>,
     folder: Option<String>,
     exported: Vec<Value>,
     images: HashMap<String, Vec<u8>>,
@@ -674,6 +676,24 @@ async fn image(State(world): State<Shared>, Path(name): Path<String>) -> Respons
     }
 }
 
+async fn speak(
+    State(world): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    signed(&world, &headers, "speech");
+    let mut world = world.lock().unwrap();
+    let audio = world
+        .spoken_audio
+        .get(body["text"].as_str().unwrap_or_default())
+        .cloned();
+    world.speech_requests.push(body);
+    match audio {
+        Some(audio) => ([(header::CONTENT_TYPE, "audio/mpeg")], audio).into_response(),
+        None => refused(StatusCode::BAD_REQUEST, "No fake take for this line"),
+    }
+}
+
 /// The mock, listening on loopback: its base URL and its world.
 async fn mock() -> (String, Shared) {
     let world: Shared = Arc::default();
@@ -690,6 +710,7 @@ async fn mock() -> (String, Shared) {
         .route("/v1/trello/card", get(trello_card))
         .route("/v1/trello/card/move", post(trello_move))
         .route("/v1/google/{*rest}", any(google))
+        .route("/v1/speech", post(speak))
         .route("/bing/images/search", get(bing_search))
         .route("/bing/images/async", get(bing_more))
         .route("/img/{name}", get(image))
@@ -2155,13 +2176,16 @@ async fn finish_recording_import(client: &Client, id: &str, error: Option<String
     )
     .await;
     assert_eq!(ended["job"]["state"], "done", "{ended}");
-    ended["job"]["after"]
+    ended["job"].clone()
+}
+
+fn after_step<'a>(job: &'a Value, step: &str) -> &'a Value {
+    job["after"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|line| line["step"] == "recording")
+        .find(|line| line["step"] == step)
         .unwrap()
-        .clone()
 }
 
 fn make_recording(home: &Home, audio: &FsPath) {
@@ -2181,11 +2205,10 @@ fn make_recording(home: &Home, audio: &FsPath) {
     assert!(made.success());
 }
 
-fn cache_recording_words(client: &Client, path: &str) {
+fn cache_recording_words(client: &Client, path: &str, text: &str) {
     let transcript = client.app.media.paths(path).transcript;
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    let words: Vec<Value> = FIRST_CUT_IN.split_whitespace()
-        .chain(SECOND_CUT_IN.split_whitespace())
+    let words: Vec<Value> = text.split_whitespace()
         .zip(0..)
         .map(|(text, i)| json!({"text": text, "start": f64::from(i) * 0.08, "end": f64::from(i) * 0.08 + 0.07}))
         .collect();
@@ -2196,9 +2219,9 @@ fn cache_recording_words(client: &Client, path: &str) {
     .unwrap();
 }
 
-fn assert_recording_placed(client: &Client, id: &str, media_id: &str) {
+fn placed_takes(client: &Client, id: &str) -> Vec<String> {
     let live = client.app.store.get(id).unwrap();
-    let mut count = 0;
+    let mut takes = Vec::new();
     for block in &live.project.script.as_ref().unwrap().blocks {
         if let ScriptBlock::Narration {
             clip, voiceover, ..
@@ -2206,12 +2229,30 @@ fn assert_recording_placed(client: &Client, id: &str, media_id: &str) {
         {
             let cut_in = live.project.clip(clip.as_deref().unwrap()).unwrap();
             let voiceover = live.project.clip(voiceover.as_deref().unwrap()).unwrap();
-            assert_eq!(voiceover.media_id(), Some(media_id));
             assert!(voiceover.start >= cut_in.start && voiceover.end() <= cut_in.end());
-            count += 1;
+            takes.push(voiceover.media_id().unwrap().to_owned());
         }
     }
-    assert_eq!(count, 2);
+    assert_eq!(takes.len(), 2);
+    takes
+}
+
+fn fake_recording_voice(home: &Home, world: &Shared) {
+    for (text, tone) in [(FIRST_CUT_IN, "440"), (SECOND_CUT_IN, "880")] {
+        let path = home.path().join(format!("take-{tone}.mp3"));
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency={tone}:duration=1"))
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        world
+            .lock()
+            .unwrap()
+            .spoken_audio
+            .insert(text.to_owned(), std::fs::read(path).unwrap());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2231,17 +2272,20 @@ async fn a_recording_uploaded_with_the_edit_is_placed_on_its_cut_ins() {
     let uploaded = uploaded.json();
     let media_id = uploaded["added"][0].as_str().unwrap();
     let live = client.app.store.get(&id).unwrap();
-    cache_recording_words(&client, &live.project.media(media_id).unwrap().path);
-
-    assert_eq!(
-        finish_recording_import(&client, &id, None).await["state"],
-        "done"
+    cache_recording_words(
+        &client,
+        &live.project.media(media_id).unwrap().path,
+        &format!("{FIRST_CUT_IN} {SECOND_CUT_IN}"),
     );
-    assert_recording_placed(&client, &id, media_id);
+
+    let job = finish_recording_import(&client, &id, None).await;
+    assert_eq!(after_step(&job, "recording")["state"], "done");
+    assert_eq!(placed_takes(&client, &id), [media_id, media_id]);
+    assert!(world.lock().unwrap().speech_requests.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recording_linked_in_the_doc_is_imported_and_placed() {
+async fn a_partial_recording_linked_in_the_doc_is_placed_and_the_unread_cut_in_gets_a_stand_in() {
     if !media_tools() {
         return;
     }
@@ -2250,13 +2294,14 @@ async fn a_recording_linked_in_the_doc_is_imported_and_placed() {
     let home = Home::new();
     let client = open(&home, &base);
     let id = recording_project(&client, &home, &world).await;
+    fake_recording_voice(&home, &world);
 
     let file = "1RecordingAbCdEfGh";
     let cached = home.path().join("media").join("drive").join(file);
     std::fs::create_dir_all(&cached).unwrap();
     let audio = cached.join("recording.wav");
     make_recording(&home, &audio);
-    cache_recording_words(&client, audio.to_str().unwrap());
+    cache_recording_words(&client, audio.to_str().unwrap(), FIRST_CUT_IN);
     {
         let mut world = world.lock().unwrap();
         world
@@ -2268,10 +2313,9 @@ async fn a_recording_linked_in_the_doc_is_imported_and_placed() {
         ));
     }
 
-    assert_eq!(
-        finish_recording_import(&client, &id, None).await["state"],
-        "done"
-    );
+    let job = finish_recording_import(&client, &id, None).await;
+    assert_eq!(after_step(&job, "recording")["state"], "done");
+    assert_eq!(after_step(&job, "voiceover")["state"], "done");
     let live = client.app.store.get(&id).unwrap();
     let origin = format!("drive:{file}");
     let media = live
@@ -2280,11 +2324,17 @@ async fn a_recording_linked_in_the_doc_is_imported_and_placed() {
         .iter()
         .find(|media| media.origin.as_deref() == Some(origin.as_str()))
         .unwrap();
-    assert_recording_placed(&client, &id, &media.id);
+    let takes = placed_takes(&client, &id);
+    assert_eq!(takes[0], media.id);
+    let stand_in = live.project.media(&takes[1]).unwrap();
+    assert!(stand_in.name.contains("(voice-over) - Cut-in 2"));
+    let requests = &world.lock().unwrap().speech_requests;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["text"], SECOND_CUT_IN);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_recording_upload_is_reported_and_the_edit_is_laid_out() {
+async fn a_recording_import_voices_its_cut_ins_and_a_partial_recording_replaces_what_it_reads() {
     if !media_tools() {
         return;
     }
@@ -2293,6 +2343,70 @@ async fn a_failed_recording_upload_is_reported_and_the_edit_is_laid_out() {
     let home = Home::new();
     let client = open(&home, &base);
     let id = recording_project(&client, &home, &world).await;
+    fake_recording_voice(&home, &world);
+
+    let job = finish_recording_import(&client, &id, None).await;
+    assert_eq!(after_step(&job, "voiceover")["state"], "done");
+    let stand_ins = placed_takes(&client, &id);
+    let live = client.app.store.get(&id).unwrap();
+    for (index, take) in stand_ins.iter().enumerate() {
+        let name = &live.project.media(take).unwrap().name;
+        assert!(
+            name.starts_with(&format!(
+                "The interview (voice-over) - Cut-in {}",
+                index + 1
+            )),
+            "{name}"
+        );
+    }
+    let requests = world.lock().unwrap().speech_requests.clone();
+    assert_eq!(requests.len(), 2);
+    for (request, text) in requests.iter().zip([FIRST_CUT_IN, SECOND_CUT_IN]) {
+        assert_eq!(request["text"], text);
+        assert_eq!(request["voice_id"], edit_server::voice::HOUSE_VOICE);
+    }
+
+    let audio = home.path().join("recording.wav");
+    make_recording(&home, &audio);
+    let uploaded = recording_upload(&client, &id, std::fs::read(audio).unwrap()).await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.text());
+    let uploaded = uploaded.json();
+    let media_id = uploaded["added"][0].as_str().unwrap();
+    let live = client.app.store.get(&id).unwrap();
+    cache_recording_words(
+        &client,
+        &live.project.media(media_id).unwrap().path,
+        FIRST_CUT_IN,
+    );
+
+    let report = edit_server::voiceover::place(&client.app, &id, None)
+        .await
+        .unwrap();
+    assert_eq!(report[0]["placed"], true);
+    assert_eq!(
+        report[1]["why"],
+        "the recording doesn't read it: it stays on the stand-in voice"
+    );
+    assert_eq!(
+        placed_takes(&client, &id),
+        [media_id, stand_ins[1].as_str()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_recording_upload_is_reported_and_held_narration_pays_for_nothing() {
+    if !media_tools() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = recording_project(&client, &home, &world).await;
+    let held = client
+        .post(&format!("/api/projects/{id}/narration-hold"), json!({}))
+        .await;
+    assert_eq!(held.json(), json!({ "hold": true, "ok": true }));
     let refused = recording_upload(&client, &id, Vec::new()).await;
     assert_eq!(
         refused.status,
@@ -2301,12 +2415,15 @@ async fn a_failed_recording_upload_is_reported_and_the_edit_is_laid_out() {
         refused.text()
     );
     let error = error_of(&refused);
-    let line = finish_recording_import(&client, &id, Some(error.clone())).await;
+    let job = finish_recording_import(&client, &id, Some(error.clone())).await;
+    let line = after_step(&job, "recording");
     assert_eq!(line["state"], "failed");
     assert_eq!(
         line["note"],
         format!("The recording upload failed: {error}")
     );
+    assert_eq!(after_step(&job, "voiceover")["state"], "waiting");
+    assert!(world.lock().unwrap().speech_requests.is_empty());
     assert_eq!(
         script_of(&client, &id)
             .iter()

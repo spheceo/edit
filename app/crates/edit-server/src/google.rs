@@ -142,7 +142,10 @@ impl Google {
 
     #[cfg(test)]
     pub(crate) fn mock_public_at(&self, base: &str) {
-        assert!(self.public_test_route.set(Route::Mock(mock_base(base).expect("loopback Google mock"))).is_ok());
+        assert!(self
+            .public_test_route
+            .set(Route::Mock(mock_base(base).expect("loopback Google mock")))
+            .is_ok());
     }
 
     pub(crate) fn public_mock(&self, url: &str) -> Result<Option<String>, String> {

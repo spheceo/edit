@@ -298,10 +298,18 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
         let exported_new: std::collections::HashSet<String> = super::exports::exports_here(&app)
             .into_iter()
             .filter(|row| {
-                row["whole"] == true
-                    && row["finished_ms"].as_f64().unwrap_or_default() > viewed as f64
+                row.get("whole").and_then(Value::as_bool) == Some(true)
+                    && row
+                        .get("finished_ms")
+                        .and_then(Value::as_f64)
+                        .unwrap_or_default()
+                        > viewed as f64
             })
-            .filter_map(|row| row["project"].as_str().map(str::to_owned))
+            .filter_map(|row| {
+                row.get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .collect();
         let mut out = Map::new();
         for summary in app.store.visible() {

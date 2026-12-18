@@ -191,7 +191,8 @@ async fn claude_search(app: &crate::App, query: &str) -> Result<Vec<Found>, Stri
     question.web_search = true;
     let value = ask_claude::ask_json(app, question).await?;
     let mut rows: Vec<Found> =
-        serde_json::from_value(value["results"].clone()).map_err(|error| error.to_string())?;
+        serde_json::from_value(value.get("results").cloned().unwrap_or_default())
+            .map_err(|error| error.to_string())?;
     rows.retain(|row| {
         !row.title.trim().is_empty()
             && reqwest::Url::parse(&row.url)

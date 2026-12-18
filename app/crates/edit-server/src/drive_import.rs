@@ -191,11 +191,11 @@ async fn collect_folder(
             return Err("That folder holds more than 1,000 items.".into());
         }
         for file in files {
-            let shortcut = &file["shortcutDetails"];
-            let (id, kind) = if pdfs.is_some() && shortcut["targetId"].is_string() {
-                (&shortcut["targetId"], &shortcut["targetMimeType"])
+            let shortcut = at(&file, "shortcutDetails");
+            let (id, kind) = if pdfs.is_some() && at(shortcut, "targetId").is_string() {
+                (at(shortcut, "targetId"), at(shortcut, "targetMimeType"))
             } else {
-                (&file["id"], &file["mimeType"])
+                (at(&file, "id"), at(&file, "mimeType"))
             };
             let Some(id) = id.as_str() else { continue };
             let kind = kind.as_str().unwrap_or_default();
@@ -203,19 +203,19 @@ async fn collect_folder(
                 pending.push(id.to_owned());
                 continue;
             }
-            let Some(name) = file["name"].as_str() else {
+            let Some(name) = at(&file, "name").as_str() else {
                 continue;
             };
             if !case_file(pdfs, name, kind) {
                 continue;
             }
-            let size = file["size"]
+            let size = at(&file, "size")
                 .as_u64()
-                .or_else(|| file["size"].as_str()?.parse().ok())
+                .or_else(|| at(&file, "size").as_str()?.parse().ok())
                 .filter(|size| *size > 0);
             if pdfs.is_some()
                 && (!ids.insert(id.to_owned())
-                    || file["md5Checksum"]
+                    || at(&file, "md5Checksum")
                         .as_str()
                         .is_some_and(|md5| !copies.insert((md5.to_owned(), size))))
             {
@@ -787,6 +787,10 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
     out
 }
 
+/// A field of a Drive answer, or null when it's missing.
+fn at<'a>(value: &'a Value, key: &str) -> &'a Value {
+    value.get(key).unwrap_or(&Value::Null)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

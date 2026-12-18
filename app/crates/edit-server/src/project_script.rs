@@ -218,6 +218,10 @@ pub(crate) fn start_with(app: &Arc<App>, id: &str, recut: bool, prior: Option<&V
     if let Some(after) = prior.and_then(|job| job.get("after")) {
         crate::script::store::object(&mut shown).insert("after".into(), after.clone());
     }
+    if let Some(error) = prior.and_then(|job| job.get("recording_upload_error")) {
+        crate::script::store::object(&mut shown)
+            .insert("recording_upload_error".into(), error.clone());
+    }
     scripts.set(id, shown);
     let runner = scripts.runner.lock().clone();
     let (app, id) = (Arc::clone(app), id.to_owned());

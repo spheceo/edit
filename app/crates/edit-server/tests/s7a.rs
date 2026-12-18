@@ -19,9 +19,9 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
@@ -2089,6 +2089,241 @@ async fn trello_and_google_docs_answer_through_the_relay() {
 }
 
 // ── A project's script and research ──
+
+const FIRST_CUT_IN: &str = "The detective walked into the room and sat beside the door.";
+const SECOND_CUT_IN: &str = "She reached for the notebook and asked him about the letter.";
+
+async fn recording_project(client: &Client, home: &Home, world: &Shared) -> String {
+    let cached = home.path().join("media").join("drive").join(FOOTAGE);
+    std::fs::create_dir_all(&cached).unwrap();
+    test_video(&cached);
+    {
+        let mut world = world.lock().unwrap();
+        world
+            .docs
+            .insert(FOOTAGE.to_owned(), ("source.mp4".to_owned(), String::new()));
+        let html = format!(
+            r#"<html><body><p>{FIRST_CUT_IN}</p><p><a href="https://drive.google.com/file/d/{FOOTAGE}/view">(00:00 - 00:01)</a></p><p>{SECOND_CUT_IN}</p></body></html>"#
+        );
+        world
+            .docs
+            .insert(DOC.to_owned(), ("An interview".to_owned(), html));
+    }
+    edit_server::script_import::register(&client.app);
+    let made = client
+        .post(
+            "/api/projects",
+            json!({"name": "The interview", "style": "interrogation"}),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    made.json()["project"]["id"].as_str().unwrap().to_owned()
+}
+
+async fn recording_upload(client: &Client, id: &str, bytes: Vec<u8>) -> common::Answer {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "/api/projects/{id}/upload?name=narrator.wav&size={}",
+            bytes.len()
+        ))
+        .header(header::HOST, common::HOST)
+        .header("x-edit-token", &client.token)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(bytes))
+        .unwrap();
+    client.send(request).await
+}
+
+async fn finish_recording_import(client: &Client, id: &str, error: Option<String>) -> Value {
+    let attached = client
+        .post(
+            &format!("/api/projects/{id}/script"),
+            json!({"url": format!("https://docs.google.com/document/d/{DOC}/edit"), "recording_error": error}),
+        )
+        .await;
+    assert_eq!(attached.status, StatusCode::OK, "{}", attached.text());
+    let ended = poll(
+        "the script import finishes",
+        || job_of(client, id),
+        |reply| {
+            matches!(
+                reply["job"]["state"].as_str(),
+                Some("done" | "failed" | "waiting")
+            )
+        },
+    )
+    .await;
+    assert_eq!(ended["job"]["state"], "done", "{ended}");
+    ended["job"]["after"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["step"] == "recording")
+        .unwrap()
+        .clone()
+}
+
+fn make_recording(home: &Home, audio: &FsPath) {
+    let source = home
+        .path()
+        .join("media")
+        .join("drive")
+        .join(FOOTAGE)
+        .join("source.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(source)
+        .args(["-vn", "-c:a", "pcm_s16le"])
+        .arg(audio)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+fn cache_recording_words(client: &Client, path: &str) {
+    let transcript = client.app.media.paths(path).transcript;
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let words: Vec<Value> = FIRST_CUT_IN.split_whitespace()
+        .chain(SECOND_CUT_IN.split_whitespace())
+        .zip(0..)
+        .map(|(text, i)| json!({"text": text, "start": f64::from(i) * 0.08, "end": f64::from(i) * 0.08 + 0.07}))
+        .collect();
+    std::fs::write(
+        transcript,
+        json!({"model": "scribe", "words": words}).to_string(),
+    )
+    .unwrap();
+}
+
+fn assert_recording_placed(client: &Client, id: &str, media_id: &str) {
+    let live = client.app.store.get(id).unwrap();
+    let mut count = 0;
+    for block in &live.project.script.as_ref().unwrap().blocks {
+        if let ScriptBlock::Narration {
+            clip, voiceover, ..
+        } = block
+        {
+            let cut_in = live.project.clip(clip.as_deref().unwrap()).unwrap();
+            let voiceover = live.project.clip(voiceover.as_deref().unwrap()).unwrap();
+            assert_eq!(voiceover.media_id(), Some(media_id));
+            assert!(voiceover.start >= cut_in.start && voiceover.end() <= cut_in.end());
+            count += 1;
+        }
+    }
+    assert_eq!(count, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_uploaded_with_the_edit_is_placed_on_its_cut_ins() {
+    if !media_tools() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = recording_project(&client, &home, &world).await;
+    let audio = home.path().join("recording.wav");
+    make_recording(&home, &audio);
+    let uploaded = recording_upload(&client, &id, std::fs::read(audio).unwrap()).await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.text());
+    let uploaded = uploaded.json();
+    let media_id = uploaded["added"][0].as_str().unwrap();
+    let live = client.app.store.get(&id).unwrap();
+    cache_recording_words(&client, &live.project.media(media_id).unwrap().path);
+
+    assert_eq!(
+        finish_recording_import(&client, &id, None).await["state"],
+        "done"
+    );
+    assert_recording_placed(&client, &id, media_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_linked_in_the_doc_is_imported_and_placed() {
+    if !media_tools() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = recording_project(&client, &home, &world).await;
+
+    let file = "1RecordingAbCdEfGh";
+    let cached = home.path().join("media").join("drive").join(file);
+    std::fs::create_dir_all(&cached).unwrap();
+    let audio = cached.join("recording.wav");
+    make_recording(&home, &audio);
+    cache_recording_words(&client, audio.to_str().unwrap());
+    {
+        let mut world = world.lock().unwrap();
+        world
+            .docs
+            .insert(file.to_owned(), ("recording.wav".to_owned(), String::new()));
+        let html = &mut world.docs.get_mut(DOC).unwrap().1;
+        *html = html.replace("</body>", &format!(
+            r#"<p>Voice-over: <a href="https://drive.google.com/file/d/{file}/view">Narrator</a></p></body>"#
+        ));
+    }
+
+    assert_eq!(
+        finish_recording_import(&client, &id, None).await["state"],
+        "done"
+    );
+    let live = client.app.store.get(&id).unwrap();
+    let origin = format!("drive:{file}");
+    let media = live
+        .project
+        .media
+        .iter()
+        .find(|media| media.origin.as_deref() == Some(origin.as_str()))
+        .unwrap();
+    assert_recording_placed(&client, &id, &media.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_recording_upload_is_reported_and_the_edit_is_laid_out() {
+    if !media_tools() {
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = recording_project(&client, &home, &world).await;
+    let refused = recording_upload(&client, &id, Vec::new()).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        refused.text()
+    );
+    let error = error_of(&refused);
+    let line = finish_recording_import(&client, &id, Some(error.clone())).await;
+    assert_eq!(line["state"], "failed");
+    assert_eq!(
+        line["note"],
+        format!("The recording upload failed: {error}")
+    );
+    assert_eq!(
+        script_of(&client, &id)
+            .iter()
+            .filter(|block| {
+                matches!(
+                    block,
+                    ScriptBlock::Narration {
+                        clip: Some(_),
+                        voiceover: None,
+                        ..
+                    }
+                )
+            })
+            .count(),
+        2
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_project_attaches_a_script_holds_narration_and_pulls_its_doc() {

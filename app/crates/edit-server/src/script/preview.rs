@@ -1203,18 +1203,19 @@ pub fn parse(html: &str) -> Parsed {
         let due = reuse_links.get_mut(index).unwrap_or(&mut empty);
         let text_string = para.string();
         let ranges = find_ranges_in(&para.text);
-        let drive = para
-            .links
-            .iter()
-            .find(|(_, _, url)| drive_file_id(url).is_some());
         if ranges.is_empty() {
-            if let Some((_, _, url)) = drive {
-                if is(&RECORDING_LINE, &collapse(&text_string)) {
-                    recording = Some(url.clone());
+            let text = collapse(&text_string);
+            if is(&RECORDING_LINE, &text) {
+                if let Some(url) = para
+                    .links
+                    .iter()
+                    .chain(bare_links(&text).iter())
+                    .find_map(|(_, _, url)| drive_file_id(url).map(|_| url.clone()))
+                {
+                    recording = Some(url);
                     continue;
                 }
             }
-            let text = collapse(&text_string);
             if !b.started && prose(&text) && !chapter_title(para, &text) {
                 b.started = true;
             }
@@ -2683,6 +2684,35 @@ pub fn summary(parsed: &Parsed) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_lines_in_docs_are_kept_with_the_first_cut_in() {
+        let narration = "The detective walked into the room and sat beside the door.";
+        let file = "1RecordingAbCdEfGh";
+        let url = format!("https://drive.google.com/file/d/{file}/view");
+        for line in [
+            format!(r#"<p>Voice-over: <a href="{url}">Audio</a></p>"#),
+            format!(r#"<p>VO - <a href="{url}">Audio</a></p>"#),
+            format!(r#"<p>Recording: {url}</p>"#),
+            format!(r#"<p>Narration recording — <a href="{url}">Audio</a></p>"#),
+        ] {
+            for html in [
+                format!("{line}<p>{narration}</p>"),
+                format!("<p>{narration}</p>{line}"),
+            ] {
+                let parsed = parse(&html);
+                assert!(
+                    matches!(
+                        parsed.blocks.as_slice(),
+                        [ScriptBlock::Narration { text, notes, .. }]
+                        if text == narration && notes == &[format!("{RECORDING_NOTE}{url}")]
+                    ),
+                    "{html}: {:?}",
+                    parsed.blocks
+                );
+            }
+        }
+    }
 
     #[test]
     fn every_pattern_compiles() {

@@ -4,7 +4,8 @@
 //! cut out (`excerpts`: whole when it uses most of it), the excerpts are imported, each range is matched to the media
 //! it plays from and cut at its first and last words as the transcript times them (`align`), and the script is laid
 //! out (`script_layout::lay_out`). What follows the layout has its own lines (`after`): the team's recording placed
-//! on the cut-ins it reads, or the cut-ins voiced in the project's voice, then the case's research asked of the
+//! on the cut-ins it reads (uploaded before the import starts, or fetched from the Doc), or the cut-ins voiced
+//! in the project's voice, then the case's research asked of the
 //! agent when the project has the `case-research` add-on. None of them fails the import: the edit is laid out.
 //!
 //! Each excerpt's media keeps where its file came from and which seconds of it it holds (`origin`), so it can be
@@ -1870,6 +1871,103 @@ pub fn narration_of(app: &App, project: &Project) -> &'static str {
     }
 }
 
+/// Downloads the Doc's recording into the project, ready to be placed by its words.
+async fn fetch_recording(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> {
+    let name = crate::drive_import::name_of(app, file).await?;
+    let key = crate::jobs::key_of(KIND, id, "");
+    let path =
+        crate::drive_import::download(app, &drive_dir(app).join(file), file, &name, &key, None)
+            .await?;
+    let (app, id, origin) = (Arc::clone(app), id.to_owned(), format!("drive:{file}"));
+    tokio::task::spawn_blocking(move || {
+        let imported = crate::import::import_from(
+            &app,
+            &id,
+            &[(path.to_string_lossy().into_owned(), Some(origin))],
+            false,
+            "script",
+        )?;
+        let audio = app.store.get(&id).is_some_and(|live| {
+            imported.added.iter().any(|id| {
+                live.project
+                    .media(id)
+                    .is_some_and(|media| media.kind == edit_core::MediaKind::Audio)
+            })
+        });
+        if !audio {
+            return Err(imported
+                .errors
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "The Doc's recording didn't import as audio.".to_owned()));
+        }
+        crate::import::remember_added(&app, &id, &imported.added);
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+async fn place_recording(app: &Arc<App>, id: &str, project: &Project, from_doc: bool) {
+    // Home awaits the media upload's response (success or failure) before attaching the Doc.
+    let upload_failure = app.project_scripts.get(id).and_then(|job| {
+        job.get("recording_upload_error")
+            .and_then(Value::as_str)
+            .map(|error| format!("The recording upload failed: {error}"))
+    });
+    let has_audio = project.media.iter().any(|media| {
+        media.kind == edit_core::MediaKind::Audio
+            && media.library.is_none()
+            && !project
+                .clips
+                .iter()
+                .any(|clip| clip.media_id() == Some(media.id.as_str()))
+    });
+    let linked = if from_doc && !has_audio {
+        project
+            .script
+            .iter()
+            .flat_map(|script| &script.blocks)
+            .find_map(|block| {
+                let ScriptBlock::Narration { notes, .. } = block else {
+                    return None;
+                };
+                notes.iter().find_map(|note| {
+                    note.strip_prefix(preview::RECORDING_NOTE)
+                        .and_then(preview::drive_file_id)
+                })
+            })
+    } else {
+        None
+    };
+    if !has_audio && linked.is_none() {
+        if let Some(note) = upload_failure {
+            after_line(app, id, "recording", "failed", Some(&note));
+        }
+        return;
+    }
+    after_line(app, id, "recording", "running", upload_failure.as_deref());
+    let placement = async {
+        if let Some(file) = linked {
+            fetch_recording(app, id, &file)
+                .await
+                .map_err(|error| format!("The Doc's recording couldn't be fetched: {error}"))?;
+        }
+        crate::voiceover::place(app, id, None).await
+    }
+    .await;
+    match placement {
+        Ok(_) => after_line(app, id, "recording", "done", upload_failure.as_deref()),
+        Err(error) => {
+            let note = match upload_failure {
+                Some(failure) => format!("{failure}. {error}"),
+                None => error,
+            };
+            after_line(app, id, "recording", "failed", Some(&note));
+        }
+    }
+}
+
 /// The recording placed or the cut-ins voiced, then the case's research asked for. Each says how it went on its
 /// own line; none fails the import.
 async fn follow_on(
@@ -1884,22 +1982,7 @@ async fn follow_on(
     let mut wait = None;
     match narration_of(app, &live.project) {
         "recording" => {
-            let has_audio = live.project.media.iter().any(|media| {
-                media.kind == edit_core::MediaKind::Audio
-                    && media.library.is_none()
-                    && !live
-                        .project
-                        .clips
-                        .iter()
-                        .any(|clip| clip.media_id() == Some(media.id.as_str()))
-            });
-            if has_audio {
-                after_line(app, id, "recording", "running", None);
-                match crate::voiceover::place(app, id, None).await {
-                    Ok(_) => after_line(app, id, "recording", "done", None),
-                    Err(error) => after_line(app, id, "recording", "failed", Some(&error)),
-                }
-            }
+            place_recording(app, id, &live.project, case.is_none()).await;
         }
         "house" => {
             after_line(app, id, "voiceover", "running", None);

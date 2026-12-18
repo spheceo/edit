@@ -1,6 +1,6 @@
 //! A project's script and research routes (script_tools.ts `routes` and `researchRoutes`):
 //!
-//!   POST /api/projects/{id}/script                  {url}: the script read, attached, and its import started
+//!   POST /api/projects/{id}/script                  {url, recording_error?}: the script read, attached, and its import started
 //!   POST /api/projects/{id}/narration-hold          {hold?}: the narration held, or let go (`hold: false`)
 //!   GET  /api/projects/{id}/script/job              {job, unfinished}
 //!   POST /api/projects/{id}/script/job[?recut=true] the import carried on (or the edit laid out again)
@@ -77,6 +77,9 @@ async fn attach(
 ) -> ApiResult<Response> {
     let body = Body::read(request).await?;
     let url = body.required_string("url")?;
+    let recording_error = body
+        .string("recording_error")?
+        .filter(|error| !error.is_empty());
     // One script per edit: never over one importing or already laid out (it would double the timeline).
     if app.project_scripts.working(&id) {
         return Err(ApiError::new(
@@ -112,7 +115,10 @@ async fn attach(
             Ok(())
         })
         .map_err(bad)?;
-    project_script::start(&app, &id, false);
+    let prior = recording_error.map(
+        |error| json!({"recording_upload_error": error.chars().take(500).collect::<String>()}),
+    );
+    project_script::start_with(&app, &id, false, prior.as_ref());
     Ok(project_reply(&app, &id, &live))
 }
 

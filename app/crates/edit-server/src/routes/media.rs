@@ -2,7 +2,7 @@
 //! uploads, each file's previews and analysis, the window's sources, footage that isn't here, and the sound library.
 //!
 //!   POST /api/projects/{id}/import                     {paths, place?, origin?} → {rev, added, errors, project}
-//!   POST /api/projects/{id}/upload?name=&size=&origin= (the file, streamed) → {rev, added, project[, file]}
+//!   POST /api/projects/{id}/upload?name=&size=&origin=&chat= (the file, streamed) → {rev, added, project[, file]}
 //!   GET  /api/projects/{id}/media-status               {media: {id: status + stamps}}
 //!   GET  /api/projects/{id}/media/{media}/{kind}       proxy, audio, light, thumbs, peaks, transcript (ranges), frames
 //!   GET  /api/projects/{id}/native-sources             the native window's sources
@@ -181,6 +181,7 @@ async fn upload_media(
         .map(|value| u64_query(&value))
         .transpose()?;
     let origin = query_param(&query, "origin").unwrap_or_default();
+    let chat = query_param(&query, "chat").as_deref() == Some("true");
     {
         let app = Arc::clone(&app);
         let id = id.clone();
@@ -279,6 +280,16 @@ async fn upload_media(
                                 from.as_deref(),
                             ),
                         );
+                        if chat {
+                            let (app, id, media) = (Arc::clone(&app), id.clone(), added.clone());
+                            tokio::spawn(async move {
+                                if let Err(error) =
+                                    crate::voiceover::place_chat_recording(&app, &id, media).await
+                                {
+                                    crate::diag::warn("voiceover", &format!("{id}: {error}"));
+                                }
+                            });
+                        }
                     }
                     let live = app.store.get(&id);
                     Ok(format!(

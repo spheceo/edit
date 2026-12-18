@@ -393,7 +393,7 @@ export const api = {
       cardScript?: { title: string; covered: number; cases: number };
     }>("POST", "/api/scripts/preview", { url }),
   /** Attaches a Doc's script to a project and starts downloading its footage. */
-  attachScript: (id: string, url: string) => request<{ rev: number; project: Project; job: ScriptJob | null }>("POST", `/api/projects/${id}/script`, { url }),
+  attachScript: (id: string, url: string, recordingError?: string) => request<{ rev: number; project: Project; job: ScriptJob | null }>("POST", `/api/projects/${id}/script`, { url, recording_error: recordingError }),
   scriptJob: (id: string) => request<{ job: ScriptJob | null; unfinished: boolean }>("GET", `/api/projects/${id}/script/job`),
   /** Picks up a stopped import; `recut` lays the script out again from fresh transcript cuts. */
   /** Footage the import couldn't fetch: another link for it, or go on without it. */

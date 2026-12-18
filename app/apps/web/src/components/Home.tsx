@@ -16,6 +16,7 @@ import { clientId, connectEvents, useEditor } from "../lib/store";
 import { onTeam, teamDue } from "../lib/team";
 import { ago, shortDuration } from "../lib/time";
 import { STYLES, type Creator, type ProjectSummary, type Style } from "../lib/types";
+import { projectUploader } from "../lib/upload";
 import { CardTableRow, IdeaTableRow, ideaStage, NewIdea, NoIdeas, useIdeasHome } from "../ideas/home";
 import { makesIdeas } from "../lib/ideas";
 import { creeping, elapsed, STEPS, stepOf, stillLine } from "../script/import-steps";
@@ -2048,6 +2049,7 @@ const DOC = /docs\.google\.com\/document\//i;
 const TRELLO = /trello\.com\/c\//i;
 const DRIVE = /drive\.google\.com/i;
 const LINK = /https?:\/\/\S+/gi;
+const RECORDING_FILE = /\.(wav|mp3|m4a|aac|aiff|flac)$/i;
 
 
 /** One source of a script to write, as Script mode checked it: a video or a reused case. */
@@ -2063,12 +2065,14 @@ type Source = { url: string; title: string; durationMs: number | null; reuse: bo
  * it's recognised), its title from the card or the video. An edit starts from
  * a script written in Edit, searched (Sphe, Nov 14: "we should probably favor
  * picking from in-app scripts"; prod since Nov 4: 26 of the 30 newest edits
- * were), or from a pasted Doc, or blank for the agent's chat. The import runs
+ * were), or from a pasted Doc with a recording dropped on the Script field,
+ * or blank for the agent's chat. The import runs
  * on Home, then the script or edit workflow starts by itself (the user, Oct 30).
  */
 export function NewProject({ work, open, onClose, start = null }: { work: "edit" | "script"; open: boolean; onClose: () => void; start?: NewProjectStart | null }) {
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
+  const [recording, setRecording] = useState<File | null>(null);
   const [prompt, setPrompt] = useState("");
   /** Whether the agent starts automatically once footage import finishes (default on, matching normal usage). */
   const [autoStart, setAutoStart] = useState(true);
@@ -2127,6 +2131,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     if (!open) return;
     setTitle(start?.title ?? "");
     setText(start?.text ?? "");
+    setRecording(null);
     setPrompt("");
     setAutoStart(true);
     setSources(null);
@@ -2362,7 +2367,19 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}),
         ...asked,
       });
+      let recordingError: string | undefined;
+      if (recording !== null) {
+        // The import starts after the upload has landed or failed, so even a
+        // script with no footage to download can find the recording.
+        try {
+          const uploaded = await projectUploader(project.id, false)(recording, () => {}, new AbortController().signal);
+          if (!uploaded.media) throw new Error("Edit couldn't read it as audio");
+        } catch (cause) {
+          recordingError = `${recording.name}: ${cause instanceof Error ? cause.message : String(cause)}`;
+        }
+      }
       if (input === "") {
+        if (recordingError !== undefined) toast(recordingError, "error");
         // A blank project: the first message, if there is one, goes to its agent at once.
         if (extra !== "") await begin(project.id, extra, "open");
         else {
@@ -2372,7 +2389,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         return;
       }
       try {
-        await api.attachScript(project.id, input);
+        await api.attachScript(project.id, input, recordingError);
       } catch (refused) {
         // A script refused leaves no empty project behind (each try had made one more).
         await api.deleteProject(project.id).catch(() => undefined);
@@ -2516,7 +2533,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         const node = event.currentTarget;
         setText(text.slice(0, node.selectionStart) + pasted + text.slice(node.selectionEnd));
       }}
-      className={AREA}
+      className={cx(AREA, !writing && recording !== null && "min-h-28 pb-9")}
     />
   );
 
@@ -2638,7 +2655,33 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         <>
           {titleField}
           <Field label="Script" hint="a Google Doc, or empty to start blank">
-            {pasteBox}
+            <div
+              className="relative"
+              onDragOver={(event) => {
+                if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+              }}
+              onDrop={(event) => {
+                if (event.dataTransfer.files.length === 0) return;
+                event.preventDefault();
+                const file = Array.from(event.dataTransfer.files).find((file) => RECORDING_FILE.test(file.name));
+                if (!busy && file !== undefined) setRecording(file);
+              }}
+            >
+              {pasteBox}
+              {recording !== null && (
+                <button
+                  type="button"
+                  aria-label={`Remove ${recording.name}`}
+                  title={recording.name}
+                  disabled={busy}
+                  onClick={() => setRecording(null)}
+                  className={cx(CHIP, "absolute bottom-3 left-3 max-w-[calc(100%-1.5rem)] bg-raised text-muted hover:text-fg")}
+                >
+                  <span className="truncate">{recording.name}</span>
+                  <X size={12} className="shrink-0" />
+                </button>
+              )}
+            </div>
             {preview && (
               <div className="mt-1.5 text-[12px] text-muted">
                 {preview.error ? (

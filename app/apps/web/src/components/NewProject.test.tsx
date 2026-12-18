@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   importScript: vi.fn(),
   createProject: vi.fn(),
   attachScript: vi.fn(),
+  upload: vi.fn(),
   deleteProject: vi.fn(),
   firstPrompt: vi.fn(),
   scriptPreview: vi.fn(),
@@ -53,6 +54,10 @@ vi.mock("../script/api", () => ({
 
 vi.mock("../lib/route", () => ({
   navigate: (...args: unknown[]) => mocks.navigate(...args),
+}));
+
+vi.mock("../lib/upload", () => ({
+  projectUploader: (project: string, chat: boolean) => (file: File) => mocks.upload(project, chat, file),
 }));
 
 vi.mock("../lib/account", () => ({
@@ -262,10 +267,50 @@ describe("NewProject auto-start after import", () => {
     await flush();
 
     expect(mocks.createProject).toHaveBeenCalledTimes(1);
-    expect(mocks.attachScript).toHaveBeenCalledWith("proj-doc", "https://docs.google.com/document/d/abc123/edit");
+    expect(mocks.attachScript).toHaveBeenCalledWith("proj-doc", "https://docs.google.com/document/d/abc123/edit", undefined);
     expect(mocks.firstPrompt).not.toHaveBeenCalled();
     expect(mocks.toast).toHaveBeenCalledWith("“Doc Title”: importing its footage", "info");
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("starts the Doc import after its recording upload settles (fails: %s)", async (fails) => {
+    mocks.scriptRows.mockResolvedValue({ scripts: [] });
+    let finishUpload!: () => void;
+    mocks.upload.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finishUpload = () => {
+        if (fails) reject(new Error("connection lost"));
+        else resolve({ media: "recording" });
+      };
+    }));
+    await renderDialog({ work: "edit" });
+    pickChannel();
+
+    const url = "https://docs.google.com/document/d/abc123/edit";
+    const textarea = document.querySelector("textarea")!;
+    const file = new File(["voice"], "narrator.wav");
+    const drop = () => {
+      const data = new DataTransfer();
+      data.items.add(file);
+      textarea.dispatchEvent(Object.assign(new Event("drop", { bubbles: true }), { dataTransfer: data }));
+    };
+    await act(async () => {
+      setInputValue(textarea, url);
+      drop();
+    });
+    await act(async () => findButton("narrator.wav").click());
+    expect(document.body.textContent).not.toContain("narrator.wav");
+    await act(async () => {
+      drop();
+      vi.advanceTimersByTime(350);
+    });
+    expect(findButton("narrator.wav")).toBeTruthy();
+    await act(async () => findButton("Start the edit").click());
+    expect(mocks.upload).toHaveBeenCalledWith("proj-doc", false, file);
+    expect(mocks.createProject.mock.invocationCallOrder[0]!).toBeLessThan(mocks.upload.mock.invocationCallOrder[0]!);
+    expect(mocks.attachScript).not.toHaveBeenCalled();
+
+    await act(async () => finishUpload());
+    expect(mocks.attachScript).toHaveBeenCalledWith("proj-doc", url, fails ? "narrator.wav: connection lost" : undefined);
   });
 
   it("omits build for YouTube, Drive, and compilation scripts when Start writing after import is off", async () => {

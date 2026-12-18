@@ -632,6 +632,51 @@ async fn words_of_media(app: &Arc<App>, media: &edit_core::Media) -> Result<Vec<
 /// Places recordings on the cut-ins they read: `given` media, or the audio that isn't on the timeline yet (and the
 /// recordings placed before, to place again). Placing again replaces what it placed.
 pub async fn place(app: &Arc<App>, id: &str, given: Option<Vec<String>>) -> Result<Value, String> {
+    place_recordings(app, id, given, false).await
+}
+
+fn can_place_chat_recording(project: &Project) -> bool {
+    let has_cut_ins = project
+        .script
+        .iter()
+        .flat_map(|script| &script.blocks)
+        .any(|block| matches!(block, ScriptBlock::Narration { clip: Some(id), .. } if project.clip(id).is_some()));
+    has_cut_ins
+        && placed_voiceovers(project).iter().all(|id| {
+            project
+                .media(id)
+                .is_some_and(|media| media.name.contains(STAND_IN))
+        })
+}
+
+/// A recording dropped in the editor chat fills its cut-ins as soon as the audio lands.
+pub(crate) async fn place_chat_recording(
+    app: &Arc<App>,
+    id: &str,
+    media: String,
+) -> Result<(), String> {
+    let Some(live) = app.store.get(id) else {
+        return Ok(());
+    };
+    if crate::script_import::narration_of(app, &live.project) != "recording"
+        || !can_place_chat_recording(&live.project)
+        || !live
+            .project
+            .media(&media)
+            .is_some_and(|item| item.kind == MediaKind::Audio)
+    {
+        return Ok(());
+    }
+    place_recordings(app, id, Some(vec![media]), true).await?;
+    Ok(())
+}
+
+async fn place_recordings(
+    app: &Arc<App>,
+    id: &str,
+    given: Option<Vec<String>>,
+    from_chat: bool,
+) -> Result<Value, String> {
     let live = app.store.get(id).ok_or("no such project")?;
     let project = &live.project;
     let mut recordings: Vec<edit_core::Media> = match &given {
@@ -683,9 +728,17 @@ pub async fn place(app: &Arc<App>, id: &str, given: Option<Vec<String>>) -> Resu
     }
     let given_by_hand = given.is_some();
     let (_, report) = app.store.update(id, "agent", move |project| {
+        // The transcript can take a while. Another upload or an edit may have
+        // supplied a real voice-over by the time this recording can be placed.
+        if from_chat && !can_place_chat_recording(project) {
+            return Ok(Vec::new());
+        }
         let fps = project.fps();
         let blocks = project.script.as_ref().map(|script| script.blocks.clone()).unwrap_or_default();
         let (matches, by_order) = readings(&blocks, &heard);
+        if from_chat && matches.is_empty() {
+            return Ok(Vec::new());
+        }
         let track = voiceover_track(project);
         let mut report = Vec::new();
         for (index, block) in blocks.iter().enumerate() {
@@ -1546,6 +1599,27 @@ mod tests {
 
     fn heard(text: &str) -> Vec<String> {
         words_of(text)
+    }
+
+    #[test]
+    fn chat_recording_leaves_existing_narrator_takes_alone() {
+        let mut project = Project::new("p".into(), "Test".into(), Default::default());
+        project.script = Some(edit_core::Script {
+            source: None,
+            blocks: vec![],
+        });
+        assert!(!can_place_chat_recording(&project));
+        let card = crate::script_layout::add_cut_in(&mut project, "A line to read.", 0).unwrap();
+        assert!(can_place_chat_recording(&project));
+        project.media.push(serde_json::from_value(json!({
+            "id": "take", "name": "Test (voice-over) - Cut-in 1.mp3", "path": "/take.mp3",
+            "kind": "audio", "duration": 2.0, "width": 0, "height": 0, "fps": 0, "has_audio": true,
+        })).unwrap());
+        let track = voiceover_track(&mut project);
+        lay(&mut project, 0, &card, "take", 0.0, 15, &track).unwrap();
+        assert!(can_place_chat_recording(&project));
+        project.media.first_mut().unwrap().name = "narrator.mp3".to_owned();
+        assert!(!can_place_chat_recording(&project));
     }
 
     #[test]

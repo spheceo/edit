@@ -1730,6 +1730,17 @@ fn percent_decode(text: &str) -> String {
 
 /// Opens cloud projects for `app` (its store's gate attached) and starts the loop.
 pub fn start(app: &Arc<App>) {
+    // Dec 18: signing out revoked the credentials before releasing this Mac's locks.
+    let weak = Arc::downgrade(app);
+    app.accounts.before_sign_out(Arc::new(move || {
+        let app = weak.upgrade();
+        Box::pin(async move {
+            if let Some(app) = app {
+                release_all(&app).await;
+            }
+            Ok(())
+        })
+    }));
     let projects = projects_of(app);
     let _ = projects.app.set(Arc::downgrade(app));
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {

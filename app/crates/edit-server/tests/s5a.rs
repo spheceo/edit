@@ -3164,6 +3164,26 @@ async fn a_drive_copy_uses_the_relay_with_verified_local_fallback() {
 }
 
 #[tokio::test]
+async fn sign_out_releases_the_cloud_lock() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, true);
+    let id = client.new_project("Signing out").await;
+    let _page = view(&client, &id, "sign-out");
+    until("the cloud lock is held", || {
+        lock_of(&world.lock().unwrap(), &id).is_some() && client.app.cloud_projects.holds_here(&id)
+    })
+    .await;
+    let releases = called(&world, "edit:releaseLock");
+    assert_eq!(
+        client.post("/api/account/sign-out", json!({})).await.status,
+        StatusCode::OK
+    );
+    assert!(called(&world, "edit:releaseLock") > releases);
+}
+
+#[tokio::test]
 async fn home_status_follows_imports_workflow_and_new_exports() {
     let _turn = SERIAL.lock().await;
     let home = Home::new();

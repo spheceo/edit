@@ -9,6 +9,42 @@ The one list of work that isn't done. An item is deleted from this file when it'
 - **`Unfold must not be polled after it returned Poll::Ready(None)`**: a tokio worker panic, 144 times in one day of nightly-145's `serve.log` on mandalorian and 207 in nightly-147's. A compressed file (`http/files.rs`) was one cause (fused in b1450e49: the compressor polls past the end). Once that nightly runs here, count it again in `serve.log`; if any remain, the other `stream::unfold` bodies (`routes/streams.rs`, `routes/waits.rs`, `drive.rs`, `cloud_blocks.rs`) are next.
 - **R2's sweep after the next nightly**: the Dec 18 run overloaded D1 and stopped after 300 queued; the fix and idle scripts' archive in its own 03:20 slot (3ea171b0, fe0b24bf) go out with the next nightly. Then read the first run's `r2 sweep:` lines in Workers › edit-relay › Logs, check the `edit-sweep:*` rows settle, and open one done project's review (no Download, the 720p copy plays, its notes there). On Dec 20 switch `bodies` on with the way back's retirement.
 
+## Regressions from the Rust port (Dec 18 audit)
+
+Behaviour the Bun server had (`cb3615f2`, or `075caf58` for files changed after it) that the Rust port dropped or got wrong. The Bun side is the spec.
+
+- **ffprobe isn't shipped but is still run**: f7591075 stopped shipping `edit-ffprobe`; `cloud_media/masters.rs:132` `inspect` and `script/media.rs:450` `playable_ms` still run `ffprobe`, so a Mac without Homebrew's fails cloud masters ("the working copy could not be made"). Use edit-engine's probe.
+- **The cache never frees originals**: `cache_cleanup.rs` skips every original (`ORIGINALS_KEPT`; its header says "this server doesn't ask yet"). Bun's `confirmOriginals` (cache_cleanup.ts:1353, from `cleanPass` and `evictProject`) deleted a done project's originals once R2 had them whole, a resting in-work project's when the disk was short, unused media folders after 30 days, and script recordings R2 holds. Same for `edit footage evict`/`edit cache clean` (`footage_map.rs`).
+- **YouTube footage comes through the paid proxy first, at 720p**: `script/sources.rs` `fetch_video` asks the proxy first; Bun went direct from the Mac twice first, at up to 1080p, then the proxy (720p), then the sign-in (youtube.ts `routesFor`, `straight=2`).
+- **YouTube questions run with no JS runtime and never update yt-dlp**: `ideas/youtube.rs` `ask` passes no `runtime_args()` and never calls `after_failure` (captions, idea frames, sounds, B-roll, link titles).
+- **A video's sound download is cut at 2 minutes**: `fetch_sound` goes through `ask` (120 s a try); Bun's stopped only after 10 minutes without progress.
+- **Ideas from a captionless video aren't heard**: Bun's `idea` use had `hear: true` (youtube_words.ts: the sound heard by Apple speech, else Scribe); `ideas/youtube.rs` `words` gives up.
+- **Web search has no fallback**: `research_web.rs` is DuckDuckGo only; Bun fell back to Claude's web search on a bot check or no results (research.ts `searchWeb`/`claudeSearch`).
+- **Drive: no public-link fallback**: `drive_import.rs` `name_of`/`download` and `ranged::read` use the sign-in only; Bun fell back to the public `drive.usercontent.google.com` download past the virus-scan page (script.ts `resolve`, `confirmLink`).
+- **Drive case folders lose recordings**: `drive_import::videos_in`/`pdfs_in` read the top level, `video/*` only, no shortcuts; Bun walked subfolders, followed shortcuts, took audio too and deduped by md5 and size (writer/drive.ts).
+- **A failed voice-over at import isn't tried again**: `script_import.rs` calls `voiceover::generate` once; Bun retried after 1 and 5 minutes, waited for credit or the cloud and voiced the rest by itself (script.ts `followOn`, `voiceCredit`, `cloudWaits`).
+- **"Pull the Doc again" doesn't re-cut**: `project_script.rs` apply rewrites the blocks only; Bun widened the footage and realigned the touched clips (script_pull.ts).
+- **Script changes wait for the 120 s loop**: `script/cloud.rs` doesn't subscribe to the team feed's "scripts" (writer/cloud.ts `teamFeed.on`).
+- **`insert_compilation_case` voices every unvoiced line**: Bun voiced only the inserted case's (voiceover.ts `generateCase`).
+- **Shorts channels make 16:9 edits**: `channels.rs` `with_made`/`frame_of` ignore the `short-form` add-on (`addons::forms_of`), so Short is never offered; the channel page's add-ons line is `[]` (`routes/channels.rs`).
+- **A project can move channel mid-turn**: `routes/channels.rs` `move_project` lacks Bun's 409.
+- **The agent's problem reports stay on the Mac**: `mcp/tools/reports.rs` is the port's placeholder; send through `problem_reports::send` with `remote_actions::report`.
+- **Typing sounds placed by `place_sound` aren't fitted**: call `checks::sounds::fit_typing` there; match "typewriter" too.
+- **Claude Code is never updated**: nothing repairs after a nightly (claude_support.ts `afterNightly`); Repair runs `claude update` with `DISABLE_AUTOUPDATER=1` and never brew or npm.
+- **Claude setup shows a busy or offline moment as an error**: Bun took it as ready, unverified, and checked again in 5 minutes (claude_support.ts `passed`); and retried with the saved login before a browser sign-in when an env token failed.
+- **Home's project status is hard-coded**: `routes/cloud.rs` answers `complete`, `exported_new`, `imported_ms`, `importing` as false/null (reviews.ts:3460–3494).
+- **Signing out keeps this Mac's locks**: nothing registers `cloud_projects::release_all` with `Accounts::before_sign_out`.
+- **A review deleted elsewhere leaves exports pointing at deleted cloud files**: Bun's poll ran `repointHeld`/`archiveAgain`.
+- **Cloud stills aren't fetched before an export or a frame render**: `cloud_media::restore_stills` has no callers.
+- **Check-in calls a Mac idle mid-turn or mid-import**: use `remote_actions::busy_with`.
+- **Apple speech can't hear cloud footage**: `hearing/first.rs` hands edit-speech a URL; Bun pulled the sound out with FFmpeg first.
+- **Edit doesn't come to the front after browser sign-in**: `routes/accounts.rs` never calls the window's focus.
+- **Leftovers of the last run aren't ended**: Bun's `endLeftovers` (serve.ts) at start and exit; an orphaned agent turn keeps calling `/mcp`.
+- **"The agent needs you" is only a toast; "<Language> is ready" is a raw osascript**: both through the window's notices (`window.notify`).
+- **Quit gives the last push about 3 s**: `lib.rs` waits `STOP_WAIT` for connections before `cloud_projects::shutdown`; Bun started it at once.
+- **The trial server follows reviews and retries**: Bun skipped both with `EDIT_TRIALS=1`.
+- **Memory guard lets go of less, and "GPU not responding" is only in `edit status`**: `CloudBlocks::let_go_of_held` has no callers; the GPU state isn't a notice or a project waiting reason.
+
 ## The in-app agent
 
 - **Editing speed and quality**: re-run the same frozen 911 Calls script and lessons on both builds through the same quality review. Check translated dialogue, source masks, B-roll length and intro subtitle coverage in the first pass. Measure the time spent rechecking flagged material and waiting for footage analysis.

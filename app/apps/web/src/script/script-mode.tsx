@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmHost } from "./confirm";
 
 import { Loader } from "../components/Logo";
+import { UpdateButton } from "./update";
 import { ProjectPreparation } from "../components/ProjectPreparation";
 import { closeScriptLock, getProgress, getScript, message, openScriptLock, takeOverScript } from "./api";
 import { Editor } from "./editor";
@@ -257,6 +258,7 @@ export function ScriptMode() {
               <Icon name="back" />
             </button>
             <div className="title-block" data-tauri-drag-region>Scripts</div>
+            <div className="ml-auto"><UpdateButton /></div>
           </header>
           {error ? (
             <p className="notice">{error}</p>

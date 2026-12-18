@@ -591,6 +591,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     agent::attach(&app);
     tunnel::start(&app);
     remote_actions::keep_latest(&app);
+    update::start(&app);
     remote_actions::watch_idle(&app);
     launcher::start(app.store.home());
     let router = http::router(Arc::clone(&app));

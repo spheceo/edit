@@ -14,6 +14,7 @@ import { AgentChat, ChatShell, Empty } from "../components/AgentPanel";
 import { ChatDock } from "../components/ChatDock";
 import { attachFiles, picturesOnly, postFile, type Uploader } from "../lib/chatFiles";
 import { AppMenu } from "../components/AppMenu";
+import { UpdateButton } from "../components/UpdateButton";
 import { openMenu, toggleMenu, type MenuItem } from "../components/ContextMenu";
 import { Draft, Pin, PIN_CURSOR } from "../components/CommentPins";
 import { Button, cx, IconButton, spring } from "../components/ui";
@@ -502,6 +503,7 @@ function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload 
           <ChevronDown size={13} />
         </Button>
       </div>
+      <UpdateButton />
       <AppMenu />
     </header>
   );

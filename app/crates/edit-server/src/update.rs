@@ -8,9 +8,10 @@
 //!                             flags and ports)
 //!   PUT  /api/update/channel  `{channel: "nightly" | "stable"}`
 //!
-//! Each look reads the releases' Atom feed, which GitHub's API limit doesn't cover; the API is asked only when the
-//! feed's tags change (or every 30 min, every 3 while a tag is still building). Only release builds (`EDIT_BUILD`
-//! set) update themselves; a source build would otherwise swap out cargo's.
+//! Release builds check on startup and once a minute. They use the releases' Atom feed to decide when to ask the
+//! API again (tags changed, 30 min elapsed, or 3 min while a tag is still building). If the API fails, the nightly
+//! channel can use a published asset's checksum from GitHub's downloads. A failed check keeps the last offer.
+//! Only release builds (`EDIT_BUILD` set) update themselves; a source build would otherwise swap out cargo's.
 //!
 //! What's installed depends on where this program runs (MIGRATION.md S10):
 //!
@@ -36,7 +37,7 @@ use crate::files::now_ms;
 use crate::{diag, App};
 
 const REPO: &str = "spheceo/edit";
-/// A new release shows up within this long of the editor asking.
+/// How often a running release build looks for updates and refreshes its status.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// A tag still building is waited on sooner for this long after it appeared.
 const BUILDING_MOST_MS: u64 = 90 * 60_000;
@@ -65,6 +66,7 @@ struct Answered {
 struct State {
     latest: Option<Release>,
     checked: Option<Instant>,
+    check_error: Option<String>,
     phase: &'static str,
     progress: f64,
     error: Option<String>,
@@ -110,6 +112,7 @@ impl Default for Updater {
             state: Mutex::new(State {
                 latest: None,
                 checked: None,
+                check_error: None,
                 phase: "idle",
                 progress: 0.0,
                 error: None,
@@ -125,9 +128,11 @@ impl Updater {
     /// Tests: where it asks, and what it installs over.
     pub fn use_sources(&self, change: impl FnOnce(&mut Sources)) {
         change(&mut self.sources.write());
+        self.answered.lock().clear();
         let mut state = self.state.lock();
         state.latest = None;
         state.checked = None;
+        state.check_error = None;
     }
 
     fn enabled(&self) -> bool {
@@ -336,19 +341,18 @@ async fn fetch_text(url: &str) -> Result<(u16, String), String> {
     Ok((status, body))
 }
 
-/// Every tag in the releases' feed, sorted and joined.
+/// The release feed's tags in entry order, newest first. The feed also includes unpublished tags.
 async fn feed_tags(url: &str) -> Result<String, String> {
     let (code, body) = fetch_text(url).await?;
     if code != 200 {
         return Err(format!("the releases feed answered {code}"));
     }
-    let tag =
-        regex::Regex::new(r#"/releases/tag/([^"<\s]+)"#).map_err(|error| error.to_string())?;
-    let mut tags: Vec<&str> = tag
+    let tag = regex::Regex::new(r#"<link\s+[^<>]*href="[^"<>]*/releases/tag/([a-zA-Z0-9._-]+)""#)
+        .map_err(|error| error.to_string())?;
+    let tags: Vec<&str> = tag
         .captures_iter(&body)
         .filter_map(|found| found.get(1).map(|one| one.as_str()))
         .collect();
-    tags.sort_unstable();
     Ok(tags.join(" "))
 }
 
@@ -474,6 +478,46 @@ async fn ask_any(channel: &str, api: &str, only_ahead: bool) -> Result<Option<Re
     }
 }
 
+/// Public downloads do not use the REST API. A tag in the Atom feed may still
+/// be a draft, so require the checksum that is published beside its archive.
+async fn published_asset(
+    feed: &str,
+    tags: &str,
+    known: Option<&Release>,
+) -> Result<Option<Release>, String> {
+    let Some(downloads) = feed.strip_suffix(".atom") else {
+        return Ok(None);
+    };
+    let name = asset_name();
+    for tag in tags.split_whitespace() {
+        if let Some(known) = known.filter(|known| known.tag == tag) {
+            return Ok(Some(known.clone()));
+        }
+        if !(tag.starts_with("nightly-") || tag.starts_with('v')) || !ahead_of_this(tag) {
+            continue;
+        }
+        let url = format!("{downloads}/download/{tag}/{name}");
+        let (code, body) = fetch_text(&format!("{url}.sha256")).await?;
+        if code == 404 {
+            continue;
+        }
+        if code != 200 {
+            return Err(format!("{tag} checksum answered HTTP {code}"));
+        }
+        let sha256 = body.split_whitespace().next().unwrap_or_default();
+        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!("{tag} has an invalid checksum for {name}"));
+        }
+        return Ok(Some(Release {
+            tag: tag.to_owned(),
+            url,
+            size: 0,
+            sha256: sha256.to_owned(),
+        }));
+    }
+    Ok(None)
+}
+
 /// The newest build on `channel` ahead of this one; `None` when this one is current.
 async fn check(updater: &Updater, channel: &str) -> Result<Option<Release>, String> {
     let (api, feed) = {
@@ -505,7 +549,20 @@ async fn check(updater: &Updater, channel: &str) -> Result<Option<Release>, Stri
             return Ok(last.release.clone());
         }
     }
-    let release = ask(channel, &api).await?;
+    let release = match ask(channel, &api).await {
+        Ok(release) => release,
+        Err(error) => match (&feed, &tags) {
+            (Some(feed), Some(tags)) if channel == "nightly" => {
+                let known = last.as_ref().and_then(|last| last.release.as_ref());
+                match published_asset(feed, tags, known).await {
+                    Ok(Some(release)) => Some(release),
+                    Ok(None) => return Err(error),
+                    Err(fallback) => return Err(format!("{error}; public downloads: {fallback}")),
+                }
+            }
+            _ => return Err(error),
+        },
+    };
     if let Some(tags) = tags {
         let since = match &last {
             Some(last) if last.tags == tags => last.since,
@@ -553,21 +610,65 @@ pub(crate) async fn refreshed(app: &App) -> Result<Value, String> {
     let _check = updater.checking.lock().await;
     let due = updater.enabled() && {
         let state = updater.state.lock();
-        state.phase == "idle" && state.checked.is_none_or(|at| at.elapsed() >= CHECK_EVERY)
+        let again = if state.check_error.is_some() {
+            Duration::from_millis(ASK_WHILE_BUILDING_MS)
+        } else {
+            CHECK_EVERY
+        };
+        state.phase == "idle" && state.checked.is_none_or(|at| at.elapsed() >= again)
     };
     if due {
         let channel = channel_of(app);
-        let found = check(updater, &channel).await?;
+        let found = check(updater, &channel).await;
         let mut state = updater.state.lock();
         // Settings may have changed while the network request was in flight.
         // Never install an answer from another channel.
         if state.channel.as_deref() != Some(channel.as_str()) {
             return Err("the update channel changed during the check".to_owned());
         }
-        state.latest = found;
+        // The window may have started installing its previous offer while this check ran.
+        if state.phase != "idle" {
+            drop(state);
+            return Ok(snapshot(app));
+        }
         state.checked = Some(Instant::now());
+        match found {
+            Ok(found) => {
+                state.latest = found;
+                state.check_error = None;
+            }
+            Err(error) => {
+                if state.check_error.is_none() {
+                    let reason = error.split_whitespace().collect::<Vec<_>>().join(" ");
+                    diag::warn("update", &format!("{channel} check failed: {reason}"));
+                }
+                state.check_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = updater.state.lock().check_error.clone() {
+        return Err(error);
     }
     Ok(snapshot(app))
+}
+
+/// Check even when the window is closed or its timers are suspended.
+pub(crate) fn start(app: &Arc<App>) {
+    if !app.updater.enabled() {
+        return;
+    }
+    let weak = Arc::downgrade(app);
+    tokio::spawn(async move {
+        while let Some(app) = weak.upgrade() {
+            if app.cloud_media.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = refreshed(&app).await;
+            drop(app);
+            // The next minute's check, unless the server has stopped.
+            tokio::time::sleep(CHECK_EVERY).await;
+        }
+    });
 }
 
 /// The current state, asking GitHub first if it's been a while. A temporary
@@ -594,6 +695,7 @@ pub async fn set_channel(app: &Arc<App>, channel: &str) -> Result<Value, String>
             state.channel = Some(channel.to_owned());
             state.latest = None;
             state.checked = None;
+            state.check_error = None;
         }
     }
     Ok(status(app).await)
@@ -909,6 +1011,11 @@ async fn download(
             answer.status().as_u16()
         ));
     }
+    let size = if size == 0 {
+        answer.content_length().unwrap_or(0)
+    } else {
+        size
+    };
     let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
     let mut have = 0_u64;
     let mut stream = answer.bytes_stream();
@@ -1226,7 +1333,109 @@ mod tests {
         drop(listener);
         assert!(app.updater.checking.try_lock().is_ok());
         assert!(refreshed(&app).await.is_err());
-        assert!(app.updater.state.lock().checked.is_none());
+        assert!(app.updater.state.lock().check_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn nightly_updates_survive_a_rate_limited_release_api() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::atomic::AtomicUsize;
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let downloads_up = Arc::new(AtomicBool::new(true));
+        let github = Router::new()
+            .route(
+                "/releases",
+                get({
+                    let asked = Arc::clone(&asked);
+                    move || async move {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::FORBIDDEN, "API rate limit exceeded")
+                    }
+                }),
+            )
+            .route(
+                "/releases.atom",
+                get(|| async {
+                    r#"<link rel="alternate" href="https://github.com/spheceo/edit/releases/tag/nightly-99999"/>
+                       <link rel="alternate" href="https://github.com/spheceo/edit/releases/tag/nightly-99998"/>"#
+                }),
+            )
+            .route(
+                "/releases/download/{tag}/{file}",
+                get({
+                    let up = Arc::clone(&downloads_up);
+                    move |axum::extract::Path((tag, file)): axum::extract::Path<(String, String)>| async move {
+                        if !up.load(Ordering::SeqCst) {
+                            return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+                        }
+                        if tag == "nightly-99998" && file == format!("{}.sha256", asset_name()) {
+                            (StatusCode::OK, format!("{}  {}", "a".repeat(64), asset_name()))
+                        } else {
+                            (StatusCode::NOT_FOUND, String::new())
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/releases", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, github).await.unwrap() });
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path().to_owned())).unwrap();
+        app.updater.use_sources(|sources| {
+            sources.api = base.clone();
+            sources.feed = Some(format!("{base}.atom"));
+            sources.enabled = Some(true);
+        });
+
+        start(&app);
+        // The startup check finds the published asset before a window ever requests status.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.updater.state.lock().latest.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the startup check should find the published nightly");
+        let offer = app.updater.state.lock().latest.clone().unwrap();
+        assert_eq!(
+            offer.tag, "nightly-99998",
+            "the first feed entry is a draft"
+        );
+        assert_eq!(offer.sha256, "a".repeat(64));
+        assert_eq!(
+            offer.url,
+            format!("{base}/download/nightly-99998/{}", asset_name())
+        );
+
+        // Expire the successful answer, then leave the API forbidden and the public downloads unavailable.
+        downloads_up.store(false, Ordering::SeqCst);
+        app.updater.state.lock().checked = Some(Instant::now() - CHECK_EVERY);
+        for cached in app.updater.answered.lock().values_mut() {
+            cached.at = 0;
+        }
+        let error = refreshed(&app).await.unwrap_err();
+        assert!(
+            error.contains("GitHub answered 403: API rate limit exceeded"),
+            "{error}"
+        );
+        assert!(error.contains("checksum answered HTTP 503"), "{error}");
+        assert_eq!(status(&app).await["latest"], offer.tag);
+        assert_eq!(
+            refreshed(&app).await.unwrap_err(),
+            error,
+            "idle updates keep waiting"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "failed checks back off");
+
+        // The same process can recover when the downloads are back, without a restart.
+        downloads_up.store(true, Ordering::SeqCst);
+        app.updater.state.lock().checked =
+            Some(Instant::now() - Duration::from_millis(ASK_WHILE_BUILDING_MS));
+        assert_eq!(refreshed(&app).await.unwrap()["latest"], offer.tag);
+        assert!(app.updater.state.lock().check_error.is_none());
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        server.abort();
     }
 
     #[test]
@@ -1237,6 +1446,9 @@ mod tests {
         assert!(ahead("nightly-13", "0.0.0", Some(12)));
         assert!(!ahead("nightly-12", "0.0.0", Some(12)));
         assert!(ahead("nightly-1", "0.0.0", None));
+        assert!(ahead("nightly-147", "0.0.0", Some(146)));
+        assert!(!ahead("nightly-146", "0.0.0", Some(147)));
+        assert!(ahead("nightly-100", "0.0.0", Some(99)));
     }
 
     #[test]

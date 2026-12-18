@@ -1419,7 +1419,19 @@ pub fn start(app: &Arc<App>) {
         return;
     }
     let weak = Arc::downgrade(app);
+    // Dec 18: the Rust port left teammates' script changes waiting for the two-minute pull.
+    let listener = weak.clone();
+    let feed = crate::team_feed::on(
+        app,
+        "scripts",
+        Arc::new(move || {
+            if let Some(app) = listener.upgrade() {
+                app.script.sync.sync_soon();
+            }
+        }),
+    );
     tokio::spawn(async move {
+        let _feed = feed;
         let mut last_pull = 0_u64;
         loop {
             let tick = match weak.upgrade() {
@@ -1434,11 +1446,12 @@ pub fn start(app: &Arc<App>) {
                 return;
             }
             let timing = app.script.sync.timing();
-            let pull = app.script.sync.pull_now.load(Ordering::Relaxed)
-                || now_ms().saturating_sub(last_pull) >= timing.pull_every_ms;
+            let asked = app.script.sync.pull_now.swap(false, Ordering::Relaxed);
+            let pull = asked || now_ms().saturating_sub(last_pull) >= timing.pull_every_ms;
             if sync_round(&app, pull).await && pull {
                 last_pull = now_ms();
-                app.script.sync.pull_now.store(false, Ordering::Relaxed);
+            } else if asked {
+                app.script.sync.sync_soon();
             }
         }
     });
@@ -3230,6 +3243,25 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn script_notice_requests_a_pull() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.script.sync.set_timing(|timing| timing.tick_ms = 60_000);
+        app.script.sync.pull_now.store(false, Ordering::Relaxed);
+        start(&app);
+        crate::team_feed::heard(&app, Some(&["scripts".into()]));
+        // End when the debounced notice asks for a pull, or after two seconds.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !app.script.sync.pull_now.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn a_push_drops_what_an_archive_deleted_but_keeps_a_newer_copy() {

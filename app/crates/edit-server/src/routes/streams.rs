@@ -23,6 +23,7 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use futures_util::StreamExt;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -182,7 +183,77 @@ async fn events(
             (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        Body::from_stream(stream),
+        // The body may be polled again after EOF, when an unfused unfold would panic.
+        Body::from_stream(stream.fuse()),
     )
         .into_response()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(super) mod tests {
+    use super::*;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use serde_json::Value;
+    use std::io::Read as _;
+    use tower::ServiceExt as _;
+    use tower_http::compression::{predicate::SizeAbove, CompressionLayer};
+
+    pub(in crate::routes) async fn ndjson_through_compression(
+        routes: Router<Arc<App>>,
+        path: &str,
+    ) -> Vec<Vec<Value>> {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let router = routes.with_state::<()>(app);
+        let mut answers = Vec::new();
+        // Live NDJSON normally bypasses compression. Also exercise the gzip encoder's EOF handling.
+        for (router, encoding) in [
+            (router.clone().layer(crate::http::compression()), None),
+            (
+                router.layer(CompressionLayer::new().compress_when(SizeAbove::new(0))),
+                Some("gzip"),
+            ),
+        ] {
+            let request = Request::get(path)
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .map(|v| v.to_str().unwrap()),
+                encoding
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body = if encoding.is_some() {
+                let mut body = String::new();
+                flate2::read::GzDecoder::new(bytes.as_ref())
+                    .read_to_string(&mut body)
+                    .unwrap();
+                body
+            } else {
+                String::from_utf8(bytes.to_vec()).unwrap()
+            };
+            assert!(body.ends_with('\n'));
+            answers.push(
+                body.lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect(),
+            );
+        }
+        answers
+    }
+
+    #[tokio::test]
+    async fn events_end_cleanly_through_compression() {
+        for lines in ndjson_through_compression(routes(), "/api/events").await {
+            let build = lines.first().and_then(|line| line.pointer("/hello/build"));
+            assert_eq!(build.and_then(Value::as_str), Some(BUILD));
+        }
+    }
 }

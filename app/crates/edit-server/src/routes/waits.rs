@@ -18,6 +18,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use tokio::sync::broadcast::error::RecvError;
 
@@ -194,7 +195,8 @@ async fn wait(
             (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        Body::from_stream(stream),
+        // The body may be polled again after EOF, when an unfused unfold would panic.
+        Body::from_stream(stream.fuse()),
     )
         .into_response())
 }
@@ -252,4 +254,23 @@ async fn remove(
         .await?
         .map_err(|why| ApiError::new(StatusCode::NOT_FOUND, why))?;
     Ok(Json(json!({ "removed": removed })).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::streams::tests::ndjson_through_compression;
+
+    #[tokio::test]
+    async fn a_wait_ends_cleanly_through_compression() {
+        for lines in ndjson_through_compression(routes(), "/api/wait?what=task&task=t1").await {
+            let build = lines.first().and_then(|line| line.pointer("/hello/build"));
+            assert_eq!(build.and_then(Value::as_str), Some(BUILD));
+            let end = lines.last().and_then(|line| line.pointer("/end/line"));
+            assert_eq!(
+                end.and_then(Value::as_str),
+                Some("no task t1 (render farm retired)")
+            );
+        }
+    }
 }

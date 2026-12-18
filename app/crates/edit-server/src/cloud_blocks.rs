@@ -27,6 +27,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::future::{BoxFuture, Either, FutureExt, Shared};
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
@@ -1644,9 +1645,11 @@ where
 {
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
     tokio::spawn(produce(sender));
+    // The body may be polled again after EOF, when an unfused unfold would panic.
     futures_util::stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|item| (item, receiver))
     })
+    .fuse()
 }
 
 #[cfg(test)]

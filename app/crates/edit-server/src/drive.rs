@@ -537,7 +537,10 @@ async fn put(
             format!("bytes {from}-{}/{size}", size.saturating_sub(1)),
         );
     }
-    let sending = request.body(reqwest::Body::wrap_stream(stream)).send();
+    // The upload body may be polled again after EOF, when an unfused unfold would panic.
+    let sending = request
+        .body(reqwest::Body::wrap_stream(stream.fuse()))
+        .send();
     // Nothing moving for five minutes is stopped as too slow (a passing failure, carried on from what Drive has).
     let watch = async {
         let mut seen = sent.load(std::sync::atomic::Ordering::Acquire);

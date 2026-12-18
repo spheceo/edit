@@ -243,6 +243,7 @@ pub fn in_page<T>(
                 width,
                 height,
                 gpu: true,
+                off_card: false,
                 what: "Looking at an effect".to_owned(),
                 webkit,
                 spare: false,

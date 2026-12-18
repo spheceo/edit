@@ -5,7 +5,11 @@
 // because a frame's snapshot is taken in ~10 ms where Chrome's screenshot took 80-150. Its PNGs are written on threads
 // of their own, as the Mac's are.
 //
-//   edit-webkit <width> <height>
+//   edit-webkit <width> <height> [cpu]
+//
+// `cpu`: drawn without the graphics card (a render whose page has no WebGL, browser/mod.rs), as Chrome's software
+// renders were, 1.9x Chrome's speed on a keyline over footage (9.5 frames a second to 5.1, Dec 18) and within 41 dB of
+// this helper's frames on the card.
 //
 // WebKitGTK, not WPE: Ubuntu has shipped no WPE WebKit since 22.04, and WebKitGTK 2.52 (on every Ubuntu desktop, its
 // libwebkit2gtk-4.1-0) is the same engine. It needs a display: a desktop's Wayland or X11 (found in XDG_RUNTIME_DIR
@@ -21,6 +25,8 @@
 //   detached canvases are kept in a hidden holder (edit-webkit-linux.js);
 // - the generic families and an unknown face fall back to fontconfig's (Noto) where Chrome's are Times New Roman and
 //   Arial: set to Chrome's;
+// - a <video> the page doesn't lay out (display:none, or never in the document, as every footage effect's is) loads
+//   and seeks but is drawn onto a canvas as nothing: laid out unseen, 2 px and transparent (edit-webkit-linux.js);
 // - hidden-page timer throttling is off, as on the Mac.
 // A JSC context of this program's own stalls WebKit's answers to script calls, so commands are read by a small JSON
 // reader here.
@@ -892,6 +898,96 @@ static void terminated(WebKitWebView *v, WebKitWebProcessTerminationReason reaso
   }
 }
 
+/** The window the page lives in: never on screen, as a GtkOffscreenWindow (whose realize, show, hide and sizing these
+ * are), but not one by type. WebKit counts a view "in a window" only under a toplevel that isn't a GtkOffscreenWindow,
+ * and until a page is in a window none of its <video> or <audio> starts loading: networkState stays NO_SOURCE with no
+ * event at all, so every effect with footage in it waited out its page's `ready` here and was drawn in Chrome
+ * (Dec 18, mandalorian). */
+typedef struct { GtkWindow parent; } EditHidden;
+typedef struct { GtkWindowClass parent_class; } EditHiddenClass;
+G_DEFINE_TYPE(EditHidden, edit_hidden, GTK_TYPE_WINDOW)
+
+static void edit_hidden_realize(GtkWidget *widget) {
+  GtkAllocation at;
+  gtk_widget_set_realized(widget, TRUE);
+  gtk_widget_get_allocation(widget, &at);
+  GdkWindowAttr attributes = {0};
+  attributes.x = at.x;
+  attributes.y = at.y;
+  attributes.width = at.width;
+  attributes.height = at.height;
+  attributes.window_type = GDK_WINDOW_OFFSCREEN;
+  attributes.event_mask = gtk_widget_get_events(widget) | GDK_EXPOSURE_MASK;
+  attributes.visual = gtk_widget_get_visual(widget);
+  attributes.wclass = GDK_INPUT_OUTPUT;
+  GdkWindow *window = gdk_window_new(gtk_widget_get_parent_window(widget), &attributes, GDK_WA_X | GDK_WA_Y | GDK_WA_VISUAL);
+  gtk_widget_set_window(widget, window);
+  gtk_widget_register_window(widget, window);
+  GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+  if (child) gtk_widget_set_parent_window(child, window);
+}
+
+static void edit_hidden_size(GtkWidget *widget, gboolean wide, gint *minimum, gint *natural) {
+  gint w = 0, h = 0;
+  *minimum = *natural = 0;
+  GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+  if (child && gtk_widget_get_visible(child)) {
+    if (wide) gtk_widget_get_preferred_width(child, minimum, natural);
+    else gtk_widget_get_preferred_height(child, minimum, natural);
+  }
+  gtk_window_get_default_size(GTK_WINDOW(widget), &w, &h);
+  *minimum = MAX(*minimum, wide ? w : h);
+  *natural = MAX(*natural, wide ? w : h);
+}
+static void edit_hidden_width(GtkWidget *widget, gint *minimum, gint *natural) { edit_hidden_size(widget, TRUE, minimum, natural); }
+static void edit_hidden_height(GtkWidget *widget, gint *minimum, gint *natural) { edit_hidden_size(widget, FALSE, minimum, natural); }
+
+static void edit_hidden_allocate(GtkWidget *widget, GtkAllocation *allocation) {
+  gtk_widget_set_allocation(widget, allocation);
+  if (gtk_widget_get_realized(widget))
+    gdk_window_move_resize(gtk_widget_get_window(widget), allocation->x, allocation->y, allocation->width, allocation->height);
+  GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+  if (child && gtk_widget_get_visible(child)) {
+    GtkAllocation inner = {0, 0, allocation->width, allocation->height};
+    gtk_widget_size_allocate(child, &inner);
+  }
+  gtk_widget_queue_draw(widget);
+}
+
+static void edit_hidden_fit(GtkWidget *widget) {
+  GtkAllocation allocation = {0, 0, 0, 0};
+  GtkRequisition wanted;
+  gtk_widget_get_preferred_size(widget, &wanted, NULL);
+  allocation.width = wanted.width;
+  allocation.height = wanted.height;
+  gtk_widget_size_allocate(widget, &allocation);
+}
+
+static void edit_hidden_show(GtkWidget *widget) {
+  // GtkWidget's own show marks it visible; GtkWindow's would put a real window on the desktop.
+  GTK_WIDGET_CLASS(g_type_class_peek(GTK_TYPE_WIDGET))->show(widget);
+  edit_hidden_fit(widget);
+  gtk_widget_map(widget);
+}
+
+static void edit_hidden_hide(GtkWidget *widget) { GTK_WIDGET_CLASS(g_type_class_peek(GTK_TYPE_WIDGET))->hide(widget); }
+
+static void edit_hidden_check_resize(GtkContainer *container) {
+  if (gtk_widget_get_visible(GTK_WIDGET(container))) edit_hidden_fit(GTK_WIDGET(container));
+}
+
+static void edit_hidden_class_init(EditHiddenClass *klass) {
+  GtkWidgetClass *widget = GTK_WIDGET_CLASS(klass);
+  widget->realize = edit_hidden_realize;
+  widget->show = edit_hidden_show;
+  widget->hide = edit_hidden_hide;
+  widget->size_allocate = edit_hidden_allocate;
+  widget->get_preferred_width = edit_hidden_width;
+  widget->get_preferred_height = edit_hidden_height;
+  GTK_CONTAINER_CLASS(klass)->check_resize = edit_hidden_check_resize;
+}
+static void edit_hidden_init(EditHidden *self) { (void)self; }
+
 /** A display to draw on: the one given, else the desktop's Wayland (a server started outside the session isn't given it). */
 static void find_display(void) {
   if (g_getenv("WAYLAND_DISPLAY") != NULL || g_getenv("DISPLAY") != NULL) return;
@@ -919,12 +1015,24 @@ int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   if (argc > 1 && atoi(argv[1]) > 0) width = atoi(argv[1]);
   if (argc > 2 && atoi(argv[2]) > 0) height = atoi(argv[2]);
+  gboolean cpu = argc > 3 && strcmp(argv[3], "cpu") == 0;
   find_display();
   // The page's frames come over in shared memory, not as GPU buffers: an offscreen window has no
   // OpenGL, and WebKit drawing a GPU buffer into it asks GDK for a GL context, which aborts the
   // helper ("GDK is not able to create a GL context", every render on mandalorian's NVIDIA
   // Hyprland desktop, Dec 3). The page itself still draws on the GPU.
   g_setenv("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1", FALSE);
+  // Without the card, this process too opens none (GTK would make a GL context on it all the same).
+  if (cpu) g_setenv("GDK_GL", "disable", TRUE);
+  // Footage is decoded on the CPU (FFmpeg's decoders, gst-libav): GStreamer would pick the NVIDIA card's first
+  // (nvh264dec ranks above avdec_h264), a CUDA decoder per page beside the page's own drawing on the card that hung
+  // under four Chromes. With none on the CPU a video can't play, and the render is drawn in Chrome (browser/mod.rs).
+  g_setenv("GST_PLUGIN_FEATURE_RANK",
+           "nvh264dec:NONE,nvh265dec:NONE,nvvp8dec:NONE,nvvp9dec:NONE,nvav1dec:NONE,nvmpegvideodec:NONE,"
+           "nvmpeg2videodec:NONE,nvmpeg4videodec:NONE,nvjpegdec:NONE,nvh264sldec:NONE,nvh265sldec:NONE,"
+           "nvvp8sldec:NONE,nvvp9sldec:NONE,nvav1sldec:NONE,vah264dec:NONE,vah265dec:NONE,vavp8dec:NONE,"
+           "vavp9dec:NONE,vaav1dec:NONE,vampeg2dec:NONE,vajpegdec:NONE,v4l2h264dec:NONE,v4l2h265dec:NONE",
+           FALSE);
   if (!gtk_init_check(NULL, NULL)) {
     fprintf(stderr, "edit-webkit: no display to draw on\n");
     return 1;
@@ -932,7 +1040,7 @@ int main(int argc, char **argv) {
 
   WebKitSettings *settings = webkit_settings_new();
   webkit_settings_set_enable_webgl(settings, TRUE);
-  webkit_settings_set_hardware_acceleration_policy(settings, WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS);
+  webkit_settings_set_hardware_acceleration_policy(settings, cpu ? WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER : WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS);
   webkit_settings_set_media_playback_requires_user_gesture(settings, FALSE);
   webkit_settings_set_enable_page_cache(settings, FALSE);
   // Chrome's faces for the generic families and an unknown one (measured beside it here, Dec 3).
@@ -953,6 +1061,12 @@ int main(int argc, char **argv) {
 
   WebKitUserContentManager *content = webkit_user_content_manager_new();
   webkit_user_content_manager_add_script(content, webkit_user_script_new(edit_webkit_shim, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL));
+  // A video the page hides, laid out unseen (the shim marks it): WebKitGTK draws a video it hasn't laid out as nothing.
+  webkit_user_content_manager_add_style_sheet(content, webkit_user_style_sheet_new(
+    "video[data-edit-unseen]{display:block!important;position:fixed!important;left:0!important;top:0!important;width:2px!important;"
+    "height:2px!important;margin:0!important;transform:none!important;opacity:0!important;visibility:visible!important;"
+    "pointer-events:none!important;z-index:-2147483647!important}",
+    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL));
   view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "settings", settings, "user-content-manager", content, NULL));
   // Nothing behind the page: what it leaves unpainted is see-through, as Chrome's renders.
   GdkRGBA clear = {0, 0, 0, 0};
@@ -961,8 +1075,8 @@ int main(int argc, char **argv) {
   g_signal_connect(view, "load-failed", G_CALLBACK(load_failed_cb), NULL);
   g_signal_connect(view, "web-process-terminated", G_CALLBACK(terminated), NULL);
 
-  // Never on screen: an offscreen window, mapped, so WebKit counts the page visible and its animation frames run.
-  win = gtk_offscreen_window_new();
+  // Never on screen, mapped, so WebKit counts the page visible and its animation frames run.
+  win = g_object_new(edit_hidden_get_type(), "type", GTK_WINDOW_TOPLEVEL, NULL);
   gtk_container_add(GTK_CONTAINER(win), GTK_WIDGET(view));
   resize(width, height);
   gtk_widget_show_all(win);

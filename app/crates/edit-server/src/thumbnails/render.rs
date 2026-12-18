@@ -233,6 +233,7 @@ fn launch(app: &App, origin: &str) -> Result<Page, String> {
         width: 1400,
         height: 900,
         gpu: false,
+        off_card: false,
         what: "Drawing a thumbnail".to_owned(),
         webkit: false,
         spare: false,

@@ -8,10 +8,13 @@
 //! drawn the first way that applies:
 //! - **Edit's compositor** (`edit_engine::fast_effect`): a folder of `scene.json` (text and solids) and no page, drawn
 //!   on the GPU and streamed straight into FFmpeg;
-//! - **WebKit** (`browser::webkit`): never a map, and on Linux never a page that plays footage (WebKitGTK plays no
-//!   H.264 without gstreamer1.0-libav); on a Mac the helper makes the video itself on VideoToolbox (`encode`, plain
-//!   first, stacked again only when a frame came out see-through), elsewhere it writes the frames for FFmpeg;
-//! - **Chrome**, for maps and wherever WebKit isn't there or failed (a render failing in WebKit is drawn in Chrome).
+//! - **WebKit** (`browser::webkit`): never a map, nor on Linux a WebGL page with footage (`webkit_draws`); there a
+//!   page with no WebGL (`chunks::software`) is drawn on the graphics card in the card's turn and on the CPU in a
+//!   software turn, and footage is decoded on the CPU (gst-libav); on a Mac the helper makes the video itself on
+//!   VideoToolbox (`encode`, plain first, stacked again only when a frame came out see-through), elsewhere it writes
+//!   the frames for FFmpeg;
+//! - **Chrome**, for maps and wherever WebKit isn't there or failed (a render failing in WebKit is drawn in Chrome,
+//!   one whose video WebKit can't play as soon as it says so).
 //!
 //! What it makes is what effects.ts made: H.264 at the project's size and rate, BT.709 TV range, a keyframe every half
 //! second, no B-frames, at most twice the best export's bitrate; with see-through parts stacked (the picture with its
@@ -834,52 +837,21 @@ async fn draw_turn(
     Ok(out)
 }
 
-/// Whether WebKit draws effect folder `dir` here: everywhere but Linux, and there never a page whose code plays one of
-/// its folder's videos.
+/// Whether WebKit draws effect folder `dir` here: everywhere but Linux, and there all but a WebGL page with footage in
+/// its folder, which has only ever been drawn in Chrome and stays there: WebKitGTK's WebGL drew desk-keon's graded
+/// desktop up to 48/255 darker at its edges than Chrome (Dec 18).
 pub fn webkit_draws(dir: &Path) -> bool {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(target_os = "linux") || chunks::software(dir) {
         return true;
     }
     let Ok(files) = super::files_in(dir) else {
         return false;
     };
-    let footage = |path: &str| {
-        let lower = path.to_lowercase();
+    !files.iter().any(|(name, ..)| {
+        let lower = name.to_ascii_lowercase();
         [".mp4", ".m4v", ".mov", ".webm", ".mkv"]
             .iter()
             .any(|kind| lower.ends_with(kind))
-    };
-    let videos: Vec<&str> = files
-        .iter()
-        .map(|one| one.0.as_str())
-        .filter(|path| footage(path))
-        .collect();
-    if videos.is_empty() {
-        return true;
-    }
-    let code: Vec<&str> = files
-        .iter()
-        .filter(|one| {
-            let lower = one.0.to_lowercase();
-            lower.ends_with(".html")
-                || lower.ends_with(".htm")
-                || lower.ends_with(".js")
-                || lower.ends_with(".mjs")
-        })
-        .filter(|one| one.1 <= 2 * 1024 * 1024)
-        .map(|one| one.0.as_str())
-        .collect();
-    if code.is_empty() {
-        return false;
-    }
-    let combined: String = code
-        .iter()
-        .filter_map(|path| std::fs::read_to_string(dir.join(path)).ok())
-        .collect::<Vec<_>>()
-        .join("\n");
-    !videos.iter().any(|video| {
-        let base = video.rsplit('/').next().unwrap_or(video);
-        combined.contains(video) || combined.contains(base)
     })
 }
 
@@ -1168,7 +1140,11 @@ fn in_browser(
         profile: PROFILE,
         width: frame.width,
         height: frame.height,
-        gpu: !software,
+        // A page that needs no card is drawn on it in WebKit while this render holds the card's turn (4.5 frames a
+        // second to the CPU's 2.5 for a date over footage, Dec 18), and off it in a software turn: WebKit on the
+        // CPU, Chrome's software as ever. Either way WebKit, so a render resumed in the other turn keeps its chunks.
+        gpu: !software || (webkit && !turn.software_only()),
+        off_card: software,
         what: format!("Rendering the {} effect", render.name),
         webkit,
         spare: false,

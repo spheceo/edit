@@ -33,6 +33,8 @@ pub struct Opening {
     pub height: u32,
     /// Draw on the graphics card (Metal on a Mac, Vulkan on Linux, OpenGL under WSL).
     pub gpu: bool,
+    /// Its page needs no card (no WebGL): Linux's WebKit draws it without one when the card has no slot free.
+    pub off_card: bool,
     /// What it's for, in an error's words: "Looking at an effect".
     pub what: String,
     /// Drawn in WebKit when it's here, else in Chrome.
@@ -154,8 +156,10 @@ impl Browsers {
     }
 }
 
-/// A page at `opening`'s size (blocking): WebKit when asked and here (Linux's only with a slot of the graphics card,
-/// whose WebKit draws on it whatever it's asked), else Chrome, which is started again once when it doesn't start.
+/// A page at `opening`'s size (blocking): WebKit when asked and here, else Chrome, which is started again once when it
+/// doesn't start. Linux's WebKit draws on the graphics card with a slot of it, else without the card (`cpu`) for a page
+/// that needs none (`off_card`, or not asked to draw on it); one that needs the card and gets no slot is drawn in
+/// Chrome.
 pub fn open(browsers: &Arc<Browsers>, opening: &Opening) -> Result<Page, OpenError> {
     let take = || {
         if opening.spare {
@@ -178,10 +182,13 @@ pub fn open(browsers: &Arc<Browsers>, opening: &Opening) -> Result<Page, OpenErr
             } else {
                 None
             };
-            let may = !cfg!(target_os = "linux") || card.is_some() || browsers.webkit_overridden();
+            let cpu =
+                cfg!(target_os = "linux") && card.is_none() && (!opening.gpu || opening.off_card);
+            let may =
+                !cfg!(target_os = "linux") || card.is_some() || cpu || browsers.webkit_overridden();
             if may {
                 let lease = take()?;
-                match webkit::open(&helper, opening, lease, card) {
+                match webkit::open(&helper, opening, lease, card, cpu) {
                     Ok(page) => return Ok(Page::WebKit(page)),
                     Err(error) => {
                         crate::diag::warn("webkit", &format!("{error}: drawn in Chrome instead"))
@@ -377,7 +384,7 @@ pub fn load(
     let started = Instant::now();
     page.navigate(url, Duration::from_secs(60))?;
     let poll = format!(
-        "(() => {{ if (!location.search.includes({}) || !window.__edit) return null; const now = window.__edit.waiting(); return {{ ...now, done: now.loaded }}; }})()",
+        "(() => {{ if (!location.search.includes({}) || !window.__edit) return null; const now = window.__edit.waiting(); return {{ ...now, unplayable: window.__editUnplayable ?? null, done: now.loaded }}; }})()",
         serde_json::to_string(token).unwrap_or_default()
     );
     let never = |errors: &[String]| {
@@ -501,6 +508,10 @@ pub fn settle(page: &Page, poll: &str, waits: Waits, said: &Settling<'_>) -> Res
                         .collect()
                 })
                 .unwrap_or_default();
+            // A video WebKit has no decoder for (its shim says so): drawn in Chrome, not waited on.
+            if let Some(media) = state.get("unplayable").and_then(Value::as_str) {
+                return Err(format!("{} can't play {media} here", page.engine()));
+            }
             if let Some(done) = state.get("done").filter(|done| !done.is_null()) {
                 return Ok(done.clone());
             }

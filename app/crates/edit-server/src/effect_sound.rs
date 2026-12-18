@@ -198,6 +198,7 @@ pub fn make_sound(app: &Arc<App>, project: &str, name: &str) -> Result<Made, Str
             width: 640,
             height: 360,
             gpu: true,
+            off_card: false,
             what: "Making a sound".to_owned(),
             webkit: false,
             spare: false,

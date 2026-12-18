@@ -145,18 +145,23 @@ pub struct WebKitPage {
     held: Arc<Mutex<Option<super::Held>>>,
 }
 
-/// The page in a new edit-webkit at `opening`'s size (blocking); `card`: its slot of the machine's card.
+/// The page in a new edit-webkit at `opening`'s size (blocking); `card`: its slot of the machine's card; `cpu`: drawn
+/// without the card (Linux's helper).
 pub fn open(
     binary: &Path,
     opening: &Opening,
     lease: Lease,
     card: Option<edit_engine::gpu::Slot>,
+    cpu: bool,
 ) -> Result<WebKitPage, String> {
-    let argv = vec![
+    let mut argv = vec![
         binary.to_string_lossy().into_owned(),
         opening.width.to_string(),
         opening.height.to_string(),
     ];
+    if cpu {
+        argv.push("cpu".to_owned());
+    }
     let mut command = Group::command(&argv).map_err(|error| error.to_string())?;
     command
         .stdin(Stdio::piped())
@@ -518,11 +523,12 @@ for line in sys.stdin:
         width: 64,
         height: 36,
         gpu: false,
+        off_card: false,
         what: "test".into(),
         webkit: true,
         spare: false,
     };
-    let page = open(&helper, &opening, slots.take("test").unwrap(), None).unwrap();
+    let page = open(&helper, &opening, slots.take("test").unwrap(), None, false).unwrap();
     let mut frames = Vec::new();
     page.drawn_with_timeout(json!({"op":"frames"}), Duration::from_millis(600), |one| {
         frames.push(one.index)

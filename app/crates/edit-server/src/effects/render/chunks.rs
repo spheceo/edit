@@ -25,10 +25,10 @@ fn render_bytes(frame: Frame, frames: u64) -> u64 {
     (pixels * (1.5 + 2.0 * 0.14 * 2.0 * 1.5 / 8.0)).ceil() as u64
 }
 
-/// Only Chrome pages which can stay off the graphics card qualify for
-/// a simultaneous software turn. Fail closed on unreadable sources.
+/// Only pages which can stay off the graphics card (no WebGL, no map) qualify for a simultaneous software turn (drawn
+/// there in WebKit on the CPU, else Chrome's software). Fail closed on unreadable sources.
 pub(super) fn software(dir: &Path) -> bool {
-    if !cfg!(target_os = "linux") || !dir.join(super::ENTRY).is_file() || super::webkit_draws(dir) {
+    if !cfg!(target_os = "linux") || !dir.join(super::ENTRY).is_file() {
         return false;
     }
     let Ok(files) = super::super::files_in(dir) else {

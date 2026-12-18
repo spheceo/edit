@@ -18,6 +18,115 @@
   };
 })();
 (() => {
+  // A video sought to the very start of one of its frames (an effect's seek(t) at t = frame / 30) shows the frame
+  // before it for about a third of them, the time rounded below the frame's start on its way to GStreamer: sought a
+  // tenth of a millisecond on, each shows its own (Dec 18, s6c `footage_is_drawn_in_webkit_as_in_chrome`; Chrome
+  // shows the one before for every third frame at 30 a second).
+  const time = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+  Object.defineProperty(HTMLMediaElement.prototype, "currentTime", {
+    ...time,
+    set(value) {
+      time.set.call(this, Number(value) + 0.0001);
+    },
+  });
+})();
+(() => {
+  // A <video> WebKitGTK doesn't lay out (display:none, under something that is, or never put in the document) loads
+  // and seeks but is drawn onto a canvas as nothing, where Chrome draws its frame: every footage effect hides its video
+  // so (Dec 18). Each one is judged once it has its size, and again when its own style changes or it's drawn: one the
+  // page doesn't lay out is marked, and its mark's style (edit-webkit-linux.c) lays it out unseen, 2 px and
+  // transparent; one outside the document, or still not laid out when it's drawn (under a hidden parent), is moved
+  // into an unseen holder. A video the page shows is left as it is.
+  const mark = "data-edit-unseen";
+  let holder = null;
+  const hold = (video) => {
+    if (holder === null || !holder.isConnected) {
+      holder = document.createElement("div");
+      holder.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;overflow:hidden;opacity:0;pointer-events:none;z-index:-2147483647";
+      (document.body ?? document.documentElement).appendChild(holder);
+    }
+    holder.appendChild(video);
+  };
+  const shown = (video) => video.getClientRects().length > 0;
+  // Videos judged laid out (by the page or by their mark): not looked at again when drawn.
+  const settled = new WeakSet();
+  const watched = new WeakSet();
+  const watch = new MutationObserver((records) => {
+    for (const { target } of records) {
+      if (holder !== null && target.parentNode === holder) continue;
+      settled.delete(target);
+      target.removeAttribute(mark);
+      judge(target, false);
+    }
+  });
+  function judge(video, drawn) {
+    if (settled.has(video) || document.documentElement === null) return;
+    if (holder !== null && video.parentNode === holder) return settled.add(video);
+    if (!video.isConnected) {
+      hold(video);
+      return settled.add(video);
+    }
+    if (!watched.has(video)) {
+      watched.add(video);
+      watch.observe(video, { attributes: true, attributeFilter: ["style", "class", "hidden"] });
+    }
+    if (!shown(video)) video.setAttribute(mark, "");
+    if (shown(video)) return settled.add(video);
+    if (drawn) {
+      hold(video);
+      settled.add(video);
+    }
+  }
+  const sized = (event) => event.target instanceof HTMLVideoElement && judge(event.target, false);
+  document.addEventListener("loadedmetadata", sized, true);
+  // A video or sound WebKit can't play (no decoder here for it, as with no gst-libav) is said at once, for Edit to draw
+  // the effect in Chrome rather than wait on a page that never gets ready (browser/mod.rs `settle`). Only one whose file
+  // is there: a file that isn't fails the same way, and the page may do without it as it does in Chrome (Dec 18: a
+  // wave asked for a beneath.mp4 its folder hadn't).
+  const failed = (event) => {
+    const media = event.target;
+    if (!(media instanceof HTMLMediaElement) || media.error === null || (media.error.code !== 3 && media.error.code !== 4)) return;
+    const source = media.currentSrc || media.src;
+    if (!source) return;
+    fetch(source, { method: "HEAD" }).then(
+      (answer) => {
+        if (answer.ok) window.__editUnplayable ??= source;
+      },
+      () => {},
+    );
+  };
+  document.addEventListener("error", failed, true);
+  const create = Document.prototype.createElement;
+  Document.prototype.createElement = function (...given) {
+    const made = create.apply(this, given);
+    if (made instanceof HTMLMediaElement) {
+      made.addEventListener("loadedmetadata", sized);
+      made.addEventListener("error", failed);
+    }
+    return made;
+  };
+  const drawn = (args) => {
+    for (const one of args) if (one instanceof HTMLVideoElement) judge(one, true);
+  };
+  const wrap = (proto, name) => {
+    const real = proto?.[name];
+    if (typeof real !== "function") return;
+    proto[name] = function (...args) {
+      drawn(args);
+      return real.apply(this, args);
+    };
+  };
+  for (const name of ["drawImage", "createPattern"]) {
+    wrap(CanvasRenderingContext2D.prototype, name);
+    wrap(globalThis.OffscreenCanvasRenderingContext2D?.prototype, name);
+  }
+  for (const name of ["texImage2D", "texSubImage2D"]) {
+    wrap(globalThis.WebGLRenderingContext?.prototype, name);
+    wrap(globalThis.WebGL2RenderingContext?.prototype, name);
+  }
+  wrap(globalThis, "createImageBitmap");
+})();
+(() => {
   // Canvas text on a baseline but the alphabetic one, placed as Chrome places it: WebKitGTK takes the font's bounding
   // box, Chrome its em box (the face's OS/2 typo ascender and descender, scaled to its size; the bounding box's when
   // the face isn't one of the page's own), 8.7 px apart for `middle` in Geist Bold at 100 px. Drawn on the alphabetic

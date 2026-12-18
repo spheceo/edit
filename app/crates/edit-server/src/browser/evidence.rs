@@ -282,6 +282,7 @@ fn in_chrome(
         width: 1920,
         height: 1400,
         gpu: false,
+        off_card: false,
         what: "Evidence capture".to_owned(),
         webkit: false,
         spare: false,

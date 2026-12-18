@@ -930,6 +930,201 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// A page drawing a video it hides, as every footage effect does: its picture in a canvas, frame by frame.
+const FOOTAGE_PAGE: &str = r##"<!doctype html><html><head><style>html,body{margin:0;background:#000}canvas{position:absolute;left:0;top:0}video{display:none}</style></head>
+<body><canvas id="c" width="1280" height="720"></canvas><video id="v" muted playsinline preload="auto" src="clip.mp4"></video><script>
+const v = document.getElementById("v"), c = document.getElementById("c").getContext("2d");
+window.duration = 2;
+window.ready = new Promise((done) => (v.readyState >= 2 ? done() : v.addEventListener("loadeddata", done, { once: true })));
+window.seek = (t) => new Promise((done) => {
+  const draw = () => { c.drawImage(v, 0, 0, 1280, 720); done(); };
+  if (Math.abs(v.currentTime - t) < 0.0005 && v.readyState >= 2) return draw();
+  v.addEventListener("seeked", draw, { once: true });
+  v.currentTime = t;
+});
+</script></body></html>"##;
+
+/// Each frame's PSNR of video `a` against `b` (dB, 100 for the same picture).
+fn psnrs(a: &Path, b: &Path) -> Vec<f64> {
+    let stats = a.with_extension("psnr.log");
+    let done = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(a)
+        .arg("-i")
+        .arg(b)
+        .arg("-lavfi")
+        .arg(format!("[0:v][1:v]psnr=stats_file={}", stats.display()))
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    std::fs::read_to_string(&stats)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split("psnr_avg:").nth(1))
+        .map(|rest| match rest.split_whitespace().next() {
+            Some("inf") => 100.0,
+            Some(value) => value.parse().unwrap(),
+            None => 0.0,
+        })
+        .collect()
+}
+
+/// An effect over footage rendered in Linux's own WebKit (off the card: its page has no WebGL) shows the clip's own
+/// frame on every frame, and Chrome's picture wherever Chrome shows the right one (Dec 18: WebKitGTK loaded no video in its offscreen
+/// window, and drew one its page hides as nothing, so every footage effect was drawn in Chrome at a third the speed).
+/// Skips without a display, the helper, Chrome, FFmpeg's x264, or an H.264 decoder for WebKit (gst-libav).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn footage_is_drawn_in_webkit_as_in_chrome() {
+    if !cfg!(target_os = "linux") || common::ffmpeg().is_none() {
+        return;
+    }
+    let home = Home::new();
+    let server = edit_server::serve(home.config()).await.unwrap();
+    let app = Arc::clone(&server.app);
+    app.effects.browsers.allow_gpu(false);
+    let Some(helper) = app.effects.browsers.webkit_helper() else {
+        eprintln!("skipped: no edit-webkit here");
+        return;
+    };
+    if !app.effects.browsers.has_chrome() {
+        eprintln!("skipped: no Chrome here");
+        return;
+    }
+    app.effects.browsers.use_webkit(Some(helper));
+    let decodes = {
+        let browsers = Arc::clone(&app.effects.browsers);
+        tokio::task::spawn_blocking(move || {
+            let opening = edit_server::browser::Opening {
+                profile: "edit-test-",
+                width: 64,
+                height: 64,
+                gpu: false,
+                off_card: false,
+                what: "Testing WebKit".to_owned(),
+                webkit: true,
+                spare: false,
+            };
+            let page = edit_server::browser::open(&browsers, &opening).ok()?;
+            let answer = page
+                .webkit()
+                .and_then(|_| {
+                    page.evaluate(
+                        r#"document.createElement("video").canPlayType('video/mp4; codecs="avc1.64001e"')"#,
+                        Duration::from_secs(10),
+                    )
+                    .ok()
+                });
+            page.close();
+            answer
+        })
+        .await
+        .unwrap()
+    };
+    if decodes
+        .as_ref()
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .is_empty()
+    {
+        eprintln!("skipped: WebKit doesn't start or plays no H.264 here ({decodes:?})");
+        return;
+    }
+    let client = Client {
+        router: edit_server::http::router(Arc::clone(&app)),
+        token: app.api_token.clone().unwrap(),
+        app: Arc::clone(&app),
+    };
+    let clip = home.path().join("clip.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30",
+            "-t",
+            "2",
+        ])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "15"])
+        .args([
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+        ])
+        .arg(&clip)
+        .output()
+        .unwrap();
+    if !made.status.success() {
+        eprintln!("skipped: no x264 here");
+        return;
+    }
+    let mut videos = Vec::new();
+    for (engine, webkit) in [("WebKit", true), ("Chrome", false)] {
+        if !webkit {
+            app.effects.browsers.use_webkit(None);
+        }
+        let id = project(&client, &format!("Footage in {engine}"), 1280, 720, false).await;
+        let dir = folder(&client, &id, "over-footage");
+        std::fs::copy(&clip, dir.join("clip.mp4")).unwrap();
+        std::fs::write(dir.join("scene.html"), FOOTAGE_PAGE).unwrap();
+        let media = added_unseen(&client, &id, "over-footage", 2.0).await;
+        place(&client, &id, "over-footage", &media, 60).await;
+        let seen = Arc::new(parking_lot::Mutex::new(std::collections::BTreeSet::new()));
+        let watching = {
+            let (app, seen, id) = (Arc::clone(&app), Arc::clone(&seen), id.clone());
+            tokio::spawn(async move {
+                loop {
+                    for running in effects::render::under_way(&app) {
+                        let drawn_in = running["engine"].as_str().unwrap_or("");
+                        if running["project"] == id.as_str() && !drawn_in.is_empty() {
+                            seen.lock().insert(drawn_in.to_owned());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let started = client
+            .post(&format!("/api/projects/{id}/effects/render"), json!({}))
+            .await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+        let done = rendered(&client, &id, "over-footage").await;
+        watching.abort();
+        assert_eq!(
+            seen.lock().iter().cloned().collect::<Vec<_>>(),
+            vec![engine.to_owned()],
+            "drawn in {engine} alone"
+        );
+        videos.push(PathBuf::from(done.path));
+    }
+    let worst = |all: &[f64]| all.iter().copied().fold(f64::MAX, f64::min);
+    let webkit = psnrs(&videos[0], &clip);
+    let chrome = psnrs(&videos[1], &clip);
+    let between = psnrs(&videos[0], &videos[1]);
+    let said = format!("against the clip, WebKit's: {webkit:?}\nChrome's: {chrome:?}\nWebKit's against Chrome's: {between:?}");
+    assert!(
+        webkit.len() == 60 && chrome.len() == 60 && between.len() == 60,
+        "{said}"
+    );
+    // Every one of WebKit's frames is the clip's own (40-42 dB against it, on the card or off it; the frame before or
+    // after is 24); Chrome's, where it isn't the frame before (it rounds every third frame's time at 30 a second below
+    // the frame's start), is WebKit's.
+    assert!(worst(&webkit) > 35.0, "{said}");
+    let right: Vec<usize> = (0..60).filter(|&at| chrome[at] > 35.0).collect();
+    assert!(right.len() >= 30, "{said}");
+    assert!(right.iter().all(|&at| between[at] > 35.0), "{said}");
+    server.stop().await;
+}
+
 /// Cancelling a project's renders with nothing under way says none, and a body that isn't JSON is no name.
 #[tokio::test]
 async fn cancel_takes_any_body() {

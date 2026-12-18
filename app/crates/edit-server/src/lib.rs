@@ -91,6 +91,7 @@ pub mod lanes;
 pub mod languages;
 pub mod launcher;
 pub mod ledger;
+mod leftovers;
 pub mod library;
 pub mod library_tools;
 mod limited;
@@ -415,6 +416,13 @@ impl Server {
             self.app.jobs.freeze(true);
         }
         self.app.effects.renders.stop();
+        // Dec 18: draining connections first spent most of the window's quit budget.
+        let cloud_shutdown = tokio::spawn({
+            let app = Arc::clone(&self.app);
+            async move {
+                tokio::join!(cloud_projects::shutdown(&app), script::shutdown(&app));
+            }
+        });
         let task = &mut self.task;
         if tokio::time::timeout(STOP_WAIT, &mut *task).await.is_err() {
             // Streams that never end (a page's socket, `edit events --follow`): let go of them.
@@ -431,8 +439,9 @@ impl Server {
                 let _ = tokio::task::spawn_blocking(trace::flush).await;
                 log_ship::finish(&self.app).await;
             },
-            cloud_projects::shutdown(&self.app),
-            script::shutdown(&self.app)
+            async {
+                let _ = cloud_shutdown.await;
+            }
         );
         self.app.cloud_projects.stop();
         playback::stop(&self.app);
@@ -451,6 +460,7 @@ impl Server {
             self.app.jobs.planned_restart();
         }
         if self.app.api_token.is_some() {
+            let _ = tokio::task::spawn_blocking(|| leftovers::end(None)).await;
             config::mark_quit(self.app.store.home());
         }
     }
@@ -462,6 +472,18 @@ impl Server {
             Err(error) => Err(std::io::Error::other(error)),
         }
     }
+}
+
+fn follows_real_work(trials: Option<&str>) -> bool {
+    trials != Some("1")
+}
+
+#[cfg(test)]
+#[test]
+fn trial_servers_skip_real_work() {
+    assert!(!follows_real_work(Some("1")));
+    assert!(follows_real_work(Some("0")));
+    assert!(follows_real_work(None));
 }
 
 /// Starts a server for `config` on the caller's Tokio runtime.
@@ -478,6 +500,11 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     app.log_ship
         .note_stopped(log_ship::last_stop(app.store.home()));
     if let Some(token) = app.api_token.as_deref() {
+        let owner = Arc::clone(&app);
+        let _ = tokio::task::spawn_blocking(move || {
+            leftovers::end(owner.api_token.as_deref().map(|token| (addr.port(), token)));
+        })
+        .await;
         config::mark_running(app.store.home(), addr.port(), token);
     }
     diag::info(
@@ -538,8 +565,10 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     effect_cloud::start(&app);
     ideas::start(&app);
     thumbnails::start(&app);
-    // A trial server (`EDIT_TRIALS=1`) follows no archives and folds no old copies.
-    if std::env::var("EDIT_TRIALS").as_deref() != Ok("1") {
+    // Dec 18: trial servers began following reviews and retrying real work.
+    if follows_real_work(std::env::var("EDIT_TRIALS").ok().as_deref()) {
+        reviews::start(&app);
+        retry_after_update::start(&app);
         archive::start(&app);
         old_copies::start(&app);
     }
@@ -547,8 +576,6 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     // Slice 5b: the team's live feed, this computer's tunnel, the log and report kept in the cloud, and the
     // update-when-idle watch (each skips what a trial server or a test's home shouldn't do).
     team_feed::start(&app);
-    reviews::start(&app);
-    retry_after_update::start(&app);
     // Lessons a restart left waiting in the teaching queue (teaching_queue.ts `start`).
     teaching::start_queue(&app);
     agent::attach(&app);

@@ -37,8 +37,7 @@ Compare with `git show cb3615f2:app/apps/server/src/<file>` and the tests under 
 
 ## Prod ops & follow-ups
 
-- **Spanish and German downloads of p1795434371577-2639's review (Dec 17)**: `es/full.mp4` and `de/full.mp4` were deleted from R2 by a queued cleanup (fixed in the relay's `emptyCleanups`, 1b4906ac); the meta still names them. Once a nightly has deployed the relay, share the project again in English, Spanish and German so they're uploaded again. Sharing before then deletes them again.
-- **`Unfold must not be polled after it returned Poll::Ready(None)`**: a tokio worker panic, 144 times in one day of nightly-145's `serve.log` on mandalorian. One of the `stream::unfold` response streams (`routes/streams.rs`, `routes/waits.rs`, `http/files.rs`, `drive.rs`, `cloud_blocks.rs`) is polled after it ended.
+- **`Unfold must not be polled after it returned Poll::Ready(None)`**: a tokio worker panic, 144 times in one day of nightly-145's `serve.log` on mandalorian and 207 in nightly-147's. A compressed file (`http/files.rs`) was one cause (fused in b1450e49: the compressor polls past the end). Once that nightly runs here, count it again in `serve.log`; if any remain, the other `stream::unfold` bodies (`routes/streams.rs`, `routes/waits.rs`, `drive.rs`, `cloud_blocks.rs`) are next.
 
 - **M1 recording gaps** — Measure dialog latency independently from screenshot timestamps. Replace the screenshot loop if it misses transitions under load. The New edit click had a 7.8-second capture gap.
 - **Missing dev scripts** — Identify the dev cloud rows behind the 42 missing body warnings on the M1. Recover from verified same-revision dev copies if available. No matching titles in the Linux dev home. Leave shared rows intact until recovery is settled.

@@ -108,6 +108,7 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
     tokio::spawn(async move {
         channels::token_carries(&fresh, &keys).await;
     });
+    crate::skills::refresh(&app).await;
     let shown: Vec<Value> = listed.into_iter().map(channels::with_made).collect();
     Ok(ok(json!({
         "channels": shown,

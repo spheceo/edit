@@ -641,6 +641,29 @@ pub struct TurnView {
     pub found: bool,
 }
 
+// Dec 18: Home lost the workflow completion marker from earlier turns.
+pub(crate) fn workflow_finished(app: &App, project: &str) -> bool {
+    let mut state = app.agent.state.lock();
+    let chat = chat_mut(&mut state, app, project);
+    !chat.running
+        && chat.entries.iter().any(|entry| {
+            entry.kind == "tool"
+                && matches!(
+                    entry.tool.as_deref(),
+                    Some("skill" | "Skill" | "read_skill" | "mcp__edit__read_skill")
+                )
+                && ["edit-workflow", "final-pass", "feedback"]
+                    .iter()
+                    .any(|skill| {
+                        entry.text.contains(skill)
+                            || entry
+                                .detail
+                                .as_deref()
+                                .is_some_and(|detail| detail.contains(skill))
+                    })
+        })
+}
+
 /// Chat `key`'s latest turn, or (`send_id`, `edit do --wait`, #195) the turn of the message sent with that id: still
 /// queued behind another turn, about to start, running, or ended. Loads the chat when it isn't (a blocking read: call
 /// off the async workers).

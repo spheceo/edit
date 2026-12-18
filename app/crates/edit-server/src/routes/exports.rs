@@ -511,7 +511,7 @@ async fn exported_file(
 }
 
 /// When Home's Exports view was last opened; the first ask starts it now.
-fn viewed_at(home: &FilePath, now: u64) -> u64 {
+pub(super) fn viewed_at(home: &FilePath, now: u64) -> u64 {
     std::fs::read(home.join(VIEWED))
         .ok()
         .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
@@ -529,7 +529,7 @@ fn mark_viewed(home: &FilePath, now: u64) -> u64 {
 }
 
 /// Every export on this computer whose file is still here, newest first (exports_view.ts `exportsHere`).
-fn exports_here(app: &App) -> Vec<Value> {
+pub(super) fn exports_here(app: &App) -> Vec<Value> {
     let home = app.store.home();
     let records: serde_json::Map<String, Value> = std::fs::read(home.join("exports.json"))
         .ok()

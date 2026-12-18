@@ -3162,3 +3162,53 @@ async fn a_drive_copy_uses_the_relay_with_verified_local_fallback() {
         );
     }
 }
+
+#[tokio::test]
+async fn home_status_follows_imports_workflow_and_new_exports() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Home status").await;
+    client.app.project_scripts.set(
+        &id,
+        json!({
+            "state":"downloading","files":[{"state":"downloading","bytes":25,"total":100}]
+        }),
+    );
+    let chat = client.app.store.chat_path(&id);
+    std::fs::create_dir_all(chat.parent().unwrap()).unwrap();
+    std::fs::write(
+        chat,
+        json!({"entries":[
+            {"id":"tool-1","kind":"tool","tool":"read_skill","text":"name: final-pass"},
+            {"id":"user-1","kind":"user","text":"One more change"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let first = client.get("/api/projects/status").await.json();
+    assert_eq!(first[&id]["importing"]["share"], 0.25);
+    assert_eq!(first[&id]["complete"], true);
+    assert_eq!(first[&id]["exported_new"], false);
+
+    client
+        .app
+        .project_scripts
+        .set(&id, json!({"state":"done","done_at":123}));
+    let output = home.path().join("done.mp4");
+    std::fs::write(&output, [1, 2, 3, 4]).unwrap();
+    let project = client.app.store.get(&id).unwrap().project;
+    let viewed = client.get("/api/exports/list").await.json()["viewed_ms"]
+        .as_u64()
+        .unwrap();
+    let record = serde_json::from_value(json!({
+        "path":output,"name":"done.mp4","finished_ms":viewed + 1,"seconds":1,"bytes":4,
+        "frames":30,"whole":true,"format":"mp4","timeline":edit_server::exports::timeline_hash(&project)
+    })).unwrap();
+    client.app.exports.remember(home.path(), &id, record);
+    let second = client.get("/api/projects/status").await.json();
+    assert_eq!(second[&id]["imported_ms"], 123);
+    assert!(second[&id]["importing"].is_null());
+    assert_eq!(second[&id]["exported"], true);
+    assert_eq!(second[&id]["exported_new"], true);
+}

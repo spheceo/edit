@@ -246,6 +246,44 @@ async fn reader(
     cloud_media::answer_window(&app, &id, &headers, value("from").zip(value("to"))).await
 }
 
+// Dec 18: Home lost the import progress, review stage and new-export indicator.
+fn importing(job: &Value) -> Option<Value> {
+    let state = job.get("state")?.as_str()?;
+    if state == "done" {
+        return None;
+    }
+    let files = job
+        .get("files")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut ready = 0;
+    let mut total = 0.0;
+    let mut received = 0.0;
+    for file in files {
+        let done = file.get("state").and_then(Value::as_str) == Some("done");
+        ready += usize::from(done);
+        let size = file
+            .get("total")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
+        if size > 0.0 {
+            total += size;
+            received += if done {
+                size
+            } else {
+                file.get("bytes")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_default()
+                    .min(size)
+            };
+        }
+    }
+    Some(json!({
+        "state": state, "ready": ready, "files": files.len(),
+        "share": (total > 0.0).then(|| received / total), "error": job.get("error"),
+    }))
+}
+
 /// Each project's line on Home. Include turns in any chat on the project,
 /// using the same live snapshot as the host's running agents.
 async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
@@ -256,8 +294,20 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
         let running = app.agent.running_projects();
         let queued = crate::cloud_media::previews_coming(&app);
         let at = crate::files::now_ms();
+        let viewed = super::exports::viewed_at(&home, at);
+        let exported_new: std::collections::HashSet<String> = super::exports::exports_here(&app)
+            .into_iter()
+            .filter(|row| {
+                row["whole"] == true
+                    && row["finished_ms"].as_f64().unwrap_or_default() > viewed as f64
+            })
+            .filter_map(|row| row["project"].as_str().map(str::to_owned))
+            .collect();
         let mut out = Map::new();
         for summary in app.store.visible() {
+            if summary.problem.is_some() {
+                continue;
+            }
             let Some(live) = app.store.get(&summary.id) else {
                 continue;
             };
@@ -271,6 +321,8 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
                     at,
                 )
             });
+            let job = app.project_scripts.get(&summary.id);
+            let complete = !working && crate::agent::workflow_finished(&app, &summary.id);
             let now = crate::exports::timeline_hash(&live.project);
             let exported =
                 app.exports
@@ -287,13 +339,13 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
                 json!({
                     "approved": crate::reviews::approved_version(&app, &summary.id),
                     "archived": archived,
-                    "complete": false,
+                    "complete": complete,
                     "exported": exported,
-                    "exported_new": false,
+                    "exported_new": exported_new.contains(&summary.id),
                     "feedback": open.get(&summary.id).copied().unwrap_or(0),
                     "footage": crate::routes::media::readiness::coming(&app,&live.project,&queued),
-                    "imported_ms": null,
-                    "importing": null,
+                    "imported_ms": job.as_ref().and_then(|job| job.get("done_at")),
+                    "importing": job.as_ref().and_then(importing),
                     "sharing": crate::reviews::share_now(&app, &summary.id, None).0,
                     "working": working,
                     "working_line": line,
@@ -471,4 +523,24 @@ async fn footage_pull(
 async fn footage_evict(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResult<Response> {
     let answer = blocking(move || footage_map::evict(&app, &id)).await?;
     Ok(json_of(answer))
+}
+
+#[cfg(test)]
+mod home_status_tests {
+    use super::*;
+
+    #[test]
+    fn import_progress_counts_completed_files_and_caps_downloaded_bytes() {
+        let job = json!({"state":"failed","error":"offline","files":[
+            {"state":"done","total":50},
+            {"state":"downloading","total":100,"bytes":120},
+            {"state":"downloading","total":50,"bytes":10},
+            {"state":"downloading","bytes":1000}
+        ]});
+        assert_eq!(
+            importing(&job),
+            Some(json!({"state":"failed","error":"offline","files":4,"ready":1,"share":0.8}))
+        );
+        assert_eq!(importing(&json!({"state":"done"})), None);
+    }
 }

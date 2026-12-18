@@ -172,6 +172,7 @@ fn riser(name: &str) -> bool {
             .any(|word| word == "rise")
 }
 
+/// Dec 18: The port skipped fitting typing sounds when placing them directly.
 /// Places sound media `media_id` at `times` (edit_tools.ts `placeSound`).
 pub fn place_sound(
     project: &mut Project,
@@ -190,10 +191,9 @@ pub fn place_sound(
     }
     let media = media.clone();
     let builds = riser(name);
-    let types = {
-        let both = format!("{name} {}", media.name).to_lowercase();
-        both.contains("typing") || both.contains("keyboard")
-    };
+    let names = format!("{name} {}", media.name);
+    let typing = crate::checks::sounds::is_typing(&names);
+    let types = typing || names.to_lowercase().contains("keyboard");
     let hit_marker = media
         .markers
         .iter()
@@ -335,6 +335,9 @@ pub fn place_sound(
             project.clips.push(clip);
         }
         placed.push(format!("{}s", fixed(*time, 2)));
+    }
+    if typing {
+        crate::checks::sounds::fit_typing(project);
     }
     Ok(format!(
         "placed {name} at {} (replacing {replaced} already near those times)",
@@ -851,4 +854,51 @@ pub fn media_of_kind(project: &Project, kind: MediaKind) -> Vec<String> {
 /// The app of a call.
 pub fn app_of(call: &ToolCall) -> &Arc<App> {
     &call.app
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_sound_fits_typewriter_audio_from_its_first_frame() {
+        let mut project = Project::new("p".into(), "Typing".into(), Default::default());
+        project.media.push(
+            serde_json::from_value(json!({
+                "id": "typing", "name": "Typewriter", "path": "typing.wav",
+                "kind": "audio", "duration": 5.0,
+                "markers": [{"name": "hit", "time": 1.0, "note": ""}]
+            }))
+            .unwrap(),
+        );
+        project.clips.push(
+            serde_json::from_value(json!({
+                "id": "line", "track": project.tracks[0].id, "start": 60, "duration": 60,
+                "type": "text", "text": "abcd",
+                "animation": {"preset": "typewriter", "stagger": 3}
+            }))
+            .unwrap(),
+        );
+        place_sound(
+            &mut project,
+            "typing",
+            "Keys",
+            &[],
+            &[2.1],
+            &Placing {
+                volume_db: 0.0,
+                seconds: Some(0.5),
+                lead: None,
+                fade_out: 0.0,
+                color: "blue",
+            },
+        )
+        .unwrap();
+        let clip = &project.clips[1];
+        assert_eq!((clip.start, clip.duration, clip.fade_out), (60, 10, 2));
+        assert!(matches!(
+            clip.content,
+            ClipContent::Audio { source_in: 0.0, .. }
+        ));
+    }
 }

@@ -155,9 +155,9 @@ fn gate(path: PathBuf) -> Arc<Gate> {
 
 /// A second request for the same canonical post reuses the completed file.
 pub async fn download(app: &Arc<App>, url: &str, dir: &Path) -> Result<PathBuf, String> {
+    let binary = crate::youtube_auth::download_binary(app.store.home()).await;
     download_using(url, dir, || {
-        crate::youtube_auth::ytdlp(app.store.home())
-            .ok_or_else(|| format!("yt-dlp isn't on {} yet.", app.machine))
+        binary.ok_or_else(|| format!("yt-dlp isn't on {} yet.", app.machine))
     })
     .await
 }

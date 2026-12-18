@@ -1803,11 +1803,21 @@ async fn cleared_footage_is_fetched_again_from_where_it_came_from() {
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
     // Footage downloaded, cut, encoded and analysed again: ~20 s here, past 30 s on a busy Mac runner (Dec 16).
+    // The mark comes off just before the job is noted done (Dec 18: read in between, it was still "downloading"), and a
+    // finished job is handed out once: both are waited for, and the job kept.
+    let mut job = Value::Null;
     until_within("the footage back", Duration::from_secs(120), || {
-        called(&world, "edit:clearRestore") == 1
+        if called(&world, "edit:clearRestore") == 1 {
+            if let Some(now) =
+                archive::back_job(&app, &id).filter(|now| now["state"] != "downloading")
+            {
+                job = now;
+                return true;
+            }
+        }
+        false
     })
     .await;
-    let job = archive::back_job(&app, &id).unwrap();
     assert_eq!(job["state"], "done", "{job}");
     let now = project_of(&client, &id).unwrap();
     {

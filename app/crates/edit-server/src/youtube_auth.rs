@@ -10,7 +10,7 @@
 //!
 //! Only cookie names are read here (SQLite, read-only, on a copy: Chrome may hold the file), never their values; the
 //! cookie file a check writes is deleted at once. yt-dlp is the one set in `EDIT_YTDLP`, else `<home>/bin/yt-dlp`,
-//! else on PATH: fetching and freshening it is the downloads' (youtube.ts), not this.
+//! else on PATH; Edit's own is fetched and kept current here too (`download_binary`), for the downloads.
 //!
 //! All of it blocks (files, SQLite, a subprocess): callers run it on a blocking thread.
 
@@ -272,97 +272,190 @@ fn which(program: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// The yt-dlp to run: `EDIT_YTDLP`, else Edit's own, else one on PATH.
+/// The yt-dlp to run now, without waiting on a download: `EDIT_YTDLP`, else Edit's own (`<home>/bin/yt-dlp`), else
+/// one on PATH. Edit's own is fetched or freshened in the background when it's missing or a day old.
 pub fn ytdlp(home: &Path) -> Option<PathBuf> {
     if let Some(set) = std::env::var_os("EDIT_YTDLP").filter(|set| !set.is_empty()) {
         return Some(PathBuf::from(set));
     }
     let own = home.join("bin").join("yt-dlp");
+    if stale(&own) {
+        freshen_soon(&own, false);
+    }
     if own.is_file() {
         return Some(own);
     }
     which("yt-dlp")
 }
 
-/// An operator may independently pin a release digest to bootstrap or
-/// refresh Edit's own copy. Neither a PATH installation nor an explicit
-/// EDIT_YTDLP is overwritten. A checksum from the download server itself
-/// cannot establish trust in a replacement program.
+/// The yt-dlp a download runs: `EDIT_YTDLP`, else Edit's own copy, fetched here the first time and checked against
+/// the newest release once a day after (in the background: a run uses the copy there is). PATH only when GitHub can't
+/// be reached and Edit has no copy yet: a Homebrew yt-dlp two months old broke YouTube imports the way YouTube breaks
+/// every old one (Oct 28), so it never comes first. Dec 18: the Rust port fetched nothing (only with a digest pinned
+/// in `EDIT_YTDLP_SHA256`, which no Mac sets), so on a Mac without yt-dlp every YouTube source failed with "yt-dlp
+/// isn't on this Mac", where the Bun server had fetched it on first use.
 pub(crate) async fn download_binary(home: &Path) -> Option<PathBuf> {
-    use sha2::{Digest, Sha256};
-    let fallback = ytdlp(home);
-    let Ok(pin) = std::env::var("EDIT_YTDLP_SHA256") else {
-        return fallback;
-    };
-    if std::env::var_os("EDIT_YTDLP").is_some_and(|s| !s.is_empty()) {
-        return fallback;
+    if let Some(set) = std::env::var_os("EDIT_YTDLP").filter(|set| !set.is_empty()) {
+        return Some(PathBuf::from(set));
     }
-    if pin.len() != 64 || !pin.bytes().all(|c| c.is_ascii_hexdigit()) {
-        crate::diag::warn("youtube", "EDIT_YTDLP_SHA256 is not a SHA256 digest");
-        return None;
-    }
-    let pin = pin.to_ascii_lowercase();
-    let own = home.join("bin/yt-dlp");
-    static CHECKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _turn = CHECKING.lock().await;
-    if let Ok(bytes) = tokio::fs::read(&own).await {
-        if format!("{:x}", Sha256::digest(&bytes)) == pin {
-            return Some(own);
+    let own = home.join("bin").join("yt-dlp");
+    if own.is_file() {
+        if stale(&own) {
+            freshen_soon(&own, false);
         }
+        return Some(own);
+    }
+    match freshen(&own, true).await {
+        Ok(()) => Some(own),
+        Err(error) => {
+            let found = which("yt-dlp");
+            diag::warn(
+                "youtube",
+                &format!(
+                    "couldn't fetch yt-dlp ({}){}",
+                    diag::scrub(&error),
+                    found.as_ref().map_or(String::new(), |path| format!(
+                        "; using {} for now",
+                        path.display()
+                    ))
+                ),
+            );
+            found
+        }
+    }
+}
+
+/// After a failed run: when yt-dlp's words say it's too old for what YouTube does now and it was Edit's own copy,
+/// the newest release is fetched at once, so the download's next try has it.
+pub(crate) fn after_failure(binary: &Path, said: &str) {
+    if outdated(said) && OWN.lock().contains(binary) {
+        freshen_soon(binary, true);
+    }
+}
+
+/// Whether yt-dlp's words say it's out of date for what YouTube does now (a newer yt-dlp is the fix).
+fn outdated(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    [
+        "unable to extract",
+        "nsig extraction failed",
+        "signature extraction failed",
+        "n challenge",
+        "precondition check failed",
+        "confirm you are on the latest version",
+        "please report this issue",
+    ]
+    .iter()
+    .any(|words| said.contains(words))
+}
+
+const RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+/// How often Edit's yt-dlp is checked against the newest release.
+const FRESH: Duration = Duration::from_secs(24 * 3600);
+/// Edit's own copies (one per home), the only ones ever replaced.
+static OWN: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+fn stale(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map_or(true, |at| at.elapsed().is_ok_and(|age| age > FRESH))
+}
+
+/// `freshen` in the background, when there's a runtime to run it on.
+fn freshen_soon(own: &Path, force: bool) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let own = own.to_owned();
+    runtime.spawn(async move {
+        if let Err(error) = freshen(&own, force).await {
+            diag::warn(
+                "youtube",
+                &format!("checking for a newer yt-dlp: {}", diag::scrub(&error)),
+            );
+        }
+    });
+}
+
+/// Brings Edit's yt-dlp at `own` up to the newest release, checked against the release's SHA2-256SUMS: only that small
+/// list is fetched when it's current already. One at a time; `force` checks even when it was checked today.
+async fn freshen(own: &Path, force: bool) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = FETCHING.lock().await;
+    OWN.lock().insert(own.to_owned());
+    if own.is_file() && !force && !stale(own) {
+        return Ok(());
     }
     let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", _) => "yt-dlp_macos",
         ("linux", "aarch64") => "yt-dlp_linux_aarch64",
         ("linux", "x86_64") => "yt-dlp_linux",
-        _ => return None,
+        _ => return Err("no yt-dlp release for this computer".to_owned()),
     };
-    let result = async {
-        let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .https_only(true)
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut response = client
-            .get(url)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-            if bytes.len().saturating_add(chunk.len()) > 128 << 20 {
-                return Err("oversized yt-dlp release".to_owned());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .https_only(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let get = |name: &str| {
+        let request = client.get(format!("{RELEASE}/{name}"));
+        async move {
+            let mut response = request
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| e.to_string())?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+                if bytes.len().saturating_add(chunk.len()) > 128 << 20 {
+                    return Err("oversized yt-dlp release".to_owned());
+                }
+                bytes.extend_from_slice(&chunk);
             }
-            bytes.extend_from_slice(&chunk);
+            Ok::<_, String>(bytes)
         }
-        let target = own.clone();
-        tokio::task::spawn_blocking(move || install_pinned(&target, &bytes, &pin))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+    };
+    let sums = get("SHA2-256SUMS").await?;
+    let expected = checksum_of(&String::from_utf8_lossy(&sums), asset)
+        .ok_or_else(|| format!("yt-dlp's release has no checksum for {asset}"))?;
+    if let Ok(bytes) = tokio::fs::read(own).await {
+        if format!("{:x}", Sha256::digest(&bytes)) == expected {
+            // Current already: only noted as checked.
+            let _ = std::fs::File::options()
+                .append(true)
+                .open(own)
+                .and_then(|file| file.set_modified(SystemTime::now()));
+            return Ok(());
+        }
     }
-    .await;
-    if let Err(error) = result {
-        crate::diag::warn(
-            "youtube",
-            &format!(
-                "could not install the pinned yt-dlp: {}",
-                crate::diag::scrub(&error)
-            ),
-        );
-        return None;
-    }
-    Some(own)
+    let binary = get(asset).await?;
+    let target = own.to_owned();
+    tokio::task::spawn_blocking(move || install(&target, &binary, &expected))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    diag::info("youtube", "yt-dlp updated to the newest release");
+    Ok(())
 }
 
-fn install_pinned(target: &Path, bytes: &[u8], pin: &str) -> std::io::Result<()> {
+/// The SHA-256 `SHA2-256SUMS` gives for `asset`.
+fn checksum_of(sums: &str, asset: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let sum = parts.next()?;
+        (parts.next()? == asset && sum.len() == 64 && sum.bytes().all(|c| c.is_ascii_hexdigit()))
+            .then(|| sum.to_ascii_lowercase())
+    })
+}
+
+fn install(target: &Path, bytes: &[u8], expected: &str) -> std::io::Result<()> {
     use sha2::{Digest, Sha256};
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    if bytes.is_empty() || format!("{:x}", Sha256::digest(bytes)) != pin {
+    if bytes.is_empty() || format!("{:x}", Sha256::digest(bytes)) != expected {
         return Err(std::io::Error::other(
-            "the release does not match EDIT_YTDLP_SHA256",
+            "the yt-dlp download didn't match its checksum",
         ));
     }
     let folder = target
@@ -382,10 +475,28 @@ fn install_pinned(target: &Path, bytes: &[u8], pin: &str) -> std::io::Result<()>
 fn a_mismatched_binary_cannot_replace_the_managed_copy() {
     let home = tempfile::tempdir().unwrap();
     let target = home.path().join("bin/yt-dlp");
-    let pin = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    install_pinned(&target, b"abc", pin).unwrap();
-    assert!(install_pinned(&target, b"changed", pin).is_err());
+    let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    install(&target, b"abc", sum).unwrap();
+    assert!(install(&target, b"changed", sum).is_err());
     assert_eq!(std::fs::read(target).unwrap(), b"abc");
+}
+
+#[test]
+fn the_release_checksum_is_the_one_for_this_build() {
+    let sums = "1111111111111111111111111111111111111111111111111111111111111111  yt-dlp\n\
+                BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  yt-dlp_macos\n\
+                2222222222222222222222222222222222222222222222222222222222222222  yt-dlp_macos.zip\n";
+    assert_eq!(
+        checksum_of(sums, "yt-dlp_macos").as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    assert_eq!(checksum_of(sums, "yt-dlp_linux"), None);
+    assert!(outdated(
+        "ERROR: [youtube] abc: nsig extraction failed: You may experience throttling"
+    ));
+    assert!(!outdated(
+        "ERROR: [youtube] abc: Sign in to confirm you're not a bot"
+    ));
 }
 
 /// yt-dlp's JavaScript runtime, for YouTube's player challenges: without one YouTube hands back only storyboard
@@ -643,4 +754,19 @@ mod tests {
             ".google.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc\n"
         ));
     }
+}
+
+/// Against GitHub (`cargo test -- --ignored`): a home with no yt-dlp gets the newest release, and it runs.
+#[tokio::test]
+#[ignore]
+async fn a_computer_without_yt_dlp_is_given_one() {
+    let home = tempfile::tempdir().unwrap();
+    let binary = download_binary(home.path()).await.unwrap();
+    assert_eq!(binary, home.path().join("bin/yt-dlp"));
+    let version = Command::new(&binary).arg("--version").output().unwrap();
+    assert!(
+        version.status.success(),
+        "{}",
+        String::from_utf8_lossy(&version.stderr)
+    );
 }

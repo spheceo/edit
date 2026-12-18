@@ -1,6 +1,7 @@
 //! Where a script's footage comes from (youtube.ts, the part Script mode's core needs): a YouTube link's video id, its
-//! title, and the video itself downloaded by yt-dlp (`youtube_auth::ytdlp`: `EDIT_YTDLP`, Edit's own in `<home>/bin`,
-//! else one on PATH). A download goes beside its place and is moved in whole, so half a video is never taken for one.
+//! title, and the video itself downloaded by yt-dlp (`youtube_auth::download_binary`: `EDIT_YTDLP`, Edit's own in
+//! `<home>/bin`, fetched on first use and kept current, else one on PATH). A download goes beside its place and is
+//! moved in whole, so half a video is never taken for one.
 //!
 //! A source is one source however its link is written (#201, `canonical`/`dedupe`): a YouTube video by its id, a Drive
 //! file or folder by its id (`?usp=sharing` and the like left off), a Doc or Trello card by theirs, any other link
@@ -704,7 +705,12 @@ async fn download_once(
                 .map_err(|error| error.to_string())
         }
         Ok(status) if status.success() => Err("yt-dlp did not produce a video".to_owned()),
-        Ok(_) => Err(youtube::error_line(&said)),
+        Ok(_) => {
+            if let Some(binary) = argv.first() {
+                crate::youtube_auth::after_failure(Path::new(binary), &said);
+            }
+            Err(youtube::error_line(&said))
+        }
         Err(error) => Err(error),
     };
     if landed.is_err() {

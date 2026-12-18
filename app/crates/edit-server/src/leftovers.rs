@@ -37,7 +37,7 @@ fn our_agent(command: &str, port: u16, token: &str) -> bool {
 
 fn matching<'a>(
     list: &'a str,
-    own: u32,
+    own: Option<u32>,
     identity: Option<(u16, &str)>,
 ) -> HashMap<u32, (u32, &'a str)> {
     let rows: HashMap<u32, (u32, &str)> = list
@@ -53,7 +53,7 @@ fn matching<'a>(
         .collect();
     rows.iter()
         .filter_map(|(&pid, &(parent, command))| {
-            if pid <= 1 || pid == own {
+            if pid <= 1 || Some(pid) == own {
                 return None;
             }
             let name = program(command);
@@ -61,7 +61,7 @@ fn matching<'a>(
                 || rows.get(&parent).is_some_and(|(_, command)| {
                     matches!(program(command), "systemd" | "launchd" | "init")
                 });
-            let matched = if parent == own {
+            let matched = if Some(parent) == own {
                 child_program(name)
             } else {
                 name == "claude"
@@ -81,8 +81,13 @@ fn processes() -> Option<String> {
     )
 }
 
-pub(crate) fn end(identity: Option<(u16, &str)>) {
-    let own = std::process::id();
+/// Ends leftovers: this process's own children when `children` (it was re-run in place, or it is quitting), and
+/// orphaned Claude turns still pointed at this server's port and token.
+pub(crate) fn end(children: bool, identity: Option<(u16, &str)>) {
+    if !children && identity.is_none() {
+        return;
+    }
+    let own = children.then(std::process::id);
     let Some(first) = processes() else { return };
     let candidates = matching(&first, own, identity);
     if candidates.is_empty() {
@@ -121,11 +126,16 @@ mod tests {
             agent(7700, "ours"), agent(7700, "ours"), agent(7700, "ours"),
         );
         let pids = |identity| {
-            let mut pids: Vec<_> = matching(&list, 22, identity).into_keys().collect();
+            let mut pids: Vec<_> = matching(&list, Some(22), identity).into_keys().collect();
             pids.sort_unstable();
             pids
         };
         assert_eq!(pids(Some((7700, "ours"))), [23, 24, 26, 27, 31, 33]);
         assert_eq!(pids(None), [23, 24, 26, 33]);
+        let mut orphans: Vec<_> = matching(&list, None, Some((7700, "ours")))
+            .into_keys()
+            .collect();
+        orphans.sort_unstable();
+        assert_eq!(orphans, [27, 31]);
     }
 }

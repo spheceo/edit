@@ -371,6 +371,9 @@ pub struct Server {
     pub app: Arc<App>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<std::io::Result<()>>,
+    /// Ends this process's own FFmpeg, Claude and cloudflared children at quit: only a server on a fixed port is
+    /// the process's whole life (one on port 0 is a test's, beside other tests' children).
+    owns_process: bool,
 }
 
 impl Server {
@@ -460,7 +463,8 @@ impl Server {
             self.app.jobs.planned_restart();
         }
         if self.app.api_token.is_some() {
-            let _ = tokio::task::spawn_blocking(|| leftovers::end(None)).await;
+            let own = self.owns_process;
+            let _ = tokio::task::spawn_blocking(move || leftovers::end(own, None)).await;
             config::mark_quit(self.app.store.home());
         }
     }
@@ -500,9 +504,15 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
     app.log_ship
         .note_stopped(log_ship::last_stop(app.store.home()));
     if let Some(token) = app.api_token.as_deref() {
+        // This process's own children are leftovers only when an update re-ran it in place (the last run's pid is
+        // this one's); otherwise they're another server's in the same process (a test's).
+        let execed = log_ship::last_pid(app.store.home()) == Some(std::process::id());
         let owner = Arc::clone(&app);
         let _ = tokio::task::spawn_blocking(move || {
-            leftovers::end(owner.api_token.as_deref().map(|token| (addr.port(), token)));
+            leftovers::end(
+                execed,
+                owner.api_token.as_deref().map(|token| (addr.port(), token)),
+            );
         })
         .await;
         config::mark_running(app.store.home(), addr.port(), token);
@@ -602,6 +612,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         app,
         stop: Some(stop),
         task,
+        owns_process: config.port != 0,
     })
 }
 

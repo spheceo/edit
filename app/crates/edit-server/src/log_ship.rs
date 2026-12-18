@@ -380,6 +380,14 @@ pub struct Stopped {
     pub tail: Vec<String>,
 }
 
+/// The pid in the last run's mark (`logs/running.json`), if it didn't quit.
+pub(crate) fn last_pid(home: &Path) -> Option<u32> {
+    let value: Value =
+        serde_json::from_slice(&std::fs::read(home.join("logs").join("running.json")).ok()?)
+            .ok()?;
+    u32::try_from(value.get("pid").and_then(Value::as_u64)?).ok()
+}
+
 /// The last run's mark (`logs/running.json`), still there when it didn't quit: read before this run writes its own
 /// (lib.rs `serve`).
 pub fn last_stop(home: &Path) -> Option<Stopped> {

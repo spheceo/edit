@@ -3087,6 +3087,7 @@ mod tests {
                 let _ = drain.await;
                 Ok(())
             }),
+            owns_process: false,
         };
         let quit = tokio::spawn(server.stop());
         let began = tokio::time::timeout(Duration::from_secs(1), async {

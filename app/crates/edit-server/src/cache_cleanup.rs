@@ -963,22 +963,33 @@ impl Pass<'_> {
         let deadline = *self
             .confirm_by
             .get_or_insert_with(|| tokio::time::Instant::now() + CONFIRM_WAIT);
-        runtime.block_on(async {
-            let mut answers = stream::iter(asks.iter().map(|(entry, key)| async move {
-                let size = cloud.head(key).await.ok().flatten().map(|head| head.size);
-                whole_copy(entry.bytes, size).then(|| entry.path.clone())
-            }))
-            .buffer_unordered(3)
-            .filter_map(std::future::ready);
-            let mut confirmed = HashSet::new();
-            // Stop when the relay answers or the pass has spent its time on HEADs.
-            let _ = tokio::time::timeout_at(deadline, async {
-                while let Some(path) = answers.next().await {
-                    confirmed.insert(path);
-                }
-            })
-            .await;
-            confirmed
+        // On a thread of its own: a pass may be started from a runtime's thread (an import's `admit`), where
+        // `block_on` panics.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    runtime.block_on(async {
+                        let mut answers =
+                            stream::iter(asks.iter().map(|(entry, key)| async move {
+                                let size =
+                                    cloud.head(key).await.ok().flatten().map(|head| head.size);
+                                whole_copy(entry.bytes, size).then(|| entry.path.clone())
+                            }))
+                            .buffer_unordered(3)
+                            .filter_map(std::future::ready);
+                        let mut confirmed = HashSet::new();
+                        // Stop when the relay answers or the pass has spent its time on HEADs.
+                        let _ = tokio::time::timeout_at(deadline, async {
+                            while let Some(path) = answers.next().await {
+                                confirmed.insert(path);
+                            }
+                        })
+                        .await;
+                        confirmed
+                    })
+                })
+                .join()
+                .unwrap_or_default()
         })
     }
 

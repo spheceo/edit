@@ -916,7 +916,7 @@ if [ "${CLAUDE_CODE_OAUTH_TOKEN+x}${ANTHROPIC_AUTH_TOKEN+x}${ANTHROPIC_API_KEY+x
     echo "401 Invalid API key"
     exit 1
 fi
-echo '{"type":"result","result":"OK"}'
+echo '{"type":"result","subtype":"success","result":"OK"}'
 "#,
         )
         .unwrap();

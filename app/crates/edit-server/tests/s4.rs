@@ -522,7 +522,7 @@ async fn agent_problem_report_uploads_diagnostics_without_a_local_copy() {
     let (base, world) = mock().await;
     let home = Home::new();
     let client = open(&home, &base);
-    sign_in_with_code(&client, &world, &[], false).await;
+    sign_in_with_code(&client, &world, &["edit.bodycam"], false).await;
     let id = client.new_project("Reported edit").await;
     let answer = client
         .post(

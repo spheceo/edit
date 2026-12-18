@@ -1642,37 +1642,52 @@ fn ripple_range(project: &mut Project, clip: &edit_core::Clip, frames: i64, sour
 /// Lays out again every placed range at its words (after a transcript came in): each footage clip's in and out
 /// moved to its cut, what follows rippled. What changed.
 pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
+    realign_ranges(app, id, None).await
+}
+
+pub(crate) async fn realign_ranges(
+    app: &Arc<App>,
+    id: &str,
+    only: Option<&HashSet<String>>,
+) -> Result<Vec<Value>, String> {
     let live = app.store.get(id).ok_or("no such project")?;
     let mut heard: HashMap<String, Vec<Word>> = HashMap::new();
     let mut waveforms = HashMap::new();
+    let began = Instant::now();
+    let mut checked = HashSet::new();
     for block in live.project.script.iter().flat_map(|script| &script.blocks) {
-        if let ScriptBlock::Footage {
+        let ScriptBlock::Footage {
             media: Some(media),
-            words: Some(_),
-            clip: Some(_),
+            words,
+            clip: Some(clip),
             ..
         } = block
+        else {
+            continue;
+        };
+        if !only.map_or_else(|| words.is_some(), |clips| clips.contains(clip))
+            || !checked.insert(media)
         {
-            if heard.contains_key(media) {
-                continue;
-            }
-            if let Some(found) = live
-                .project
-                .media(media)
-                .and_then(|media| crate::hearing::transcript_of(app, &media.path))
-            {
-                if let Some(peaks) = live
-                    .project
-                    .media(media)
-                    .and_then(|item| std::fs::read(app.media.paths(&item.path).peaks).ok())
-                {
+            continue;
+        }
+        if let Some(item) = live.project.media(media) {
+            let words = if only.is_some() {
+                words_for(app, &item.path, item.has_audio, began).await
+            } else {
+                crate::hearing::transcript_of(app, &item.path).map(|found| found.words)
+            };
+            if let Some(words) = words {
+                if let Ok(peaks) = std::fs::read(app.media.paths(&item.path).peaks) {
                     waveforms.insert(media.clone(), peaks);
                 }
-                heard.insert(media.clone(), found.words);
+                heard.insert(media.clone(), words);
             }
         }
     }
     let (_, changed) = app.store.update(id, "agent", |project| {
+        if only.is_some() && project.script != live.project.script {
+            return Err("The script changed while preparing its new cuts. Pull the Doc again.".into());
+        }
         let fps = project.fps();
         let blocks = project
             .script
@@ -1686,7 +1701,7 @@ pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
                 end,
                 media: Some(media),
                 media_start,
-                words: Some(cue),
+                words: cue,
                 clip: Some(clip_id),
                 cut: was,
                 label,
@@ -1695,23 +1710,36 @@ pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
             else {
                 continue;
             };
-            let Some(words) = heard.get(media) else {
+            if !only.map_or_else(|| cue.is_some() && heard.contains_key(media), |clips| clips.contains(clip_id))
+                || (only.is_some() && preview::reused_label(label))
+            {
                 continue;
-            };
+            }
             let offset = media_start.unwrap_or(0.0);
-            let (cut_in, cut_out) = align_waveform(
-                words,
-                waveforms.get(media).map_or(&[][..], Vec::as_slice),
-                cue,
-                start - offset,
-                end - offset,
-                pads_of(&blocks, index),
-            );
+            let words = heard.get(media).map_or(&[][..], Vec::as_slice);
+            let spoken = if cue.is_none() && only.is_some() {
+                spoken_cue(words, start - offset, end - offset)
+            } else {
+                None
+            };
+            let (cut_in, cut_out) = cue.as_ref().or(spoken.as_ref()).map_or((None, None), |cue| {
+                align_waveform(
+                    words,
+                    waveforms.get(media).map_or(&[][..], Vec::as_slice),
+                    cue,
+                    start - offset,
+                    end - offset,
+                    pads_of(&blocks, index),
+                )
+            });
             let limit = project.media(media).map_or(f64::INFINITY, |item| item.duration + offset);
             let now = [
-                cut_in.map_or(*start, |at| at + offset),
+                cut_in.map_or(*start, |at| at + offset).max(offset),
                 cut_out.map_or(*end, |at| at + offset).min(limit),
             ];
+            if now[1] <= now[0] {
+                continue;
+            }
             if let Some(ScriptBlock::Footage { cut, .. }) = project
                 .script
                 .as_mut()
@@ -1746,6 +1774,75 @@ pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
         Ok(changed)
     })?;
     Ok(changed)
+}
+
+fn spoken_cue(words: &[Word], from: f64, to: f64) -> Option<[String; 2]> {
+    let mut inside = words
+        .iter()
+        .filter(|word| word.start < to && word.end > from);
+    let first = inside.next()?;
+    let last = inside.next_back().unwrap_or(first);
+    Some([first.text.clone(), last.text.clone()])
+}
+
+pub(crate) async fn widen_range(
+    app: &Arc<App>,
+    id: &str,
+    project: &Project,
+    file: &str,
+    start: f64,
+    end: f64,
+) -> Result<Option<(String, Excerpt)>, String> {
+    // Bun widened YouTube excerpts. Drive ranges still report any missing coverage.
+    let Some(video) = file
+        .strip_prefix("youtube:")
+        .filter(|id| crate::cloud_media::youtube_id_ok(id))
+    else {
+        return Ok(None);
+    };
+    let ranges = [(start, end)];
+    if app.cloud.enabled() {
+        let (cut, ids) = crate::broll::ranges::import(app, id, video, &ranges).await?;
+        return cut
+            .into_iter()
+            .zip(ids)
+            .find_map(|(excerpt, media)| {
+                (excerpt.from <= start + 0.05 && excerpt.to >= end - 0.05)
+                    .then_some((media, excerpt))
+            })
+            .map(Some)
+            .ok_or("The new excerpt does not cover the full range.".into());
+    }
+    let source = fetch(app, "", id, project, file).await?;
+    let cut = excerpts(&source, &ranges).await?;
+    let excerpt = cut
+        .into_iter()
+        .find(|excerpt| excerpt.from <= start + 0.05 && excerpt.to >= end - 0.05)
+        .ok_or("The new excerpt does not cover the full range.")?;
+    let path = excerpt.path.clone();
+    let origin = origin_of(file).map(|origin| excerpt_origin(&origin, &excerpt, &source));
+    let imported = {
+        let (app, id) = (Arc::clone(app), id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            crate::import::import_from(
+                &app,
+                &id,
+                &[(path.to_string_lossy().into_owned(), origin)],
+                false,
+                "agent",
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    };
+    let media = imported.added.first().cloned().ok_or_else(|| {
+        format!(
+            "The new excerpt couldn't be imported: {}",
+            imported.errors.join(", ")
+        )
+    })?;
+    crate::import::remember_added(app, id, &imported.added);
+    Ok(Some((media, excerpt)))
 }
 
 // ------------------------------------------------------------------------------------------------- what follows

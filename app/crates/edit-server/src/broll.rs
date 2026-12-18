@@ -541,7 +541,7 @@ async fn import_post(app: &Arc<App>, project: &str, pick: &Range) -> Value {
     got.unwrap_or_else(|error| json!({ "url": pick.url, "error": error }))
 }
 
-mod ranges;
+pub(crate) mod ranges;
 
 async fn import_video(app: &Arc<App>, project: &str, id: &str, picks: &[Range]) -> Vec<Value> {
     let url = format!("https://www.youtube.com/watch?v={id}");

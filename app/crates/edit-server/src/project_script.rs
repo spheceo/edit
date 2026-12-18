@@ -7,7 +7,7 @@
 //!
 //! The script Doc read again (`changes`, `pull`): its blocks paired with the script's in order (the longest run of
 //! matches), and what changed said: ranges, narration, blocks added and removed. `pull` with `apply` takes the
-//! changed ranges into the script (their clips cut again by the runner's realign once it's here).
+//! changed ranges into the script and cuts their clips again.
 //!
 //! A narration hold (`<home>/narration-holds.json`): while it's on, Edit doesn't pay to voice the project's
 //! narration; a channel's `narration-approval` add-on holds every project it hasn't been told yes for.
@@ -823,8 +823,8 @@ pub async fn changes(app: &App, id: &str) -> Result<Value, String> {
     Ok(compare(&live.project, &blocks))
 }
 
-/// Reads the project's script Doc again and compares it; `apply` takes the changed ranges into the script.
-pub async fn pull(app: &App, id: &str, apply: bool) -> Result<Value, String> {
+/// Dec 18: pulling a Doc in the Rust port saved its new ranges but left the timeline on the old cuts.
+pub async fn pull(app: &Arc<App>, id: &str, apply: bool) -> Result<Value, String> {
     let live = app.store.get(id).ok_or("no such project")?;
     let source = live
         .project
@@ -842,14 +842,90 @@ pub async fn pull(app: &App, id: &str, apply: bool) -> Result<Value, String> {
     if !apply {
         return Ok(compare(&live.project, &now));
     }
-    let (_, report) = app.store.update(id, "agent", |project| {
-        let report = compare(project, &now);
-        let was: Vec<ScriptBlock> = project
-            .script
-            .as_ref()
-            .map(|script| script.blocks.clone())
-            .unwrap_or_default();
-        let pairs = pair(&was, &now);
+    apply_doc(app, id, &live.project, &now).await
+}
+
+async fn apply_doc(
+    app: &Arc<App>,
+    id: &str,
+    original: &Project,
+    now: &[ScriptBlock],
+) -> Result<Value, String> {
+    let was = original
+        .script
+        .as_ref()
+        .map_or(&[][..], |script| script.blocks.as_slice());
+    let pairs = pair(was, now);
+    let mut widened = HashMap::new();
+    for &(i, j) in &pairs {
+        let (
+            Some(
+                old @ ScriptBlock::Footage {
+                    file,
+                    clip: Some(clip),
+                    label,
+                    ..
+                },
+            ),
+            Some(ScriptBlock::Footage {
+                start,
+                end,
+                label: new_label,
+                ..
+            }),
+        ) = (was.get(i), now.get(j))
+        else {
+            continue;
+        };
+        if whole(label) || beyond(original, old, *start, *end).is_none() {
+            continue;
+        }
+        match crate::script_import::widen_range(app, id, original, file, *start, *end).await {
+            Ok(Some((media, excerpt))) => {
+                widened.insert(clip.clone(), (media, excerpt, new_label));
+            }
+            Ok(None) => {}
+            Err(error) => crate::diag::warn(
+                "script",
+                &format!("{id}: {new_label} needs more footage: {error}"),
+            ),
+        }
+    }
+    let (_, (mut report, touched, footage)) = app.store.update(id, "agent", |project| {
+        if project.script != original.script {
+            return Err("The script changed while pulling the Doc. Pull it again.".into());
+        }
+        let mut touched = HashSet::new();
+        let mut footage = Vec::new();
+        for block in was {
+            let ScriptBlock::Footage {
+                clip: Some(clip),
+                media: Some(old),
+                media_start,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            let Some((media, excerpt, label)) = widened.get(clip) else {
+                continue;
+            };
+            if switch_excerpt(
+                project,
+                clip,
+                old,
+                media,
+                media_start.unwrap_or(0.0),
+                excerpt.from,
+            ) {
+                touched.insert(clip.clone());
+                footage.push(json!({
+                    "clip": clip, "range": label, "media": media,
+                    "covers": format!("{}-{}", clock(excerpt.from), clock(excerpt.to)),
+                }));
+            }
+        }
+        let report = compare(project, now);
         if let Some(script) = project.script.as_mut() {
             for (i, j) in pairs {
                 let (Some(old), Some(new)) = (was.get(i), now.get(j)) else {
@@ -860,6 +936,7 @@ pub async fn pull(app: &App, id: &str, apply: bool) -> Result<Value, String> {
                 }
                 let (
                     Some(ScriptBlock::Footage {
+                        clip,
                         url,
                         label,
                         start,
@@ -889,16 +966,170 @@ pub async fn pull(app: &App, id: &str, apply: bool) -> Result<Value, String> {
                 notes.clone_from(new_notes);
                 words.clone_from(new_words);
                 *cut = None;
+                touched.extend(clip.iter().cloned());
             }
         }
-        Ok(report)
+        Ok((report, touched, footage))
     })?;
+    if !footage.is_empty() {
+        crate::script::store::object(&mut report).insert("footage".into(), json!(footage));
+    }
+    if !touched.is_empty() {
+        let recut = crate::script_import::realign_ranges(app, id, Some(&touched)).await?;
+        crate::script::store::object(&mut report).insert("recut".into(), json!(recut));
+    }
     Ok(report)
+}
+
+fn switch_excerpt(
+    project: &mut Project,
+    clip: &str,
+    old: &str,
+    new: &str,
+    old_from: f64,
+    new_from: f64,
+) -> bool {
+    let Some(picture) = project
+        .clip(clip)
+        .filter(|picture| picture.media_id() == Some(old))
+    else {
+        return false;
+    };
+    let link = picture.link.clone();
+    let partners: HashSet<_> = project
+        .clips
+        .iter()
+        .filter(|other| {
+            (other.id == clip || (link.is_some() && other.link == link))
+                && other.media_id().is_some_and(|media| {
+                    crate::captions_core::sound_source_id(project, media) == old
+                })
+        })
+        .map(|other| other.id.clone())
+        .collect();
+    for other in &mut project.clips {
+        if partners.contains(&other.id) {
+            match &mut other.content {
+                edit_core::ClipContent::Video {
+                    media, source_in, ..
+                }
+                | edit_core::ClipContent::Audio {
+                    media, source_in, ..
+                } => {
+                    *media = new.to_owned();
+                    *source_in = (*source_in + old_from - new_from).max(0.0);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(script) = project.script.as_mut() {
+        for block in &mut script.blocks {
+            if let ScriptBlock::Footage {
+                clip: Some(id),
+                media,
+                media_start,
+                ..
+            } = block
+            {
+                if id == clip {
+                    *media = Some(new.to_owned());
+                    *media_start = Some(new_from);
+                }
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn applying_doc_ranges_recuts_only_the_changed_footage() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let live = app
+            .store
+            .create_as(
+                "Doc edit",
+                edit_core::Style::Bodycam,
+                Default::default(),
+                true,
+            )
+            .unwrap();
+        let id = &live.project.id;
+        let (live, ()) = app.store.update(id, "agent", |project| {
+            project.media = serde_json::from_value(json!([
+                {"id":"m","name":"Source","path":"source.mp4","kind":"video","duration":100}
+            ])).unwrap();
+            let frames = i64::from(project.settings.fps);
+            project.clips = serde_json::from_value(json!([
+                {"type":"video","media":"m","link":"pair","id":"picture","track":"v1","start":0,"duration":2*frames,"source_in":10},
+                {"type":"audio","media":"m","link":"pair","id":"sound","track":"a4","start":0,"duration":2*frames,"source_in":10},
+                {"type":"video","media":"m","id":"next","track":"v1","start":2*frames,"duration":frames,"source_in":20}
+            ])).unwrap();
+            project.script = Some(edit_core::Script {
+                source: None,
+                blocks: serde_json::from_value(json!([
+                    {"kind":"footage","file":"f","url":"url","label":"first","start":10,"end":12,"clip":"picture","media":"m"},
+                    {"kind":"footage","file":"f","url":"url","label":"second","start":20,"end":21,"clip":"next","media":"m"}
+                ])).unwrap(),
+            });
+            Ok(())
+        }).unwrap();
+        let mut revised = live.project.script.as_ref().unwrap().blocks.clone();
+        if let Some(ScriptBlock::Footage { end, .. }) = revised.first_mut() {
+            *end = 14.0;
+        }
+        let report = apply_doc(&app, id, &live.project, &revised).await.unwrap();
+        assert_eq!(
+            report.get("recut").and_then(Value::as_array).unwrap().len(),
+            1
+        );
+        let updated = app.store.get(id).unwrap().project;
+        let picture = updated.clip("picture").unwrap();
+        assert_eq!(
+            picture.duration,
+            live.project.clip("picture").unwrap().duration * 2
+        );
+        assert_eq!(updated.clip("sound").unwrap().duration, picture.duration);
+        assert_eq!(updated.clip("next").unwrap().start, picture.end());
+        assert_eq!(
+            updated.clip("next").unwrap().duration,
+            live.project.clip("next").unwrap().duration
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn wider_excerpt_switches_the_picture_and_its_linked_sound() {
+        let mut project = Project::new("p".into(), "Doc edit".into(), Default::default());
+        project.clips = serde_json::from_value(json!([
+            {"type":"video","media":"old","link":"pair","id":"picture","track":"v1","start":0,"duration":30,"source_in":2},
+            {"type":"audio","media":"old","link":"pair","id":"sound","track":"a4","start":0,"duration":30,"source_in":2},
+            {"type":"video","media":"old","id":"other","track":"v1","start":30,"duration":30,"source_in":2}
+        ])).unwrap();
+        assert!(switch_excerpt(
+            &mut project,
+            "picture",
+            "old",
+            "wide",
+            10.0,
+            6.0
+        ));
+        assert_eq!(project.clip("picture").unwrap().media_id(), Some("wide"));
+        assert_eq!(project.clip("sound").unwrap().media_id(), Some("wide"));
+        assert_eq!(project.clip("other").unwrap().media_id(), Some("old"));
+        assert_eq!(
+            serde_json::to_value(project.clip("sound").unwrap())
+                .unwrap()
+                .get("source_in"),
+            Some(&json!(6.0))
+        );
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

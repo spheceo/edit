@@ -194,7 +194,7 @@ async fn one(
     })
 }
 
-pub(super) async fn import(
+pub(crate) async fn import(
     app: &Arc<App>,
     project: &str,
     id: &str,

@@ -138,6 +138,37 @@ async fn shared(
     shared_excerpt(transcript, range, whole)
 }
 
+// Dec 18: Apple Speech opened cloud URLs as local paths and fell back to paid hearing.
+async fn apple_audio(source: &Path, output: &Path) -> Result<(), String> {
+    let status = tokio::process::Command::new(crate::config::tool("ffmpeg"))
+        .kill_on_drop(true)
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+        ])
+        .arg(edit_engine::util::protocols(source))
+        .args(edit_engine::util::url_args(source))
+        .arg("-i")
+        .arg(source)
+        .args(["-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "96k"])
+        .arg(output)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not extract audio from the footage ({status})"
+        ))
+    }
+}
+
 async fn free(app: &App, source: &str, target: &Path, local: bool) -> Option<Transcript> {
     let video = video(app, source);
     if video.is_none() && speech::helper().is_none() {
@@ -158,10 +189,17 @@ async fn free(app: &App, source: &str, target: &Path, local: bool) -> Option<Tra
     speech::helper()?;
     let apple = target.with_file_name(format!("first-apple-{}.json", crate::files::next_file_id()));
     let limit = std::time::Duration::from_secs_f64((seconds / 8.).clamp(600., 86_400.));
-    let heard = tokio::time::timeout(
-        limit,
-        speech::hear(Path::new(source), &apple, seconds * 1000., None),
-    )
+    let heard = tokio::time::timeout(limit, async {
+        let source = Path::new(source);
+        if edit_engine::util::is_url(source) {
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let audio = temp.path().join("speech.m4a");
+            apple_audio(source, &audio).await?;
+            speech::hear(&audio, &apple, seconds * 1000., None).await
+        } else {
+            speech::hear(source, &apple, seconds * 1000., None).await
+        }
+    })
     .await
     .unwrap_or_else(|_| Err("on-device recognition timed out".into()));
     let _ = std::fs::remove_file(apple);
@@ -301,6 +339,39 @@ mod tests {
             .is_none());
         parent.heard = None;
         assert!(shared_excerpt(parent, range, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn apple_audio_extracts_a_local_file_from_a_cloud_url(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{routing::get, Router};
+        let mut wave = b"RIFF".to_vec();
+        wave.extend_from_slice(&16_036u32.to_le_bytes());
+        wave.extend_from_slice(b"WAVEfmt ");
+        wave.extend_from_slice(&16u32.to_le_bytes());
+        for value in [1u16, 1, 8000, 0, 16000, 0, 2, 16] {
+            wave.extend_from_slice(&value.to_le_bytes());
+        }
+        wave.extend_from_slice(b"data");
+        wave.extend_from_slice(&16_000u32.to_le_bytes());
+        wave.resize(16_044, 0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/preview", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let route = Router::new().route("/preview", get(move || async move { wave }));
+            axum::serve(listener, route).await
+        });
+        let temp = tempfile::tempdir()?;
+        let audio = temp.path().join("speech.m4a");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            apple_audio(Path::new(&url), &audio),
+        )
+        .await;
+        server.abort();
+        result??;
+        assert!(transcribe::seconds(&audio).await > 0.9);
+        Ok(())
     }
 
     #[test]

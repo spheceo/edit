@@ -918,7 +918,10 @@ async fn footage_goes_onto_a_preview_left_to_the_cloud_once_it_is_brought_back()
     let alone = seconds(&proxy);
 
     // The room rule left the preview to the cloud (JJ's Mac, Dec 18): it plays from there, and isn't here.
-    let key = format!("{}scripts/{id}/files/u-1/proxy.mp4", edit_server::cloud::SCRIPT_KEYS);
+    let key = format!(
+        "{}scripts/{id}/files/u-1/proxy.mp4",
+        edit_server::cloud::SCRIPT_KEYS
+    );
     let bytes = std::fs::read(&proxy).unwrap();
     let size = bytes.len();
     world.lock().unwrap().objects.insert(key.clone(), bytes);
@@ -927,9 +930,11 @@ async fn footage_goes_onto_a_preview_left_to_the_cloud_once_it_is_brought_back()
     std::fs::create_dir_all(data.join("cloud")).unwrap();
     std::fs::write(
         data.join("cloud").join("ledger.json"),
-        serde_json::to_vec(&json!({ "scripts": { id: { "rev": 1, "body": "b", "files": {
+        serde_json::to_vec(
+            &json!({ "scripts": { id: { "rev": 1, "body": "b", "files": {
             "proxy.mp4": { "key": key, "size": size, "mtime": 1 },
-        } } } }))
+        } } } }),
+        )
         .unwrap(),
     )
     .unwrap();

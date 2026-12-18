@@ -241,29 +241,61 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
         );
         return;
     }
-    // A finished import is never resumed (only a Re-cut lays it out again): only cut-ins its voice-over never voiced.
-    if !recut && laid_out(&live.project) && !inserting {
-        if crate::voiceover::unvoiced(&live.project) {
-            follow_on(&app, &id, recut, case.as_deref()).await;
-        }
-        finish(&app, &id);
-        return;
-    }
     let began = Instant::now();
-    let mut args = Map::new();
-    args.insert("recut".to_owned(), json!(recut));
-    if let Some(previous) = app.jobs.get(&crate::jobs::key_of(KIND, &id, "")) {
-        if let Some(tries) = previous.args.get("file_tries") {
-            args.insert("file_tries".into(), tries.clone());
+    let previous = app.jobs.get(&crate::jobs::key_of(KIND, &id, ""));
+    let saved = previous.as_ref().map(|job| &job.args);
+    let voice_only = !recut
+        && !inserting
+        && (laid_out(&live.project)
+            || saved
+                .and_then(|args| args.get("voice_only"))
+                .and_then(Value::as_bool)
+                == Some(true));
+    let case = case.as_deref().or_else(|| {
+        if voice_only {
+            saved
+                .and_then(|args| args.get("voice_case"))
+                .and_then(Value::as_str)
+        } else {
+            None
         }
+    });
+    let tries = if voice_only {
+        saved
+            .and_then(|args| args.get("voice_tries"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut args = Map::from_iter([("recut".to_owned(), json!(recut))]);
+    if let Some(tries) = saved.and_then(|args| args.get("file_tries")) {
+        args.insert("file_tries".into(), tries.clone());
     }
     if let Some(shown) = app.project_scripts.get(&id) {
         args.insert("import".into(), shown);
     }
+    if voice_only {
+        args.extend(voice_args(case, tries));
+    } else if let Some(request) = case {
+        // The pending receipt is removed when placement commits, before speech starts.
+        args.insert("voice_case".into(), json!(request));
+    }
     let key = app.jobs.begin(KIND, &id, args, "", Some("downloading"));
-    match import(&app, &key, &id, recut).await {
+    let result = if voice_only {
+        Ok(None)
+    } else {
+        import(&app, &key, &id, recut).await
+    };
+    let result = match result {
+        Ok(None) if !voice_only || crate::voiceover::unvoiced(&live.project) => {
+            app.jobs.step(&key, "voicing", voice_args(case, tries));
+            Ok(follow_on(&app, &id, recut, case, tries).await)
+        }
+        result => result,
+    };
+    match result {
         Ok(None) => {
-            follow_on(&app, &id, recut, case.as_deref()).await;
             finish(&app, &id);
             app.jobs.end(&key);
             diag::info(
@@ -1743,11 +1775,16 @@ pub fn narration_of(app: &App, project: &Project) -> &'static str {
 
 /// The recording placed or the cut-ins voiced, then the case's research asked for. Each says how it went on its
 /// own line; none fails the import.
-async fn follow_on(app: &Arc<App>, id: &str, recut: bool, case: Option<&str>) {
+async fn follow_on(
+    app: &Arc<App>,
+    id: &str,
+    recut: bool,
+    case: Option<&str>,
+    tries: u64,
+) -> Option<Settled> {
     set_state(app, id, "voicing");
-    let Some(live) = app.store.get(id) else {
-        return;
-    };
+    let live = app.store.get(id)?;
+    let mut wait = None;
     match narration_of(app, &live.project) {
         "recording" => {
             let has_audio = live.project.media.iter().any(|media| {
@@ -1773,6 +1810,12 @@ async fn follow_on(app: &Arc<App>, id: &str, recut: bool, case: Option<&str>) {
                 Some(request) => crate::voiceover::generate_case(app, id, request).await,
                 None => crate::voiceover::generate(app, id, true).await,
             };
+            let result = result.and_then(|done| {
+                if let Some(error) = done.pointer("/result/errors/0").and_then(Value::as_str) {
+                    return Err(error.to_owned());
+                }
+                Ok(done)
+            });
             match result {
                 Ok(done) if done.get("narration_held") == Some(&Value::Bool(true)) => after_line(
                     app,
@@ -1785,8 +1828,33 @@ async fn follow_on(app: &Arc<App>, id: &str, recut: bool, case: Option<&str>) {
                 ),
                 Ok(_) => after_line(app, id, "voiceover", "done", None),
                 Err(error) => {
-                    diag::warn("script", &format!("{id}: the voice-over: {error} (the edit is laid out; make it again from the agent)"));
-                    after_line(app, id, "voiceover", "failed", Some(&error));
+                    let error = diag::scrub(&error);
+                    let cloud_down = [
+                        crate::outages::Destination::Relay,
+                        crate::outages::Destination::R2,
+                    ]
+                    .iter()
+                    .any(|dest| app.relay.outages.down(*dest));
+                    if let Some((at, line, step, on)) =
+                        voice_wait(&error, tries, now_ms(), cloud_down, case.is_some())
+                    {
+                        after_line(app, id, "voiceover", "waiting", Some(&line));
+                        change(app, id, |job| {
+                            job.insert("state".into(), json!("waiting"));
+                            job.insert("error".into(), json!(line));
+                        });
+                        let mut args = voice_args(case, tries.saturating_add(1));
+                        args.insert("waiting_on".into(), json!(on));
+                        wait = Some(Settled {
+                            args,
+                            retry_at: Some(at),
+                            step: Some(step.into()),
+                            ..Settled::default()
+                        });
+                    } else {
+                        diag::warn("script", &format!("{id}: the voice-over: {error}"));
+                        after_line(app, id, "voiceover", "failed", Some(&error));
+                    }
                 }
             }
         }
@@ -1828,12 +1896,140 @@ async fn follow_on(app: &Arc<App>, id: &str, recut: bool, case: Option<&str>) {
             ),
         }
     }
+    wait
+}
+
+fn voice_args(case: Option<&str>, tries: u64) -> Map<String, Value> {
+    Map::from_iter([
+        ("voice_only".into(), json!(true)),
+        ("voice_case".into(), json!(case)),
+        ("voice_tries".into(), json!(tries)),
+        ("recut".into(), json!(false)),
+    ])
+}
+
+// Dec 18: the port ended an import after the first refused voice-over. Keep its layout
+// and chosen takes and let the job table wake it for its next attempt.
+fn voice_wait(
+    error: &str,
+    tries: u64,
+    now: u64,
+    cloud_down: bool,
+    inserting: bool,
+) -> Option<(u64, String, &'static str, &'static str)> {
+    use crate::failure::{self, Kind};
+    let words = error.to_ascii_lowercase();
+    let daily = (words.contains("voice allowance") || words.contains("voice budget"))
+        && words.contains("used up");
+    let credit = failure::CREDIT.is_match(error);
+    let kind = if words.starts_with("sign in to edit") {
+        Some(Kind::Signin)
+    } else {
+        failure::surely_words(error)
+    };
+    if credit || daily {
+        if inserting {
+            return None;
+        }
+        let at = if daily && !credit {
+            failure::next_try(
+                Kind::Quota,
+                0,
+                now,
+                Some(&Failure::new("Today's allowance")),
+                false,
+            )?
+        } else {
+            now + failure::scaled(failure::QUOTA_EVERY_MS)
+        };
+        let clock = crate::events::clock(at);
+        let clock = clock.get(..5).unwrap_or(&clock);
+        let line = if credit {
+            format!("ElevenLabs is out of credit: an admin adds credit, and Edit voices the cut-ins left by itself (tried again at {clock}).")
+        } else {
+            format!("Today's voice-over allowance is used up: Edit voices the cut-ins left by itself at {clock}, when it resets.")
+        };
+        return Some((at, line, "waiting for voice credit", "voice"));
+    }
+    if !inserting
+        && (kind == Some(Kind::Signin)
+            || (kind == Some(Kind::Passing) && (cloud_down || tries >= 2)))
+    {
+        let kind = kind?;
+        let at = failure::next_try(kind, tries, now, Some(&Failure::new(error)), false)?;
+        let line = if kind == Kind::Signin {
+            "The voice-over waits for someone to sign in to Edit: it carries on by itself once they do.".into()
+        } else {
+            failure::wait_line(kind, error, Some(at)).replace(
+                "Waiting for the connection",
+                "The voice-over waits for the connection",
+            )
+        };
+        return Some((at, line, "waiting for the cloud", "passing"));
+    }
+    if tries >= 2
+        || ["used up", "allowance", "budget", "quota"]
+            .iter()
+            .any(|word| words.contains(word))
+    {
+        return None;
+    }
+    let delay = failure::PASSING_WAITS.get(usize::try_from(tries).ok()?)?;
+    let at = now + failure::scaled(*delay);
+    Some((
+        at,
+        format!("The voice-over couldn't be made: {error}. Edit tries again by itself."),
+        "waiting to retry voice-over",
+        "voice",
+    ))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_retries_quickly_then_waits_for_cloud_or_credit() {
+        let now = 1234;
+        assert_eq!(
+            voice_wait("voice failed", 0, now, false, false).unwrap().0,
+            now + crate::failure::scaled(60_000)
+        );
+        assert_eq!(
+            voice_wait("voice failed", 1, now, false, false).unwrap().0,
+            now + crate::failure::scaled(300_000)
+        );
+        assert!(voice_wait("voice failed", 2, now, false, false).is_none());
+        assert_eq!(
+            voice_wait(
+                "Sign in to Edit (this relay answers signed-in people only). (401)",
+                0,
+                now,
+                false,
+                false
+            )
+            .unwrap()
+            .2,
+            "waiting for the cloud"
+        );
+        assert_eq!(
+            voice_wait("out of credit", 0, now, false, false).unwrap().3,
+            "voice"
+        );
+        assert_eq!(
+            voice_wait("Today's voice allowance is used up", 0, now, false, false)
+                .unwrap()
+                .0,
+            crate::failure::next_midnight_utc(now) + 60_000
+        );
+        assert_eq!(
+            voice_wait("Server returned 503", 2, now, false, false)
+                .unwrap()
+                .3,
+            "passing"
+        );
+    }
 
     #[test]
     fn shortening_moves_the_pair_and_flash_and_trims_the_overlay() {

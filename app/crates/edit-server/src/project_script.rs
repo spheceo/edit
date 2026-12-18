@@ -214,10 +214,11 @@ pub(crate) fn start_with(app: &Arc<App>, id: &str, recut: bool, prior: Option<&V
                 .unwrap_or_else(|| json!({"file": file, "bytes": 0, "state": "queued"}))
         })
         .collect();
-    scripts.set(
-        id,
-        json!({"state": "downloading", "files": files, "moved_ms": now_ms()}),
-    );
+    let mut shown = json!({"state": "downloading", "files": files, "moved_ms": now_ms()});
+    if let Some(after) = prior.and_then(|job| job.get("after")) {
+        crate::script::store::object(&mut shown).insert("after".into(), after.clone());
+    }
+    scripts.set(id, shown);
     let runner = scripts.runner.lock().clone();
     let (app, id) = (Arc::clone(app), id.to_owned());
     tokio::spawn(async move {

@@ -73,4 +73,6 @@ export interface EditMissing {
    */
   /** `same`: its failure would be the same every time (#191): not tried again, and no Retry is offered for it. */
   missing: { id: string; name: string; path: string; asked?: boolean; link?: true; why?: string; same?: true }[];
+  /** Files whose drives are temporarily silent. */
+  unavailable?: { id: string; name: string; path: string; why: string }[];
 }

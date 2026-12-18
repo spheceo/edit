@@ -361,12 +361,10 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
         .join(kind)
         .join(sound.folder());
     let path = dir.join(safe_name(&sound.file));
-    let here = |path: PathBuf| async move {
-        tokio::task::spawn_blocking(move || crate::files::is_file(&path))
-            .await
-            .unwrap_or(false)
-    };
-    if here(path.clone()).await {
+    if crate::drives::present(&path)
+        .await
+        .map_err(|why| why.to_string())?
+    {
         return Ok(path);
     }
     // One download per file at a time (two sounds in Drive can be the same file): a second ask waits, then finds it.
@@ -378,7 +376,10 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
             .or_default(),
     );
     let _held = lock.lock().await;
-    if here(path.clone()).await {
+    if crate::drives::present(&path)
+        .await
+        .map_err(|why| why.to_string())?
+    {
         return Ok(path);
     }
     let part = dir.join(format!(".{}.download", safe_name(&sound.file)));

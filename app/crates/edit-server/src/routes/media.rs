@@ -6,7 +6,7 @@
 //!   GET  /api/projects/{id}/media-status               {media: {id: status + stamps}}
 //!   GET  /api/projects/{id}/media/{media}/{kind}       proxy, audio, light, thumbs, peaks, transcript (ranges), frames
 //!   GET  /api/projects/{id}/native-sources             the native window's sources
-//!   GET  /api/projects/{id}/missing                    {used, missing}
+//!   GET  /api/projects/{id}/missing                    {used, missing, unavailable?}
 //!   POST /api/projects/{id}/missing/retry              {used, missing}
 //!   POST /api/projects/{id}/missing/{media}/without    {used, missing}
 //!   GET  /api/projects/{id}/footage/ready              progress and estimated readiness for playback
@@ -411,6 +411,12 @@ async fn media_file(
     crate::cloud_media::restore_still(&app, &media).await;
     // The timeline's pictures, by moment (timeline_media.rs).
     if kind == "frames" {
+        let path = std::path::Path::new(&media.path);
+        if crate::drives::drive_of(path).is_some() {
+            crate::drives::present(path)
+                .await
+                .map_err(|why| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why.to_string()))?;
+        }
         return timeline_frames(app, media, &query).await;
     }
     // Cloud playback always reads R2, even while an obsolete local preview exists.
@@ -434,8 +440,18 @@ async fn media_file(
         let (app, media, kind) = (Arc::clone(&app), media.clone(), kind.clone());
         blocking(move || {
             let (file, lasting) = chosen_file(&app, &media, &kind, &query)?;
-            if is_file(&file) {
+            let present = crate::drives::present_blocking(&file)
+                .map_err(|why| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why.to_string()))?;
+            if present {
                 return Ok((file, lasting));
+            }
+            if kind == "peaks" {
+                let path = std::path::Path::new(&media.path);
+                if crate::drives::drive_of(path).is_some() {
+                    crate::drives::present_blocking(path).map_err(|why| {
+                        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why.to_string())
+                    })?;
+                }
             }
             // A waveform this computer has none of, made now from wherever the sound is read.
             let made = if kind == "peaks" {
@@ -638,5 +654,119 @@ mod tests {
         assert!(refresh_query("refresh=false&refresh=true").unwrap());
         assert!(!refresh_query("refresh=true&refresh=false").unwrap());
         assert!(refresh_query("refresh=yes").is_err());
+    }
+}
+
+#[cfg(test)]
+mod drive_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use axum::body::to_bytes;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_silent_file_leaves_status_import_and_missing_media_responsive() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = crate::Config::new(home.path());
+        config.port = 0;
+        let app = App::open(&config).unwrap();
+        let bad = std::path::PathBuf::from("/Volumes/edit-test-silent-file/camera.mp4");
+        let good = home.path().join("working.mp4");
+        std::fs::write(&good, "footage").unwrap();
+        let mut project =
+            edit_core::Project::new("disk".into(), "Drive".into(), Default::default());
+        project.media.push(
+            serde_json::from_value(json!({
+                "id":"m1","name":"camera.mp4","path":bad,"kind":"video","duration":1
+            }))
+            .unwrap(),
+        );
+        project.media.push(
+            serde_json::from_value(json!({
+                "id":"m2","name":"working.mp4","path":good,"kind":"video","duration":1
+            }))
+            .unwrap(),
+        );
+        project.clips.push(
+            serde_json::from_value(json!({
+                "id":"c1","track":"v1","start":0,"duration":30,"type":"video","media":"m1"
+            }))
+            .unwrap(),
+        );
+        app.store.put(project, "test").unwrap();
+
+        let pause = crate::drives::pause_stat(bad.clone(), good);
+        assert!(crate::drives::answering(&bad), "the drive's root answers");
+        let router = routes().with_state(app.clone());
+        let body = json!({"paths":[bad]});
+        let ask = |method, route, body: Option<Value>| {
+            let request = Request::builder()
+                .method(method)
+                .uri(route)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.map_or_else(axum::body::Body::empty, |value| {
+                    axum::body::Body::from(value.to_string())
+                }))
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let began = std::time::Instant::now();
+        let (status, import, missing, healthy) =
+            tokio::time::timeout(crate::drives::FILE_CHECK + Duration::from_secs(1), async {
+                tokio::join!(
+                    ask(Method::GET, "/api/projects/disk/media-status", None),
+                    ask(Method::POST, "/api/projects/disk/import", Some(body)),
+                    ask(Method::GET, "/api/projects/disk/missing", None),
+                    async {
+                        let request = Request::builder()
+                            .uri("/api/projects/disk/media/m2/proxy")
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                        let response = router.clone().oneshot(request).await.unwrap();
+                        assert!(began.elapsed() < Duration::from_secs(1));
+                        response.status()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(healthy, StatusCode::OK);
+        assert_eq!(status["media"]["m1"]["proxy"], "waiting");
+        assert!(status["media"]["m1"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("drive isn't answering"));
+        assert_eq!(import["added"], json!([]));
+        assert!(import["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("drive isn't answering"));
+        assert_eq!(missing["missing"], json!([]));
+        assert!(missing["unavailable"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("drive isn't answering"));
+        assert!(app.jobs.list().iter().all(|job| job.kind != "media"));
+        assert!(!crate::drives::answering(&bad));
+
+        pause.release();
+        let restored = ask(Method::GET, "/api/projects/disk/missing", None);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !crate::drives::present(&bad).await.unwrap_or(false) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let restored = restored.await;
+        assert_eq!(restored["missing"], json!([]));
+        assert!(restored.get("unavailable").is_none());
     }
 }

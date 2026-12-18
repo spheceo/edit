@@ -577,7 +577,7 @@ fn same_ms(a: f64, b: f64) -> bool {
 
 /// Notes `path` as the original of `key` here (blocking).
 pub fn remember_local_original(cache: &Path, key: &str, path: &Path) {
-    let noted = std::fs::metadata(path)
+    let noted = crate::drives::metadata_blocking(path)
         .map_err(|error| error.to_string())
         .and_then(|meta| {
             let mut known = read_local_originals(cache);
@@ -605,25 +605,41 @@ pub fn remember_local_original(cache: &Path, key: &str, path: &Path) {
 
 /// This machine's own file of original `key`, while it's unchanged (blocking); `used` notes an export read it.
 pub fn local_original(cache: &Path, key: &str, used: bool) -> Option<PathBuf> {
+    local_original_checked(cache, key, used).ok().flatten()
+}
+
+pub(crate) fn local_original_checked(
+    cache: &Path,
+    key: &str,
+    used: bool,
+) -> Result<Option<PathBuf>, String> {
     let mut known = read_local_originals(cache);
-    let entry = known.get_mut(key)?;
-    if !crate::drives::answering(&entry.path) {
-        return None;
-    }
-    let meta = std::fs::metadata(&entry.path).ok()?;
+    let Some(entry) = known.get_mut(key) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&entry.path);
+    let meta = match crate::drives::metadata_blocking(&path) {
+        Ok(meta) => meta,
+        Err(why)
+            if why.kind() != std::io::ErrorKind::NotFound
+                && crate::drives::drive_of(&path).is_some() =>
+        {
+            return Err(crate::drives::silent(&path).to_string())
+        }
+        Err(_) => return Ok(None),
+    };
     if !(meta.is_file()
         && meta.len() > 0
         && meta.len() == entry.size
         && same_ms(mtime_ms(&meta), entry.mtime_ms))
     {
-        return None;
+        return Ok(None);
     }
-    let path = PathBuf::from(&entry.path);
     if used {
         entry.used_ms = Some(now_ms());
         let _ = write_local_originals(cache, &known);
     }
-    Some(path)
+    Ok(Some(path))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -641,7 +657,7 @@ struct Hashed {
 pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    let meta = crate::drives::metadata_blocking(path).map_err(|error| error.to_string())?;
     let file = app.store.home().join("hashes.json");
     let key = path.to_string_lossy().into_owned();
     let read_all = || -> BTreeMap<String, Hashed> {
@@ -668,7 +684,8 @@ pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
         }
     }
     let mut hasher = Sha256::new();
-    let mut handle = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut handle = crate::drives::file_blocking(path, |file| std::fs::File::open(file))
+        .map_err(|error| error.to_string())?;
     let mut buffer = vec![0u8; 8 << 20];
     loop {
         let got = handle
@@ -709,7 +726,9 @@ pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
 }
 
 fn size_of(path: &Path) -> u64 {
-    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+    crate::drives::metadata_blocking(path)
+        .map(|meta| meta.len())
+        .unwrap_or(0)
 }
 
 /// A file here with something in it: an empty one is a copy that went wrong, never footage.
@@ -787,7 +806,7 @@ pub struct Upload {
 fn args_of(upload: &Upload) -> Map<String, Value> {
     match serde_json::to_value(upload) {
         Ok(Value::Object(mut map)) => {
-            if let Some(stamp) = drive_copy::identity(upload) {
+            if let Ok(Some(stamp)) = drive_copy::identity(upload) {
                 map.insert("driveFile".into(), stamp);
             }
             map
@@ -814,6 +833,7 @@ pub fn upload_later(app: &Arc<App>, upload: Upload) {
 }
 
 fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Value>>) {
+    let mut args = args_of(&upload);
     let _begin = state(app).registering.lock();
     {
         let uploading = state(app).uploading.lock();
@@ -834,7 +854,6 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
             }
         }
     }
-    let mut args = args_of(&upload);
     if let Some(resumed) = resumed {
         for field in ["driveJob", "driveFile"] {
             if let Some(value) = resumed.get(field) {
@@ -868,6 +887,19 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
             .lock()
             .get(&upload.file)
             .is_some_and(|one| one.landed);
+        let mut gone = false;
+        if result.is_err() {
+            if upload.upload_original && !landed {
+                gone = crate::drives::present(Path::new(&upload.file))
+                    .await
+                    .is_ok_and(|here| !here);
+            }
+            if let Some(local) = upload.local.as_deref().filter(|_| !gone) {
+                gone = crate::drives::present(Path::new(local))
+                    .await
+                    .is_ok_and(|here| !here);
+            }
+        }
         // Only the current owner of this journal slot may settle it.
         let _finish = state(&app).registering.lock();
         if !state(&app)
@@ -897,11 +929,6 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
             }
             Err(why) => {
                 let why = diag::scrub(&why);
-                let gone = (upload.upload_original && !landed && !is_file(Path::new(&upload.file)))
-                    || upload
-                        .local
-                        .as_deref()
-                        .is_some_and(|local| !is_file(Path::new(local)));
                 diag::error(
                     "cloud",
                     &format!(
@@ -997,8 +1024,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
             app.cloud.forget_upload(&upload.original_key).await;
         } else {
             let file = PathBuf::from(&upload.file);
-            crate::drives::require(&file).await?;
-            if tokio::fs::metadata(&file)
+            if crate::drives::metadata(&file)
                 .await
                 .map_err(|e| e.to_string())?
                 .len()
@@ -1021,13 +1047,17 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                 }
             }
             if !drive_copy::attempt(app, upload, job).await? {
-                if upload.source.starts_with("drive:")
-                    && app
-                        .jobs
-                        .get(job)
-                        .is_none_or(|row| drive_copy::changed(upload, &row.args))
-                {
-                    return Err("the Drive recording changed before upload".into());
+                if upload.source.starts_with("drive:") {
+                    let row = app.jobs.get(job).ok_or("the Drive upload job ended")?;
+                    let check = upload.clone();
+                    let changed =
+                        tokio::task::spawn_blocking(move || drive_copy::changed(&check, &row.args))
+                            .await
+                            .map_err(|why| why.to_string())?
+                            .map_err(|why| why.to_string())?;
+                    if changed {
+                        return Err("the Drive recording changed before upload".into());
+                    }
                 }
                 let (jobs, key) = (app.jobs.shared(), job.to_owned());
                 let report: crate::cloud::Report = Arc::new(move |_, _| jobs.progressed(&key));
@@ -1096,7 +1126,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                 return Err("the working copy is still being made".into());
             }
         }
-        let size = tokio::fs::metadata(local)
+        let size = crate::drives::metadata(Path::new(local))
             .await
             .map_err(|e| e.to_string())?
             .len();
@@ -1153,31 +1183,18 @@ fn resume_upload(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     }
     let upload: Upload = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|_| Resume::Gone("not an upload".to_owned()))?;
-    if !crate::drives::answering(&upload.file)
-        || upload
-            .local
-            .as_ref()
-            .is_some_and(|p| !crate::drives::answering(p))
-    {
-        return Err(Resume::from(
-            "the upload drive is unavailable, try again".to_owned(),
-        ));
-    }
-    let gone = if upload.upload_original && !is_file(Path::new(&upload.file)) {
-        Some(upload.file.clone())
-    } else {
-        upload
-            .local
-            .clone()
-            .filter(|local| !is_file(Path::new(local)))
-    };
-    if let Some(gone) = gone {
-        if upload.upload_original {
-            app.cloud.up_ended(&upload.original_key, false);
+    let originals = upload.upload_original.then_some(upload.file.as_str());
+    for path in originals.into_iter().chain(upload.local.as_deref()) {
+        if !crate::drives::present_blocking(Path::new(path))
+            .map_err(|why| Resume::from(why.to_string()))?
+        {
+            if upload.upload_original {
+                app.cloud.up_ended(&upload.original_key, false);
+            }
+            return Err(Resume::Gone(format!("{path} is gone")));
         }
-        return Err(Resume::Gone(format!("{gone} is gone")));
     }
-    if drive_copy::changed(&upload, args) {
+    if drive_copy::changed(&upload, args).map_err(|why| Resume::from(why.to_string()))? {
         app.cloud.up_ended(&upload.original_key, false);
         return Err(Resume::Gone("the Drive recording was replaced".into()));
     }
@@ -2043,6 +2060,11 @@ pub(crate) async fn answer_window(
 /// The edit an export reads: each cloud medium's full-quality original, from this machine's own file, its whole copy
 /// here, else through the loopback reader (blocking: it reads `local-originals.json`).
 pub fn for_export(app: &Arc<App>, project: &Project) -> Project {
+    for_export_checked(app, project).unwrap_or_else(|_| project.clone())
+}
+
+/// Source selection for jobs that can wait for a drive to answer again.
+pub(crate) fn for_export_checked(app: &Arc<App>, project: &Project) -> Result<Project, String> {
     let mut out = project.clone();
     let cache = app.store.cache_dir();
     let mut stills = Vec::new();
@@ -2060,11 +2082,12 @@ pub fn for_export(app: &Arc<App>, project: &Project) -> Project {
         }
         if image
             && cloud.proxy.as_deref().unwrap_or(&original) == original
-            && is_file(Path::new(&media.path))
+            && crate::drives::present_blocking(Path::new(&media.path))
+                .map_err(|why| why.to_string())?
         {
             continue;
         }
-        let here = local_original(&cache, &original, true)
+        let here = local_original_checked(&cache, &original, true)?
             .or_else(|| Some(local_path(&cache, &original)).filter(|path| is_file(path)));
         if let Some(here) = here {
             media.path = here.to_string_lossy().into_owned();
@@ -2095,7 +2118,7 @@ pub fn for_export(app: &Arc<App>, project: &Project) -> Project {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2162,7 +2185,8 @@ fn footage_in_order(project: &Project, frame: f64, head: Option<f64>) -> Vec<Str
     clips
         .into_iter()
         .filter_map(|(_, _, m)| {
-            if !matches!(m.kind, MediaKind::Audio | MediaKind::Video) || is_file(Path::new(&m.path))
+            if !matches!(m.kind, MediaKind::Audio | MediaKind::Video)
+                || !crate::drives::present_blocking(Path::new(&m.path)).is_ok_and(|here| !here)
             {
                 return None;
             }
@@ -2601,7 +2625,10 @@ pub fn stranded(project: &Project) -> Vec<String> {
     project
         .media
         .iter()
-        .filter(|media| media.cloud.is_none() && !is_file(Path::new(&media.path)))
+        .filter(|media| {
+            media.cloud.is_none()
+                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here)
+        })
         .map(|media| media.name.clone())
         .collect()
 }
@@ -2695,13 +2722,22 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
     }
     .ok_or_else(|| "no such project".to_owned())?;
     let mut wanted = Vec::new();
+    let mut errors = Vec::new();
     for media in &live.project.media {
         let Some(cloud) = &media.cloud else {
             continue;
         };
         let image = media.kind == MediaKind::Image;
-        if image && is_file(Path::new(&media.path)) {
-            continue;
+        let path = Path::new(&media.path);
+        if image || crate::drives::drive_of(path).is_some() {
+            match crate::drives::present(path).await {
+                Ok(true) if image => continue,
+                Err(why) => {
+                    errors.push(why.to_string());
+                    continue;
+                }
+                _ => {}
+            }
         }
         if !image
             && cloud
@@ -2720,7 +2756,7 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
         });
     }
     if wanted.is_empty() {
-        return Ok((0, Vec::new()));
+        return Ok((0, errors));
     }
     let enabled = app.cloud.enabled();
     let unknown: Vec<String> = wanted
@@ -2736,7 +2772,6 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
     } else {
         Vec::new()
     };
-    let mut errors = Vec::new();
     let mut unready = Vec::new();
     let mut found: Vec<(String, String, String, String)> = Vec::new();
     let mut fetches = Vec::new();
@@ -3048,8 +3083,16 @@ async fn backfill_now(app: &Arc<App>, id: &str, mode: BackfillMode) -> Result<Va
     let mut skipped: Vec<String> = Vec::new();
     let mut todo = Vec::new();
     for media in &live.project.media {
-        if media.cloud.is_some() || !is_file(Path::new(&media.path)) {
+        if media.cloud.is_some() {
             continue;
+        }
+        match crate::drives::present(Path::new(&media.path)).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(why) => {
+                skipped.push(why.to_string());
+                continue;
+            }
         }
         if let Some(body) = &peer_body {
             if !body
@@ -3261,21 +3304,34 @@ async fn check_originals(app: &Arc<App>, id: &str) -> Value {
             continue;
         }
         let at_key = local_path(&cache, key);
-        let path = if is_file(&at_key) {
-            Some(at_key)
-        } else {
-            local_original(&cache, key, false)
-        };
-        let Some(path) = path else {
-            continue;
+        let (originals, original) = (cache.clone(), key.clone());
+        let path = tokio::task::spawn_blocking(move || {
+            if is_file(&at_key) {
+                Ok(Some(at_key))
+            } else {
+                local_original_checked(&originals, &original, false)
+            }
+        })
+        .await;
+        let path = match path {
+            Ok(Ok(Some(path))) => path,
+            Ok(Ok(None)) => continue,
+            _ => {
+                unknown.push(media.name.clone());
+                continue;
+            }
         };
         if state(app).uploading_now(&path.to_string_lossy()) {
             continue;
         }
-        let size = size_of(&path);
-        if size == 0 {
-            continue;
-        }
+        let size = match crate::drives::metadata(&path).await {
+            Ok(meta) if meta.len() > 0 => meta.len(),
+            Err(_) => {
+                unknown.push(media.name.clone());
+                continue;
+            }
+            Ok(_) => continue,
+        };
         match crate::effect_cloud::head(app, key).await {
             Err(error) => {
                 unknown.push(media.name.clone());
@@ -3884,12 +3940,20 @@ pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, Strin
             .map_err(|error| error.to_string())?
     }
     .ok_or_else(|| "no such project".to_owned())?;
-    let away: Vec<&Media> = live
+    let mut away = Vec::new();
+    for media in live
         .project
         .media
         .iter()
-        .filter(|media| media.cloud.is_some() && !is_file(Path::new(&media.path)))
-        .collect();
+        .filter(|media| media.cloud.is_some())
+    {
+        if !crate::drives::present(Path::new(&media.path))
+            .await
+            .map_err(|why| why.to_string())?
+        {
+            away.push(media);
+        }
+    }
     let sources: Vec<String> = away
         .iter()
         .filter_map(|media| media.cloud.as_ref().map(|cloud| cloud.source.clone()))

@@ -81,10 +81,7 @@ pub fn frame_key(media: &Media) -> String {
             }
         ),
         (_, _, Some(cloud)) if !cloud.source.is_empty() => format!("cloud:{}", cloud.source),
-        _ => format!(
-            "file:{}",
-            edit_engine::media::media_key(Path::new(&media.path))
-        ),
+        _ => format!("file:{}", crate::media::source_key(Path::new(&media.path))),
     };
     let digest = Sha256::digest(name.as_bytes());
     digest
@@ -182,8 +179,10 @@ pub fn picture_input(processor: &Processor, port: u16, media: &Media) -> Option<
 }
 
 fn here_or_streamed(processor: &Processor, port: u16, media: &Media) -> Option<String> {
-    if is_file(Path::new(&media.path)) {
-        return Some(media.path.clone());
+    match crate::drives::present_blocking(Path::new(&media.path)) {
+        Ok(true) => return Some(media.path.clone()),
+        Err(_) => return None,
+        Ok(false) => {}
     }
     if let Some(local) = cloud_copy(processor.cache(), media) {
         if local != Path::new(&media.path) && is_file(&local) {
@@ -373,14 +372,16 @@ pub fn peaks_here(processor: &Processor, port: u16, media: &Media) -> Option<Pat
     if media.kind == MediaKind::Image || (media.kind == MediaKind::Video && !media.has_audio) {
         return None;
     }
-    if processor.busy_key(&edit_engine::media::media_key(Path::new(&media.path))) {
+    let path = Path::new(&media.path);
+    let key = crate::media::source_key(path);
+    if processor.busy_key(&key) {
         return None;
     }
     PEAK_RUNS.with(|| {
         if is_file(&out) {
             return Some(out.clone());
         }
-        let analysed = edit_engine::media::analysis_input(Path::new(&media.path));
+        let analysed = edit_engine::media::analysis_input_with_key(path, &key);
         let input = if analysed != Path::new(&media.path) {
             analysed.to_string_lossy().into_owned()
         } else {

@@ -110,9 +110,27 @@ pub fn is_local_copy(cache: &Path, path: &str) -> bool {
     under(cache) || std::fs::canonicalize(cache).is_ok_and(|real| under(&real))
 }
 
+/// The cache identity, with a bounded stat for sources on other volumes.
+pub(crate) fn source_key(path: &Path) -> String {
+    drive_source_key(path).unwrap_or_else(|_| engine::key_with_metadata(path, None))
+}
+
+fn drive_source_key(path: &Path) -> std::io::Result<String> {
+    if crate::drives::drive_of(path).is_none() {
+        return Ok(engine::media_key(path));
+    }
+    match crate::drives::metadata_blocking(path) {
+        Ok(meta) => Ok(engine::key_with_metadata(path, Some(&meta))),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+            Ok(engine::key_with_metadata(path, None))
+        }
+        Err(_) => Err(crate::drives::silent(path)),
+    }
+}
+
 /// A file's version: its length and modification time in hex (routes.ts `fileStamp`).
 pub fn file_stamp(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = crate::drives::metadata_blocking(path).ok()?;
     let ms = meta
         .modified()
         .ok()?
@@ -313,12 +331,16 @@ impl Processor {
 
     /// `source`'s folder in the cache (tools.ts `mediaCache`): its previews, analysis and clean state.
     pub fn media_dir(&self, source: &str) -> PathBuf {
-        self.shared.cache.join(engine::media_key(Path::new(source)))
+        self.shared.cache.join(source_key(Path::new(source)))
     }
 
     /// Where `source`'s previews and analysis are kept in the cache.
     pub fn paths(&self, source: &str) -> CachePaths {
-        let dir = self.media_dir(source);
+        self.paths_for_key(&source_key(Path::new(source)))
+    }
+
+    fn paths_for_key(&self, key: &str) -> CachePaths {
+        let dir = self.shared.cache.join(key);
         CachePaths {
             proxy: dir.join("preview.mp4"),
             audio: dir.join("preview.m4a"),
@@ -454,17 +476,30 @@ impl Processor {
     }
 
     pub fn status(&self, source: &str) -> Status {
-        let key = engine::media_key(Path::new(source));
-        let known = self.shared.statuses.lock().get(&key).cloned();
+        match drive_source_key(Path::new(source)) {
+            Ok(key) => self.status_for_key(source, &key),
+            Err(why) => {
+                let key = engine::key_with_metadata(Path::new(source), None);
+                Status {
+                    proxy: Stage::Waiting,
+                    error: Some(why.to_string()),
+                    ..self.status_from_disk(source, &key)
+                }
+            }
+        }
+    }
+
+    fn status_for_key(&self, source: &str, key: &str) -> Status {
+        let known = self.shared.statuses.lock().get(key).cloned();
         self.proxy_status(
             source,
-            known.unwrap_or_else(|| self.status_from_disk(source)),
+            known.unwrap_or_else(|| self.status_from_disk(source, key)),
         )
     }
 
-    /// What the cache says of `source` when nothing in this run has looked at it yet.
-    fn status_from_disk(&self, source: &str) -> Status {
-        let paths = self.paths(source);
+    /// What the cache says of a source when nothing in this run has looked at it yet.
+    fn status_from_disk(&self, source: &str, key: &str) -> Status {
+        let paths = self.paths_for_key(key);
         let thumb_count = std::fs::read(&paths.thumbs_meta)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -495,13 +530,13 @@ impl Processor {
 
     /// Changes `source`'s status and tells the page.
     pub fn set(&self, source: &str, change: impl FnOnce(&mut Status)) {
-        let key = engine::media_key(Path::new(source));
+        let key = source_key(Path::new(source));
         let status = {
             let mut statuses = self.shared.statuses.lock();
             let entry = match statuses.get_mut(&key) {
                 Some(entry) => entry,
                 None => {
-                    let fresh = self.status_from_disk(source);
+                    let fresh = self.status_from_disk(source, &key);
                     statuses.entry(key).or_insert(fresh)
                 }
             };
@@ -535,7 +570,7 @@ impl Processor {
                 }
             });
         }
-        let key = engine::media_key(Path::new(source));
+        let key = source_key(Path::new(source));
         if !self.shared.processing.lock().insert(key.clone()) {
             return;
         }
@@ -616,7 +651,9 @@ impl Processor {
     /// Every file of `project` that's here (or streamed) made ready to play (routes.ts `getProject`).
     pub fn ensure_project(&self, project: &Project) {
         for media in &project.media {
-            if media.cloud.is_none() && !is_file(Path::new(&media.path)) {
+            if media.cloud.is_none()
+                && !crate::drives::present_blocking(Path::new(&media.path)).unwrap_or(false)
+            {
                 continue;
             }
             self.ensure(&media.path, &probe_of(media), false);
@@ -891,8 +928,21 @@ pub fn statuses_of(processor: &Processor, project: &Project) -> Value {
     media.sort_by(|a, b| a.id.cmp(&b.id));
     let mut out = serde_json::Map::new();
     for one in media {
-        let status = processor.status(&one.path);
-        let paths = processor.paths(&one.path);
+        let key = match drive_source_key(Path::new(&one.path)) {
+            Ok(key) => key,
+            Err(why) => {
+                let key = engine::key_with_metadata(Path::new(&one.path), None);
+                let status = Status {
+                    proxy: Stage::Waiting,
+                    error: Some(why.to_string()),
+                    ..processor.status_from_disk(&one.path, &key)
+                };
+                out.insert(one.id.clone(), json!(status));
+                continue;
+            }
+        };
+        let status = processor.status_for_key(&one.path, &key);
+        let paths = processor.paths_for_key(&key);
         let mut row = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
         if let Some(map) = row.as_object_mut() {
             map.insert(

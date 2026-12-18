@@ -1264,7 +1264,7 @@ class Preview {
     this.nativeKey = key;
     if (this.nativeAgain !== null) clearTimeout(this.nativeAgain);
     this.nativeAgain = null;
-    bounded(api.nativeSources(project.id), SOURCES_ASK_MS, () => new Error("the server didn't say them in time")).then(({ coming, of, ...given }) => {
+    bounded(api.nativeSources(project.id), SOURCES_ASK_MS, () => new Error("the server didn't say them in time")).then(({ coming, of, unavailable, ...given }) => {
       if (this.nativeKey !== key) return;
       this.nativeSourcesTries = 0;
       const found = { cache: given.cache, sources: { ...given.sources }, sounds: { ...given.sounds }, excerpts: { ...given.excerpts } };
@@ -1299,7 +1299,7 @@ class Preview {
       // into files (the server's native_preview.ts, `coming`): asked again until they're here. One timer, whatever asks:
       // each landing's `native-sources` started a chain of its own, every 15 s for the session (~165 on a cold open).
       // Ahead of the page's edit, soon (a few times: an edit the page never takes isn't asked after each second).
-      if (coming === true || ahead) {
+      if (coming === true || ahead || Object.keys(unavailable ?? {}).length > 0) {
         this.nativeAgain = setTimeout(() => {
           this.nativeAgain = null;
           if (this.nativeKey !== key || this.project?.id !== project.id) return;

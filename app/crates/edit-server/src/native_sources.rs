@@ -29,7 +29,7 @@ fn encode(text: &str) -> String {
 }
 
 fn present(path: &Path) -> bool {
-    crate::drives::answering(path) && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+    crate::drives::metadata_blocking(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
 /// The audio extracted for an export can be orders of magnitude smaller
@@ -91,6 +91,7 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
         })
         .collect();
     let mut sounds = Map::new();
+    let mut unavailable = Map::new();
     let mut of = Map::new();
     let mut first_use: HashMap<&str, i64> = HashMap::new();
     for clip in &project.clips {
@@ -120,6 +121,23 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
             MediaKind::Image => "image",
         };
         of.insert(media.id.clone(), json!(format!("{kind}:{}", media.path)));
+        let path = Path::new(&media.path);
+        if crate::drives::drive_of(path).is_some() {
+            let present = crate::drives::present_blocking(path).and_then(|here| {
+                if here {
+                    crate::drives::file_blocking(path, |path| std::fs::File::open(path).map(drop))?;
+                }
+                Ok(here)
+            });
+            if let Err(why) = present {
+                unavailable.insert(media.id.clone(), json!(why.to_string()));
+                // The window falls back to the project's path when no override is given.
+                let waiting = json!(cache.join(".drive-unavailable"));
+                sources.insert(media.id.clone(), waiting.clone());
+                sounds.insert(media.id.clone(), waiting);
+                continue;
+            }
+        }
         if let Some(key) = stream_key(media.cloud.as_ref(), "proxy") {
             let local = cloud_local_path(&cache, &key);
             let source = if present(&local) {
@@ -212,14 +230,18 @@ pub fn native_sources(app: &App, project: &Project) -> Value {
             app.media.preview_landed(&key);
         }
     }
-    json!({
+    let mut answer = json!({
         "cache": cache.to_string_lossy(),
         "sources": sources,
         "sounds": sounds,
         "excerpts": {},
         "of": of,
         "coming": coming,
-    })
+    });
+    if let Some(fields) = answer.as_object_mut().filter(|_| !unavailable.is_empty()) {
+        fields.insert("unavailable".to_owned(), Value::Object(unavailable));
+    }
+    answer
 }
 
 #[cfg(test)]

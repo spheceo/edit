@@ -287,7 +287,8 @@ fn inventory(app: &App, project: &edit_core::Project) -> (f64, BTreeMap<String, 
             };
             if !matches!(media.kind, MediaKind::Video | MediaKind::Audio)
                 || speed <= 0.
-                || std::path::Path::new(&media.path).is_file()
+                || !crate::drives::present_blocking(std::path::Path::new(&media.path))
+                    .is_ok_and(|here| !here)
             {
                 continue;
             }
@@ -463,7 +464,8 @@ pub(crate) fn warm(app: &Arc<App>, id: String, frame: f64) {
                 let Some(key) = stream_key(media.cloud.as_ref(), "proxy") else {
                     continue;
                 };
-                if std::path::Path::new(&media.path).is_file()
+                if !crate::drives::present_blocking(std::path::Path::new(&media.path))
+                    .is_ok_and(|here| !here)
                     || cloud_media::local_path(&worker.store.cache_dir(), &key).is_file()
                     || cloud_media::preview_failed(&worker, &key)
                 {

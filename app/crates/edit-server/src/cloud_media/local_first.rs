@@ -82,7 +82,8 @@ impl Prepared {
 }
 
 fn file_size(path: &Path) -> Result<u64, String> {
-    let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+    let meta = crate::drives::file_blocking(path, |path| path.symlink_metadata())
+        .map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(format!("{} is not a complete local file", path.display()));
     }
@@ -122,7 +123,8 @@ fn snapshot(app: &App, source: &Path, at: &Path, hex: &str) -> Result<(), String
     }
     let dir = parent(at)?;
     let staging = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    let mut input = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    let mut input = crate::drives::file_blocking(source, |path| std::fs::File::open(path))
+        .map_err(|e| e.to_string())?;
     let mut output = staging.as_file();
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
@@ -354,14 +356,9 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
     let source = text("source")?;
     let original_key = text("originalKey")?;
     let input = PathBuf::from(text("file")?);
-    if !crate::drives::answering(&input) {
-        return Err(Resume::from(
-            "the working copy drive is unavailable, try again".to_owned(),
-        ));
-    }
-    if working_key(&source).as_ref() != Some(&working)
-        || !super::valid_key(&original_key)
-        || !input.is_file()
+    let here =
+        crate::drives::present_blocking(&input).map_err(|why| Resume::from(why.to_string()))?;
+    if working_key(&source).as_ref() != Some(&working) || !super::valid_key(&original_key) || !here
     {
         return Err(Resume::Gone(
             "the working copy has no valid source".to_owned(),

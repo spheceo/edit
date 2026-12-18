@@ -41,7 +41,9 @@ pub(crate) async fn ready(app: &App, file: &str) -> Option<PathBuf> {
         super::local_first::room(app, bytes).ok()?;
         super::fetch_key(app, &key, &here).await.ok()?;
     }
-    let meta = here.symlink_metadata().ok()?;
+    let meta = crate::drives::file(&here, |path| path.symlink_metadata())
+        .await
+        .ok()?;
     (meta.is_file() && meta.len() > 0 && (row.bytes() == 0 || row.bytes() == meta.len()))
         .then_some(here)
 }
@@ -52,7 +54,7 @@ pub(crate) fn behind(app: &Arc<App>, file: &str, path: &Path, name: &str, durati
     if !app.cloud.enabled() || !drive_id_ok(file) {
         return;
     }
-    let Ok(meta) = path.symlink_metadata() else {
+    let Ok(meta) = crate::drives::file_blocking(path, |path| path.symlink_metadata()) else {
         return;
     };
     if !meta.is_file() || meta.len() == 0 {
@@ -82,13 +84,18 @@ pub(crate) fn behind(app: &Arc<App>, file: &str, path: &Path, name: &str, durati
 
 /// A script can replace compilation/00.mp4 before a suspended transfer
 /// restarts. Never satisfy an old Drive recording from those new bytes.
-pub(super) fn identity(upload: &Upload) -> Option<Value> {
+pub(super) fn identity(upload: &Upload) -> std::io::Result<Option<Value>> {
     use std::os::unix::fs::MetadataExt;
     if !upload.source.starts_with("drive:") || !upload.upload_original {
-        return None;
+        return Ok(None);
     }
-    let meta = Path::new(&upload.file).symlink_metadata().ok()?;
-    (meta.is_file() && meta.len() == upload.size).then(|| {
+    let path = Path::new(&upload.file);
+    let meta = match crate::drives::file_blocking(path, |path| path.symlink_metadata()) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok((meta.is_file() && meta.len() == upload.size).then(|| {
         json!([
             meta.dev(),
             meta.ino(),
@@ -98,12 +105,17 @@ pub(super) fn identity(upload: &Upload) -> Option<Value> {
             meta.ctime(),
             meta.ctime_nsec()
         ])
-    })
+    }))
 }
 
-pub(super) fn changed(upload: &Upload, args: &serde_json::Map<String, Value>) -> bool {
-    args.get("driveFile")
-        .is_some_and(|old| upload.upload_original && identity(upload).as_ref() != Some(old))
+pub(super) fn changed(
+    upload: &Upload,
+    args: &serde_json::Map<String, Value>,
+) -> std::io::Result<bool> {
+    let Some(old) = args.get("driveFile").filter(|_| upload.upload_original) else {
+        return Ok(false);
+    };
+    Ok(identity(upload)?.as_ref() != Some(old))
 }
 
 #[derive(Default)]
@@ -260,11 +272,11 @@ mod tests {
             name: None,
         };
         let args = super::super::args_of(&upload);
-        assert!(!changed(&upload, &args));
+        assert!(!changed(&upload, &args).unwrap());
         let other = home.path().join("replacement");
         std::fs::write(&other, b"else").unwrap();
         std::fs::rename(other, path).unwrap();
-        assert!(changed(&upload, &args));
+        assert!(changed(&upload, &args).unwrap());
     }
 
     #[test]

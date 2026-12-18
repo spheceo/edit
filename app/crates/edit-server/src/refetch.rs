@@ -331,10 +331,20 @@ pub async fn bring(
     job: &str,
     asked: bool,
 ) -> Result<Back, String> {
+    let path = Path::new(&media.path);
+    if crate::drives::drive_of(path).is_some() {
+        crate::drives::present(path)
+            .await
+            .map_err(|why| why.to_string())?;
+    }
     let cloud = media
         .cloud
         .clone()
         .ok_or_else(|| "it isn't in the cloud".to_owned())?;
+    let (cache, key) = (app.store.cache_dir(), cloud.original.clone());
+    tokio::task::spawn_blocking(move || cloud_media::local_original_checked(&cache, &key, false))
+        .await
+        .map_err(|why| why.to_string())??;
     one_at_a_time(&cloud.source, bring_now(app, id, media, link, job, asked)).await
 }
 
@@ -401,7 +411,7 @@ async fn bring_now(
     // The original itself (R2's, or a copy here checked by its hash): no need to look at what it holds.
     let (file, own) = if original_there {
         // Only its proxy is gone: the original read from R2, never fetched again from where it came from.
-        match own_copy(app, &cloud.original, want.as_deref()).await {
+        match own_copy(app, &cloud.original, want.as_deref()).await? {
             Some(file) => (file, true),
             None => {
                 let local = cloud_media::local_path(&app.store.cache_dir(), &cloud.original);
@@ -412,7 +422,7 @@ async fn bring_now(
     } else {
         // This machine's own copy: the file it was imported from, or a whole copy of its original.
         let here = if link.is_none() {
-            own_copy(app, &cloud.original, want.as_deref()).await
+            own_copy(app, &cloud.original, want.as_deref()).await?
         } else {
             None
         };
@@ -455,7 +465,9 @@ async fn bring_now(
                 Some(hex) => hex,
                 None => cloud_media::sha256_file(&worker, &path)?,
             };
-            let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+            let size = crate::drives::metadata_blocking(&path)
+                .map_err(|why| why.to_string())?
+                .len();
             Ok((probe, hex, size))
         })
         .await
@@ -566,7 +578,11 @@ async fn mark_ready(app: &App, cloud: &edit_core::CloudMedia) -> Result<(), Stri
 
 /// This machine's own file of `original` (the one it was imported from, unchanged, or a whole copy), when it hashes to
 /// `want` (any, for a source that names no hash).
-async fn own_copy(app: &Arc<App>, original: &str, want: Option<&str>) -> Option<PathBuf> {
+async fn own_copy(
+    app: &Arc<App>,
+    original: &str,
+    want: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
     let cache = app.store.cache_dir();
     let (worker, key, want) = (
         Arc::clone(app),
@@ -574,18 +590,20 @@ async fn own_copy(app: &Arc<App>, original: &str, want: Option<&str>) -> Option<
         want.map(str::to_owned),
     );
     tokio::task::spawn_blocking(move || {
-        let found = cloud_media::local_original(&cache, &key, false)
-            .or_else(|| Some(cloud_media::local_path(&cache, &key)).filter(|path| is_file(path)))?;
-        match want {
-            Some(want) => {
-                (cloud_media::sha256_file(&worker, &found).ok()? == want).then_some(found)
+        let found = cloud_media::local_original_checked(&cache, &key, false)?
+            .or_else(|| Some(cloud_media::local_path(&cache, &key)).filter(|path| is_file(path)));
+        let Some(found) = found else { return Ok(None) };
+        if let Some(want) = want {
+            match cloud_media::sha256_file(&worker, &found) {
+                Ok(hash) if hash == want => {}
+                Err(why) if crate::drives::drive_of(&found).is_some() => return Err(why),
+                _ => return Ok(None),
             }
-            None => Some(found),
         }
+        Ok(Some(found))
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|why| why.to_string())?
 }
 
 /// Whether this Mac may write project `id` now: a person's work claims it (`asked`), Edit's own only while it's the

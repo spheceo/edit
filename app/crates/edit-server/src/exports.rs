@@ -2903,7 +2903,8 @@ fn render_all(
         let live = app.store.get(id).map(|live| (*live.project).clone());
         let reading = crate::export_footage::playable(&home, &located(project, live.as_ref()));
         // Cloud footage read at full quality: its original here, else through the loopback reader (cloud_media.rs).
-        let reading = crate::cloud_media::for_export(app, &reading);
+        let reading =
+            crate::cloud_media::for_export_checked(app, &reading).map_err(Failure::new)?;
         let _copies = crate::file_pins::pin(
             reading
                 .media

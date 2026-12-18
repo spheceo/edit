@@ -340,17 +340,19 @@ pub(crate) async fn check(app: &Arc<App>, edit: &mut Project) -> Option<String> 
         return None;
     }
     let (owner, timeline) = (Arc::clone(app), edit.clone());
-    let files = tokio::task::spawn_blocking(move || {
-        crate::missing_media::missing_of(owner.store.home(), &timeline, false)
+    let (hold, files) = tokio::task::spawn_blocking(move || {
+        let hold = crate::missing_media::drive_hold(&timeline);
+        let missing = crate::missing_media::missing_of(owner.store.home(), &timeline, false)
             .1
             .into_iter()
             .cloned()
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (hold, missing)
     })
     .await
     .ok()?;
     if files.is_empty() {
-        return None;
+        return hold;
     }
     let id = &edit.id;
     let mut missing = Vec::new();

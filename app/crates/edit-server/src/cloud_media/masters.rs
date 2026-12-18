@@ -298,7 +298,9 @@ pub(super) fn converted(
             r
         }
     };
-    let bytes = input.metadata().map_err(|e| e.to_string())?.len();
+    let bytes = crate::drives::metadata_blocking(input)
+        .map_err(|e| e.to_string())?
+        .len();
     let bps = ((bytes as f64 * 8. / info.length) - 128000.)
         .clamp(400000., 1800000.)
         .round() as u64;
@@ -483,10 +485,11 @@ fn run_encode(
 /// key frames are close together. A missing index asks for a working copy.
 pub(super) fn ownable(path: &Path, probe: &Probe) -> bool {
     use std::io::Read;
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
+    let Ok((file, meta)) = crate::drives::file_blocking(path, |path| {
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        Ok((file, meta))
+    }) else {
         return false;
     };
     if probe.width.min(probe.height) == 0

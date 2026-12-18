@@ -3,7 +3,9 @@
 //! those syscalls out of Tokio's shared pool and its shutdown path. Listings
 //! read the last answer immediately. A job can wait for one bounded check
 //! before deciding to retry. A late unlink blocks further access until it
-//! actually returns, even if the mount continues to answer probes.
+//! actually returns, even if the mount continues to answer probes. Checks of
+//! individual files share one worker per drive and distinguish a silent drive
+//! from a file that is gone.
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::io;
@@ -15,9 +17,16 @@ const PROBE: Duration = Duration::from_secs(3);
 const FRESH: Duration = Duration::from_secs(5);
 const STALE: Duration = Duration::from_secs(15);
 const REMOVAL: Duration = Duration::from_secs(10);
+/// A file check, including its turn behind another check on the same drive.
+pub(crate) const FILE_CHECK: Duration = Duration::from_secs(5);
 
 pub fn drive_of(path: impl AsRef<Path>) -> Option<PathBuf> {
-    let mut parts = path.as_ref().components();
+    let path = path.as_ref();
+    #[cfg(target_os = "linux")]
+    if let Some(root) = linux_mount(path) {
+        return Some(root);
+    }
+    let mut parts = path.components();
     if parts.next()? != Component::RootDir {
         return None;
     }
@@ -43,11 +52,65 @@ pub fn drive_of(path: impl AsRef<Path>) -> Option<PathBuf> {
     Some(root)
 }
 
+// Mountinfo names devices without looking at any of their files. Match the
+// innermost mount, since even a mount under home can live on another drive.
+#[cfg(target_os = "linux")]
+fn linux_mount(path: &Path) -> Option<PathBuf> {
+    type Mounts = Vec<(PathBuf, String, bool)>;
+    static MOUNTS: Mutex<Option<(Instant, Mounts)>> = Mutex::new(None);
+    let mut cached = MOUNTS.lock();
+    if cached.as_ref().is_none_or(|(at, _)| at.elapsed() >= FRESH) {
+        let mut mounts: Mounts = std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let (mount, filesystem) = line.split_once(" - ")?;
+                let fs = filesystem.split_whitespace().next()?;
+                // A memory filesystem such as /tmp isn't removable storage.
+                let storage = !matches!(fs, "tmpfs" | "ramfs" | "devtmpfs" | "proc" | "sysfs");
+                let mut fields = mount.split_whitespace().skip(2);
+                let device = fields.next()?.to_owned();
+                let encoded = fields.nth(1)?;
+                let path = encoded
+                    .replace(r"\040", " ")
+                    .replace(r"\011", "\t")
+                    .replace(r"\012", "\n")
+                    .replace(r"\134", "\\");
+                Some((PathBuf::from(path), device, storage))
+            })
+            .collect();
+        mounts.sort_by_key(|(root, _, _)| std::cmp::Reverse(root.as_os_str().len()));
+        *cached = Some((Instant::now(), mounts));
+    }
+    let mounts = &cached.as_ref()?.1;
+    let containing = |path: &Path| mounts.iter().find(|(root, _, _)| path.starts_with(root));
+    let (root, device, storage) = containing(path)?;
+    let (_, home, _) = containing(&crate::files::user_home())?;
+    (*storage && root != Path::new("/") && home != device).then(|| root.clone())
+}
+
 #[derive(Default)]
 struct Status {
     answer: Option<(Instant, bool)>,
     looking: Option<Instant>,
     stuck: bool,
+    file_started: Option<Instant>,
+    file_stuck: bool,
+}
+
+impl Status {
+    fn unavailable(&self) -> bool {
+        self.file_stuck || self.file_blocked()
+    }
+
+    fn file_blocked(&self) -> bool {
+        self.stuck || self.file_overdue() || (self.file_stuck && self.file_started.is_some())
+    }
+
+    fn file_overdue(&self) -> bool {
+        self.file_started
+            .is_some_and(|at| at.elapsed() >= FILE_CHECK)
+    }
 }
 
 #[derive(Default)]
@@ -55,6 +118,8 @@ struct Drive {
     status: Mutex<Status>,
     changed: Condvar,
     answered: tokio::sync::Notify,
+    file_changed: Condvar,
+    file_answered: tokio::sync::Notify,
     delete: Mutex<()>,
 }
 
@@ -73,13 +138,14 @@ impl Drive {
         look: impl FnOnce(&Path) -> bool + Send + 'static,
     ) -> bool {
         let mut state = self.status.lock();
-        if state.stuck {
+        if state.unavailable() {
             return false;
         }
         let cached = state
             .answer
             .is_some_and(|(at, ok)| ok && at.elapsed() <= STALE);
-        if state.answer.is_some_and(|(at, _)| at.elapsed() <= FRESH) {
+        if state.answer.is_some_and(|(at, _)| at.elapsed() <= FRESH) || state.file_started.is_some()
+        {
             return cached;
         }
         let started = if let Some(started) = state.looking {
@@ -99,6 +165,9 @@ impl Drive {
                     state.answer = (started.elapsed() < limit).then(|| (Instant::now(), ok));
                     disk.changed.notify_all();
                     disk.answered.notify_waiters();
+                    // File checks take their turn after the mount probe returns.
+                    disk.file_changed.notify_all();
+                    disk.file_answered.notify_waiters();
                     drop(state);
                     if !ok && previous.is_none_or(|(_, was)| was) {
                         crate::diag::warn(
@@ -126,7 +195,7 @@ impl Drive {
                 return false;
             }
         }
-        !state.stuck && state.answer.is_some_and(|(_, ok)| ok)
+        !state.unavailable() && state.answer.is_some_and(|(_, ok)| ok)
     }
 
     fn unlink(
@@ -139,7 +208,7 @@ impl Drive {
             .delete
             .try_lock_for(limit)
             .ok_or(io::ErrorKind::TimedOut)?;
-        if self.status.lock().stuck {
+        if self.status.lock().unavailable() {
             return Err(io::ErrorKind::TimedOut.into());
         }
         let (send, receive) = mpsc::channel();
@@ -204,7 +273,7 @@ pub async fn settled(path: impl AsRef<Path>) -> bool {
     disk.check(root, false, PROBE, |dir| dir.is_dir());
     let looking = {
         let state = disk.status.lock();
-        if state.stuck {
+        if state.unavailable() {
             return false;
         }
         state.looking
@@ -216,7 +285,7 @@ pub async fn settled(path: impl AsRef<Path>) -> bool {
         }
     }
     let state = disk.status.lock();
-    !state.stuck
+    !state.unavailable()
         && state
             .answer
             .is_some_and(|(at, ok)| ok && at.elapsed() <= STALE)
@@ -231,6 +300,245 @@ pub async fn require(path: &Path) -> Result<(), String> {
             path.display()
         ))
     }
+}
+
+pub(crate) fn silent(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "{}: its drive isn't answering, reconnect it and try again",
+            path.display()
+        ),
+    )
+}
+
+type FileWork<T> = Box<dyn FnOnce(&Path) -> io::Result<T> + Send>;
+type FileAnswer<T> = Arc<Mutex<Option<io::Result<T>>>>;
+
+impl Drive {
+    // Called with the state locked. A late syscall keeps its slot until the
+    // kernel returns it, even if all the callers have left.
+    fn start_file<T: Send + 'static>(
+        self: &Arc<Self>,
+        state: &mut Status,
+        path: &Path,
+        work: &mut Option<FileWork<T>>,
+        answer: &FileAnswer<T>,
+    ) -> io::Result<()> {
+        if state.file_blocked() || state.looking.is_some_and(|at| at.elapsed() >= PROBE) {
+            return Err(silent(path));
+        }
+        if state.file_started.is_some() || state.looking.is_some() {
+            return Ok(());
+        }
+        let Some(work) = work.take() else {
+            return Ok(());
+        };
+        let path = path.to_owned();
+        let disk = Arc::clone(self);
+        let answer = Arc::clone(answer);
+        state.file_started = Some(Instant::now());
+        if let Err(error) = std::thread::Builder::new()
+            .name("drive file check".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&path)))
+                    .unwrap_or_else(|_| Err(io::Error::other("drive file check failed")));
+                let mut state = disk.status.lock();
+                let answered = result.is_ok()
+                    || result
+                        .as_ref()
+                        .is_err_and(|why| why.kind() == io::ErrorKind::NotFound);
+                state.file_stuck = !answered && (state.file_stuck || state.file_overdue());
+                *answer.lock() = Some(result);
+                state.file_started = None;
+                disk.file_changed.notify_all();
+                disk.file_answered.notify_waiters();
+            })
+        {
+            state.file_started = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// A filesystem check on a blocking caller. Only one check can reach the
+/// kernel on a drive. Wait for its answer or the caller's five-second deadline.
+pub(crate) fn file_blocking<T: Send + 'static>(
+    path: &Path,
+    work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let Some(root) = drive_of(path) else {
+        return work(path);
+    };
+    // Some synchronous readers (cache identities, for example) also run in
+    // async workflows. Let Tokio hand off its scheduler core if they do.
+    let check = || wait_for_file(path, drive(&root), work);
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(check)
+    } else {
+        check()
+    }
+}
+
+fn wait_for_file<T: Send + 'static>(
+    path: &Path,
+    disk: Arc<Drive>,
+    work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let deadline = Instant::now() + FILE_CHECK;
+    let mut work: Option<FileWork<T>> = Some(Box::new(work));
+    let answer = Arc::new(Mutex::new(None));
+    let mut state = disk.status.lock();
+    loop {
+        if let Some(result) = answer.lock().take() {
+            return result;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            if work.is_none() {
+                state.file_stuck = true;
+            }
+            return Err(silent(path));
+        }
+        disk.start_file(&mut state, path, &mut work, &answer)?;
+        disk.file_changed.wait_for(&mut state, left);
+    }
+}
+
+/// Async counterpart to file_blocking, without a Tokio worker waiting for a
+/// stalled disk. The same deadline covers waiting for a turn and its reply.
+pub(crate) async fn file<T: Send + 'static>(
+    path: &Path,
+    work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let Some(root) = drive_of(path) else {
+        let path = path.to_owned();
+        return tokio::task::spawn_blocking(move || work(&path))
+            .await
+            .map_err(io::Error::other)?;
+    };
+    let disk = drive(&root);
+    let deadline = tokio::time::Instant::now() + FILE_CHECK;
+    let mut work: Option<FileWork<T>> = Some(Box::new(work));
+    let answer = Arc::new(Mutex::new(None));
+    loop {
+        let changed = disk.file_answered.notified();
+        {
+            let mut state = disk.status.lock();
+            if let Some(result) = answer.lock().take() {
+                return result;
+            }
+            disk.start_file(&mut state, path, &mut work, &answer)?;
+        }
+        if tokio::time::timeout_at(deadline, changed).await.is_err() {
+            let mut state = disk.status.lock();
+            if let Some(result) = answer.lock().take() {
+                return result;
+            }
+            if work.is_none() {
+                state.file_stuck = true;
+            }
+            return Err(silent(path));
+        }
+    }
+}
+
+fn on_disk(path: &Path) -> io::Result<std::fs::Metadata> {
+    #[cfg(test)]
+    {
+        let paused = STAT_PAUSES.lock().get(path).cloned();
+        if let Some(pause) = paused {
+            let release = pause.release.lock().take();
+            if let Some(release) = release {
+                let _ = release.recv();
+            }
+            return std::fs::metadata(&pause.actual);
+        }
+    }
+    let result = std::fs::metadata(path);
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        if let Some(root) = drive_of(path) {
+            if !root.is_dir() {
+                return Err(silent(path));
+            }
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+struct PausedStat {
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+    actual: PathBuf,
+}
+
+#[cfg(test)]
+static STAT_PAUSES: LazyLock<Mutex<HashMap<PathBuf, Arc<PausedStat>>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+pub(crate) struct StatPause(PathBuf, mpsc::Sender<()>);
+
+#[cfg(test)]
+impl StatPause {
+    pub(crate) fn release(&self) {
+        let _ = self.1.send(());
+    }
+}
+
+#[cfg(test)]
+impl Drop for StatPause {
+    fn drop(&mut self) {
+        self.release();
+        STAT_PAUSES.lock().remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pause_stat(path: PathBuf, actual: PathBuf) -> StatPause {
+    let (send, release) = mpsc::channel();
+    let root = drive_of(&path).unwrap();
+    drive(&root).status.lock().answer = Some((Instant::now(), true));
+    STAT_PAUSES.lock().insert(
+        path.clone(),
+        Arc::new(PausedStat {
+            release: Mutex::new(Some(release)),
+            actual,
+        }),
+    );
+    StatPause(path, send)
+}
+
+pub(crate) fn metadata_blocking(path: &Path) -> io::Result<std::fs::Metadata> {
+    file_blocking(path, on_disk)
+}
+
+pub(crate) async fn metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    file(path, on_disk).await
+}
+
+fn presence(path: &Path, found: io::Result<std::fs::Metadata>) -> io::Result<bool> {
+    match found {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound || drive_of(path).is_none() => {
+            Ok(false)
+        }
+        Err(_) => Err(silent(path)),
+    }
+}
+
+pub(crate) fn present_blocking(path: &Path) -> io::Result<bool> {
+    presence(path, metadata_blocking(path))
+}
+
+pub(crate) async fn present(path: &Path) -> io::Result<bool> {
+    presence(path, metadata(path).await)
 }
 
 /// Like remove_file, including NotFound, for a caller on a blocking worker.

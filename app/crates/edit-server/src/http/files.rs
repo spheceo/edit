@@ -233,29 +233,20 @@ fn none_match(given: &str, etag: &str) -> bool {
 
 /// Serves `path` for a request of `method` with `headers` (files.ts `serveFile`): 404 when it isn't a file.
 pub async fn serve_file(method: &Method, headers: &HeaderMap, path: PathBuf) -> Response {
-    let looked = {
-        let path = path.clone();
-        tokio::task::spawn_blocking(move || {
-            let meta = std::fs::metadata(&path).ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |since| since.as_secs());
-            Some(Found {
-                size: meta.len(),
-                modified,
-            })
-        })
-        .await
-        .ok()
-        .flatten()
+    let meta = match crate::drives::metadata(&path).await {
+        Ok(meta) if meta.is_file() => meta,
+        Err(why) if why.kind() == std::io::ErrorKind::TimedOut => {
+            return (StatusCode::SERVICE_UNAVAILABLE, why.to_string()).into_response();
+        }
+        _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    let Some(found) = looked else {
-        return StatusCode::NOT_FOUND.into_response();
+    let found = Found {
+        size: meta.len(),
+        modified: meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_secs()),
     };
     let last_modified = http_date(found.modified);
     let etag = etag_of(&found);
@@ -304,7 +295,25 @@ pub async fn serve_file(method: &Method, headers: &HeaderMap, path: PathBuf) -> 
     let body = if head || length == 0 {
         Body::empty()
     } else {
-        stream(path, start, length)
+        // Open external files before sending headers so a silent drive can
+        // answer this request with a retryable status.
+        let opened = if crate::drives::drive_of(&path).is_some() {
+            match crate::drives::file(&path, move |path| {
+                let mut file = std::fs::File::open(path)?;
+                file.seek(SeekFrom::Start(start))?;
+                Ok(file)
+            })
+            .await
+            {
+                Ok(file) => Some(file),
+                Err(why) => {
+                    return (StatusCode::SERVICE_UNAVAILABLE, why.to_string()).into_response()
+                }
+            }
+        } else {
+            None
+        };
+        stream(path, start, length, opened)
     };
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -313,7 +322,7 @@ pub async fn serve_file(method: &Method, headers: &HeaderMap, path: PathBuf) -> 
 }
 
 /// `length` bytes of `path` from `start`, read a piece at a time off the async workers.
-fn stream(path: PathBuf, start: u64, length: u64) -> Body {
+fn stream(path: PathBuf, start: u64, length: u64, opened: Option<std::fs::File>) -> Body {
     struct Reading {
         file: Option<std::fs::File>,
         path: PathBuf,
@@ -321,7 +330,7 @@ fn stream(path: PathBuf, start: u64, length: u64) -> Body {
         left: u64,
     }
     let state = Reading {
-        file: None,
+        file: opened,
         path,
         at: start,
         left: length,

@@ -351,7 +351,7 @@ export const api = {
   playback: (id: string) => request<PlaybackStatus>("GET", `/api/projects/${id}/playback`),
   /** What Edit.app's native preview decodes each picture from and reads each sound from, the local excerpts of streamed ones, the media cache, what each media named is in the server's edit (`of`: kind and file), and whether a file it names still comes down here (`coming`: ask again) (routes.ts `nativeSources`). */
   nativeSources: (id: string) =>
-    request<{ cache: string; sources: Record<string, string>; sounds?: Record<string, string>; excerpts?: Record<string, { from: number; to: number; path: string }[]>; of?: Record<string, string>; coming?: boolean }>("GET", `/api/projects/${id}/native-sources`),
+    request<{ cache: string; sources: Record<string, string>; sounds?: Record<string, string>; excerpts?: Record<string, { from: number; to: number; path: string }[]>; of?: Record<string, string>; unavailable?: Record<string, string>; coming?: boolean }>("GET", `/api/projects/${id}/native-sources`),
   /**
    * The viewer is at `frame` (an open, a jump, a play under way): its footage from there comes first. `playing`
    * (true while a play runs, false at its pause): the server's background work gives way to it (playing.ts).
@@ -558,6 +558,7 @@ export interface ShareState {
   version?: number;
   url?: string;
   error?: string;
+  languageFailures?: Record<string, string>;
   /** The version it puts up and whether over the one there (the server's, as it goes); `unchanged`: the latest version again, the edit as it was. */
   target?: { version: number; replace: boolean; unchanged?: true };
 }

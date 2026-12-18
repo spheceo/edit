@@ -129,6 +129,11 @@ function SyncState({ footage }: { footage: Ready | null }) {
   // Only a script's files laid out without (their parts black already): keeping them black is the answer.
   const black = missing.items.every((item) => item.link === true);
   if (missing.items.length > 0) return <MissingCloud items={missing.items} noun="file" onRetry={missing.retry} onWithout={missing.without} without={black ? keepBlack : editWithout} outcome={black ? keptBlack : editOutcome} onLink={missing.link} />;
+  if (missing.unavailable.length > 0) return (
+    <span role="status" aria-label="Footage drive isn't answering" title={missing.unavailable.map((file) => file.why).join("\n")} className="flex size-7 items-center justify-center text-warning">
+      <CloudAlert size={16} />
+    </span>
+  );
   if (footageShowing(footage)) return <FootageCloud answer={footage} />;
   if (!label) return null;
   const Icon = { ok: CloudCheck, busy: CloudSync, warn: label.text === "Read-only" ? Lock : CloudOff, bad: CloudAlert }[label.tone];

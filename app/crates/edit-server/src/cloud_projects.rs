@@ -2679,12 +2679,18 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
         persist(app).await;
         projects.emit(id);
     }
-    let missing_footage = app.store.cached(id).is_some_and(|live| {
-        live.project
-            .media
-            .iter()
-            .any(|media| media.cloud.is_some() && !Path::new(&media.path).is_file())
-    });
+    let (worker, project) = (Arc::clone(app), id.to_owned());
+    let missing_footage = tokio::task::spawn_blocking(move || {
+        worker.store.cached(&project).is_some_and(|live| {
+            live.project.media.iter().any(|media| {
+                media.cloud.is_some()
+                    && crate::drives::present_blocking(Path::new(&media.path))
+                        .is_ok_and(|here| !here)
+            })
+        })
+    })
+    .await
+    .unwrap_or(false);
     if missing_footage {
         projects.with(id, |entry| entry.want_media = true);
     }

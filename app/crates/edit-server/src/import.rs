@@ -14,7 +14,7 @@ use edit_engine::media::Probe;
 use serde_json::json;
 
 use crate::cloud_media::local_first;
-use crate::files::{is_file, now_ms};
+use crate::files::now_ms;
 use crate::media::{is_image_path, is_media_path};
 use crate::uploads::{self, Plan, Uploaded};
 use crate::App;
@@ -88,15 +88,25 @@ pub fn import_from(
     // Where each came from, by the file it became.
     let mut fetched: HashMap<String, String> = HashMap::new();
     for (given, from) in paths {
-        if let Err(reason) = crate::drives::require_blocking(Path::new(given)) {
-            errors.push(reason);
-            continue;
-        }
-        let Ok(mut path) = std::fs::canonicalize(given) else {
-            errors.push(format!("{given} is not a supported local media file"));
-            continue;
+        let source = Path::new(given);
+        let file = match crate::drives::present_blocking(source) {
+            Ok(file) => file,
+            Err(why) => {
+                errors.push(why.to_string());
+                continue;
+            }
         };
-        let file = is_file(&path);
+        let mut path = match crate::drives::file_blocking(source, |path| path.canonicalize()) {
+            Ok(path) => path,
+            Err(why) if why.kind() == std::io::ErrorKind::TimedOut => {
+                errors.push(why.to_string());
+                continue;
+            }
+            Err(_) => {
+                errors.push(format!("{given} is not a supported local media file"));
+                continue;
+            }
+        };
         if file && (is_media_path(&path) || is_image_path(&path)) {
             // Footage, sound or a picture: as it is.
         } else if file {
@@ -127,6 +137,15 @@ pub fn import_from(
                 path.display()
             ));
             continue;
+        }
+        // Catch a drive that still answers stat but stalls on opening the file.
+        if crate::drives::drive_of(&path).is_some() {
+            let opened =
+                crate::drives::file_blocking(&path, |file| std::fs::File::open(file).map(drop));
+            if let Err(why) = opened {
+                errors.push(format!("{}: {why}", path.display()));
+                continue;
+            }
         }
         match edit_engine::media::probe(&path) {
             Ok(probe) => {

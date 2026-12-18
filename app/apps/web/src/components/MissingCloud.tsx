@@ -224,7 +224,7 @@ export function useEditMissing(id: string, mediaCount: number, back: unknown) {
       const answer = await api.missingFootage(id).catch(() => null);
       if (!live) return;
       setFound(answer);
-      if (answer !== null && answer.missing.length > 0) timer = setTimeout(() => void ask(), missingTiming.pollMs);
+      if (answer !== null && (answer.missing.length > 0 || (answer.unavailable?.length ?? 0) > 0)) timer = setTimeout(() => void ask(), missingTiming.pollMs);
     };
     void ask();
     return () => {
@@ -234,6 +234,7 @@ export function useEditMissing(id: string, mediaCount: number, back: unknown) {
   }, [id, mediaCount, back]);
   return {
     items: found?.missing ?? [],
+    unavailable: found?.unavailable ?? [],
     retry: async () => setFound(await api.retryMissingFootage(id)),
     // Another link for a file laid out without: brought in behind, and asked again once it's had a moment.
     link: async (item: MissingItem, url: string) => {

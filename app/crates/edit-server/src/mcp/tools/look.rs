@@ -8,6 +8,9 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use edit_core::{Media, MediaKind, Project};
 use edit_engine::render::{self, RgbaImage};
@@ -16,6 +19,7 @@ use serde_json::Value;
 
 use super::common::{blocking, fixed, floor, live};
 use crate::effects::look::MediaFrames;
+use crate::mcp::look_wait::{until, Footage, LOOK_WAIT};
 use crate::mcp::registry::{image, int_of, text, Answer, Content, ToolCall};
 use crate::store::Live;
 use crate::App;
@@ -34,7 +38,66 @@ pub async fn draw(
     frames: Vec<i64>,
     max: u32,
 ) -> Result<(Vec<RgbaImage>, Option<String>), String> {
-    crate::cloud_media::restore_stills(app, &live.project).await;
+    draw_before(app, live, frames, max, Instant::now() + LOOK_WAIT).await
+}
+
+async fn draw_before(
+    app: &Arc<App>,
+    live: &Live,
+    frames: Vec<i64>,
+    max: u32,
+    deadline: Instant,
+) -> Result<(Vec<RgbaImage>, Option<String>), String> {
+    draw_with(app, live, frames, deadline, |live, frames| async move {
+        draw_ready(app, &live, frames, max).await
+    })
+    .await
+}
+
+async fn draw_with<T, F>(
+    app: &Arc<App>,
+    live: &Live,
+    frames: Vec<i64>,
+    deadline: Instant,
+    draw: impl FnOnce(Live, Vec<i64>) -> F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let visible: std::collections::HashSet<_> = live
+        .project
+        .clips
+        .iter()
+        .filter(|clip| {
+            frames
+                .iter()
+                .any(|f| *f >= clip.start && *f < clip.start.saturating_add(clip.duration))
+        })
+        .filter_map(|clip| clip.media_id())
+        .collect();
+    let mut project = (*live.project).clone();
+    let mut footage = Vec::new();
+    for media in project
+        .media
+        .iter_mut()
+        .filter(|m| visible.contains(m.id.as_str()) && m.kind != MediaKind::Audio)
+    {
+        let mut one = Footage::new(media);
+        let pending = one.clone();
+        until(app, deadline, &[pending], one.ready(app, media)).await?;
+        footage.push(one);
+    }
+    let mut live = live.clone();
+    live.project = Arc::new(project);
+    until(app, deadline, &footage, draw(live, frames)).await
+}
+
+async fn draw_ready(
+    app: &Arc<App>,
+    live: &Live,
+    frames: Vec<i64>,
+    max: u32,
+) -> Result<(Vec<RgbaImage>, Option<String>), String> {
     let renderer = app.frames.renderer();
     let Some((projects, shown)) = crate::effects::live::projects_for(app, live, &frames).await
     else {
@@ -68,7 +131,6 @@ pub(crate) fn caption_with(caption: String, said: Option<String>) -> String {
 // changed code or the deadline returns control to the live drawing fallback.
 async fn wait_effects(call: &ToolCall, project: &Project, frames: &[i64]) -> Result<(), String> {
     use crate::effects::render::{start_renders, Trigger};
-    use std::time::Duration;
     let ids: std::collections::HashSet<_> = project
         .clips
         .iter()
@@ -85,13 +147,23 @@ async fn wait_effects(call: &ToolCall, project: &Project, frames: &[i64]) -> Res
         .collect();
     let app = call.app.clone();
     let id = call.project.clone();
-    let pending = blocking(move || Ok(app.effects.needed(&app.store, &id))).await?;
-    let deadline = tokio::time::Instant::now()
-        + Duration::from_secs(if call.flag("wait_for_effects") == Some(true) {
-            600
+    const EFFECT_WAIT: Duration = Duration::from_secs(20);
+    const REQUESTED_EFFECT_WAIT: Duration = Duration::from_secs(600);
+    let deadline = Instant::now()
+        + if call.flag("wait_for_effects") == Some(true) {
+            REQUESTED_EFFECT_WAIT
         } else {
-            20
-        });
+            EFFECT_WAIT
+        };
+    let Ok(pending) = tokio::time::timeout_at(
+        deadline,
+        blocking(move || Ok(app.effects.needed(&app.store, &id))),
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let pending = pending?;
     for need in pending
         .into_iter()
         .filter(|n| !n.fresh && ids.contains(&n.media.id))
@@ -128,6 +200,7 @@ pub async fn render_frame(call: ToolCall) -> Answer {
         wait_effects(&call, &found.project, &[frame]).await?;
         found = live(&call.app, &call.project)?;
     }
+    let deadline = Instant::now() + LOOK_WAIT;
     let code = call
         .string("language")
         .unwrap_or_default()
@@ -141,14 +214,24 @@ pub async fn render_frame(call: ToolCall) -> Answer {
     }
     let mut mark_note = "";
     if call.flag("watermark") == Some(true) {
-        crate::channels::refresh(&call.app).await;
+        until(&call.app, deadline, &[], async {
+            crate::channels::refresh(&call.app).await;
+            Ok(())
+        })
+        .await?;
         let picked = call
             .app
             .channels
             .channel_of(found.project.channel.as_deref())
             .and_then(|c| crate::channel_marks::mark_for(&c))
             .ok_or("this project's channel has no watermark set")?;
-        let mark = crate::exports::resolve_mark(&call.app, &picked).await?;
+        let mark = until(
+            &call.app,
+            deadline,
+            &[],
+            crate::exports::resolve_mark(&call.app, &picked),
+        )
+        .await?;
         let end = found.project.duration().max(frame.saturating_add(1)).max(1);
         let spans = crate::exports::story_spans(&found.project, 0, end);
         mark_note = if spans.iter().any(|(a, b)| *a <= frame && frame < *b) {
@@ -169,7 +252,7 @@ pub async fn render_frame(call: ToolCall) -> Answer {
         .int("max_size")
         .filter(|max| *max >= 0)
         .map_or(960, |max| u32::try_from(max).unwrap_or(960));
-    let (images, said) = draw(&call.app, &found, vec![frame], max).await?;
+    let (images, said) = draw_before(&call.app, &found, vec![frame], max, deadline).await?;
     let first = images.into_iter().next().ok_or("nothing was rendered")?;
     #[allow(clippy::cast_precision_loss)]
     let caption = caption_with(
@@ -179,7 +262,13 @@ pub async fn render_frame(call: ToolCall) -> Answer {
         ),
         said,
     );
-    Ok(blocking(move || picture(&first, caption)).await?)
+    Ok(until(
+        &call.app,
+        deadline,
+        &[],
+        blocking(move || picture(&first, caption)),
+    )
+    .await?)
 }
 
 /// The sheet's budget and columns as the tool's arguments ask (edit_tools.ts `sheetSpec`).
@@ -242,6 +331,7 @@ async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
     } else {
         found
     };
+    let deadline = Instant::now() + LOOK_WAIT;
     let settings = &found.project.settings;
     let mut content = Vec::new();
     let mut said_effects = None;
@@ -263,7 +353,7 @@ async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
             frames.len(),
             sheet::budget_for(frames.len(), true),
         );
-        let (images, said) = draw(&call.app, found, frames.to_vec(), side).await?;
+        let (images, said) = draw_before(&call.app, found, frames.to_vec(), side, deadline).await?;
         if images.is_empty() {
             return Err("nothing was rendered".into());
         }
@@ -277,13 +367,18 @@ async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
             fixed(times.last().copied().unwrap_or(0.0), 2)
         );
         content.extend(
-            blocking(move || {
-                let labels: Vec<String> = (first..first + images.len())
-                    .map(|n| n.to_string())
-                    .collect();
-                let composed = sheet::compose(&images, &labels, Some(&times), &plan);
-                picture(&composed, caption)
-            })
+            until(
+                &call.app,
+                deadline,
+                &[],
+                blocking(move || {
+                    let labels: Vec<String> = (first..first + images.len())
+                        .map(|n| n.to_string())
+                        .collect();
+                    let composed = sheet::compose(&images, &labels, Some(&times), &plan);
+                    picture(&composed, caption)
+                }),
+            )
             .await?,
         );
     }
@@ -375,6 +470,7 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
     } else {
         found
     };
+    let deadline = Instant::now() + LOOK_WAIT;
     let count = frames.len();
     let (budget, columns) = sheet_args(&call, count);
     let settings = &found.project.settings;
@@ -387,7 +483,7 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
     );
     let side =
         crate::effects::live::cell_side(settings.width, settings.height, frames.len(), budget);
-    let (images, said) = draw(&call.app, &found, frames.clone(), side).await?;
+    let (images, said) = draw_before(&call.app, &found, frames.clone(), side, deadline).await?;
     if images.is_empty() {
         return Err("nothing was rendered".into());
     }
@@ -404,11 +500,16 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
         ),
         said,
     );
-    Ok(blocking(move || {
-        let labels: Vec<String> = (1..=images.len()).map(|n| n.to_string()).collect();
-        let composed = sheet::compose(&images, &labels, Some(&times), &plan);
-        picture(&composed, caption)
-    })
+    Ok(until(
+        &call.app,
+        deadline,
+        &[],
+        blocking(move || {
+            let labels: Vec<String> = (1..=images.len()).map(|n| n.to_string()).collect();
+            let composed = sheet::compose(&images, &labels, Some(&times), &plan);
+            picture(&composed, caption)
+        }),
+    )
     .await?)
 }
 
@@ -525,19 +626,32 @@ fn media_sheet(
 }
 
 pub async fn look_at_media(call: ToolCall) -> Answer {
+    let deadline = Instant::now() + LOOK_WAIT;
     let found = live(&call.app, &call.project)?;
-    let (media, label) = match call
+    let (mut media, label) = match call
         .string("path")
         .map(str::trim)
         .filter(|path| !path.is_empty())
     {
         Some(path) => {
             let file = crate::files::expand_home(path);
-            if !crate::files::is_file(&file) {
-                return Err(format!("no file at {}", file.display()).into());
-            }
-            let probe_path = file.clone();
-            let probed = blocking(move || edit_engine::media::probe(&probe_path)).await?;
+            let footage = [Footage::for_path(&file)];
+            let probed = until(&call.app, deadline, &footage, async {
+                if !crate::drives::present(&file)
+                    .await
+                    .map_err(|why| why.to_string())?
+                {
+                    return Err(format!("no file at {}", file.display()));
+                }
+                if crate::drives::drive_of(&file).is_some() {
+                    crate::drives::file(&file, |path| std::fs::File::open(path).map(drop))
+                        .await
+                        .map_err(|why| why.to_string())?;
+                }
+                let probe_path = file.clone();
+                blocking(move || edit_engine::media::probe(&probe_path)).await
+            })
+            .await?;
             let name = file
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -566,6 +680,24 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
             (media, id.to_owned())
         }
     };
+    let mut footage = Footage::new(&media);
+    let pending = footage.clone();
+    until(
+        &call.app,
+        deadline,
+        &[pending],
+        footage.ready(&call.app, &mut media),
+    )
+    .await?;
+    let app = Arc::clone(&call.app);
+    let answer = until(&app, deadline, &[footage], async move {
+        Ok(look_at_ready(&call, media, label).await)
+    })
+    .await?;
+    answer
+}
+
+async fn look_at_ready(call: &ToolCall, media: Media, label: String) -> Answer {
     let start = call.number("start").unwrap_or(0.0).max(0.0);
     let long = if media.kind == MediaKind::Image {
         0.0
@@ -591,7 +723,7 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
             .clamp(1, 24),
     )
     .unwrap_or(12);
-    let zoom = Zoom::of(&call, &media)?;
+    let zoom = Zoom::of(call, &media)?;
     let source = MediaFrames::new(&call.app, &call.project, media).await;
     let media = &source.media;
     let cache = call.app.store.cache_dir();
@@ -599,9 +731,9 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
         || call.string("detail") == Some("full")
         || call.args.get("times").is_some_and(Value::is_array)
     {
-        return study(&call, source, start, end, count).await;
+        return study(call, source, start, end, count).await;
     }
-    let (budget, columns) = sheet_args(&call, count);
+    let (budget, columns) = sheet_args(call, count);
     let fps = if media.kind == MediaKind::Video && media.fps > 0.0 {
         media.fps
     } else {
@@ -827,3 +959,6 @@ pub fn ints(values: Option<&Value>) -> Vec<i64> {
         .map(|values| values.iter().filter_map(int_of).collect())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod wait_tests;

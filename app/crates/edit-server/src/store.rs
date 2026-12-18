@@ -386,7 +386,8 @@ impl Store {
                 .unwrap_or_default();
             let modified_ms = u64::try_from(modified.as_millis()).unwrap_or(u64::MAX);
             seen.push(id.clone());
-            if let Some(live) = self.projects.lock().get(&id) {
+            let live = self.cached(&id);
+            if let Some(live) = live {
                 out.push(summary_of(&live.project, modified_ms));
                 continue;
             }
@@ -1022,7 +1023,7 @@ fn summary_of(project: &Project, modified_ms: u64) -> ProjectSummary {
         .collect();
     let (mut missing, mut remote) = (0, 0);
     for media in &used_media {
-        if is_file(Path::new(&media.path)) {
+        if !crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here) {
             continue;
         }
         if media.cloud.is_some() {

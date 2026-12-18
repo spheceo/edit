@@ -625,7 +625,7 @@ pub fn other_keys(dir: &Path) -> Vec<String> {
 }
 
 fn media_key(source: &str) -> String {
-    edit_engine::media::media_key(Path::new(source))
+    crate::media::source_key(Path::new(source))
 }
 
 /// A small MP4 of the window with its sound: 360p at 1 fps. From the media's light preview (`cache`) when it has one.
@@ -640,6 +640,20 @@ pub async fn cut(
         let sound = cache.join("preview.m4a");
         (light.is_file() && sound.is_file()).then_some((light, sound))
     });
+    if preview.is_none() {
+        let path = Path::new(source);
+        if crate::drives::drive_of(path).is_some() {
+            if !crate::drives::present(path)
+                .await
+                .map_err(|why| why.to_string())?
+            {
+                return Err(format!("{source} is missing"));
+            }
+            crate::drives::file(path, |path| std::fs::File::open(path).map(drop))
+                .await
+                .map_err(|why| why.to_string())?;
+        }
+    }
     let _slot = CUTS
         .acquire()
         .await
@@ -879,7 +893,16 @@ pub async fn watch_window(
     force: bool,
     input: &str,
 ) -> Result<(Answer, f64, bool), String> {
-    let own = media_key(source);
+    let path = Path::new(source);
+    if crate::drives::drive_of(path).is_some() {
+        crate::drives::present(path)
+            .await
+            .map_err(|why| why.to_string())?;
+    }
+    let source_path = source.to_owned();
+    let own = tokio::task::spawn_blocking(move || media_key(&source_path))
+        .await
+        .map_err(|why| why.to_string())?;
     let key = cache_key(&own, window, lines, MODEL);
     let cached = dir.join(format!("{key}.json"));
     if !force {
@@ -1742,17 +1765,23 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         .iter()
         .filter_map(|id| project.media(id).cloned())
         .collect();
+    for media in &medias {
+        let path = Path::new(&media.path);
+        if crate::drives::drive_of(path).is_some() {
+            crate::drives::present(path)
+                .await
+                .map_err(|why| why.to_string())?;
+        }
+    }
     let fetched = if options.background {
         // A project can grow while its first words are coming in. Never start
         // a paid transcription, refinement or revoicing from this read.
-        let paths: Vec<_> = medias
-            .iter()
-            .map(|m| app.media.paths(&m.path).transcript)
-            .collect();
+        let owner = Arc::clone(app);
+        let paths: Vec<_> = medias.iter().map(|media| media.path.clone()).collect();
         let cached = tokio::task::spawn_blocking(move || {
             paths
                 .iter()
-                .map(|p| Transcript::read(p))
+                .map(|source| Transcript::read(&owner.media.paths(source).transcript))
                 .collect::<Option<Vec<_>>>()
         })
         .await
@@ -2533,12 +2562,14 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
             let Some(media) = project.media(&part.media) else {
                 continue;
             };
-            let path = app.media.paths(&media.path).transcript;
-            let transcript = tokio::task::spawn_blocking(move || read_transcript_now(path))
-                .await
-                .ok()
-                .flatten()
-                .or_else(|| transcripts.get(&part.media).cloned());
+            let (owner, source) = (Arc::clone(app), media.path.clone());
+            let transcript = tokio::task::spawn_blocking(move || {
+                read_transcript_now(owner.media.paths(&source).transcript)
+            })
+            .await
+            .ok()
+            .flatten()
+            .or_else(|| transcripts.get(&part.media).cloned());
             let Some(transcript) = transcript else {
                 continue;
             };
@@ -2676,12 +2707,13 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                     let Some(media) = current.project.media(id) else {
                         continue;
                     };
-                    let path = app.media.paths(&media.path).transcript;
-                    if let Some(read) =
-                        tokio::task::spawn_blocking(move || read_transcript_now(path))
-                            .await
-                            .ok()
-                            .flatten()
+                    let (owner, source) = (Arc::clone(app), media.path.clone());
+                    if let Some(read) = tokio::task::spawn_blocking(move || {
+                        read_transcript_now(owner.media.paths(&source).transcript)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                     {
                         *transcript = read;
                     }

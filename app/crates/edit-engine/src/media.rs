@@ -287,9 +287,14 @@ pub fn analyse_from(path: &Path, read: Option<PathBuf>) {
 
 /// The file an analysis of `path` decodes.
 pub fn analysis_input(path: &Path) -> PathBuf {
+    analysis_input_with_key(path, &media_key(path))
+}
+
+/// Looks up an analysis source using an identity already read by the caller.
+pub fn analysis_input_with_key(path: &Path, key: &str) -> PathBuf {
     read_instead()
         .lock()
-        .get(&media_key(path))
+        .get(key)
         .cloned()
         .unwrap_or_else(|| path.to_path_buf())
 }
@@ -312,10 +317,14 @@ pub fn media_key(path: &Path) -> String {
 
 /// The key of `file` (its size and modification time) under `name`.
 pub fn key_of(name: &Path, file: &Path) -> String {
-    let meta = std::fs::metadata(file).ok();
+    key_with_metadata(name, std::fs::metadata(file).ok().as_ref())
+}
+
+/// The cache key when the caller already checked the file's metadata.
+pub fn key_with_metadata(name: &Path, meta: Option<&std::fs::Metadata>) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     name.hash(&mut hasher);
-    meta.as_ref().map(|meta| meta.len()).hash(&mut hasher);
+    meta.map(std::fs::Metadata::len).hash(&mut hasher);
     meta.and_then(|meta| meta.modified().ok()).hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }

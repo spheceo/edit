@@ -561,7 +561,10 @@ async fn copy_media_bytes(
     target: &Path,
 ) -> Result<(), String> {
     let path = PathBuf::from(&media.path);
-    if crate::files::is_file(&path) {
+    if crate::drives::present(&path)
+        .await
+        .map_err(|why| why.to_string())?
+    {
         let target = target.to_path_buf();
         return blocking(move || {
             std::fs::copy(&path, &target)
@@ -575,7 +578,7 @@ async fn copy_media_bytes(
             let cache = app.store.cache_dir();
             let key = original.clone();
             let local =
-                blocking(move || Ok(crate::cloud_media::local_original(&cache, &key, true)))
+                blocking(move || crate::cloud_media::local_original_checked(&cache, &key, true))
                     .await?;
             if let Some(local) = local {
                 let target = target.to_path_buf();
@@ -777,7 +780,7 @@ async fn media_with(app: &Arc<App>, project: &edit_core::Project, sha256: &str) 
     }
     for media in &project.media {
         let path = PathBuf::from(&media.path);
-        if media.kind != MediaKind::Audio || !crate::files::is_file(&path) {
+        if media.kind != MediaKind::Audio || !crate::drives::present(&path).await.unwrap_or(false) {
             continue;
         }
         if sha256_of(app, &path).await.is_ok_and(|sha| sha == sha256) {

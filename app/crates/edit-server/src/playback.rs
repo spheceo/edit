@@ -1512,7 +1512,8 @@ pub fn ready_stretches(project: &Project) -> Vec<(i64, i64)> {
                 .media
                 .iter()
                 .find(|media| Some(media.id.as_str()) == clip.media_id())?;
-            let away = media.cloud.is_some() && !is_file(Path::new(&media.path));
+            let away = media.cloud.is_some()
+                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here);
             away.then_some((clip.start, clip.start + clip.duration))
         })
         .collect();

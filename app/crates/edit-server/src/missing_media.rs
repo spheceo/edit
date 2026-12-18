@@ -1,6 +1,8 @@
 //! An edit's footage that isn't here (apps/server/src/missing_media.ts): a file no longer on this machine with no
 //! cloud copy. The top bar's cloud says it with Retry now and Go on without it; Edit tries again by itself meanwhile
 //! (failure.rs's passing schedule, from one row a project in the job table, `media:<id>`); export waits for it.
+//! A silent drive appears under `unavailable` and is checked again when the
+//! page polls. Its files aren't candidates for a relink or for going on without.
 //! Going on without a file is remembered per file (`<home>/footage-gone-without.json`) and never asked again.
 //!
 //!   GET  /api/projects/{id}/missing                  {used, missing: [{id, name, path, asked?}]}
@@ -20,7 +22,7 @@ use serde_json::{json, Map, Value};
 
 use crate::diag;
 use crate::failure::{self, Kind};
-use crate::files::{is_file, now_ms, write_atomic};
+use crate::files::{now_ms, write_atomic};
 use crate::jobs::{self, Job, Resume, Resumers, Settled, State};
 use crate::App;
 
@@ -97,7 +99,10 @@ pub fn missing_media(project: &Project) -> Vec<&Media> {
         .media
         .iter()
         .filter(|media| used.contains(media.id.as_str()))
-        .filter(|media| media.cloud.is_none() && !is_file(Path::new(&media.path)))
+        .filter(|media| {
+            media.cloud.is_none()
+                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here)
+        })
         .collect()
 }
 
@@ -135,8 +140,27 @@ pub fn line(names: &[&str]) -> String {
     )
 }
 
+/// A temporarily silent drive holds work without sending it into missing-file recovery.
+pub(crate) fn drive_hold(project: &Project) -> Option<String> {
+    let used = used_ids(project);
+    project
+        .media
+        .iter()
+        .filter(|media| used.contains(media.id.as_str()))
+        .find_map(|media| {
+            let path = Path::new(&media.path);
+            crate::drives::drive_of(path)?;
+            crate::drives::present_blocking(path)
+                .err()
+                .map(|why| why.to_string())
+        })
+}
+
 /// Why an export of `project` waits, or `None` when its footage is all here (or gone on without).
 pub fn held(home: &Path, project: &Project) -> Option<String> {
+    if let Some(why) = drive_hold(project) {
+        return Some(format!("The export waits: {why}"));
+    }
     let (_, missing) = missing_of(home, project, false);
     if missing.is_empty() {
         return None;
@@ -155,7 +179,10 @@ pub fn playable(home: &Path, project: &Project) -> Project {
     let gone: HashSet<&str> = project
         .media
         .iter()
-        .filter(|media| without.contains(&media.id) && !is_file(Path::new(&media.path)))
+        .filter(|media| {
+            without.contains(&media.id)
+                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here)
+        })
         .map(|media| media.id.as_str())
         .collect();
     if gone.is_empty()
@@ -249,38 +276,56 @@ fn broken(why: &str) -> bool {
 pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
     let live = app.store.get(id)?;
     let home = app.store.home();
-    let (used, missing) = missing_of(home, &live.project, false);
-    let files = crate::project_state::unanswered_files(&live.project);
-    if follow
-        && (!missing.is_empty()
-            || files.iter().any(|(_, _, why)| !broken(why))
-            || !missing_of(home, &live.project, true).1.is_empty())
-    {
-        keep_trying(app, id);
-    }
-    // A file gone from this machine with no cloud copy is the person's to put back.
-    let local: HashSet<&str> = missing_media(&live.project)
-        .iter()
-        .map(|media| media.id.as_str())
-        .collect();
-    let mut rows: Vec<Value> = missing
-        .iter()
-        .map(|media| {
-            let mut row = json!({"id": media.id, "name": media.name, "path": media.path});
-            if let (true, Some(fields)) = (local.contains(media.id.as_str()), row.as_object_mut()) {
-                fields.insert("asked".to_owned(), json!(true));
+    let used_ids = used_ids(&live.project);
+    let waived = waived(home, id);
+    let mut rows = Vec::new();
+    let mut unavailable = Vec::new();
+    let mut used = 0;
+    let mut retry = false;
+    for media in &live.project.media {
+        if !used_ids.contains(media.id.as_str()) {
+            continue;
+        }
+        used += 1;
+        match crate::drives::present_blocking(Path::new(&media.path)) {
+            Ok(false) if media.cloud.is_none() && !made_here(home, media) => {
+                retry = true;
+                if !waived.contains(&media.id) {
+                    rows.push(json!({"id": media.id, "name": media.name, "path": media.path, "asked": true}));
+                }
             }
-            row
-        })
-        .collect();
-    for (file, name, why) in files {
-        let mut row = json!({"id":format!("file:{file}"),"name":name,"path":file,"asked":true,"link":true,"why":why});
+            Err(why) => unavailable.push(json!({
+                "id": media.id, "name": media.name, "path": media.path, "why": why.to_string()
+            })),
+            _ => {}
+        }
+    }
+    for (file, name, why) in crate::project_state::unanswered_files(&live.project) {
+        let ref_id = format!("file:{file}");
+        let path = Path::new(&file);
+        if crate::drives::drive_of(path).is_some() {
+            if let Err(why) = crate::drives::present_blocking(path) {
+                unavailable
+                    .push(json!({"id":ref_id,"name":name,"path":file,"why":why.to_string()}));
+                continue;
+            }
+        }
+        retry |= !broken(&why);
+        let mut row =
+            json!({"id":ref_id,"name":name,"path":file,"asked":true,"link":true,"why":why});
         if let (true, Some(fields)) = (broken(&why), row.as_object_mut()) {
             fields.insert("same".into(), json!(true));
         }
         rows.push(row);
     }
-    Some(json!({ "used": used, "missing": rows }))
+    if follow && retry {
+        keep_trying(app, id);
+    }
+    let mut answer = json!({ "used": used, "missing": rows });
+    if let Some(fields) = answer.as_object_mut().filter(|_| !unavailable.is_empty()) {
+        fields.insert("unavailable".to_owned(), json!(unavailable));
+    }
+    Some(answer)
 }
 
 /// Tries `id`'s missing footage again: asked again, and tried later if anything is still missing.
@@ -290,6 +335,10 @@ pub async fn try_again(app: &Arc<App>, id: &str) -> Option<Value> {
     crate::cloud_media::recover::check(app, &mut project).await;
     for (file, name, why) in crate::project_state::unanswered_files(&live.project) {
         if broken(&why) {
+            continue;
+        }
+        let path = Path::new(&file);
+        if crate::drives::drive_of(path).is_some() && crate::drives::present(path).await.is_err() {
             continue;
         }
         if let Err(error) = crate::project_script::refill::retry(app, id, &file).await {
@@ -358,11 +407,18 @@ pub fn go_without(app: &App, id: &str, media: &str) -> Result<(), Without> {
         if file == "*" {
             return Err(Without::NoMedia);
         }
+        let path = Path::new(file);
+        if crate::drives::drive_of(path).is_some() {
+            crate::drives::present_blocking(path)
+                .map_err(|why| Without::Failed(why.to_string()))?;
+        }
         return crate::project_script::refill::keep_black(app, id, file).map_err(Without::Failed);
     }
     let Some(found) = live.project.media(media) else {
         return Err(Without::NoMedia);
     };
+    crate::drives::present_blocking(Path::new(&found.path))
+        .map_err(|why| Without::Failed(why.to_string()))?;
     let home = app.store.home();
     let mut all = read_waived(home);
     let list = all.entry(id.to_owned()).or_default();

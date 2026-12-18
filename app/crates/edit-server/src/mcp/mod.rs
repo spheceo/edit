@@ -8,10 +8,11 @@
 //! works on, add-on gating, media swapped for what replaced it, pictures kept as files, long tools run once). The
 //! tools themselves are `tools`; the per-token servers of script mode, Ideas and Thumbnails are `scoped`.
 //!
-//! Guest-driven turns are limited by review_guard. Not here yet: a project brought here from
-//! the cloud on first call (S5), Edit's own agent's running turn said to outside clients (S6b's `agent_running`).
+//! Guest-driven turns are limited by review_guard. Footage looks bring a cloud-only project here
+//! through the same read-only fetch as the editor before they start drawing.
 
 pub mod instructions;
+mod look_wait;
 pub mod registry;
 mod review_guard;
 pub mod scoped;
@@ -629,7 +630,30 @@ pub async fn call(
         return run_guarded(name, registered.handler, call).await;
     }
     let named = target_project(scope.as_deref(), asked.as_deref(), name)?;
-    let project = app.store.resolve(named.as_deref())?;
+    let look = matches!(name, "contact_sheet" | "render_frame" | "look_at_media");
+    let project = if look {
+        let worker = Arc::clone(app);
+        look_wait::until(
+            app,
+            tokio::time::Instant::now() + look_wait::LOOK_WAIT,
+            &[],
+            async move {
+                if let Some(id) = named.as_deref() {
+                    if worker.cloud_projects.on() {
+                        crate::cloud_projects::fetch_here(&worker, id)
+                            .await
+                            .map_err(|why| why.message)?;
+                    }
+                }
+                tokio::task::spawn_blocking(move || worker.store.resolve(named.as_deref()))
+                    .await
+                    .map_err(|why| why.to_string())?
+            },
+        )
+        .await?
+    } else {
+        app.store.resolve(named.as_deref())?
+    };
     let Some(registered) = registered else {
         if registry::is_declared(name) {
             return Err(format!("{name} is not available").into());
@@ -684,7 +708,21 @@ pub async fn call(
         let note = swap_note;
         match answer {
             Ok(content) => {
-                let mut content = with_picture_files(&pictures, &for_project, content);
+                let mut content = if look {
+                    // Keeping the picture for the person has its own bound after the look.
+                    const KEEP_PICTURES: Duration = Duration::from_secs(5);
+                    tokio::time::timeout(
+                        KEEP_PICTURES,
+                        tokio::task::spawn_blocking(move || {
+                            with_picture_files(&pictures, &for_project, content)
+                        }),
+                    )
+                    .await
+                    .map_err(|_| "saving the look's pictures took over five seconds")?
+                    .map_err(|why| why.to_string())?
+                } else {
+                    with_picture_files(&pictures, &for_project, content)
+                };
                 if !note.is_empty() {
                     content.push(Content::Text(format!("({note})")));
                 }

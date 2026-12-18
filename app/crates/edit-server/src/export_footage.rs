@@ -11,8 +11,6 @@ use std::path::Path;
 use edit_core::{ClipContent, Media, Project};
 use serde_json::{json, Map, Value};
 
-use crate::files::is_file;
-
 /// The media of project `id` the person went on without.
 fn waived(home: &Path, id: &str) -> Vec<String> {
     std::fs::read(home.join("footage-gone-without.json"))
@@ -60,13 +58,19 @@ fn missing<'a>(home: &Path, project: &'a Project) -> Vec<&'a Media> {
         .media
         .iter()
         .filter(|media| used.contains(media.id.as_str()))
-        .filter(|media| media.cloud.is_none() && !is_file(Path::new(&media.path)))
+        .filter(|media| {
+            media.cloud.is_none()
+                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here)
+        })
         .filter(|media| !made_here(home, media) && !left.contains(&media.id))
         .collect()
 }
 
 /// Why an export of `project` waits, or `None` when its footage is all here (or gone on without).
 pub fn held(home: &Path, project: &Project) -> Option<String> {
+    if let Some(why) = crate::missing_media::drive_hold(project) {
+        return Some(format!("The export waits: {why}"));
+    }
     let names: Vec<&str> = missing(home, project)
         .iter()
         .map(|media| media.name.as_str())
@@ -93,7 +97,10 @@ pub fn playable(home: &Path, project: &Project) -> Project {
     let gone: HashSet<&str> = project
         .media
         .iter()
-        .filter(|media| without.contains(&media.id) && !is_file(Path::new(&media.path)))
+        .filter(|media| {
+            without.contains(&media.id)
+                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here)
+        })
         .map(|media| media.id.as_str())
         .collect();
     if gone.is_empty() {

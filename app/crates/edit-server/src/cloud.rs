@@ -1505,16 +1505,13 @@ impl Cloud {
         if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
             return Err(CloudError::Local("the upload was cancelled".to_owned()));
         }
-        let opening = path.to_path_buf();
-        let (file, meta) = blocking(move || {
-            let file = std::fs::File::open(&opening)
-                .map_err(|error| CloudError::Local(io_message(&error, &opening)))?;
-            let meta = file
-                .metadata()
-                .map_err(|error| CloudError::Local(io_message(&error, &opening)))?;
-            Ok::<_, CloudError>((file, meta))
+        let (file, meta) = crate::drives::file(path, |path| {
+            let file = std::fs::File::open(path)?;
+            let meta = file.metadata()?;
+            Ok((file, meta))
         })
-        .await??;
+        .await
+        .map_err(|error| CloudError::Local(io_message(&error, path)))?;
         let size = meta.len();
         let mtime = mtime_ms(&meta);
         let source = Source::File(Arc::new(file), path.to_path_buf());
@@ -1542,8 +1539,12 @@ impl Cloud {
                     .await?;
             }
         }
-        let checking = path.to_path_buf();
-        let now = blocking(move || std::fs::metadata(&checking)).await?;
+        let now = crate::drives::metadata(path).await;
+        if let Err(why) = &now {
+            if why.kind() == std::io::ErrorKind::TimedOut {
+                return Err(CloudError::Local(why.to_string()));
+            }
+        }
         let changed = now.map_or(true, |now| {
             now.len() != size || now.modified().ok() != meta.modified().ok()
         });

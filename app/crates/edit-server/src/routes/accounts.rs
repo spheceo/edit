@@ -61,12 +61,15 @@ async fn check(State(app): State<Arc<App>>) -> Response {
 
 async fn callback(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Response {
     let (ok, said) = app.accounts.finish(query.as_deref().unwrap_or("")).await;
-    // Edit's window isn't this server's to bring forward yet (the native window comes over later): the page's
-    // button goes back.
-    let window_open = false;
+    let window_open = focus_after_sign_in(&app.platform.window, ok);
     let message = if ok {
         let email = app.accounts.email().unwrap_or_else(|| "you".to_owned());
-        format!("Signed in as {email}. You can go back to Edit.")
+        let next = if window_open {
+            "Back to Edit…"
+        } else {
+            "You can go back to Edit."
+        };
+        format!("Signed in as {email}. {next}")
     } else {
         said
     };
@@ -90,4 +93,29 @@ async fn callback(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Res
         page,
     )
         .into_response()
+}
+
+// Dec 18: successful browser sign-in stopped bringing the native window forward.
+fn focus_after_sign_in(window: &crate::window::Window, ok: bool) -> bool {
+    let open = ok && window.attached();
+    if ok {
+        window.focus();
+    }
+    open
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sign_in_focuses_an_attached_window_and_leaves_the_browser_open_headless() {
+    use crate::window::{Asking, Window};
+    let headless = Window::default();
+    assert!(!focus_after_sign_in(&headless, true));
+
+    let window = Window::default();
+    window.set_hold(std::time::Duration::ZERO);
+    window.next(Asking::default(), "build").await;
+    assert!(!focus_after_sign_in(&window, false));
+    assert!(!window.next(Asking::default(), "build").await.focus);
+    assert!(focus_after_sign_in(&window, true));
+    assert!(window.next(Asking::default(), "build").await.focus);
 }

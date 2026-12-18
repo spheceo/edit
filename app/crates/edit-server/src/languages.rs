@@ -256,10 +256,13 @@ pub async fn translate_until(
                 .store
                 .get(id)
                 .map_or_else(|| "The edit".to_owned(), |live| live.project.name.clone());
-            crate::events::notify(
-                &format!("{} is ready", language_name(code)),
-                &format!("{name}: {}", said(report)),
-            );
+            // Dec 18: raw system notices opened Script Editor and bypassed the Dock badge.
+            app.platform.window.notify(crate::window::Notice {
+                key: format!("language:{id}:{code}"),
+                title: format!("{} is ready", language_name(code)),
+                body: crate::window::notices::line(&format!("{name}: {}", said(report))),
+                path: format!("/p/{id}"),
+            });
         }
         Err(error) => {
             FAILURES.lock().insert(key, error.clone());

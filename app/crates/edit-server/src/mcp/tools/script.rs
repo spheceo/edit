@@ -744,16 +744,13 @@ async fn reset_edit(call: ToolCall) -> Answer {
     } else {
         project.name.as_str()
     };
-    events.emit_value(&json!({
-        "type": "notice",
-        "how": "toast",
-        "notice": {
-            "key": format!("reset:{}:{}", call.project, crate::files::now_ms()),
-            "title": "The agent needs you",
-            "body": format!("{name}: it asks to reset the edit"),
-            "path": format!("/p/{}", call.project),
-        },
-    }));
+    // Dec 18: reset requests only sent a toast, bypassing the Dock badge and system notices.
+    call.app.platform.window.notify(crate::window::Notice {
+        key: format!("reset:{}:{}", call.project, crate::files::now_ms()),
+        title: "The agent needs you".into(),
+        body: format!("{name}: it asks to reset the edit"),
+        path: format!("/p/{}", call.project),
+    });
     let wait = *RESET_WAIT.lock();
     let accepted = matches!(tokio::time::timeout(wait, answered).await, Ok(Ok(true)));
     // A timed-out receiver is gone. Never decline a newer question that replaced it.

@@ -807,6 +807,18 @@ async fn first_prompts_wait_for_a_slot_and_go_oldest_first() {
 
     live.say(&busy, "[slow 60] busy work").await;
     live.until_chat(&busy, "the turn to run", running).await;
+    let (status, response) = live
+        .send(
+            reqwest::Method::POST,
+            &format!("/api/channels/other/projects/{busy}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, 409, "{response}");
+    assert!(
+        response.to_string().contains("Its agent is working"),
+        "{response}"
+    );
     live.post(
         &format!("/api/projects/{older}/first-prompt"),
         json!({ "text": "first for older" }),

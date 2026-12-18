@@ -273,6 +273,22 @@ async fn videos(
     Ok(ok(channels::videos_of(&app, youtube, order, 25).await?))
 }
 
+/// Dec 18: The port allowed a channel change during a turn, changing the agent's teaching mid-edit.
+fn check_move_turn(app: &App, id: &str) -> ApiResult<()> {
+    if app
+        .agent
+        .running_projects()
+        .iter()
+        .any(|project| project == id)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Its agent is working: move it once the turn is done.",
+        ));
+    }
+    Ok(())
+}
+
 async fn move_project(
     State(app): State<Arc<App>>,
     Path((key, id)): Path<(String, String)>,
@@ -287,6 +303,7 @@ async fn move_project(
             "This edit isn't on this computer: open it here once, then move it.",
         ));
     };
+    check_move_turn(&app, &id)?;
     let has_channel = found
         .project
         .channel
@@ -310,13 +327,15 @@ async fn move_project(
     let moved = {
         let app = Arc::clone(&app);
         blocking(move || {
-            app.store.update(&id, "channel", |project| {
-                project.channel = Some(channel_key.clone());
-                Ok(())
-            })
+            check_move_turn(&app, &id)?;
+            app.store
+                .update(&id, "channel", |project| {
+                    project.channel = Some(channel_key.clone());
+                    Ok(())
+                })
+                .map_err(bad)
         })
-        .await?
-        .map_err(bad)?
+        .await??
     };
     app.channels.forget();
     diag::info(

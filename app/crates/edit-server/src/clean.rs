@@ -32,6 +32,7 @@
 //!
 //! Source files and reusable chunks are pinned through the job and counted
 //! before detection. File-level room checks run again before the encoder.
+//! A project's clean or detection job logs the total Vision refusals across its files.
 
 pub(crate) mod prepare;
 mod room;
@@ -633,6 +634,17 @@ pub fn detect_file(
     cancel: Option<&AtomicBool>,
     progress: impl Fn(f64) + Sync,
 ) -> Result<Detected, String> {
+    detect_file_with_refusals(app, path, force, cancel, None, progress)
+}
+
+fn detect_file_with_refusals(
+    app: &App,
+    path: &str,
+    force: bool,
+    cancel: Option<&AtomicBool>,
+    refusals: Option<&mut engine::VisionRefusals>,
+    progress: impl Fn(f64) + Sync,
+) -> Result<Detected, String> {
     let scan = app.cleans.scan(state_path(app, path));
     let _guard = loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -654,7 +666,11 @@ pub fn detect_file(
         }
     }
     let out = edit_engine::util::catch("detecting overlays", || {
-        engine::detect_video(Path::new(path), cancel, progress)
+        if let Some(refusals) = refusals {
+            engine::detect_video_counting_refusals(Path::new(path), cancel, progress, refusals)
+        } else {
+            engine::detect_video(Path::new(path), cancel, progress)
+        }
     })
     .and_then(|done| done)?;
     let detections = match serde_json::to_value(&out.detections) {
@@ -1264,6 +1280,7 @@ pub fn detect_project_media(
     let flag = Arc::new(AtomicBool::new(false));
     let run = uuid();
     app.cleans.register(&key, &run, &flag);
+    let mut vision = engine::VisionRefusals::default();
     let result = (|| -> Result<Vec<DetectSummary>, String> {
         let mut out = Vec::new();
         for (at, media) in targets.iter().enumerate() {
@@ -1279,17 +1296,24 @@ pub fn detect_project_media(
             );
             let source = local_original_path(app, media)?;
             let said = Mutex::new(-1_i64);
-            let found = detect_file(app, &source, force, Some(&flag), |fraction| {
-                let percent =
-                    (((at as f64 + fraction) / count.max(1) as f64) * 100.0).floor() as i64;
-                let mut last = said.lock();
-                if percent != *last {
-                    *last = percent;
-                    app.jobs
-                        .patch(&key, obj(json!({"fraction": fraction, "percent": percent})));
-                }
-                app.jobs.progressed(&key);
-            })?;
+            let found = detect_file_with_refusals(
+                app,
+                &source,
+                force,
+                Some(&flag),
+                Some(&mut vision),
+                |fraction| {
+                    let percent =
+                        (((at as f64 + fraction) / count.max(1) as f64) * 100.0).floor() as i64;
+                    let mut last = said.lock();
+                    if percent != *last {
+                        *last = percent;
+                        app.jobs
+                            .patch(&key, obj(json!({"fraction": fraction, "percent": percent})));
+                    }
+                    app.jobs.progressed(&key);
+                },
+            )?;
             let state = read_state(app, &source);
             out.push(DetectSummary {
                 media_id: media.id.clone(),
@@ -1304,6 +1328,7 @@ pub fn detect_project_media(
         }
         Ok(out)
     })();
+    vision.warn(&key);
     app.cleans.unregister(&key, &run);
     match &result {
         Ok(_) => app.jobs.settle_with(
@@ -2613,6 +2638,7 @@ pub fn clean_project_media(
     });
     let aborted = || flag.load(Ordering::Acquire);
 
+    let mut vision = engine::VisionRefusals::default();
     let outcome = (|| -> Result<Vec<Item>, String> {
         let mut results: Vec<Item> = carried.items.clone();
         // A second run under this key replaces the one before it.
@@ -2703,17 +2729,24 @@ pub fn clean_project_media(
                 Some(state) => state.detections.clone(),
                 None => {
                     let said = Mutex::new(-1_i64);
-                    detect_file(app, &src, false, Some(&flag), |fraction| {
-                        let percent = run.percent_at(
-                            100.0 * ((before + i) as f64 + fraction / 10.0) / total as f64,
-                        );
-                        let mut last = said.lock();
-                        if percent as i64 != *last {
-                            *last = percent as i64;
-                            run.note(obj(json!({"fraction": fraction, "percent": percent})));
-                        }
-                        run.progressed();
-                    })?
+                    detect_file_with_refusals(
+                        app,
+                        &src,
+                        false,
+                        Some(&flag),
+                        Some(&mut vision),
+                        |fraction| {
+                            let percent = run.percent_at(
+                                100.0 * ((before + i) as f64 + fraction / 10.0) / total as f64,
+                            );
+                            let mut last = said.lock();
+                            if percent as i64 != *last {
+                                *last = percent as i64;
+                                run.note(obj(json!({"fraction": fraction, "percent": percent})));
+                            }
+                            run.progressed();
+                        },
+                    )?
                     .detections
                 }
             };
@@ -3005,6 +3038,7 @@ pub fn clean_project_media(
         }
         Ok(results)
     })();
+    vision.warn(&key);
 
     let outcome = outcome.map_err(|said| {
         // A cancel says why (a newer ask, or a person's Stop), never a bare "cancelled" (#90).

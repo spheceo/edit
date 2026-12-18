@@ -90,6 +90,9 @@ unsafe extern "C" {
         height: u32,
         stride: usize,
         accurate: i32,
+        error: *mut c_char,
+        capacity: usize,
+        retry: *mut i32,
     ) -> *mut c_void;
     fn edit_faces(
         bgra: *const u8,
@@ -328,14 +331,39 @@ pub fn text(
     accurate: bool,
 ) -> Result<Vec<([f32; 4], f32, String)>, String> {
     let stride = width as usize * 4;
-    if width == 0 || height == 0 || bgra.len() < stride * height as usize {
+    if width == 0
+        || height == 0
+        || stride
+            .checked_mul(height as usize)
+            .is_none_or(|needed| bgra.len() < needed)
+    {
         return Err("text picture doesn't match its size".to_owned());
     }
     // The bridge reads the pixels during the call only; the CFData it hands
     // back is read, copied and released exactly once below.
-    let data = unsafe { edit_text(bgra.as_ptr(), width, height, stride, i32::from(accurate)) };
+    let mut error = [0; 1024];
+    let mut retry = 0;
+    let mut read = |retry: &mut i32| unsafe {
+        edit_text(
+            bgra.as_ptr(),
+            width,
+            height,
+            stride,
+            i32::from(accurate),
+            error.as_mut_ptr(),
+            error.len(),
+            retry,
+        )
+    };
+    let mut data = read(&mut retry);
+    if data.is_null() && retry != 0 {
+        data = read(&mut retry);
+    }
     if data.is_null() {
-        return Err("Vision couldn't look for text".to_owned());
+        return Err(format!(
+            "Vision couldn't look for text in {width}×{height}: {}",
+            message(&error)
+        ));
     }
     let bytes = unsafe {
         let (pointer, length) = (edit_data_bytes(data), edit_data_length(data));
@@ -362,6 +390,106 @@ pub fn text(
         })
         .filter(|(_, _, text)| !text.is_empty())
         .collect())
+}
+
+/// One file's Vision reads, shared by its scan workers. Optional crops and
+/// composite images count in the warning, but only sampled frames can fail a
+/// file. A frame read successfully with no text still counts as a success.
+#[derive(Default)]
+pub(crate) struct TextRefusals {
+    frames_read: std::sync::atomic::AtomicUsize,
+    failures: parking_lot::Mutex<TextFailures>,
+}
+
+#[derive(Default)]
+struct TextFailures {
+    frames: usize,
+    bands: usize,
+    frame_reason: Option<String>,
+    band_reason: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct TextReadReport {
+    sampled: usize,
+    refused_frames: usize,
+    refused_bands: usize,
+    reason: Option<String>,
+}
+
+impl TextRefusals {
+    pub(crate) fn read<T>(&self, result: Result<T, String>, frame: bool) -> Option<T> {
+        match result {
+            Ok(value) => {
+                if frame {
+                    self.frames_read
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Some(value)
+            }
+            Err(reason) => {
+                let mut failures = self.failures.lock();
+                if frame {
+                    failures.frames += 1;
+                    failures.frame_reason.get_or_insert(reason);
+                } else {
+                    failures.bands += 1;
+                    failures.band_reason.get_or_insert(reason);
+                }
+                None
+            }
+        }
+    }
+
+    pub(crate) fn report(self) -> TextReadReport {
+        let failures = self.failures.into_inner();
+        TextReadReport {
+            sampled: self.frames_read.into_inner() + failures.frames,
+            refused_frames: failures.frames,
+            refused_bands: failures.bands,
+            reason: failures.frame_reason.or(failures.band_reason),
+        }
+    }
+
+    pub(crate) fn finish(self, area: &str, path: &Path) -> Result<(), String> {
+        let report = self.report();
+        report.warn(area, path.display());
+        report.check(path)
+    }
+}
+
+impl TextReadReport {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.sampled += other.sampled;
+        self.refused_frames += other.refused_frames;
+        self.refused_bands += other.refused_bands;
+        if self.reason.is_none() {
+            self.reason = other.reason;
+        }
+    }
+
+    pub(crate) fn message(&self, label: impl std::fmt::Display) -> Option<String> {
+        let reason = self.reason.as_deref()?;
+        Some(format!(
+            "{label}: Vision refused {} of {} sampled frames and {} additional OCR bands or images. {reason}",
+            self.refused_frames, self.sampled, self.refused_bands,
+        ))
+    }
+
+    pub(crate) fn warn(&self, area: &str, label: impl std::fmt::Display) {
+        if let Some(message) = self.message(label) {
+            crate::log::warn(area, message);
+        }
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> Result<(), String> {
+        if self.refused_frames > self.sampled / 2 {
+            if let Some(message) = self.message(path.display()) {
+                return Err(message);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Faces in a packed BGRA picture (Apple's Vision): each as x0, y0, x1, y1
@@ -1437,6 +1565,21 @@ mod tests {
                 }
             });
             eprintln!("12 seeks on {threads} threads: {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    fn vision_explains_why_it_refuses_a_two_pixel_band() {
+        let (w, h) = (1920, 2);
+        let band = vec![255; (w * h * 4) as usize];
+        for accurate in [false, true] {
+            let reason = text(&band, w, h, accurate).unwrap_err();
+            assert!(
+                reason.contains("Vision couldn't look for text in 1920×2"),
+                "{reason}"
+            );
+            assert!(reason.contains("com.apple.Vision 13"), "{reason}");
+            assert!(reason.contains("too small"), "{reason}");
         }
     }
 

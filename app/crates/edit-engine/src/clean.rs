@@ -7,6 +7,8 @@
 //! - Detection streams sampled frames with O(1) RAM (2 fps up to 10 min, 1 fps on
 //!   long 1–4 hour episodes so short 1–3 s subtitles are never missed), running
 //!   Apple Vision (macOS) or bundled PaddleOCR (Linux) in parallel alongside decode.
+//!   On macOS, refused OCR reads are empty and summarized once per job. Only
+//!   a majority of refused sample frames makes text detection fail the clean.
 //! - Removal splits the video into short cached chunks (default 15 s), hashing
 //!   each chunk by ONLY the detections and plan overrides overlapping that chunk.
 //!   By default locally, `a1-lumen` neural inpainting runs batched on the GPU via
@@ -236,13 +238,42 @@ pub fn detect_video(
     cancel: Option<&AtomicBool>,
     progress: impl Fn(f64) + Sync,
 ) -> Result<DetectOutput, String> {
-    run_with_cancel(cancel, || detect_video_inner(path, cancel, progress))
+    run_with_cancel(cancel, || {
+        detect_video_inner(path, cancel, progress, ocr_nv12_boxes, None)
+    })
+}
+
+/// Accumulates OCR refusals for a job that detects more than one file.
+#[derive(Default)]
+pub struct VisionRefusals {
+    #[cfg(target_os = "macos")]
+    report: crate::mac_media::TextReadReport,
+}
+
+impl VisionRefusals {
+    pub fn warn(&self, _job: &str) {
+        #[cfg(target_os = "macos")]
+        self.report.warn("clean", _job);
+    }
+}
+
+pub fn detect_video_counting_refusals(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    progress: impl Fn(f64) + Sync,
+    refusals: &mut VisionRefusals,
+) -> Result<DetectOutput, String> {
+    run_with_cancel(cancel, || {
+        detect_video_inner(path, cancel, progress, ocr_nv12_boxes, Some(refusals))
+    })
 }
 
 fn detect_video_inner(
     path: &Path,
     cancel: Option<&AtomicBool>,
     progress: impl Fn(f64) + Sync,
+    scan_frame: impl Fn(&Frame, usize, usize) -> Result<Vec<TextBox>, String> + Sync,
+    _job_refusals: Option<&mut VisionRefusals>,
 ) -> Result<DetectOutput, String> {
     let info = crate::media::probe(path)?;
     let (src_w, src_h) = (info.width.max(2), info.height.max(2));
@@ -283,6 +314,7 @@ fn detect_video_inner(
         parking_lot::Mutex::new(Vec::with_capacity(STATIC_SAMPLES));
     let scan_err: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
     let corner_reads = CornerReads::default();
+    let ocr = DetectionOcr::default();
 
     let active_decoders = crate::util::decoders();
     // Stream sampled NV12 frames from FFmpeg while worker threads scan text boxes in parallel.
@@ -294,6 +326,8 @@ fn detect_video_inner(
             let scan_err = &scan_err;
             let progress = &progress;
             let corner_reads = &corner_reads;
+            let ocr = &ocr;
+            let scan_frame = &scan_frame;
             let active_decoders = active_decoders.clone();
             scope.spawn(move || {
                 crate::util::with_decoders(active_decoders, || {
@@ -305,7 +339,7 @@ fn detect_video_inner(
                         let Ok((i, frame)) = item else {
                             break;
                         };
-                        match ocr_nv12_boxes(&frame, scan_w, scan_h) {
+                        match ocr.read(scan_frame(&frame, scan_w, scan_h), true) {
                             Ok(mut boxes) => {
                                 corner_reads.name(
                                     &frame,
@@ -396,7 +430,8 @@ fn detect_video_inner(
     }
 
     let (mut found, ignored) = detect_with_ignored_color(&static_frames, |median| {
-        ocr_nv12_color(median).map_err(|e| -> edit_clean::Error { e.into() })
+        ocr.read(ocr_nv12_color(median), false)
+            .map_err(|e| -> edit_clean::Error { e.into() })
     })
     .map_err(|e| e.to_string())?;
     progress(0.92);
@@ -439,7 +474,7 @@ fn detect_video_inner(
     // subtitle candidate against a sharp sampled frame and drop authentic camera timestamps.
     if let Some(sharp) = static_frames.get(static_frames.len() / 2) {
         let before_len = timed.len();
-        timed.retain(|d| !is_corner_camera_timestamp(d, sharp, duration, det_frame));
+        timed.retain(|d| !is_corner_camera_timestamp(d, sharp, duration, det_frame, &ocr));
         if timed.len() != before_len {
             let mut subs_n = 0usize;
             let mut text_n = 0usize;
@@ -457,6 +492,15 @@ fn detect_video_inner(
                 }
             }
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(job) = _job_refusals {
+        let report = ocr.refusals.report();
+        let checked = report.check(path);
+        job.report.add(report);
+        checked?;
+    } else {
+        ocr.refusals.finish("clean", path)?;
     }
     found.extend(timed);
     progress(1.0);
@@ -787,13 +831,16 @@ pub fn clean_video(
     cancel: Option<&AtomicBool>,
     progress: impl Fn(CleanProgress) + Sync,
 ) -> Result<CleanOutput, String> {
-    run_with_cancel(cancel, || clean_video_inner(req, cancel, progress))
+    run_with_cancel(cancel, || {
+        clean_video_inner(req, cancel, progress, ocr_nv12_boxes)
+    })
 }
 
 fn clean_video_inner(
     req: &CleanRequest,
     cancel: Option<&AtomicBool>,
     progress: impl Fn(CleanProgress) + Sync,
+    scan_frame: impl Fn(&Frame, usize, usize) -> Result<Vec<TextBox>, String> + Sync,
 ) -> Result<CleanOutput, String> {
     if is_cancelled(cancel) {
         return Err("cancelled".into());
@@ -810,12 +857,18 @@ fn clean_video_inner(
     let detections = match &req.detections {
         Some(d) => d.clone(),
         None => {
-            detect_video_inner(&req.input, cancel, |p| {
-                progress(CleanProgress {
-                    fraction: p * 0.25,
-                    ..CleanProgress::default()
-                })
-            })?
+            detect_video_inner(
+                &req.input,
+                cancel,
+                |p| {
+                    progress(CleanProgress {
+                        fraction: p * 0.25,
+                        ..CleanProgress::default()
+                    })
+                },
+                scan_frame,
+                None,
+            )?
             .detections
         }
     };
@@ -2526,6 +2579,25 @@ fn ocr_nv12_color(frame: &Frame) -> Result<Vec<TextBox>, String> {
     ocr_bgra(&bgra, frame.w as u32, frame.h as u32)
 }
 
+#[derive(Default)]
+struct DetectionOcr {
+    #[cfg(target_os = "macos")]
+    refusals: crate::mac_media::TextRefusals,
+}
+
+impl DetectionOcr {
+    fn read(
+        &self,
+        result: Result<Vec<TextBox>, String>,
+        _frame: bool,
+    ) -> Result<Vec<TextBox>, String> {
+        #[cfg(target_os = "macos")]
+        return Ok(self.refusals.read(result, _frame).unwrap_or_default());
+        #[cfg(not(target_os = "macos"))]
+        return result;
+    }
+}
+
 /// Crop `d.bbox` from a sharp sampled frame and verify whether a persistent corner-anchored
 /// timed detection is actually a ticking camera/interrogation timestamp.
 fn is_corner_camera_timestamp(
@@ -2533,6 +2605,7 @@ fn is_corner_camera_timestamp(
     sharp: &Frame,
     duration: f64,
     det_frame: (usize, usize),
+    ocr: &DetectionOcr,
 ) -> bool {
     if d.spans.is_empty() || !is_corner_hud_candidate(d.bbox, det_frame) {
         return false;
@@ -2552,7 +2625,7 @@ fn is_corner_camera_timestamp(
         return false;
     }
     let bgra = nv12_crop_to_bgra(sharp, x0, y0, x1, y1);
-    let Ok(boxes) = ocr_bgra(&bgra, cw as u32, ch as u32) else {
+    let Ok(boxes) = ocr.read(ocr_bgra(&bgra, cw as u32, ch as u32), false) else {
         return false;
     };
     if boxes.is_empty() {
@@ -2668,8 +2741,8 @@ fn nv12_scaled_bgra(frame: &Frame, scan_w: usize, scan_h: usize) -> Vec<u8> {
     bgra
 }
 
-/// Fast text-box detection for timed subtitle scans/// Fast text-box detection for timed subtitle scans (skips character recognition on Linux,
-/// uses fast Vision mode on macOS), mapped back to `frame`'s pixel coordinates.
+/// Text-box detection for timed subtitle scans (skips character recognition on Linux,
+/// uses accurate Vision on macOS), mapped back to `frame`'s pixel coordinates.
 fn ocr_nv12_boxes(frame: &Frame, scan_w: usize, scan_h: usize) -> Result<Vec<TextBox>, String> {
     let bgra = nv12_scaled_bgra(frame, scan_w, scan_h);
     let (fw, fh) = (frame.w as f32, frame.h as f32);
@@ -2878,6 +2951,70 @@ mod tests {
             used: None,
             source_id: source_id.map(str::to_owned),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn one_refused_vision_read_does_not_stop_a_clean() {
+        let dir = std::env::temp_dir().join(format!("edit-clean-vision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("vision-refusal.mp4");
+        small_clip(&input);
+        let mut req = request(&input, &dir.join("work"), "clean.mp4", 0.35, None);
+        req.detections = None;
+
+        let scans = AtomicUsize::new(0);
+        let refusal = "Vision couldn't look for text: injected refusal";
+        let clean = clean_video_inner(
+            &req,
+            None,
+            |_| {},
+            |frame, w, h| {
+                if scans.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(refusal.to_owned());
+                }
+                ocr_nv12_boxes(frame, w, h)
+            },
+        );
+        clean.unwrap();
+        let total = scans.load(Ordering::Relaxed);
+        assert!(total > 2);
+        assert!(req.output.is_file());
+
+        let mut job = VisionRefusals::default();
+        let mut detect = |refused| {
+            scans.store(0, Ordering::Relaxed);
+            detect_video_inner(
+                &input,
+                None,
+                |_| {},
+                |_, _, _| {
+                    if scans.fetch_add(1, Ordering::Relaxed) < refused {
+                        return Err(refusal.into());
+                    }
+                    Ok(Vec::new())
+                },
+                Some(&mut job),
+            )
+        };
+        detect(total / 2).unwrap();
+        let failed = detect(total / 2 + 1).unwrap_err();
+        assert!(failed.contains(refusal), "{failed}");
+        assert!(
+            failed.contains(&format!("{} of {total} sampled frames", total / 2 + 1)),
+            "{failed}"
+        );
+        let summary = job.report.message("clean test job").unwrap();
+        assert!(
+            summary.contains(&format!(
+                "{} of {} sampled frames",
+                2 * (total / 2) + 1,
+                total * 2
+            )),
+            "{summary}"
+        );
+        job.warn("clean test job");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The finished chunks in `work`.

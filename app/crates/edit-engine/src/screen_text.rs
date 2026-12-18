@@ -5,7 +5,8 @@
 //! re-upload, which the team wants blurred wherever they show (Corrupt Cop's
 //! "Subscribe should be blurred here. This could appear throughout the
 //! video"). Off macOS PaddleOCR reads them (`text_model`), kept in its own
-//! file (`text-paddle-v1.json`).
+//! file (`text-paddle-v1.json`). A sample refused by Vision stays out of the
+//! cache so it can be read later.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -92,6 +93,8 @@ fn look(source: &Path, (width, height): (u32, u32), indexes: &[i64]) -> Result<T
         .max(2);
     let parts = indexes.len().div_ceil(300).clamp(1, 3);
     let chunk = indexes.len().div_ceil(parts);
+    #[cfg(target_os = "macos")]
+    let refusals = crate::mac_media::TextRefusals::default();
     let read = |part: &[i64]| -> Result<Read, String> {
         let mut reader = crate::render::VideoReader::analysis(&decode, wide, high);
 
@@ -100,7 +103,9 @@ fn look(source: &Path, (width, height): (u32, u32), indexes: &[i64]) -> Result<T
             let time = index as f64 / RATE;
             let bgra = reader.frame_at(time)?;
             #[cfg(target_os = "macos")]
-            let lines = crate::mac_media::text(bgra, wide, high, false)?;
+            let Some(lines) = refusals.read(crate::mac_media::text(bgra, wide, high, false), true) else {
+                continue;
+            };
             #[cfg(not(target_os = "macos"))]
             let lines = crate::text_model::text(bgra, wide, high)?;
             let seen = lines
@@ -138,6 +143,8 @@ fn look(source: &Path, (width, height): (u32, u32), indexes: &[i64]) -> Result<T
     for result in results {
         out.extend(result?);
     }
+    #[cfg(target_os = "macos")]
+    refusals.finish("screen text", source)?;
     Ok(out)
 }
 
@@ -168,13 +175,20 @@ pub fn read_at(
     let chunk = order.len().div_ceil(parts).max(1);
     // Each time's index in `times` and what was read there.
     type Part = Vec<(usize, Vec<Seen>)>;
+    #[cfg(target_os = "macos")]
+    let refusals = crate::mac_media::TextRefusals::default();
     let read = |part: &[usize]| -> Result<Part, String> {
         let mut reader = crate::render::VideoReader::analysis_at(source, cut.wide, cut.high, fps);
         let mut crop = Vec::new();
         let mut out = Vec::with_capacity(part.len());
         for &at in part {
             cut.crop(reader.frame_at(time(at).max(0.0))?, &mut crop)?;
-            let seen = cut.seen(lines_in(&crop, cut.w, cut.h)?);
+            let lines = lines_in(&crop, cut.w, cut.h);
+            #[cfg(target_os = "macos")]
+            let lines = refusals.read(lines, true).unwrap_or_default();
+            #[cfg(not(target_os = "macos"))]
+            let lines = lines?;
+            let seen = cut.seen(lines);
             out.push((at, seen));
         }
         Ok(out)
@@ -205,6 +219,8 @@ pub fn read_at(
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    refusals.finish("screen text", source)?;
     Ok(out)
 }
 

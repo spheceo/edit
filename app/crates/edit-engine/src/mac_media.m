@@ -295,24 +295,47 @@ int edit_subject_cutout(const char *input, const char *output, double x, double 
 // channel buttons and logos aren't sentences; the fast level, or with
 // `accurate` the accurate one, see mac_media.rs `text`): one line
 // per piece of text, "x0 y0 x1 y1 confidence<TAB>text" (0..1 from the top
-// left), as CFData the caller releases; NULL when Vision fails. The pixels
-// are only read during the call.
+// left), as CFData the caller releases; NULL with an error when Vision
+// fails. A resource or internal failure can be tried once with a fresh request.
+// The pixels are only read during the call.
 // The lines Vision reads in a BGRA picture, or nil when it couldn't look.
 static NSArray<VNRecognizedTextObservation *> *edit_text_read(const uint8_t *bgra, uint32_t width, uint32_t height,
-                                                              size_t stride, int accurate) {
+                                                              size_t stride, int accurate, char *error,
+                                                              size_t capacity, int *retry) {
     CVPixelBufferRef pixel = NULL;
-    if (CVPixelBufferCreateWithBytes(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
-            (void *)bgra, stride, NULL, NULL, NULL, &pixel) != kCVReturnSuccess || !pixel) {
+    CVReturn status = CVPixelBufferCreateWithBytes(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+        (void *)bgra, stride, NULL, NULL, NULL, &pixel);
+    if (status != kCVReturnSuccess || !pixel) {
+        if (retry) *retry = status == kCVReturnAllocationFailed;
+        fail(error, capacity, [NSString stringWithFormat:@"CVPixelBuffer creation failed (CVReturn %d)", status]);
         return nil;
     }
-    VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
-    request.recognitionLevel = accurate ? VNRequestTextRecognitionLevelAccurate : VNRequestTextRecognitionLevelFast;
-    request.usesLanguageCorrection = NO;
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:pixel options:@{}];
-    NSError *problem = nil;
-    BOOL ok = [handler performRequests:@[request] error:&problem];
-    CVPixelBufferRelease(pixel);
-    return ok ? (request.results ?: @[]) : nil;
+    @try {
+        VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
+        request.recognitionLevel = accurate ? VNRequestTextRecognitionLevelAccurate : VNRequestTextRecognitionLevelFast;
+        request.usesLanguageCorrection = NO;
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:pixel options:@{}];
+        NSError *problem = nil;
+        if ([handler performRequests:@[request] error:&problem]) return request.results ?: @[];
+        if (problem) {
+            if (retry && [problem.domain isEqualToString:VNErrorDomain]) {
+                *retry = problem.code == VNErrorOutOfMemory || problem.code == VNErrorInternalError
+                    || problem.code == VNErrorOperationFailed || problem.code == VNErrorTimeout;
+            }
+            fail(error, capacity, [NSString stringWithFormat:@"text request failed (%@ %ld): %@",
+                problem.domain, (long)problem.code, problem.localizedDescription]);
+        } else {
+            fail(error, capacity, @"text request failed without an NSError");
+        }
+        return nil;
+    } @catch (NSException *exception) {
+        if (retry) *retry = [exception.name isEqualToString:NSMallocException];
+        fail(error, capacity, [NSString stringWithFormat:@"text request threw %@: %@",
+            exception.name, exception.reason ?: @"no reason given"]);
+        return nil;
+    } @finally {
+        CVPixelBufferRelease(pixel);
+    }
 }
 // Lines the accurate level is sure of (it says 1 for a line it read right).
 static NSUInteger edit_text_sure(NSArray<VNRecognizedTextObservation *> *lines) {
@@ -320,10 +343,15 @@ static NSUInteger edit_text_sure(NSArray<VNRecognizedTextObservation *> *lines) 
     for (VNRecognizedTextObservation *seen in lines) sure += [seen topCandidates:1].firstObject.confidence >= 1;
     return sure;
 }
-static void *edit_text_unguarded(const uint8_t *bgra, uint32_t width, uint32_t height, size_t stride, int accurate) {
+static void *edit_text_unguarded(const uint8_t *bgra, uint32_t width, uint32_t height, size_t stride,
+                                int accurate, char *error, size_t capacity, int *retry) {
     @autoreleasepool {
-        if (!width || !height || stride < (size_t)width * 4) return NULL;
-        NSArray<VNRecognizedTextObservation *> *results = edit_text_read(bgra, width, height, stride, accurate);
+        if (!width || !height || stride < (size_t)width * 4) {
+            fail(error, capacity, @"invalid picture dimensions or stride");
+            return NULL;
+        }
+        NSArray<VNRecognizedTextObservation *> *results =
+            edit_text_read(bgra, width, height, stride, accurate, error, capacity, retry);
         if (!results) return NULL;
         // The accurate level now and then reads a plain line as nothing or upside down, unsure ("Put your hands up"
         // as "dn suez nd" at 0.3; Nov 19, 4 of 180 subtitled frames on macOS 26), where the same picture changed a
@@ -343,7 +371,7 @@ static void *edit_text_unguarded(const uint8_t *bgra, uint32_t width, uint32_t h
                 }
             }
             NSArray<VNRecognizedTextObservation *> *again =
-                edit_text_read(grey.bytes, width, height, (size_t)width * 4, accurate);
+                edit_text_read(grey.bytes, width, height, (size_t)width * 4, accurate, NULL, 0, NULL);
             if (again && edit_text_sure(again) > edit_text_sure(results)) results = again;
         }
         NSMutableString *lines = [NSMutableString string];
@@ -356,11 +384,22 @@ static void *edit_text_unguarded(const uint8_t *bgra, uint32_t width, uint32_t h
             [lines appendFormat:@"%.4f %.4f %.4f %.4f %.3f\t%@\n", box.origin.x, 1.0 - (box.origin.y + box.size.height),
                 box.origin.x + box.size.width, 1.0 - box.origin.y, best.confidence, text];
         }
-        return (void *)CFBridgingRetain([lines dataUsingEncoding:NSUTF8StringEncoding]);
+        NSData *encoded = [lines dataUsingEncoding:NSUTF8StringEncoding];
+        if (!encoded) fail(error, capacity, @"could not encode the recognized text as UTF-8");
+        return (void *)CFBridgingRetain(encoded);
     }
 }
-void *edit_text(const uint8_t *bgra, uint32_t width, uint32_t height, size_t stride, int accurate) {
-    @try { return edit_text_unguarded(bgra, width, height, stride, accurate); } @catch (NSException *exception) { caught(exception, "edit_text", NULL, 0); return NULL; }
+void *edit_text(const uint8_t *bgra, uint32_t width, uint32_t height, size_t stride, int accurate,
+                char *error, size_t capacity, int *retry) {
+    *retry = 0;
+    @try {
+        return edit_text_unguarded(bgra, width, height, stride, accurate, error, capacity, retry);
+    } @catch (NSException *exception) {
+        *retry = [exception.name isEqualToString:NSMallocException];
+        fail(error, capacity, [NSString stringWithFormat:@"text recognition threw %@: %@",
+            exception.name, exception.reason ?: @"no reason given"]);
+        return NULL;
+    }
 }
 
 // High-quality resample of a 4-channel 8-bit picture (any channel order).

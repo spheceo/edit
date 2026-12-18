@@ -478,6 +478,14 @@ impl Server {
     }
 }
 
+impl Drop for Server {
+    fn drop(&mut self) {
+        // A test can drop its server without awaiting shutdown while the router still holds the App.
+        drop(self.stop.take());
+        self.app.frames.stop();
+    }
+}
+
 fn follows_real_work(trials: Option<&str>) -> bool {
     trials != Some("1")
 }

@@ -426,6 +426,7 @@ async fn frames_to_folder(
     let images = app
         .frames
         .renderer()
+        .map_err(crate::http::error::failed)?
         .render((*live.project).clone(), frames.clone(), 0)
         .await
         .map_err(crate::http::error::failed)?;

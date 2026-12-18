@@ -1152,6 +1152,7 @@ pub async fn preview(app: &Arc<App>, channel: &Value, ask: PreviewAsk) -> ApiRes
     let images = app
         .frames
         .renderer()
+        .map_err(crate::http::error::failed)?
         .render(marked, vec![frame], max_side)
         .await
         .map_err(crate::http::error::failed)?;

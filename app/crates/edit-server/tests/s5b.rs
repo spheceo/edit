@@ -2823,7 +2823,7 @@ async fn cache_cleanup_frees_only_whole_confirmed_originals_and_unused_folders()
     let (base, mock) = mock().await;
     let home = Home::new();
     let client = open(&home, &base);
-    let app = client.app;
+    let app = Arc::clone(&client.app);
     let cache = app.store.cache_dir();
     let day = Duration::from_secs(86_400);
     let old = |path: &std::path::Path, days| {

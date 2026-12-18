@@ -9,7 +9,8 @@ use edit_engine::render::FrameRenderer;
 
 pub struct Frames {
     cache: PathBuf,
-    renderer: OnceLock<Arc<FrameRenderer>>,
+    // A stop before the first frame leaves the cell set to None, so a late request can't start a thread.
+    renderer: OnceLock<Option<Arc<FrameRenderer>>>,
 }
 
 impl Frames {
@@ -20,18 +21,24 @@ impl Frames {
         }
     }
 
-    pub fn renderer(&self) -> Arc<FrameRenderer> {
-        Arc::clone(
-            self.renderer
-                .get_or_init(|| FrameRenderer::start(self.cache.clone())),
-        )
+    pub fn renderer(&self) -> Result<Arc<FrameRenderer>, String> {
+        self.renderer
+            .get_or_init(|| Some(FrameRenderer::start(self.cache.clone())))
+            .clone()
+            .ok_or_else(|| "renderer stopped".to_owned())
     }
 
     /// The renderer's thread ends (the server is quitting), its GPU let go before this returns (blocking).
     pub fn stop(&self) {
-        if let Some(renderer) = self.renderer.get() {
+        if let Some(renderer) = self.renderer.get_or_init(|| None) {
             renderer.stop();
         }
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -45,7 +52,7 @@ pub async fn frames_with_effects(
     max: u32,
 ) -> Result<(Vec<edit_engine::render::RgbaImage>, bool), String> {
     crate::cloud_media::restore_stills(app, &live.project).await;
-    let renderer = app.frames.renderer();
+    let renderer = app.frames.renderer()?;
     let Some((projects, shown)) = crate::effects::live::projects_for(app, live, &frames).await
     else {
         return Ok((

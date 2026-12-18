@@ -66,6 +66,13 @@ pub struct Client {
     pub token: String,
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        // In-process requests skip Server::stop. Join the GPU thread even if a task still holds the App.
+        self.app.frames.stop();
+    }
+}
+
 pub struct Answer {
     pub status: StatusCode,
     pub headers: axum::http::HeaderMap,

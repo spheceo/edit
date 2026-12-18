@@ -98,7 +98,7 @@ async fn draw_ready(
     frames: Vec<i64>,
     max: u32,
 ) -> Result<(Vec<RgbaImage>, Option<String>), String> {
-    let renderer = app.frames.renderer();
+    let renderer = app.frames.renderer()?;
     let Some((projects, shown)) = crate::effects::live::projects_for(app, live, &frames).await
     else {
         return Ok((

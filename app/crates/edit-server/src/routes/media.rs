@@ -397,6 +397,7 @@ async fn media_file(
         })
         .await??
     };
+    crate::cloud_media::restore_still(&app, &media).await;
     // The timeline's pictures, by moment (timeline_media.rs).
     if kind == "frames" {
         return timeline_frames(app, media, &query).await;

@@ -422,6 +422,7 @@ async fn frames_to_folder(
         blocking(move || live_or_404(&app, &id)).await??
     };
     reach(&app, &[&dir.to_string_lossy()]).await?;
+    crate::cloud_media::restore_stills(&app, &live.project).await;
     let images = app
         .frames
         .renderer()

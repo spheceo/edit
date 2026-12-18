@@ -2012,11 +2012,13 @@ pub(crate) async fn answer_window(
 
 /// The edit an export reads: each cloud medium's full-quality original, from this machine's own file, its whole copy
 /// here, else through the loopback reader (blocking: it reads `local-originals.json`).
-pub fn for_export(app: &App, project: &Project) -> Project {
+pub fn for_export(app: &Arc<App>, project: &Project) -> Project {
     let mut out = project.clone();
     let cache = app.store.cache_dir();
+    let mut stills = Vec::new();
     for media in &mut out.media {
-        if media.kind == MediaKind::Image || playback_key(&media.path).is_none() {
+        let image = media.kind == MediaKind::Image;
+        if !image && playback_key(&media.path).is_none() {
             continue;
         }
         let Some(cloud) = &media.cloud else {
@@ -2026,13 +2028,41 @@ pub fn for_export(app: &App, project: &Project) -> Project {
         if !valid_key(&original) {
             continue;
         }
+        if image
+            && cloud.proxy.as_deref().unwrap_or(&original) == original
+            && is_file(Path::new(&media.path))
+        {
+            continue;
+        }
         let here = local_original(&cache, &original, true)
             .or_else(|| Some(local_path(&cache, &original)).filter(|path| is_file(path)));
         if let Some(here) = here {
             media.path = here.to_string_lossy().into_owned();
+        } else if app.cloud.enabled() && image {
+            // Dec 18: exports skipped cloud stills, which image decoders need on disk.
+            stills.push((media, original));
         } else if app.cloud.enabled() {
             let name = format!("original.{}", extension_of(&original));
             media.path = reader_url(app, &original, &name);
+        }
+    }
+    if !stills.is_empty() {
+        if let Some(runtime) = stills_runtime(app) {
+            runtime.block_on(async {
+                use futures_util::StreamExt;
+                let fetched = futures_util::stream::iter(stills.into_iter().map(|(media, key)| {
+                    let path = local_path(&cache, &key);
+                    async move {
+                        match fetch_key(app, &key, &path).await {
+                            Ok(()) => media.path = path.to_string_lossy().into_owned(),
+                            Err(error) => diag::warn("cloud", &format!("{}: {error}", media.name)),
+                        }
+                    }
+                }))
+                .buffer_unordered(4)
+                .collect::<Vec<()>>();
+                let _ = tokio::time::timeout(RESTORE_WAIT, fetched).await;
+            });
         }
     }
     out
@@ -2788,31 +2818,46 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
     Ok((replaced, errors))
 }
 
+// Dec 18: frame renders and media requests skipped missing cloud pictures.
+fn missing_still(cache: &Path, media: &Media) -> Option<(String, PathBuf)> {
+    let path = Path::new(&media.path);
+    if media.kind != MediaKind::Image || !path.starts_with(cache.join("cloud")) || is_file(path) {
+        return None;
+    }
+    let cloud = media.cloud.as_ref()?;
+    let key = cloud.proxy.as_ref().unwrap_or(&cloud.original);
+    valid_key(key).then(|| (key.clone(), path.to_owned()))
+}
+
+async fn fetch_still(app: &Arc<App>, media: &Media) {
+    if let Some((key, path)) = missing_still(&app.store.cache_dir(), media) {
+        if let Err(why) = fetch_key(app, &key, &path).await {
+            diag::warn("cloud", &format!("{}: {why}", media.name));
+        }
+    }
+}
+
+pub async fn restore_still(app: &Arc<App>, media: &Media) {
+    let _ = tokio::time::timeout(RESTORE_WAIT, fetch_still(app, media)).await;
+}
+
+fn stills_runtime(app: &App) -> Option<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| app.effects.runtime())
+}
+
+// Dec 18: playback workers encoded evicted stills as missing.
+pub(crate) fn restore_stills_blocking(app: &Arc<App>, project: &Project) {
+    if let Some(runtime) = stills_runtime(app) {
+        runtime.block_on(restore_stills(app, project));
+    }
+}
+
 /// Puts back the pictures a project shows whose copies here are gone (held at most 20 s).
 pub async fn restore_stills(app: &Arc<App>, project: &Project) {
-    let own = app.store.cache_dir().join("cloud");
-    let gone: Vec<(String, String, PathBuf)> = project
-        .media
-        .iter()
-        .filter(|media| media.kind == MediaKind::Image && Path::new(&media.path).starts_with(&own))
-        .filter(|media| !is_file(Path::new(&media.path)))
-        .filter_map(|media| {
-            let cloud = media.cloud.as_ref()?;
-            let key = cloud
-                .proxy
-                .clone()
-                .unwrap_or_else(|| cloud.original.clone());
-            valid_key(&key).then(|| (media.name.clone(), key, PathBuf::from(&media.path)))
-        })
-        .collect();
-    if gone.is_empty() {
-        return;
-    }
-    let fetched = futures_util::future::join_all(gone.iter().map(|(name, key, path)| async move {
-        if let Err(why) = fetch_key(app, key, path).await {
-            diag::warn("cloud", &format!("{name}: {why}"));
-        }
-    }));
+    let fetched =
+        futures_util::future::join_all(project.media.iter().map(|media| fetch_still(app, media)));
     let _ = tokio::time::timeout(RESTORE_WAIT, fetched).await;
 }
 

@@ -3184,6 +3184,51 @@ async fn sign_out_releases_the_cloud_lock() {
 }
 
 #[tokio::test]
+async fn serving_cloud_stills_restores_an_evicted_local_copy() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Cloud still").await;
+    let key = "edit/originals/still.png";
+    let path = edit_server::media::cloud_local_path(&client.app.store.cache_dir(), key);
+    let bytes = vec![1, 2, 3, 4];
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(key.into(), bytes.clone());
+    let file = path.clone();
+    change(&client, &id, move |project| {
+        project.media.push(media(json!({
+            "id":"still","name":"Still","kind":"image","path":file,
+            "duration":1,"cloud":{"source":"test","original":key}
+        })));
+    })
+    .await;
+    assert!(!path.exists());
+    let app = Arc::clone(&client.app);
+    let mut project = (*app.store.get(&id).unwrap().project).clone();
+    project.media[0].path = home
+        .path()
+        .join("other-mac.png")
+        .to_string_lossy()
+        .into_owned();
+    let export = tokio::task::spawn_blocking(move || cloud_media::for_export(&app, &project))
+        .await
+        .unwrap();
+    assert_eq!(std::path::Path::new(&export.media[0].path), path.as_path());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_file(&path).unwrap();
+    let answer = client
+        .get(&format!("/api/projects/{id}/media/still/proxy"))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    assert_eq!(answer.bytes, bytes);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn home_status_follows_imports_workflow_and_new_exports() {
     let _turn = SERIAL.lock().await;
     let home = Home::new();

@@ -33,6 +33,7 @@ pub async fn draw(
     frames: Vec<i64>,
     max: u32,
 ) -> Result<(Vec<RgbaImage>, Option<String>), String> {
+    crate::cloud_media::restore_stills(app, &live.project).await;
     let renderer = app.frames.renderer();
     let Some((projects, shown)) = crate::effects::live::projects_for(app, live, &frames).await
     else {

@@ -1004,6 +1004,7 @@ fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
+    crate::cloud_media::restore_stills_blocking(app, project);
     let output = file(app, &project.id);
     let options = playback_options();
     let mut own = crate::export_footage::playable(app.store.home(), project);

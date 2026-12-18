@@ -112,6 +112,11 @@ export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv,
  * refused a string.
  */
 const FOOTAGE_SWEEP = "15 3 * * *";
+/**
+ * Idle scripts' archive (cloud.ts `archiveScripts`), a slot of its own: run after the footage sweep in its invocation,
+ * it was stopped for memory on Dec 18 (the sweep reads every project body; the archive alone peaks at ~16 MB).
+ */
+const SCRIPT_ARCHIVE = "20 3 * * *";
 /** The R2 sweep (cloud.ts `sweepStorage`, r2_sweep.ts): a listing of `edit/` and every body, so a slot of its own. */
 const R2_SWEEP = "30 3 * * *";
 const DAILY = "45 3 * * *";
@@ -122,8 +127,8 @@ const MODEL = "scribe_v3";
 export default {
   /**
    * Every half hour (wrangler.toml `crons`): Edit's queued cloud files deleted (cloud.ts `emptyCleanups`); once a day
-   * (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts) and then idle scripts' archive
-   * (`archiveScripts`: db/ports/script-archive.ts); and once a day after it, the R2 sweep (R2_SWEEP, `sweepStorage`: r2_sweep.ts, a dry run until a class is switched on); once a day after that (DAILY), uploads
+   * (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts), then (SCRIPT_ARCHIVE) idle scripts'
+   * archive (`archiveScripts`: db/ports/script-archive.ts); and once a day after it, the R2 sweep (R2_SWEEP, `sweepStorage`: r2_sweep.ts, a dry run until a class is switched on); once a day after that (DAILY), uploads
    * no commit kept (`sweepUploads`, on D1 only) and the report of footage nobody has read in 14 days (footage_use.ts:
    * a report only).
    */
@@ -142,6 +147,9 @@ export default {
     };
     if (event.cron === FOOTAGE_SWEEP) {
       await report("footage sweep", sweepFootage(env), (done) => JSON.stringify(done));
+      return;
+    }
+    if (event.cron === SCRIPT_ARCHIVE) {
       // Idle scripts' footage, after the projects' (db/ports/script-archive.ts): its own report, a failure its own.
       await report("script archive", archiveScripts(env), (done: unknown) => (done === null ? null : JSON.stringify(done)));
       return;

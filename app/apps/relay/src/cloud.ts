@@ -788,7 +788,8 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
     const marks = swept.registry.filter((mark) => keys.has(mark.key));
     await db.batch([
       ...(await Promise.all(some.map((target) => queueCleanup(ctx, kindOf(target.class), target.key)))),
-      ...marks.map((mark) => db.prepare(`UPDATE "editMedia" SET "${mark.field}" = 0, "updatedAt" = ? WHERE "${mark.field === "originalReady" ? "originalKey" : "proxyKey"}" = ?`).bind(now, mark.key)),
+      // By `_id` (the primary key) and still naming the key: never a scan of the whole table a mark.
+      ...marks.map((mark) => db.prepare(`UPDATE "editMedia" SET "${mark.field}" = 0, "updatedAt" = ? WHERE "_id" IN (SELECT "value" FROM json_each(?)) AND "${mark.field === "originalReady" ? "originalKey" : "proxyKey"}" = ?`).bind(now, JSON.stringify(mark.ids), mark.key)),
     ]);
   }
   if (queued.length > 0) console.log(`r2 sweep: ${queued.length} objects queued for deleting`);

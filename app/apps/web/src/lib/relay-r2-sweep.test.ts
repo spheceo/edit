@@ -48,7 +48,7 @@ describe("the R2 sweep's plan", () => {
       ],
     }));
     expect(taken(swept)).toEqual(["footage edit/originals/drive/goneFile123/b.mp4", "footage edit/pieces/v3/drive/goneFile123/audio/0.m4s", "footage edit/sound/originals/drive/goneFile123/b.mp4.mov"]);
-    expect(swept.registry).toEqual([{ key: "edit/originals/drive/goneFile123/b.mp4", field: "originalReady" }]);
+    expect(swept.registry).toEqual([{ key: "edit/originals/drive/goneFile123/b.mp4", field: "originalReady", ids: [] }]);
     expect(swept.classes.footage).toMatchObject({ objects: 3, bytes: 300, deletes: true });
   });
 

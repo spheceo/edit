@@ -143,6 +143,8 @@ function safeJson(text: string): unknown {
 
 /** A registry row naming a key (`editMedia`). */
 export interface RegistryRow {
+  /** Its row's `_id`: a mark is written by it (Dec 18: by key, each mark read all ~25,000 rows, and a night's 4,700 marks overloaded D1). */
+  id?: string;
   source: string;
   originalKey: string;
   proxyKey: string | null;
@@ -220,7 +222,7 @@ export interface SweepPlan {
   at: number;
   targets: Planned[];
   /** Registry keys marked not ready with the footage they name. */
-  registry: { key: string; field: "originalReady" | "proxyReady" }[];
+  registry: { key: string; field: "originalReady" | "proxyReady"; ids: string[] }[];
   /** Review versions retired with the `versions` class: each with its planned targets. */
   retire: { id: string; reviewId: string; n: number; keys: string[] }[];
   /** Live versions whose full-quality file the `full` class takes: their meta as it was (the guard) and with `fullKey` null. */
@@ -321,8 +323,9 @@ export function plan(input: SweepInput): SweepPlan {
       const rows = byKey.get(key) ?? [];
       if (rows.some((row) => now - row.updatedAt < GRACE[one])) continue;
       take(one, object);
-      if (rows.some((row) => row.originalKey === key)) registry.push({ key, field: "originalReady" });
-      if (rows.some((row) => row.proxyKey === key)) registry.push({ key, field: "proxyReady" });
+      const naming = (field: "originalKey" | "proxyKey") => rows.flatMap((row) => (row[field] === key && row.id !== undefined ? [row.id] : []));
+      if (rows.some((row) => row.originalKey === key)) registry.push({ key, field: "originalReady", ids: naming("originalKey") });
+      if (rows.some((row) => row.proxyKey === key)) registry.push({ key, field: "proxyReady", ids: naming("proxyKey") });
       continue;
     }
     if (key.startsWith("edit/exports/")) {
@@ -465,7 +468,7 @@ export async function gather(source: SweepSource, now: number): Promise<SweepInp
     source.objects(),
     source.rows(PROJECTS),
     source.rows('SELECT "key" FROM "_storage"'),
-    source.rows('SELECT "source", "originalKey", "proxyKey", "updatedAt" FROM "editMedia"'),
+    source.rows('SELECT "_id", "source", "originalKey", "proxyKey", "updatedAt" FROM "editMedia"'),
     source.rows('SELECT "v"."_id", "v"."reviewId", "v"."n", "v"."key", "v"."posterKey", "v"."meta", "r"."app", "r"."sourceId" FROM "reviewVersions" AS "v" LEFT JOIN "reviews" AS "r" ON "r"."_id" = "v"."reviewId" WHERE "v"."deletedAt" IS NULL'),
     source.rows(`SELECT * FROM "${SCRIPTS_TABLE}" WHERE "deletedAt" IS NULL`),
   ]);
@@ -503,7 +506,7 @@ export async function gather(source: SweepSource, now: number): Promise<SweepInp
     objects,
     projects,
     others,
-    registry: media.map((row) => ({ source: String(row.source), originalKey: String(row.originalKey), proxyKey: typeof row.proxyKey === "string" ? row.proxyKey : null, updatedAt: Number(row.updatedAt) })),
+    registry: media.map((row) => ({ id: String(row._id), source: String(row.source), originalKey: String(row.originalKey), proxyKey: typeof row.proxyKey === "string" ? row.proxyKey : null, updatedAt: Number(row.updatedAt) })),
     versions: versions.map((version) => {
       const meta = typeof version.meta === "string" ? safeJson(version.meta) : version.meta;
       const fullKey = meta !== null && typeof meta === "object" ? (meta as { fullKey?: unknown }).fullKey : null;

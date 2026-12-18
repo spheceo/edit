@@ -162,6 +162,7 @@ async fn mock() -> (String, Shared) {
         .route("/v1/youtube/search", get(youtube_search))
         .route("/v1/cloud/convex", post(convex))
         .route("/v1/cloud/r2/{*route}", post(r2))
+        .route("/v1/cloud/scripts/r2/{*route}", post(r2))
         .route("/r2/{*key}", get(object_get))
         .fallback(any(elsewhere))
         .with_state(Arc::clone(&world));
@@ -892,5 +893,53 @@ async fn footage_the_script_couldnt_save_leaves_the_preview_as_it_was_and_goes_i
         (preview - length).abs() < 0.5,
         "{preview} s against {length} s"
     );
+    edit_server::script::speech::use_helper(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn footage_goes_onto_a_preview_left_to_the_cloud_once_it_is_brought_back() {
+    let _turn = SERIAL.lock().await;
+    if !tools() {
+        return;
+    }
+    let home = Home::new();
+    let (base, world) = mock().await;
+    let id = "b1a1d000-0000-4000-8000-000000000005";
+    let client = Client::open(&home);
+    let app = Arc::clone(&client.app);
+    sign_in(&app, &base);
+    let dir = put_script(&app, id);
+    let scratch = tempfile::tempdir().unwrap();
+    hearing(scratch.path());
+    let found = scratch.path().join("found.mp4");
+    test_video(&found);
+    in_originals(&world, std::fs::read(&found).unwrap());
+    let proxy = dir.join("proxy.mp4");
+    let alone = seconds(&proxy);
+
+    // The room rule left the preview to the cloud (JJ's Mac, Dec 18): it plays from there, and isn't here.
+    let key = format!("{}scripts/{id}/files/u-1/proxy.mp4", edit_server::cloud::SCRIPT_KEYS);
+    let bytes = std::fs::read(&proxy).unwrap();
+    let size = bytes.len();
+    world.lock().unwrap().objects.insert(key.clone(), bytes);
+    std::fs::remove_file(&proxy).unwrap();
+    let data = app.store.home().join("script");
+    std::fs::create_dir_all(data.join("cloud")).unwrap();
+    std::fs::write(
+        data.join("cloud").join("ledger.json"),
+        serde_json::to_vec(&json!({ "scripts": { id: { "rev": 1, "body": "b", "files": {
+            "proxy.mp4": { "key": key, "size": size, "mtime": 1 },
+        } } } }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Asked for more footage, the preview comes back first and the video goes on after it.
+    let added = add_found(&app, id, &dir).await;
+    assert!(added["error"].is_null(), "{added}");
+    let script = read_json(&dir.join("script.json"));
+    assert_eq!(script["parts"].as_array().unwrap().len(), 2, "{script}");
+    let preview = seconds(&proxy);
+    assert!((preview - 2.0 * alone).abs() < 1.0, "{preview} s");
     edit_server::script::speech::use_helper(None);
 }

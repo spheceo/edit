@@ -821,10 +821,18 @@ async fn add_all(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
+    // Joining onto the preview needs the file itself: back from the cloud first when it was left there, as the Bun
+    // server's links.ts did. The port only said so, and a script whose footage the room rule had left to the cloud
+    // (it plays from there, open or not) couldn't be added to at all (JJ, Dec 18).
     let proxy = store::proxy_path(dir);
     if !proxy.is_file() {
+        job.stage("Bringing the footage back to add to it");
+        super::storage::bring_back(app, &super::data_of(app), id, Some(job), true).await?;
+        job.check()?;
+    }
+    if !proxy.is_file() {
         return Err(format!(
-            "The script's preview isn't on {}: open the script so its footage comes back, then ask again.",
+            "The script's preview isn't on {} or in the cloud. Restore the footage first.",
             app.machine
         ));
     }

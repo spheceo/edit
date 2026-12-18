@@ -1125,6 +1125,107 @@ async fn footage_is_drawn_in_webkit_as_in_chrome() {
     server.stop().await;
 }
 
+/// The Mac helper must draw each frame at its exact 30 fps start, including when the effect hides its video.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn footage_seeks_to_its_own_frame_on_mac() {
+    use edit_server::browser::{self, Browsers, Opening};
+
+    let Some(ffmpeg) = common::ffmpeg() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let clip = home.path().join("clip.mp4");
+    let made = std::process::Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=64x32:r=30,geq=lum='16+7*N':cb=128:cr=128",
+            "-frames:v",
+            "30",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&clip)
+        .output()
+        .unwrap();
+    if !made.status.success() {
+        eprintln!(
+            "skipped: couldn't make H.264 fixture: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        return;
+    }
+    let browsers = Arc::new(Browsers::new(home.path()));
+    let router = Router::new()
+        .route("/", get(|| async { axum::response::Html(FOOTAGE_PAGE) }))
+        .route(
+            "/clip.mp4",
+            get(move |method: Method, headers: header::HeaderMap| {
+                let clip = clip.clone();
+                async move { edit_server::http::files::serve_file(&method, &headers, clip).await }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let frames = tokio::task::spawn_blocking(move || {
+        let opening = Opening {
+            profile: "edit-test-",
+            width: 1280,
+            height: 720,
+            gpu: false,
+            off_card: false,
+            what: "Testing footage seeks in WebKit".to_owned(),
+            webkit: true,
+            spare: false,
+        };
+        let page = browser::open(&browsers, &opening).unwrap();
+        assert!(page.webkit().is_some(), "the Mac WebKit helper must draw the footage");
+        let wait = Duration::from_secs(30);
+        page.navigate(&url, wait).unwrap();
+        page.evaluate(
+            r#"(async () => {
+                await window.ready;
+                const sample = async (t) => {
+                    if (v.currentTime !== t) {
+                        const sought = new Promise(done => v.addEventListener("seeked", done, { once: true }));
+                        v.currentTime = t;
+                        await sought;
+                    }
+                    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+                    c.drawImage(v, 0, 0);
+                    return c.getImageData(32, 16, 1, 1).data[0];
+                };
+                const reference = [];
+                for (let i = 0; i < 30; i++) reference.push(await sample((i + 0.5) / 30));
+                const exact = [];
+                for (let i = 0; i < 30; i++) exact.push(await sample(i / 30));
+                return { reference, exact };
+            })()"#,
+            wait,
+        ).unwrap()
+    }).await.unwrap();
+    server.abort();
+    let reference = frames["reference"].as_array().unwrap();
+    assert_eq!(reference.len(), 30);
+    assert!(
+        reference
+            .windows(2)
+            .all(|pair| pair[0].as_u64() < pair[1].as_u64()),
+        "{reference:?}"
+    );
+    assert_eq!(frames["exact"], frames["reference"]);
+}
+
 /// Cancelling a project's renders with nothing under way says none, and a body that isn't JSON is no name.
 #[tokio::test]
 async fn cancel_takes_any_body() {

@@ -81,6 +81,17 @@ func setFloat(_ object: NSObject, _ name: String, _ value: CGFloat) {
 
 let SHIM = #"""
 (() => {
+  // Exact 30 fps frame starts showed the previous picture on 20 of 29 seeks on macOS 26.3.1 (Dec 18).
+  // Seek a tenth of a millisecond into the frame, as edit-webkit-linux.js does.
+  const time = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+  Object.defineProperty(HTMLMediaElement.prototype, "currentTime", {
+    ...time,
+    set(value) {
+      time.set.call(this, Number(value) + 0.0001);
+    },
+  });
+})();
+(() => {
   const proto = CanvasRenderingContext2D.prototype;
   const get = HTMLCanvasElement.prototype.getContext;
   let hold = null;

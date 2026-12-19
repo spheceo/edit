@@ -1282,9 +1282,27 @@ pub async fn revise(
     } else {
         ""
     };
-    let choice = app.agent.choice();
+    let mut choice = app.agent.choice();
+    let trial = ask
+        .direct
+        .then(|| super::trial::Trial::of(app, &job.id))
+        .flatten();
+    if let Some(trial) = &trial {
+        choice.revision = trial.load("revision-model.json")?;
+        choice.effort = trial.load("effort.json")?;
+    }
+    let system = match &trial {
+        Some(trial) if trial.mode == super::trial::Mode::Outline => {
+            trial.load("fresh-system.json")?
+        }
+        Some(trial) => {
+            trial.keep("fresh-system.json", &system)?;
+            system
+        }
+        None => system,
+    };
     let pass = if ask.direct { "fresh eyes" } else { "revising" };
-    let mut turn = Turn {
+    let turn = Turn {
         label: format!("Claude {} {pass}", choice.revision),
         model: choice.revision,
         effort: choice.effort,
@@ -1301,6 +1319,114 @@ pub async fn revise(
         touched: ask.tools.map(|(_, session)| session.touched()),
         ..Turn::default()
     };
+    if let Some(trial) = &trial {
+        if trial.mode == super::trial::Mode::Baseline {
+            trial.keep(
+                "fresh-input.json",
+                &FreshInput {
+                    script: script.clone(),
+                    peaks: ask.peaks.to_vec(),
+                    model: turn.model.clone(),
+                    effort: turn.effort.clone(),
+                    system: turn.system.clone(),
+                    prompt: turn.prompt.clone(),
+                },
+            )?;
+        }
+    }
+    run_turn(app, job, script, ask, turn, pass).await
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FreshInput {
+    script: Value,
+    peaks: Vec<f32>,
+    model: String,
+    effort: String,
+    system: String,
+    prompt: String,
+}
+
+impl FreshInput {
+    fn lower(&self) -> Result<Turn, String> {
+        let effort = asking::lower_effort(&self.effort)
+            .ok_or_else(|| "The baseline effort has no lower setting.".to_owned())?;
+        Ok(Turn {
+            label: format!("Claude {} fresh eyes", self.model),
+            model: self.model.clone(),
+            effort: effort.to_owned(),
+            system: self.system.clone(),
+            prompt: self.prompt.clone(),
+            schema: Some(schema()),
+            ..Turn::default()
+        })
+    }
+}
+
+pub(super) async fn replay_fresh(
+    app: &Arc<App>,
+    job: &Job,
+    trial: &super::trial::Trial,
+) -> super::jobs::Outcome {
+    let input: FreshInput = trial.load("fresh-input.json")?;
+    let turn = input.lower()?;
+    let FreshInput {
+        mut script, peaks, ..
+    } = input;
+    // The request, chat and evidence are already in the frozen prompt.
+    let ask = Ask {
+        request: "",
+        focus: &Value::Null,
+        chat: "",
+        research: None,
+        names: &[],
+        peaks: &peaks,
+        direct: true,
+        tools: None,
+    };
+    let done = run_turn(app, job, &script, &ask, turn, "fresh eyes").await?;
+    job.check()?;
+    if done.start_over {
+        return Err("Fresh eyes asked to start over instead of reviewing the draft.".to_owned());
+    }
+    let clips = super::scripting::revision_clips(&script, done.clips)?;
+    super::scripting::apply_revision(&mut script, clips, done.corrections, done.proposals);
+    trial.output(&script)?;
+    Ok((done.answer, done.cost))
+}
+
+#[cfg(test)]
+#[test]
+fn fresh_replay_uses_the_same_prompt_and_model() {
+    let input = FreshInput {
+        script: json!({"clips": []}),
+        peaks: vec![0.2],
+        model: "test-opus".into(),
+        effort: "high".into(),
+        system: "The channel's instructions.".into(),
+        prompt: "The baseline's draft, chat and evidence.".into(),
+    };
+    let frozen = serde_json::to_vec(&input).unwrap();
+    let restored: FreshInput = serde_json::from_slice(&frozen).unwrap();
+    let turn = restored.lower().unwrap();
+    assert_eq!(turn.model, input.model);
+    assert_eq!(turn.effort, "medium");
+    assert_eq!(turn.system, input.system);
+    assert_eq!(turn.prompt, input.prompt);
+    assert_eq!(turn.schema, Some(schema()));
+    assert_eq!(restored.peaks, input.peaks);
+    assert_eq!(restored.script, input.script);
+}
+
+async fn run_turn(
+    app: &Arc<App>,
+    job: &Job,
+    script: &Value,
+    ask: &Ask<'_>,
+    mut turn: Turn,
+    pass: &str,
+) -> Result<Revised, String> {
+    let format = audit::format_of(script);
     let (mut cost, mut repairs) = (0.0, 0);
     loop {
         let answered = asking::ask(app, job, &turn)

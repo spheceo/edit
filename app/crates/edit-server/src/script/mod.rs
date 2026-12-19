@@ -59,6 +59,7 @@ pub mod styles;
 pub(crate) mod sync;
 pub mod tidy;
 pub mod trello;
+mod trial;
 pub mod turn_tools;
 pub mod turns;
 pub mod versions;

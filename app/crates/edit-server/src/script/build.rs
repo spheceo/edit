@@ -51,6 +51,7 @@ const UNFINISHED: &str = "You ended your turn without calling finish, so the pla
 const UNDATED_NOTE: &str = "No source gives this case's date (not the footage, and no article matched it), so the case opening has none: add it before this goes out.";
 
 /// What a build is made from.
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct Brief {
     pub script: Value,
     /// The producer's note, Edit's own notes after it ("(Edit's note…").
@@ -917,12 +918,21 @@ fn finish_phase(outline: &Outline, notes: &[String], empty: &[usize]) -> String 
 
 /// One Opus turn on a draft's tools, at a token of its own.
 async fn ask(app: &Arc<App>, job: &Job, draft: &Draft, mut turn: Turn) -> Result<Answer, Trouble> {
+    let mut effort = app.agent.choice().effort;
+    if let Some(trial) = super::trial::Trial::of(app, &job.id) {
+        effort = trial.load("effort.json").map_err(Trouble::new)?;
+        if trial.mode == super::trial::Mode::Outline && draft.state.lock().phase == Phase::Outline {
+            effort = asking::lower_effort(&effort)
+                .ok_or_else(|| Trouble::new("The baseline effort has no lower setting."))?
+                .to_owned();
+        }
+    }
     let token = crate::ideas::types::hex_token(16);
     app.mcp
         .scoped
         .open(Server::Script, &token, Arc::new(draft.clone()));
     crate::ask_claude::OPUS.clone_into(&mut turn.model);
-    turn.effort = app.agent.choice().effort;
+    turn.effort = effort;
     turn.tools = Some((Server::Script, token.clone()));
     let before = draft.state.lock().calls;
     let state = Arc::clone(&draft.state);
@@ -1088,8 +1098,28 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
         peaks: brief.peaks.clone(),
         names: brief.names.clone(),
     });
-    let system = fast_system_for(app, brief, &shared.format);
-    let key = crate::effects::fingerprint(&[&app.agent.choice().effort, &system]);
+    let trial = super::trial::Trial::of(app, &job.id);
+    let trial_mode = trial.as_ref().map(|trial| trial.mode);
+    let (system, frozen_finish): (String, Option<String>) = match &trial {
+        Some(trial) if trial.mode == super::trial::Mode::Outline => {
+            trial.load("build-prompts.json")?
+        }
+        Some(trial) => {
+            let prompts = (
+                fast_system_for(app, brief, &shared.format),
+                Some(finish_system_for(app, brief, &shared.format)),
+            );
+            trial.keep("build-prompts.json", &prompts)?;
+            prompts
+        }
+        None => (fast_system_for(app, brief, &shared.format), None),
+    };
+    let trial_key = format!("{trial_mode:?}");
+    let key = if trial.is_some() {
+        crate::effects::fingerprint(&[&app.agent.choice().effort, &system, &trial_key])
+    } else {
+        crate::effects::fingerprint(&[&app.agent.choice().effort, &system])
+    };
     let kept = progress_in(path, &key);
     let mut cost = kept.as_ref().map_or(0.0, |kept| kept.cost);
     let (outline, written) = match kept {
@@ -1115,6 +1145,12 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
             job.check()?;
             let outline = draft.state.lock().outline.take();
             let Some(outline) = outline else {
+                if trial.is_some() {
+                    return Err(answered.err().map_or_else(
+                        || "The trial outline did not call set_outline.".to_owned(),
+                        |trouble| trouble.said,
+                    ));
+                }
                 let why = answered
                     .err()
                     .map_or_else(String::new, |trouble| format!(" ({})", trouble.said));
@@ -1164,6 +1200,11 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
         });
         let answers = futures_util::future::join_all(asked).await;
         job.check()?;
+        if trial.is_some() {
+            if let Some(trouble) = answers.iter().find_map(|answer| answer.as_ref().err()) {
+                return Err(trouble.said.clone());
+            }
+        }
         cost += answers
             .iter()
             .flatten()
@@ -1214,7 +1255,7 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
 
     job.stage("Reviewing the joined script");
     let turn = Turn {
-        system: finish_system_for(app, brief, &shared.format),
+        system: frozen_finish.unwrap_or_else(|| finish_system_for(app, brief, &shared.format)),
         prompt: finish_phase(&outline, &notes, &empty),
         max_turns: Some(MAX_TURNS),
         label: "Claude opus finishing".to_owned(),
@@ -1223,6 +1264,11 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
     let (answer, failure, spent) = to_finish(app, job, &joined, turn).await;
     cost += spent;
     job.check()?;
+    if trial.is_some() && joined.unfinished() {
+        return Err(
+            failure.unwrap_or_else(|| "The trial's joined review did not finish.".to_owned())
+        );
+    }
     let kept = joined.unfinished() && joined.keep_anyway(&outline.report);
     let mut built = joined.built(failure.clone(), answer.as_ref())?;
     if let Some(failure) = failure.filter(|_| kept) {

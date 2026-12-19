@@ -1293,9 +1293,20 @@ impl CloudProjects {
                 });
                 // The claim answers after acquireLock and getProject (quick per call), the body
                 // download (slow), and any local save. A stopped task closes the channel.
-                receive.recv().unwrap_or_else(|_| {
-                    Err("still checking who's editing this project; try again".to_owned())
-                })
+                let answer = move || {
+                    receive.recv().unwrap_or_else(|_| {
+                        Err("still checking who's editing this project; try again".to_owned())
+                    })
+                };
+                // Called on a runtime worker (an async step's save, Dec 19's hung share), the claim just
+                // spawned sits in this worker's own slot, which no other worker takes: hand the worker's
+                // tasks on while this thread waits.
+                match tokio::runtime::Handle::try_current().map(|now| now.runtime_flavor()) {
+                    Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
+                        tokio::task::block_in_place(answer)
+                    }
+                    _ => answer(),
+                }
             }
             _ => Ok(()),
         };

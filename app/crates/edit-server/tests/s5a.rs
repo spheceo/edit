@@ -849,6 +849,44 @@ async fn concurrent_writes_wait_for_one_claim_and_its_slow_body() {
     assert_eq!(called(&world, "edit:acquireLock"), 1);
 }
 
+// Dec 19: the Science Teacher share hung on "making the Spanish version". A language's save ran on a runtime worker
+// (`languages.rs` `fitted`), and the claim it started sat in that worker's own slot while the worker waited on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_on_a_runtime_worker_gets_its_claim_answered() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let app = Arc::clone(&client.app);
+    let id = client.new_project("Saved from async").await;
+    app.cloud_projects.adopt(&id);
+    app.cloud_projects.with(&id, |entry| {
+        *entry = cloud_projects::Entry::new(cloud_projects::Saved::default());
+    });
+    cloud_projects::start(&app);
+    app.cloud_projects.stop();
+    world.lock().unwrap().lease_ms = Some(15_000);
+    let saving = {
+        let (app, id) = (Arc::clone(&app), id.clone());
+        // On a worker, as an async step's save is: not spawn_blocking.
+        tokio::spawn(async move {
+            app.store
+                .update(&id, "agent", |project| {
+                    project.name = "Fitted".to_owned();
+                    Ok(())
+                })
+                .map(|_| ())
+        })
+    };
+    let saved = tokio::time::timeout(PATIENCE, saving)
+        .await
+        .expect("the save waited on a claim that never ran")
+        .unwrap();
+    assert_eq!(saved, Ok(()));
+    assert_eq!(project_of(&client, &id).unwrap().name, "Fitted");
+    assert_eq!(called(&world, "edit:acquireLock"), 1);
+}
+
 #[tokio::test]
 async fn requested_graphics_hold_a_cloud_project_without_an_editor_or_a_timeline_edit() {
     use edit_server::effects::render;

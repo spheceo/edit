@@ -84,10 +84,61 @@ let SHIM = #"""
   // Exact 30 fps frame starts showed the previous picture on 20 of 29 seeks on macOS 26.3.1 (Dec 18).
   // Seek a tenth of a millisecond into the frame, as edit-webkit-linux.js does.
   const time = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+  const pending = new WeakMap();
   Object.defineProperty(HTMLMediaElement.prototype, "currentTime", {
     ...time,
     set(value) {
-      time.set.call(this, Number(value) + 0.0001);
+      const target = Number(value) + 0.0001;
+      pending.get(this)?.();
+      if (!(this instanceof HTMLVideoElement) || !this.paused || this.readyState < 2 ||
+          !this.requestVideoFrameCallback || time.get.call(this) === target) {
+        time.set.call(this, target);
+        return;
+      }
+      const video = this;
+      let callback, timeout;
+      let picture = false, sought = false;
+      function clear() {
+        video.removeEventListener("seeked", seeked, true);
+        video.removeEventListener("emptied", clear);
+        video.cancelVideoFrameCallback(callback);
+        clearTimeout(timeout);
+        pending.delete(video);
+      }
+      function deliver() {
+        clear();
+        video.dispatchEvent(new Event("seeked"));
+      }
+      function frame(_, { mediaTime }) {
+        // A callback can still describe the picture before a backward seek.
+        if (mediaTime > target) {
+          callback = video.requestVideoFrameCallback(frame);
+          return;
+        }
+        picture = true;
+        if (sought) deliver();
+      }
+      function seeked(event) {
+        if (picture) {
+          clear();
+          return;
+        }
+        // WebKit can fire seeked while drawImage still reads the last seek's picture.
+        // A seek within the same source frame may have no new picture callback.
+        event.stopImmediatePropagation();
+        sought = true;
+        timeout = setTimeout(deliver, 250);
+      }
+      callback = video.requestVideoFrameCallback(frame);
+      pending.set(video, clear);
+      video.addEventListener("seeked", seeked, true);
+      video.addEventListener("emptied", clear, { once: true });
+      try {
+        time.set.call(video, target);
+      } catch (error) {
+        clear();
+        throw error;
+      }
     },
   });
 })();

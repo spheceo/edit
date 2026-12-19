@@ -1248,20 +1248,17 @@ async fn footage_seeks_to_its_own_frame_on_mac() {
             spare: false,
         };
         let page = browser::open(&browsers, &opening).unwrap();
-        assert!(page.webkit().is_some(), "the Mac WebKit helper must draw the footage");
+        assert!(
+            page.webkit().is_some(),
+            "the Mac WebKit helper must draw the footage"
+        );
         let wait = Duration::from_secs(30);
         page.navigate(&url, wait).unwrap();
         page.evaluate(
             r#"(async () => {
                 await window.ready;
                 const sample = async (t) => {
-                    if (v.currentTime !== t) {
-                        const sought = new Promise(done => v.addEventListener("seeked", done, { once: true }));
-                        v.currentTime = t;
-                        await sought;
-                    }
-                    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
-                    c.drawImage(v, 0, 0);
+                    await window.seek(t);
                     return c.getImageData(32, 16, 1, 1).data[0];
                 };
                 const reference = [];
@@ -1271,8 +1268,11 @@ async fn footage_seeks_to_its_own_frame_on_mac() {
                 return { reference, exact };
             })()"#,
             wait,
-        ).unwrap()
-    }).await.unwrap();
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
     server.abort();
     let reference = frames["reference"].as_array().unwrap();
     assert_eq!(reference.len(), 30);

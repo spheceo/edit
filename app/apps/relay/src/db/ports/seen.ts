@@ -3,7 +3,7 @@ import { arg, callerOf, fail, newRowId, type Port, type PortCaller } from "../po
 
 /**
  * `edit:markSeen` and `edit:listSeen` on D1 (convex/edit.ts, "Seen"): when
- * each person last opened an edit, a script or an idea. The first port, and
+ * each person last opened an edit, script, idea or thumbnail. The first port, and
  * the example the others follow (D1_REWRITE.md, step 3):
  *
  * - the same checks in the same order (arguments, then who's asking, then the
@@ -15,7 +15,7 @@ import { arg, callerOf, fail, newRowId, type Port, type PortCaller } from "../po
  *   (scripts/d1/scenarios/seen.ts) replay it against Convex step for step.
  */
 
-const SEEN_KEY = /^(edit|script|idea):[A-Za-z0-9_-]{1,120}$/;
+const SEEN_KEY = /^(edit|script|idea|thumbnail):[A-Za-z0-9_-]{1,120}$/;
 const SEEN_LIMIT = 2000;
 
 function seenSub(caller: PortCaller | undefined): string {
@@ -29,7 +29,7 @@ const markSeen: Port = {
     const key = arg(args, "key", "string") as string;
     const given = arg(args, "at", "number", true);
     const sub = seenSub(callerOf(args));
-    if (!SEEN_KEY.test(key)) throw fail("invalid", "key must be edit:, script: or idea: and an id.");
+    if (!SEEN_KEY.test(key)) throw fail("invalid", "key must be edit:, script:, idea: or thumbnail: and an id.");
     const now = ctx.now();
     // A time from a computer whose clock runs ahead is taken as now.
     const at = given === undefined || !Number.isFinite(given) ? now : Math.min(given, now);

@@ -43,6 +43,8 @@ export function seenKeyOf(path: string): string | null {
   if (edit !== undefined) return `edit:${edit}`;
   const script = /^\/scripts\/([0-9a-f-]+)$/iu.exec(path)?.[1];
   if (script !== undefined) return `script:${script}`;
+  const thumb = /^\/thumbnails\/([\w-]+)$/u.exec(path)?.[1];
+  if (thumb !== undefined) return `thumbnail:${thumb}`;
   const idea = /^\/ideas\/([\w-]+)/u.exec(path)?.[1];
   return idea !== undefined ? `idea:${idea}` : null;
 }

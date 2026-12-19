@@ -357,6 +357,8 @@ async fn statuses(State(app): State<Arc<App>>) -> ApiResult<Response> {
                     "sharing": crate::reviews::share_now(&app, &summary.id, None).0,
                     "working": working,
                     "working_line": line,
+                    "agent_finished_ms": crate::agent::last_answer_ms(&app, &summary.id),
+                    "needs_input": !crate::project_state::questions_of(&app, &live.project).is_empty(),
                 }),
             );
         }

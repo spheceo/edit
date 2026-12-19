@@ -6,7 +6,7 @@
 // way more organised"), after the team's "having to scroll through a long,
 // tedious" list of ideas, scripts and edits together.
 
-import { Check, FileText, Film, Image as ImageIcon, Lightbulb, Tv, type LucideIcon } from "lucide-react";
+import { Check, FileText, Film, House, Image as ImageIcon, Lightbulb, Tv, type LucideIcon } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useState } from "react";
 
@@ -56,7 +56,7 @@ export type Section = "ideas" | "scripts" | "edits";
 export type Place = Section;
 
 /** Where Home is: a place or one of its stages, the thumbnails, the channels, Exports or Done. */
-export type Where = "exports" | "done" | "thumbnails" | "channels" | Place | `${Place}:${string}`;
+export type Where = "home" | "exports" | "done" | "thumbnails" | "channels" | Place | `${Place}:${string}`;
 
 export const PLACES: { key: Place; label: string; icon: LucideIcon; stages: { key: string; label: string }[] }[] = [
   { key: "ideas", label: "Ideas", icon: Lightbulb, stages: [{ key: "drafts", label: "Drafts" }, { key: "board", label: "On the board" }] },
@@ -86,6 +86,7 @@ export function placeOf(where: Where): { place: Place | null; stage: string | nu
 
 /** What `where` is called: "Edits", "Edits / In review", "Exports". */
 export function nameOf(where: Where): { parent: string | null; name: string } {
+  if (where === "home") return { parent: null, name: "Current projects" };
   const { place, stage } = placeOf(where);
   if (place === null) return { parent: null, name: where === "thumbnails" ? "Thumbnails" : where === "channels" ? "Channels" : where === "exports" ? "Exports" : "Done" };
   const found = PLACES.find((one) => one.key === place)!;
@@ -141,6 +142,7 @@ export function HomeSidebar({ places, thumbnails, channels, done, where, onChoos
         <nav className="mt-4 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pb-2">
           {/* Only the places, no stages (Sphe, Nov 2: "the sidebar on the left is MESSY"): Ideas, Thumbnails, Scripts, Edits ("ideas first then thumbnails, scripts edits"); Needs you went ("let's remove needs you"). */}
           <div className="flex flex-col gap-0.5">
+            {item("home", "Home", House)}
             {places.includes("ideas") && item("ideas", "Ideas", Lightbulb)}
             {thumbnails && item("thumbnails", "Thumbnails", ImageIcon)}
             {PLACES.filter((place) => place.key !== "ideas" && places.includes(place.key)).map((place) => item(place.key, place.label, place.icon))}

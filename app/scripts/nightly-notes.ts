@@ -59,8 +59,27 @@ export interface Change {
   subject: string;
 }
 
+/**
+ * The changes without those taken back in the same range: a commit and its `Revert "<subject>"` both go (Dec 19:
+ * nightly-150's note listed the Home redesign beside its revert, as though it had shipped).
+ */
+export function withoutReverted(changes: Change[]): Change[] {
+  const kept = [...changes];
+  for (const revert of changes) {
+    const found = /^Revert "(.*)"$/.exec(revert.subject);
+    if (found === null) continue;
+    const at = kept.findIndex((change) => change.subject === found[1]);
+    const self = kept.indexOf(revert);
+    if (at < 0 || self < 0) continue;
+    kept.splice(Math.max(at, self), 1);
+    kept.splice(Math.min(at, self), 1);
+  }
+  return kept;
+}
+
 /** The notes: the two-line note, then the changes by group. */
-export function notes(previous: string, changes: Change[], forced: string): string {
+export function notes(previous: string, given: Change[], forced: string): string {
+  const changes = withoutReverted(given);
   const groups = new Map<string, { title: string; clauses: string[] }>();
   const others: string[] = [];
   for (const { subject } of changes) {

@@ -380,7 +380,22 @@ fn add_prepared(
         }
         for item in items {
             let from = fetched.get(&item.path);
-            let cloud = prepared.get(&item.path).map(|one| &one.cloud);
+            let cloud = prepared
+                .get(&item.path)
+                .map(|one| one.cloud.clone())
+                .map(|mut cloud| {
+                    // An upload queued before this write can already have adopted
+                    // a different machine's master at this key.
+                    if crate::cloud::import_master_key(&cloud.original) {
+                        let path =
+                            crate::cloud_media::local_path(&app.store.cache_dir(), &cloud.original);
+                        if let Ok(meta) = path.metadata() {
+                            cloud.size = meta.len();
+                        }
+                    }
+                    cloud
+                });
+            let cloud = cloud.as_ref();
             let replacement = replace.and_then(|id| {
                 project
                     .media

@@ -201,6 +201,25 @@ describe("relay cloud endpoints", () => {
     },
   );
 
+  it("makes import master PUT and multipart completion create-only", async () => {
+    const key = `edit/originals/sha256/${"a".repeat(64)}/camera.master.mp4`;
+    const upstream = vi.fn(async (_url: string, _init: RequestInit) =>
+      new Response("<Error><Code>PreconditionFailed</Code></Error>", { status: 412 }),
+    );
+    vi.stubGlobal("fetch", upstream);
+    const put = await call("r2/url", { key, method: "PUT", createOnly: true }, { token: ADMIN });
+    const signed = new URL((await put.json() as { url: string }).url);
+    expect(signed.searchParams.get("X-Amz-SignedHeaders")).toBe("host;if-none-match");
+    const completed = await call("r2/multipart/complete", {
+      key,
+      uploadId: "import",
+      parts: [{ partNumber: 1, etag: "one" }],
+    }, { token: ADMIN });
+    expect(await completed.json()).toEqual({ exists: true });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(new Headers(upstream.mock.calls[0]?.[1].headers).get("if-none-match")).toBe("*");
+  });
+
   it("refuses every request without a signed-in person's token, the old shared one included", async () => {
     const upstream = vi.fn(); vi.stubGlobal("fetch", upstream);
     const body = { key: "edit/a.mp4", method: "GET" };

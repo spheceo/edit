@@ -1044,6 +1044,14 @@ pub async fn touching<T>(
 
 async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), String> {
     if upload.upload_original {
+        let master = crate::cloud::import_master_key(&upload.original_key)
+            && upload.name.as_ref().is_none_or(|name| {
+                upload
+                    .source
+                    .strip_prefix("sha256:")
+                    .is_some_and(|hash| original_key(hash, name) != upload.original_key)
+            });
+        let mut size = upload.size;
         // A failed HEAD is not proof of absence. Never replace a different
         // cloud original because a check timed out during an outage.
         let there = app
@@ -1055,7 +1063,9 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
             return Err("the original is empty".into());
         }
         if let Some(head) = there {
-            if head.size != upload.size {
+            if master {
+                size = adopt_landed_master(app, upload, head.size).await?;
+            } else if head.size != size {
                 return Err("another original already occupies that cloud key".into());
             }
             app.cloud.forget_upload(&upload.original_key).await;
@@ -1083,6 +1093,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                     return Err("the original changed before upload".into());
                 }
             }
+            let mut lost = false;
             if !drive_copy::attempt(app, upload, job).await? {
                 if upload.source.starts_with("drive:") {
                     let row = app.jobs.get(job).ok_or("the Drive upload job ended")?;
@@ -1104,24 +1115,30 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                     Some(report),
                     Some(&app.cloud_media.stopping),
                 );
-                keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
-                    .await
-                    .map_err(|error| error.message().to_owned())?;
+                match keeping_fresh(app, &upload.source, FRESH_EVERY, sent).await {
+                    Ok(()) => (),
+                    Err(crate::cloud::CloudError::Service(
+                        crate::service::ServiceError::Refused { status: 412, .. },
+                    )) if master => lost = true,
+                    Err(error) => return Err(error.message().to_owned()),
+                }
             }
-            if !app
+            let confirmed = app
                 .cloud
                 .head(&upload.original_key)
                 .await
-                .map_err(|e| e.to_string())?
-                .is_some_and(|head| head.size == upload.size)
-            {
+                .map_err(|e| e.to_string())?;
+            if lost {
+                let head = confirmed.ok_or("the competing master is missing")?;
+                size = adopt_landed_master(app, upload, head.size).await?;
+            } else if !confirmed.is_some_and(|head| head.size == size) {
                 return Err("the cloud did not confirm the original's size".to_owned());
             }
         }
         let ready = json!({
             "source": upload.source,
             "originalReady": true,
-            "size": upload.size,
+            "size": size,
             "duration": upload.duration,
         });
         match &upload.name {
@@ -1135,7 +1152,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                             "name": name,
                             "originalKey": upload.original_key,
                             "originalReady": true,
-                            "size": upload.size,
+                            "size": size,
                             "duration": upload.duration,
                         }),
                     )
@@ -1208,6 +1225,74 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// The cloud key names the first complete master. Replace even a same-size
+/// local encode so cached files, project sizes and cloud ranges agree.
+async fn adopt_landed_master(app: &Arc<App>, upload: &Upload, size: u64) -> Result<u64, String> {
+    if size == 0 {
+        return Err("the cloud master is empty".to_owned());
+    }
+    let cache = app.store.cache_dir();
+    let dest = local_path(&cache, &upload.original_key);
+    // Use the retained source when present. Two valid masters may round
+    // their audio or video endpoints differently relative to the source.
+    let source = upload
+        .name
+        .as_ref()
+        .zip(upload.source.strip_prefix("sha256:"))
+        .map(|(name, hash)| local_path(&cache, &masters::source_key(&original_key(hash, name))))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from(&upload.file));
+    let _pinned = crate::file_pins::pin([&dest, &source]);
+    let folder = tempfile::tempdir_in(scratch_dir(&cache)?).map_err(|e| e.to_string())?;
+    let staged = folder.path().join("winner.mp4");
+    local_first::room(app, size)?;
+    fetch_key(app, &upload.original_key, &staged).await?;
+    let worker = Arc::clone(app);
+    let key = upload.original_key.clone();
+    tokio::task::spawn_blocking(move || {
+        {
+            let _making = worker.cloud_media.making.lock();
+            if size_of(&staged) != size || !masters::reusable(&source, &staged, true) {
+                return Err("the cloud master doesn't match the imported video".to_owned());
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&staged, &dest).map_err(|e| e.to_string())?;
+            remember_local_original(&cache, &key, &dest);
+        }
+        worker.media.evicted(&dest.to_string_lossy());
+        for project in worker.store.list() {
+            let differs =
+                |cloud: &edit_core::CloudMedia| cloud.original == key && cloud.size != size;
+            if !worker.store.get(&project.id).is_some_and(|live| {
+                live.project
+                    .media
+                    .iter()
+                    .filter_map(|m| m.cloud.as_ref())
+                    .any(differs)
+            }) {
+                continue;
+            }
+            worker.store.update(&project.id, "cloud", |live| {
+                for cloud in live
+                    .media
+                    .iter_mut()
+                    .filter_map(|m| m.cloud.as_mut())
+                    .filter(|c| differs(c))
+                {
+                    cloud.size = size;
+                }
+                Ok(())
+            })?;
+            worker.cloud_projects.wrote(&project.id, false);
+        }
+        Ok(size)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Starts an upload job again after a restart.

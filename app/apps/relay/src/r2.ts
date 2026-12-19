@@ -4,6 +4,11 @@ import { BadRequest, isObject, json, Upstream } from "./http";
 
 const MAX_PART_URLS = 1000;
 
+/** Import masters share a key even when different machines encode them. */
+export function importMaster(key: string): boolean {
+  return /^edit\/originals\/sha256\/[a-f0-9]{64}\/[^/]+\.master\.mp4$/.test(key);
+}
+
 export interface R2Env {
   R2_ACCOUNT_ID?: string;
   R2_ACCESS_KEY_ID?: string;
@@ -35,9 +40,9 @@ export function objectUrl(r2: R2, method: string, key: string, query: Record<str
 }
 
 /** One S3 call from the relay itself, through a minute-long presigned URL (`signed`: headers signed into it and sent). */
-export async function r2Fetch(r2: R2, method: string, key: string, query: Record<string, string>, options: { body?: string | Uint8Array<ArrayBuffer>; headers?: Record<string, string>; allow404?: boolean; signed?: Record<string, string> } = {}) {
+export async function r2Fetch(r2: R2, method: string, key: string, query: Record<string, string>, options: { body?: string | Uint8Array<ArrayBuffer>; headers?: Record<string, string>; allow404?: boolean; allow412?: boolean; signed?: Record<string, string> } = {}) {
   const answer = await fetch(await objectUrl(r2, method, key, query, 60, options.signed), { method, body: options.body, headers: { ...options.headers, ...options.signed } });
-  if (answer.ok || (options.allow404 && answer.status === 404)) return answer;
+  if (answer.ok || (options.allow404 && answer.status === 404) || (options.allow412 && answer.status === 412)) return answer;
   const text = method === "HEAD" ? "" : await answer.text();
   throw new Upstream(`R2 ${answer.status}: ${xmlValue(text, "Code") ?? ""} ${xmlValue(text, "Message") ?? text.slice(0, 300)}`.trim());
 }
@@ -158,7 +163,13 @@ export function fileRoutes<Context>(
         return { number: needPartNumber(part.partNumber), etag: part.etag };
       }).sort((a, b) => a.number - b.number);
       const xml = `<CompleteMultipartUpload>${parts.map((part) => `<Part><PartNumber>${part.number}</PartNumber><ETag>${escapeXml(part.etag)}</ETag></Part>`).join("")}</CompleteMultipartUpload>`;
-      const answer = await r2Fetch(r2, "POST", key, { uploadId }, { body: xml, headers: { "content-type": "application/xml" } });
+      const signed = importMaster(key) ? { "if-none-match": "*" } : undefined;
+      const answer = await r2Fetch(r2, "POST", key, { uploadId }, {
+        body: xml,
+        headers: { "content-type": "application/xml" },
+        ...(signed === undefined ? {} : { signed, allow412: true }),
+      });
+      if (answer.status === 412) return json(200, { exists: true });
       const text = await answer.text();
       // S3 can answer 200 and still fail, with an <Error> body.
       if (text.includes("<Error>")) throw new Upstream(`R2: ${xmlValue(text, "Code") ?? "Error"}: ${xmlValue(text, "Message") ?? text.slice(0, 300)}`);

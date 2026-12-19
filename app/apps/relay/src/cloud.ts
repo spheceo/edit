@@ -53,7 +53,7 @@ import { guard } from "./db/ports/rows";
 import { deletes, FRESH_MS, gather, isSweepKind, kindOf, LISTED, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
 import { tellChanged } from "./changes";
 import { BadRequest, Forbidden, isObject, json, Upstream } from "./http";
-import { encodePath, fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
+import { encodePath, fileRoutes, importMaster, listObjects, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv, LiveFootageEnv {
   /** The environment's D1 database. */
@@ -305,7 +305,9 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     const edge = method === "GET" && body.edge === true ? await mediaUrl(access.env, key, expires) : null;
     // A machine reading footage: its last read kept (footage_use.ts), after the answer.
     if (method === "GET") access.later?.(noteRead(access.env, key));
-    return json(200, { url: edge ?? (await objectUrl(r2, method, key, {}, expires)), expires, ...(edge === null ? {} : { edge: true }) });
+    const signed = method === "PUT" && importMaster(key) && body.createOnly === true
+      ? { "if-none-match": "*" } : undefined;
+    return json(200, { url: edge ?? (await objectUrl(r2, method, key, {}, expires, signed)), expires, ...(edge === null ? {} : { edge: true }) });
   },
 
   ...files,

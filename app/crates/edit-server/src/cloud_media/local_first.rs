@@ -1,5 +1,5 @@
-//! Prepare footage locally, with no registry or relay requests on the import
-//! path. Only enqueue uploads after the project's write succeeded.
+//! Prepare footage locally. A bounded lookup can reuse a landed master on
+//! an online import. An unavailable relay leaves local preparation available.
 use super::{local_path, masters, remember_local_original, Upload};
 use crate::{import::Made, App};
 use edit_core::{CloudMedia, MediaKind, Project};
@@ -187,7 +187,7 @@ fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepar
     let hex = super::sha256_file(app, &input)?;
     let source = format!("sha256:{hex}");
     let original_key = super::original_key(&hex, &item.name);
-    let master_key = masters::master_key(&original_key);
+    let mut master_key = masters::master_key(&original_key);
     let working = if local {
         working_key(&source)
     } else {
@@ -195,7 +195,7 @@ fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepar
     }
     .ok_or("bad working copy key")?;
     let at = local_path(&cache, &working);
-    let master = local_path(&cache, &master_key);
+    let mut master = local_path(&cache, &master_key);
     let outside =
         !matches!(origin, "agent" | "voice" | "clean") && !original_key.ends_with(".master.mp4");
 
@@ -222,6 +222,17 @@ fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepar
     let ownable = local && masters::ownable(&stable, &item.probe);
     let mut made =
         outside && file_size(&master).is_ok() && masters::reusable(&stable, &master, true);
+    let mut registered_master = false;
+    if outside && !made {
+        if let Some((key, destination, registered)) =
+            landed_master(app, &source, &master_key, &stable, folder.path())
+        {
+            master_key = key;
+            master = destination;
+            made = true;
+            registered_master = registered;
+        }
+    }
     let mut has_working = file_size(&at).is_ok()
         && !stand_in(&at, &input)
         && !stand_in(&at, &stable)
@@ -242,7 +253,7 @@ fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepar
     if need_master || (!local && !has_working) {
         let video = folder.path().join("master.mp4");
         let proxy = folder.path().join("working.mp4");
-        let goal = (outside && !made).then_some(video.as_path());
+        let goal = need_master.then_some(video.as_path());
         match masters::converted(app, &input, goal, &proxy) {
             Ok(keep) => {
                 if keep {
@@ -291,7 +302,8 @@ fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepar
         keep(&here)?;
         (original_key, here)
     };
-    let upload = original_upload(&path, &key, &source, item)?;
+    let mut upload = original_upload(&path, &key, &source, item)?;
+    upload.upload_original = !registered_master;
     remember_local_original(&cache, &key, &path);
     let size = upload.size;
     uploads.push(upload);
@@ -328,6 +340,7 @@ fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepar
     } else {
         key.clone()
     };
+    uploads.retain(|upload| upload.upload_original || upload.proxy.is_some());
     item.path = super::playback_path(&proxy, app.port());
     Ok(Prepared {
         local_video: local,
@@ -340,6 +353,51 @@ fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepar
         },
         uploads,
     })
+}
+
+fn landed_master(
+    app: &App,
+    source: &str,
+    default_key: &str,
+    input: &Path,
+    scratch: &Path,
+) -> Option<(String, PathBuf, bool)> {
+    if !app.cloud.enabled() {
+        return None;
+    }
+    let runtime = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| app.effects.runtime())?;
+    let cache = app.store.cache_dir();
+    let prefix = format!("edit/originals/sha256/{}/", source.strip_prefix("sha256:")?);
+    let (key, size, registered) = runtime.block_on(async {
+        // The lookup ends when the relay answers or its deadline passes.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let row = super::get_record(app, source).await.ok().flatten();
+            let key = super::ready_original(row.as_ref())
+                .filter(|key| key.starts_with(&prefix) && crate::cloud::import_master_key(key))
+                .unwrap_or_else(|| default_key.to_owned());
+            let size = app.cloud.head(&key).await.ok().flatten()?.size;
+            let registered = row.is_some_and(|row| {
+                row.original_ready && row.original_key == key && row.bytes() == size
+            });
+            (size > 0).then_some((key, size, registered))
+        })
+        .await
+        .ok()
+        .flatten()
+    })?;
+    let dest = local_path(&cache, &key);
+    let staged = scratch.join("cloud-master.mp4");
+    room(app, size).ok()?;
+    runtime
+        .block_on(super::fetch_key(app, &key, &staged))
+        .ok()?;
+    if file_size(&staged).ok()? != size || !masters::reusable(input, &staged, true) {
+        return None;
+    }
+    publish(&staged, &dest).ok()?;
+    Some((key, dest, registered))
 }
 
 /// Old Bun rows may still hold a temporary hardlink or symlink. The verified

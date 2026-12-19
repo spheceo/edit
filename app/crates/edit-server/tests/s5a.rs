@@ -180,6 +180,7 @@ async fn r2(
 async fn object_put(
     State(world): State<Shared>,
     Path(key): Path<String>,
+    headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
     let etag = format!("\"e{}\"", bytes.len());
@@ -202,6 +203,11 @@ async fn object_put(
     remote
         .calls
         .push(("mock:objectPut".to_owned(), json!({"key":key})));
+    if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == "*")
+        && remote.objects.contains_key(&key)
+    {
+        return refused(StatusCode::PRECONDITION_FAILED, "PreconditionFailed");
+    }
     if key.starts_with("edit/footage-recovery/") {
         if let Some((fixture, file)) = remote.backfill_file.take() {
             std::fs::rename(file, fixture).unwrap();
@@ -3622,6 +3628,126 @@ async fn local_first_video_import_retains_the_source_and_publishes_verified_copi
     assert!(world.lock().unwrap().media[&cloud.source]["proxyKey"].is_null());
     assert_eq!(world.lock().unwrap().objects[&source], bytes);
     assert_eq!(std::fs::read(input).unwrap(), bytes);
+    client.app.cloud_projects.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_imports_use_the_first_master_to_land() {
+    let _turn = SERIAL.lock().await;
+    let Some(ffmpeg) = common::ffmpeg() else {
+        return;
+    };
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, true);
+    for already_landed in [true, false] {
+        let id = client.new_project("Shared master").await;
+        let _page = view(&client, &id, "watch");
+        until("cloud project created", || {
+            world.lock().unwrap().projects.contains_key(&id)
+        })
+        .await;
+        let input = video(
+            home.path(),
+            "camera.mp4",
+            if already_landed { 2 } else { 3 },
+            10,
+        );
+        let hash = hex_of(&std::fs::read(&input).unwrap());
+        let source = format!("sha256:{hash}");
+        let master = format!("edit/originals/sha256/{hash}/camera.master.mp4");
+        let alternate = home.path().join("winner.mp4");
+        assert!(std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&input)
+            .args([
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "5",
+                "-x265-params",
+                "pools=2:frame-threads=2:log-level=error",
+                "-tag:v",
+                "hvc1",
+                "-c:a",
+                "copy"
+            ])
+            .arg(&alternate)
+            .status()
+            .unwrap()
+            .success());
+        let winner = std::fs::read(alternate).unwrap();
+        let (release, paused) = tokio::sync::oneshot::channel();
+        {
+            let mut remote = world.lock().unwrap();
+            if already_landed {
+                remote.objects.insert(master.clone(), winner.clone());
+            } else {
+                remote.pause_put = Some((master.clone(), paused));
+            }
+        }
+        let app = Arc::clone(&client.app);
+        let project = id.clone();
+        let path = input.to_string_lossy().into_owned();
+        let imported = tokio::task::spawn_blocking(move || {
+            edit_server::import::import_paths(&app, &project, &[path], true, "import")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(imported.errors.is_empty(), "{:?}", imported.errors);
+        let local = cloud_media::local_path(&client.app.store.cache_dir(), &master);
+        if already_landed {
+            assert_eq!(std::fs::read(&local).unwrap(), winner);
+            assert_eq!(
+                project_of(&client, &id).unwrap().media[0]
+                    .cloud
+                    .as_ref()
+                    .unwrap()
+                    .size,
+                winner.len() as u64
+            );
+        } else {
+            until("the local master's first PUT is waiting", || {
+                world.lock().unwrap().pause_put.is_none()
+            })
+            .await;
+            assert_ne!(std::fs::read(&local).unwrap(), winner);
+            world
+                .lock()
+                .unwrap()
+                .objects
+                .insert(master.clone(), winner.clone());
+            release.send(()).unwrap();
+        }
+        until("the registry confirms the winning master size", || {
+            world.lock().unwrap().media.get(&source).is_some_and(|row| {
+                row["originalReady"] == true && row["size"] == winner.len() as u64
+            })
+        })
+        .await;
+        let remote = world.lock().unwrap();
+        assert_eq!(remote.objects[&master], winner);
+        assert_eq!(std::fs::read(&local).unwrap(), winner);
+        assert_eq!(
+            project_of(&client, &id).unwrap().media[0]
+                .cloud
+                .as_ref()
+                .unwrap()
+                .size,
+            winner.len() as u64
+        );
+        assert_eq!(
+            remote
+                .calls
+                .iter()
+                .filter(|(route, body)| route == "mock:objectPut" && body["key"] == master)
+                .count(),
+            usize::from(!already_landed)
+        );
+    }
     client.app.cloud_projects.stop();
 }
 

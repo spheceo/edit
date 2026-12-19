@@ -66,6 +66,19 @@ const PUT_CHUNK: usize = 256 * 1024;
 const NOT_THERE: &str = " isn't in the cloud";
 const RELAY: &str = "Edit's relay";
 
+pub(crate) fn import_master_key(key: &str) -> bool {
+    key.strip_prefix("edit/originals/sha256/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(hash, name)| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && !name.contains('/')
+                && name.ends_with(".master.mp4")
+        })
+}
+
 /// `progress(sent, total)` as bytes go.
 pub type Report = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
@@ -981,6 +994,9 @@ impl Cloud {
         let mut body = Map::new();
         body.insert("key".to_owned(), json!(key));
         body.insert("method".to_owned(), json!(verb.as_str()));
+        if verb == Verb::Put && import_master_key(key) {
+            body.insert("createOnly".to_owned(), Value::Bool(true));
+        }
         if edge {
             body.insert("edge".to_owned(), Value::Bool(true));
         }
@@ -1129,6 +1145,7 @@ impl Cloud {
         data: Arc<Vec<u8>>,
         kind: Option<&str>,
         progress: &Progress,
+        create_only: bool,
     ) -> Result<Option<String>, CloudError> {
         let total = u64::try_from(data.len()).unwrap_or(0);
         let moved = Arc::new(AtomicU64::new(0));
@@ -1157,6 +1174,9 @@ impl Cloud {
         };
         let mut headers = HeaderMap::new();
         headers.insert("content-length", HeaderValue::from(total));
+        if create_only {
+            headers.insert("if-none-match", HeaderValue::from_static("*"));
+        }
         if let Some(kind) = kind.and_then(|kind| HeaderValue::from_str(kind).ok()) {
             headers.insert("content-type", kind);
         }
@@ -1241,7 +1261,7 @@ impl Cloud {
                     .and_then(Value::as_str)
                     .ok_or_else(|| CloudError::lacking("the relay gave no part URL"))?
                     .to_owned();
-                match self.put(&url, data, None, progress).await {
+                match self.put(&url, data, None, progress, false).await {
                     Ok(Some(etag)) => Ok(etag),
                     Ok(None) => {
                         progress.take_back(length);
@@ -1387,6 +1407,15 @@ impl Cloud {
                 &json!({ "key": done.key, "uploadId": done.upload_id, "parts": parts }),
             )
             .await?;
+        if completed.get("exists") == Some(&Value::Bool(true)) {
+            return Err(ServiceError::Refused {
+                service: "R2".to_owned(),
+                status: 412,
+                retry_after_ms: None,
+                message: "another machine uploaded this master".to_owned(),
+            }
+            .into());
+        }
         if let Some(stored) = as_u64(completed.get("size")) {
             if stored != done.size {
                 return Err(CloudError::mismatch(format!(
@@ -1453,7 +1482,9 @@ impl Cloud {
                         } else {
                             self.presign(key, Verb::Put, None, false).await?
                         };
-                        self.put(&url, data, Some(kind), progress).await.map(|_| ())
+                        self.put(&url, data, Some(kind), progress, import_master_key(key))
+                            .await
+                            .map(|_| ())
                     }
                 })
                 .await;
@@ -1645,6 +1676,10 @@ impl Cloud {
                     return Err(error);
                 }
                 Err(error) if error.cancelled() => return Err(error),
+                Err(error @ CloudError::Service(ServiceError::Refused { status: 412, .. })) => {
+                    forget().await;
+                    return Err(error);
+                }
                 Err(error) if resumed && !error.temporary() => {
                     diag::warn(
                         "cloud",

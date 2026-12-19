@@ -1204,7 +1204,7 @@ async fn footage_is_detected_cleaned_adopted_and_verified() {
     assert_eq!(item["originalMediaId"], json!(original));
     assert_eq!(item["name"], "bodycam.mp4");
     assert!(item["chunksTotal"].as_u64().unwrap() >= 1, "{item}");
-    assert_eq!(item["encoder"], "sw-x264");
+    assert_eq!(item["encoder"], "sw-x265");
     let cleaned = item["cleanedMediaId"].as_str().unwrap().to_owned();
     assert_ne!(cleaned, original);
     let project = project(&client, &id).await;
@@ -1216,7 +1216,11 @@ async fn footage_is_detected_cleaned_adopted_and_verified() {
         .cloned()
         .expect("the cleaned copy is in the project");
     assert_eq!(copy["cleaned_from"], json!(original));
-    assert!(Path::new(copy["path"].as_str().unwrap()).is_file());
+    let path = Path::new(copy["path"].as_str().unwrap());
+    assert!(std::fs::read(path)
+        .unwrap()
+        .windows(4)
+        .any(|part| part == b"hvc1"));
     assert!(project["clips"]
         .as_array()
         .unwrap()

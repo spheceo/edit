@@ -254,9 +254,11 @@ impl Attempt {
 
     async fn fetch(&self, app: &Arc<App>, id: &str) -> Result<(u64, String), String> {
         let key = crate::jobs::key_of("media", id, "");
-        let path = script_import::fetch(app, &key, id, &self.project, &self.target).await?;
+        let (path, drive_name) =
+            script_import::fetch(app, &key, id, &self.project, &self.target).await?;
         let ranges = script_layout::file_ranges(&self.project, &self.target);
         let cut = script_import::excerpts(&path, &ranges).await?;
+        script_import::share_for_excerpts(app, &self.target, &path, drive_name.as_deref(), &cut);
         let from = script_import::origin_of(&self.target);
         let paths: Vec<_> = cut
             .iter()

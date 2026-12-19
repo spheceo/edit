@@ -15,7 +15,7 @@
 //!   `wgpu` compute shaders (sharing Edit's `render::gpu()` device on Linux NVIDIA
 //!   and Metal on macOS) alongside hardware decode/encode (`NVDEC`/`NVENC`,
 //!   `VideoToolbox`). Opting into `--device cpu` (or running on a headless CPU farm
-//!   node without a hardware GPU) uses pure-Rust CPU (`gemm`) + `sw-x264` chunks.
+//!   node without a hardware GPU) uses pure-Rust CPU (`gemm`) + `sw-x265` chunks.
 //! - A project's footage is cleaned only where its timeline plays it (#61:
 //!   `CleanRequest::used`, the source seconds its clips play, in the order they
 //!   play): chunks outside them are copied as they are, so the cleaned file keeps
@@ -29,6 +29,8 @@
 //!   a run starts. A run cut off keeps every chunk it finished (each written beside and renamed
 //!   into place), and the next run with the same request reuses them. Pruning chunks no longer
 //!   asked for waits for a run's end.
+//! - Both cleaned and untouched chunks are encoded straight to HEVC. The final hvc1 MP4
+//!   copies those frames and the original audio at the cleaner's original cadence and size.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -48,7 +50,7 @@ use edit_clean::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::export::EncoderProfile;
+use crate::{export::EncoderProfile, master_encode::MasterEncoder as ChunkEncoder};
 
 /// Default chunk length in seconds for cached incremental cleaning on long videos.
 pub const DEFAULT_CHUNK_SECONDS: f64 = 15.0;
@@ -105,7 +107,7 @@ pub struct CleanRequest {
     pub options: RemoveOptions,
     /// Optional chunk length in seconds (defaults to [`DEFAULT_CHUNK_SECONDS`]).
     pub chunk_seconds: Option<f64>,
-    /// Optional chunk encoder profile override (e.g. `sw-x264` for farm nodes).
+    /// Optional chunk encoder profile override. The `sw-x264` profile selects software HEVC here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder: Option<EncoderProfile>,
     /// Source seconds `[from, to]` the output is played at, in the order they play. Only the
@@ -150,7 +152,7 @@ pub struct CleanOutput {
     /// Active compute backend used for neural inpainting (`"gpu (<adapter>)"` or `"cpu"`).
     #[serde(default)]
     pub backend: String,
-    /// Chunk encoder profile used (`"hw-nvenc"`, `"hw-videotoolbox"`, or `"sw-x264"`).
+    /// Chunk encoder used (`"hw-nvenc"`, `"hw-videotoolbox"`, or `"sw-x265"`).
     #[serde(default)]
     pub encoder: String,
 }
@@ -842,6 +844,34 @@ fn clean_video_inner(
     progress: impl Fn(CleanProgress) + Sync,
     scan_frame: impl Fn(&Frame, usize, usize) -> Result<Vec<TextBox>, String> + Sync,
 ) -> Result<CleanOutput, String> {
+    let encoder = pick_encoder(req.encoder, req.options.device)?;
+    match clean_video_with_encoder(req, cancel, &progress, &scan_frame, encoder) {
+        Err(error)
+            if encoder != ChunkEncoder::Libx265
+                && !is_cancelled(cancel)
+                && (encoder_failed(&error)
+                    || error == CLEAN_ENCODER_BUSY
+                    || error.starts_with(CLEAN_NVENC_FALLBACK)) =>
+        {
+            // A concatenated hvc1 file has one decoder configuration. Restart with
+            // software-only chunks if hardware fails so all chunks use the same encoder.
+            crate::log::warn("clean", format!("{error}: retrying the clean with libx265"));
+            clean_video_with_encoder(req, cancel, &progress, &scan_frame, ChunkEncoder::Libx265)
+        }
+        result => result,
+    }
+}
+
+const CLEAN_ENCODER_BUSY: &str = "the machine's hardware-encoder budget is full";
+const CLEAN_NVENC_FALLBACK: &str = "CUDA couldn't encode the clean";
+
+fn clean_video_with_encoder(
+    req: &CleanRequest,
+    cancel: Option<&AtomicBool>,
+    progress: impl Fn(CleanProgress) + Sync,
+    scan_frame: impl Fn(&Frame, usize, usize) -> Result<Vec<TextBox>, String> + Sync,
+    enc_profile: ChunkEncoder,
+) -> Result<CleanOutput, String> {
     if is_cancelled(cancel) {
         return Err("cancelled".into());
     }
@@ -849,7 +879,16 @@ fn clean_video_inner(
     let (src_w, src_h) = ((info.width & !1).max(2), (info.height & !1).max(2));
     let exact_src_size = src_w == info.width && src_h == info.height;
     let fps = if info.fps > 0.1 { info.fps } else { 30.0 };
-    let duration = info.duration.max(0.0);
+    let picture = crate::probe::info(&req.input).ok().and_then(|info| {
+        info.streams
+            .into_iter()
+            .find(|stream| stream.kind == crate::probe::Kind::Video && !stream.attached_pic)
+    });
+    let duration = picture
+        .as_ref()
+        .and_then(|video| video.duration)
+        .filter(|duration| *duration > 0.)
+        .unwrap_or(info.duration);
     if duration <= 0.0 {
         return Err(format!("{} has zero duration", req.input.display()));
     }
@@ -928,8 +967,13 @@ fn clean_video_inner(
         .unwrap_or_else(|| crate::media::media_key(&req.input));
     // Chunks older removal code made can never be reused: they go now, not at a run's end.
     prune_other_versions(&req.work_dir);
-    let mut enc_profile = pick_encoder(req.encoder, req.options.device)?;
     let mut use_hw_decode = req.options.device != ComputeDevice::Cpu && hw_decodes(&req.input);
+    // All chunks must use 8-bit HEVC. A direct CUDA path would keep a ten-bit input
+    // in ten bits while the removal pipeline emits NV12, even with -profile:v main.
+    let can_pass_cuda = use_hw_decode
+        && exact_src_size
+        && enc_profile == ChunkEncoder::Nvenc
+        && picture.is_some_and(|video| video.pix_fmt.as_deref() == Some("yuv420p"));
 
     // Precompute cache paths up front so we skip GPU init and sample decoding whenever
     // all chunks are already cached (or when uncached tweaks don't use math/inpaint).
@@ -965,7 +1009,7 @@ fn clean_video_inner(
                     f_end,
                     src_w,
                     src_h,
-                    enc_profile.tag(),
+                    enc_profile.profile_name(),
                     work,
                     if work { &chunk_fp } else { "" },
                     if work { &model_key } else { "" },
@@ -1135,7 +1179,7 @@ fn clean_video_inner(
                     cap
                 }
             }
-            ChunkEncoder::VideoToolbox | ChunkEncoder::Libx264 => 10,
+            ChunkEncoder::VideoToolbox | ChunkEncoder::Libx265 => 10,
         };
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         (cores * 3 / 4).clamp(2, max_auto)
@@ -1145,9 +1189,9 @@ fn clean_video_inner(
     // One machine-wide encoder session slot per worker (#75), the same budget effects and exports
     // hold slots in. Before, the whole clean counted as one whatever its fan-out, so eight NVENC
     // chunk encoders could open beside renders and exports until the driver refused one 24 minutes
-    // in. None free is not one more session on the card: encode the chunks with libx264 instead.
+    // in. With no slots, restart with the software encoder's own chunk cache.
     let mut _encoder_slots: Vec<crate::gpu::Slot> = Vec::new();
-    if matches!(enc_profile, ChunkEncoder::Nvenc) && crate::gpu::nvenc() {
+    if enc_profile == ChunkEncoder::Nvenc && planned_chunks.iter().any(|chunk| !chunk.cached) {
         for _ in 0..workers {
             match crate::gpu::take("a clean encoder") {
                 Some(slot) => _encoder_slots.push(slot),
@@ -1155,12 +1199,7 @@ fn clean_video_inner(
             }
         }
         if _encoder_slots.is_empty() {
-            crate::log::warn(
-                "clean",
-                "the machine's hardware-encoder budget is full (effects or exports hold it): cleaning chunks encoded with libx264 instead",
-            );
-            enc_profile = ChunkEncoder::Libx264;
-            workers = 1;
+            return Err(CLEAN_ENCODER_BUSY.into());
         } else if _encoder_slots.len() < workers {
             crate::log::info(
                 "clean",
@@ -1205,15 +1244,18 @@ fn clean_video_inner(
 
     let results: parking_lot::Mutex<Vec<(usize, PathBuf, PipelineStats)>> =
         parking_lot::Mutex::new(Vec::with_capacity(chunks_total));
-    // If CUDA ever reports OOM (e.g. 256 MiB BAR1 pressure), stop opening NVENC/CUDA
-    // sessions for the rest of this clean and finish smoothly on libx264 instead of
-    // retrying NVENC into a driver lockup.
-    let cuda_oom_fallback = AtomicBool::new(false);
     // Cleaned chunks pipe raw NV12 frames into CPU RAM anyway: on Linux NVENC, decode
     // cleaned chunks on the CPU so each worker holds at most 1 CUDA context (encoder only),
     // never 2 simultaneous CUDA contexts (NVDEC + NVENC) per slot.
     let clean_hw_decode =
         use_hw_decode && (cfg!(target_os = "macos") || !matches!(enc_profile, ChunkEncoder::Nvenc));
+    let chunk_error = |err: String| {
+        if enc_profile == ChunkEncoder::Nvenc && is_cuda_oom(&err) {
+            format!("{CLEAN_NVENC_FALLBACK}: {err}")
+        } else {
+            err
+        }
+    };
 
     run_chunks(
         planned_chunks.len(),
@@ -1226,17 +1268,11 @@ fn clean_video_inner(
                 .ok_or_else(|| format!("no chunk {pos}"))?;
             let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
             let chunk_path = pc.chunk_path.clone();
-            let oom = cuda_oom_fallback.load(Ordering::Relaxed);
-            let active_enc = if oom && matches!(enc_profile, ChunkEncoder::Nvenc) {
-                ChunkEncoder::Libx264
-            } else {
-                enc_profile
-            };
             let st = if pc.cached {
                 reused_count.fetch_add(1, Ordering::Relaxed);
                 PipelineStats::default()
             } else if !pc.has_work {
-                let res = encode_untouched_chunk(
+                encode_untouched_chunk(
                     &req.input,
                     &chunk_path,
                     f_start,
@@ -1245,39 +1281,16 @@ fn clean_video_inner(
                     src_h,
                     exact_src_size,
                     fps,
-                    active_enc,
-                    use_hw_decode && !oom,
+                    enc_profile,
+                    use_hw_decode,
+                    can_pass_cuda,
                     cancel,
-                );
-                match res {
-                    Ok(()) => {}
-                    Err(err) if matches!(active_enc, ChunkEncoder::Nvenc) && is_cuda_oom(&err) => {
-                        if !cuda_oom_fallback.swap(true, Ordering::Relaxed) {
-                            crate::log::warn(
-                                "clean",
-                                format!("CUDA out of memory ({err}): switching remaining clean chunks to libx264 to protect the GPU driver"),
-                            );
-                        }
-                        encode_untouched_chunk(
-                            &req.input,
-                            &chunk_path,
-                            f_start,
-                            f_end - f_start,
-                            src_w,
-                            src_h,
-                            exact_src_size,
-                            fps,
-                            ChunkEncoder::Libx264,
-                            false,
-                            cancel,
-                        )?;
-                    }
-                    Err(err) => return Err(err),
-                }
+                )
+                .map_err(chunk_error)?;
                 copied_count.fetch_add(1, Ordering::Relaxed);
                 PipelineStats::default()
             } else {
-                let res = clean_chunk(
+                let st = clean_chunk(
                     &req.input,
                     &chunk_path,
                     f_start,
@@ -1294,43 +1307,11 @@ fn clean_video_inner(
                     req.options.smooth,
                     inpainter.clone(),
                     gpu_inpainter.clone(),
-                    active_enc,
-                    clean_hw_decode && !oom,
+                    enc_profile,
+                    clean_hw_decode,
                     cancel,
-                );
-                let st = match res {
-                    Ok(st) => st,
-                    Err(err) if matches!(active_enc, ChunkEncoder::Nvenc) && is_cuda_oom(&err) => {
-                        if !cuda_oom_fallback.swap(true, Ordering::Relaxed) {
-                            crate::log::warn(
-                                "clean",
-                                format!("CUDA out of memory ({err}): switching remaining clean chunks to libx264 to protect the GPU driver"),
-                            );
-                        }
-                        clean_chunk(
-                            &req.input,
-                            &chunk_path,
-                            f_start,
-                            f_end,
-                            total_frames,
-                            (src_w as usize, src_h as usize),
-                            exact_src_size,
-                            fps,
-                            &sample_frames,
-                            &math_statics,
-                            tracked,
-                            &selected,
-                            &plan,
-                            req.options.smooth,
-                            inpainter.clone(),
-                            gpu_inpainter.clone(),
-                            ChunkEncoder::Libx264,
-                            false,
-                            cancel,
-                        )?
-                    }
-                    Err(err) => return Err(err),
-                };
+                )
+                .map_err(chunk_error)?;
                 cleaned_count.fetch_add(1, Ordering::Relaxed);
                 st
             };
@@ -1371,7 +1352,14 @@ fn clean_video_inner(
         chunk_files.push(path);
     }
 
-    concat_chunks_with_audio(&chunk_files, &req.input, &req.output, &req.work_dir, cancel)?;
+    concat_chunks_with_audio(
+        &chunk_files,
+        &req.input,
+        &req.output,
+        &req.work_dir,
+        total_frames as f64 / fps,
+        cancel,
+    )?;
     prune_stale_chunks(&req.work_dir, &chunk_files);
     progress(CleanProgress {
         fraction: 1.0,
@@ -1411,7 +1399,7 @@ const ENCODER_BACKOFF: [Duration; 5] = [
 const ENCODER_CALM: Duration = Duration::from_secs(30);
 
 /// Whether an FFmpeg error indicates CUDA/NVENC GPU memory exhaustion (BAR1 or VRAM).
-/// Never retry NVENC on this error — fall back cleanly to libx264 so the driver never wedges.
+/// Never retry NVENC on this error: use libx265 to avoid wedging the driver.
 fn is_cuda_oom(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("cuda_error_out_of_memory")
@@ -1944,6 +1932,7 @@ fn encode_untouched_chunk(
     fps: f64,
     enc_profile: ChunkEncoder,
     use_hw_decode: bool,
+    can_pass_cuda: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let run = |hw_dec: bool| -> Result<(), String> {
@@ -1957,7 +1946,7 @@ fn encode_untouched_chunk(
         } else {
             format!("fps={fps:.6},scale={w}:{h}")
         };
-        let cuda_direct = hw_dec && exact_src_size && matches!(enc_profile, ChunkEncoder::Nvenc);
+        let cuda_direct = hw_dec && can_pass_cuda;
         let mut cmd = crate::util::ffmpeg_command();
         cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
         if cuda_direct {
@@ -1976,10 +1965,8 @@ fn encode_untouched_chunk(
                 "-frames:v",
                 &target_frames.max(1).to_string(),
             ]);
-        enc_profile.push_codec_args(&mut cmd);
-        if matches!(enc_profile, ChunkEncoder::VideoToolbox) {
-            cmd.args(["-prio_speed", "1"]);
-        }
+        cmd.args(enc_profile.codec_args())
+            .args(["-g", &crate::master_encode::key_interval(fps)]);
         if !cuda_direct {
             cmd.args(["-pix_fmt", "yuv420p"]);
         }
@@ -2080,12 +2067,14 @@ fn prune_stale_chunks(work_dir: &Path, keep: &[PathBuf]) {
     }
 }
 
-/// Stream-copy concat all chunks and mux back the original audio track untouched.
+/// Stream-copy all video frames. Limit the original audio on input so a short audio
+/// track cannot end the picture early, and a long one cannot extend the copy's clock.
 fn concat_chunks_with_audio(
     chunks: &[PathBuf],
     original: &Path,
     output: &Path,
     work_dir: &Path,
+    video_seconds: f64,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     if is_cancelled(cancel) {
@@ -2119,6 +2108,7 @@ fn concat_chunks_with_audio(
         "-i",
     ])
     .arg(list_guard.path())
+    .args(["-t", &format!("{video_seconds:.6}")])
     .arg("-i")
     .arg(original)
     .args([
@@ -2128,9 +2118,10 @@ fn concat_chunks_with_audio(
         "1:a?",
         "-c:v",
         "copy",
+        "-tag:v",
+        "hvc1",
         "-c:a",
         "copy",
-        "-shortest",
         "-movflags",
         "+faststart",
     ])
@@ -2168,55 +2159,12 @@ fn write_nv12(w: &mut impl Write, f: &Frame) -> Result<(), String> {
         .map_err(|e| format!("write nv12 frame to encoder: {e}"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChunkEncoder {
-    VideoToolbox,
-    Nvenc,
-    Libx264,
-}
-
 impl ChunkEncoder {
-    fn tag(self) -> &'static str {
-        match self {
-            ChunkEncoder::VideoToolbox => "vt",
-            ChunkEncoder::Nvenc => "nvenc",
-            ChunkEncoder::Libx264 => "x264",
-        }
-    }
-
     fn profile_name(self) -> &'static str {
         match self {
             ChunkEncoder::VideoToolbox => "hw-videotoolbox",
             ChunkEncoder::Nvenc => "hw-nvenc",
-            ChunkEncoder::Libx264 => "sw-x264",
-        }
-    }
-
-    fn push_codec_args(self, cmd: &mut std::process::Command) {
-        match self {
-            ChunkEncoder::VideoToolbox => {
-                cmd.args(["-c:v", "h264_videotoolbox", "-q:v", "72", "-g", "30"]);
-            }
-            ChunkEncoder::Nvenc => {
-                cmd.args([
-                    "-c:v",
-                    "h264_nvenc",
-                    "-preset",
-                    "p3",
-                    "-cq",
-                    "18",
-                    "-b:v",
-                    "0",
-                    "-g",
-                    "30",
-                ]);
-            }
-            ChunkEncoder::Libx264 => {
-                cmd.args([
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-g", "30", "-threads",
-                    "2",
-                ]);
-            }
+            ChunkEncoder::Libx265 => "sw-x265",
         }
     }
 }
@@ -2230,19 +2178,19 @@ fn pick_encoder(
         return match profile {
             EncoderProfile::HwVideotoolbox if found.videotoolbox => Ok(ChunkEncoder::VideoToolbox),
             EncoderProfile::HwNvenc if found.nvenc => Ok(ChunkEncoder::Nvenc),
-            EncoderProfile::SwX264 if found.x264 => Ok(ChunkEncoder::Libx264),
+            EncoderProfile::SwX264 if found.hevc => Ok(ChunkEncoder::Libx265),
             other => Err(format!("this machine can't encode {}", other.name())),
         };
     }
     if device == ComputeDevice::Cpu {
-        return Ok(ChunkEncoder::Libx264);
+        return Ok(ChunkEncoder::Libx265);
     }
     if found.videotoolbox {
         Ok(ChunkEncoder::VideoToolbox)
     } else if found.nvenc {
         Ok(ChunkEncoder::Nvenc)
     } else {
-        Ok(ChunkEncoder::Libx264)
+        Ok(ChunkEncoder::Libx265)
     }
 }
 
@@ -2271,19 +2219,21 @@ fn build_chunk_encoder_cmd(
         "pipe:0",
         "-an",
     ]);
-    enc.push_codec_args(&mut cmd);
-    cmd.args([
-        "-pix_fmt",
-        "yuv420p",
-        "-video_track_timescale",
-        "90000",
-        "-f",
-        "mp4",
-    ])
-    .arg(out_path)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    cmd.args(enc.codec_args())
+        .args([
+            "-g",
+            &crate::master_encode::key_interval(fps),
+            "-pix_fmt",
+            "yuv420p",
+            "-video_track_timescale",
+            "90000",
+            "-f",
+            "mp4",
+        ])
+        .arg(out_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     cmd
 }
 
@@ -2902,9 +2852,9 @@ mod tests {
     }
 
     #[test]
-    fn cpu_device_picks_sw_x264_by_default() {
+    fn cpu_device_picks_sw_x265_by_default() {
         let enc = pick_encoder(None, ComputeDevice::Cpu).unwrap();
-        assert_eq!(enc.profile_name(), "sw-x264");
+        assert_eq!(enc.profile_name(), "sw-x265");
     }
 
     /// A 12 s 128x72 clip at 10 fps: three 4 s chunks.
@@ -3027,6 +2977,97 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_clean_master_plays_every_frame_of_both_kinds_of_chunk() {
+        let dir = unique_tmp_path(&std::env::temp_dir().join("edit-clean-master"), "test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("source.mp4");
+        assert!(crate::util::ffmpeg_command()
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=128x72:r=60:d=9"
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=8.8",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac"
+            ])
+            .arg(&input)
+            .status()
+            .unwrap()
+            .success());
+        let work = dir.join("work");
+        let mut req = request(&input, &work, "master.mp4", 0.5, None);
+        req.options.custom_regions[0].end = Some(2.);
+        let clean = clean_video(&req, None, |_| {}).unwrap();
+        assert_eq!((clean.chunks_cleaned, clean.chunks_copied), (1, 2));
+        assert_eq!((clean.width, clean.height, clean.fps), (128, 72, 60.));
+
+        let file = std::fs::read(&clean.output).unwrap();
+        assert!(file.windows(4).any(|part| part == b"hvc1"));
+        let info = crate::probe::info(&clean.output).unwrap();
+        assert!(info
+            .streams
+            .iter()
+            .any(|one| one.codec.as_deref() == Some("aac")));
+        let frames = |path: &Path| -> Vec<String> {
+            let out = crate::util::ffmpeg_command()
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(path)
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-fps_mode",
+                    "passthrough",
+                    "-f",
+                    "framemd5",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .filter_map(|line| {
+                    line.rsplit_once(',')
+                        .map(|(_, hash)| hash.trim().to_owned())
+                })
+                .collect()
+        };
+        let pieces = chunks_in(&work)
+            .iter()
+            .flat_map(|name| frames(&work.join(name)))
+            .collect::<Vec<_>>();
+        let joined = frames(&clean.output);
+        assert_eq!(joined.len(), 540);
+        assert_eq!(joined, pieces);
+
+        #[cfg(target_os = "macos")]
+        {
+            use crate::mac_media::{Order, Reader};
+            let mut reader = Reader::open(&clean.output, 128, 72).unwrap();
+            let mut pixels = vec![0; 128 * 72 * 4];
+            for at in [0., 4., 8., 4. - 1. / 60.] {
+                assert!(reader.frame(at, &mut pixels, Order::Bgra, false).unwrap());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // #72: a clean cut off part-way (a restart, an update) keeps the chunks it finished, and the

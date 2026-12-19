@@ -5,7 +5,7 @@
 //! Edit stopped shipping it. Read the same fields with the engine probe.
 pub(super) mod checkpoints;
 
-use edit_engine::media::Probe;
+use edit_engine::{master_encode, media::Probe};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
@@ -336,19 +336,9 @@ pub(super) fn converted(
             "0:a:0?",
             "-map_chapters",
             "-1",
-            "-c:v",
-            "libx265",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-x265-params",
-            "pools=2:frame-threads=2:log-level=error",
-            "-tag:v",
-            "hvc1",
-            "-g",
-            &(rate.fps() * 5.).round().max(1.).to_string(),
         ]);
+        add(master_encode::MasterEncoder::Libx265.codec_args());
+        add(&["-g", &master_encode::key_interval(rate.fps())]);
         if let Some(video) = info.bitrate {
             let max = (video * 0.75).round().max(64000.) as u64;
             add(&[

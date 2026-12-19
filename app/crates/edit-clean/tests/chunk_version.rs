@@ -15,7 +15,7 @@ use std::path::Path;
 use edit_clean::remove::plan::CHUNK_VERSION;
 
 /// The version and the removal code it was pinned with.
-const PINNED: (u32, &str) = (11, "996ef372d36289d8");
+const PINNED: (u32, &str) = (12, "4ac228cb78cdfddc");
 
 /// What makes a chunk's frames: every source of edit-clean but detection, and the engine's chunk
 /// making (`clean_chunk` onwards in its clean.rs; detection and planning come before it).
@@ -43,6 +43,10 @@ fn removal_code() -> Vec<(String, String)> {
         .find("\nfn clean_chunk(")
         .expect("the engine's clean_chunk");
     out.push(("edit-engine/src/clean.rs".into(), engine[from..].to_owned()));
+    out.push((
+        "edit-engine/src/master_encode.rs".into(),
+        std::fs::read_to_string(root.join("../edit-engine/src/master_encode.rs")).unwrap(),
+    ));
     out
 }
 

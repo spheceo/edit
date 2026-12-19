@@ -26,6 +26,7 @@ pub mod log;
 pub mod loudness;
 #[cfg(target_os = "macos")]
 pub mod mac_media;
+pub mod master_encode;
 pub mod media;
 pub mod mix;
 pub mod motion;

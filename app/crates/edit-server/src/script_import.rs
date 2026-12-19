@@ -614,7 +614,7 @@ async fn download_file(
         });
         return Ok((source, cut));
     }
-    let path = fetch(app, key, id, project, file).await?;
+    let (path, drive_name) = fetch(app, key, id, project, file).await?;
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -627,6 +627,7 @@ async fn download_file(
         row.insert("total".to_owned(), json!(bytes));
     });
     let cut = excerpts(&path, &ranges).await?;
+    share_for_excerpts(app, file, &path, drive_name.as_deref(), &cut);
     file_row(app, id, file, |row| {
         row.insert("state".into(), json!("done"));
     });
@@ -707,19 +708,21 @@ fn source_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
 }
 
-/// Brings footage file `file` to this computer.
+/// Brings footage here, with the Drive name when a relay copy can be started.
 pub(crate) async fn fetch(
     app: &Arc<App>,
     key: &str,
     id: &str,
     project: &Project,
     file: &str,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Option<String>), String> {
     if let Some(path) = script_copy(app, project, file) {
-        return Ok(path);
+        return Ok((path, None));
     }
     if let Some(url) = preview::post_url(file) {
-        return crate::script::posts::download(app, &url, &drive_dir(app).join("posts")).await;
+        return crate::script::posts::download(app, &url, &drive_dir(app).join("posts"))
+            .await
+            .map(|path| (path, None));
     }
     if let Some(video) = file.strip_prefix("youtube:") {
         if !source_id(video) {
@@ -731,7 +734,7 @@ pub(crate) async fn fetch(
             .join(format!("{video}.mp4"));
         let url = format!("https://www.youtube.com/watch?v={video}");
         crate::script::sources::fetch_video(app, &url, &dest, None, None).await?;
-        return Ok(dest);
+        return Ok((dest, None));
     }
     if let Some(hex) = file.strip_prefix("sha256:") {
         if !source_id(hex) {
@@ -751,7 +754,8 @@ pub(crate) async fn fetch(
             &original,
             &name,
         )
-        .await;
+        .await
+        .map(|path| (path, None));
     }
     if !source_id(file) {
         return Err(format!(
@@ -761,17 +765,28 @@ pub(crate) async fn fetch(
     let cloud = crate::cloud_media::cloud_project(app, id);
     if cloud {
         if let Some(local) = crate::cloud_media::drive_copy::ready(app, file).await {
-            return Ok(local);
+            return Ok((local, None));
         }
     }
     let name = crate::drive_import::name_of(app, file).await?;
     let path =
         crate::drive_import::download(app, &drive_dir(app).join(file), file, &name, key, None)
             .await?;
-    if cloud {
-        crate::cloud_media::drive_copy::behind(app, file, &path, &name, 0.);
+    Ok((path, cloud.then_some(name)))
+}
+
+/// Excerpts on another machine can be cut from the relay's untouched copy. When the whole
+/// file is used, the normal video import publishes its master and retains the source instead.
+pub(crate) fn share_for_excerpts(
+    app: &Arc<App>,
+    file: &str,
+    path: &Path,
+    name: Option<&str>,
+    cut: &[Excerpt],
+) {
+    if let Some(name) = name.filter(|_| !cut.is_empty() && cut.iter().all(|one| one.path != path)) {
+        crate::cloud_media::drive_copy::behind(app, file, path, name, 0.);
     }
-    Ok(path)
 }
 
 /// A shared original from Edit's cloud (R2, presigned through the relay), kept at `dir/name`.
@@ -1815,7 +1830,7 @@ pub(crate) async fn widen_range(
             .map(Some)
             .ok_or("The new excerpt does not cover the full range.".into());
     }
-    let source = fetch(app, "", id, project, file).await?;
+    let (source, _) = fetch(app, "", id, project, file).await?;
     let cut = excerpts(&source, &ranges).await?;
     let excerpt = cut
         .into_iter()

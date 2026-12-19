@@ -3778,6 +3778,150 @@ async fn interrupted_working_copy_replaces_the_link_before_uploading_and_reuses_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_script_plays_a_whole_drive_file_from_the_import_master() {
+    let _turn = SERIAL.lock().await;
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Whole Drive recording").await;
+    client.app.cloud_projects.adopt(&id);
+    let file = "wholeDriveRecording";
+    let incoming = video(home.path(), "recording.mp4", 3, 12);
+    let bytes = std::fs::read(incoming).unwrap();
+    let hash = hex_of(&bytes);
+    world
+        .lock()
+        .unwrap()
+        .drive
+        .insert(file.into(), ("recording.mp4".into(), bytes.clone()));
+    change(&client, &id, move |project| {
+        project.script = Some(
+            serde_json::from_value(json!({
+                "blocks": [{
+                    "kind":"footage","file":file,"label":"Recording","start":0,"end":3,
+                    "url":format!("https://drive.google.com/file/d/{file}/view")
+                }]
+            }))
+            .unwrap(),
+        );
+    })
+    .await;
+    edit_server::script_import::register(&client.app);
+    edit_server::project_script::start(&client.app, &id, false);
+    until("the whole Drive recording is imported", || {
+        project_of(&client, &id).is_some_and(|p| !p.media.is_empty())
+    })
+    .await;
+    let project = project_of(&client, &id).unwrap();
+    let video = &project.media[0];
+    assert_eq!(video.origin.as_deref(), Some("drive:wholeDriveRecording"));
+    let cloud = video.cloud.as_ref().unwrap();
+    let raw = format!("edit/originals/sha256/{hash}/source/recording.mp4");
+    assert_eq!(
+        cloud.original,
+        format!("edit/originals/sha256/{hash}/recording.master.mp4")
+    );
+    let working = cloud.proxy.as_deref().unwrap();
+    until("the master, kept source and working copy are ready", || {
+        let remote = world.lock().unwrap();
+        remote.objects.contains_key(&cloud.original)
+            && remote.objects.contains_key(&raw)
+            && remote.objects.contains_key(working)
+    })
+    .await;
+    let remote = world.lock().unwrap();
+    assert_eq!(remote.objects[&raw], bytes);
+    assert!(remote.objects[&cloud.original]
+        .windows(4)
+        .any(|part| part == b"hvc1"));
+    assert!(remote.objects[working]
+        .windows(4)
+        .any(|part| part == b"avc1"));
+    assert!(!remote
+        .calls
+        .iter()
+        .any(|(route, value)| route == "jobs/drive" && value["file"] == file));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn local_first_builds_a_working_copy_from_the_cleaners_hevc() {
+    let _turn = SERIAL.lock().await;
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Cleaned master").await;
+    client.app.cloud_projects.adopt(&id);
+    let input = video(home.path(), "source.mp4", 3, 13);
+    let output = home.path().join("cleaned.mp4");
+    let worker = Arc::clone(&client.app);
+    let project = id.clone();
+    let hash = tokio::task::spawn_blocking(move || {
+        let path = input.to_string_lossy().into_owned();
+        edit_server::import::import_paths(
+            &worker,
+            &project,
+            std::slice::from_ref(&path),
+            false,
+            "import",
+        )
+        .unwrap();
+        let original = worker.store.get(&project).unwrap().project.media[0].clone();
+        edit_server::clean::clean_file(
+            &worker,
+            &path,
+            &output,
+            &serde_json::from_value(json!({"method":"smooth", "device":"cpu"})).unwrap(),
+            edit_server::clean::CleanExtra {
+                detections: Some(Vec::new()),
+                ..Default::default()
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        edit_server::clean::adopt_cleaned(&worker, &project, &original, &output, &[], &path)
+            .unwrap();
+        hex_of(&std::fs::read(output).unwrap())
+    })
+    .await
+    .unwrap();
+    let project = project_of(&client, &id).unwrap();
+    let clean = project
+        .media
+        .iter()
+        .find(|one| one.cleaned_from.is_some())
+        .unwrap();
+    let cloud = clean.cloud.as_ref().unwrap();
+    assert_eq!(
+        cloud.original,
+        format!("edit/originals/sha256/{hash}/cleaned.mp4")
+    );
+    let working = format!("edit/proxies/v720/sha256/{hash}.mp4");
+    assert_eq!(cloud.proxy.as_deref(), Some(working.as_str()));
+    until(
+        "the cleaned original and its encoded working copy are uploaded",
+        || {
+            let remote = world.lock().unwrap();
+            remote.objects.contains_key(&cloud.original) && remote.objects.contains_key(&working)
+        },
+    )
+    .await;
+    let remote = world.lock().unwrap();
+    assert_eq!(hex_of(&remote.objects[&cloud.original]), hash);
+    assert!(remote.objects[&cloud.original]
+        .windows(4)
+        .any(|part| part == b"hvc1"));
+    assert!(remote.objects[&working]
+        .windows(4)
+        .any(|part| part == b"avc1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_drive_copy_uses_the_relay_with_verified_local_fallback() {
     let _turn = SERIAL.lock().await;
     let (base, world) = mock().await;

@@ -7,11 +7,11 @@
 //! stretches below it with readers of their own (one seek a stretch, then
 //! forward), and keep each picture as the drawing path would have read it: by
 //! its file, size and the exact source time asked (`Fill`), so a hit is that
-//! picture whatever the footage's frame rate. The drawing path looks here
-//! first at rest and reads the rest as before; playing never looks, so a play
-//! reads exactly as it did. The pictures are bounded by bytes (`BUDGET`), the
-//! farthest from the playhead going first, and all go when the edit, the
-//! media, the size or a read changes (`clear`).
+//! picture whatever the footage's frame rate. At rest the preview also keeps
+//! exact pictures it reads on demand, including the first picture of a drag
+//! someone repeats. Playing reads on through its reader pool. The pictures are
+//! bounded by bytes (`BUDGET`), the farthest from the playhead going first,
+//! and all go when the edit, the media, the size or a read changes (`clear`).
 //!
 //! The fill follows the drag's speed (a kenobi M1, Nov 16: a drag of 5 frames a
 //! step drew 18 pictures a second, against 51 at 1 a step, its fixed lead of
@@ -35,7 +35,7 @@ use crate::render::{DecodeKey, Source, VideoReader};
 
 /// Bytes of pictures kept: about 32 at 1080p (8.3 MB each as BGRA), more at
 /// the smaller size a viewer usually shows. Edit runs on 8 GB Macs beside
-/// exports and agents, so they all go after `IDLE` with no step back.
+/// exports and agents, so they all go after `IDLE` without picture work.
 pub(crate) const BUDGET: usize = 256 << 20;
 
 /// Threads filling, each a stretch at a time with readers of its own: a stretch
@@ -89,6 +89,8 @@ pub(crate) struct Cache {
     generation: u64,
     /// The frame last looked up.
     at: i64,
+    /// A paused seek counts as activity even when no prefetch stretch was asked for.
+    active: Instant,
     forward: bool,
 }
 
@@ -100,6 +102,7 @@ impl Cache {
             budget,
             generation: 0,
             at: 0,
+            active: Instant::now(),
             forward: false,
         }
     }
@@ -163,6 +166,7 @@ impl Cache {
             }
         }
         self.bytes += pixels.len();
+        self.active = Instant::now();
         let entry = Entry {
             pixels,
             frame: kept.frame,
@@ -286,6 +290,7 @@ impl Behind {
             .filter(|step| !exact && *step > 0 && (*step as f64) <= STEP_SECONDS * self.fps);
         let mut cache = self.cache.lock();
         cache.at = frame;
+        cache.active = Instant::now();
         let mut stood_in = false;
         let pictures = requests
             .iter()
@@ -298,6 +303,21 @@ impl Behind {
             })
             .collect();
         Found { pictures, stood_in }
+    }
+
+    /// Keep an exact picture we read for a seek as well as the ones filled ahead.
+    /// A jump back to the beginning of the same drag can then reuse its first picture.
+    pub(crate) fn remember(&self, frame: i64, source: &Source, time: f64, pixels: Pixels) {
+        let mut cache = self.cache.lock();
+        if !cache.contains(&source.key, time) {
+            let generation = cache.generation;
+            let kept = Kept {
+                time,
+                frame,
+                stride: 1,
+            };
+            cache.insert(generation, source.key.clone(), kept, pixels);
+        }
     }
 
     /// Fills stretches in the drag's direction, keeping a picture per step.
@@ -474,7 +494,7 @@ fn fill(
                 readers.clear();
                 hold(&readers);
                 let mut kept = cache.lock();
-                if kept.bytes > 0 {
+                if kept.bytes > 0 && kept.active.elapsed() >= idle {
                     kept.clear();
                 }
                 continue;
@@ -590,6 +610,22 @@ mod tests {
             frame,
             stride: 1,
         }
+    }
+
+    #[test]
+    fn a_jump_back_reuses_the_exact_picture_already_read() {
+        let behind = Behind::new(BUDGET);
+        let media = source(Path::new("scrub.mp4"), 2, 2);
+        let first = Arc::new(vec![31; media.bytes()]);
+        let last = Arc::new(vec![63; media.bytes()]);
+        let requests = [(media.clone(), 0.6)];
+        assert!(behind.lookup(18, &requests, true).pictures[0].is_none());
+        behind.remember(18, &media, 0.6, first.clone());
+        behind.lookup(193, &[(media.clone(), 6.4)], true);
+        behind.remember(193, &media, 6.4, last);
+        let found = behind.lookup(18, &requests, true);
+        assert!(!found.stood_in);
+        assert!(Arc::ptr_eq(found.pictures[0].as_ref().unwrap(), &first));
     }
 
     /// Waits until the fill has kept the pictures for `frames` (or 10 s).

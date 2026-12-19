@@ -2261,12 +2261,20 @@ impl PreviewPictures {
             .into_iter()
             .zip(&requests)
             .zip(kept)
-            .map(|((clip, (source, _)), kept)| -> Result<Picture, String> {
-                let pixels = kept
-                    .or_else(|| decoded.next().map(Arc::new))
-                    .ok_or_else(|| "a frame wasn't decoded".to_owned())?;
-                Ok((clip, source.key.width, source.key.height, pixels))
-            })
+            .map(
+                |((clip, (source, time)), kept)| -> Result<Picture, String> {
+                    let pixels = kept
+                        .or_else(|| {
+                            let pixels = Arc::new(decoded.next()?);
+                            if let Some(frame) = rest {
+                                self.behind.remember(frame, source, *time, pixels.clone());
+                            }
+                            Some(pixels)
+                        })
+                        .ok_or_else(|| "a frame wasn't decoded".to_owned())?;
+                    Ok((clip, source.key.width, source.key.height, pixels))
+                },
+            )
             .collect::<Result<Vec<Picture>, String>>()?;
         Ok((pictures, stood_in))
     }

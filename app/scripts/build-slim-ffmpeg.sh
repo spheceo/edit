@@ -118,7 +118,7 @@ pcm_f32be png mjpeg gif rawvideo wrapped_avframe'
 DEMUXERS='mov matroska avi asf mpegts mpegps mpegtsraw flv dv mxf mp3 aac ac3 eac3 dts wav w64 aiff caf flac ogg
 amr amrnb amrwb gsm g729 h264 hevc m4v mpegvideo mjpeg rawvideo pcm_* image2 image2pipe *_pipe concat
 ffmetadata srt ass webvtt hls'
-MUXERS='mp4 mov ipod matroska webm mpegts adts mp3 opus ogg flac wav null rawvideo pcm_s16le pcm_s16be pcm_f32le
+MUXERS='mp4 mov ipod matroska webm mpegts adts mp3 opus ogg flac wav null rawvideo nut pcm_s16le pcm_s16be pcm_f32le
 pcm_f32be pcm_s24le image2 image2pipe gif ffmetadata h264 hevc'
 FILTERS='null anull format aformat scale aresample copy split asplit
 setpts asetpts settb asettb trim atrim fps pad crop overlay concat hstack vstack xstack select aselect metadata setsar

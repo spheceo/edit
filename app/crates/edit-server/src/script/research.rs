@@ -4,10 +4,13 @@
 //! with their facts. A compilation's cases are researched each on its own, from its own video's words. It's kept in
 //! the script's `research.json` (the producer's own notes stay first), and shown with the case folder's documents
 //! (`documents.json`) ahead of what the web gave.
+//! Two web searches can run at once. Their results are gathered in query order, so the same URLs lead the page shortlist.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use futures_util::{stream, StreamExt};
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -134,6 +137,80 @@ fn host(url: &str) -> String {
         .to_owned()
 }
 
+async fn search_urls<F>(
+    queries: &[String],
+    search: impl Fn(String) -> F,
+) -> Result<Vec<String>, String>
+where
+    F: Future<Output = Result<Vec<crate::research_web::Found>, String>>,
+{
+    let searches = stream::iter(queries.iter().cloned())
+        .map(search)
+        .buffered(2);
+    tokio::pin!(searches);
+    let mut urls = Vec::new();
+    let mut problem = None;
+    while let Some(result) = searches.next().await {
+        match result {
+            Ok(found) => {
+                for hit in found
+                    .into_iter()
+                    .filter(|hit| !SKIP.iter().any(|site| host(&hit.url).ends_with(site)))
+                    .take(6)
+                {
+                    if !urls.contains(&hit.url) {
+                        urls.push(hit.url);
+                    }
+                }
+            }
+            Err(error) => problem = Some(error),
+        }
+    }
+    if urls.is_empty() {
+        return Err(
+            problem.unwrap_or_else(|| "The searches found nothing about this case.".to_owned())
+        );
+    }
+    Ok(urls)
+}
+
+#[tokio::test]
+async fn searches_overlap_and_keep_urls_in_query_order() {
+    let queries = ["first".to_owned(), "second".to_owned(), "third".to_owned()];
+    let second_finished = tokio::sync::Notify::new();
+    let first_url = "https://news.example/first";
+    let second_url = "https://news.example/second";
+    let found = |url: &str| crate::research_web::Found {
+        title: String::new(),
+        url: url.to_owned(),
+        snippet: String::new(),
+    };
+    let urls = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        search_urls(&queries, |query| {
+            let second_finished = &second_finished;
+            async move {
+                match query.as_str() {
+                    "first" => {
+                        second_finished.notified().await;
+                        Ok(vec![found(first_url)])
+                    }
+                    "second" => {
+                        second_finished.notify_one();
+                        Ok(vec![found(second_url), found(first_url)])
+                    }
+                    _ => Err("another search timed out".to_owned()),
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        urls,
+        Ok(Ok(vec![first_url.to_owned(), second_url.to_owned()]))
+    );
+}
+
 /// One case's searches, pages and kept reports.
 async fn find_case(
     app: &App,
@@ -170,29 +247,10 @@ async fn find_case(
     if queries.is_empty() {
         return Err("No searches could be made from the footage.".to_owned());
     }
-    let mut urls: Vec<String> = Vec::new();
-    let mut problem: Option<String> = None;
-    for query in &queries {
-        match crate::research_web::search_web(app, query).await {
-            Ok(found) => {
-                for hit in found
-                    .into_iter()
-                    .filter(|hit| !SKIP.iter().any(|site| host(&hit.url).ends_with(site)))
-                    .take(6)
-                {
-                    if !urls.contains(&hit.url) {
-                        urls.push(hit.url);
-                    }
-                }
-            }
-            Err(error) => problem = Some(error),
-        }
-    }
-    if urls.is_empty() {
-        return Err(
-            problem.unwrap_or_else(|| "The searches found nothing about this case.".to_owned())
-        );
-    }
+    let urls = search_urls(&queries, |query| async move {
+        crate::research_web::search_web(app, &query).await
+    })
+    .await?;
     let mut pages: Vec<crate::research_web::Page> = Vec::new();
     for url in urls.iter().take(MAX_PAGES) {
         if let Ok(page) = crate::research_web::read(url).await {

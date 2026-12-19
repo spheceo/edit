@@ -18,9 +18,11 @@
 //!
 //! After a build or revision, re-hear selected footage from rough transcripts
 //! in one pass. The script remains available if the hearing fails.
+//! The build log times evidence gathering and footage refinement alongside the model stages (asking.rs).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
@@ -415,7 +417,17 @@ async fn build_once(
     }
     crate::clean::prepare::script(app, dir, &script, job.flag());
     let script = named_voices(app, dir, script, job).await?;
-    let found = evidence_of(app, data, dir, &script, note, job).await?;
+    let reading = Instant::now();
+    let found = evidence_of(app, data, dir, &script, note, job).await;
+    diag::info(
+        "script",
+        &format!(
+            "{}: reading case evidence took {:.3} s",
+            job.id,
+            reading.elapsed().as_secs_f64()
+        ),
+    );
+    let found = found?;
     let script = reuse::picked(app, job, dir, script).await?;
     let peaks = peaks_of(dir, &script, job).await?;
     let names = or_stopped(job, super::names::of(app, dir, &script, Some(&found))).await?;
@@ -484,7 +496,17 @@ async fn build_once(
             revision: saved.get("revision").cloned().unwrap_or_default(),
             peaks: brief.peaks,
         });
-    match super::exact::refine_with(app, dir, recut, Some(job)).await {
+    let refining = Instant::now();
+    let refined = super::exact::refine_with(app, dir, recut, Some(job)).await;
+    diag::info(
+        "script",
+        &format!(
+            "{}: refining footage timings took {:.3} s",
+            job.id,
+            refining.elapsed().as_secs_f64()
+        ),
+    );
+    match refined {
         Ok(Some(said)) => report.push(said),
         Ok(None) => {}
         Err(error) => {

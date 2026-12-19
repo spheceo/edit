@@ -11,9 +11,11 @@
 //!   build after it the same.
 //! - A failure is said plainly (`explain`). Each ends with the answer, the job's stop, or `TURN_TIME`.
 //! - A long case's transcript is taken whole: past ~120k tokens the window Claude Code compacts at grows with it.
+//! - Each model attempt logs its script, stage, queue and run times, calls, cache usage and API price.
 
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -261,10 +263,13 @@ async fn room(app: &App, job: &Job) -> Result<(), Trouble> {
 pub async fn ask(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Trouble> {
     let mut turn = turn.clone();
     let (mut tries, mut waits) = (0, 0);
+    let mut attempt = 0;
     loop {
         job.check().map_err(Trouble::new)?;
+        let waiting = Instant::now();
         room(app, job).await?;
-        let trouble = match ask_now(app, job, &turn).await {
+        attempt += 1;
+        let trouble = match ask_now(app, job, &turn, attempt, waiting.elapsed()).await {
             Ok(answer) => return Ok(answer),
             Err(trouble) => trouble,
         };
@@ -308,12 +313,68 @@ pub async fn ask(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
     }
 }
 
-async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Trouble> {
+#[derive(Default)]
+struct Calls {
+    replies: HashSet<String>,
+    tools: HashSet<String>,
+}
+
+impl Calls {
+    fn hear(&mut self, message: &Value) {
+        if store::text(message, "type") != "assistant" {
+            return;
+        }
+        if let Some(id) = message.pointer("/message/id").and_then(Value::as_str) {
+            self.replies.insert(id.to_owned());
+        }
+        if let Some(blocks) = message
+            .pointer("/message/content")
+            .and_then(Value::as_array)
+        {
+            for block in blocks.iter().filter(|block| {
+                matches!(store::text(block, "type"), "tool_use" | "server_tool_use")
+            }) {
+                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                    self.tools.insert(id.to_owned());
+                }
+            }
+        }
+    }
+
+    fn summary(&self, result: &Value) -> String {
+        let number = |path: &str| {
+            result
+                .pointer(path)
+                .and_then(Value::as_u64)
+                .map_or_else(|| "?".to_owned(), |n| n.to_string())
+        };
+        format!(
+            "replies={} tools={} api_ms={} input={} cache_read={} cache_write={} output={}",
+            self.replies.len(),
+            self.tools.len(),
+            number("/duration_api_ms"),
+            number("/usage/input_tokens"),
+            number("/usage/cache_read_input_tokens"),
+            number("/usage/cache_creation_input_tokens"),
+            number("/usage/output_tokens"),
+        )
+    }
+}
+
+async fn ask_now(
+    app: &Arc<App>,
+    job: &Job,
+    turn: &Turn,
+    attempt: u32,
+    plan_wait: Duration,
+) -> Result<Answer, Trouble> {
+    let waiting = Instant::now();
     let slot = tokio::select! {
         biased;
         () = job.until_stopped() => return Err(Trouble::new(STOPPED)),
         slot = app.platform.memory.claude_turn(&turn.label) => slot,
     };
+    let memory_wait = waiting.elapsed();
     let binary = crate::agent::binary(app)
         .await
         .ok_or_else(|| Trouble::new(claude::NOT_INSTALLED))?;
@@ -349,15 +410,24 @@ async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
         );
     }
     let message = claude::user_message(&turn.prompt, &[]);
+    let stage = format!(
+        "{}: {} model={} effort={} attempt={attempt} plan_wait_s={:.3} memory_wait_s={:.3}",
+        job.id,
+        turn.label,
+        turn.model,
+        turn.effort,
+        plan_wait.as_secs_f64(),
+        memory_wait.as_secs_f64(),
+    );
     diag::info(
         "script",
         &format!(
-            "{}: asked ({} KB of prompt)",
-            turn.label,
-            turn.prompt.len() / 1024
+            "{stage}: asked ({} bytes system, {} bytes prompt)",
+            turn.system.len(),
+            turn.prompt.len()
         ),
     );
-    let began = now_ms();
+    let began = Instant::now();
     let time = *crate::script_agent::TURN_TIME.lock();
     let (hears, locks) = (job.clone(), Arc::clone(app));
     let overthought = Arc::new(tokio::sync::Notify::new());
@@ -366,8 +436,11 @@ async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
         Arc::clone(&overthought),
         turn.touched.clone(),
     );
+    let mut calls = Calls::default();
+    let stats = &mut calls;
     let ran = tokio::select! {
         ran = claude::run_turn(&options, &message, time, move |message| {
+            stats.hear(message);
             locks.script.locks.touch(&hears.id);
             hears.hear(message);
             if thinking.as_mut().is_some_and(|thinking| thinking.hear(message))
@@ -375,29 +448,31 @@ async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
             {
                 says.notify_one();
             }
-        }) => ran,
-        () = job.until_stopped() => return Err(Trouble::new(STOPPED)),
+        }) => Ok(ran),
+        () = job.until_stopped() => Err(Trouble::new(STOPPED)),
         () = overthought.notified() => {
-            diag::warn(
-                "script",
-                &format!(
-                    "{}: stopped after {} s: its reply was all thinking when it met the output limit",
-                    turn.label,
-                    now_ms().saturating_sub(began) / 1_000
-                ),
-            );
-            return Err(Trouble {
+            Err(Trouble {
                 overthought: true,
                 ..Trouble::new("Claude thought through its whole reply without writing it. Build again; nothing was changed.")
-            });
+            })
         }
     };
     drop(slot);
+    let elapsed = began.elapsed();
+    let seconds = elapsed.as_secs_f64();
+    let ran = ran.inspect_err(|trouble: &Trouble| {
+        diag::info(
+            "script",
+            &format!(
+                "{stage}: stopped in {seconds:.3} s ({} cost_usd=?): {}",
+                calls.summary(&Value::Null),
+                trouble.said
+            ),
+        );
+    })?;
     let result = ran.result.unwrap_or(Value::Null);
-    let total = result
-        .get("total_cost_usd")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let reported = result.get("total_cost_usd").and_then(Value::as_f64);
+    let total = reported.unwrap_or(0.0);
     let session = result
         .get("session_id")
         .and_then(Value::as_str)
@@ -408,7 +483,7 @@ async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
         let (home, label, took, session) = (
             app.store.home().to_path_buf(),
             format!("{}{failed}", turn.label),
-            now_ms().saturating_sub(began),
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             session.clone(),
         );
         // The session's total so far, less what a resumed one had spent before.
@@ -418,14 +493,17 @@ async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
         .await
         .unwrap_or(total)
     };
-    let seconds = now_ms().saturating_sub(began) / 1_000;
+    let cost_usd = reported.map_or_else(|| "?".to_owned(), |_| format!("{cost:.4}"));
+    let metrics = format!(
+        "{} cost_usd={cost_usd}; {}",
+        calls.summary(&result),
+        why_stopped(&result)
+    );
     if let Some(error) = ran.error {
         diag::warn(
             "script",
             &format!(
-                "{}: stopped after {seconds} s ({}): {}",
-                turn.label,
-                why_stopped(&result),
+                "{stage}: stopped after {seconds:.3} s ({metrics}): {}",
                 diag::gist(&error, 300)
             ),
         );
@@ -441,11 +519,7 @@ async fn ask_now(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
     }
     diag::info(
         "script",
-        &format!(
-            "{}: answered in {seconds} s (${cost:.2} at API prices; {})",
-            turn.label,
-            why_stopped(&result)
-        ),
+        &format!("{stage}: answered in {seconds:.3} s ({metrics})"),
     );
     Ok(Answer {
         text: store::text(&result, "result").to_owned(),

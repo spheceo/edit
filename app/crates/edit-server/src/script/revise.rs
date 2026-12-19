@@ -1283,8 +1283,9 @@ pub async fn revise(
         ""
     };
     let choice = app.agent.choice();
+    let pass = if ask.direct { "fresh eyes" } else { "revising" };
     let mut turn = Turn {
-        label: format!("Claude {} revising", choice.revision),
+        label: format!("Claude {} {pass}", choice.revision),
         model: choice.revision,
         effort: choice.effort,
         system,
@@ -1332,7 +1333,7 @@ pub async fn revise(
                 .to_owned()
         };
         turn.resume = answered.session;
-        turn.label = format!("Claude {} revising (repair turn)", turn.model);
+        turn.label = format!("Claude {} {pass} (repair turn)", turn.model);
     }
 }
 

@@ -12,7 +12,7 @@
 //!   page with no WebGL (`chunks::software`) is drawn on the graphics card in the card's turn and on the CPU in a
 //!   software turn, and footage is decoded on the CPU (gst-libav); on a Mac the helper makes the video itself on
 //!   VideoToolbox (`encode`, plain first, stacked again only when a frame came out see-through), elsewhere it writes
-//!   the frames for FFmpeg;
+//!   straight RGBA frames into FFmpeg's input pipe;
 //! - **Chrome**, for maps and wherever WebKit isn't there or failed (a render failing in WebKit is drawn in Chrome,
 //!   one whose video WebKit can't play as soon as it says so).
 //!
@@ -961,7 +961,7 @@ fn even(value: f64) -> u32 {
 const TO_VIDEO: &str = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
 const TAGGED: &str = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
 
-/// FFmpeg's arguments after its PNG input (effects.ts `encodeArgs`, straight-alpha frames).
+/// FFmpeg's arguments after its input (effects.ts `encodeArgs`, straight-alpha frames).
 pub fn encode_args(frame: Frame, stacked: bool, hardware: Option<&[String]>) -> Vec<String> {
     let (rate, gop) = video_rate(frame, stacked);
     let shrink = (4096.0 / (f64::from(frame.height) * 2.0)).min(1.0);
@@ -1288,24 +1288,17 @@ fn encode_pngs(
     hardware: Option<&[String]>,
 ) -> Result<(), String> {
     let first = indexes.first().ok_or("no frames in a chunk")?;
-    let mut argv: Vec<String> = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
-    argv.extend(["-hide_banner", "-loglevel", "error", "-y", "-framerate"].map(str::to_owned));
-    argv.push(rate.to_owned());
-    argv.extend([
+    let input = [
+        "-framerate".to_owned(),
+        rate.to_owned(),
         "-start_number".to_owned(),
         first.to_string(),
         "-i".to_owned(),
-    ]);
-    argv.push(dir.join("frame-%05d.png").to_string_lossy().into_owned());
-    argv.extend(["-frames:v".to_owned(), indexes.len().to_string()]);
-    argv.extend(encode_args(frame, stacked, hardware));
-    argv.extend(["-an", "-movflags", "+faststart", "-f", "mp4"].map(str::to_owned));
-    argv.push(out.to_string_lossy().into_owned());
-    let done = crate::process::run(
-        &crate::process::heavy_command(&argv, crate::process::HeavyKind::Render),
-        Duration::from_secs(3600),
-    )
-    .map_err(|error| format!("ffmpeg: {error}"))?;
+        dir.join("frame-%05d.png").to_string_lossy().into_owned(),
+    ];
+    let argv = encoder_command(input, frame, stacked, out, indexes.len(), hardware);
+    let done = crate::process::run(&argv, Duration::from_secs(3600))
+        .map_err(|error| format!("ffmpeg: {error}"))?;
     if !done.status.success() {
         let _ = std::fs::remove_file(out);
         return Err(format!(
@@ -1314,6 +1307,24 @@ fn encode_pngs(
         ));
     }
     Ok(())
+}
+
+fn encoder_command(
+    input: impl IntoIterator<Item = String>,
+    frame: Frame,
+    stacked: bool,
+    out: &Path,
+    frames: usize,
+    hardware: Option<&[String]>,
+) -> Vec<String> {
+    let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
+    argv.extend(["-hide_banner", "-loglevel", "error", "-y"].map(str::to_owned));
+    argv.extend(input);
+    argv.extend(["-frames:v".to_owned(), frames.to_string()]);
+    argv.extend(encode_args(frame, stacked, hardware));
+    argv.extend(["-an", "-movflags", "+faststart", "-f", "mp4"].map(str::to_owned));
+    argv.push(out.to_string_lossy().into_owned());
+    crate::process::heavy_command(&argv, crate::process::HeavyKind::Render)
 }
 
 /// Whether a stacked render shows nothing at all: its alpha (the lower half) no brighter than `CLEAR_ALPHA_LUMA` on

@@ -750,6 +750,7 @@ const MOCK_WEBKIT: &str = r#"#!/usr/bin/env python3
 import base64, json, os, struct, sys, zlib
 width, height = int(sys.argv[1]), int(sys.argv[2])
 log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ops.log")
+late_alpha = False
 def png(w, h, rgba):
     raw = b"".join(b"\x00" + bytes(rgba) * w for _ in range(h))
     def chunk(kind, data):
@@ -774,6 +775,7 @@ for line in sys.stdin:
         else:
             say({"id": ask, "value": None})
     elif op == "load":
+        late_alpha = "fade-card" in message["url"]
         say({"id": ask, "ok": True})
         say({"event": "load"})
     elif op == "frames":
@@ -783,6 +785,19 @@ for line in sys.stdin:
                 out.write(data)
             say({"id": ask, "frame": index, "bytes": len(data), "alpha": False, "seek_ms": 1, "shot_ms": 1, "write_ms": 1})
         say({"id": ask, "ok": True})
+    elif op == "stream-rgba":
+        with open(message["fifo"], "wb") as pipe:
+            for index in message["indexes"]:
+                alpha = late_alpha and index >= 12
+                if alpha and message["stopOnAlpha"]:
+                    say({"id": ask, "restack": True})
+                    break
+                data = bytes((0, 200, 0, 96 if alpha else 255)) * (width * height)
+                pipe.write(data)
+                pipe.flush()
+                say({"id": ask, "frame": index, "bytes": len(data), "alpha": alpha, "seek_ms": 1, "shot_ms": 1, "write_ms": 1})
+            else:
+                say({"id": ask, "ok": True})
     elif op == "encode":
         # A Mac's helper makes the chunk's video itself (VideoToolbox there; FFmpeg's libx264 here), BT.709 as it does.
         import subprocess
@@ -844,13 +859,14 @@ async fn a_page_is_rendered_in_webkit() {
     assert!(!done.stacked_alpha);
     let ops = std::fs::read_to_string(helper_dir.path().join("ops.log")).unwrap();
     assert!(ops.lines().any(|op| op == "load"), "{ops}");
-    // A Mac's helper makes the video itself (render.rs); elsewhere it draws the frames FFmpeg makes it from.
+    // A Mac's helper makes the video itself; Linux streams raw frames into FFmpeg.
     let drew = if cfg!(target_os = "macos") {
         "encode"
     } else {
-        "frames"
+        "stream-rgba"
     };
     assert!(ops.lines().any(|op| op == drew), "{ops}");
+    assert!(!ops.lines().any(|op| op == "frames"), "{ops}");
     let frame = client.get(&format!("/api/projects/{id}/frame/10")).await;
     assert!(
         near(middle(&frame.bytes), [0, 200, 0]),
@@ -914,6 +930,39 @@ async fn a_page_is_rendered_in_webkit() {
         .filter(|path| path.to_string_lossy().contains(".frames"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    #[cfg(target_os = "linux")]
+    {
+        // A late transparent frame must restart the chunk, including the opaque frames before it.
+        let id = project(&client, "WebKit alpha", 320, 180, false).await;
+        let dir = folder(&client, &id, "fade-card");
+        std::fs::write(
+            dir.join("scene.html"),
+            "<!doctype html><script>window.duration = 1; window.seek = () => {};</script>",
+        )
+        .unwrap();
+        let media = added_unseen(&client, &id, "fade-card", 1.0).await;
+        place(&client, &id, "fade-card", &media, 30).await;
+        let started = client
+            .post(&format!("/api/projects/{id}/effects/render"), json!({}))
+            .await;
+        assert_eq!(started.json()["started"], json!(["fade-card"]));
+        let done = rendered(&client, &id, "fade-card").await;
+        assert!(done.stacked_alpha);
+        let probe = edit_engine::probe::info(Path::new(&done.path)).unwrap();
+        assert_eq!(probe.selected("v:0").unwrap().nb_frames, Some(30));
+        let restack = std::fs::read_to_string(helper_dir.path().join("ops.log")).unwrap();
+        assert_eq!(
+            restack
+                .strip_prefix(&ops)
+                .unwrap()
+                .lines()
+                .filter(|op| *op == "stream-rgba")
+                .count(),
+            2,
+            "{restack}"
+        );
+    }
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {

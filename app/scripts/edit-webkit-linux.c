@@ -1,6 +1,7 @@
 // edit-webkit on Linux: an effect's page drawn by WebKitGTK, for apps/server/src/webkit_page.ts, which speaks to it exactly
 // as to the Mac's (scripts/edit-webkit.swift, whose header has the protocol): one JSON command a line on stdin, one
-// answer a line on stdout. Effects were drawn in Chrome here; this draws the same pages 1.05-2.8x faster (Dec 3,
+// answer a line on stdout. Render chunks use stream-rgba to write straight-alpha frames to FFmpeg in order.
+// Effects were drawn in Chrome here; this draws the same pages 1.05-2.8x faster (Dec 3,
 // mandalorian, ten of the team's effects at 1080p, two pages each: 386 s of drawing against Chrome's 843), most of it
 // because a frame's snapshot is taken in ~10 ms where Chrome's screenshot took 80-150. Its PNGs are written on threads
 // of their own, as the Mac's are.
@@ -245,9 +246,11 @@ typedef struct {
   GArray *indexes;
   double fps;
   char *dir;
-  char *fifo;         // Non-NULL for raw BGRA streaming directly into FFmpeg (zero PNGs)
+  char *fifo;         // Non-NULL for streaming raw pixels to FFmpeg.
+  gboolean straight;  // Straight RGBA, matching the pixels previously stored in PNGs.
+  gboolean stop_on_alpha, restack;
   GAsyncQueue *queue; // Ordered queue for the single raw-FIFO writer thread
-  GThread *writer;    // Dedicated ordered writer thread for raw BGRA streaming
+  GThread *writer;    // Dedicated ordered writer thread for raw frames
   int seek_ms;
   guint at;
   int writing;
@@ -323,22 +326,48 @@ static gboolean write_all(int fd, const unsigned char *buf, size_t len, char **e
   return TRUE;
 }
 
-/** Dedicated single-threaded ordered writer for raw premultiplied BGRA frames to `f->fifo`. */
+/** Convert one Cairo row to straight RGBA, as both the PNG and raw inputs expect it. */
+static void rgba_row(unsigned char *out, const guint32 *in, int width, gboolean opaque) {
+  for (int x = 0; x < width; x++, out += 4) {
+    guint32 p = in[x];
+    unsigned a = opaque ? 255 : p >> 24, r = (p >> 16) & 0xff, g = (p >> 8) & 0xff, b = p & 0xff;
+    if (a != 0 && a != 255) {
+      r = (r * 255 + a / 2) / a;
+      g = (g * 255 + a / 2) / a;
+      b = (b * 255 + a / 2) / a;
+    }
+    out[0] = r;
+    out[1] = g;
+    out[2] = b;
+    out[3] = a;
+  }
+}
+
+/** Dedicated ordered writer for raw frames to `f->fifo`. */
 static gpointer stream_writer(gpointer data) {
   Frames *f = data;
   int fd = -1;
   char *open_err = NULL;
+  unsigned char *rgba = NULL;
+  size_t rgba_size = 0;
   for (;;) {
     gpointer item = g_async_queue_pop(f->queue);
     if (item == GINT_TO_POINTER(1)) break;
     Write *w = item;
     if (fd < 0 && open_err == NULL) {
       do {
-        fd = open(f->fifo, O_WRONLY);
+        // For stream-rgba the server has already opened the read end. If its encoder has quit, fail instead of
+        // blocking here. The original stream operation opens concurrently with its reader.
+        fd = open(f->fifo, O_WRONLY | (f->straight ? O_NONBLOCK : 0));
       } while (fd < 0 && errno == EINTR);
-      if (fd < 0) open_err = g_strdup(g_strerror(errno));
+      if (fd >= 0 && f->straight && fcntl(fd, F_SETFL, 0) < 0) {
+        open_err = g_strdup(g_strerror(errno));
+        close(fd);
+        fd = -1;
+      }
+      if (fd < 0 && open_err == NULL) open_err = g_strdup(g_strerror(errno));
 #ifdef F_SETPIPE_SZ
-      else (void)fcntl(fd, F_SETPIPE_SZ, 1024 * 1024);
+      if (fd >= 0) (void)fcntl(fd, F_SETPIPE_SZ, 1024 * 1024);
 #endif
     }
     if (open_err != NULL) {
@@ -350,10 +379,21 @@ static gpointer stream_writer(gpointer data) {
       int sh = cairo_image_surface_get_height(w->surface);
       int stride = cairo_image_surface_get_stride(w->surface);
       const unsigned char *pixels = cairo_image_surface_get_data(w->surface);
-      w->alpha = surface_has_alpha(w->surface);
+      if (!f->stop_on_alpha) w->alpha = surface_has_alpha(w->surface);
       char *why = NULL;
       gboolean ok = TRUE;
-      if (stride == sw * 4) {
+      if (f->straight) {
+        size_t row = (size_t)sw * 4, size = row * (size_t)sh;
+        if (rgba_size < size) {
+          rgba = g_realloc(rgba, size);
+          rgba_size = size;
+        }
+        gboolean opaque = cairo_image_surface_get_format(w->surface) != CAIRO_FORMAT_ARGB32;
+        for (int y = 0; y < sh; y++) {
+          rgba_row(rgba + (size_t)y * row, (const guint32 *)(pixels + (gsize)y * stride), sw, opaque);
+        }
+        ok = write_all(fd, rgba, size, &why);
+      } else if (stride == sw * 4) {
         ok = write_all(fd, pixels, (size_t)sw * (size_t)sh * 4, &why);
       } else {
         for (int y = 0; y < sh && ok; y++) {
@@ -374,6 +414,7 @@ static gpointer stream_writer(gpointer data) {
     g_idle_add(written, w);
   }
   if (fd >= 0) close(fd);
+  g_free(rgba);
   g_free(open_err);
   return NULL;
 }
@@ -411,21 +452,7 @@ static gboolean write_png(cairo_surface_t *surface, const char *path, char **err
   png_set_IHDR(png, info, w, h, 8, PNG_COLOR_TYPE_RGB_ALPHA, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
   png_write_info(png, info);
   for (int y = 0; y < h; y++) {
-    const guint32 *in = (const guint32 *)(data + (gsize)y * stride);
-    unsigned char *at = row;
-    for (int x = 0; x < w; x++, at += 4) {
-      guint32 p = in[x];
-      unsigned a = opaque ? 255 : p >> 24, r = (p >> 16) & 0xff, g = (p >> 8) & 0xff, b = p & 0xff;
-      if (a != 0 && a != 255) {
-        r = (r * 255 + a / 2) / a;
-        g = (g * 255 + a / 2) / a;
-        b = (b * 255 + a / 2) / a;
-      }
-      at[0] = r;
-      at[1] = g;
-      at[2] = b;
-      at[3] = a;
-    }
+    rgba_row(row, (const guint32 *)(data + (gsize)y * stride), w, opaque);
     png_write_row(png, row);
   }
   png_write_end(png, NULL);
@@ -478,6 +505,15 @@ static void frame_shot(cairo_surface_t *surface, const char *error, gpointer dat
   w->frames = f;
   w->surface = cropped(surface, 0, 0, width, height, 1);
   cairo_surface_destroy(surface);
+  if (f->stop_on_alpha && surface_has_alpha(w->surface)) {
+    // The plain pass cannot use this frame. Let its earlier writes finish before starting the stacked pass.
+    f->restack = TRUE;
+    cairo_surface_destroy(w->surface);
+    g_free(w);
+    frames_next(f);
+    frames_unref(f);
+    return;
+  }
   w->index = f->index;
   w->began = f->began;
   w->sought = f->sought;
@@ -556,7 +592,7 @@ static void frame_sought(char *value, char *error, gpointer data) {
 
 static void frames_next(Frames *f) {
   if (f->ended || f->drawing) return;
-  if (f->at >= f->indexes->len) {
+  if (f->restack || f->at >= f->indexes->len) {
     if (f->writing == 0) {
       f->ended = TRUE;
       if (f->queue) g_async_queue_push(f->queue, GINT_TO_POINTER(1));
@@ -564,7 +600,13 @@ static void frames_next(Frames *f) {
         g_thread_join(f->writer);
         f->writer = NULL;
       }
-      say_ok(f->id);
+      if (f->restack) {
+        char line[96];
+        snprintf(line, sizeof line, "{\"id\":%" G_GINT64_FORMAT ",\"restack\":true}", f->id);
+        say(line);
+      } else {
+        say_ok(f->id);
+      }
     }
     return;
   }
@@ -799,13 +841,16 @@ static void handle(const char *line) {
     snapshot(shot_answered, ask);
   } else if (strcmp(op, "alpha") == 0) {
     snapshot(alpha_answered, GSIZE_TO_POINTER(id));
-  } else if (strcmp(op, "frames") == 0 || strcmp(op, "stream") == 0) {
+  } else if (strcmp(op, "frames") == 0 || strcmp(op, "stream") == 0 || strcmp(op, "stream-rgba") == 0) {
     Frames *f = g_new0(Frames, 1);
     f->refs = 1;
     f->id = id;
     f->fps = number(command, "fps", 30);
     f->dir = g_strdup(text(command, "dir") ? text(command, "dir") : ".");
-    if (strcmp(op, "stream") == 0) {
+    f->indexes = command->indexes ? g_array_ref(command->indexes) : g_array_new(FALSE, FALSE, sizeof(int));
+    f->straight = strcmp(op, "stream-rgba") == 0;
+    f->stop_on_alpha = f->straight && number(command, "stopOnAlpha", 0) != 0;
+    if (f->straight || strcmp(op, "stream") == 0) {
       const char *fifo = text(command, "fifo");
       if (fifo == NULL || fifo[0] == 0) {
         say_error(id, "stream requires fifo");
@@ -818,7 +863,6 @@ static void handle(const char *line) {
       f->writer = g_thread_new("edit-webkit-stream", stream_writer, f);
     }
     f->seek_ms = (int)number(command, "seekMs", 60000);
-    f->indexes = command->indexes ? g_array_ref(command->indexes) : g_array_new(FALSE, FALSE, sizeof(int));
     frames_next(f);
     frames_unref(f);
   } else {

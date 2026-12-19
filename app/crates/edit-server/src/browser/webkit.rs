@@ -11,6 +11,8 @@
 //! → {"id":6,"op":"encode","indexes":[…],"fps":30,"rate":"30","out":"…mp4","stacked":false,"bitrate":…,"gop":15,"seekMs":…}
 //!   ← a line a frame as above, then {"id":6,"ok":true,"restack":false}     (a Mac's: VideoToolbox in the helper)
 //! → {"id":7,"op":"alpha"}                                  ← {"id":7,"alpha":false}
+//! → {"id":8,"op":"stream-rgba","indexes":[…],"fps":30,"fifo":"…","seekMs":60000,"stopOnAlpha":1}
+//!   ← a line a frame, then {"id":8,"ok":true} or {"id":8,"restack":true}    (Linux: straight RGBA in order)
 //! ← {"event":"load"}                                        (the page loaded: Chrome's Page.loadEventFired)
 //! ```
 //!
@@ -416,6 +418,28 @@ impl WebKitPage {
             landed,
         )
         .map(|_| ())
+    }
+
+    /// Frames written in order to a FIFO whose reader is already open. `Ok(true)` asks for a stacked pass.
+    #[cfg(target_os = "linux")]
+    pub fn stream_rgba(
+        &self,
+        indexes: &[u64],
+        fps: f64,
+        fifo: &Path,
+        seek: Duration,
+        stop_on_alpha: bool,
+        landed: impl FnMut(Landed),
+    ) -> Result<bool, String> {
+        let answer = self.drawn(
+            json!({
+                "op": "stream-rgba", "indexes": indexes, "fps": fps, "fifo": fifo,
+                "seekMs": seek.as_millis() as u64, "stopOnAlpha": u8::from(stop_on_alpha),
+            }),
+            seek,
+            landed,
+        )?;
+        Ok(answer.get("restack").and_then(Value::as_bool) == Some(true))
     }
 
     /// The chunk's H.264 MP4 made by the helper itself (a Mac's: VideoToolbox); `Ok(true)`: a frame of a plain chunk

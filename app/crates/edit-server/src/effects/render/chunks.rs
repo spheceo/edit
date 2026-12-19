@@ -332,13 +332,16 @@ impl Capture<'_> {
                 bitrate,
                 gop,
                 WAITS.seek,
-                |_| {
-                    render.drawn.fetch_add(1, Ordering::AcqRel);
-                    if render.cancelled() {
-                        helper.close();
-                    }
-                },
+                |_| self.webkit_landed(helper),
             );
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(helper) = page.webkit() {
+            match self.stream_piece(helper, indexes, out, stacked, hardware) {
+                // A previously installed helper can still draw PNGs.
+                Err(error) if error == "unknown op stream-rgba" => {}
+                result => return result,
+            }
         }
         let scratch = super::super::Scratch::new(&self.app.store.cache_dir(), "effect-chunk-")
             .map_err(|e| e.to_string())?;
@@ -346,11 +349,8 @@ impl Capture<'_> {
         let mut alpha = false;
         match page.webkit() {
             Some(helper) => helper.frames(indexes, frame.fps, dir, WAITS.seek, |landed| {
-                render.drawn.fetch_add(1, Ordering::AcqRel);
                 alpha |= landed.alpha.unwrap_or(false);
-                if render.cancelled() {
-                    helper.close();
-                }
+                self.webkit_landed(helper);
             })?,
             None => capture::frames(
                 page,
@@ -381,6 +381,108 @@ impl Capture<'_> {
         }
         super::encode_pngs(dir, frame, &self.rate, stacked, out, indexes, hardware)?;
         Ok(false)
+    }
+
+    fn webkit_landed(&self, helper: &crate::browser::webkit::WebKitPage) {
+        self.render.drawn.fetch_add(1, Ordering::AcqRel);
+        if self.render.cancelled() {
+            helper.close();
+        }
+    }
+
+    /// Stream the same straight RGBA pixels that FFmpeg decoded from the PNGs.
+    #[cfg(target_os = "linux")]
+    fn stream_piece(
+        &self,
+        helper: &crate::browser::webkit::WebKitPage,
+        indexes: &[u64],
+        out: &Path,
+        stacked: bool,
+        hardware: Option<&[String]>,
+    ) -> Result<bool, String> {
+        use std::ffi::CString;
+        use std::fs::{File, OpenOptions};
+        use std::os::unix::ffi::OsStrExt;
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        use crate::process::Group;
+
+        let scratch = super::super::Scratch::new(&self.app.store.cache_dir(), "effect-stream-")
+            .map_err(|e| e.to_string())?;
+        let fifo = scratch.path().join("frames.rgba");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: fifo_c is a valid NUL-terminated path in this chunk's scratch directory.
+        if unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) } != 0 {
+            return Err(format!(
+                "raw frame pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let open_error = |e| format!("raw frame pipe: {e}");
+        // A Linux FIFO opened read/write lets us open both dedicated ends without blocking.
+        let pair = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .map_err(open_error)?;
+        let reader = File::open(&fifo).map_err(open_error)?;
+        let writer = OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .map_err(open_error)?;
+        drop(pair);
+        // Keep only the write end in the server. It prevents EOF before the first frame; if FFmpeg
+        // dies, the helper's own write fails instead of filling a pipe with no active reader.
+        let log = scratch.path().join("ffmpeg.log");
+        let input = [
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "rgba".into(),
+            "-video_size".into(),
+            format!("{}x{}", self.frame.width, self.frame.height),
+            "-framerate".into(),
+            self.rate.clone(),
+            "-i".into(),
+            "pipe:0".into(),
+        ];
+        let argv = super::encoder_command(input, self.frame, stacked, out, indexes.len(), hardware);
+        let mut command = Group::command(&argv).map_err(|e| format!("ffmpeg: {e}"))?;
+        command
+            .stdin(reader)
+            .stdout(Stdio::null())
+            .stderr(File::create(&log).map_err(|e| e.to_string())?);
+        let mut encoder = Group::spawn(command).map_err(|e| format!("ffmpeg: {e}"))?;
+        let drawn =
+            helper.stream_rgba(indexes, self.frame.fps, &fifo, WAITS.seek, !stacked, |_| {
+                self.webkit_landed(helper);
+            });
+        drop(writer);
+        if self.render.cancelled() {
+            return Err("cancelled".into());
+        }
+        if matches!(drawn, Ok(true)) {
+            return Ok(true);
+        }
+        if let Err(error) = &drawn {
+            if !error.starts_with("raw pipe open failed:") && !error.contains("raw write failed:") {
+                return Err(error.clone());
+            }
+        }
+        // Once the helper has closed its writer, only FFmpeg's remaining frames and MP4 trailer are pending.
+        let status = encoder
+            .wait_until(Instant::now() + crate::browser::webkit::QUIET)
+            .map_err(|e| format!("ffmpeg: {e}"))?
+            .ok_or("ffmpeg: timed out finishing a streamed chunk")?;
+        if !status.success() {
+            let stderr = std::fs::read_to_string(log).unwrap_or_default();
+            return Err(format!(
+                "ffmpeg: {}",
+                crate::process::last_line(&stderr, "it stopped")
+            ));
+        }
+        drawn
     }
 }
 

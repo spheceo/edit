@@ -9,6 +9,8 @@
 //!    link brings its three most viewed recent long videos; a Doc or a page is read whole; a long paste is a script as
 //!    it is. Opus tells a video's narrator from its footage and marks the channel's own furniture (sponsor reads,
 //!    subscribe asks); the video is rebuilt from that as the script it was made from, and measured.
+//!    Temporary YouTube failures are retried for up to fifteen minutes after the first round, or for one more round
+//!    when some references are already readable. Stop ends either wait.
 //! 3. Opus learns the style from all of them together and the producer's words, beside what the channel is taught
 //!    already, and writes its guide.
 //! 4. The guide and the rebuilt references, as examples, are kept as one of the channel's script styles (styles.rs), a
@@ -33,7 +35,8 @@ use super::jobs::{Job, Outcome};
 use super::scripting::{self, Message, Revision};
 use super::{chat, finder, links, reading, store, styles};
 use crate::ask_claude::{OPUS, SONNET};
-use crate::files::write_atomic;
+use crate::files::{now_ms, write_atomic};
+use crate::ideas::youtube;
 use crate::transcribe::{Transcript, Word};
 use crate::{channels, diag, lanes, skills, App};
 
@@ -688,7 +691,7 @@ fn mark_schema() -> Value {
     })
 }
 
-async fn details_of(app: &App, id: &str) -> Result<Details, String> {
+async fn details_of(app: &App, id: &str) -> Result<Details, youtube::Unanswered> {
     let args: Vec<String> = [
         "--skip-download",
         "--no-playlist",
@@ -699,9 +702,7 @@ async fn details_of(app: &App, id: &str) -> Result<Details, String> {
     .iter()
     .map(|one| (*one).to_owned())
     .collect();
-    let asked = crate::ideas::youtube::ask(app, id, &args, |tried| tried.code == 0, None)
-        .await
-        .map_err(|error| error.message)?;
+    let asked = youtube::ask(app, id, &args, |tried| tried.code == 0, None).await?;
     let info = asked
         .stdout
         .lines()
@@ -742,7 +743,7 @@ async fn words_of(
     id: &str,
     dir: &Path,
     stage: &(impl Fn(&str) + Sync),
-) -> Result<(Vec<Word>, bool), String> {
+) -> Result<(Vec<Word>, bool), ReadError> {
     let heard = dir.join("heard.json");
     let kept = || Transcript::read(&heard).filter(|one| !one.words.is_empty());
     if let Some(kept) = kept() {
@@ -750,35 +751,59 @@ async fn words_of(
         return Ok((kept.words, voiced));
     }
     // This job's own: another learning the same video at once never has its sound taken from under it.
-    let folder = dir.join(format!("sound-{}", crate::transcribe::uuid()));
+    let folder = tempfile::Builder::new()
+        .prefix("sound-")
+        .tempdir_in(dir)
+        .map_err(|error| error.to_string())?;
     let hearing = async {
         stage("Fetching the video's sound");
-        let sound = super::sources::fetch_sound(app, id, &folder).await?;
+        let sound = super::sources::fetch_sound(app, id, folder.path())
+            .await
+            .map_err(|message| ReadError {
+                retryable: youtube::download_retryable(&message),
+                message,
+            })?;
         job.check()?;
         stage("Hearing the video");
         crate::transcribe::transcribe_file(app, &sound.to_string_lossy(), &heard, &[], false)
             .await
-            .map_err(|error| error.message().to_owned())
+            .map_err(|error| ReadError::from(error.message().to_owned()))
     };
     let done = scripting::or_stopped(job, hearing).await;
-    let _ = std::fs::remove_dir_all(&folder);
-    match done? {
+    drop(folder);
+    let sound_failure = match done? {
         Ok(_) => {
             if let Some(kept) = kept() {
                 let voiced = kept.voice_count() > 0;
                 return Ok((kept.words, voiced));
             }
+            None
         }
-        Err(error) => diag::warn(
-            "script",
-            &format!("style reference {id}: not heard ({error}): reading its captions"),
-        ),
-    }
+        Err(error) => {
+            diag::warn(
+                "script",
+                &format!(
+                    "style reference {id}: not heard ({}): reading its captions",
+                    error.message
+                ),
+            );
+            Some(error).filter(|error| error.retryable)
+        }
+    };
     stage("Reading the video's captions");
     let stop = crate::team_turn::Stop::default();
-    let captions = scripting::or_stopped(job, crate::ideas::youtube::words(app, id, &stop))
-        .await?
-        .map_err(|none| none.message)?;
+    let captions = match scripting::or_stopped(job, youtube::words(app, id, &stop)).await? {
+        Ok(captions) => captions,
+        Err(none) => {
+            if let Some(error) = sound_failure.filter(|_| none.message == youtube::NO_CAPTIONS) {
+                return Err(error);
+            }
+            return Err(ReadError {
+                message: none.message,
+                retryable: none.turned_away,
+            });
+        }
+    };
     Ok((captions.words, false))
 }
 
@@ -797,7 +822,7 @@ async fn read_video(
     job: &Job,
     id: &str,
     stage: &(impl Fn(&str) + Sync),
-) -> Result<(Read, f64), String> {
+) -> Result<(Read, f64), ReadError> {
     let dir = app
         .store
         .home()
@@ -822,7 +847,8 @@ async fn read_video(
             "\"{}\" runs {}: a style is learned from videos under 3 hours.",
             details.title,
             clock(details.seconds)
-        ));
+        )
+        .into());
     }
     let (words, voiced) = words_of(app, job, id, &dir, stage).await?;
     let lines = lines_of(&words);
@@ -830,7 +856,8 @@ async fn read_video(
         return Err(format!(
             "\"{}\" has almost nothing said in it to learn from.",
             details.title
-        ));
+        )
+        .into());
     }
     stage(&format!(
         "Telling the narrator from the footage in \"{}\"",
@@ -1002,12 +1029,37 @@ fn held(text: &str, what: &str) -> (String, Option<String>) {
     (text.chars().take(MOST_PASTED).collect(), said)
 }
 
+struct ReadError {
+    message: String,
+    retryable: bool,
+}
+
+impl From<String> for ReadError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retryable: false,
+        }
+    }
+}
+
+impl From<youtube::Unanswered> for ReadError {
+    fn from(error: youtube::Unanswered) -> Self {
+        Self {
+            retryable: error.retryable(),
+            message: error.message,
+        }
+    }
+}
+
+type Reading = Result<(Read, f64, Option<String>), ReadError>;
+
 async fn read_one(
     app: &Arc<App>,
     job: &Job,
     reference: &Reference,
     stage: &(impl Fn(&str) + Sync),
-) -> Result<(Read, f64, Option<String>), String> {
+) -> Reading {
     match reference {
         Reference::Video(id) => {
             let (read, cost) = read_video(app, job, id, stage).await?;
@@ -1017,7 +1069,7 @@ async fn read_one(
             let (name, text) =
                 scripting::or_stopped(job, reading::fetch_source(app, url)).await??;
             if text.trim().chars().count() < 200 {
-                return Err("there's next to nothing on it".to_owned());
+                return Err("there's next to nothing on it".to_owned().into());
             }
             let (text, cut) = held(text.trim(), &format!("\"{name}\""));
             let about = format!("\"{name}\" {url}");
@@ -1050,19 +1102,65 @@ async fn read_all(
             job.stage(text);
         }
     };
-    let (stage, done) = (&stage, &done);
-    let answers: Vec<_> = futures_util::stream::iter(taken)
-        .map(|reference| async move {
-            let read = read_one(app, job, &reference, stage).await;
-            done.fetch_add(1, Ordering::Relaxed);
-            (reference, read)
-        })
-        .buffered(3)
-        .collect()
-        .await;
-    job.check()?;
+    let mut answers: Vec<_> = taken
+        .into_iter()
+        .map(|reference| (reference, None))
+        .collect();
+    let retryable = |answer: &Option<Reading>| {
+        answer
+            .as_ref()
+            .is_some_and(|result| result.as_ref().is_err_and(|error| error.retryable))
+    };
+    let mut retry: Option<youtube::Retry> = None;
+    let mut had_reads = false;
+    loop {
+        let pending: Vec<_> = answers
+            .iter_mut()
+            .filter(|(_, answer)| answer.is_none() || retryable(answer))
+            .map(|(reference, answer)| {
+                let (stage, done) = (&stage, &done);
+                async move {
+                    let result = read_one(app, job, reference, stage).await;
+                    if result.is_ok() {
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                    *answer = Some(result);
+                }
+            })
+            .collect();
+        let mut round = futures_util::stream::iter(pending).buffer_unordered(3);
+        if let Some(timer) = &retry {
+            // Keep any references that finished before the retry deadline.
+            let _ = tokio::time::timeout_at(timer.deadline(), async {
+                while round.next().await.is_some() {}
+            })
+            .await;
+        } else {
+            while round.next().await.is_some() {}
+        }
+        drop(round);
+        job.check()?;
+        if had_reads || !answers.iter().any(|(_, answer)| retryable(answer)) {
+            break;
+        }
+        had_reads = done.load(Ordering::Relaxed) > 0;
+        let cooldown = youtube::cooldown_left();
+        let Some(wait) = retry.get_or_insert_with(youtube::Retry::new).next(cooldown) else {
+            break;
+        };
+        let reason = if cooldown.is_zero() {
+            "YouTube couldn't be read just now"
+        } else {
+            "YouTube turned this computer away"
+        };
+        let at = youtube::retry_at(now_ms().saturating_add(wait));
+        stage(&format!("{reason}. Trying again at {at}"));
+        job.wait(wait).await?;
+        stage("Retrying YouTube references");
+    }
     let (mut reads, mut cost) = (Vec::new(), 0.0);
     for (reference, read) in answers {
+        let Some(read) = read else { continue };
         match read {
             Ok((read, spent, cut)) => {
                 reads.push(read);
@@ -1076,8 +1174,13 @@ async fn read_all(
                     Reference::Text(_) => "The pasted script".to_owned(),
                 };
                 missed.push(format!(
-                    "{what} couldn't be read: {}.",
-                    error.trim_end_matches('.')
+                    "{what} couldn't be read{}: {}.",
+                    if error.retryable && retry.is_some() {
+                        " after retrying YouTube"
+                    } else {
+                        ""
+                    },
+                    error.message.trim_end_matches('.')
                 ));
             }
         }

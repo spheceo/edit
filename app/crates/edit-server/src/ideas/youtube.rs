@@ -1,6 +1,6 @@
 //! YouTube asked as an idea asks it (youtube.ts `ask`, youtube_words.ts with the `idea` use): through the YouTube
 //! proxy first, each try from a fresh address (`session`), and straight from this Mac only when YouTube turns the
-//! proxy's address away, one ask at a time with a rest between, never for ten minutes once YouTube refused it (Sphe,
+//! proxy's address away, one ask at a time with a rest between, and a ten-minute cooldown after repeated refusals (Sphe,
 //! Nov 10: "we can use the Mac ip but sparingly"). A case's words are its English captions, the best track chosen as
 //! youtube_words.ts chooses it, kept in `cache/youtube-captions/<id>/` for every later reader.
 //!
@@ -9,6 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+use tokio::time::Instant;
 
 use axum::http::Method;
 use parking_lot::Mutex;
@@ -64,12 +66,15 @@ pub fn video_id(url: &str) -> Option<String> {
 
 /// The proxy's address from the relay, kept ten minutes ("" when there's none).
 static PROXY: LazyLock<Mutex<Option<(i64, String)>>> = LazyLock::new(Default::default);
-/// When YouTube last refused this machine's own address.
-static STRAIGHT_REFUSED: LazyLock<Mutex<i64>> = LazyLock::new(|| Mutex::new(i64::MIN / 2));
+/// A single refusal can be a transient fault. Two explicit refusals within ten minutes start the cooldown.
+static STRAIGHT_REFUSED: Mutex<StraightRefusals> = Mutex::new(StraightRefusals {
+    first: None,
+    until: None,
+});
 /// Sparing straight asks go one at a time across Edit, a rest between them.
 static STRAIGHT_LINE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
-const TURNED_AWAY_MS: i64 = 10 * 60_000;
+const COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const SPARING_REST_MS: u64 = 10_000;
 pub const PROXY_TRIES: usize = 3;
 
@@ -116,12 +121,81 @@ impl Downloads {
     }
 }
 
-pub(crate) fn cooling_down() -> bool {
-    now().saturating_sub(*STRAIGHT_REFUSED.lock()) < TURNED_AWAY_MS
+struct StraightRefusals {
+    first: Option<Instant>,
+    until: Option<Instant>,
+}
+
+impl StraightRefusals {
+    fn refused(&mut self, now: Instant) {
+        if self.until.is_some_and(|until| until > now) {
+            return;
+        }
+        if self.first.is_some_and(|first| now - first < COOLDOWN) {
+            self.until = Some(now + COOLDOWN);
+            self.first = None;
+        } else {
+            self.first = Some(now);
+        }
+    }
+}
+
+pub(crate) fn cooldown_left() -> Duration {
+    STRAIGHT_REFUSED
+        .lock()
+        .until
+        .map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(Instant::now())
+        })
+}
+
+pub(crate) const COOLING_DOWN: &str = "YouTube turned this computer away a few minutes ago";
+
+pub(crate) fn straight_answered() {
+    // A direct request already in flight can succeed even after another one starts the cooldown.
+    *STRAIGHT_REFUSED.lock() = StraightRefusals {
+        first: None,
+        until: None,
+    };
 }
 
 pub(crate) fn turned_away() {
-    *STRAIGHT_REFUSED.lock() = now();
+    STRAIGHT_REFUSED.lock().refused(Instant::now());
+}
+
+/// Up to three more rounds over fifteen minutes. Wait out a direct cooldown before the next round.
+pub(crate) struct Retry {
+    deadline: Instant,
+    round: usize,
+}
+
+impl Retry {
+    pub(crate) fn new() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_secs(15 * 60),
+            round: 0,
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub(crate) fn next(&mut self, cooldown: Duration) -> Option<u64> {
+        let wait = self.delay(Instant::now(), cooldown)?;
+        self.round += 1;
+        u64::try_from(wait.as_millis()).ok()
+    }
+
+    fn delay(&self, now: Instant, cooldown: Duration) -> Option<Duration> {
+        let wait = Duration::from_secs(*[10, 60, 120].get(self.round)?).max(cooldown);
+        (now + wait < self.deadline).then_some(wait)
+    }
+}
+
+pub(crate) fn retry_at(at: u64) -> String {
+    let shown = crate::events::clock(at);
+    shown.get(..5).unwrap_or(&shown).to_owned()
 }
 
 /// The YouTube proxy the relay gives signed-in people; "" when there's none. Never logged.
@@ -214,42 +288,100 @@ pub struct Unanswered {
     pub gone: bool,
 }
 
-pub(crate) fn error_line(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let error = lines
-        .iter()
-        .rev()
-        .find(|line| line.trim_start().starts_with("ERROR:"))
-        .or_else(|| lines.last())
-        .copied()
+impl Unanswered {
+    pub(crate) fn retryable(&self) -> bool {
+        !self.gone && self.message != "Stopped." && self.message != "yt-dlp isn't on this computer"
+    }
+
+    fn stopped() -> Self {
+        Self {
+            message: "Stopped.".to_owned(),
+            gone: false,
+        }
+    }
+}
+
+fn last_error(stderr: &str) -> &str {
+    let lines = || {
+        stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    lines()
+        .find(|line| line.starts_with("ERROR:"))
+        .or_else(|| lines().next())
         .unwrap_or("yt-dlp failed")
-        .trim();
-    let line = crate::team_docs::replaced(re!(r"^ERROR:\s*"), error, "");
-    diag::scrub(&crate::team_docs::replaced(
-        re!(r"https?://[^\s@]*@[^\s]*"),
+        .trim_start_matches("ERROR:")
+        .trim()
+}
+
+pub(crate) fn error_line(stderr: &str, proxy: &str) -> String {
+    let error = last_error(stderr);
+    // yt-dlp can append sign-in instructions to an otherwise useful error.
+    let error = error
+        .split_once(" Use --cookies")
+        .map_or(error, |(why, _)| why);
+    let line = crate::team_docs::replaced(re!(r"\x1b\[[0-?]*[ -/]*[@-~]"), error, "");
+    // Discard lines that could include cookie/header values. URLs and bare proxy logins are masked below.
+    if crate::team_docs::matches(
+        re!(
+            r"(?i)(?:cookie|authorization|credential|password|bearer|(?:access|refresh|api)[_-]?(?:token|key)|(?:secret|token|sid|sapisid)\s*[:=])"
+        ),
         &line,
-        "<proxy>",
-    ))
+    ) {
+        return "yt-dlp reported an error involving sign-in or credentials".to_owned();
+    }
+    let line = crate::team_docs::replaced(
+        re!(r#"(?i)[a-z][a-z0-9+.-]*://[^\s'\"<>]+|[^\s/@]+:[^\s/@]+@[^\s/]+"#),
+        &line,
+        "<url>",
+    );
+    let mut line = diag::scrub(&line);
+    if let Ok(proxy) = reqwest::Url::parse(proxy) {
+        for credential in [proxy.password().unwrap_or(""), proxy.username()] {
+            if !credential.is_empty() {
+                line = line.replace(credential, "<redacted>");
+                let decoded = crate::script::preview::percent_decode(credential);
+                if decoded != credential {
+                    line = line.replace(&decoded, "<redacted>");
+                }
+            }
+        }
+    }
+    line.chars()
+        .filter(|char| !char.is_control())
+        .take(400)
+        .collect()
+}
+
+/// Download failures worth waiting for. Local file and format failures return to the caller immediately.
+pub(crate) fn download_retryable(error: &str) -> bool {
+    !gone(error)
+        && (error == COOLING_DOWN
+            || refused(error)
+            || crate::team_docs::matches(
+                re!(
+                    r"(?i)yt-dlp failed|proxy|timed? ?out|timeout|stood still|connection|network|temporary failure|name resolution|resolve host|getaddrinfo|name or service not known|HTTP Error (?:408|5[0-9]{2})"
+                ),
+                error,
+            ))
 }
 
 /// Whether a failed try ends it: the video itself can't be had, or needs a signed-in YouTube.
 pub(crate) fn gone(stderr: &str) -> bool {
     crate::team_docs::matches(
         re!(
-            r"(?i)Video unavailable|has been removed|no longer available|copyright|Private video|This video is private|does not exist|terminated|confirm your age|age.restricted|members.only|Join this channel"
+            r"(?i)has been removed|no longer available|copyright|Private video|This video is private|video does not exist|(?:account|channel).*terminated|confirm your age|age.restricted|members.only|Join this channel"
         ),
         stderr,
-    )
+    ) || (!refused(stderr) && crate::team_docs::matches(re!(r"(?i)video unavailable"), stderr))
 }
 
 pub(crate) fn refused(stderr: &str) -> bool {
     crate::team_docs::matches(
-        re!(
-            r"(?i)not a bot|HTTP Error 403|HTTP Error 429|Sign in to confirm|page needs to be reloaded"
-        ),
+        re!(r"(?i)not a bot|HTTP Error 403|HTTP Error 429|page needs to be reloaded"),
         stderr,
     )
 }
@@ -281,21 +413,12 @@ pub async fn ask(
     if !base.is_empty() {
         queue.extend(std::iter::repeat_n(Way::Proxy, PROXY_TRIES));
     }
-    if !cooling_down() {
-        queue.push(Way::Straight);
-    }
-    let mut last = if cooling_down() {
-        "YouTube turned this computer away a few minutes ago".to_owned()
-    } else {
-        "the YouTube proxy isn't available".to_owned()
-    };
+    queue.push(Way::Straight);
+    let mut last = COOLING_DOWN.to_owned();
     let mut refreshed = false;
     for (at, way) in queue.iter().enumerate() {
         if stop.is_some_and(Stop::stopped) {
-            return Err(Unanswered {
-                message: "Stopped.".to_owned(),
-                gone: false,
-            });
+            return Err(Unanswered::stopped());
         }
         let proxy = if *way == Way::Proxy {
             session(&base)
@@ -303,12 +426,19 @@ pub async fn ask(
             String::new()
         };
         let line = if *way == Way::Straight {
-            Some(STRAIGHT_LINE.lock().await)
+            Some(match stop {
+                Some(stop) => tokio::select! {
+                    biased;
+                    () = stop.wait() => return Err(Unanswered::stopped()),
+                    line = STRAIGHT_LINE.lock() => line,
+                },
+                None => STRAIGHT_LINE.lock().await,
+            })
         } else {
             None
         };
-        if *way == Way::Straight && cooling_down() {
-            last = "YouTube turned this computer away a few minutes ago".to_owned();
+        if *way == Way::Straight && !cooldown_left().is_zero() {
+            last = COOLING_DOWN.to_owned();
             continue;
         }
         let (asked, answered) = loop {
@@ -326,7 +456,7 @@ pub async fn ask(
             let output = match stop {
                 Some(stop) => tokio::select! {
                     output = run => output,
-                    () = stop.wait() => return Err(Unanswered { message: "Stopped.".to_owned(), gone: false }),
+                    () = stop.wait() => return Err(Unanswered::stopped()),
                 },
                 None => run.await,
             };
@@ -354,13 +484,24 @@ pub async fn ask(
                 },
             };
             let accepted = answered(&asked);
+            if !accepted {
+                last = error_line(&asked.stderr, &proxy);
+                diag::warn(
+                    "youtube",
+                    &format!(
+                        "{}: yt-dlp failed ({way:?}, exit {}): {last}",
+                        diag::scrub(target),
+                        asked.code
+                    ),
+                );
+            }
             if !accepted && !refreshed {
                 if let Some(refresh) = crate::youtube_auth::after_failure(&binary, &asked.stderr) {
                     refreshed = true;
                     let result = match stop {
                         Some(stop) => tokio::select! {
                             result = refresh => result,
-                            () = stop.wait() => return Err(Unanswered { message: "Stopped.".to_owned(), gone: false }),
+                            () = stop.wait() => return Err(Unanswered::stopped()),
                         },
                         None => refresh.await,
                     };
@@ -381,25 +522,29 @@ pub async fn ask(
         }
         if answered {
             if *way == Way::Straight {
-                *STRAIGHT_REFUSED.lock() = i64::MIN / 2;
+                straight_answered();
             }
             return Ok(asked);
         }
-        last = error_line(&asked.stderr);
-        if *way == Way::Straight && refused(&asked.stderr) {
-            turned_away();
-        }
-        if gone(&asked.stderr) {
+        let error = last_error(&asked.stderr);
+        if gone(error) {
+            if *way == Way::Straight {
+                straight_answered();
+            }
             return Err(Unanswered {
                 message: last,
                 gone: true,
             });
         }
+        if *way == Way::Straight && refused(error) {
+            turned_away();
+        }
         if let Some(next) = queue.get(at + 1) {
             diag::warn(
                 "ideas",
                 &format!(
-                    "{target}: YouTube didn't answer{} ({last}); asking {}",
+                    "{}: YouTube didn't answer{}; asking {}",
+                    diag::scrub(target),
                     if *way == Way::Proxy {
                         " through the proxy"
                     } else {
@@ -412,7 +557,11 @@ pub async fn ask(
                     }
                 ),
             );
-            tokio::time::sleep(Duration::from_millis(1000)).await;
+            if let Some(stop) = stop {
+                stop.rest(1000).await.map_err(|_| Unanswered::stopped())?;
+            } else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
     }
     Err(Unanswered {
@@ -424,6 +573,7 @@ pub async fn ask(
 // ------------------------------------------------------------------------------------------------------- captions
 
 pub const MODEL: &str = "youtube-captions";
+pub(crate) const NO_CAPTIONS: &str = "This video has no English captions.";
 
 /// No words to be had, saying why; `turned_away`: YouTube turned Edit away for now (it passes).
 #[derive(Clone, Debug)]
@@ -690,13 +840,19 @@ async fn read(app: &App, id: &str, stop: &Stop) -> Result<Option<Transcript>, Un
             return Ok(None);
         }
     }
-    let folder: PathBuf = app
-        .store
-        .home()
-        .join("cache")
-        .join("youtube-captions")
-        .join(format!(".asking-{id}-{}", super::types::hex_token(8)));
-    let _ = std::fs::create_dir_all(&folder);
+    let parent = dir.parent().unwrap_or(&dir);
+    let local_error = |error: std::io::Error| Unanswered {
+        message: error.to_string(),
+        gone: true,
+    };
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(local_error)?;
+    let folder = tempfile::Builder::new()
+        .prefix(&format!(".asking-{id}-"))
+        .tempdir_in(parent)
+        .map_err(local_error)?;
+    let folder = folder.path();
     let args: Vec<String> = [
         "--skip-download",
         "--no-simulate",
@@ -730,30 +886,26 @@ async fn read(app: &App, id: &str, stop: &Stop) -> Result<Option<Transcript>, Un
         id,
         &args,
         |tried| {
-            tracks(&folder)
+            tracks(folder)
                 || (tried.code == 0
                     && !tried
                         .stderr
                         .to_lowercase()
-                        .contains("unable to download video subtitles"))
+                        .contains("unable to download video subtitles")
+                    && !tried
+                        .stderr
+                        .lines()
+                        .any(|line| line.trim_start().starts_with("ERROR:")))
         },
         Some(stop),
     )
-    .await;
-    let asked = match asked {
-        Ok(asked) => asked,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&folder);
-            return Err(error);
-        }
-    };
+    .await?;
     let info = asked
         .stdout
         .lines()
         .rev()
         .find_map(|line| serde_json::from_str::<Value>(line).ok());
-    let chosen = select(&folder, info.as_ref());
-    let _ = std::fs::remove_dir_all(&folder);
+    let chosen = select(folder, info.as_ref());
     let _ = std::fs::create_dir_all(&dir);
     if let Some((timed, words)) = &chosen {
         let name = if *timed {
@@ -835,11 +987,15 @@ async fn words_or_hear(
             turned_away: false,
         }),
         Ok(None) => Err(NoWords {
-            message: "This video has no English captions.".to_owned(),
+            message: NO_CAPTIONS.to_owned(),
             turned_away: false,
         }),
         Err(error) if error.gone => Err(NoWords {
             message: format!("YouTube doesn't give this video ({}).", error.message),
+            turned_away: false,
+        }),
+        Err(error) if !error.retryable() => Err(NoWords {
+            message: error.message,
             turned_away: false,
         }),
         Err(_) => Err(NoWords {
@@ -900,6 +1056,111 @@ pub(crate) async fn timed_words(app: &App, id: &str) -> Option<Transcript> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_failures_retry_but_missing_videos_and_stop_do_not() {
+        for message in [
+            "yt-dlp failed",
+            COOLING_DOWN,
+            "ProxyError: connection refused",
+            "Temporary failure in name resolution",
+            "Read timed out",
+            "HTTP Error 429: Too Many Requests",
+            "Video unavailable. Sign in to confirm you’re not a bot",
+        ] {
+            assert!(
+                Unanswered {
+                    message: message.into(),
+                    gone: gone(message)
+                }
+                .retryable(),
+                "{message}"
+            );
+            assert!(
+                message == COOLING_DOWN || download_retryable(message),
+                "{message}"
+            );
+        }
+        for message in [
+            "This video has been removed",
+            "Video unavailable",
+            "Private video",
+            "Sign in to confirm your age",
+            "yt-dlp isn't on this computer",
+            "Stopped.",
+        ] {
+            assert!(
+                !Unanswered {
+                    message: message.into(),
+                    gone: gone(message)
+                }
+                .retryable(),
+                "{message}"
+            );
+            assert!(!download_retryable(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn retry_schedule_allows_three_more_rounds_within_fifteen_minutes() {
+        let mut retry = Retry::new();
+        assert_eq!(retry.next(Duration::ZERO), Some(10_000));
+        assert_eq!(retry.next(COOLDOWN), Some(600_000));
+        assert_eq!(retry.next(Duration::ZERO), Some(120_000));
+        assert_eq!(retry.next(Duration::ZERO), None);
+
+        let retry = Retry::new();
+        let late = retry.deadline - Duration::from_secs(9);
+        assert_eq!(retry.delay(late, Duration::ZERO), None);
+        assert_eq!(
+            retry.delay(late - Duration::from_secs(2), Duration::ZERO),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(retry.delay(late - Duration::from_secs(2), COOLDOWN), None);
+    }
+
+    #[test]
+    fn a_single_refusal_does_not_cool_down_the_machine() {
+        let now = Instant::now();
+        let mut ago = StraightRefusals {
+            first: None,
+            until: None,
+        };
+        ago.refused(now);
+        assert_eq!(ago.until, None);
+        ago.refused(now + COOLDOWN);
+        assert_eq!(ago.until, None);
+        let again = now + COOLDOWN + Duration::from_secs(10);
+        ago.refused(again);
+        assert_eq!(ago.until, Some(again + COOLDOWN));
+        ago.refused(again + Duration::from_secs(1));
+        assert_eq!(ago.until, Some(again + COOLDOWN));
+    }
+
+    #[test]
+    fn yt_dlp_errors_keep_the_failure_and_mask_credentials() {
+        assert_eq!(
+            error_line(
+                "progress\nERROR: ProxyError: socks5h://user:secret@proxy.test timed out\n  ",
+                "",
+            ),
+            "ProxyError: <url> timed out"
+        );
+        assert_eq!(
+            error_line(
+                "ERROR: HTTP Error 429. Use --cookies-from-browser to sign in.",
+                ""
+            ),
+            "HTTP Error 429."
+        );
+        let cookie = error_line("ERROR: Cookie: SID=secret", "");
+        assert!(!cookie.contains("secret"));
+        let proxy_error = error_line(
+            "ERROR: Proxy rejected pink elephant",
+            "socks5://login:pink%20elephant@proxy.test",
+        );
+        assert_eq!(proxy_error, "Proxy rejected <redacted>");
+    }
 
     #[tokio::test]
     async fn only_an_idea_with_confirmed_missing_captions_hears_the_sound() {

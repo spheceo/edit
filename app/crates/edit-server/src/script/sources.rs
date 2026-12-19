@@ -1,7 +1,8 @@
 //! Where a script's footage comes from (youtube.ts, the part Script mode's core needs): a YouTube link's video id, its
 //! title, and the video itself downloaded by yt-dlp (`youtube_auth::download_binary`: `EDIT_YTDLP`, Edit's own in
 //! `<home>/bin`, fetched on first use and kept current, else one on PATH). A download goes beside its place and is
-//! moved in whole, so half a video is never taken for one.
+//! moved in whole, so half a video is never taken for one. A temporarily unavailable video download waits for
+//! another round, ending on Stop or after the bounded YouTube retry schedule.
 //!
 //! A source is one source however its link is written (#201, `canonical`/`dedupe`): a YouTube video by its id, a Drive
 //! file or folder by its id (`?usp=sharing` and the like left off), a Doc or Trello card by theirs, any other link
@@ -455,21 +456,30 @@ async fn fetch(
     let id = video_id(url).ok_or_else(|| format!("{url} isn't a YouTube video link."))?;
     let url = format!("https://www.youtube.com/watch?v={id}");
     pause(0, stop.as_deref()).await?;
-    let base = youtube::proxy_url(app).await;
-    let attempts = if base.is_empty() {
-        0
-    } else {
-        youtube::PROXY_TRIES
-    };
-    let mut last = "YouTube turned this computer away a few minutes ago".to_owned();
+    let mut last = youtube::COOLING_DOWN.to_owned();
     let mut signed_in_tried = false;
-    for pass in 0..=4 {
+    let mut retry: Option<youtube::Retry> = None;
+    loop {
+        let base = youtube::proxy_url(app).await;
+        let attempts = if base.is_empty() {
+            0
+        } else {
+            youtube::PROXY_TRIES
+        };
         let mut all_refused = true;
+        let mut retryable = true;
         for attempt in 0..download.attempts(attempts) {
             pause(0, stop.as_deref()).await?;
+            // A transfer already underway keeps its own stall timer.
+            if retry
+                .as_ref()
+                .is_some_and(|retry| tokio::time::Instant::now() >= retry.deadline())
+            {
+                return Err(last);
+            }
             let proxy =
                 (!download.direct_attempt(attempt, attempts)).then(|| youtube::session(&base));
-            if proxy.is_none() && youtube::cooling_down() {
+            if proxy.is_none() && !youtube::cooldown_left().is_zero() {
                 continue;
             }
             let route = proxy.as_deref().map_or(Route::Direct, Route::Proxy);
@@ -484,24 +494,38 @@ async fn fetch(
             )
             .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if proxy.is_none() {
+                        youtube::straight_answered();
+                    }
+                    return Ok(());
+                }
                 Err(error) if download == Download::Video && restricted(&error) => {
-                    return fetch_through(
+                    match fetch_through(
                         app,
                         &url,
                         dest,
-                        on_percent,
-                        stop,
+                        on_percent.clone(),
+                        stop.clone(),
                         Route::SignedIn,
                         download,
                     )
-                    .await;
+                    .await
+                    {
+                        Err(error) if youtube::download_retryable(&error) => {
+                            last = error;
+                            all_refused = false;
+                            break;
+                        }
+                        result => return result,
+                    }
                 }
                 Err(error) => {
                     last = crate::links::scrubbed(&error);
                     if youtube::gone(&last) || last == super::jobs::STOPPED {
                         return Err(last);
                     }
+                    retryable &= youtube::download_retryable(&last);
                     if !youtube::refused(&last) {
                         all_refused = false;
                     } else if proxy.is_none() {
@@ -548,20 +572,21 @@ async fn fetch(
                 }
             }
         }
-        let Some(minutes) = [2, 5, 10, 15].get(pass) else {
-            break;
-        };
-        if !all_refused || download == Download::Sound {
+        if !retryable || download == Download::Sound {
             break;
         }
-        let wait = minutes * 60_000u64;
-        let _parked = app
-            .ideas
-            .downloads
-            .park(crate::files::now_ms().saturating_add(wait));
+        let Some(wait) = retry
+            .get_or_insert_with(youtube::Retry::new)
+            .next(youtube::cooldown_left())
+        else {
+            break;
+        };
+        let until = crate::files::now_ms().saturating_add(wait);
+        let _parked = app.ideas.downloads.park(until);
+        let at = youtube::retry_at(until);
         crate::diag::warn(
             "youtube",
-            &format!("{id}: YouTube refused every route, retrying in {minutes} min"),
+            &format!("{id}: YouTube couldn't be downloaded just now. Trying again at {at}"),
         );
         pause(wait, stop.as_deref()).await?;
     }
@@ -788,7 +813,11 @@ async fn download_once(
             if let Some(binary) = argv.first() {
                 let _ = crate::youtube_auth::after_failure(Path::new(binary), &said);
             }
-            Err(youtube::error_line(&said))
+            let proxy = argv.windows(2).find_map(|pair| match pair {
+                [flag, value] if flag == "--proxy" => Some(value.as_str()),
+                _ => None,
+            });
+            Err(youtube::error_line(&said, proxy.unwrap_or("")))
         }
         Err(error) => Err(error),
     };
@@ -840,7 +869,7 @@ mod tests {
         assert!(!watch.stalled(2_000_000, 50));
         assert!(watch.woke);
         assert_eq!(
-            youtube::error_line("ERROR: Private video\nWARNING: HTTP Error 403"),
+            youtube::error_line("ERROR: Private video\nWARNING: HTTP Error 403", ""),
             "Private video"
         );
     }

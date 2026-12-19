@@ -246,6 +246,8 @@ async fn scripts_convex(State(world): State<Shared>, Json(body): Json<Value>) ->
     world.calls.push((path.clone(), args.clone()));
     let now = 1_765_000_000_000_i64 + world.calls.len() as i64;
     let value = match path.as_str() {
+        "edit:listLibrary" => json!([]),
+        "edit:saveLibraryVersion" => json!({ "n": 1 }),
         "reviews:publish" => {
             world.version += 1;
             json!({ "reviewId": "review1", "url": "https://feedback.example.com/r/review1", "token": "t", "version": world.version })
@@ -332,6 +334,19 @@ async fn mock() -> (String, Shared) {
         .route("/v1/trello/card", get(trello_card))
         .route("/v1/cloud/scripts/r2/{*route}", post(r2))
         .route("/v1/cloud/scripts/convex", post(scripts_convex))
+        .route(
+            "/v1/cloud/convex",
+            post(
+                |State(world): State<Shared>, Json(body): Json<Value>| async move {
+                    match body["path"].as_str() {
+                        Some("edit:listLibrary" | "edit:saveLibraryVersion") => {
+                            scripts_convex(State(world), Json(body)).await
+                        }
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
         .route("/r2/{*key}", put(object_put).get(object_get))
         .with_state(Arc::clone(&world));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -857,6 +872,100 @@ fn no_claude(client: &Client, home: &Home) {
     std::fs::write(&path, "#!/bin/sh\necho 'no Claude in tests' >&2\nexit 1\n").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     client.app.agent.use_claude(Some(path));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn style_learning_resumes_after_youtube_temporarily_fails() {
+    use edit_server::script::{scripting::Message, style_learn};
+    use edit_server::transcribe::{Transcript, Word};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _serial = SERIAL.lock().await;
+    let home = Home::new();
+    let (relay, world) = mock().await;
+    let client = open(&home, &relay);
+    let id = "a7a0b000-0000-4000-8000-000000000008";
+    let reference = "dQw4w9WgXcQ";
+    put_script(&client, id, json!({ "channel": "bodycam" }));
+    let ytdlp = home.path().join("bin/yt-dlp");
+    std::fs::write(
+        ytdlp,
+        r#"#!/bin/sh
+marker="${0%/*}/first-attempt"
+if [ ! -f "$marker" ]; then
+    touch "$marker"
+    echo 'ERROR: Temporary failure in name resolution' >&2
+    exit 1
+fi
+echo '{"title":"Recovered reference","duration":900}'
+"#,
+    )
+    .unwrap();
+
+    // The video's words were heard on an earlier run. A fake Claude marks them and learns from the rebuilt reference.
+    let cache = home.path().join("cache/style-references").join(reference);
+    std::fs::create_dir_all(&cache).unwrap();
+    let heard = Transcript {
+        words: (0..12)
+            .map(|line| {
+                let start = f64::from(line) * 5.0;
+                Word::new("The witness waited.", start, start + 1.0)
+            })
+            .collect(),
+        ..Transcript::default()
+    };
+    std::fs::write(cache.join("heard.json"), heard.serialize()).unwrap();
+    let claude = home.path().join("fake-style-claude");
+    std::fs::write(
+        &claude,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo '2.1.346 (Claude Code)'
+    exit 0
+fi
+IFS= read -r message
+case "$message" in
+    *"THE MESSAGE"*) answer='{"learn":true}' ;;
+    *"VIDEO: "*"Recovered reference"*) answer='{"narrator":"Narrator","voices":[],"narration":[{"from":1,"to":12}],"furniture":[]}' ;;
+    *"REFERENCE 1: "*"Recovered reference"*) answer='{"asks_style":true,"name":"Recovered Style","guide":"Open with the witness.","default":false,"use_here":true,"channel_only":true,"also":"","reply":"The style opens with the witness.","sample":""}' ;;
+    *) exit 1 ;;
+esac
+printf '{"type":"result","subtype":"success","is_error":false,"structured_output":%s}\n' "$answer"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    client.app.agent.use_claude(Some(claude));
+
+    let app = &client.app;
+    let data = data_of(&client);
+    let ask = Message::new(&format!(
+        "Learn the writing style from https://youtu.be/{reference}"
+    ));
+    style_learn::start(app, id, &ask, false).unwrap();
+    until("the job is waiting to retry YouTube", || {
+        app.script.jobs.status(&data, id).is_some_and(|status| {
+            status["stage"]
+                .as_str()
+                .is_some_and(|stage| stage.contains("Trying again at"))
+        })
+    })
+    .await;
+    until("the style job ends", || !app.script.jobs.running(id)).await;
+
+    let status = app.script.jobs.status(&data, id).unwrap();
+    assert_eq!(status["error"], Value::Null, "{status}");
+    assert!(status["report"]
+        .as_str()
+        .unwrap()
+        .contains("The style opens with the witness."));
+    assert!(cache.join("reference.json").is_file());
+    assert!(world.lock().unwrap().calls.iter().any(|(path, args)| {
+        path == "edit:saveLibraryVersion"
+            && args["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Recovered reference"))
+    }));
 }
 
 /// What the producer asked in script `id`'s chat, turn by turn.

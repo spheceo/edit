@@ -251,6 +251,7 @@ fn rendered_by_hand(
         hash: playback::picture_hash(&live.project),
         stamp: stamp.to_owned(),
         heard: Some(heard),
+        whole: false,
         key: None,
     };
     std::fs::write(

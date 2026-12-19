@@ -71,8 +71,9 @@ pub struct Made {
     pub stamp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heard: Option<bool>,
+    /// Served as one whole file (a software retry after VideoToolbox stalled), never as a stream.
     #[serde(default)]
-    whole: bool,
+    pub whole: bool,
     /// The picture-specific R2 object, when made elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,

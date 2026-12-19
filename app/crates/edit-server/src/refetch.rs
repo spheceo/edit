@@ -1246,7 +1246,7 @@ mod tests {
         );
         assert_eq!(of_link("https://example.com/a.mp4"), None);
 
-        // A source from before imports were hashed names its place; an excerpt of one isn't cut here.
+        // A source from before imports were hashed names its place; an excerpt of one keeps its cut in milliseconds.
         let legacy = media(json!({
             "id": "m1", "name": "a.mp4", "path": "/x", "kind": "video", "duration": 1.0,
             "cloud": { "source": "drive:1AbCdEfGhIjKlMn", "original": "edit/originals/drive/1AbCdEfGhIjKlMn/a.mp4" },
@@ -1254,7 +1254,10 @@ mod tests {
         assert!(fetchable(&legacy));
         let mut excerpt = legacy.clone();
         excerpt.cloud.as_mut().unwrap().source = "drive:1AbCdEfGhIjKlMn#1000-2000".into();
-        assert!(!fetchable(&excerpt));
+        assert_eq!(
+            origin_of(&excerpt, None).and_then(|origin| origin.cut),
+            Some((1.0, 2.0))
+        );
         excerpt.origin = Some("youtube:dQw4w9WgXcQ#1-2".into());
         assert!(fetchable(&excerpt));
     }

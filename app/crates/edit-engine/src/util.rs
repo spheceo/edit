@@ -96,7 +96,11 @@ pub fn start_media_guard() -> std::io::Result<()> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut ready = child.stdout.take().expect("media guardian stdout is piped");
+        let Some(mut ready) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("the media guardian has no stdout"));
+        };
         let mut poll = libc::pollfd {
             fd: ready.as_raw_fd(),
             events: libc::POLLIN,
@@ -112,7 +116,11 @@ pub fn start_media_guard() -> std::io::Result<()> {
             let _ = child.wait();
             return Err(std::io::Error::other("the media guardian did not start"));
         }
-        let pipe = child.stdin.take().expect("media guardian stdin is piped");
+        let Some(pipe) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("the media guardian has no stdin"));
+        };
         let _ = MEDIA_GUARD.set((child.id(), pipe));
     }
     Ok(())

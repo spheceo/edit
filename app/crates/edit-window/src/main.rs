@@ -94,6 +94,7 @@ fn fail(message: &str) -> ! {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
     if let Some(exit) = edit_engine::util::media_guard_main() {
         return exit;
     }
@@ -105,6 +106,7 @@ fn main() -> ExitCode {
     {
         return edit_server::commands::main(args);
     }
+    #[cfg(target_os = "macos")]
     if let Err(error) = edit_engine::util::start_media_guard() {
         eprintln!("edit: couldn't start the media process guard: {error}");
         return ExitCode::FAILURE;

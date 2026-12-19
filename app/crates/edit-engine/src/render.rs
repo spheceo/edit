@@ -1367,7 +1367,7 @@ impl FrameWait {
             let _ = self.remaining()?;
             match stdout.read(frame) {
                 Ok(0) => return Ok(false),
-                Ok(n) => frame = &mut frame[n..],
+                Ok(n) => frame = frame.get_mut(n..).unwrap_or_default(),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error.to_string().into()),
             }

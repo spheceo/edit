@@ -59,7 +59,7 @@ export async function mediaOf(db: D1, source: string): Promise<MediaDoc | null> 
 }
 
 /** A registry row's own targets (footagePlan `targetsOf`), for `keepFootage`. */
-export const sourceTargets = (row: { source: string; originalKey: string; proxyKey?: string | null }) => targetsOf(row.source, row.originalKey, row.proxyKey ?? null);
+export const sourceTargets = (row: { source: string; originalKey: string; proxyKey?: string | null }) => targetsOf(row.source, row.originalKey, row.proxyKey ?? null, true);
 
 /** The footage sweep's deletions still waiting for these targets, dropped (convex/footage.ts `keepFootage`): statements for the caller's batch. */
 export function keepFootage(db: D1, targets: string[]): D1Statement[] {
@@ -154,7 +154,8 @@ const putMedia: Port = {
         updatedAt: now,
       };
       // Only while the source is still unknown: registered meanwhile, this becomes an update on the retry.
-      await ctx.db.batch([guard(ctx.db, 'NOT EXISTS (SELECT 1 FROM "editMedia" WHERE "source" = ?)', key), insertDoc(ctx.db, "editMedia", created)]);
+      const kept = created.originalReady || created.proxyReady ? keepFootage(ctx.db, sourceTargets(created)) : [];
+      await ctx.db.batch([guard(ctx.db, 'NOT EXISTS (SELECT 1 FROM "editMedia" WHERE "source" = ?)', key), insertDoc(ctx.db, "editMedia", created), ...kept]);
       return media(created);
     });
   },

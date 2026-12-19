@@ -50,6 +50,19 @@ const project = (footage = footageOf(body)): SweepProject => ({
   footage,
 });
 
+async function seedFootageDb(db: D1) {
+  const numbers = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i]));
+  await db.batch([...numbers].map(([name, number]) => db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
+  return async (table: string, fields: Record<string, unknown>) => {
+    const id = encode(numbers.get(table)!, crypto.getRandomValues(new Uint8Array(16)));
+    const { row, problems } = rowOf(table, stringify({ _id: id, _creationTime: NOW, ...fields }));
+    expect(problems).toEqual([]);
+    const { sql, values } = insertOf(table, { ...row, ...(table === "_storage" ? { key: bodyKey(id) } : {}) });
+    await db.prepare(sql).bind(...values).run();
+    return id;
+  };
+}
+
 describe("when footage is due (Dec 16: Done 7 days; not Done but untouched 15)", () => {
   const at = (days: number, done: boolean): SweepProject => ({ ...project(), updatedAt: NOW - days * DAY, doneAt: done ? NOW - days * DAY : null });
   const planOf = (one: SweepProject) => plan({ now: NOW, projects: [one], scripts: [], held: new Map(), registry: new Map() });
@@ -91,19 +104,10 @@ describe("the footage sweep keeps where footage came from", () => {
   it("footage:clear takes the origin and keeps it on the row", async () => {
     const d1 = await local();
     try {
-      const numbers = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i]));
-      await d1.db.batch([...numbers].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
-      const put = async (db: D1, table: string, fields: Record<string, unknown>) => {
-        const id = encode(numbers.get(table)!, crypto.getRandomValues(new Uint8Array(16)));
-        const { row, problems } = rowOf(table, stringify({ _id: id, _creationTime: NOW, ...fields }));
-        expect(problems).toEqual([]);
-        const { sql, values } = insertOf(table, { ...row, ...(table === "_storage" ? { key: bodyKey(id) } : {}) });
-        await db.prepare(sql).bind(...values).run();
-        return id;
-      };
-      const storage = await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-p1-1" });
-      await put(d1.db, "editProjects", { projectId: "p1-1", name: "Done", rev: 3, body: storage, bodySize: 2, updatedAt: NOW - 40 * DAY, updatedBy: "Sphe's Mac", summary: {} });
-      await put(d1.db, "editLater", { key: "edit:p1-1", done: true, at: NOW - 40 * DAY, by: { sub: "person-s", name: "Sphe" } });
+      const put = await seedFootageDb(d1.db);
+      const storage = await put("_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-p1-1" });
+      await put("editProjects", { projectId: "p1-1", name: "Done", rev: 3, body: storage, bodySize: 2, updatedAt: NOW - 40 * DAY, updatedBy: "Sphe's Mac", summary: {} });
+      await put("editLater", { key: "edit:p1-1", done: true, at: NOW - 40 * DAY, by: { sub: "person-s", name: "Sphe" } });
       const [planned] = plan({ now: NOW, projects: [project()], scripts: [], held: new Map(), registry: new Map() });
       const ctx: PortCtx = { db: d1.db, now: () => NOW, random: (n) => crypto.getRandomValues(new Uint8Array(n)), origin: "https://relay.test" };
       const args = {
@@ -122,6 +126,75 @@ describe("the footage sweep keeps where footage came from", () => {
       expect(await answerOf("footage:clear", "mutation", ctx, args, { internal: true })).toEqual({ status: "success", value: { cleared: 1 } });
       const row = await d1.db.prepare('SELECT "footageCleared" FROM "editProjects" WHERE "projectId" = ?').bind("p1-1").first<{ footageCleared: string }>();
       expect(JSON.parse(row!.footageCleared).media[0].source.origin).toBe("drive:1AbCdEfGhIjKlMn#61.061333-120.5");
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
+});
+
+
+describe("the footage sweep clears a master's kept source with its project", () => {
+  const source = `sha256:${HEX}`;
+  const copy = `${source}#source`;
+  const folder = `edit/originals/sha256/${HEX}`;
+  const masterKey = `${folder}/bodycam.master.mp4`;
+  const sourceKey = `${folder}/source/bodycam.mov`;
+  const medium = (JSON.parse(body).media as { cloud: { original: string } }[])[0]!;
+  const bodyWithMaster = JSON.stringify({
+    media: [{ ...medium, cloud: { ...medium.cloud, original: masterKey } }],
+  });
+
+  it.each([
+    { name: "both projects have been Done for 30 days", secondDone: 30, masterReady: true, objectExists: true, cleared: 2 },
+    { name: "a project's other footage was already cleared", secondDone: 30, masterReady: true, objectExists: true, partial: true, cleared: 2 },
+    { name: "one project has been Done for 29 days", secondDone: 29, masterReady: true, objectExists: true, cleared: 0 },
+    { name: "one project is still in progress after 40 idle days", secondDone: null, masterReady: true, objectExists: true, cleared: 0 },
+    { name: "the master is registered but unready", secondDone: 30, masterReady: false, objectExists: true, cleared: 0 },
+    { name: "the master is absent from R2 despite its ready flag", secondDone: 30, masterReady: true, objectExists: false, cleared: 0 },
+  ])("$name", async ({ secondDone, masterReady, objectExists, partial, cleared }) => {
+    const d1 = await local();
+    try {
+      const put = await seedFootageDb(d1.db);
+      const storage = await put("_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-p1-1" });
+      const oldTarget = "edit/originals/drive/oldFootage/camera.mov";
+      const footageCleared = partial ? { at: NOW - 10 * DAY, media: [], targets: [oldTarget], freedBytes: 10 } : undefined;
+      for (const [projectId, done] of [["p1-1", 40], ["p2-1", secondDone]] as const) {
+        await put("editProjects", { projectId, name: projectId, rev: 3, body: storage, bodySize: 2, updatedAt: NOW - 40 * DAY, updatedBy: "Sphe's Mac", summary: {}, ...(partial ? { footageCleared } : {}) });
+        if (done !== null) await put("editLater", { key: `edit:${projectId}`, done: true, at: NOW - done * DAY, by: { sub: "person-s", name: "Sphe" } });
+      }
+      const addMedia = (source: string, originalKey: string, originalReady: boolean) =>
+        put("editMedia", { source, name: "bodycam.mov", originalKey, originalReady, proxyReady: false, size: 900, createdAt: NOW - 40 * DAY, updatedAt: NOW - 40 * DAY });
+      await addMedia(source, masterKey, masterReady);
+      await addMedia(copy, sourceKey, true);
+      const ctx: PortCtx = {
+        db: d1.db,
+        now: () => NOW,
+        random: (n) => crypto.getRandomValues(new Uint8Array(n)),
+        origin: "https://relay.test",
+        files: {
+          text: async () => bodyWithMaster,
+          delete: async () => {},
+          url: async (key) => key,
+          exists: async (key) => key === masterKey && objectExists,
+        },
+      };
+      expect(await answerOf("footage:sweep", "action", ctx, { scriptShared: [] })).toMatchObject({ status: "success", value: { cleared } });
+      const queued = async () => (await d1.db.prepare('SELECT "target" FROM "cleanup"').all<{ target: string }>()).results.map((row) => row.target);
+      const row = await d1.db.prepare('SELECT "originalReady" FROM "editMedia" WHERE "source" = ?').bind(copy).first();
+      if (cleared > 0) {
+        expect(await queued()).toEqual(expect.arrayContaining([masterKey, `${folder}/source/`]));
+        expect(row).toBeNull();
+        if (partial) {
+          const project = await d1.db.prepare('SELECT "footageCleared" FROM "editProjects" WHERE "projectId" = ?').bind("p2-1").first<{ footageCleared: string }>();
+          expect(JSON.parse(project!.footageCleared).targets).toEqual(expect.arrayContaining([oldTarget, masterKey, `${folder}/source/`]));
+        }
+        // Reimporting the deleted registry row cancels the pending prefix deletion.
+        expect(await answerOf("edit:putMedia", "mutation", ctx, { source: copy, originalKey: sourceKey, originalReady: true, name: "bodycam.mov", size: 900 })).toMatchObject({ status: "success" });
+        expect(await queued()).not.toContain(`${folder}/source/`);
+      } else {
+        expect(await queued()).toEqual([]);
+        expect(row).toMatchObject({ originalReady: 1 });
+      }
     } finally {
       await d1.dispose();
     }

@@ -16,10 +16,13 @@
  * all due clear what they share together, each recording it), no live script still
  * holding it (`holds`), idea, thumbnail or note. What goes is only ever under `edit/originals/`,
  * `edit/excerpts/`, `edit/proxies/` and `edit/pieces/`; a project's body,
- * chat, analysis, exports and review files are never touched.
+ * chat, analysis, exports and review files are never touched. A master's
+ * kept source goes with it once every project using it is Done and idle
+ * for 30 days, and the registry confirms the master is ready.
  */
 
 export const DAY = 86_400_000;
+const KEPT_SOURCE_DAYS = 30;
 /** Done and untouched (no commit, no open, no Done or undone) this long. */
 export const INACTIVE_DAYS = 7;
 /** A script made into an edit and untouched this long lets its footage go (`holds`). */
@@ -65,6 +68,8 @@ export interface SweepProject {
   archived: boolean;
   /** Its footage was cleared by this sweep before. */
   cleared: boolean;
+  /** Identities already swept from this body. A later pass can clear its remaining masters. */
+  clearedRefs?: string[];
   /** Its lease's end, when someone holds it. */
   lockedUntil: number | null;
   /** Null when its body couldn't be read: then it's neither cleared nor known to use nothing. */
@@ -74,6 +79,7 @@ export interface SweepProject {
 export interface RegistryRow {
   source: string;
   originalKey: string;
+  originalReady?: boolean;
   proxyKey: string | null;
   size: number;
 }
@@ -85,7 +91,7 @@ export interface Unit {
   media: FootageMedia[];
   /** Keys, and prefixes ending in `/`, to delete. */
   targets: string[];
-  /** Registry sources to mark not ready. */
+  /** Registry sources to mark not ready, or forget with their kept source folder. */
   sources: string[];
   /** The originals' bytes (proxies and pieces on top). */
   bytes: number;
@@ -119,6 +125,16 @@ export function lastActive(project: Pick<SweepProject, "updatedAt" | "openedAt" 
 export function due(project: SweepProject, now: number): boolean {
   if (project.archived || project.cleared || (project.lockedUntil !== null && project.lockedUntil > now)) return false;
   return now - lastActive(project) >= (project.doneAt !== null ? INACTIVE_DAYS : UNTOUCHED_DAYS) * DAY;
+}
+
+function dueForKeptSource(project: SweepProject, now: number): boolean {
+  return project.doneAt !== null && now - lastActive(project) >= KEPT_SOURCE_DAYS * DAY
+    && due({ ...project, cleared: project.cleared && project.clearedRefs === undefined }, now);
+}
+
+/** Revisit a partially cleared project once its remaining masters can be swept. */
+export function dueForSweep(project: SweepProject, now: number): boolean {
+  return due(project, now) || dueForKeptSource(project, now);
 }
 
 export const baseOf = (source: string): string => source.split("#")[0]!;
@@ -165,15 +181,33 @@ export function piecesPrefix(source: string): string {
   return `edit/pieces/v3/${scheme}/${rest.join(":").replace(/[^A-Za-z0-9._-]/g, "_")}/`;
 }
 
+/** The folder cloud_media/masters.rs keeps beside a disk import's master. */
+export function keptSourcePrefix(base: string): string | null {
+  const hash = /^sha256:([a-f0-9]{64})$/.exec(base)?.[1];
+  return hash === undefined ? null : `edit/originals/sha256/${hash}/source/`;
+}
+
+export function isMasterKey(base: string, key: string): boolean {
+  const prefix = keptSourcePrefix(base);
+  if (prefix === null || !footageTarget(key)) return false;
+  const folder = prefix.slice(0, -"source/".length);
+  return key.startsWith(folder) && !key.slice(folder.length).includes("/") && key.endsWith(".master.mp4");
+}
+
 /**
  * Everything a source's footage keeps on R2: its original, its proxy (a
  * pieced one is a prefix), the export's cells of the original
  * (`edit/excerpts/<original>/…`, Edit's export_excerpts.ts) and a whole
- * file's pieces (the registry keeps no pieced key).
+ * file's pieces (the registry keeps no pieced key). Include the kept
+ * source folder when sweeping a confirmed master or cancelling its cleanup.
  */
-export function targetsOf(source: string, original: string, proxy: string | null): string[] {
+export function targetsOf(source: string, original: string, proxy: string | null, includeKeptSource = false): string[] {
   const out = [original, `edit/excerpts/${original.slice("edit/".length)}/`, piecesPrefix(source)];
   if (proxy !== null) out.push(proxy.startsWith("edit/pieces/") && proxy.endsWith("/proxy.mp4") ? proxy.slice(0, -"proxy.mp4".length) : proxy);
+  if (includeKeptSource) {
+    const prefix = keptSourcePrefix(baseOf(source));
+    if (prefix !== null && (isMasterKey(source, original) || (source.endsWith("#source") && original.startsWith(prefix)))) out.push(prefix);
+  }
   return [...new Set(out.filter(footageTarget))];
 }
 
@@ -281,10 +315,12 @@ export interface PlanInput {
 export function registrySources(projects: SweepProject[], now: number): string[] {
   const out = new Set<string>();
   for (const project of projects) {
-    if (!due(project, now) || project.footage === null) continue;
+    if (!dueForSweep(project, now) || project.footage === null) continue;
     for (const media of project.footage.media) {
       out.add(media.source);
-      out.add(baseOf(media.source));
+      const base = baseOf(media.source);
+      out.add(base);
+      if (keptSourcePrefix(base) !== null) out.add(`${base}#source`);
     }
   }
   return [...out];
@@ -292,14 +328,22 @@ export function registrySources(projects: SweepProject[], now: number): string[]
 
 /** Each due project with the sources it would clear and the ones kept (and why). */
 export function plan(input: PlanInput): Planned[] {
-  // Who names each source: every project whose footage isn't cleared (a cleared one fetches what it needs again).
   const users = new Map<string, Set<string>>();
+  const masterUsers = new Map<string, Set<string>>();
   for (const project of input.projects) {
-    if (project.cleared || project.footage === null) continue;
+    if (project.footage === null || (project.cleared && project.clearedRefs === undefined)) continue;
+    const cleared = new Set(project.clearedRefs);
     for (const ref of project.footage.refs) {
-      const set = users.get(ref) ?? new Set<string>();
-      set.add(project.projectId);
-      users.set(ref, set);
+      if (!cleared.has(ref)) {
+        const set = masterUsers.get(ref) ?? new Set<string>();
+        set.add(project.projectId);
+        masterUsers.set(ref, set);
+      }
+      if (!project.cleared) {
+        const set = users.get(ref) ?? new Set<string>();
+        set.add(project.projectId);
+        users.set(ref, set);
+      }
     }
   }
   const names = new Map(input.projects.map((project) => [project.projectId, project.name]));
@@ -312,32 +356,52 @@ export function plan(input: PlanInput): Planned[] {
   }
   // A project whose body couldn't be read may use anything: then nothing is cleared.
   const unread = input.projects.filter((project) => project.footage === null && !project.cleared);
+  const unreadMasterUser = input.projects.find((project) => project.footage === null);
   const dueIds = new Set(input.projects.filter((project) => project.footage !== null && due(project, input.now)).map((project) => project.projectId));
+  const keptSourceDueIds = new Set(input.projects.filter((project) =>
+    project.footage !== null && dueForKeptSource(project, input.now),
+  ).map((project) => project.projectId));
   const out: Planned[] = [];
   for (const project of input.projects) {
-    if (!due(project, input.now) || project.footage === null) continue;
+    if (!dueForSweep(project, input.now) || project.footage === null) continue;
+    const cleared = new Set(project.clearedRefs);
     const groups = new Map<string, FootageMedia[]>();
     for (const media of project.footage.media) groups.set(baseOf(media.source), [...(groups.get(baseOf(media.source)) ?? []), media]);
     const planned: Planned = { projectId: project.projectId, name: project.name, rev: project.rev, lastActive: lastActive(project), units: [], kept: [] };
     for (const [base, media] of groups) {
+      if (cleared.has(base)) continue;
       const kind = kindOf(base);
       const whole = input.registry.get(base) ?? null;
+      const sourceId = `${base}#source`;
+      const prefix = keptSourcePrefix(base);
+      const copy = input.registry.get(sourceId);
+      const master = whole !== null && isMasterKey(base, whole.originalKey);
+      const keepsSource = prefix !== null && (master || copy?.originalKey.startsWith(prefix) === true
+        || media.some((one) => isMasterKey(base, one.original) || one.original.startsWith(prefix)));
+      if (project.cleared && !keepsSource) continue;
       const originals = new Map(media.map((one) => [one.original, one.size]));
       if (whole !== null && !originals.has(whole.originalKey)) originals.set(whole.originalKey, Math.max(0, whole.size));
       const bytes = [...originals.values()].reduce((sum, size) => sum + size, 0);
       const targets = new Set<string>();
       for (const one of media) for (const target of targetsOf(one.source, one.original, one.proxy)) targets.add(target);
-      if (whole !== null) for (const target of targetsOf(base, whole.originalKey, whole.proxyKey)) targets.add(target);
+      if (whole !== null) for (const target of targetsOf(base, whole.originalKey, whole.proxyKey, keepsSource && master && whole.originalReady === true)) targets.add(target);
       else targets.add(piecesPrefix(base));
+      const eligible = keepsSource ? keptSourceDueIds : dueIds;
       const named = identities([base, ...targets].join("\n"));
-      let why: string | null = kind === "other" ? "a kind of source the sweep doesn't know" : unread.length > 0 ? `a project the sweep couldn't read (${unread[0]!.name})` : null;
+      const holders = keepsSource ? masterUsers : users;
+      const unreadProject = keepsSource ? unreadMasterUser : unread[0];
+      let why: string | null = kind === "other" ? "a kind of source the sweep doesn't know" : unreadProject !== undefined ? `a project the sweep couldn't read (${unreadProject.name})` : null;
       for (const ref of named) {
         if (why !== null) break;
         const holder = held.get(ref);
         if (holder !== undefined) why = holder;
         // Another project that's due too clears it with this one (Sphe, Nov 15: shared footage of finished projects goes together).
-        const other = [...(users.get(ref) ?? [])].find((id) => id !== project.projectId && !dueIds.has(id));
+        const other = [...(holders.get(ref) ?? [])].find((id) => id !== project.projectId && !eligible.has(id));
         if (other !== undefined) why = `another project (${names.get(other) ?? other})`;
+      }
+      if (why === null && keepsSource) {
+        if (!master || whole.originalReady !== true) why = "its master isn't confirmed";
+        else if (!eligible.has(project.projectId)) why = `its source stays until the project is Done and untouched for ${KEPT_SOURCE_DAYS} days`;
       }
       if (why !== null) {
         planned.kept.push({ base, kind, bytes, why });
@@ -357,6 +421,7 @@ export function plan(input: PlanInput): Planned[] {
       }
       const sources = new Set(media.map((one) => one.source));
       if (whole !== null) sources.add(base);
+      if (keepsSource) sources.add(sourceId);
       planned.units.push({ base, kind, media, targets: [...targets].filter(footageTarget).sort(), sources: [...sources].sort(), bytes });
     }
     if (planned.units.length > 0 || planned.kept.length > 0) out.push(planned);

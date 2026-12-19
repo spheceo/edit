@@ -2,7 +2,7 @@ import type { D1Statement } from "../d1";
 import { stringify } from "../cjson";
 import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
-import { CLEANUP_KIND, clearedMedia, due, footageOf, identities, lastActive, plan, refetchable, registrySources, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
+import { CLEANUP_KIND, baseOf, clearedMedia, due, dueForSweep, footageOf, identities, isMasterKey, keptSourcePrefix, lastActive, plan, refetchable, registrySources, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
 import { docsOf, guard, retried, v, validate, type Doc } from "./rows";
 import { SCRIPTS_TABLE } from "../../script_names";
 
@@ -10,8 +10,9 @@ import { SCRIPTS_TABLE } from "../../script_names";
  * The footage sweep on D1 (convex/footage.ts and footageSweep.ts, Sphe, Nov
  * 15; from Dec 16, 7 days, and a project not Done untouched 15 days for footage that can come back): a project Done on Home and untouched for 7 days has the footage only
  * it uses deleted from R2, to be fetched again from its sources when someone
- * brings it back. Which footage is footage-plan.ts (accounts' footagePlan.ts,
- * copied as it is). The relay runs `footage:sweep` once a day (index.ts),
+ * brings it back. The master and its kept source wait 30 days in both
+ * footage-plan.ts and accounts' footagePlan.ts. The relay runs
+ * `footage:sweep` once a day (index.ts),
  * sending what the live scripts hold in their `edit-shared.json`.
  *
  * - `footage:state`, `footage:registry` (internal queries): what the sweep
@@ -19,7 +20,7 @@ import { SCRIPTS_TABLE } from "../../script_names";
  * - `footage:clear` (internal mutation): all or none. Each planned project
  *   must still be as planned (same rev, still due, the same last activity);
  *   then its targets are queued for the relay's cleanup, its sources marked
- *   not ready, and what went recorded on its row. One batch, guarded on each
+ *   not ready (the kept source row is deleted), and what went recorded on its row. One batch, guarded on each
  *   planned project's row, Later mark and lease as read (their change-log
  *   versions, or their absence), so nothing that changed meanwhile is cleared
  *   on an old plan (the retry plans on what's there now), while a lease
@@ -40,7 +41,7 @@ export const SWEEP = { clear: true };
 
 const BATCH = 400;
 
-type ProjectDoc = Doc & { projectId: string; name: string; rev: number; body: string; updatedAt: number; openedAt?: number; archived?: unknown; footageCleared?: unknown; summary: unknown };
+type ProjectDoc = Doc & { projectId: string; name: string; rev: number; body: string; updatedAt: number; openedAt?: number; archived?: unknown; footageCleared?: { media: unknown[]; targets: string[]; freedBytes: number }; summary: unknown };
 type LaterDoc = Doc & { key: string; done?: boolean; at: number };
 type LockDoc = Doc & { projectId: string; until: number };
 type ScriptDoc = Doc & { scriptId: string; title: string; updatedAt: number; deletedAt?: number; handoff?: unknown; files: unknown };
@@ -135,6 +136,7 @@ async function gather(ctx: PortCtx): Promise<{ state: State; keys: Map<string, s
       doneAt: doneAt.get(row.projectId) ?? null,
       archived: !!row.archived,
       cleared: !!row.footageCleared,
+      ...(row.footageCleared ? { clearedRefs: [...identities(JSON.stringify(row.footageCleared))] } : {}),
       lockedUntil: lockOf.get(row.projectId) ?? null,
       body: row.body,
     })),
@@ -151,10 +153,10 @@ async function registry(ctx: PortCtx, sources: string[]): Promise<RegistryRow[]>
   const out: RegistryRow[] = [];
   for (let at = 0; at < sources.length; at += BATCH) {
     const found = await ctx.db
-      .prepare('SELECT "m"."source", "m"."originalKey", "m"."proxyKey", "m"."size" FROM json_each(?) AS "j" JOIN "editMedia" AS "m" ON "m".rowid = (SELECT rowid FROM "editMedia" WHERE "source" = "j"."value" ORDER BY "_creationTime", rowid LIMIT 1) ORDER BY "j"."key"')
+      .prepare('SELECT "m"."source", "m"."originalKey", "m"."originalReady", "m"."proxyKey", "m"."size" FROM json_each(?) AS "j" JOIN "editMedia" AS "m" ON "m".rowid = (SELECT rowid FROM "editMedia" WHERE "source" = "j"."value" ORDER BY "_creationTime", rowid LIMIT 1) ORDER BY "j"."key"')
       .bind(JSON.stringify(sources.slice(at, at + BATCH)))
-      .all<{ source: string; originalKey: string; proxyKey: string | null; size: number }>();
-    for (const row of found.results) out.push({ source: row.source, originalKey: row.originalKey, proxyKey: row.proxyKey ?? null, size: row.size });
+      .all<{ source: string; originalKey: string; originalReady: number; proxyKey: string | null; size: number }>();
+    for (const row of found.results) out.push({ source: row.source, originalKey: row.originalKey, originalReady: row.originalReady === 1, proxyKey: row.proxyKey ?? null, size: row.size });
   }
   return out;
 }
@@ -208,10 +210,17 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
         doneAt: later?.done === 1 ? later.at : null,
         archived: !!row.archived,
         cleared: !!row.footageCleared,
+        ...(row.footageCleared ? { clearedRefs: [...identities(JSON.stringify(row.footageCleared))] } : {}),
         lockedUntil: lock?.until ?? null,
         footage: { media: [], refs: new Set<string>() },
       };
-      if (!due(project, now) || lastActive(project) !== planned.lastActive) return { cleared: 0, why: `${planned.projectId} is no longer due` };
+      const hasKeptSource = planned.sources.some((source) => {
+        const base = baseOf(source);
+        const prefix = keptSourcePrefix(base);
+        return source === `${base}#source` && prefix !== null && planned.targets.includes(prefix);
+      });
+      const isDue = hasKeptSource ? dueForSweep(project, now) : due(project, now);
+      if (!isDue || lastActive(project) !== planned.lastActive) return { cleared: 0, why: `${planned.projectId} is no longer due` };
       rows.push(row);
       // One guard a project (D1 binds at most 100 values a statement): a change to any of these makes it plan again,
       // as Convex's OCC would; a lease renewed on another project, or another mark set, doesn't.
@@ -226,12 +235,29 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
       );
     }
     const writes: D1Statement[] = [];
-    for (const target of new Set(projects.flatMap((one) => one.targets))) writes.push(await queueCleanup(ctx, CLEANUP_KIND, target));
+    const targets = new Set(projects.flatMap((one) => one.targets));
+    for (const target of targets) writes.push(await queueCleanup(ctx, CLEANUP_KIND, target));
     for (const source of new Set(projects.flatMap((one) => one.sources))) {
+      const base = baseOf(source);
+      const prefix = keptSourcePrefix(base);
+      if (source === `${base}#source` && prefix !== null && targets.has(prefix)) {
+        const masters = [...targets].filter((target) => isMasterKey(base, target));
+        judged.push(guard(ctx.db, `EXISTS (SELECT 1 FROM "editMedia" WHERE "source" = ? AND "originalReady" = 1 AND "originalKey" IN (SELECT "value" FROM json_each(?)))`, base, JSON.stringify(masters)));
+        writes.push(ctx.db.prepare('DELETE FROM "editMedia" WHERE "source" = ? AND substr("originalKey", 1, ?) = ?').bind(source, prefix.length, prefix));
+        continue;
+      }
       writes.push(ctx.db.prepare('UPDATE "editMedia" SET "originalReady" = 0, "proxyReady" = 0, "updatedAt" = ? WHERE "_id" = (SELECT "_id" FROM "editMedia" WHERE "source" = ? ORDER BY "_creationTime", rowid LIMIT 1)').bind(now, source));
     }
     for (const [at, planned] of projects.entries()) {
-      writes.push(ctx.db.prepare('UPDATE "editProjects" SET "footageCleared" = ? WHERE "_id" = ?').bind(stringify({ at: now, media: planned.media, targets: planned.targets, freedBytes: planned.freedBytes }), rows[at]!._id));
+      const row = rows[at]!;
+      const previous = row.footageCleared;
+      const cleared = {
+        at: now,
+        media: [...(previous?.media ?? []), ...planned.media],
+        targets: [...new Set([...(previous?.targets ?? []), ...planned.targets])],
+        freedBytes: (previous?.freedBytes ?? 0) + planned.freedBytes,
+      };
+      writes.push(ctx.db.prepare('UPDATE "editProjects" SET "footageCleared" = ? WHERE "_id" = ?').bind(stringify(cleared), row._id));
     }
     // Nothing planned: nothing to write (Convex's loops run over nothing).
     if (judged.length === 0 && writes.length === 0) return { cleared: 0 };
@@ -269,7 +295,17 @@ async function run(ctx: PortCtx, scriptShared: { scriptId: string; text: string 
   const sources = registrySources(projects, found.now);
   const rows: RegistryRow[] = [];
   for (let at = 0; at < sources.length; at += BATCH) rows.push(...(await registry(ctx, sources.slice(at, at + BATCH))));
-  const planned = plan({ now: found.now, projects, scripts, held: new Map(found.held), registry: new Map(rows.map((row) => [row.source, row])) });
+  const input = { now: found.now, projects, scripts, held: new Map(found.held), registry: new Map(rows.map((row) => [row.source, row])) };
+  let planned = plan(input);
+  // A stale ready flag must never release the kept source if the object is gone.
+  const clearingSources = new Set(planned.flatMap((one) => one.units.map((unit) => unit.base)));
+  const masters = rows.filter((row) => clearingSources.has(row.source) && row.originalReady && isMasterKey(row.source, row.originalKey));
+  for (let at = 0; at < masters.length; at += BODIES) {
+    await Promise.all(masters.slice(at, at + BODIES).map(async (row) => {
+      row.originalReady = (await files.exists?.(row.originalKey).catch(() => false)) ?? false;
+    }));
+  }
+  if (masters.some((row) => !row.originalReady)) planned = plan(input);
   const clearing = SWEEP.clear && unseen.length === 0;
   // A source shared by projects cleared together counts once.
   const sum = (which: (unit: Unit) => boolean) => {

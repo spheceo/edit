@@ -2317,6 +2317,31 @@ fn footage_in_order(project: &Project, frame: f64, head: Option<f64>) -> Vec<Str
             Some((rank, clip.start, *m))
         })
         .collect();
+    for clip in &project.clips {
+        if clip
+            .media_id()
+            .and_then(|id| media.get(id))
+            .is_none_or(|m| !m.is_sparse())
+        {
+            continue;
+        }
+        for (id, frames) in project.clip_picture_spans(clip, clip.start..clip.end()) {
+            if clip.media_id() == Some(id) {
+                continue;
+            }
+            if let Some(shown) = media.get(id) {
+                let rank = play_rank(
+                    frames.start as f64 / fps,
+                    frames.end as f64 / fps,
+                    frame / fps,
+                    &sections,
+                    head,
+                    false,
+                );
+                clips.push((rank, frames.start, *shown));
+            }
+        }
+    }
     clips.sort_by_key(|(rank, start, _)| (*rank, *start));
     let mut seen = HashSet::new();
     clips

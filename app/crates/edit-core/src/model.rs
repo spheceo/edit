@@ -650,12 +650,10 @@ pub struct Media {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cleaned_from: Option<String>,
-    /// Source seconds `[from, to]` a cleaned copy ([`Media::cleaned_from`]) was
-    /// cleaned in: what its clips played then, with a margin (#61); elsewhere it
-    /// is the original's picture, burned-in text and all. None: all of it.
+    /// Source seconds [from, to] a copy cleaned. None means the whole file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
-    pub cleaned_ranges: Option<Vec<[f64; 2]>>,
+    pub cleaned_ranges: Option<CleanedRanges>,
     /// For a cleaned copy: the clips a clean moved onto it, or onto an earlier
     /// copy of the same original (#91). One of them on the original again was
     /// put back there on purpose, and no clean moves it off it again.
@@ -675,6 +673,24 @@ pub struct Media {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub spoken_by: Option<SpokenBy>,
+}
+
+/// The array is the format for whole copies. Sparse copies use an object in this same field:
+/// older builds reject the project at load time, before they can save it or display filler.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub enum CleanedRanges {
+    Whole(Vec<[f64; 2]>),
+    Sparse { pictured: Vec<[f64; 2]> },
+}
+
+impl CleanedRanges {
+    pub fn ranges(&self) -> &[[f64; 2]] {
+        match self {
+            Self::Whole(ranges) | Self::Sparse { pictured: ranges } => ranges,
+        }
+    }
 }
 
 /// Which voice spoke a narration take ([`Media::spoken_by`]).

@@ -999,12 +999,7 @@ fn signed_out_for(app: &App, project: &Project, start: i64, end: i64) -> Option<
     if app.cloud.enabled() {
         return None;
     }
-    let shown: HashSet<&str> = project
-        .clips
-        .iter()
-        .filter(|clip| clip.start < end && clip.start + clip.duration > start)
-        .filter_map(|clip| clip.media_id())
-        .collect();
+    let shown = crate::missing_media::used_ids(project, start, end);
     project
         .media
         .iter()
@@ -1534,10 +1529,13 @@ async fn prepare(
     }
     if crate::cloud_media::cloud_project(app, id) {
         let (home, project) = (app.store.home().to_path_buf(), Arc::clone(&live.project));
-        if let Some(line) =
-            tokio::task::spawn_blocking(move || crate::export_footage::held(&home, &project))
-                .await
-                .map_err(|error| error.to_string())?
+        let range = edit_engine::export::plan(&options, &project, true)
+            .map_or((0, project.duration()), |plan| (plan.start, plan.end));
+        if let Some(line) = tokio::task::spawn_blocking(move || {
+            crate::missing_media::held_for(&home, &project, range.0, range.1)
+        })
+        .await
+        .map_err(|error| error.to_string())?
         {
             crate::missing_media::keep_trying(app, id);
             waits.push(line);
@@ -2191,8 +2189,9 @@ fn begin(
         Some(code) => crate::in_language::in_language(&project, code),
         None => project,
     };
-    // Nothing final while footage is missing: the button's, the agent's and a retry's export wait alike.
-    if let Some(held) = crate::export_footage::held(&home, &project) {
+    let plan = edit_engine::render::export_plan(&project, &options)?;
+    // The button's, the agent's and a retry's export all check the same stretch.
+    if let Some(held) = crate::missing_media::held_for(&home, &project, plan.start, plan.end) {
         return Err(held);
     }
     let rev = extra.rev.or_else(|| {
@@ -2201,7 +2200,6 @@ fn begin(
             .filter(|live| *live.project == project)
             .map(|live| live.rev)
     });
-    let plan = edit_engine::render::export_plan(&project, &options)?;
     if let Some(undrawn) = undrawn(&project, plan.start, plan.end) {
         return Err(undrawn);
     }

@@ -539,6 +539,72 @@ async fn check_timeline(name: &str, input_pts: Option<&str>) {
     std::fs::remove_dir_all(out).unwrap();
 }
 
+#[test]
+fn a_chunk_switches_files_within_the_same_slowed_clip() {
+    let root = fixture_dir().join(format!("sparse-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let original = root.join("original.mp4");
+    let copy = root.join("copy.mp4");
+    for (color, path) in [("red", &original), ("blue", &copy)] {
+        run(crate::util::ffmpeg_command()
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color={color}:s={SIDE}x{SIDE}:r=30:d=2"))
+            .args(["-c:v", "libx264", "-threads", "1"])
+            .arg(path));
+    }
+    let mut project = timeline(&original, 30.0, 2.0, 90);
+    project.clips.truncate(1);
+    let mut sparse = media(&copy, 2.0, 30.0);
+    sparse.id = "copy".into();
+    sparse.cleaned_from = Some("m".into());
+    sparse.cleaned_ranges = Some(edit_core::CleanedRanges::Sparse {
+        pictured: vec![[0.55, 0.95]],
+    });
+    project.media.push(sparse);
+    if let edit_core::ClipContent::Video { media, speed, .. } = &mut project.clips[0].content {
+        "copy".clone_into(media);
+        *speed = 0.5;
+    }
+    for hardware in [false, true] {
+        let options = ExportOptions {
+            hardware,
+            audio: false,
+            ..Default::default()
+        };
+        let plan = export_plan(&project, &options).unwrap();
+        let chunks = crate::chunks::split(&project, &plan, "test", &HashMap::new());
+        assert_eq!(chunks.len(), 1);
+        let output = root.join(format!("{hardware}.mp4"));
+        export_file(
+            &project,
+            &options,
+            &plan,
+            &output,
+            &root,
+            &HashMap::new(),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let frames = run(crate::util::ffmpeg_command()
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args([
+                "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba", "-threads", "1", "pipe:1",
+            ]));
+        assert_eq!(frames.len(), 90 * FRAME_BYTES);
+        for (frame, pixels) in frames.as_chunks::<FRAME_BYTES>().0.iter().enumerate() {
+            let clean = (30..60).contains(&frame);
+            assert_eq!(
+                pixels[2] > pixels[0],
+                clean,
+                "frame {frame}, hardware={hardware}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn numbered_frames_reach_avfoundation_without_fallback() {

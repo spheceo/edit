@@ -889,6 +889,18 @@ pub async fn remove_media(call: ToolCall) -> Answer {
                 }
             }
         }
+        // A sparse cleaned copy kept shows its original's picture wherever it isn't clean (edit-core cleaned.rs).
+        for copy in &project.media {
+            if let Some(original) = copy
+                .cleaned_from
+                .as_deref()
+                .filter(|original| copy.is_sparse() && ids.iter().any(|id| id == original))
+            {
+                if !ids.contains(&copy.id) {
+                    note(original, format!("its cleaned copy {}", copy.id));
+                }
+            }
+        }
         if !in_use.is_empty() {
             let detail: Vec<String> = in_use
                 .iter()
@@ -924,9 +936,15 @@ pub async fn still_frame(call: ToolCall) -> Answer {
         return Err("time is required".into());
     };
     let found = common::live_or(&call.app, &call.project, "no such project")?;
-    let Some(media) = found.project.media(&media_id).cloned() else {
+    let Some(media) = found.project.media(&media_id) else {
         return Err(format!("no media {media_id}").into());
     };
+    // A sparse cleaned copy where it isn't clean: the original's picture (edit-core cleaned.rs).
+    let media = found
+        .project
+        .picture_at(media, time)
+        .ok_or("the original picture is missing")?
+        .clone();
     if !(time >= 0.0 && time <= media.duration) {
         return Err(format!("time must be 0 to {} s", fixed(media.duration, 2)).into());
     }

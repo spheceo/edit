@@ -4934,7 +4934,13 @@ fn decoder(
     let mut spare: Vec<Vec<u8>> = Vec::new();
     let mut staged: Vec<wgpu::Buffer> = Vec::new();
     for job in jobs {
-        if job.first || current.as_ref().is_none_or(|(clip, _)| *clip != job.clip) {
+        // A sparse copy can switch from its own pictures to the original
+        // while the same timeline clip stays on screen.
+        let first = job.first
+            || current.as_ref().is_none_or(|(clip, reader)| {
+                *clip != job.clip || reader.source.key != job.source.key
+            });
+        if first {
             let reader = match current.take() {
                 Some((_, reader)) if reader.source.key == job.source.key => reader,
                 _ => VideoReader::open(job.source.clone()),
@@ -4957,7 +4963,7 @@ fn decoder(
         let decoded = if stage {
             let buffer = staging(&device, &mut staged, job.source.bytes() as u64);
             let changed = match buffer.slice(..).get_mapped_range_mut() {
-                Ok(mut view) => reader.frame_into_mapped(job.time, view.slice(..), !job.first),
+                Ok(mut view) => reader.frame_into_mapped(job.time, view.slice(..), !first),
                 Err(error) => Err(format!("a decoded frame's buffer: {error}")),
             };
             changed.map(|changed| {
@@ -4973,7 +4979,7 @@ fn decoder(
             let mut buffer = spare.pop().unwrap_or_default();
             buffer.resize(job.source.bytes(), 0);
             reader
-                .frame_into(job.time, &mut buffer, !job.first)
+                .frame_into(job.time, &mut buffer, !first)
                 .map(|changed| {
                     if changed {
                         Some(Pixels::Bytes(buffer))

@@ -635,6 +635,16 @@ pub async fn cut(
     window: &Window,
     out: &Path,
 ) -> Result<(), String> {
+    cut_with_picture(source, cache, window, out, &[]).await
+}
+
+async fn cut_with_picture(
+    source: &str,
+    cache: Option<&Path>,
+    window: &Window,
+    out: &Path,
+    pictures: &[crate::picture_input::Span<'_>],
+) -> Result<(), String> {
     let preview = cache.and_then(|cache| {
         let light = cache.join("preview-light.mp4");
         let sound = cache.join("preview.m4a");
@@ -690,37 +700,63 @@ pub async fn cut(
             Vec::new()
         }
     };
-    let audio: Vec<&str> = match &preview {
-        Some((light, sound)) => {
-            argv.extend(["-skip_frame", "nokey", "-ss", &start, "-t", &length].map(str::to_owned));
-            argv.extend(remote(light));
-            argv.extend(["-i".to_owned(), light.to_string_lossy().into_owned()]);
-            argv.extend(["-ss", &start, "-t", &length].map(str::to_owned));
-            argv.extend(remote(sound));
-            argv.extend(["-i".to_owned(), sound.to_string_lossy().into_owned()]);
-            argv.extend(["-map", "0:v:0", "-map", "1:a:0"].map(str::to_owned));
-            vec!["-c:a", "copy"]
-        }
-        None => {
-            argv.extend(remote(Path::new(source)));
-            argv.extend(["-ss", &start, "-t", &length, "-i", source].map(str::to_owned));
-            argv.extend(["-map", "0:v:0", "-map", "0:a:0?"].map(str::to_owned));
-            vec!["-c:a", "aac", "-b:a", "48k", "-ac", "1", "-ar", "48000"]
+    let audio: Vec<&str> = if !pictures.is_empty() {
+        let width = pictures.first().map_or(640, |span| {
+            let aspect = f64::from(span.media.width) / f64::from(span.media.height.max(1));
+            ((180.0 * aspect).round() as u32 * 2).clamp(2, 1920)
+        });
+        let (inputs, graph) = crate::picture_input::video(
+            &mut argv,
+            pictures,
+            window.start.max(0.0),
+            1.0,
+            (width, 360),
+        )?;
+        crate::picture_input::input(
+            &mut argv,
+            source,
+            window.start.max(0.0),
+            window.end - window.start,
+        );
+        argv.extend([
+            "-filter_complex_threads".into(),
+            "1".into(),
+            "-filter_complex".into(),
+            graph,
+            "-map".into(),
+            "[picture]".into(),
+            "-map".into(),
+            format!("{inputs}:a:0?"),
+        ]);
+        vec!["-c:a", "aac", "-b:a", "48k", "-ac", "1", "-ar", "48000"]
+    } else {
+        match &preview {
+            Some((light, sound)) => {
+                argv.extend(
+                    ["-skip_frame", "nokey", "-ss", &start, "-t", &length].map(str::to_owned),
+                );
+                argv.extend(remote(light));
+                argv.extend(["-i".to_owned(), light.to_string_lossy().into_owned()]);
+                argv.extend(["-ss", &start, "-t", &length].map(str::to_owned));
+                argv.extend(remote(sound));
+                argv.extend(["-i".to_owned(), sound.to_string_lossy().into_owned()]);
+                argv.extend(["-map", "0:v:0", "-map", "1:a:0"].map(str::to_owned));
+                vec!["-c:a", "copy"]
+            }
+            None => {
+                argv.extend(remote(Path::new(source)));
+                argv.extend(["-ss", &start, "-t", &length, "-i", source].map(str::to_owned));
+                argv.extend(["-map", "0:v:0", "-map", "0:a:0?"].map(str::to_owned));
+                vec!["-c:a", "aac", "-b:a", "48k", "-ac", "1", "-ar", "48000"]
+            }
         }
     };
+    if pictures.is_empty() {
+        argv.extend(["-vf", "fps=1,scale=-2:360"].map(str::to_owned));
+    }
     argv.extend(
         [
-            "-vf",
-            "fps=1,scale=-2:360",
-            "-threads",
-            "2",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "30",
-            "-pix_fmt",
+            "-threads", "2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "30", "-pix_fmt",
             "yuv420p",
         ]
         .map(str::to_owned),
@@ -882,7 +918,7 @@ async fn ask_window(app: &App, clip: &Path, text: &str, lines: usize) -> Result<
 /// A window watched: from the cache, else asked (with retries) and cached. Returns the answer, what it cost now, and
 /// whether it was cached.
 #[allow(clippy::too_many_arguments)]
-pub async fn watch_window(
+async fn watch_window(
     app: &App,
     source: &str,
     dir: &Path,
@@ -892,6 +928,7 @@ pub async fn watch_window(
     names: &BTreeMap<String, String>,
     force: bool,
     input: &str,
+    pictures: &[crate::picture_input::Span<'_>],
 ) -> Result<(Answer, f64, bool), String> {
     let path = Path::new(source);
     if crate::drives::drive_of(path).is_some() {
@@ -903,11 +940,24 @@ pub async fn watch_window(
     let own = tokio::task::spawn_blocking(move || media_key(&source_path))
         .await
         .map_err(|why| why.to_string())?;
+    let own = if pictures.is_empty() {
+        own
+    } else {
+        let spans: Vec<_> = pictures
+            .iter()
+            .map(|span| (&span.media.path, &span.time))
+            .collect();
+        format!("{own}:{spans:?}")
+    };
     let key = cache_key(&own, window, lines, MODEL);
     let cached = dir.join(format!("{key}.json"));
     if !force {
         // Answers asked under another media key count too, and Gemini's from before the switch.
-        let others = other_keys(dir);
+        let others = if pictures.is_empty() {
+            other_keys(dir)
+        } else {
+            Vec::new()
+        };
         let mut files = vec![cached.clone()];
         files.extend(
             others
@@ -941,7 +991,7 @@ pub async fn watch_window(
         .map_err(|error| error.to_string())?;
     let clip = dir.join(format!("{key}.mp4"));
     let what = format!("{source} {}–{}", clock(window.start), clock(window.end));
-    if let Err(error) = cut(input, dir.parent(), window, &clip).await {
+    if let Err(error) = cut_with_picture(input, dir.parent(), window, &clip, pictures).await {
         let _ = std::fs::remove_file(&clip);
         return Err(format!("{what}: {error}"));
     }
@@ -1341,6 +1391,7 @@ struct Use {
 struct Part {
     media: String,
     source: String,
+    picture: Option<String>,
     uses: Vec<Use>,
     lines: Vec<WatchLine>,
     windows: Vec<Window>,
@@ -1389,6 +1440,53 @@ pub fn sets_segments(project: &Project) -> bool {
 fn footage_of(project: &Project, clip: &Clip) -> Option<String> {
     clip.media_id()
         .map(|id| crate::captions_core::sound_source_id(project, id))
+}
+
+/// Which cleaned copy supplies the picture linked to this footage's words.
+fn sparse_picture<'a>(
+    project: &'a Project,
+    sound: &Clip,
+    source: &str,
+) -> Option<&'a edit_core::Media> {
+    let ClipContent::Audio {
+        source_in, speed, ..
+    } = &sound.content
+    else {
+        return None;
+    };
+    project
+        .clips
+        .iter()
+        .filter_map(|clip| {
+            let ClipContent::Video {
+                media,
+                source_in: picture_in,
+                speed: picture_speed,
+                ..
+            } = &clip.content
+            else {
+                return None;
+            };
+            let picture = project.media(media)?;
+            if !picture.is_sparse()
+                || picture.cleaned_from.as_deref() != Some(source)
+                || clip.start >= sound.end()
+                || clip.end() <= sound.start
+                || project.track(&clip.track).is_none_or(|track| track.hidden)
+            {
+                return None;
+            }
+            let frame = clip.start.max(sound.start);
+            let aligned = (source_in + (frame - sound.start) as f64 / project.fps() * speed
+                - picture_in
+                - (frame - clip.start) as f64 / project.fps() * picture_speed)
+                .abs()
+                < 0.05;
+            let linked = clip.link.is_some() && clip.link == sound.link;
+            (linked || aligned).then_some((linked, clip.end().min(sound.end()) - frame, picture))
+        })
+        .max_by_key(|(linked, frames, _)| (*linked, *frames))
+        .map(|(_, _, picture)| picture)
 }
 
 /// One watch of a project at a time.
@@ -1641,13 +1739,22 @@ pub fn watched_uses(project: &Project) -> Value {
                     } => (json!(*source_in), json!(*speed)),
                     _ => (Value::Null, Value::Null),
                 };
-                let one = json!({
+                let picture = media
+                    .as_ref()
+                    .and_then(|media| sparse_picture(project, clip, &media.id));
+                let mut one = json!({
                     "source": media.map(|media| media_key(&media.path)),
                     "start": clip.start,
                     "duration": clip.duration,
                     "source_in": source_in,
                     "speed": speed,
                 });
+                if let Some((picture, fields)) = picture.zip(one.as_object_mut()) {
+                    fields.insert(
+                        "picture".to_owned(),
+                        json!([media_key(&picture.path), picture.cleaned_ranges]),
+                    );
+                }
                 (one.to_string(), one)
             })
             .collect();
@@ -1826,7 +1933,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
     }
     let mut parts: Vec<Part> = Vec::new();
     // An edit's clips, by file, to watch once per stretch they use.
-    let mut used: BTreeMap<String, Vec<Use>> = BTreeMap::new();
+    let mut used: BTreeMap<(String, Option<String>), Vec<Use>> = BTreeMap::new();
     for clip in &sound {
         let ClipContent::Audio {
             media: own,
@@ -1850,8 +1957,11 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
             source_in: *source_in,
             speed: *speed,
         };
+        let picture = sparse_picture(&project, clip, &media.id).map(|media| media.id.clone());
         if !set_segments {
-            used.entry(media.id.clone()).or_default().push(one);
+            used.entry((media.id.clone(), picture))
+                .or_default()
+                .push(one);
             continue;
         }
         let from = *source_in;
@@ -1861,12 +1971,13 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         parts.push(Part {
             media: media.id.clone(),
             source: media.path.clone(),
+            picture,
             uses: vec![one],
             windows: windows(&spans, from, to),
             lines,
         });
     }
-    for (media_id, uses) in &used {
+    for ((media_id, picture), uses) in &used {
         let (Some(media), Some(transcript)) = (project.media(media_id), transcripts.get(media_id))
         else {
             continue;
@@ -1886,6 +1997,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
             parts.push(Part {
                 media: media_id.clone(),
                 source: media.path.clone(),
+                picture: picture.clone(),
                 uses: uses.clone(),
                 windows: windows(&spans, from, to),
                 lines,
@@ -1935,6 +2047,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         let progress = &progress;
 
         let parts = &parts;
+        let project = &project;
         let transcripts = &transcripts;
         let title = &title;
         let job = &job;
@@ -1961,6 +2074,20 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 let input = edit_engine::media::analysis_input(Path::new(&part.source))
                     .to_string_lossy()
                     .into_owned();
+                let pictures = part
+                    .picture
+                    .as_deref()
+                    .and_then(|id| project.media(id))
+                    .map(|media| {
+                        crate::picture_input::spans(
+                            project,
+                            media,
+                            window.start.max(0.0),
+                            window.end.min(media.duration),
+                        )
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
                 let out = watch_window(
                     app,
                     &part.source,
@@ -1971,6 +2098,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                     &names,
                     options.force,
                     &input,
+                    &pictures,
                 )
                 .await;
                 app.jobs.beat(job);

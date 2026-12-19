@@ -478,7 +478,9 @@ pub fn measure(media: &Media) -> Option<f64> {
 /// asked; a file not on this computer stays unknown.
 pub async fn ensure(app: &Arc<App>, project: &Project) {
     let cache = app.store.cache_dir();
-    let mut wanted: Vec<Media> = Vec::new();
+    // Each with the file its picture is measured in: a sparse cleaned copy's filler holds none, so its original's
+    // (edit-core cleaned.rs), kept under the copy's key.
+    let mut wanted: Vec<(Media, Media)> = Vec::new();
     for clip in &project.clips {
         let ClipContent::Video { media, .. } = &clip.content else {
             continue;
@@ -488,16 +490,18 @@ pub async fn ensure(app: &Arc<App>, project: &Project) {
         };
         if media.kind == MediaKind::Video
             && designed(media, clip).is_none()
-            && !wanted.iter().any(|one| one.path == media.path)
+            && !wanted.iter().any(|(one, _)| one.path == media.path)
         {
-            wanted.push(media.clone());
+            if let Some(read) = project.picture_through(media, 0.0, media.duration) {
+                wanted.push((media.clone(), read.clone()));
+            }
         }
     }
     let _ = tokio::task::spawn_blocking(move || {
         load(&cache);
         let began = Instant::now();
         let mut looked = 0;
-        for media in wanted {
+        for (media, read) in wanted {
             if looked >= MOST_AT_ONCE || began.elapsed() > LOOK_FOR {
                 break;
             }
@@ -506,7 +510,7 @@ pub async fn ensure(app: &Arc<App>, project: &Project) {
                 continue;
             }
             looked += 1;
-            let share = measure(&media);
+            let share = measure(&read);
             if let Some(share) = share.filter(|share| *share < SOFT_SHARE) {
                 crate::diag::info(
                     "framing",

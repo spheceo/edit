@@ -118,6 +118,7 @@ pub mod outages;
 pub mod paid;
 pub mod patch;
 pub mod people;
+mod picture_input;
 pub mod platform;
 pub mod playback;
 pub mod playback_stream;

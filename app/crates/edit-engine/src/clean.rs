@@ -18,9 +18,9 @@
 //!   node without a hardware GPU) uses pure-Rust CPU (`gemm`) + `sw-x265` chunks.
 //! - A project's footage is cleaned only where its timeline plays it (#61:
 //!   `CleanRequest::used`, the source seconds its clips play, in the order they
-//!   play): chunks outside them are copied as they are, so the cleaned file keeps
-//!   the source's clock at a fraction of the work, and the chunks played first
-//!   are cleaned first. A clip later trimmed out into footage not yet cleaned is
+//!   play). A sparse copy writes black filler outside chunks that play or were
+//!   already cleaned for this plan. Filler uses the same encoder and clock, with
+//!   one encoded chunk per length, while the project reads the original there. A clip later trimmed out into footage not yet cleaned is
 //!   cleaned by the next run, every chunk already made reused.
 //! - A chunk is named by what it was made from and how (#72): the source (`CleanRequest::source_id`,
 //!   what it is rather than which copy, so a cloud original fetched again keeps its chunks), its
@@ -116,6 +116,9 @@ pub struct CleanRequest {
     /// the rest are copied as they are. `None` cleans every chunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<Vec<[f64; 2]>>,
+    /// Use black filler for unplayed chunks. Only project cleans can adopt this output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sparse: bool,
     /// What the source is, whichever copy of it is read (a cloud original's registry key,
     /// `sha256:<hex>` or `drive:<id>`): its chunks are named by it, so a copy fetched again
     /// (another modification time) reuses them. `None` names them by the file's
@@ -131,6 +134,14 @@ pub struct CleanProgress {
     pub fraction: f64,
     pub chunks_done: usize,
     pub chunks_total: usize,
+}
+
+/// Continuous pictures in a file that also has filler. A missing boundary
+/// means this stretch meets the edge of the file, with no filler at that end.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+pub struct PicturedStretch {
+    pub after_filler: Option<f64>,
+    pub before_filler: Option<f64>,
 }
 
 /// Summary returned after cleaning a video file.
@@ -150,6 +161,8 @@ pub struct CleanOutput {
     /// Chunks with something to remove left as they are because nothing plays them (`CleanRequest::used`).
     #[serde(default)]
     pub chunks_unused: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictured: Option<Vec<PicturedStretch>>,
     /// Active compute backend used for neural inpainting (`"gpu (<adapter>)"` or `"cpu"`).
     #[serde(default)]
     pub backend: String,
@@ -988,6 +1001,7 @@ fn clean_video_with_encoder(
         cached: bool,
         /// Where in `req.used` it's first played (`usize::MAX` when it isn't, or there's no `used`).
         first_played: usize,
+        filler: bool,
     }
     let mut chunks_unused = 0usize;
     let mut planned_chunks: Vec<PlannedChunk> = chunks
@@ -1026,7 +1040,21 @@ fn clean_video_with_encoder(
                 chunks_unused += 1;
             }
             let has_work = has_work && !unused;
-            let chunk_path = if unused {
+            let filler =
+                req.sparse && played == Some(None) && !(has_work && cleaned_path.is_file());
+            let chunk_path = if filler {
+                let key = hash_hex(&(
+                    "filler-v1",
+                    f_end - f_start,
+                    src_w,
+                    src_h,
+                    fps.to_bits(),
+                    enc_profile.profile_name(),
+                    &frame_tags,
+                ));
+                req.work_dir
+                    .join(format!("{}fill-{key}.mp4", chunk_prefix()))
+            } else if unused {
                 path_for(false)
             } else {
                 cleaned_path
@@ -1040,13 +1068,34 @@ fn clean_video_with_encoder(
                 chunk_path,
                 cached,
                 first_played: played.flatten().unwrap_or(usize::MAX),
+                filler,
             }
         })
         .collect();
+    let pictured = planned_chunks.iter().any(|chunk| chunk.filler).then(|| {
+        let mut spans = Vec::new();
+        let mut chunks = planned_chunks.iter().peekable();
+        while let Some(first) = chunks.next() {
+            if first.filler {
+                continue;
+            }
+            let mut end = first.f_end;
+            while chunks.peek().is_some_and(|chunk| !chunk.filler) {
+                if let Some(next) = chunks.next() {
+                    end = next.f_end;
+                }
+            }
+            spans.push(PicturedStretch {
+                after_filler: (first.f_start > 0).then(|| first.f_start as f64 / fps),
+                before_filler: (end < total_frames).then(|| end as f64 / fps),
+            });
+        }
+        spans
+    });
     // The chunks to clean first, the first played first (#61), then the copies; each by its weight.
     planned_chunks.sort_by_key(|c| (!(c.has_work && !c.cached), c.first_played, c.ci));
     let weight_of = |c: &PlannedChunk| {
-        if c.cached {
+        if c.cached || c.filler {
             0.0
         } else if c.has_work {
             1.0
@@ -1233,6 +1282,34 @@ fn clean_video_with_encoder(
         None
     };
 
+    let mut fillers = std::collections::HashSet::new();
+    for chunk in planned_chunks
+        .iter()
+        .filter(|chunk| chunk.filler && !chunk.cached)
+    {
+        if fillers.insert(&chunk.chunk_path) {
+            encode_filler(
+                &chunk.chunk_path,
+                chunk.f_end - chunk.f_start,
+                src_w,
+                src_h,
+                fps,
+                enc_profile,
+                &frame_tags,
+                cancel,
+            )
+            .map_err(|error| {
+                if enc_profile == ChunkEncoder::Nvenc
+                    && (encoder_failed(&error) || is_cuda_oom(&error))
+                {
+                    format!("{CLEAN_NVENC_FALLBACK}: {error}")
+                } else {
+                    error
+                }
+            })?;
+        }
+    }
+
     // Chunks start now (the model, GPU and samples ready): time left is measured from here.
     progress(CleanProgress {
         fraction: base_progress,
@@ -1270,7 +1347,9 @@ fn clean_video_with_encoder(
                 .ok_or_else(|| format!("no chunk {pos}"))?;
             let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
             let chunk_path = pc.chunk_path.clone();
-            let st = if pc.cached {
+            let st = if pc.filler {
+                PipelineStats::default()
+            } else if pc.cached {
                 reused_count.fetch_add(1, Ordering::Relaxed);
                 PipelineStats::default()
             } else if !pc.has_work {
@@ -1383,6 +1462,7 @@ fn clean_video_with_encoder(
         chunks_cleaned: cleaned_count.load(Ordering::Relaxed),
         chunks_copied: copied_count.load(Ordering::Relaxed),
         chunks_unused,
+        pictured,
         backend: backend_label,
         encoder: enc_profile.profile_name().to_owned(),
     })
@@ -2021,6 +2101,68 @@ fn encode_untouched_chunk(
         }
     }
     run(false)
+}
+
+/// Encode `frames` of black as a chunk is (`build_chunk_encoder_cmd`: the same encoder, size, rate and timescale as a
+/// cleaned chunk), so it joins the others by stream copy. A still black picture is a few KB a second.
+#[allow(clippy::too_many_arguments)]
+fn encode_filler(
+    chunk_path: &Path,
+    frames: usize,
+    w: u32,
+    h: u32,
+    fps: f64,
+    enc: ChunkEncoder,
+    frame_tags: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if is_cancelled(cancel) {
+        return Err("cancelled".into());
+    }
+    if let Some(dir) = chunk_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let mut tmp_guard = TempFileGuard::new(unique_tmp_path(chunk_path, "tmp.mp4"));
+    let mut cmd = build_chunk_encoder_cmd(tmp_guard.path(), w, h, fps, enc, frame_tags);
+    let mut child = crate::util::Watched::new(
+        cmd.spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg encoder for filler: {e}"))?,
+    );
+    let errors = stderr_tail(child.child.stderr.take());
+    let Some(mut stdin) = child.child.stdin.take() else {
+        child.stop();
+        return Err("filler encoder had no stdin".into());
+    };
+    // Black in limited-range NV12: luma 16, chroma 128.
+    let (y_len, uv_len) = (w as usize * h as usize, w as usize * h as usize / 2);
+    let mut black = vec![16u8; y_len];
+    black.resize(y_len + uv_len, 128);
+    let mut wrote = Ok(());
+    for _ in 0..frames.max(1) {
+        if is_cancelled(cancel) {
+            child.stop();
+            return Err("cancelled".into());
+        }
+        if let Err(err) = stdin.write_all(&black) {
+            wrote = Err(err);
+            break;
+        }
+    }
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|e| format!("ffmpeg encode failed: filler: {e}"))?;
+    let said = errors.join().unwrap_or_default();
+    if let Err(err) = wrote {
+        return Err(format!("ffmpeg encode failed: filler: {said} ({err})"));
+    }
+    if !status.success() {
+        return Err(format!("ffmpeg encode failed: filler: {said}"));
+    }
+    std::fs::rename(tmp_guard.path(), chunk_path)
+        .map_err(|e| format!("rename filler {}: {e}", chunk_path.display()))?;
+    tmp_guard.disarm();
+    Ok(())
 }
 
 /// What this build's chunk names start with: `chunk-v<CHUNK_VERSION>-`.
@@ -2905,6 +3047,48 @@ mod tests {
         assert_eq!(enc.profile_name(), "sw-x265");
     }
 
+    #[test]
+    fn a_sparse_hevc_copy_identifies_the_end_of_picture_without_guessing_from_duration() {
+        let dir = std::env::temp_dir().join(format!("edit-clean-sparse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("original.mp4");
+        small_clip(&input);
+        let mut ask = request(&input, &dir.join("chunks"), "clean.mp4", 0.4, None);
+        ask.used = Some(vec![[11.0, 12.0]]);
+        ask.sparse = true;
+        let out = clean_video(&ask, None, |_| {}).unwrap();
+        assert_eq!(
+            out.pictured,
+            Some(vec![PicturedStretch {
+                after_filler: Some(8.0),
+                before_filler: None,
+            }])
+        );
+        assert_eq!(crate::chunks::frames_indexed(&out.output).unwrap(), 120);
+        for (at, black) in [(0.0, true), (7.9, true), (8.0, false), (11.9, false)] {
+            let frame = crate::util::ffmpeg_command()
+                .args(["-v", "error", "-ss", &at.to_string(), "-i"])
+                .arg(&out.output)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=16:8,format=gray",
+                    "-f",
+                    "rawvideo",
+                    "-threads",
+                    "1",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(frame.status.success());
+            assert_eq!(frame.stdout.len(), 128);
+            assert_eq!(frame.stdout.iter().all(|&v| v < 20), black, "at {at}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A 12 s 128x72 clip at 10 fps: three 4 s chunks.
     fn small_clip(path: &Path) {
         let made = crate::util::ffmpeg_command()
@@ -2947,6 +3131,7 @@ mod tests {
             chunk_seconds: Some(4.0),
             encoder: Some(EncoderProfile::SwX264),
             used: None,
+            sparse: false,
             source_id: source_id.map(str::to_owned),
         }
     }

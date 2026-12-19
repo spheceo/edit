@@ -1504,20 +1504,34 @@ pub fn ready_stretches(project: &Project) -> Vec<(i64, i64)> {
         .filter(|track| track.hidden || track.muted)
         .map(|track| track.id.as_str())
         .collect();
-    let mut gaps: Vec<(i64, i64)> = project
+    let away: std::collections::HashSet<_> = project
+        .media
+        .iter()
+        .filter(|media| {
+            media.cloud.is_some()
+                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here)
+        })
+        .map(|media| media.id.as_str())
+        .collect();
+    let mut gaps = Vec::new();
+    for clip in project
         .clips
         .iter()
         .filter(|clip| !hidden.contains(clip.track.as_str()))
-        .filter_map(|clip| {
-            let media = project
-                .media
-                .iter()
-                .find(|media| Some(media.id.as_str()) == clip.media_id())?;
-            let away = media.cloud.is_some()
-                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here);
-            away.then_some((clip.start, clip.start + clip.duration))
-        })
-        .collect();
+    {
+        let end = clip.start + clip.duration;
+        let pictures = project.clip_picture_spans(clip, 0..length);
+        if pictures.is_empty() && clip.media_id().is_some_and(|id| away.contains(id)) {
+            gaps.push((clip.start, end));
+        }
+        gaps.extend(
+            pictures
+                .into_iter()
+                .filter(|(id, _)| away.contains(id))
+                .map(|(_, frames)| (frames.start, frames.end)),
+        );
+    }
+
     gaps.sort_unstable();
     let mut out = Vec::new();
     let mut at = 0;

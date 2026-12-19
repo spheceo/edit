@@ -397,14 +397,22 @@ async fn media_file(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let query = query.unwrap_or_default();
-    let media = {
+    let (media, original) = {
         let app = Arc::clone(&app);
         blocking(move || {
             let live = live_or_404(&app, &id)?;
-            live.project
+            let media = live
+                .project
                 .media(&media_id)
                 .cloned()
-                .ok_or_else(|| not_found("no such media"))
+                .ok_or_else(|| not_found("no such media"))?;
+            let original = media
+                .cleaned_from
+                .as_deref()
+                .filter(|_| media.is_sparse())
+                .and_then(|id| live.project.media(id))
+                .cloned();
+            Ok::<_, ApiError>((media, original))
         })
         .await??
     };
@@ -417,7 +425,7 @@ async fn media_file(
                 .await
                 .map_err(|why| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why.to_string()))?;
         }
-        return timeline_frames(app, media, &query).await;
+        return timeline_frames(app, media, original, &query).await;
     }
     // Cloud playback always reads R2, even while an obsolete local preview exists.
     if stream_key(media.cloud.as_ref(), &kind).is_some() {
@@ -489,7 +497,12 @@ async fn media_file(
 
 /// `GET …/media/{media}/frames?t=<seconds,…>&h=<px>`: the frames of a media at those seconds of it, packed as one body;
 /// one that couldn't be made now is empty, for the page to ask again. Kept a day by the browser once whole.
-async fn timeline_frames(app: Arc<App>, media: Media, query: &str) -> ApiResult<Response> {
+async fn timeline_frames(
+    app: Arc<App>,
+    media: Media,
+    original: Option<Media>,
+    query: &str,
+) -> ApiResult<Response> {
     let Some((times, h)) = timeline_media::parse_ask(query) else {
         return Err(bad(
             "t must be up to 32 seconds of the media, and h one of 36, 72, 108 or 144",
@@ -501,9 +514,10 @@ async fn timeline_frames(app: Arc<App>, media: Media, query: &str) -> ApiResult<
     if timeline_media::unrendered(&media) {
         return Err(not_found("not rendered yet"));
     }
-    let frames =
-        blocking(move || timeline_media::frames_of(&app.media, app.port(), &media, &times, h))
-            .await?;
+    let frames = blocking(move || {
+        timeline_media::frames_shown(&app.media, app.port(), &media, original.as_ref(), &times, h)
+    })
+    .await?;
     let whole = frames.iter().all(Option::is_some);
     Ok((
         [

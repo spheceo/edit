@@ -1269,7 +1269,7 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
     let (source_in, speed) = (*source_in, *speed);
     let source = project
         .media(media)
-        .ok_or("the clip's media is missing".to_owned())?
+        .ok_or_else(|| "the clip's media is missing".to_owned())?
         .clone();
     if let Some(baked) = crate::slowed::smoothed_info(&source) {
         let original = baked.of.as_ref().map_or_else(
@@ -1283,6 +1283,9 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
         )
         .into());
     }
+    if speed <= 0.0 {
+        return Err("only forward footage can be smoothed".to_owned().into());
+    }
     if speed >= 0.999 {
         return Err(format!(
             "{clip_id} plays at {}×; slow it first (speed below 1, e.g. 0.5)",
@@ -1295,20 +1298,35 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
     #[allow(clippy::cast_precision_loss)]
     let length = (clip.duration as f64 / fps + 0.25) * speed;
     let played = source_in + length - 0.25 * speed;
-    let cuts = crate::seats::cuts_of(app, &source.path)
-        .await
-        .unwrap_or_default();
-    let mut stop = length;
-    for rough in crate::seats::lone(&cuts)
-        .into_iter()
-        .filter(|t| *t > source_in - 0.6 && *t < source_in + length + 0.6)
-    {
-        if let Some(cut) = exact_cut(&source.path, rough).await {
-            if cut > source_in + 0.02 && cut < played - 0.02 {
-                return Err(Unsmoothed::CrossesCut(format!("{clip_id} plays across a cut in its footage {:.2} s in: split it at the cut (or trim it to one side) before smoothing",cut-source_in)));
-            }
-            if cut >= played - 0.02 && cut < source_in + length {
-                stop = stop.min((cut - source_in - 0.04).max(0.1));
+    let mut stop = if source.is_sparse() {
+        length.min(source.duration - source_in)
+    } else {
+        length
+    };
+    if stop <= 0.0 {
+        return Err("the slowed clip starts after its footage ends"
+            .to_owned()
+            .into());
+    }
+    let planned = crate::picture_input::spans(&project, &source, source_in, source_in + stop)?;
+    for span in &planned {
+        let cuts = crate::seats::cuts_of(app, &span.media.path)
+            .await
+            .unwrap_or_default();
+        for rough in crate::seats::lone(&cuts)
+            .into_iter()
+            .filter(|t| *t > span.time.start - 0.6 && *t < span.time.end + 0.6)
+        {
+            if let Some(cut) = exact_cut(&span.media.path, rough).await {
+                if cut < span.time.start || cut >= span.time.end {
+                    continue;
+                }
+                if cut > source_in + 0.02 && cut < played - 0.02 {
+                    return Err(Unsmoothed::CrossesCut(format!("{clip_id} plays across a cut in its footage {:.2} s in: split it at the cut (or trim it to one side) before smoothing",cut-source_in)));
+                }
+                if cut >= played - 0.02 && cut < source_in + length {
+                    stop = stop.min((cut - source_in - 0.04).max(0.1));
+                }
             }
         }
     }
@@ -1332,6 +1350,12 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
     ];
     if stop < length {
         parts.push(format!("held-at-{}", fixed(stop, 4)));
+    }
+    if source.is_sparse() {
+        for span in &planned {
+            parts.push(edit_engine::media::media_key(Path::new(&span.media.path)));
+            parts.push(format!("{:?}", span.time));
+        }
     }
     let key = crate::effects::fingerprint(&parts);
     let out = dir.join(format!("{stem}-{}x-{key}.mp4", fixed(speed, 2)));
@@ -1364,9 +1388,49 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
             }
             let (out, dir, path) = (out.clone(), dir.clone(), source.path.clone());
             let stem_key = format!("{stem}-{key}");
+            let local = dir.join(format!("{stem_key}.source.mp4"));
+            let sparse_stretch = if source.is_sparse() {
+                let end = source_in + stop;
+                let spans = crate::picture_input::spans(&project, &source, source_in, end)?;
+                let mut args = vec![
+                    crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
+                    "-v".into(),
+                    "error".into(),
+                    "-y".into(),
+                ];
+                let (_, mut graph) = crate::picture_input::video(
+                    &mut args,
+                    &spans,
+                    source_in,
+                    source.fps.max(1.0),
+                    ((source.width & !1).max(2), (source.height & !1).max(2)),
+                )?;
+                graph.push_str(&format!(
+                    ";[picture]tpad=stop_mode=clone:stop_duration={:.9}[held]",
+                    length - stop
+                ));
+                args.extend([
+                    "-filter_complex_threads".into(),
+                    "1".into(),
+                    "-filter_complex".into(),
+                    graph,
+                    "-map".into(),
+                    "[held]".into(),
+                    "-an".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-preset".into(),
+                    "ultrafast".into(),
+                    "-crf".into(),
+                    "0".into(),
+                    local.to_string_lossy().into_owned(),
+                ]);
+                Some(args)
+            } else {
+                None
+            };
             blocking(move || {
-                let local = dir.join(format!("{stem_key}.source.mp4"));
-                let stretch = smooth_stretch(&path, source_in, length, stop, &local);
+                let stretch = sparse_stretch.or_else(|| smooth_stretch(&path, source_in, length, stop, &local));
                 let (input, start) = if let Some(argv) = &stretch {
                     match crate::process::run(argv, SMOOTH_LIMIT) {
                         Ok(done) if done.status.success() => {}

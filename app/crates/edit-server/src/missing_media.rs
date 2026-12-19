@@ -61,11 +61,22 @@ pub fn waived(home: &Path, id: &str) -> Vec<String> {
 }
 
 /// The media the timeline uses.
-fn used_ids(project: &Project) -> HashSet<&str> {
+pub(crate) fn used_ids(project: &Project, start: i64, end: i64) -> HashSet<&str> {
     project
         .clips
         .iter()
-        .filter_map(|clip| clip.media_id())
+        .filter(|clip| clip.start < end && clip.start + clip.duration > start)
+        .flat_map(|clip| {
+            let mut pictures: Vec<_> = project
+                .clip_picture_spans(clip, start..end)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            if pictures.is_empty() {
+                pictures.extend(clip.media_id());
+            }
+            pictures
+        })
         .collect()
 }
 
@@ -94,7 +105,10 @@ fn made_here(home: &Path, media: &Media) -> bool {
 
 /// What the timeline plays whose file isn't here and that the cloud can't bring back (store.ts `missingMedia`).
 pub fn missing_media(project: &Project) -> Vec<&Media> {
-    let used = used_ids(project);
+    missing_in(project, &used_ids(project, 0, project.duration()))
+}
+
+fn missing_in<'a>(project: &'a Project, used: &HashSet<&str>) -> Vec<&'a Media> {
     project
         .media
         .iter()
@@ -108,13 +122,13 @@ pub fn missing_media(project: &Project) -> Vec<&Media> {
 
 /// How many media the timeline uses, and those not here and not Edit's own (`all`: those gone on without too).
 pub fn missing_of<'a>(home: &Path, project: &'a Project, all: bool) -> (usize, Vec<&'a Media>) {
-    let used = used_ids(project);
+    let used = used_ids(project, 0, project.duration());
     let left: HashSet<String> = if all {
         HashSet::new()
     } else {
         waived(home, &project.id).into_iter().collect()
     };
-    let missing = missing_media(project)
+    let missing = missing_in(project, &used)
         .into_iter()
         .filter(|media| !made_here(home, media) && !left.contains(&media.id))
         .collect();
@@ -142,7 +156,10 @@ pub fn line(names: &[&str]) -> String {
 
 /// A temporarily silent drive holds work without sending it into missing-file recovery.
 pub(crate) fn drive_hold(project: &Project) -> Option<String> {
-    let used = used_ids(project);
+    drive_hold_in(project, &used_ids(project, 0, project.duration()))
+}
+
+fn drive_hold_in(project: &Project, used: &HashSet<&str>) -> Option<String> {
     project
         .media
         .iter()
@@ -158,10 +175,19 @@ pub(crate) fn drive_hold(project: &Project) -> Option<String> {
 
 /// Why an export of `project` waits, or `None` when its footage is all here (or gone on without).
 pub fn held(home: &Path, project: &Project) -> Option<String> {
-    if let Some(why) = drive_hold(project) {
+    held_for(home, project, 0, project.duration())
+}
+
+pub fn held_for(home: &Path, project: &Project, start: i64, end: i64) -> Option<String> {
+    let used = used_ids(project, start, end);
+    if let Some(why) = drive_hold_in(project, &used) {
         return Some(format!("The export waits: {why}"));
     }
-    let (_, missing) = missing_of(home, project, false);
+    let without = waived(home, &project.id);
+    let missing: Vec<_> = missing_in(project, &used)
+        .into_iter()
+        .filter(|media| !made_here(home, media) && !without.contains(&media.id))
+        .collect();
     if missing.is_empty() {
         return None;
     }
@@ -185,15 +211,13 @@ pub fn playable(home: &Path, project: &Project) -> Project {
         })
         .map(|media| media.id.as_str())
         .collect();
-    if gone.is_empty()
-        || !project
-            .clips
-            .iter()
-            .any(|clip| clip.media_id().is_some_and(|id| gone.contains(id)))
-    {
+    if gone.is_empty() {
         return project.clone();
     }
     let mut out = project.clone();
+    // A waived original leaves only the copy's clean pictures. Evaluation
+    // skips the video layer when the original is absent and keeps the copy's sound.
+    out.media.retain(|media| !gone.contains(media.id.as_str()));
     out.clips = project
         .clips
         .iter()
@@ -276,7 +300,7 @@ fn broken(why: &str) -> bool {
 pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
     let live = app.store.get(id)?;
     let home = app.store.home();
-    let used_ids = used_ids(&live.project);
+    let used_ids = used_ids(&live.project, 0, live.project.duration());
     let waived = waived(home, id);
     let mut rows = Vec::new();
     let mut unavailable = Vec::new();

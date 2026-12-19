@@ -757,6 +757,7 @@ async fn look_at_ready(call: &ToolCall, media: Media, label: String) -> Answer {
     let raw = if call.string("pick") == Some("auto")
         && media.kind == MediaKind::Video
         && !source.draws_from_code()
+        && !media.is_sparse()
     {
         let path = media.path.clone();
         let scan_cache = cache.clone();

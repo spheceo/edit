@@ -7,7 +7,25 @@ Two lists: what's broken for the team, then what makes Edit faster, lighter or c
 ## Bugs
 
 - **Verify scripts before showing “Ready to edit”.** A saved draft can still be missing a case or its final review. Rust should decide readiness for the current revision and sync the result and reasons to Home on every machine (`script/store.rs`, `script_handoff.rs`, `apps/web/src/components/Home.tsx`). Keep draft availability separate from readiness. Neither `builtAt` nor a cut-in count proves completion.
-  - Extend the existing `finish` tool in `script/build.rs` and the final review to require a producer report and structured blockers, e.g. `{"report":"Five of six cases included.","blockers":[{"type":"missing_transcript","source":2,"reason":"No transcribed speech."}]}`. Use stable source IDs from the original brief. Require `[]` for no blockers. Missing or invalid output leaves the run unverified. No prose parsing or extra model call.
+  - Require the same structured output from the existing `finish` tool in `script/build.rs` and the final review.
+
+    ```json
+    {
+      "report": "Five of the six cases are in.",
+      "blockers": [
+        {
+          "type": "missing_transcript",
+          "source": 2,
+          "reason": "No transcribed speech was available."
+        }
+      ]
+    }
+    ```
+
+    `report` summarizes the work for the producer. Rust reads `blockers` directly, without parsing prose or calling another model. Each blocker has a known `type` that selects a recovery action, a `source` identifying the affected input in the original brief (or `null` for a script-wide issue), and a short `reason` to show the team. Here Rust would retry transcription for source 2 and recheck its coverage. Keep source IDs stable even if imports fail or clips move.
+
+    Any blocker prevents **Ready to edit**. An explicit `"blockers": []` means the agent found no blockers. Rust still runs its own checks. Missing or malformed output leaves the run unverified.
+
   - Preserve required cases before import. Give the final reviewer that brief and independently check the saved script for structural validity, required footage and narration per case, a successful finish and any requested fresh-eyes review. Distinguish cases from individual camera files and intentional reuses. Block unresolved material corrections, while keeping optional wording and spelling notes advisory.
   - Keep salvaged work (`keep_anyway`) and record interrupted passes, including review errors in `script/scripting.rs`. Show **Writing** during verification and bounded retries. Resume only the missing work, then recheck. Show **Needs attention** with the specific reason when retries run out or human input is needed. Show **Ready to edit** only after all required checks pass.
   - Test JJ’s “Ultra Psycho” (zero clips from case 2 of 6 even with an empty blocker list) and “Cops Thought No One Was Watching” (park case missing before import, seven pending corrections). Cover an interrupted review, a successful retry that clears the blocker, and a complete script with advisory notes only. Verify local and cloud statuses agree.

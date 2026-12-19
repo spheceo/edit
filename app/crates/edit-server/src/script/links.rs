@@ -825,11 +825,25 @@ async fn add_all(
     }
     // Joining onto the preview needs the file itself: back from the cloud first when it was left there, as the Bun
     // server's links.ts did. The port only said so, and a script whose footage the room rule had left to the cloud
-    // (it plays from there, open or not) couldn't be added to at all (JJ, Dec 18).
+    // (it plays from there, open or not) couldn't be added to at all (JJ, Dec 18). Only the preview comes back: the
+    // join reads nothing else, and bringing back the script's recordings first kept JJ's 19-hour case at "Bringing
+    // the footage back" for 20 minutes on a Mac with 18 GB free before the videos asked for were looked at (Dec 19).
+    // The recordings are fetched only when the cloud has no preview to give and it has to be made again from them.
     let proxy = store::proxy_path(dir);
     if !proxy.is_file() {
-        job.stage("Bringing the footage back to add to it");
-        super::storage::bring_back(app, &super::data_of(app), id, Some(job), true).await?;
+        job.stage("Bringing the preview back to add to it");
+        let data = super::data_of(app);
+        let fetched =
+            scripting::or_stopped(job, super::cloud::fetch_file(app, &data, id, "proxy.mp4"))
+                .await?;
+        if let Err(error) = fetched {
+            diag::info(
+                "script",
+                &format!("{id}: the preview isn't in the cloud ({error}): making it again from the recordings"),
+            );
+            job.stage("Bringing the footage back to add to it");
+            super::storage::bring_back(app, &data, id, Some(job), true).await?;
+        }
         job.check()?;
     }
     if !proxy.is_file() {

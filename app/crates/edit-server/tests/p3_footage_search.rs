@@ -926,6 +926,19 @@ async fn footage_goes_onto_a_preview_left_to_the_cloud_once_it_is_brought_back()
     let size = bytes.len();
     world.lock().unwrap().objects.insert(key.clone(), bytes);
     std::fs::remove_file(&proxy).unwrap();
+    // Its recording is in the cloud too, and stays there: the join reads only the preview (JJ, Dec 19: a 19-hour
+    // case's recordings came down first, tens of GB onto a Mac with 18 GB free, before the video was looked at).
+    let recording = format!(
+        "{}scripts/{id}/files/u-2/recording.mp4",
+        edit_server::cloud::SCRIPT_KEYS
+    );
+    let recorded = std::fs::read(&found).unwrap();
+    let recorded_size = recorded.len();
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(recording.clone(), recorded);
     let data = app.store.home().join("script");
     std::fs::create_dir_all(data.join("cloud")).unwrap();
     std::fs::write(
@@ -933,18 +946,23 @@ async fn footage_goes_onto_a_preview_left_to_the_cloud_once_it_is_brought_back()
         serde_json::to_vec(
             &json!({ "scripts": { id: { "rev": 1, "body": "b", "files": {
             "proxy.mp4": { "key": key, "size": size, "mtime": 1 },
+            "recording.mp4": { "key": recording, "size": recorded_size, "mtime": 1 },
         } } } }),
         )
         .unwrap(),
     )
     .unwrap();
 
-    // Asked for more footage, the preview comes back first and the video goes on after it.
+    // Asked for more footage, the preview alone comes back first and the video goes on after it.
     let added = add_found(&app, id, &dir).await;
     assert!(added["error"].is_null(), "{added}");
     let script = read_json(&dir.join("script.json"));
     assert_eq!(script["parts"].as_array().unwrap().len(), 2, "{script}");
     let preview = seconds(&proxy);
     assert!((preview - 2.0 * alone).abs() < 1.0, "{preview} s");
+    assert!(
+        !dir.join("recording.mp4").exists(),
+        "the recording came down too"
+    );
     edit_server::script::speech::use_helper(None);
 }

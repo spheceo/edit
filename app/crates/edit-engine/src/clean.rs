@@ -29,8 +29,9 @@
 //!   a run starts. A run cut off keeps every chunk it finished (each written beside and renamed
 //!   into place), and the next run with the same request reuses them. Pruning chunks no longer
 //!   asked for waits for a run's end.
-//! - Both cleaned and untouched chunks are encoded straight to HEVC. The final hvc1 MP4
-//!   copies those frames and the original audio at the cleaner's original cadence and size.
+//! - Both cleaned and untouched chunks are encoded straight to HEVC. Supply the source's
+//!   colour tags even when the cleaner pipes raw frames so the final hvc1 MP4 can use the
+//!   same decoder configuration across chunk joins. Copy the original audio.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -889,6 +890,7 @@ fn clean_video_with_encoder(
         .and_then(|video| video.duration)
         .filter(|duration| *duration > 0.)
         .unwrap_or(info.duration);
+    let frame_tags = picture.as_ref().map_or_else(String::new, raw_frame_tags);
     if duration <= 0.0 {
         return Err(format!("{} has zero duration", req.input.display()));
     }
@@ -1308,6 +1310,7 @@ fn clean_video_with_encoder(
                     inpainter.clone(),
                     gpu_inpainter.clone(),
                     enc_profile,
+                    &frame_tags,
                     clean_hw_decode,
                     cancel,
                 )
@@ -1622,6 +1625,7 @@ fn clean_chunk(
     inpainter: Option<Arc<Inpainter>>,
     gpu_inpainter: Option<Arc<GpuInpainter>>,
     enc_profile: ChunkEncoder,
+    frame_tags: &str,
     use_hw_decode: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<PipelineStats, String> {
@@ -1646,6 +1650,7 @@ fn clean_chunk(
             inpainter.clone(),
             gpu_inpainter.clone(),
             enc_profile,
+            frame_tags,
             true,
             cancel,
         ) {
@@ -1680,6 +1685,7 @@ fn clean_chunk(
         inpainter,
         gpu_inpainter,
         enc_profile,
+        frame_tags,
         false,
         cancel,
     )
@@ -1704,6 +1710,7 @@ fn clean_chunk_once(
     inpainter: Option<Arc<Inpainter>>,
     gpu_inpainter: Option<Arc<GpuInpainter>>,
     enc_profile: ChunkEncoder,
+    frame_tags: &str,
     use_hw_decode: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<PipelineStats, String> {
@@ -1773,7 +1780,14 @@ fn clean_chunk_once(
     let dec_errors = stderr_tail(dec_child.child.stderr.take());
 
     let mut tmp_guard = TempFileGuard::new(unique_tmp_path(chunk_path, "tmp.mp4"));
-    let mut enc = build_chunk_encoder_cmd(tmp_guard.path(), w as u32, h as u32, fps, enc_profile);
+    let mut enc = build_chunk_encoder_cmd(
+        tmp_guard.path(),
+        w as u32,
+        h as u32,
+        fps,
+        enc_profile,
+        frame_tags,
+    );
     let mut enc_child = crate::util::Watched::new(
         enc.spawn()
             .map_err(|e| format!("failed to spawn ffmpeg encoder: {e}"))?,
@@ -2194,12 +2208,43 @@ fn pick_encoder(
     }
 }
 
+/// Raw NV12 loses the frame tags that the untouched encoder inherits.
+/// VideoToolbox reads them from the frames, including with FFmpeg's output
+/// colour options set.
+fn raw_frame_tags(video: &crate::probe::Stream) -> String {
+    let colors = [
+        ("colorspace", video.color_space.as_deref()),
+        ("color_trc", video.color_transfer.as_deref()),
+        ("color_primaries", video.color_primaries.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        let value = value.filter(|value| {
+            !matches!(*value, "" | "unknown" | "reserved" | "gbr")
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })?;
+        Some(format!("{name}={value}"))
+    })
+    .collect::<Vec<_>>();
+    let mut filters = Vec::new();
+    if !colors.is_empty() {
+        filters.push(format!("setparams={}", colors.join(":")));
+    }
+    if let Some(sar) = video.sar.filter(|sar| sar.num > 0 && sar.den > 0) {
+        filters.push(format!("setsar={}/{}:max={}", sar.num, sar.den, i32::MAX));
+    }
+    filters.join(",")
+}
+
 fn build_chunk_encoder_cmd(
     out_path: &Path,
     w: u32,
     h: u32,
     fps: f64,
     enc: ChunkEncoder,
+    frame_tags: &str,
 ) -> std::process::Command {
     let mut cmd = crate::util::ffmpeg_command();
     cmd.args([
@@ -2219,6 +2264,9 @@ fn build_chunk_encoder_cmd(
         "pipe:0",
         "-an",
     ]);
+    if !frame_tags.is_empty() {
+        cmd.args(["-vf", frame_tags]);
+    }
     cmd.args(enc.codec_args())
         .args([
             "-g",
@@ -2998,8 +3046,16 @@ mod tests {
                 "lavfi",
                 "-i",
                 "sine=d=8.8",
+                "-vf",
+                "setsar=4/3",
                 "-c:v",
                 "libx264",
+                "-colorspace",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_primaries",
+                "bt709",
                 "-c:a",
                 "aac"
             ])
@@ -3052,7 +3108,21 @@ mod tests {
         };
         let pieces = chunks_in(&work)
             .iter()
-            .flat_map(|name| frames(&work.join(name)))
+            .flat_map(|name| {
+                let path = work.join(name);
+                let picture = crate::probe::info(&path)
+                    .unwrap()
+                    .streams
+                    .into_iter()
+                    .find(|stream| stream.kind == crate::probe::Kind::Video)
+                    .unwrap();
+                assert_eq!(picture.color_space.as_deref(), Some("bt709"), "{name}");
+                assert_eq!(picture.color_transfer.as_deref(), Some("bt709"), "{name}");
+                assert_eq!(picture.color_primaries.as_deref(), Some("bt709"), "{name}");
+                let sar = picture.sar.unwrap();
+                assert_eq!((sar.num, sar.den), (4, 3), "{name}");
+                frames(&path)
+            })
             .collect::<Vec<_>>();
         let joined = frames(&clean.output);
         assert_eq!(joined.len(), 540);

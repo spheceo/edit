@@ -16,7 +16,7 @@ use std::str::FromStr;
 /// see-through mark are undone (`remove/tracked.rs`), `math` on a hand box is no longer a no-op.
 /// 10 (Dec 8): explicit inpaint reuses a still shot's model fill instead of running the model on
 /// every frame (#62).
-pub const CHUNK_VERSION: u32 = 12;
+pub const CHUNK_VERSION: u32 = 13;
 
 use serde::{Deserialize, Serialize};
 

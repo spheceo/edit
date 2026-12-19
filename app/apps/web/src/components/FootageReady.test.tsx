@@ -13,6 +13,7 @@ delete (Element.prototype as { animate?: unknown }).animate;
 let root: Root | null = null;
 const real = { ...timing };
 beforeEach(() => {
+  vi.useFakeTimers();
   Object.assign(timing, { firstMs: 200, graceMs: 30, dialogMs: 10, cardMs: 10, roomMs: 40 });
 });
 afterEach(() => {
@@ -20,6 +21,7 @@ afterEach(() => {
   root = null;
   document.body.innerHTML = "";
   Object.assign(timing, real);
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -58,7 +60,9 @@ function Harness() {
   );
 }
 
-const wait = (ms: number) => act(() => new Promise((resolve) => setTimeout(resolve, ms)));
+const wait = (ms: number) => act(async () => {
+  await vi.advanceTimersByTimeAsync(ms);
+});
 const dialog = () => document.querySelector("[role=dialog]");
 const card = () => document.querySelector("[aria-label='Footage coming']");
 /** The top bar's cloud while the footage comes, and whether its words are dropped down. */

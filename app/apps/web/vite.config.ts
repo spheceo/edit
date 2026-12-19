@@ -3,13 +3,14 @@ import react from "@vitejs/plugin-react";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
-import { homedir, hostname } from "node:os";
+import { homedir, hostname, totalmem } from "node:os";
 import { createServer as createHttpServer, request as createRequest, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { brotliCompress, constants } from "node:zlib";
-import { defineConfig, type Plugin } from "vite";
+import type { Plugin } from "vite";
+import { defineConfig } from "vitest/config";
 
 const server = process.env.EDIT_SERVER ?? "http://127.0.0.1:7700";
 const serverUrl = new URL(server);
@@ -120,7 +121,7 @@ function tailscaleHttps(): { cert: Buffer; key: Buffer; name: string } | undefin
   }
 }
 
-const https = tailscaleHttps();
+const https = process.env.VITEST ? undefined : tailscaleHttps();
 
 /** Compress immutable preview assets once, so the first editor waits only for the transfer. */
 function precompressAssets(): Plugin {
@@ -195,6 +196,13 @@ function reloadOnCoreChange(): Plugin {
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), reloadOnCoreChange(), precompressAssets(), ...(https ? [httpRedirect(https.name)] : [])],
+  test: {
+    // Relay suites start their own workerd processes. Run one suite at a time
+    // on 8 GB machines so slow workers don't leave several runtimes competing.
+    maxWorkers: totalmem() <= 8 * 1024 ** 3 ? 1 : undefined,
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
+  },
   // The relay's code is tested here too; the Workers runtime's modules aren't.
   resolve: {
     alias: {

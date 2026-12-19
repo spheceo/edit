@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, type BackgroundLine } from "../lib/api";
 import { runLine } from "../lib/background";
@@ -11,6 +11,10 @@ import { BackgroundRow } from "./BackgroundRow";
 delete (Element.prototype as { animate?: unknown }).animate;
 
 let root: Root | null = null;
+const NOW = 1_800_000_000_000;
+beforeEach(() => {
+  vi.spyOn(Date, "now").mockReturnValue(NOW);
+});
 afterEach(() => {
   act(() => root?.unmount());
   root = null;
@@ -24,9 +28,9 @@ const settle = () =>
   });
 
 /** Work with a count (any kind the server registers can say how far it is). */
-const RUN: BackgroundLine = { key: "work", label: "Doing the work", done: 12, total: 25, started_at: Date.now() - 1_084_000 };
+const RUN: BackgroundLine = { key: "work", label: "Doing the work", done: 12, total: 25, started_at: NOW - 1_084_000 };
 /** A channel's end-of-turn check (the server's end_check.ts), from the same registry: nothing to count. */
-const CHECK: BackgroundLine = { key: "end-check", label: "Checking the edit", done: 0, total: 0, started_at: Date.now() - 12_000, unit: "files read" };
+const CHECK: BackgroundLine = { key: "end-check", label: "Checking the edit", done: 0, total: 0, started_at: NOW - 12_000, unit: "files read" };
 
 function mount(running: boolean): HTMLElement {
   const container = document.createElement("div");

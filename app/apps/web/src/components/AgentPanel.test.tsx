@@ -113,7 +113,12 @@ describe("times in a chat", () => {
   beforeEach(() => {
     vi.resetModules();
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    vi.stubGlobal("fetch", async () => response({}));
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url === "/api/agent") return response({ ready: true, provider: "claude" });
+      if (url === "/api/agent/models") return response({ models: [] });
+      if (url === "/api/projects/p1/agent") return response({ entries: reply, running: false });
+      return response({});
+    });
   });
   afterEach(() => {
     act(() => root?.unmount());

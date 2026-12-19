@@ -51,14 +51,19 @@ export async function local(options: { persistTo?: string; migrate?: boolean } =
       ...(options.persistTo === undefined ? {} : { resourcePersistencePath: join(options.persistTo, "v3") }),
     }),
   );
-  const db = (await mf.getD1Database("DB")) as unknown as D1;
-  const machines = (await mf.getD1Database("MACHINES")) as unknown as D1;
-  const r2 = (await mf.getR2Bucket("R2")) as unknown as R2Like;
-  if (options.migrate !== false) {
-    await migrate(db, MIGRATIONS);
-    await migrate(machines, MACHINES_MIGRATIONS);
+  try {
+    const db = (await mf.getD1Database("DB")) as unknown as D1;
+    const machines = (await mf.getD1Database("MACHINES")) as unknown as D1;
+    const r2 = (await mf.getR2Bucket("R2")) as unknown as R2Like;
+    if (options.migrate !== false) {
+      await migrate(db, MIGRATIONS);
+      await migrate(machines, MACHINES_MIGRATIONS);
+    }
+    return { db, machines, r2, dispose: () => mf.dispose() };
+  } catch (error) {
+    await mf.dispose().catch(() => {});
+    throw error;
   }
-  return { db, machines, r2, dispose: () => mf.dispose() };
 }
 
 /**

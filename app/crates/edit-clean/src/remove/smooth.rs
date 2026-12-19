@@ -893,24 +893,49 @@ fn upsample_3ch_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize
 /// Returns squared distance from every pixel to the nearest `true` pixel in `seed`.
 fn edt_sq(seed: &[bool], w: usize, h: usize) -> Vec<f32> {
     const INF: f32 = 1e20;
-    let mut d: Vec<f32> = seed.iter().map(|&s| if s { 0.0 } else { INF }).collect();
-    let max_dim = w.max(h);
-    let mut f = vec![0.0f32; max_dim];
-    let mut v = vec![0usize; max_dim];
-    let mut z = vec![0.0f32; max_dim + 1];
-
-    // Columns
-    for x in 0..w {
-        for y in 0..h {
-            f[y] = d[y * w + x];
-        }
-        edt_1d(&f[..h], &mut v, &mut z, |y, val| d[y * w + x] = val);
+    if w == 0 {
+        return Vec::new();
     }
-    // Rows
-    for y in 0..h {
-        let row = y * w;
-        f[..w].copy_from_slice(&d[row..row + w]);
-        edt_1d(&f[..w], &mut v, &mut z, |x, val| d[row + x] = val);
+    let mut d = vec![INF; w * h];
+    // Column costs are binary, so the closest seed above or below gives the squared cost.
+    // Walk both directions by rows to avoid a strided read through the mask for each column.
+    let mut nearest = vec![None; w];
+    for (y, (seeds, distances)) in seed.chunks_exact(w).zip(d.chunks_exact_mut(w)).enumerate() {
+        for ((last, &seed), distance) in nearest.iter_mut().zip(seeds).zip(distances) {
+            if seed {
+                *last = Some(y);
+            }
+            if let Some(above) = *last {
+                let dy = (y - above) as f32;
+                *distance = dy * dy;
+            }
+        }
+    }
+    nearest.fill(None);
+    for (y, (seeds, distances)) in seed
+        .chunks_exact(w)
+        .zip(d.chunks_exact_mut(w))
+        .enumerate()
+        .rev()
+    {
+        for ((last, &seed), distance) in nearest.iter_mut().zip(seeds).zip(distances) {
+            if seed {
+                *last = Some(y);
+            }
+            if let Some(below) = *last {
+                let dy = (below - y) as f32;
+                *distance = distance.min(dy * dy);
+            }
+        }
+    }
+
+    // The row pass combines the vertical costs with horizontal distances.
+    let mut f = vec![0.0f32; w];
+    let mut v = vec![0usize; w];
+    let mut z = vec![0.0f32; w + 1];
+    for row in d.chunks_exact_mut(w) {
+        f.copy_from_slice(row);
+        edt_1d(&f, &mut v, &mut z, |x, val| row[x] = val);
     }
     d
 }
@@ -1256,6 +1281,22 @@ fn clamp_even((x0, y0, x1, y1): Rect, w: usize, h: usize) -> Rect {
 mod tests {
     use super::*;
     use crate::{Kind, Span, Time};
+
+    #[test]
+    fn distance_transform_matches_the_nearest_seed() {
+        let (w, h) = (3usize, 4usize);
+        for bits in 0..(1 << (w * h)) {
+            let mask: Vec<_> = (0..w * h).map(|i| bits & (1 << i) != 0).collect();
+            for (i, distance) in edt_sq(&mask, w, h).into_iter().enumerate() {
+                let expected = (0..mask.len())
+                    .filter(|&j| mask[j])
+                    .map(|j| (i % w).abs_diff(j % w).pow(2) + (i / w).abs_diff(j / w).pow(2))
+                    .min()
+                    .map_or(1e20, |sq| sq as f32);
+                assert_eq!(distance, expected, "pixel {i}, mask {bits:b}");
+            }
+        }
+    }
 
     fn solid_frame(w: usize, h: usize, y_val: u8, u_val: u8, v_val: u8, pts_s: f64) -> Frame {
         let mut uv = vec![0u8; w * h / 2];

@@ -896,12 +896,10 @@ impl FramePipeline {
                 }
                 Effective::Tracked => self.apply_tracked(idx, t, &mut out),
                 Effective::Texture => {
-                    let d = self.detections[idx].clone();
-                    self.apply_centered_fill(center, win_len, &d, &mut out, true);
+                    self.apply_centered_fill(center, idx, &mut out, true);
                 }
                 Effective::Smooth => {
-                    let d = self.detections[idx].clone();
-                    self.apply_centered_fill(center, win_len, &d, &mut out, false);
+                    self.apply_centered_fill(center, idx, &mut out, false);
                 }
                 Effective::Inpaint => {
                     let d = self.detections[idx].clone();
@@ -989,12 +987,10 @@ impl FramePipeline {
                     }
                     Effective::Tracked => self.apply_tracked(idx, t, frame),
                     Effective::Texture => {
-                        let d = self.detections[idx].clone();
-                        self.apply_centered_fill(center, win_len, &d, frame, true);
+                        self.apply_centered_fill(center, idx, frame, true);
                     }
                     Effective::Smooth => {
-                        let d = self.detections[idx].clone();
-                        self.apply_centered_fill(center, win_len, &d, frame, false);
+                        self.apply_centered_fill(center, idx, frame, false);
                     }
                     Effective::Inpaint => {
                         inpaint_indices.push(b);
@@ -1091,16 +1087,14 @@ impl FramePipeline {
         out.extend(batch_out);
     }
 
-    fn apply_centered_fill(
-        &self,
-        center: usize,
-        win_len: usize,
-        d: &Detection,
-        out: &mut Frame,
-        with_texture: bool,
-    ) {
-        let Some((rect, mask)) = detection_mask_at(d, out.w, out.h, out.pts.seconds(), Some(out))
-        else {
+    fn apply_centered_fill(&self, center: usize, idx: usize, out: &mut Frame, with_texture: bool) {
+        let Some((rect, mask)) = detection_mask_at(
+            &self.detections[idx],
+            out.w,
+            out.h,
+            out.pts.seconds(),
+            Some(out),
+        ) else {
             return;
         };
         let Some(mask) = restrict_mask(
@@ -1112,7 +1106,6 @@ impl FramePipeline {
         ) else {
             return;
         };
-        debug_assert_eq!(win_len, self.window.len());
         self.fill_rect_centered(center, rect, &mask, out, with_texture);
     }
 
@@ -1194,7 +1187,7 @@ impl FramePipeline {
             // Once, kept while the shot holds still around it. An explicit inpaint keeps its
             // model meaning; Auto uses texture where there's surface detail to carry through.
             let mut filled = self.original(around).clone();
-            let texture = !explicit_model && self.instant_is_texture(idx, t, around);
+            let texture = !explicit_model && self.instant_is_texture(idx, t, around, rect);
             if self.inpainter.is_some() && !texture {
                 self.count(idx, Count::Inpaint);
                 self.model_fill(idx, around, &mut filled);
@@ -1212,7 +1205,7 @@ impl FramePipeline {
                 self.count(idx, Count::Inpaint);
                 self.model_fill(idx, around, out);
             } else {
-                let texture = self.instant_is_texture(idx, t, around);
+                let texture = self.instant_is_texture(idx, t, around, rect);
                 self.count(
                     idx,
                     if texture {
@@ -1276,16 +1269,13 @@ impl FramePipeline {
 
     /// Whether an instant fill of `idx` at `t` keeps the surface's texture (bright, detailed
     /// outdoor surroundings) or is smooth (dark, plain, indoor): chosen once per subtitle and
-    /// kept, so it never flickers mid-sentence.
-    fn instant_is_texture(&mut self, idx: usize, t: f64, around: Around<'_>) -> bool {
+    /// kept, so it never flickers mid-sentence. Reuse the rect already found on this frame.
+    fn instant_is_texture(&mut self, idx: usize, t: f64, around: Around<'_>, rect: Rect) -> bool {
         let frame = match around {
             Around::Window(center) => &self.window[center],
             Around::InPlace(f) => f,
         };
         let d = &self.detections[idx];
-        let Some((rect, _)) = detection_mask_at(d, frame.w, frame.h, t, Some(frame)) else {
-            return false;
-        };
         let rw = rect.2.saturating_sub(rect.0).max(1) as f32;
         let rh = rect.3.saturating_sub(rect.1).max(1) as f32;
         let edge_margin = (frame.h / 32).max(10);
@@ -1327,9 +1317,7 @@ impl FramePipeline {
     fn instant_fill(&mut self, idx: usize, around: Around<'_>, out: &mut Frame, texture: bool) {
         match around {
             Around::Window(center) => {
-                let win_len = self.window.len();
-                let d = self.detections[idx].clone();
-                self.apply_centered_fill(center, win_len, &d, out, texture);
+                self.apply_centered_fill(center, idx, out, texture);
             }
             Around::InPlace(_) => {
                 let removers = if texture {
@@ -2697,6 +2685,9 @@ fn detection_masks_at(
         let by0 = b.1.max(r.1) - r.1;
         let bx1 = b.2.min(r.2).saturating_sub(r.0);
         let by1 = b.3.min(r.3).saturating_sub(r.1);
+        if bx0 >= bx1 || by0 >= by1 {
+            continue;
+        }
         let letters = glyph
             .is_some()
             .then(|| {
@@ -2704,18 +2695,20 @@ fn detection_masks_at(
                     .and_then(|f| glyph_mask(f, (bx0 + r.0, by0 + r.1, bx1 + r.0, by1 + r.1)))
             })
             .flatten();
-        let bw = bx1.saturating_sub(bx0);
+        let bw = bx1 - bx0;
         for y in by0..by1 {
             let row = y * rw;
-            for x in bx0..bx1 {
-                mask[row + x] = true;
-                if let Some(g) = glyph.as_mut() {
-                    if letters
-                        .as_ref()
-                        .is_none_or(|l| l[(y - by0) * bw + (x - bx0)])
-                    {
-                        g[row + x] = true;
+            let columns = row + bx0..row + bx1;
+            mask[columns.clone()].fill(true);
+            if let Some(g) = glyph.as_mut() {
+                let glyph_row = &mut g[columns];
+                if let Some(letters) = &letters {
+                    let start = (y - by0) * bw;
+                    for (marked, &letter) in glyph_row.iter_mut().zip(&letters[start..start + bw]) {
+                        *marked |= letter;
                     }
+                } else {
+                    glyph_row.fill(true);
                 }
             }
         }

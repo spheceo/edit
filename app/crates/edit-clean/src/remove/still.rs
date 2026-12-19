@@ -432,16 +432,21 @@ impl Still {
                 plate_ok[s as usize] = false;
             }
         }
-        let (rx0, ry0, rx1, _) = rect;
+        let (rx0, ry0, rx1, ry1) = rect;
         let rw = rx1 - rx0;
-        for (k, &p) in region.paste.iter().enumerate() {
-            if p {
-                let (x, y) = (rx0 + k % rw, ry0 + k / rw);
-                let s = ((x - rx0) / strip_px).min(region.strips - 1);
-                if plate_ok[s] && !fresh(y * w + x) {
-                    plate_ok[s] = false;
-                }
-            }
+        // A strip whose ring already failed needs no pixel checks. Stop at the first
+        // unseen pixel in the paste mask for the remaining strips.
+        for (s, ok) in plate_ok.iter_mut().enumerate().filter(|(_, ok)| **ok) {
+            let from = s * strip_px;
+            let to = (from + strip_px).min(rw);
+            *ok = (ry0..ry1).enumerate().all(|(ly, y)| {
+                let row = ly * rw;
+                let frame_row = y * w + rx0;
+                region.paste[row + from..row + to]
+                    .iter()
+                    .enumerate()
+                    .all(|(lx, &p)| !p || fresh(frame_row + from + lx))
+            });
         }
         // Where the overlay is letters, the scene between them is in view: the plate must match
         // it too (a ring can hold still while what's behind the band changes, Dec 3).
@@ -540,6 +545,9 @@ impl Still {
     /// Write the plate or the kept fill into `out` for every strip marked so in `decision`
     /// (strips marked `Fill` are left as the caller filled them).
     pub(crate) fn paste(&self, key: usize, rect: Rect, decision: &Decision, out: &mut Frame) {
+        if decision.strips.iter().all(|&src| src == Source::Fill) {
+            return;
+        }
         let Some(region) = self.regions.get(&(key, rect)) else {
             return;
         };

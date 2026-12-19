@@ -33,6 +33,9 @@ struct World {
 }
 type Shared = Arc<StdMutex<World>>;
 
+/// The channel groups' index is the process's (`addons::index`): these tests take turns with it.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Response {
     let args = body["args"].clone();
     let key = args["key"].as_str().unwrap_or_default().to_owned();
@@ -123,6 +126,7 @@ fn script_section(app: &App, channel: &str, style: Option<&str>) -> String {
 
 #[tokio::test]
 async fn a_scripts_writer_reads_the_channels_lessons_whole_and_its_own_style_alone() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let home = Home::new();
     let client = signed_out(&home);
     let app = &client.app;
@@ -241,6 +245,7 @@ async fn a_scripts_writer_reads_the_channels_lessons_whole_and_its_own_style_alo
 
 #[tokio::test]
 async fn a_groups_lessons_reach_its_channels_and_a_channels_own_win() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let home = Home::new();
     let client = signed_out(&home);
     let app = &client.app;
@@ -292,6 +297,7 @@ async fn a_groups_lessons_reach_its_channels_and_a_channels_own_win() {
 
 #[tokio::test]
 async fn a_note_asks_to_start_from_another_channels_style_by_its_name() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let home = Home::new();
     let client = signed_out(&home);
     let app = &client.app;
@@ -340,6 +346,7 @@ async fn a_note_asks_to_start_from_another_channels_style_by_its_name() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lane_keeps_changes_and_puts_away_a_lesson_as_its_agent_asks() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let (base, world) = mock().await;
     world.lock().unwrap().channels = vec![
         channel("ted", "Inspector Ted", "inspectorted", ""),
@@ -458,6 +465,7 @@ async fn a_lane_keeps_changes_and_puts_away_a_lesson_as_its_agent_asks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lesson_that_clashes_isnt_kept_until_its_settled() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let (base, world) = mock().await;
     {
         let mut world = world.lock().unwrap();

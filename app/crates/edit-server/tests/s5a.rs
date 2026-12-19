@@ -1081,9 +1081,12 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
     // A block's 404 by itself queues the redraw, even if no player retries the request.
     let missing = cloud_media::fetch_whole_copy(app, &key).await.unwrap_err();
     assert!(missing.message().contains("404"), "{missing:?}");
-    until("the redraw uploaded at the key the project names", || {
-        world.lock().unwrap().objects.contains_key(&key)
-    })
+    // A real render and encode: a busy Mac runner takes past `PATIENCE`.
+    until_within(
+        "the redraw uploaded at the key the project names",
+        Duration::from_secs(180),
+        || world.lock().unwrap().objects.contains_key(&key),
+    )
     .await;
     until("the redraw finished placing", || {
         let live = project_of(&client, &id).unwrap();

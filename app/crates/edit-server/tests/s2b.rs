@@ -333,7 +333,12 @@ async fn the_cache_is_counted_and_cleaned_of_half_written_files() {
         "{view}"
     );
     assert!(view["projects"].is_array());
-    assert_eq!(view["keepFree"], json!(15_000_000_000_u64));
+    // A tenth of the disk, kept between 15 and 30 GB (cache_cleanup.rs `retention_floor`).
+    let keep_free = view["keepFree"].as_u64().unwrap();
+    assert!(
+        (15_000_000_000..=30_000_000_000).contains(&keep_free),
+        "{view}"
+    );
 
     let unknown = client
         .post("/api/host/cache/clean", json!({ "project": "p404-1" }))

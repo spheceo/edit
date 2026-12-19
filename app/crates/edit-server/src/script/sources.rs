@@ -529,7 +529,7 @@ async fn fetch(
                     if !youtube::refused(&last) {
                         all_refused = false;
                     } else if proxy.is_none() {
-                        youtube::turned_away();
+                        youtube::turned_away_by(&last);
                     }
                 }
             }

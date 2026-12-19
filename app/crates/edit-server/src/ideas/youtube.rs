@@ -163,6 +163,20 @@ pub(crate) fn turned_away() {
     STRAIGHT_REFUSED.lock().refused(Instant::now());
 }
 
+/// A direct refusal. A bot check is YouTube saying so outright, not a burst's stray 403 or 429 (two of those within
+/// the cooldown start it, Dec 19's restart): it cools down at once.
+pub(crate) fn turned_away_by(error: &str) {
+    if !crate::team_docs::matches(re!(r"(?i)not a bot"), error) {
+        return turned_away();
+    }
+    let mut refusals = STRAIGHT_REFUSED.lock();
+    let now = Instant::now();
+    if !refusals.until.is_some_and(|until| until > now) {
+        refusals.until = Some(now + COOLDOWN);
+        refusals.first = None;
+    }
+}
+
 /// Up to three more rounds over fifteen minutes. Wait out a direct cooldown before the next round.
 pub(crate) struct Retry {
     deadline: Instant,
@@ -537,7 +551,7 @@ pub async fn ask(
             });
         }
         if *way == Way::Straight && refused(error) {
-            turned_away();
+            turned_away_by(error);
         }
         if let Some(next) = queue.get(at + 1) {
             diag::warn(

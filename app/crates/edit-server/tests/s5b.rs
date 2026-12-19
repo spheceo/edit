@@ -1199,6 +1199,123 @@ async fn earlier_videos_reuse_the_same_countdown_translation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn earlier_video_is_replaced_and_a_share_remakes_its_swept_original() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let path = footage(home.path(), "First story.mp4", 2).expect("FFmpeg for the share");
+    let part = client.new_project("First story").await;
+    let compilation = client.new_project("Compilation").await;
+    let app = &client.app;
+    app.cloud_media.keep_free.store(0, Ordering::Relaxed);
+    app.blocks.set_floor(0);
+    app.cloud_projects.adopt(&compilation);
+    for id in [&part, &compilation] {
+        app.store
+            .update(id, "test", |project| {
+                project.settings.width = 320;
+                project.settings.height = 240;
+                project.media.push(serde_json::from_value(json!({
+                "id":"camera","kind":"video","path":path,"name":"First story.mp4","duration":2,
+                "width":320,"height":240,"fps":30
+            })).unwrap());
+                project.clips.push(serde_json::from_value(json!({
+                "id":"picture","type":"video","media":"camera","track":"v1","start":0,"duration":60
+            })).unwrap());
+                Ok(())
+            })
+            .unwrap();
+    }
+    let excerpt = || {
+        let live = app.store.get(&compilation).unwrap();
+        let id = live.project.languages["es"].clips["picture"]
+            .media
+            .as_deref()
+            .unwrap();
+        live.project.media(id).unwrap().clone()
+    };
+    edit_server::languages::translate(app, &compilation, "es")
+        .await
+        .unwrap();
+    let folder = app.store.uploads_dir(&compilation).join("languages");
+    let old = excerpt();
+    let old_path = folder.join(&old.name);
+    assert!(old_path.is_file());
+    app.store
+        .update(&part, "test", |project| {
+            let edit_core::ClipContent::Video { opacity, .. } = &mut project.clips[0].content
+            else {
+                panic!("expected the earlier video's picture");
+            };
+            *opacity = 0.5;
+            Ok(())
+        })
+        .unwrap();
+    edit_server::languages::translate(app, &compilation, "es")
+        .await
+        .unwrap();
+    let current = excerpt();
+    assert_ne!(current.id, old.id);
+    assert!(!old_path.exists());
+    assert!(app
+        .store
+        .get(&compilation)
+        .unwrap()
+        .project
+        .media(&old.id)
+        .is_none());
+
+    let share = || async {
+        let started = client
+            .post(
+                &format!("/api/projects/{compilation}/share"),
+                json!({"languages":["es"]}),
+            )
+            .await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+        let job_key = reviews::share_key(&compilation);
+        until("the Spanish share is published", || {
+            let job = app.jobs.get(&job_key).unwrap();
+            assert_ne!(job.state, edit_server::jobs::State::Failed, "{job:?}");
+            job.state == edit_server::jobs::State::Done && !app.reviews.sharing_now(&compilation)
+        })
+        .await;
+    };
+    share().await;
+    assert_eq!(called(&mock, "reviews:publish").len(), 1);
+
+    let cloud = current.cloud.as_ref().unwrap();
+    until("the original and its working copy have uploaded", || {
+        let world = mock.world.lock().unwrap();
+        world.objects.contains_key(&cloud.original)
+            && cloud
+                .proxy
+                .as_ref()
+                .is_none_or(|proxy| world.objects.contains_key(proxy))
+    })
+    .await;
+    let path = folder.join(&current.name);
+    std::fs::remove_file(&path).unwrap();
+    for key in std::iter::once(&cloud.original).chain(cloud.proxy.as_ref()) {
+        mock.world.lock().unwrap().objects.remove(key);
+        let cached = edit_server::cloud_media::local_path(&app.store.cache_dir(), key);
+        if cached.is_file() {
+            std::fs::remove_file(cached).unwrap();
+        }
+    }
+
+    share().await;
+    let rebuilt = excerpt();
+    assert_eq!(rebuilt.id, current.id);
+    assert_eq!(rebuilt.name, current.name);
+    assert!(path.is_file());
+    let job = app.jobs.get(&reviews::share_key(&compilation)).unwrap();
+    assert_eq!(job.args["published"]["replaced"], true);
+    assert!(job.args["published"]["url"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_share_keeps_english_when_an_earlier_parts_spanish_export_fails() {
     let _turn = SERIAL.lock().await;
     let (base, mock) = mock().await;

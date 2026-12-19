@@ -5,8 +5,9 @@
 //! quotes, case and spacing don't count), or, retitled on YouTube since, when it's on one of the team's channels and
 //! exactly one project's edit is as long as it. That project must still be the same cut (within 2 s). It's put in the
 //! language itself first (its own earlier videos too), only as far as it's played (`played_to`), then exported that
-//! far into `<uploads>/<project>/languages/<title> (<code>, <end>, <hash of its edit in the language>).mp4`, added to
-//! the edit's media, and named by each clip's entry: one changed since is exported again, one that hasn't is as it is.
+//! far into `<media>/<project>/languages/<title> (<code>, <end>, <hash of its edit in the language>).mp4`, added to
+//! the edit's media, and named by each clip's entry. A changed or missing excerpt is rendered again. Once its
+//! replacement is in the language map, unreferenced older versions can leave both media and the disk.
 //! Footage cleared from the cloud is brought back once (archive.rs) and the export tried again. A failed part fails
 //! the language so an export or a share can't present the English fallback as a finished translation.
 
@@ -27,6 +28,7 @@ use crate::effects::ready;
 use crate::exports::{self, Extra};
 use crate::in_language::{in_language, language_name};
 use crate::{diag, languages, App};
+pub(crate) mod retention;
 
 /// How long an earlier video's export in a language may take (two hours of edit took 25 minutes here).
 const EXPORT_MOST: Duration = Duration::from_secs(3 * 60 * 60);
@@ -384,20 +386,22 @@ async fn earlier_in(
         title.trim(),
         made_of(&own, code)
     );
-    let named = |project: &Project| {
-        let had = project.media.iter().find(|one| one.name == file);
-        had.map(|one| one.id.clone())
-    };
-    if let Some(had) = app
-        .store
-        .get(&project.id)
-        .and_then(|live| named(&live.project))
-    {
-        return Ok(had);
-    }
     let folder = app.store.uploads_dir(&project.id).join("languages");
     let output = folder.join(&file);
-    if !output.is_file() {
+    let _pin = crate::file_pins::pin([&output]);
+    let named = app.store.get(&project.id).and_then(|live| {
+        live.project
+            .media
+            .iter()
+            .find(|media| media.name == file && retention::render_path(&folder, media).is_some())
+            .cloned()
+    });
+    if let Some(had) = &named {
+        if available(app, had).await? {
+            return Ok(had.id.clone());
+        }
+    }
+    if !has_bytes(&output, None) {
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
         let mut done = export(app, &other, code, end, &output).await;
         let gone =
@@ -424,7 +428,12 @@ async fn earlier_in(
     let (worker, id) = (Arc::clone(app), project.id.clone());
     let path = output.to_string_lossy().into_owned();
     let added = tokio::task::spawn_blocking(move || {
-        crate::import::import_paths(&worker, &id, &[path], false, "agent")
+        crate::import::import_earlier(
+            &worker,
+            &id,
+            path,
+            named.as_ref().map(|had| had.id.as_str()),
+        )
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -435,6 +444,35 @@ async fn earlier_in(
         )
     };
     added.added.first().cloned().ok_or_else(failed)
+}
+
+fn has_bytes(path: &std::path::Path, size: Option<u64>) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| {
+        meta.is_file() && meta.len() > 0 && size.is_none_or(|size| meta.len() == size)
+    })
+}
+
+/// A cloud-backed excerpt can play from its local original or fetch it in
+/// the usual export path. An R2 outage is distinct from a confirmed miss.
+async fn available(app: &App, media: &Media) -> Result<bool, String> {
+    let Some(cloud) = &media.cloud else {
+        return Ok(has_bytes(std::path::Path::new(&media.path), None));
+    };
+    let size = (cloud.size > 0).then_some(cloud.size);
+    let original = crate::cloud_media::local_path(&app.store.cache_dir(), &cloud.original);
+    if has_bytes(&original, size) {
+        return Ok(true);
+    }
+    if !app.cloud.enabled() {
+        return Ok(false);
+    }
+    app.cloud
+        .head(&cloud.original)
+        .await
+        .map(|head| {
+            head.is_some_and(|head| head.size > 0 && size.is_none_or(|size| head.size == size))
+        })
+        .map_err(|error| error.message().to_owned())
 }
 
 /// Waits for project `id`'s export to end, one at a time a project.

@@ -20,6 +20,7 @@ const DAY: Duration = Duration::from_secs(86_400);
 struct Relay {
     done: std::sync::Mutex<String>,
     slow: AtomicBool,
+    wrong_size: AtomicBool,
     heads: AtomicUsize,
 }
 
@@ -28,7 +29,8 @@ async fn head(State(relay): State<Arc<Relay>>) -> Json<Value> {
     if relay.slow.load(Ordering::Relaxed) {
         std::future::pending::<()>().await;
     }
-    Json(json!({"exists": true, "size": ORIGINAL.len(), "etag": "original"}))
+    let size = ORIGINAL.len() + usize::from(relay.wrong_size.load(Ordering::Relaxed));
+    Json(json!({"exists": true, "size": size, "etag": "original"}))
 }
 
 async fn query(State(relay): State<Arc<Relay>>, Json(body): Json<Value>) -> Json<Value> {
@@ -68,6 +70,80 @@ fn original_file(path: &Path) {
         .unwrap()
         .set_modified(SystemTime::now() - DAY * 2)
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn earlier_video_cleanup_removes_superseded_media_and_checks_current_originals() {
+    let home = Home::new();
+    let (client, relay) = open(&home).await;
+    let id = client.new_project("Compilation").await;
+    let app = &client.app;
+    let names = [
+        "First story (es, 30, 0123456789).mp4",
+        "First story (es, 30, 1234567890).mp4",
+        "First story (es, 35, 2345678901).mp4",
+    ];
+    let paths = names.map(|name| app.store.uploads_dir(&id).join("languages").join(name));
+    app.store.update(&id, "test", |project| {
+        for (n, (name, path)) in names.iter().zip(paths.iter()).enumerate() {
+            original_file(path);
+            let hash = format!("{n:064x}");
+            let key = edit_server::cloud_media::original_key(&hash, name);
+            project.media.push(serde_json::from_value(json!({
+                "id": format!("m{n}"), "name": name, "kind": "video", "path": path,
+                "duration": 1.0, "cloud": {"source": format!("sha256:{hash}"), "original": key, "size": ORIGINAL.len()}
+            })).unwrap());
+        }
+        project.languages = serde_json::from_value(json!({
+            "es": {"clips": {"picture": {"from": "camera", "media": "m2"}}},
+            "de": {"clips": {"picture": {"from": "camera", "media": "m0", "own": true}}}
+        })).unwrap();
+        Ok(())
+    }).unwrap();
+    let clean = |done: bool| {
+        let app = Arc::clone(app);
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut ctx = edit_server::platform::cache_context(&app);
+            // The Done policy here is independent of how full the test's disk is.
+            ctx.free = Some(100_000_000_000);
+            ctx.done.extend(done.then_some(id));
+            let limits = Limits {
+                unused: true,
+                ..Limits::default()
+            };
+            app.platform
+                .cleaner
+                .pass(&ctx, &limits, edit_server::files::now_ms())
+                .0
+                .bytes
+        })
+    };
+    assert_eq!(clean(false).await.unwrap(), ORIGINAL.len() as u64);
+    assert!(paths[0].exists());
+    assert!(!paths[1].exists());
+    assert!(paths[2].exists());
+    let live = app.store.get(&id).unwrap();
+    assert!(live.project.media("m1").is_none());
+    assert_eq!(live.project.media.len(), 2);
+
+    relay.wrong_size.store(true, Ordering::Relaxed);
+    assert_eq!(clean(true).await.unwrap(), 0);
+    assert!(paths[2].exists());
+    assert_eq!(relay.heads.load(Ordering::Relaxed), 1);
+
+    relay.wrong_size.store(false, Ordering::Relaxed);
+    assert_eq!(clean(true).await.unwrap(), ORIGINAL.len() as u64);
+    assert!(paths[0].exists());
+    assert!(!paths[2].exists());
+    let live = app.store.get(&id).unwrap();
+    assert!(live.project.media("m2").is_some());
+    assert_eq!(
+        live.project.languages["es"].clips["picture"]
+            .media
+            .as_deref(),
+        Some("m2")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

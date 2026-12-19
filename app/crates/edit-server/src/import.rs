@@ -70,6 +70,30 @@ pub fn import_paths(
     import_from(app, id, &given, place, origin)
 }
 
+#[derive(Clone, Copy)]
+enum Placement<'a> {
+    Bin,
+    Timeline,
+    Earlier(Option<&'a str>),
+}
+
+/// A regenerated earlier-video excerpt keeps its media ID so every clip
+/// already using that version picks up its repaired path and original key.
+pub(crate) fn import_earlier(
+    app: &App,
+    id: &str,
+    path: String,
+    replace: Option<&str>,
+) -> Result<Imported, String> {
+    import_files(
+        app,
+        id,
+        &[(path, None)],
+        Placement::Earlier(replace),
+        "agent",
+    )
+}
+
 /// `import_paths`, each file with where it was fetched from (a Drive file, a YouTube video: `Media::origin`), kept on
 /// its media so it can be fetched again once the cloud's copy is cleared.
 pub fn import_from(
@@ -77,6 +101,26 @@ pub fn import_from(
     id: &str,
     paths: &[(String, Option<String>)],
     place: bool,
+    origin: &str,
+) -> Result<Imported, String> {
+    import_files(
+        app,
+        id,
+        paths,
+        if place {
+            Placement::Timeline
+        } else {
+            Placement::Bin
+        },
+        origin,
+    )
+}
+
+fn import_files(
+    app: &App,
+    id: &str,
+    paths: &[(String, Option<String>)],
+    placement: Placement<'_>,
     origin: &str,
 ) -> Result<Imported, String> {
     let _active = Importing::new(&app.cloud_media.importing);
@@ -198,7 +242,13 @@ pub fn import_from(
             let incoming = if local && item.probe.kind == MediaKind::Video {
                 local_first::prepare(app, item, origin)
             } else {
-                local_first::shared(app, item, origin, &mut waited)
+                local_first::shared(
+                    app,
+                    item,
+                    origin,
+                    &mut waited,
+                    matches!(placement, Placement::Earlier(Some(_))),
+                )
             };
             match incoming {
                 Ok(one) => {
@@ -222,7 +272,7 @@ pub fn import_from(
     for one in prepared.values() {
         one.clone().queue(app);
     }
-    let (rev, added) = add_prepared(app, id, &items, place, origin, &fetched, &prepared)?;
+    let (rev, added) = add_prepared(app, id, &items, placement, origin, &fetched, &prepared)?;
     let by_input = inputs
         .into_iter()
         .flatten()
@@ -263,18 +313,36 @@ pub fn add_media(
     origin: &str,
     fetched: &HashMap<String, String>,
 ) -> Result<(u64, Vec<String>), String> {
-    add_prepared(app, id, items, place, origin, fetched, &HashMap::new())
+    add_prepared(
+        app,
+        id,
+        items,
+        if place {
+            Placement::Timeline
+        } else {
+            Placement::Bin
+        },
+        origin,
+        fetched,
+        &HashMap::new(),
+    )
 }
 
 fn add_prepared(
     app: &App,
     id: &str,
     items: &[Made],
-    place: bool,
+    placement: Placement<'_>,
     origin: &str,
     fetched: &HashMap<String, String>,
     prepared: &HashMap<String, local_first::Prepared>,
 ) -> Result<(u64, Vec<String>), String> {
+    let place = matches!(placement, Placement::Timeline);
+    let earlier = matches!(placement, Placement::Earlier(_));
+    let replace = match placement {
+        Placement::Earlier(replace) => replace,
+        _ => None,
+    };
     let (live, added) = app.store.update(id, origin, |project| {
         if prepared.values().any(|p| p.local_video) {
             if !local_first::eligible(project) {
@@ -313,11 +381,29 @@ fn add_prepared(
         for item in items {
             let from = fetched.get(&item.path);
             let cloud = prepared.get(&item.path).map(|one| &one.cloud);
+            let replacement = replace.and_then(|id| {
+                project
+                    .media
+                    .iter()
+                    .position(|media| media.id == id && media.name == item.name)
+            });
+            if let Some(existing) = replacement.and_then(|index| project.media.get_mut(index)) {
+                existing.path.clone_from(&item.path);
+                existing.cloud = cloud.cloned();
+                existing.duration = item.probe.duration;
+                existing.width = item.probe.width;
+                existing.height = item.probe.height;
+                existing.fps = item.probe.fps;
+                existing.has_audio = item.probe.has_audio;
+                added.push(existing.id.clone());
+                continue;
+            }
             let media_id = match project.media.iter_mut().find(|other| {
-                other.path == item.path
-                    || cloud
-                        .zip(other.cloud.as_ref())
-                        .is_some_and(|(a, b)| a.source == b.source)
+                (!earlier || other.name == item.name)
+                    && (other.path == item.path
+                        || cloud
+                            .zip(other.cloud.as_ref())
+                            .is_some_and(|(a, b)| a.source == b.source))
             }) {
                 Some(existing) => {
                     if existing.origin.is_none() {

@@ -343,7 +343,16 @@ pub fn classify_media(relative: &str) -> Class {
     if folder == Some("smooth") {
         return class(Kind::Derived, false);
     }
-    // Language renders can be imported into other edits. Effect assets
+    if folder == Some("languages")
+        && project.is_some()
+        && rest.len() == 1
+        && rest
+            .first()
+            .is_some_and(|name| crate::earlier_videos::retention::group(name).is_some())
+    {
+        return class(Kind::Original, true);
+    }
+    // Effect assets
     // include source images, fonts and code loaded by the renderer.
     class(
         match folder {

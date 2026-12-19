@@ -38,6 +38,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::earlier_videos::retention as earlier;
 use crate::files::now_ms;
 use crate::ledger::{self, Entry, Ledger};
 
@@ -417,6 +418,7 @@ struct UsedProject {
     /// Something of it isn't in R2 yet: in work.
     unconfirmed: bool,
     local_first: HashSet<String>,
+    earlier_video: bool,
 }
 
 /// Every saved project's media and their media keys, read from the project files.
@@ -434,10 +436,53 @@ struct Used {
     working_in_use: HashSet<String>,
     originals: HashMap<String, HashSet<String>>,
     proxies: HashMap<String, HashSet<String>>,
+    earlier_originals: HashMap<String, (String, u64)>,
 }
 
 fn put(map: &mut HashMap<String, HashSet<String>>, key: &str, id: &str) {
     map.entry(key.to_owned()).or_default().insert(id.to_owned());
+}
+
+/// Superseded excerpts can go without a backup, but a different project
+/// with the same local path or an upload still using their input keeps them.
+fn earlier_protected(
+    used: &Used,
+    pending: Option<&HashSet<String>>,
+    id: &str,
+    media: &edit_core::Media,
+    file: &Path,
+) -> bool {
+    let file = text(file);
+    pending.is_none_or(|pending| pending.contains(&file) || pending.contains(&media.path))
+        || used
+            .path_projects
+            .get(&file)
+            .is_some_and(|owners| owners.iter().any(|owner| owner != id))
+}
+
+pub(crate) fn retire_earlier_after_translation(app: &crate::App, id: &str, code: &str) {
+    let pending = pending_uploads(app.store.home());
+    let snapshot = std::cell::OnceCell::new();
+    for file in earlier::retire(app, id, Some(code), |media, file| {
+        snapshot
+            .get_or_init(|| used(app.store.home(), &app.store.cache_dir(), pending.as_ref()))
+            .as_ref()
+            .is_none_or(|used| earlier_protected(used, pending.as_ref(), id, media, file))
+    }) {
+        if crate::file_pins::pinned(&file) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(&file) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                crate::diag::warn(
+                    "cache",
+                    &format!("couldn't remove {}: {error}", file.display()),
+                );
+            }
+        } else {
+            app.media.evicted(&text(&file));
+        }
+    }
 }
 
 /// What every project here uses; `None` when a project file won't read (then everything counts as used).
@@ -501,6 +546,32 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
             .flatten()
             .filter_map(|clip| clip.get("media")?.as_str())
             .collect();
+        let languages_dir = home.join("media").join(&id).join("languages");
+        let mut latest = HashSet::new();
+        for item in media.iter().rev() {
+            if item.get("kind").and_then(Value::as_str) != Some("video") {
+                continue;
+            }
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(group) = earlier::group(name) else {
+                continue;
+            };
+            let path = text(&languages_dir.join(name));
+            let original = earlier_original(item);
+            if original.is_none() && item.get("path").and_then(Value::as_str) != Some(&path) {
+                continue;
+            }
+            project.earlier_video = true;
+            // A clip can still use an older version, including a manual
+            // language choice that can't be made again from the current edit.
+            if latest.insert(group) {
+                if let Some((key, bytes)) = original {
+                    out.earlier_originals.insert(path, (key.to_owned(), bytes));
+                }
+            }
+        }
         for item in media {
             let item_path = item.get("path").and_then(Value::as_str);
             let here = item_path.map(|path| {
@@ -922,7 +993,34 @@ fn whole_copy(expected: u64, remote: Option<u64>) -> bool {
     expected > 0 && remote == Some(expected)
 }
 
-fn original_key(ctx: &Context, candidates: &OriginalCandidates<'_>, path: &str) -> Option<String> {
+fn earlier_original(item: &Value) -> Option<(&str, u64)> {
+    let cloud = item.get("cloud")?;
+    let source = cloud.get("source")?.as_str()?;
+    let key = cloud.get("original")?.as_str()?;
+    let bytes = cloud.get("size")?.as_u64()?;
+    earlier::exact_original(source, key).then_some((key, bytes))
+}
+
+fn original_key(
+    ctx: &Context,
+    candidates: &OriginalCandidates<'_>,
+    entry: &Entry,
+) -> Option<String> {
+    let path = &entry.path;
+    if let Some((key, bytes)) = candidates.used.earlier_originals.get(path) {
+        // This named excerpt and the cached original came from the same import.
+        // A local path another project uses directly still has to stay here.
+        if *bytes == entry.bytes
+            && !candidates
+                .used
+                .path_projects
+                .get(path)
+                .is_some_and(|owners| owners.iter().any(|id| entry.project.as_ref() != Some(id)))
+        {
+            return Some(key.clone());
+        }
+        return None;
+    }
     let relative = Path::new(path).strip_prefix(ctx.cache.join("cloud")).ok();
     if let Some(relative) = relative.and_then(Path::to_str) {
         return relative
@@ -1131,7 +1229,7 @@ impl Pass<'_> {
                 if self.gone.contains(&entry.path) {
                     continue;
                 }
-                let Some(key) = original_key(self.ctx, candidates, &entry.path).filter(|key| {
+                let Some(key) = original_key(self.ctx, candidates, entry).filter(|key| {
                     key.starts_with("edit/originals/") && crate::cloud::valid_key(key)
                 }) else {
                     self.why
@@ -1956,6 +2054,20 @@ impl Cleaner {
         let swept = started.elapsed();
         if let Some(used) = used.as_ref() {
             pass.by_state(&mut entries, used, now);
+            if let Some(app) = app.as_ref().filter(|_| !ctx.render_activity_unknown) {
+                for (id, _) in used.projects.iter().filter(|(id, project)| {
+                    project.earlier_video
+                        && !ctx.busy.contains(*id)
+                        && !crate::languages::translating(id)
+                }) {
+                    for file in earlier::retire(app, id, None, |media, file| {
+                        crate::languages::translating(id)
+                            || earlier_protected(used, pending.as_ref(), id, media, file)
+                    }) {
+                        pass.remove(&file);
+                    }
+                }
+            }
         }
         let Pass {
             report,

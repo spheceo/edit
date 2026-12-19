@@ -471,6 +471,7 @@ fn registered(
     hex: &str,
     record: super::Record,
     runtime: &tokio::runtime::Handle,
+    recovering: bool,
 ) -> Result<Prepared, String> {
     let source = format!("sha256:{hex}");
     let key = &record.original_key;
@@ -480,7 +481,14 @@ fn registered(
     let cache = app.store.cache_dir();
     let original = local_path(&cache, key);
     let input = Path::new(&item.path);
-    let ready = super::ready_original(Some(&record)).is_some();
+    // Earlier-video recovery can regenerate identical bytes before the
+    // sweep's registry update is visible. Recheck the original in that case.
+    let registered_ready = super::ready_original(Some(&record)).is_some();
+    let ready = registered_ready
+        && (!recovering
+            || runtime
+                .block_on(app.cloud.has(key))
+                .map_err(|e| e.to_string())?);
     if key.ends_with(".master.mp4") {
         if !ready {
             return Err("the registered master is still uploading, try the import again".into());
@@ -555,6 +563,7 @@ pub(crate) fn shared(
     item: &mut Made,
     origin: &str,
     waited: &mut bool,
+    recovering: bool,
 ) -> Result<Prepared, String> {
     use crate::outages::Destination;
     let owner = app.cloud_media.owner.upgrade().ok_or("Edit is stopping")?;
@@ -578,7 +587,7 @@ pub(crate) fn shared(
         let hex = super::sha256_file(app, &path)?;
         let source = format!("sha256:{hex}");
         let result = if let Some(record) = runtime.block_on(super::get_record(app, &source))? {
-            registered(app, made, &hex, record, &runtime)?
+            registered(app, made, &hex, record, &runtime, recovering)?
         } else {
             video(app, made, origin, false)?
         };

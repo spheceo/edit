@@ -198,6 +198,14 @@ pub fn state_of(id: &str) -> Value {
     json!({ "running": running, "failed": failed })
 }
 
+/// A translation can have imported media that its language map hasn't named yet.
+pub(crate) fn translating(id: &str) -> bool {
+    GOING.lock().keys().any(|key| {
+        key.split_once(' ')
+            .is_some_and(|(project, _)| project == id)
+    })
+}
+
 /// The page told what `state_of` says now.
 pub fn told(app: &App, id: &str) {
     let mut event = state_of(id);
@@ -391,6 +399,14 @@ async fn translate_now(
     report.effects = keep(app, id, code, effects)?;
     let earlier = crate::earlier_videos::made(app, id, code, cards, until).await?;
     report.earlier = keep(app, id, code, earlier)?;
+    if report.earlier > 0 {
+        let (app, id, code) = (Arc::clone(app), id.to_owned(), code.to_owned());
+        tokio::task::spawn_blocking(move || {
+            crate::cache_cleanup::retire_earlier_after_translation(&app, &id, &code);
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     spoken(app, &project, code, &all, &lines, &mut report).await?;
     // Voice-overs that aren't the script's cut-ins stay as they are.
     let others = untranslated(&project, code, |clip| match &clip.content {

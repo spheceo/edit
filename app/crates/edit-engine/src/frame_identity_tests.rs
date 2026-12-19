@@ -12,30 +12,18 @@ struct Fixture {
     name: &'static str,
     rate: &'static str,
     fps: f64,
-    encoder: &'static [&'static str],
+    encoder: Option<&'static [&'static str]>,
     pts: Option<&'static str>,
     rotated: bool,
     offset: bool,
 }
 
-const H264: &[&str] = &[
-    "-c:v",
-    "libx264",
-    "-preset",
-    "fast",
-    "-g",
-    "24",
-    "-bf",
-    "3",
-    "-x264-params",
-    "open-gop=1:b-adapt=0",
-];
 const fn cfr(name: &'static str, rate: &'static str, fps: f64) -> Fixture {
     Fixture {
         name,
         rate,
         fps,
-        encoder: H264,
+        encoder: None,
         pts: None,
         rotated: false,
         offset: false,
@@ -64,11 +52,11 @@ const FIXTURES: &[Fixture] = &[
         ..cfr("rotated", "25", 25.0)
     },
     Fixture {
-        encoder: &["-c:v", "libaom-av1", "-cpu-used", "8", "-crf", "30"],
+        encoder: Some(&["-c:v", "libaom-av1", "-cpu-used", "8", "-crf", "30"]),
         ..cfr("av1", "25", 25.0)
     },
     Fixture {
-        encoder: &["-c:v", "prores_ks", "-profile:v", "0"],
+        encoder: Some(&["-c:v", "prores_ks", "-profile:v", "0"]),
         ..cfr("prores", "25", 25.0)
     },
 ];
@@ -79,7 +67,7 @@ fn fixture_dir() -> PathBuf {
         .ancestors()
         .nth(4)
         .unwrap()
-        .join("frame-identity-v2");
+        .join("frame-identity-v3");
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -139,13 +127,36 @@ fn make(path: &Path, rate: &str, encoder: &[&str], pts: Option<&str>, seconds: u
 }
 
 impl Fixture {
-    fn path(&self) -> PathBuf {
-        let dir = fixture_dir();
+    fn path(&self, open_gop: bool) -> PathBuf {
+        // AVFoundation rejects random access into the open GOPs written by
+        // libx264 here. Keep the B-frame reordering in both sets of fixtures.
+        let h264 = [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-g",
+            "24",
+            "-bf",
+            "3",
+            "-x264-params",
+            if open_gop {
+                "open-gop=1:b-adapt=0"
+            } else {
+                "open-gop=0:b-adapt=0"
+            },
+        ];
+        let encoder = self.encoder.unwrap_or(&h264);
+        let mut dir = fixture_dir();
+        if !open_gop && self.encoder.is_none() {
+            dir.push("closed-gop");
+            std::fs::create_dir_all(&dir).unwrap();
+        }
         let extension = if self.name == "av1" { "mp4" } else { "mov" };
         let path = dir.join(format!("{}.{extension}", self.name));
         if self.rotated {
             let plain = dir.join("unrotated.mov");
-            make(&plain, self.rate, self.encoder, None, 4, false);
+            make(&plain, self.rate, encoder, None, 4, false);
             if !path.is_file() {
                 let partial = partial_path(&path);
                 run(crate::util::ffmpeg_command()
@@ -159,7 +170,7 @@ impl Fixture {
             make(
                 &path,
                 self.rate,
-                self.encoder,
+                encoder,
                 self.pts,
                 if self.name == "cadence" { 64 } else { 4 },
                 self.offset,
@@ -275,7 +286,7 @@ fn ffmpeg_reader(path: &Path, duration: f64, fps: f64) -> VideoReader {
 fn numbered_frames_reach_ffmpeg_readers() {
     let mut mismatches = Vec::new();
     for fixture in FIXTURES {
-        let path = fixture.path();
+        let path = fixture.path(true);
         let (pts, end, start) = timestamps(&path);
         assert_eq!(start > 1.0, fixture.offset, "{}", fixture.name);
         let mut at_reader = ffmpeg_reader(&path, end, fixture.fps);
@@ -385,6 +396,14 @@ fn numbered_frames_match_across_irregular_excerpts() {
             "changed at {at}"
         );
         assert_eq!(picture_id(&out, false), want, "excerpt at {at}");
+        #[cfg(target_os = "macos")]
+        assert!(
+            pieces
+                .excerpt
+                .as_ref()
+                .is_some_and(|(_, reader)| reader.native.is_some()),
+            "excerpt at {at} should use AVFoundation"
+        );
         last = Some(want);
     }
 }
@@ -546,14 +565,14 @@ fn numbered_frames_reach_avfoundation_without_fallback() {
         .iter()
         .filter(|fixture| !fixture.offset && fixture.name != "av1")
     {
-        let path = fixture.path();
+        let path = fixture.path(false);
         let (pts, end, _) = timestamps(&path);
         let mut reader = crate::mac_media::Reader::open(&path, SIDE, SIDE).unwrap();
         let mut pixels = vec![0; FRAME_BYTES];
         for (index, at) in requests(&pts, end).into_iter().enumerate() {
             reader
                 .frame(at, &mut pixels, Order::Rgba, index != 0)
-                .unwrap();
+                .unwrap_or_else(|error| panic!("{} at {at}: {error}", fixture.name));
             let want = nearest(&pts, at);
             assert_eq!(
                 picture_id(&pixels, fixture.rotated),

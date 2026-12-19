@@ -472,9 +472,19 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
     [_reader addOutput:_output];
     // The video track's own end, not the asset's (a longer sound track would
     // make the range start after the last picture and the read fail).
-    double start = MIN(MAX(0, time), MAX(0, _end - _step));
-    _reader.timeRange = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(start, 600000),
-                                                  CMTimeMakeWithSeconds(MAX(_end, start + _step), 600000));
+    CMTime start = CMTimeMakeWithSeconds(MIN(MAX(0, time), MAX(0, _end - _step)), 600000);
+    if (start.value > 0) {
+        // AVAssetReader clips a picture spanning the range start and gives it
+        // the range's timestamp. Start on a sample boundary so a VFR picture
+        // keeps its PTS when choosing the nearest frame or crossing an excerpt.
+        AVSampleCursor *cursor = [_track makeSampleCursorWithPresentationTimeStamp:start];
+        if (cursor) {
+            CMTime pts = cursor.presentationTimeStamp;
+            start = CMTIME_IS_NUMERIC(pts) && CMTimeCompare(pts, start) <= 0
+                ? CMTimeMaximum(pts, kCMTimeZero) : kCMTimeZero;
+        }
+    }
+    _reader.timeRange = CMTimeRangeFromTimeToTime(start, CMTimeMakeWithSeconds(_end, 600000));
     return [_reader startReading];
 }
 // Whether a picture at `time` is an empty edit's filler. The filler starts the

@@ -26,10 +26,10 @@
 //!   on the GPU and streamed into FFmpeg, no browser at all (hundreds of frames
 //!   a second where a page draws a handful).
 //! - **WebKit** (`browser::webkit`): the Mac's own (its `encode` op makes the
-//!   video on VideoToolbox inside the helper), or WebKitGTK on Linux; never a
-//!   map, and on Linux never a page playing footage.
-//! - **Chrome** (`browser::chrome`), headless, for maps and wherever WebKit
-//!   isn't there or failed.
+//!   video on VideoToolbox inside the helper), or WebKitGTK on Linux, where
+//!   even maps can draw with it (`render::webkit_draws`).
+//! - **Chrome** (`browser::chrome`), headless, for pages unsuitable for WebKit
+//!   and wherever WebKit isn't there or failed.
 //!
 //! Every render's key (`code_key`) is Edit's runtime and faces (`RENDERER`),
 //! the frame it's drawn at and the code's files by content: the same as the

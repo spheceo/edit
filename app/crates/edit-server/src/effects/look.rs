@@ -664,7 +664,7 @@ pub fn draw_frames(
         )
     };
     let webkit =
-        super::render::webkit_draws(&dir) && !map && app.effects.browsers.webkit_helper().is_some();
+        super::render::webkit_draws(&dir, map) && app.effects.browsers.webkit_helper().is_some();
     let mut drawn = Vec::new();
     match draw(webkit, &mut drawn) {
         Ok(()) => {}

@@ -8,13 +8,12 @@
 //! drawn the first way that applies:
 //! - **Edit's compositor** (`edit_engine::fast_effect`): a folder of `scene.json` (text and solids) and no page, drawn
 //!   on the GPU and streamed straight into FFmpeg;
-//! - **WebKit** (`browser::webkit`): never a map, nor on Linux a WebGL page with footage (`webkit_draws`); there a
-//!   page with no WebGL (`chunks::software`) is drawn on the graphics card in the card's turn and on the CPU in a
-//!   software turn, and footage is decoded on the CPU (gst-libav); on a Mac the helper makes the video itself on
+//! - **WebKit** (`browser::webkit`), for the pages `webkit_draws` selects. On Linux, a page with no WebGL
+//!   (`chunks::software`) draws on the GPU in the card's turn and on the CPU in a software turn. GStreamer decodes
+//!   footage on the CPU (gst-libav). On a Mac the helper makes the video itself on
 //!   VideoToolbox (`encode`, plain first, stacked again only when a frame came out see-through), elsewhere it writes
 //!   straight RGBA frames into FFmpeg's input pipe;
-//! - **Chrome**, for maps and wherever WebKit isn't there or failed (a render failing in WebKit is drawn in Chrome,
-//!   one whose video WebKit can't play as soon as it says so).
+//! - **Chrome**, for pages `webkit_draws` leaves there, or when WebKit is unavailable or fails.
 //!
 //! What it makes is what effects.ts made: H.264 at the project's size and rate, BT.709 TV range, a keyframe every half
 //! second, no B-frames, at most twice the best export's bitrate; with see-through parts stacked (the picture with its
@@ -900,21 +899,31 @@ async fn draw_turn(
     Ok(out)
 }
 
-/// Whether WebKit draws effect folder `dir` here: everywhere but Linux, and there all but a WebGL page with footage in
-/// its folder, which has only ever been drawn in Chrome and stays there: WebKitGTK's WebGL drew desk-keon's graded
-/// desktop up to 48/255 darker at its edges than Chrome (Dec 18).
-pub fn webkit_draws(dir: &Path) -> bool {
-    if !cfg!(target_os = "linux") || chunks::software(dir) {
+/// Whether WebKit draws effect folder `dir` here. The Linux helper draws live 3D tiles as Chrome does, but its
+/// Canvas2D shadows differ on map-palmcoast and map-chula-vista. WebGL with footage also needs Chrome on Linux.
+/// Mac maps wait for a comparison through the Rust server.
+pub fn webkit_draws(dir: &Path, map: bool) -> bool {
+    if !cfg!(target_os = "linux") {
+        return !map;
+    }
+    if !map && chunks::software(dir) {
         return true;
     }
     let Ok(files) = super::files_in(dir) else {
         return false;
     };
-    !files.iter().any(|(name, ..)| {
+    !files.iter().any(|(name, size, _)| {
         let lower = name.to_ascii_lowercase();
         [".mp4", ".m4v", ".mov", ".webm", ".mkv"]
             .iter()
             .any(|kind| lower.ends_with(kind))
+            || (map
+                && [".html", ".htm", ".js", ".mjs"]
+                    .iter()
+                    .any(|kind| lower.ends_with(kind))
+                && (*size > 2 << 20
+                    || std::fs::read_to_string(dir.join(name))
+                        .map_or(true, |code| code.contains("shadowBlur"))))
     })
 }
 
@@ -1143,7 +1152,7 @@ fn draw(
         return Ok(Some(out));
     }
     let map = look::is_map(&dir);
-    let webkit = webkit_draws(&dir) && !map && app.effects.browsers.webkit_helper().is_some();
+    let webkit = webkit_draws(&dir, map) && app.effects.browsers.webkit_helper().is_some();
     let drawn = if webkit {
         match in_browser(app, render, frame, &out, true, ticket, software) {
             Ok(outcome) => Ok(outcome),
@@ -1712,6 +1721,22 @@ pub fn engine_of(page: &Page) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_map_with_canvas_shadows_draws_in_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(ENTRY),
+            r#"<script src="edit-map/map.js"></script><script src="roof.js"></script>"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("roof.js"), "map.glow(place);").unwrap();
+        assert_eq!(webkit_draws(dir.path(), true), cfg!(target_os = "linux"));
+        std::fs::write(dir.path().join("roof.js"), "ctx.shadowBlur = 90;").unwrap();
+        assert!(!webkit_draws(dir.path(), true));
+        std::fs::write(dir.path().join(ENTRY), r#"<script src="roof.js"></script>"#).unwrap();
+        assert!(webkit_draws(dir.path(), false));
+    }
 
     #[test]
     fn cache_cleanup_does_not_wait_for_a_render_registry_update() {

@@ -843,13 +843,26 @@ async fn a_page_is_rendered_in_webkit() {
 
     let id = project(&client, "WebKit", 320, 180, false).await;
     let dir = folder(&client, &id, "green-card");
+    // This fixture exercises map routing on Linux. The mock draws without loading Cesium or tiles.
+    let map = if cfg!(target_os = "linux") {
+        r#"<script src="edit-map/map.js"></script>"#
+    } else {
+        ""
+    };
     std::fs::write(
         dir.join("scene.html"),
-        "<!doctype html><body style=background:#0c0><script>window.duration = 1; window.seek = () => {};</script></body>",
+        format!("<!doctype html>{map}<body style=background:#0c0><script>window.duration = 1; window.seek = () => {{}};</script></body>"),
     )
     .unwrap();
     let media = added_unseen(&client, &id, "green-card", 1.0).await;
     place(&client, &id, "green-card", &media, 30).await;
+
+    let live = client.get(&format!("/api/projects/{id}/frame/10")).await;
+    assert_eq!(live.status, StatusCode::OK, "{}", live.text());
+    assert!(near(middle(&live.bytes), [0, 200, 0]));
+    let ops = std::fs::read_to_string(helper_dir.path().join("ops.log")).unwrap();
+    assert!(ops.lines().any(|op| op == "shot"), "{ops}");
+
     let started = client
         .post(&format!("/api/projects/{id}/effects/render"), json!({}))
         .await;

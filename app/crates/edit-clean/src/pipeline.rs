@@ -3,6 +3,8 @@
 //!
 //! Works identically on Linux and macOS on native NV12 [`Frame`]s.
 
+mod caption_mask;
+
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::hash::{Hash, Hasher};
@@ -1954,7 +1956,6 @@ fn compute_inpaint_geom(
     if rw == 0 || rh == 0 {
         return None;
     }
-
     // Scale context padding and inference crop down toward `a1-lumen`'s native ~540p training
     // resolution on 720p/1080p footage: 4× fewer MACs at 1080p AND wider effective receptive
     // field across large watermarks, while pixels outside the hole stay 100% native resolution.
@@ -2103,7 +2104,7 @@ fn prepare_inpaint_crop<'a>(
     mut plane_cache: Option<&mut FramePlaneCache>,
 ) -> Option<PreparedInpaint> {
     let (fw, fh) = (out.w, out.h);
-    let center_ext = lookup(0).2;
+    let (_, original, center_ext) = lookup(0);
     let geom = match cached_static_geom {
         Some(g) if center_ext.is_none() => g,
         _ => Arc::new(compute_inpaint_geom(
@@ -2112,7 +2113,7 @@ fn prepare_inpaint_crop<'a>(
             fw,
             fh,
             out.pts.seconds(),
-            Some(out),
+            Some(original),
             center_ext,
         )?),
     };
@@ -2672,6 +2673,21 @@ fn detection_masks_at(
     if rw == 0 || rh == 0 {
         return None;
     }
+    let mut censor_overlap = None;
+    if let Some((x0, y0, x1, _)) = frame
+        .filter(|_| d.manual && r.3 == h)
+        .and_then(caption_mask::bottom_censor)
+    {
+        let (left, right) = (x0.max(r.0), x1.min(r.2));
+        // A hand box following most of a censor bar would also repaint a strip of scene
+        // around it. Skip that box and let any independently detected text be cleaned.
+        if right.saturating_sub(left) * 3 >= (x1 - x0).max(rw) * 2 {
+            return None;
+        }
+        if left < right {
+            censor_overlap = Some((left - r.0, y0.max(r.1) - r.1, right - r.0));
+        }
+    }
     // Fill ONLY the union of individual active span boxes (not empty corners of their bounding
     // rect, so a wide line above a narrow centered line never clips a bottom-left GPS stamp).
     let mut mask = vec![false; rw * rh];
@@ -2704,6 +2720,13 @@ fn detection_masks_at(
             }
         }
     }
+    if let Some((left, top, right)) = censor_overlap {
+        for bits in std::iter::once(&mut mask).chain(glyph.as_mut()) {
+            for y in top..rh {
+                bits[y * rw + left..y * rw + right].fill(false);
+            }
+        }
+    }
     Some((r, mask, glyph))
 }
 
@@ -2717,6 +2740,9 @@ fn glyph_mask(f: &Frame, b: Rect) -> Option<Vec<bool>> {
     let (bw, bh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
     if bw < 8 || bh < 8 || f.uv.len() < w * (h / 2) {
         return None;
+    }
+    if let Some(outlined) = caption_mask::outlined_glyphs(f, (x0, y0, x1, y1)) {
+        return Some(outlined);
     }
     let bin = |x: usize, y: usize| -> usize {
         let c = (y / 2) * w + (x & !1);
@@ -3168,6 +3194,88 @@ mod tests {
             expand_subtitle_plate(&dark_wall, (140, 390, 500, 414)).is_none(),
             "flat unbounded dark wall must not trigger plate expansion"
         );
+    }
+
+    #[test]
+    fn outlined_caption_in_a_loose_box_leaves_bright_scene_detail() {
+        let (w, h) = (384, 216);
+        let mut f = frame(w, h, 0);
+        // As in czs45 at 1:04, two lines of white and saturated red text cross a dark
+        // shirt and reflective objects. The wide OCR box also covers scene highlights.
+        for y in 126..182 {
+            f.y[y * w + 222..y * w + 274].fill(210);
+        }
+        let glyphs = [
+            (100, 140),
+            (116, 140),
+            (132, 140),
+            (148, 140),
+            (124, 166),
+            (140, 166),
+        ];
+        for (i, &(x, y)) in glyphs.iter().enumerate() {
+            for row in y - 2..y + 14 {
+                f.y[row * w + x - 2..row * w + x + 10].fill(17);
+            }
+            for row in y..y + 12 {
+                f.y[row * w + x..row * w + x + 8].fill(if i < 4 { 66 } else { 230 });
+            }
+            if i < 4 {
+                for row in y / 2..(y + 12) / 2 {
+                    for x in (x..x + 8).step_by(2) {
+                        f.uv[row * w + x + 1] = 218;
+                    }
+                }
+            }
+        }
+
+        let b = (86, 124, 284, 184);
+        let mask = glyph_mask(&f, b).expect("outlined caption");
+        let marked = |x, y| mask[(y - b.1) * (b.2 - b.0) + x - b.0];
+        for (x, y) in glyphs {
+            assert!(marked(x + 4, y + 6), "glyph at {x}, {y}");
+        }
+        assert!(!marked(248, 154), "a scene highlight is not ink");
+        assert!(!marked(110, 160), "keep the scene between the lines");
+    }
+
+    #[test]
+    fn bottom_censor_stays_out_of_a_manual_inpaint_hole() {
+        let (w, h) = (384, 216);
+        let mut f = frame(w, h, 0);
+        // The source censor in czs45 changes position and clips against the bottom of
+        // the frame. A hand-drawn box cuts across part of it from above.
+        for y in 198..h {
+            f.y[y * w + 84..y * w + 250].fill(16);
+        }
+        let region = crate::CustomRegion {
+            bbox: [70., 180., 290., h as f64],
+            start: Some(0.),
+            end: Some(1.),
+            method: Some(Method::Inpaint),
+            id: None,
+            subs: false,
+            track: false,
+        };
+        let model = Inpainter::builtin("a1-lumen").unwrap().unwrap();
+        let d = region.to_detection(1, (w, h));
+        assert!(compute_inpaint_geom(&model, &d, w, h, 0., Some(&f), None).is_none());
+
+        let d = crate::CustomRegion {
+            bbox: [146., 180., 320., h as f64],
+            ..region
+        }
+        .to_detection(1, (w, h));
+        let g = compute_inpaint_geom(&model, &d, w, h, 0., Some(&f), None).expect("inpaint crop");
+        let in_hole = |x, y| g.center_hole[(y - g.cy0) * g.cw + x - g.cx0];
+        assert!(in_hole(150, 186));
+        assert!(in_hole(260, h - 1));
+        assert!(!in_hole(150, 198));
+        assert!(!in_hole(150, h - 1));
+
+        // The full width black matte is a different overlay.
+        f.y[198 * w..].fill(16);
+        assert!(caption_mask::bottom_censor(&f).is_none());
     }
 
     #[test]

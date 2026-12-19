@@ -536,7 +536,7 @@ fn to_jpeg(source: &Path, dir: &Path, media: &str) -> Result<Vec<u8>, String> {
             .arg(&out);
         command
     } else {
-        let mut command = std::process::Command::new(crate::config::tool("ffmpeg"));
+        let mut command = edit_engine::util::ffmpeg_command();
         command
             .args(["-v", "error", "-nostdin", "-y", "-i"])
             .arg(source)

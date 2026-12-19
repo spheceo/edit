@@ -2,10 +2,13 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { createServer as createHttpServer, request as createRequest, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { join } from "node:path";
+import { promisify } from "node:util";
+import { brotliCompress, constants } from "node:zlib";
 import { defineConfig, type Plugin } from "vite";
 
 const server = process.env.EDIT_SERVER ?? "http://127.0.0.1:7700";
@@ -118,6 +121,25 @@ function tailscaleHttps(): { cert: Buffer; key: Buffer; name: string } | undefin
 }
 
 const https = tailscaleHttps();
+
+/** Compress immutable preview assets once, so the first editor waits only for the transfer. */
+function precompressAssets(): Plugin {
+  const compress = promisify(brotliCompress);
+  return {
+    name: "edit-precompress-assets",
+    apply: "build",
+    async writeBundle({ dir }, bundle) {
+      if (!dir) return;
+      const files = Object.keys(bundle).filter((file) => /^assets\/.+\.(js|css|wasm)$/.test(file));
+      await Promise.all(files.map(async (file) => {
+        const path = join(dir, file);
+        const data = await readFile(path);
+        const encoded = await compress(data, { params: { [constants.BROTLI_PARAM_QUALITY]: 6 } });
+        await writeFile(`${path}.br`, encoded);
+      }));
+    },
+  };
+}
 if (https) console.log(`\n  Edit (secure, WebGPU on): https://${https.name}:5173  (http://${hostname().split(".")[0].toLowerCase()}:5173 redirects here)\n`);
 
 /**
@@ -172,7 +194,7 @@ function reloadOnCoreChange(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), reloadOnCoreChange(), ...(https ? [httpRedirect(https.name)] : [])],
+  plugins: [react(), tailwindcss(), reloadOnCoreChange(), precompressAssets(), ...(https ? [httpRedirect(https.name)] : [])],
   // The relay's code is tested here too; the Workers runtime's modules aren't.
   resolve: {
     alias: {

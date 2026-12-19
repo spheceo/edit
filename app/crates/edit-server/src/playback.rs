@@ -10,6 +10,7 @@
 //! carries on from its chunks after). It runs as background work (a low-priority thread, the engine's quiet decoders).
 //! The viewer's playhead's chunk is made first (`Plan.focus`), and the viewer plays each chunk as it lands
 //! (playback_stream.rs), a phone through HLS once the chunk holding its frame can be played (`hls`).
+//! A Mac render that stops advancing on VideoToolbox retries once as a whole file with libx264.
 //!
 //! The file is `<cache>/playback/<project>.mp4`, what it shows kept beside it (`<project>.json`: its revision, its
 //! picture's hash and its stamp), so a restart still knows; the status says which revision it shows, and the viewer
@@ -70,6 +71,8 @@ pub struct Made {
     pub stamp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heard: Option<bool>,
+    #[serde(default)]
+    whole: bool,
     /// The picture-specific R2 object, when made elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -83,6 +86,7 @@ struct Running {
     cancel: Arc<AtomicBool>,
     started: u64,
     heard: Option<bool>,
+    stream: bool,
     /// Waiting for its place among the exports.
     waiting: Option<&'static str>,
     preparing: bool,
@@ -407,7 +411,7 @@ fn status_in(app: &App, state: &mut State, id: &str) -> Status {
             rev: Some(running.rev),
             progress: running.progress,
             url: url_for(running.rev),
-            stream: true,
+            stream: running.stream,
             note: running.preparing.then_some("preparing"),
             hls,
             hls_start_frame: running.hls_start,
@@ -428,7 +432,7 @@ fn status_in(app: &App, state: &mut State, id: &str) -> Status {
             rev: Some(ready.rev),
             progress: 1.0,
             url,
-            stream: ready.key.is_none(),
+            stream: ready.key.is_none() && !ready.whole,
             ..base
         };
     }
@@ -645,6 +649,7 @@ fn next(app: &Arc<App>) {
             cancel: Arc::new(AtomicBool::new(false)),
             started: now_ms(),
             heard: None,
+            stream: true,
             waiting: (cut::script_id(&id).is_none() && crate::cloud_media::cloud_project(app, &id))
                 .then_some("preview"),
             preparing: false,
@@ -689,6 +694,7 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
     };
     let hash = picture_hash(&project);
     let mut found = None;
+    let mut whole = false;
     let outcome =
         (|| -> Result<bool, String> {
             std::fs::create_dir_all(app.store.cache_dir().join("playback"))
@@ -753,6 +759,7 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
                         id,
                         &file(app, id),
                         &previous_file(app, id),
+                        before.whole,
                     )
                 {
                     let _ = write_atomic(
@@ -766,7 +773,7 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
             }
             let rendered = render(app, &project, &cancel);
             drop(place);
-            rendered?;
+            whole = rendered?;
             Ok(!cancel.load(Ordering::Acquire))
         })();
     match outcome {
@@ -784,6 +791,7 @@ fn run(app: &Arc<App>, id: &str, rev: u64, project: Project) {
                 hash: hash.clone(),
                 stamp: format!("{hash}-{}", base36(now_ms())),
                 heard,
+                whole,
                 key: key.clone(),
             };
             let mut state = app.playback.state.lock();
@@ -999,10 +1007,10 @@ fn update(app: &App, cancel: &Arc<AtomicBool>, change: impl FnOnce(&mut Running)
 }
 
 /// The render itself: planned, then the engine watched to its end (stopped when it stands still, never waited on
-/// for ever once stopped: it holds an export's place).
-fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+/// for ever once stopped: it holds an export's place). Returns true when playback serves the whole file.
+fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result<bool, String> {
     if cancel.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(false);
     }
     crate::cloud_media::restore_stills_blocking(app, project);
     let output = file(app, &project.id);
@@ -1024,101 +1032,164 @@ fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result
     });
     publish(app, &project.id);
     if cancel.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(false);
     }
     let sounds = crate::exports::sound::prepare(app, &own, &plan, true, cancel, |_, _| {
         publish(app, &project.id);
     });
     if cancel.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(false);
     }
-    let (sender, heard_from) = mpsc::channel::<Heard>();
-    let cache = app.store.cache_dir();
-    std::thread::Builder::new()
-        .name(format!("smooth playback engine {}", project.id))
-        .spawn({
-            let cancel = Arc::clone(cancel);
-            let (own, options, plan, output) = (own, options, plan, output);
-            move || {
-                edit_engine::util::background_thread();
-                let progress_to = sender.clone();
-                let _pins = sounds.pins;
-                let contents = crate::exports::contents_of(&own);
-                let result = edit_engine::util::catch("smooth playback's render", || {
-                    edit_engine::media::as_background(|| {
-                        edit_engine::render::export_file_of(
-                            &own,
-                            &options,
-                            &plan,
-                            &output,
-                            &cache,
-                            &sounds.paths,
-                            &contents,
-                            &cancel,
-                            |progress| {
-                                let _ = progress_to.send(Heard::Progress(progress));
-                            },
-                        )
-                    })
-                })
-                .and_then(|result| result);
-                let _ = sender.send(Heard::Done(result));
-            }
-        })
-        .map_err(|error| format!("couldn't start its render: {error}"))?;
+    let sounds = Arc::new(sounds);
     let stall = Duration::from_millis(app.exports.tune.stall_ms.load(Ordering::Relaxed));
     let abandon = Duration::from_millis(app.exports.tune.abandon_ms.load(Ordering::Relaxed));
+    let cache = app.store.cache_dir();
     let from = focus.unwrap_or(0);
-    let mut moved = Instant::now();
-    let mut stopped_at: Option<Instant> = None;
-    let mut stalled = false;
-    let mut last = -1.0_f32;
+    let mut options = options;
+    let mut whole = false;
     loop {
-        match heard_from.recv_timeout(Duration::from_millis(250)) {
-            Ok(Heard::Progress(progress)) => {
-                if progress != last {
-                    last = progress;
+        let hardware = cfg!(target_os = "macos") && options.hardware;
+        let (sender, heard_from) = mpsc::channel::<Heard>();
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        std::thread::Builder::new()
+            .name(format!("smooth playback engine {}", project.id))
+            .spawn({
+                let worker_stop = Arc::clone(&worker_stop);
+                let sounds = Arc::clone(&sounds);
+                let (own, options, plan, output, cache) = (
+                    own.clone(),
+                    options.clone(),
+                    plan.clone(),
+                    output.clone(),
+                    cache.clone(),
+                );
+                move || {
+                    edit_engine::util::background_thread();
+                    let contents = crate::exports::contents_of(&own);
+                    let result = edit_engine::util::catch("smooth playback's render", || {
+                        edit_engine::media::as_background(|| {
+                            edit_engine::render::export_file_of(
+                                &own,
+                                &options,
+                                &plan,
+                                &output,
+                                &cache,
+                                &sounds.paths,
+                                &contents,
+                                &worker_stop,
+                                |progress| {
+                                    let _ = sender.send(Heard::Progress(progress));
+                                },
+                            )
+                        })
+                    })
+                    .and_then(|result| result);
+                    let _ = sender.send(Heard::Done(result));
+                }
+            })
+            .map_err(|error| format!("couldn't start its render: {error}"))?;
+
+        // A software retry uses its own partial file. A whole render also avoids
+        // the chunk lock the old thread can hold while unwinding inside AVFoundation.
+        let limit = if hardware {
+            stall.min(Duration::from_secs(60))
+        } else {
+            stall
+        };
+        let retry = watch_render(
+            heard_from,
+            cancel,
+            &worker_stop,
+            (limit, abandon),
+            hardware,
+            |progress| {
+                if let Some(progress) = progress {
+                    let progress = PREPARING_SHARE + (1.0 - PREPARING_SHARE) * f64::from(progress);
+                    update(app, cancel, |running| running.progress = progress);
+                    publish_soon(app, &project.id);
+                }
+                if !whole {
+                    find_playable(app, &project.id, cancel, from);
+                }
+            },
+        )?;
+        if !retry || cancel.load(Ordering::Acquire) {
+            return Ok(whole);
+        }
+        crate::diag::warn(
+            "playback",
+            &format!(
+                "{}: smooth playback stopped advancing for {}s with VideoToolbox; using libx264",
+                project.name,
+                limit.as_secs()
+            ),
+        );
+        options.hardware = false;
+        whole = true;
+        update(app, cancel, |running| {
+            running.stream = false;
+            running.hls_start = None;
+            running.progress = PREPARING_SHARE;
+        });
+        publish(app, &project.id);
+    }
+}
+
+/// Waits for progress, completion, a request to stop, or the watchdog. A true
+/// result asks for software once the stalled hardware attempt has been cancelled.
+fn watch_render(
+    heard: mpsc::Receiver<Heard>,
+    stop: &AtomicBool,
+    worker_stop: &AtomicBool,
+    (stall, abandon): (Duration, Duration),
+    retry_in_software: bool,
+    mut observe: impl FnMut(Option<f32>),
+) -> Result<bool, String> {
+    let mut moved = Instant::now();
+    let mut stopped_at = None;
+    let mut stalled = false;
+    let mut last = None;
+    loop {
+        if let Some(since) = stopped_at {
+            if Instant::now().duration_since(since) >= abandon {
+                break;
+            }
+        } else if stop.load(Ordering::Acquire) || moved.elapsed() >= stall {
+            stalled = !stop.load(Ordering::Acquire);
+            worker_stop.store(true, Ordering::Release);
+            if stalled && retry_in_software {
+                return Ok(true);
+            }
+            stopped_at = Some(Instant::now());
+        }
+        match heard.recv_timeout(Duration::from_millis(250)) {
+            Ok(Heard::Progress(progress)) if stopped_at.is_none() => {
+                if last != Some(progress) {
+                    last = Some(progress);
                     moved = Instant::now();
                 }
-                let whole = PREPARING_SHARE + (1.0 - PREPARING_SHARE) * f64::from(progress);
-                update(app, cancel, |running| running.progress = whole);
-                find_playable(app, &project.id, cancel, from);
-                publish_soon(app, &project.id);
+                observe(Some(progress));
             }
-            Ok(Heard::Done(result)) => {
-                if stalled {
-                    return Err(
-                        "its render stopped moving; it's made again when watched".to_owned()
-                    );
-                }
-                return match result {
-                    Err(_) if cancel.load(Ordering::Acquire) => Ok(()),
-                    other => other,
+            Ok(Heard::Progress(_)) => {}
+            Ok(Heard::Done(result)) if !stalled => {
+                return if stop.load(Ordering::Acquire) {
+                    Ok(false)
+                } else {
+                    result.map(|()| false)
                 };
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                find_playable(app, &project.id, cancel, from);
-                if cancel.load(Ordering::Acquire) || stalled {
-                    let since = *stopped_at.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= abandon {
-                        crate::diag::warn(
-                            "playback",
-                            &format!("{}: smooth playback's render didn't end once stopped; left to itself", project.name),
-                        );
-                        return Err(
-                            "its render stopped moving; it's made again when watched".to_owned()
-                        );
-                    }
-                } else if moved.elapsed() >= stall {
-                    stalled = true;
-                    stopped_at = Some(Instant::now());
-                    cancel.store(true, Ordering::Release);
-                }
-            }
+            Ok(Heard::Done(_)) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) if stopped_at.is_none() => observe(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("its render ended without a word".to_owned());
             }
         }
+    }
+    if stop.load(Ordering::Acquire) {
+        Ok(false)
+    } else {
+        Err("its render stopped moving; it's made again when watched".to_owned())
     }
 }
 
@@ -1221,11 +1292,9 @@ fn served(app: &App, id: &str, rev: u64) -> Option<Found> {
     let live = cut::live(app, id);
     let fps = live.as_ref().map_or(30.0, |live| live.project.fps());
     let mut state = app.playback.state.lock();
-    if let Some(running) = state
-        .running
-        .as_ref()
-        .filter(|running| running.project == id && running.waiting.is_none() && running.rev == rev)
-    {
+    if let Some(running) = state.running.as_ref().filter(|running| {
+        running.project == id && running.stream && running.waiting.is_none() && running.rev == rev
+    }) {
         return Some(Found {
             output: file(app, id),
             heard: running.heard.unwrap_or(true),
@@ -1242,7 +1311,7 @@ fn served(app: &App, id: &str, rev: u64) -> Option<Found> {
                 .as_ref()
                 .is_some_and(|live| live.rev == rev && done.hash == picture_hash(&live.project));
         if current {
-            return Some(Found {
+            return (!done.whole).then(|| Found {
                 output: file(app, id),
                 heard: done.heard.unwrap_or(true),
                 fps,
@@ -1252,7 +1321,7 @@ fn served(app: &App, id: &str, rev: u64) -> Option<Found> {
         }
     }
     let previous = previous_record(app, id)?;
-    (previous.rev == rev && is_file(&previous_file(app, id))).then(|| Found {
+    (previous.rev == rev && !previous.whole && is_file(&previous_file(app, id))).then(|| Found {
         output: previous_file(app, id),
         heard: previous.heard.unwrap_or(true),
         fps,
@@ -1468,12 +1537,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_stalled_playback_encoder_cancels_only_the_hardware_attempt() {
+        let (sender, heard) = mpsc::channel();
+        sender.send(Heard::Progress(0.25)).unwrap();
+        sender.send(Heard::Progress(0.25)).unwrap();
+        let stop = AtomicBool::new(false);
+        let worker_stop = AtomicBool::new(false);
+        let retry = watch_render(
+            heard,
+            &stop,
+            &worker_stop,
+            (Duration::from_millis(10), Duration::from_secs(10)),
+            true,
+            |_| {},
+        );
+        assert_eq!(retry, Ok(true));
+        assert!(worker_stop.load(Ordering::Acquire));
+        assert!(!stop.load(Ordering::Acquire));
+
+        let (sender, heard) = mpsc::channel();
+        sender.send(Heard::Done(Ok(()))).unwrap();
+        assert_eq!(
+            watch_render(
+                heard,
+                &stop,
+                &AtomicBool::new(false),
+                (Duration::from_secs(10), Duration::from_secs(10)),
+                false,
+                |_| {},
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
     fn cloud_records_are_bound_to_one_project_and_picture() {
         let mut made = Made {
             rev: 1,
             hash: "0123456789abcdef".into(),
             stamp: "v".into(),
             heard: None,
+            whole: false,
             key: Some("edit/exports/playback/a_b/0123456789abcdef.mp4".into()),
         };
         assert!(matches_picture("a b", &made));

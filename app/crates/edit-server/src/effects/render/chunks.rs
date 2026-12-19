@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn restart_keeps_finished_chunks_and_rebuilds_only_the_missing_tail() {
-        if std::process::Command::new(crate::config::tool("ffmpeg"))
+        if edit_engine::util::ffmpeg_command()
             .arg("-version")
             .output()
             .is_err()

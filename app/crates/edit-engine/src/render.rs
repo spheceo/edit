@@ -12,6 +12,7 @@
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -516,11 +517,14 @@ mod refused {
 
 /// Sequential reader for one source that restarts on jumps: AVFoundation on
 /// the Mac, FFmpeg for what it can't read (and elsewhere), ImageIO for stills.
+/// An awaited FFmpeg picture gets ten seconds for a cold or cloud seek.
+/// A second stall at that position is reported and the source cools down.
 pub(crate) struct VideoReader {
     pub(crate) source: Source,
     pub(crate) width: u32,
     pub(crate) height: u32,
     child: Option<(crate::util::Watched, ChildStdout)>,
+    sleep: SleepStamp,
     #[cfg(target_os = "macos")]
     native: Option<crate::mac_media::Reader>,
     #[cfg(target_os = "macos")]
@@ -598,6 +602,7 @@ impl VideoReader {
             width,
             height,
             child: None,
+            sleep: SleepStamp::now(),
             #[cfg(target_os = "macos")]
             native: None,
             #[cfg(target_os = "macos")]
@@ -869,6 +874,21 @@ impl VideoReader {
         Ok(())
     }
 
+    fn restart_after_wake(&mut self) {
+        self.reopen_if_slept(SleepStamp::now());
+    }
+
+    fn reopen_if_slept(&mut self, now: SleepStamp) {
+        if self.sleep.woke(now) {
+            self.stop();
+            #[cfg(target_os = "macos")]
+            {
+                self.native = None;
+            }
+        }
+        self.sleep = now;
+    }
+
     fn decode_still(&mut self) -> Result<(), String> {
         self.frame.resize(self.source.bytes(), 0);
         #[cfg(target_os = "macos")]
@@ -948,6 +968,7 @@ impl VideoReader {
 
     /// Frame covering `time` (seconds into the source), into the reader's own buffer.
     pub(crate) fn frame_at(&mut self, time: f64) -> Result<&[u8], String> {
+        self.restart_after_wake();
         self.forward = self
             .position
             .is_some_and(|position| position <= time + 1e-6 && time - position <= 2.0);
@@ -1002,6 +1023,7 @@ impl VideoReader {
         out: WriteOnly<'_, [u8]>,
         if_changed: bool,
     ) -> Result<bool, String> {
+        self.restart_after_wake();
         let read = self.read_into(time, out, if_changed);
         if read.is_err() {
             self.failed = true;
@@ -1123,6 +1145,47 @@ impl VideoReader {
     }
 
     fn read_ffmpeg(&mut self, time: f64) -> Result<(), String> {
+        self.read_ffmpeg_with_limit(time, PICTURE_WAIT)
+    }
+
+    fn read_ffmpeg_with_limit(&mut self, time: f64, limit: Duration) -> Result<(), String> {
+        let mut retry = true;
+        loop {
+            match self.read_ffmpeg_once(time, limit) {
+                Ok(()) => return Ok(()),
+                Err(DecodeWait::Failed(error)) => {
+                    self.stop();
+                    return Err(error);
+                }
+                Err(reason) => {
+                    self.stop();
+                    self.sleep = SleepStamp::now();
+                    if !retry {
+                        let source = &self.source.key.path;
+                        let now = Instant::now();
+                        let mut stalled = stalled_sources().lock();
+                        stalled.retain(|_, until| *until > now);
+                        stalled.insert(source.clone(), now + PICTURE_WAIT);
+                        let name = if crate::util::is_url(source) {
+                            "cloud footage".into()
+                        } else {
+                            source.to_string_lossy()
+                        };
+                        return Err(match reason {
+                            DecodeWait::Timeout => format!(
+                                "FFmpeg stalled twice reading {name} at {time:.3}s (no complete frame within {}s)",
+                                limit.as_secs()
+                            ),
+                            _ => format!("FFmpeg was interrupted again while reading {name} at {time:.3}s"),
+                        });
+                    }
+                    retry = false;
+                }
+            }
+        }
+    }
+
+    fn read_ffmpeg_once(&mut self, time: f64, limit: Duration) -> Result<(), DecodeWait> {
         crate::util::check_cancel()?;
         let fps = self.source.fps;
         // Index 0 is the frame at `start`; the one wanted is the nearest to `time`.
@@ -1135,6 +1198,17 @@ impl VideoReader {
             // Already past it: the frame held now is index `next_index - 1`.
             || (self.next_index > 0 && wanted < self.next_index - 1)
         {
+            if stalled_sources()
+                .lock()
+                .get(&self.source.key.path)
+                .is_some_and(|until| *until > Instant::now())
+            {
+                return Err(
+                    "FFmpeg recently stalled twice on this source; try again in a few seconds"
+                        .to_owned()
+                        .into(),
+                );
+            }
             self.restart(time)?;
         }
         self.frame.resize(self.source.bytes(), 0);
@@ -1145,21 +1219,15 @@ impl VideoReader {
             let Some((child, stdout)) = self.child.as_mut() else {
                 break;
             };
-            match stdout.read_exact(&mut self.spare) {
-                Ok(()) => {
+            let wait = FrameWait::new(limit, self.sleep);
+            match wait.read(stdout, &mut self.spare)? {
+                true => {
                     std::mem::swap(&mut self.frame, &mut self.spare);
                     self.has_frame = true;
                     self.next_index += 1;
                 }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof && self.has_frame =>
-                {
-                    if !child.wait().map_err(|error| error.to_string())?.success() {
-                        return Err(format!(
-                            "decoder failed for {}",
-                            self.source.key.path.display()
-                        ));
-                    }
+                false if self.has_frame => {
+                    wait.check_exit(child)?;
                     // End of source: hold the last frame.
                     self.eof = true;
                     break;
@@ -1171,21 +1239,16 @@ impl VideoReader {
                 // of the edit failed where a chunk began inside one): the seek
                 // lands past the last frame and nothing comes. Start earlier,
                 // twice as far each time, and hold the last frame there is.
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof
-                        && back <= 64.0
-                        && self.start > 0.0 =>
-                {
+                false if back <= 64.0 && self.start > 0.0 => {
+                    wait.check_exit(child)?;
                     let earlier = (self.start - back).max(0.0);
                     back *= 2.0;
                     self.restart(earlier)?;
                     want = target(self);
                 }
-                Err(error) => {
-                    return Err(format!(
-                        "could not decode {}: {error}",
-                        self.source.key.path.display()
-                    ));
+                false => {
+                    wait.check_exit(child)?;
+                    return Err("FFmpeg returned no picture".to_owned().into());
                 }
             }
         }
@@ -1195,6 +1258,134 @@ impl VideoReader {
     fn stop(&mut self) {
         if let Some((mut child, _)) = self.child.take() {
             child.stop();
+        }
+    }
+}
+
+const PICTURE_WAIT: Duration = Duration::from_secs(10);
+
+fn stalled_sources() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    static STALLED: std::sync::OnceLock<Mutex<HashMap<PathBuf, Instant>>> =
+        std::sync::OnceLock::new();
+    STALLED.get_or_init(Mutex::default)
+}
+
+#[derive(Clone, Copy)]
+struct SleepStamp(u64, u64);
+
+impl SleepStamp {
+    fn now() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            // MONOTONIC_RAW includes system sleep; UPTIME_RAW counts only time
+            // awake. Scheduling delays and wall-clock changes affect neither gap.
+            fn nanos(clock: libc::clockid_t) -> u64 {
+                let mut at = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // Both clocks are supported on macOS; the pointer is writable.
+                unsafe { libc::clock_gettime(clock, &mut at) };
+                at.tv_sec as u64 * 1_000_000_000 + at.tv_nsec as u64
+            }
+            let before = nanos(libc::CLOCK_UPTIME_RAW);
+            let continuous = nanos(libc::CLOCK_MONOTONIC_RAW);
+            let after = nanos(libc::CLOCK_UPTIME_RAW);
+            // Bracket the gap so preemption between clock reads can't look like sleep.
+            Self(
+                continuous.saturating_sub(after),
+                continuous.saturating_sub(before),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self(0, 0)
+    }
+
+    fn woke(self, now: Self) -> bool {
+        now.0.saturating_sub(self.1) >= 250_000_000
+    }
+}
+
+enum DecodeWait {
+    Timeout,
+    Wake,
+    Failed(String),
+}
+
+impl From<String> for DecodeWait {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+struct FrameWait {
+    until: Instant,
+    sleep: SleepStamp,
+}
+
+impl FrameWait {
+    fn new(limit: Duration, sleep: SleepStamp) -> Self {
+        Self {
+            until: Instant::now() + limit,
+            sleep,
+        }
+    }
+
+    fn remaining(&self) -> Result<Duration, DecodeWait> {
+        crate::util::check_cancel()?;
+        if self.sleep.woke(SleepStamp::now()) {
+            return Err(DecodeWait::Wake);
+        }
+        let remaining = self.until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(DecodeWait::Timeout);
+        }
+        Ok(remaining.min(Duration::from_millis(100)))
+    }
+
+    /// Waits for the full picture, stdout EOF, cancellation, wake or the deadline.
+    fn read(&self, stdout: &mut ChildStdout, mut frame: &mut [u8]) -> Result<bool, DecodeWait> {
+        let mut pipe = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while !frame.is_empty() {
+            let ms = self.remaining()?.as_millis().max(1) as i32;
+            // The pipe belongs exclusively to this decoder and is valid throughout.
+            match unsafe { libc::poll(&mut pipe, 1, ms) } {
+                0 => continue,
+                -1 => {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error.to_string().into());
+                }
+                _ => {}
+            }
+            let _ = self.remaining()?;
+            match stdout.read(frame) {
+                Ok(0) => return Ok(false),
+                Ok(n) => frame = &mut frame[n..],
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.to_string().into()),
+            }
+        }
+        Ok(true)
+    }
+
+    /// EOF alone isn't completion: the child may still be stuck shutting down.
+    fn check_exit(&self, child: &mut crate::util::Watched) -> Result<(), DecodeWait> {
+        loop {
+            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("FFmpeg decoder {status}").into())
+                };
+            }
+            std::thread::sleep(self.remaining()?.min(Duration::from_millis(10)));
         }
     }
 }
@@ -7601,6 +7792,71 @@ mod tests {
             .as_ref()
             .is_some_and(|(_, inner)| !inner.native_failed));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_silent_ffmpeg_is_restarted_at_the_asked_frame() {
+        let dir = temp_dir("silent-decoder");
+        let path = frame_counter(&dir);
+        let mut reader = VideoReader::analysis_at(&path, 64, 36, 30.0);
+        let time = 12.0 / 30.0;
+        // Stop a real child before it can open its input or produce a frame.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "kill -STOP $$; exec ffmpeg -version"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let stdout = child.stdout.take().unwrap();
+        reader.spare.resize(reader.source.bytes(), 0);
+        reader.child = Some((crate::util::Watched::new(child), stdout));
+        reader.start = time;
+        reader
+            .read_ffmpeg_with_limit(time, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(counted(&reader.frame), 12);
+        assert_ne!(reader.child.as_ref().unwrap().0.child.id() as i32, pid);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        drop(reader);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_wake_discards_a_suspended_decoder_before_the_next_seek() {
+        let dir = temp_dir("waking-decoder");
+        let path = frame_counter(&dir);
+        let mut reader = VideoReader::analysis_at(&path, 64, 36, 30.0);
+        reader.read_ffmpeg(0.0).unwrap();
+        let pid = reader.child.as_ref().unwrap().0.child.id() as i32;
+        // A real child with the same time gap the two clocks show after sleep.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let after = reader.sleep.1 + 1_000_000_000;
+        reader.reopen_if_slept(SleepStamp(after, after));
+        assert!(reader.child.is_none());
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        reader.sleep = SleepStamp::now();
+        reader.read_ffmpeg(9.0 / 30.0).unwrap();
+        assert_eq!(counted(&reader.frame), 9);
+        drop(reader);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_source_that_stalls_twice_reports_the_failure_and_cools_down() {
+        let dir = temp_dir("twice-stalled-decoder");
+        let path = dir.join("blocked-input.mp4");
+        // Nobody opens the write end, so both real children make no progress.
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut reader = VideoReader::analysis_at(&path, 64, 36, 30.0);
+        let error = reader
+            .read_ffmpeg_with_limit(0.5, Duration::from_millis(100))
+            .unwrap_err();
+        assert!(error.contains("FFmpeg stalled twice"), "{error}");
+        assert!(reader.child.is_none());
+        let retry = reader.read_ffmpeg(0.5).unwrap_err();
+        assert!(retry.contains("recently stalled twice"), "{retry}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// FFmpeg's reader (cloud originals, URL sources) shows the frame nearest

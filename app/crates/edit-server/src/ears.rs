@@ -149,7 +149,7 @@ pub async fn live_side(input: &str, spans: &[(f64, f64)]) -> Result<Option<Sound
         filter = format!("aselect='{}',{filter}", parts.join("+"));
     }
     let path = Path::new(input);
-    let mut command = tokio::process::Command::new(edit_engine::util::ffmpeg());
+    let mut command = tokio::process::Command::from(edit_engine::util::ffmpeg_command());
     command.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
     if edit_engine::util::is_url(path) {
         command.args(["-protocol_whitelist", edit_engine::util::protocols(path)]);
@@ -285,7 +285,7 @@ mod tests {
     async fn the_side_with_the_sound_is_measured_from_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("left.wav");
-        let made = std::process::Command::new(edit_engine::util::ffmpeg())
+        let made = edit_engine::util::ffmpeg_command()
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg("aevalsrc='0.3*sin(2*PI*440*t)|0':s=48000:d=3")
             .arg(&path)

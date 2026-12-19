@@ -44,7 +44,7 @@ async fn download(
     path: &Path,
 ) -> Result<(), String> {
     if let Some(key) = whole {
-        let mut command = tokio::process::Command::new(crate::config::tool("ffmpeg"));
+        let mut command = tokio::process::Command::from(edit_engine::util::ffmpeg_command());
         command
             .kill_on_drop(true)
             .args([

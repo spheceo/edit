@@ -347,8 +347,11 @@ pub fn run_background(command: &mut Command) -> Result<Vec<u8>, String> {
 
 /// [`run_background`], or never stopped for an export when `pause` is `Never`.
 pub fn run_paused(command: &mut Command, pause: Pause) -> Result<Vec<u8>, String> {
-    run_watched(command, pause, None)
+    run_watched(command, pause, None, |_| {})
 }
+
+#[cfg(target_os = "macos")]
+const HARDWARE_FRAME_WAIT: Duration = Duration::from_secs(60);
 
 // FFmpeg can keep reporting the same frame while VideoToolbox is wedged.
 // Count only advancing frames, and allow a fresh interval after a pause.
@@ -387,11 +390,11 @@ fn run_watched(
     command: &mut Command,
     pause: Pause,
     mut watch: Option<&mut FrameWatch>,
+    mut progress: impl FnMut(u64),
 ) -> Result<Vec<u8>, String> {
-    // A stopped job in its own process group gets SIGHUP and SIGCONT from
-    // the kernel when Edit exits (even SIGKILL). FFmpeg defaults to exiting
-    // on HUP. In Edit's own group a stopped child could stay stopped forever.
-    if pause != Pause::Never {
+    // Where there's no media guard, an orphaned group with a stopped job
+    // gets SIGHUP and SIGCONT from the kernel.
+    if !crate::util::guard_media_child(command) && pause != Pause::Never {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
@@ -456,7 +459,8 @@ fn run_watched(
             self.set(false);
         }
     }
-    let mut paused = Paused(child.id() as i32, false);
+    let mut child = crate::util::Watched::new(child);
+    let mut paused = Paused(child.child.id() as i32, false);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -467,9 +471,15 @@ fn run_watched(
             Err(error) => return Err(error.to_string()),
         }
         if let Some(watch) = watch.as_mut() {
+            let old = watch.last;
             if watch.expired(paused.1, Instant::now()) {
-                child.kill().map_err(|e| e.to_string())?;
-                break child.wait().map_err(|e| e.to_string())?;
+                let _ = child.child.kill();
+                let status = child.wait().map_err(|e| e.to_string())?;
+                paused.1 = false;
+                break status;
+            }
+            if watch.last > old {
+                progress(watch.last);
             }
         }
         paused.set(match pause {
@@ -1159,8 +1169,8 @@ fn hardware_video(
         .arg(partial);
     // A rotated phone video: FFmpeg turns it on the GPU, or fails and the
     // other paths do it.
-    let mut watch = FrameWatch::new(Duration::from_secs(60));
-    match run_watched(&mut command, pause, Some(&mut watch)) {
+    let mut watch = FrameWatch::new(HARDWARE_FRAME_WAIT);
+    match run_watched(&mut command, pause, Some(&mut watch), |_| {}) {
         Ok(_) => Some(true),
         Err(error) => {
             let _ = std::fs::remove_file(partial);
@@ -1173,8 +1183,13 @@ fn hardware_video(
             crate::log::warn(
                 "media",
                 format!(
-                    "hardware proxy of {}: {why}; trying the others",
-                    probe_name(source)
+                    "hardware proxy of {}: {why}; {}",
+                    probe_name(source),
+                    if watch.stalled {
+                        "using libx264"
+                    } else {
+                        "trying the native reader"
+                    },
                 ),
             );
             watch.stalled.then_some(false)
@@ -1182,24 +1197,15 @@ fn hardware_video(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
-pub fn native_proxy(
-    _source: &Path,
-    _output: &Path,
-    _probe: &Probe,
-    _max_w: u32,
-    _max_h: u32,
-    _bitrate: u64,
-    _pause: Pause,
-    _progress: impl FnMut(f32),
-) -> bool {
-    false
-}
+#[cfg(target_os = "macos")]
+pub(crate) const NATIVE_PROXY_ARG: &str = "--edit-native-proxy";
 
+/// The compatibility transcode uses AVFoundation for input FFmpeg's hardware
+/// path refused. Run it in a child so even a stuck VideoToolbox call can be
+/// ended before the same job retries with libx264.
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
-pub fn native_proxy(
+fn native_proxy(
     source: &Path,
     output: &Path,
     probe: &Probe,
@@ -1212,26 +1218,80 @@ pub fn native_proxy(
     if std::env::var_os("EDIT_FFMPEG_VIDEO").is_some() {
         return false;
     }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut command = Command::new(exe);
+    command.arg(NATIVE_PROXY_ARG);
+    // Only Edit's executable entry points implement the child command.
+    if !crate::util::guard_media_child(&mut command) {
+        return false;
+    }
+    let fit = (f64::from(max_w) / f64::from(probe.width.max(2)))
+        .min(f64::from(max_h) / f64::from(probe.height.max(2)))
+        .min(1.0);
+    let even = |size: u32| ((f64::from(size) * fit).round() as u32 / 2 * 2).max(2);
+    let fps = if probe.fps.is_finite() && probe.fps > 0.0 {
+        probe.fps
+    } else {
+        30.0
+    };
+    let frames = (probe.duration * fps).ceil().max(1.0) as i64;
+    command.arg(source).arg(output).args([
+        even(probe.width).to_string(),
+        even(probe.height).to_string(),
+        fps.to_string(),
+        frames.to_string(),
+        bitrate.to_string(),
+    ]);
+    let mut watch = FrameWatch::new(HARDWARE_FRAME_WAIT);
+    let result = run_watched(&mut command, pause, Some(&mut watch), |frame| {
+        progress((frame as f32 / frames as f32).min(0.99));
+    });
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(output);
+        crate::log::warn(
+            "media",
+            format!(
+                "native preview of {}: {error}; using libx264",
+                probe_name(source)
+            ),
+        );
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn native_proxy_main(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> std::process::ExitCode {
+    use crate::mac_media::{Order, Reader, Writer, WriterOptions};
+    use std::process::ExitCode;
+    let args: Vec<_> = args.collect();
+    let [source, output, width, height, fps, frames, bitrate] = args.as_slice() else {
+        return ExitCode::from(2);
+    };
+    fn number(arg: &std::ffi::OsStr) -> &str {
+        arg.to_str().unwrap_or_default()
+    }
+    let (Ok(width), Ok(height), Ok(fps), Ok(frames), Ok(bitrate)) = (
+        number(width).parse::<u32>(),
+        number(height).parse::<u32>(),
+        number(fps).parse::<f64>(),
+        number(frames).parse::<i64>(),
+        number(bitrate).parse::<u64>(),
+    ) else {
+        return ExitCode::from(2);
+    };
     let result = (|| {
-        let fit = (f64::from(max_w) / f64::from(probe.width.max(2)))
-            .min(f64::from(max_h) / f64::from(probe.height.max(2)))
-            .min(1.0);
-        let even = |size: u32| ((f64::from(size) * fit).round() as u32 / 2 * 2).max(2);
-        let (width, height) = (even(probe.width), even(probe.height));
-        let fps = if probe.fps.is_finite() && probe.fps > 0.0 {
-            probe.fps
-        } else {
-            30.0
-        };
-        let mut reader = crate::mac_media::Reader::open(source, width, height)?;
-        // Every frame a keyframe or decodable as it arrives (no reordering);
-        // the writer replaces a stale partial file from an interrupted run.
-        let mut writer = crate::mac_media::Writer::open(
-            output,
+        let mut reader = Reader::open(Path::new(source), width, height)?;
+        let mut writer = Writer::open(
+            Path::new(output),
             width,
             height,
             fps,
-            crate::mac_media::WriterOptions {
+            WriterOptions {
                 hevc: false,
                 bitrate,
                 key_interval: (fps / 2.0).round().max(1.0) as i32,
@@ -1240,36 +1300,26 @@ pub fn native_proxy(
                 yuv420: false,
             },
         )?;
-        let frames = (probe.duration * fps).ceil().max(1.0) as i64;
-        // BGRA in and out: no conversion. A repeated picture isn't copied again.
-        let mut bgra = vec![0; width as usize * height as usize * 4];
-        let order = crate::mac_media::Order::Bgra;
+        let stride = width as usize * 4;
+        let mut bgra = vec![0; stride * height as usize];
         let mut reported = Instant::now();
         for frame in 0..frames {
-            if pause == Pause::ForExports && frame % 8 == 0 {
-                yield_to_foreground();
-            }
-            reader.frame(frame as f64 / fps, &mut bgra, order, frame > 0)?;
-            writer.frame(frame, &bgra, width as usize * 4, order)?;
-            if reported.elapsed() >= Duration::from_millis(250) {
-                progress((frame as f64 / frames as f64) as f32);
+            reader.frame(frame as f64 / fps, &mut bgra, Order::Bgra, frame > 0)?;
+            writer.frame(frame, &bgra, stride, Order::Bgra)?;
+            if reported.elapsed() >= Duration::from_millis(250) || frame == 0 || frame + 1 == frames
+            {
+                println!("frame={}", frame + 1);
                 reported = Instant::now();
             }
         }
         writer.finish(frames)
     })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(output);
-        crate::log::warn(
-            "media",
-            format!(
-                "native preview of {}: {error}; using FFmpeg",
-                source.display()
-            ),
-        );
-        false
-    } else {
-        true
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1398,6 +1448,7 @@ mod background_tests {
             Command::new("sh").args(["-c", "echo frame=7; exec sleep 10"]),
             Pause::Never,
             Some(&mut watch),
+            |_| {},
         )
         .unwrap_err();
         assert!(watch.stalled, "{error}");

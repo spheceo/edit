@@ -118,6 +118,9 @@ unsafe extern "C" {
         length: usize,
         rgba: i32,
         if_changed: i32,
+        restart: i32,
+        pts: *mut f64,
+        awaiting: *mut i32,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
@@ -629,6 +632,47 @@ pub use crate::render::Order;
 
 pub struct Reader {
     handle: NonNull<c_void>,
+    progress: PictureProgress,
+}
+
+#[derive(Default)]
+struct PictureProgress {
+    last: Option<(f64, f64)>,
+    repeats: u8,
+    restarted: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn a_stuck_pts_counts_only_advancing_requests_without_a_future_picture() {
+    let mut progress = PictureProgress::default();
+    for frame in 0..20 {
+        assert!(!progress.stalled(frame as f64 / 30.0, 0.0, false));
+    }
+    let last_request = 19.0 / 30.0;
+    for _ in 0..20 {
+        assert!(!progress.stalled(last_request, 0.0, true));
+    }
+    for frame in 1..8 {
+        assert!(!progress.stalled(last_request + frame as f64 / 30.0, 0.0, true));
+    }
+    assert!(progress.stalled(last_request + 8.0 / 30.0, 0.0, true));
+    assert!(!progress.stalled(1.3, 1.3, true));
+}
+
+impl PictureProgress {
+    fn stalled(&mut self, time: f64, pts: f64, awaiting: bool) -> bool {
+        if let Some((last_time, last_pts)) = self.last {
+            if !awaiting || pts > last_pts || time < last_time || time - last_time > 2.0 {
+                self.repeats = 0;
+                self.restarted = false;
+            } else if time > last_time + 0.000001 {
+                self.repeats = self.repeats.saturating_add(1);
+            }
+        }
+        self.last = Some((time, pts));
+        self.repeats >= 8
+    }
 }
 
 // AVAssetReader and its outputs may be used from any thread, one at a time;
@@ -651,6 +695,7 @@ impl Reader {
         };
         Ok(Self {
             handle: NonNull::new(handle).ok_or_else(|| message(&error))?,
+            progress: PictureProgress::default(),
         })
     }
 
@@ -681,27 +726,40 @@ impl Reader {
         order: Order,
         if_changed: bool,
     ) -> Result<bool, String> {
-        let mut error = [0; 1024];
         let length = out.len();
-        // Exclusive handle and output access (the WriteOnly's, for its
-        // lifetime); C checks the exact output length.
-        let result = unsafe {
-            edit_reader_frame(
-                self.handle.as_ptr(),
-                time,
-                out.as_raw_element_ptr().as_ptr(),
-                length,
-                i32::from(order == Order::Rgba),
-                i32::from(if_changed),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        match result {
-            1 => Ok(true),
-            2 => Ok(false),
-            _ => Err(message(&error)),
+        for restart in [false, true] {
+            let (mut pts, mut awaiting) = (0.0, 0);
+            let mut error = [0; 1024];
+            // Exclusive handle and output access (the WriteOnly's, for its
+            // lifetime); C checks the exact output length.
+            let result = unsafe {
+                edit_reader_frame(
+                    self.handle.as_ptr(),
+                    time,
+                    out.as_raw_element_ptr().as_ptr(),
+                    length,
+                    i32::from(order == Order::Rgba),
+                    i32::from(if_changed && !restart),
+                    i32::from(restart),
+                    &mut pts,
+                    &mut awaiting,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            match result {
+                1 | 2 if !self.progress.stalled(time, pts, awaiting != 0) => return Ok(result == 1),
+                1 | 2 | -1 if !self.progress.restarted => {
+                    self.progress.restarted = true;
+                    self.progress.repeats = 0;
+                }
+                1 | 2 | -1 => break,
+                _ => return Err(message(&error)),
+            }
         }
+        Err(format!(
+            "native decoder PTS stopped advancing again at {time:.3}s"
+        ))
     }
 
     /// Where the pictures end (seconds into the source) and one frame's

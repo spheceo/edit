@@ -94,6 +94,9 @@ fn fail(message: &str) -> ! {
 }
 
 fn main() -> ExitCode {
+    if let Some(exit) = edit_engine::util::media_guard_main() {
+        return exit;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The server program's own commands (`edit serve`, `edit update` … hand them here on a Mac).
     if args
@@ -101,6 +104,10 @@ fn main() -> ExitCode {
         .is_some_and(|first| edit_server::commands::COMMANDS.contains(&first.as_str()))
     {
         return edit_server::commands::main(args);
+    }
+    if let Err(error) = edit_engine::util::start_media_guard() {
+        eprintln!("edit: couldn't start the media process guard: {error}");
+        return ExitCode::FAILURE;
     }
     let flag = |name: &str| {
         args.iter()

@@ -232,7 +232,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let home = tempfile::tempdir().unwrap();
         let input = home.path().join("source.mp4");
-        let result = std::process::Command::new(crate::config::tool("ffmpeg"))
+        let result = edit_engine::util::ffmpeg_command()
             .args([
                 "-nostdin",
                 "-v",

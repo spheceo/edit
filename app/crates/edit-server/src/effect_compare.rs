@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn comparison_tiles_use_the_same_pixels_and_grid_on_both_sides() {
-        if std::process::Command::new(crate::config::tool("ffmpeg"))
+        if edit_engine::util::ffmpeg_command()
             .arg("-version")
             .output()
             .is_err()

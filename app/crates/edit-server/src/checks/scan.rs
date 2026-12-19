@@ -639,7 +639,7 @@ async fn source_frame(media: &Media, time: f64) -> Option<Grey> {
     } else {
         time.max(0.0)
     };
-    let mut command = tokio::process::Command::new(edit_engine::util::ffmpeg());
+    let mut command = tokio::process::Command::from(edit_engine::util::ffmpeg_command());
     command
         .args([
             "-hide_banner",

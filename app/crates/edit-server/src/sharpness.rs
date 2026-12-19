@@ -418,7 +418,7 @@ pub fn source_share(frames: &[Option<f64>]) -> Option<f64> {
 pub fn frame_luma(media: &Media, time: f64) -> Option<Luma> {
     let (window_w, window_h) = WINDOW;
     let crop = format!("crop=w='min({window_w},iw)':h='min({window_h},ih)'");
-    let output = std::process::Command::new(crate::config::tool("ffmpeg"))
+    let output = edit_engine::util::ffmpeg_command()
         .args([
             "-v",
             "error",

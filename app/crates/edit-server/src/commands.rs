@@ -191,7 +191,7 @@ fn serve(args: Vec<String>) -> ExitCode {
     } else {
         config.sign_in_on_terminal = true;
     }
-    match crate::run(config) {
+    match edit_engine::util::start_media_guard().and_then(|()| crate::run(config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("edit-server: {error}");

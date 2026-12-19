@@ -797,10 +797,13 @@ pub fn sound_path(cache: &Path, id: &str, output: &Path, asked: Option<&str>) ->
 
 /// Keeps the render about to be replaced playable until the viewer moves to the new one: its joined file hard-linked
 /// to `previous` and its manifest kept beside it pointing there. One render back is all that's kept.
-pub fn keep_previous(cache: &Path, id: &str, output: &Path, previous: &Path) -> bool {
-    let manifest = manifest_of(&chunk_dir(cache, id));
+pub fn keep_previous(cache: &Path, id: &str, output: &Path, previous: &Path, whole: bool) -> bool {
     let _ = std::fs::remove_file(previous);
     let _ = std::fs::remove_file(previous_manifest(previous));
+    if whole {
+        return std::fs::hard_link(output, previous).is_ok();
+    }
+    let manifest = manifest_of(&chunk_dir(cache, id));
     let Some(mut manifest) = manifest.filter(|manifest| manifest.output == output) else {
         return false;
     };

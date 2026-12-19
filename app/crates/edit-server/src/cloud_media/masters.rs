@@ -522,7 +522,7 @@ mod tests {
     fn master_inspection_reads_local_video_with_the_engine_probe() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.mp4");
-        let Ok(status) = std::process::Command::new(edit_engine::util::ffmpeg())
+        let Ok(status) = edit_engine::util::ffmpeg_command()
             .args([
                 "-v",
                 "error",

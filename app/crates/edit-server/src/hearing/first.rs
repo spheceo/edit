@@ -140,7 +140,7 @@ async fn shared(
 
 // Dec 18: Apple Speech opened cloud URLs as local paths and fell back to paid hearing.
 async fn apple_audio(source: &Path, output: &Path) -> Result<(), String> {
-    let status = tokio::process::Command::new(crate::config::tool("ffmpeg"))
+    let status = tokio::process::Command::from(edit_engine::util::ffmpeg_command())
         .kill_on_drop(true)
         .args([
             "-nostdin",

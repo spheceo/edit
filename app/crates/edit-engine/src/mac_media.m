@@ -420,6 +420,9 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
 // The sample last copied out, kept to tell an unchanged picture (slowed clips).
 @property(nonatomic) CMSampleBufferRef shown;
 @property double requested;
+@property CMTime lastDecoded;
+@property unsigned duplicateSamples;
+@property BOOL ptsStuck;
 // Read once at open: property reads can load synchronously from the file.
 @property double step;
 @property double end;
@@ -449,6 +452,9 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
     if (_next) CFRelease(_next);
     _held = NULL;
     _next = NULL;
+    _lastDecoded = kCMTimeInvalid;
+    _duplicateSamples = 0;
+    _ptsStuck = NO;
     _reader = [[AVAssetReader alloc] initWithAsset:_asset error:error];
     if (!_reader) return NO;
     // Decode at the required size, avoiding a 4K copy for a 1080p export. BGRA
@@ -486,13 +492,25 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
 // The next sample with a picture: marker and empty samples, and empty edits'
 // filler, are skipped.
 - (CMSampleBufferRef)copyNextPicture {
+    if (_ptsStuck) return NULL;
     // Stop between reads. A call already inside AVFoundation must return itself.
     while (!edit_export_cancelled()) {
         CMSampleBufferRef sample = [_output copyNextSampleBuffer];
         if (!sample) return NULL;
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
-        if (CMSampleBufferGetImageBuffer(sample) && CMTIME_IS_NUMERIC(pts) && ![self inGap:CMTimeGetSeconds(pts)])
+        if (CMSampleBufferGetImageBuffer(sample) && CMTIME_IS_NUMERIC(pts) && ![self inGap:CMTimeGetSeconds(pts)]) {
+            if (!CMTIME_IS_VALID(_lastDecoded) || CMTimeCompare(pts, _lastDecoded) > 0) {
+                _lastDecoded = pts;
+                _duplicateSamples = 0;
+            } else if (++_duplicateSamples >= 8) {
+                // A wedged decoder can keep returning the same sample and
+                // never leave the loop that reads up to the target time.
+                _ptsStuck = YES;
+                CFRelease(sample);
+                return NULL;
+            }
             return sample;
+        }
         CFRelease(sample);
     }
     return NULL;
@@ -540,9 +558,9 @@ void *edit_reader_open(const char *path, uint32_t width, uint32_t height,
 
 // Copies the frame nearest `time` into `out` (BGRA, or RGBA with `rgba`).
 // Returns 1, or 2 without copying when `if_changed` and it is the picture the
-// last call copied, or 0 on failure.
+// last call copied, 0 on failure or -1 when incoming PTS are stuck.
 static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, size_t length, int rgba,
-                      int if_changed, char *error, size_t capacity) {
+                      int if_changed, int restart, double *pts, int *awaiting, char *error, size_t capacity) {
     @autoreleasepool {
         EditReader *r = (__bridge EditReader *)handle;
         if (length != (size_t)r.width * r.height * 4) {
@@ -555,7 +573,7 @@ static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, 
         double step = r.step;
         // An over-trimmed clip holds its last picture.
         time = MIN(MAX(0, time), MAX(0, r.end - step * 0.5));
-        if (!r.reader || time < r.requested - 0.000001 || time - r.requested > 2) {
+        if (restart || !r.reader || time < r.requested - 0.000001 || time - r.requested > 2) {
             // Start a little before the target to have the frame covering it.
             if (![r restart:time - step error:&problem]) {
                 fail(error, capacity, problem.localizedDescription ?: r.reader.error.localizedDescription ?: @"Native reader would not start");
@@ -582,8 +600,10 @@ static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, 
             r.held = r.next;
             r.next = [r copyNextPicture];
         }
+        if (r.ptsStuck) return -1;
         if (export_cancelled(error, capacity)) return 0;
-        if (!r.held || r.reader.status == AVAssetReaderStatusFailed) {
+        AVAssetReaderStatus status = r.reader.status;
+        if (!r.held || status == AVAssetReaderStatusFailed || status == AVAssetReaderStatusCancelled) {
             fail(error, capacity, r.reader.error.localizedDescription ?: @"No native frame at this time");
             return 0;
         }
@@ -593,6 +613,10 @@ static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, 
                                                CMSampleBufferGetPresentationTimeStamp(r.next))) {
             chosen = r.next;
         }
+        *pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(chosen));
+        // A future sample (including across a VFR gap) and the genuine
+        // end of a track both explain why the same picture is held.
+        *awaiting = !r.next && status == AVAssetReaderStatusReading;
         if (if_changed && chosen == r.shown) return 2;
         CVPixelBufferRef pixel = CMSampleBufferGetImageBuffer(chosen);
         if (!pixel || CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
@@ -634,8 +658,8 @@ static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, 
     }
 }
 int edit_reader_frame(void *handle, double time, uint8_t *out, size_t length, int rgba,
-                      int if_changed, char *error, size_t capacity) {
-    @try { return edit_reader_frame_unguarded(handle, time, out, length, rgba, if_changed, error, capacity); } @catch (NSException *exception) { caught(exception, "edit_reader_frame", error, capacity); return 0; }
+                      int if_changed, int restart, double *pts, int *awaiting, char *error, size_t capacity) {
+    @try { return edit_reader_frame_unguarded(handle, time, out, length, rgba, if_changed, restart, pts, awaiting, error, capacity); } @catch (NSException *exception) { caught(exception, "edit_reader_frame", error, capacity); return 0; }
 }
 
 // Where the video track's pictures end (seconds), and one frame's length:

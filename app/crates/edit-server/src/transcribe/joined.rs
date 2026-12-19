@@ -9,7 +9,7 @@ static QUIET: [u8; RATE as usize] = [0; RATE as usize];
 // Own each FFmpeg child for exactly as long as the hearing. Cancelling a
 // request drops all cuts (or the encoder) before the scratch directory.
 async fn run(args: &[String], out: &Path) -> Result<(), String> {
-    let mut command = tokio::process::Command::new(edit_engine::util::ffmpeg());
+    let mut command = tokio::process::Command::from(edit_engine::util::ffmpeg_command());
     command
         .args(["-v", "error", "-nostdin", "-y"])
         .args(args)
@@ -179,7 +179,7 @@ mod tests {
     async fn joins_only_the_samples_kept_with_one_second_of_quiet() {
         let folder = tempfile::tempdir().unwrap();
         let input = folder.path().join("tone.wav");
-        let Ok(status) = std::process::Command::new(edit_engine::util::ffmpeg())
+        let Ok(status) = edit_engine::util::ffmpeg_command()
             .args([
                 "-v",
                 "error",
@@ -215,7 +215,7 @@ mod tests {
 #[tokio::test]
 #[allow(clippy::unwrap_used)]
 async fn cancelling_an_unfinished_stretch_removes_all_scratch_audio() {
-    if std::process::Command::new(edit_engine::util::ffmpeg())
+    if edit_engine::util::ffmpeg_command()
         .arg("-version")
         .output()
         .is_err()

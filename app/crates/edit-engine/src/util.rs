@@ -35,7 +35,117 @@ pub fn ffprobe() -> &'static OsString {
 /// FFmpeg as a command to run, with the system's certificates (below). Every
 /// FFmpeg the engine starts is made here.
 pub fn ffmpeg_command() -> std::process::Command {
-    tool_command(ffmpeg())
+    let mut command = tool_command(ffmpeg());
+    guard_media_child(&mut command);
+    command
+}
+
+// On macOS, a separate copy of Edit holds a process group for the host's
+// FFmpeg children. The host alone holds the write end of its stdin. EOF on
+// normal exit or SIGKILL ends the group, including stopped encoders.
+#[cfg(target_os = "macos")]
+static MEDIA_GUARD: OnceLock<(u32, std::process::ChildStdin)> = OnceLock::new();
+#[cfg(target_os = "macos")]
+const MEDIA_GUARD_ARG: &str = "--edit-media-guard";
+
+pub fn media_guard_main() -> Option<std::process::ExitCode> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        match args.next().as_deref().and_then(|arg| arg.to_str()) {
+            Some(MEDIA_GUARD_ARG) => {
+                // Never signal the caller's group if this flag is run directly.
+                if unsafe { libc::getpgrp() } == std::process::id() as libc::pid_t {
+                    // A group with stopped jobs gets SIGHUP when orphaned.
+                    // Stay alive to kill even the codecs that ignore it.
+                    unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+                    let mut stdout = std::io::stdout().lock();
+                    if stdout
+                        .write_all(&[1])
+                        .and_then(|()| stdout.flush())
+                        .is_err()
+                    {
+                        return Some(std::process::ExitCode::FAILURE);
+                    }
+                    drop(stdout);
+                    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                    // The guardian belongs to this group too, reserving its ID.
+                    unsafe { libc::kill(0, libc::SIGKILL) };
+                }
+                return Some(std::process::ExitCode::FAILURE);
+            }
+            Some(crate::media::NATIVE_PROXY_ARG) => {
+                return Some(crate::media::native_proxy_main(args))
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn start_media_guard() -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if MEDIA_GUARD.get().is_none() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg(MEDIA_GUARD_ARG)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut ready = child.stdout.take().expect("media guardian stdout is piped");
+        let mut poll = libc::pollfd {
+            fd: ready.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Wait for the guardian to ignore SIGHUP, exit, or take too long to start.
+        let mut ack = [0];
+        if unsafe { libc::poll(&mut poll, 1, 5_000) } != 1
+            || ready.read_exact(&mut ack).is_err()
+            || ack != [1]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("the media guardian did not start"));
+        }
+        let pipe = child.stdin.take().expect("media guardian stdin is piped");
+        let _ = MEDIA_GUARD.set((child.id(), pipe));
+    }
+    Ok(())
+}
+
+/// Put a media child in the host's guarded group. Returning true means the caller
+/// owns this child only, since the group holds other media jobs too.
+pub fn guard_media_child(command: &mut std::process::Command) -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some((group, _)) = MEDIA_GUARD.get() {
+        use std::os::unix::process::CommandExt;
+        let is_ffmpeg = |program: &std::ffi::OsStr| {
+            program == ffmpeg()
+                || matches!(
+                    Path::new(program).file_name().and_then(|p| p.to_str()),
+                    Some("ffmpeg" | "edit-ffmpeg")
+                )
+        };
+        let program = command.get_program();
+        if is_ffmpeg(program)
+            || (program == "/usr/bin/nice" && command.get_args().nth(2).is_some_and(is_ffmpeg))
+            || (command
+                .get_args()
+                .next()
+                .is_some_and(|arg| arg == crate::media::NATIVE_PROXY_ARG)
+                && std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == program))
+        {
+            command.process_group(*group as libc::pid_t);
+            return true;
+        }
+    }
+    let _ = command;
+    false
 }
 
 /// ffprobe as a command to run, with the system's certificates (tests).

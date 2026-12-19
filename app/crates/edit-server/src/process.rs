@@ -1,6 +1,6 @@
 //! Running other programs (tools.ts, isolate.ts): each child in a process
-//! group of its own, so ending it ends everything it started, and ended with
-//! its group when the work that owns it is dropped (a request gone, a stop,
+//! group of its own, or the media guardian's group for FFmpeg on a Mac.
+//! Dropping the work that owns a child ends it (a request gone, a stop,
 //! a timeout). Always on the blocking pool (`run_async`), never an async
 //! worker: a child's wait and its pipes block.
 //!
@@ -226,23 +226,26 @@ pub fn last_line(stderr: &str, fallback: &str) -> String {
         .to_owned()
 }
 
-/// A child in a process group of its own, ended with its group when dropped before it ends.
+/// A child ended when dropped before it exits, with its descendants if it has a private group.
 pub struct Group {
     child: Child,
     done: bool,
+    guarded: bool,
 }
 
 impl Group {
-    /// Starts `command` (stdin closed unless `command` says otherwise) in a group of its own.
+    /// Starts `command` (stdin closed unless `command` says otherwise).
     pub fn spawn(mut command: Command) -> std::io::Result<Self> {
+        let guarded = edit_engine::util::guard_media_child(&mut command);
         #[cfg(unix)]
-        {
+        if !guarded {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
         Ok(Self {
             child: command.spawn()?,
             done: false,
+            guarded,
         })
     }
 
@@ -265,14 +268,15 @@ impl Group {
         &mut self.child
     }
 
-    /// Ends the child and everything it started (SIGKILL to its group), and reaps it.
+    /// Ends and reaps the child, also ending its group when it has a private one.
     pub fn kill(&mut self) {
         if self.done {
             return;
         }
         #[cfg(unix)]
         {
-            if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
+            if !self.guarded {
+                let pid = self.child.id() as libc::pid_t;
                 // SAFETY: kill only sends a signal; a negative pid names the group the child leads.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);

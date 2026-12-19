@@ -280,7 +280,7 @@ pub fn wave_script(key: &str, samples: &[f32], rate: f64) -> String {
 }
 
 async fn ffmpeg(args: Vec<String>) -> Result<Vec<u8>, String> {
-    let output = tokio::process::Command::new(crate::config::tool("ffmpeg"))
+    let output = tokio::process::Command::from(edit_engine::util::ffmpeg_command())
         .args(&args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)

@@ -482,7 +482,7 @@ mod tests {
     async fn playable_ms_uses_packets_instead_of_an_overstated_duration() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sound.wav");
-        let Ok(status) = std::process::Command::new(edit_engine::util::ffmpeg())
+        let Ok(status) = edit_engine::util::ffmpeg_command()
             .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=3"])
             .arg(&path)
             .status()

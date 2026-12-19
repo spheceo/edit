@@ -90,7 +90,7 @@ async fn render(call: &ToolCall, sample: &Sample) -> Result<tempfile::TempDir, S
 }
 
 async fn cut_sheets(dir: &std::path::Path) -> Result<Vec<PathBuf>, String> {
-    let mut command = tokio::process::Command::new(crate::config::tool("ffmpeg"));
+    let mut command = tokio::process::Command::from(edit_engine::util::ffmpeg_command());
     command.kill_on_drop(true).current_dir(dir).args([
         "-nostdin",
         "-loglevel",
@@ -314,7 +314,7 @@ mod tests {
     #[tokio::test]
     async fn sheets_cover_a_partial_last_tile() {
         let dir = tempfile::tempdir().unwrap();
-        let result = tokio::process::Command::new(crate::config::tool("ffmpeg"))
+        let result = tokio::process::Command::from(edit_engine::util::ffmpeg_command())
             .current_dir(dir.path())
             .args([
                 "-loglevel",

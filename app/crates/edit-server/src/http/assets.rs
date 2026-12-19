@@ -1,7 +1,8 @@
 //! The web UI (apps/web/dist, http/assets.ts): the file a path names, else
 //! the SPA's shell. Hashed assets are kept for good, the shell never (WebKit
 //! once reused a stale index.html whose scripts were gone), anything else is
-//! checked each time. Edit's own page gets the session cookie with the shell.
+//! checked each time. The web build compresses large UI assets so a cold
+//! preview never waits for Brotli. Edit's own page gets a session cookie with the shell.
 //!
 //! What ships carries the UI inside the binary (the `embed-web` feature, build.rs; MIGRATION.md S10), served from
 //! memory unless a server is given a folder (`--web`, tests). A build without it (`cargo run`, the dev server)
@@ -78,25 +79,23 @@ fn embedded_file(path: &str) -> Option<&'static [u8]> {
     EMBEDDED.get(at).map(|(_, bytes)| *bytes)
 }
 
-/// The file `path` names, else the shell: which was served and its bytes. From `root` on disk, else built in.
-fn read(root: Option<&Path>, path: String) -> Option<(String, Bytes)> {
-    let Some(root) = root else {
-        let named = (!path.is_empty())
-            .then(|| embedded_file(&path).map(|bytes| (path, bytes)))
-            .flatten();
-        let (served, bytes) = match named {
-            Some(found) => found,
-            None => ("index.html".to_owned(), embedded_file("index.html")?),
-        };
-        return Some((served, Bytes::from_static(bytes)));
+/// The file `path` names or the shell, with its original name and whether it was compressed by the build.
+fn read(root: Option<&Path>, path: String, brotli: bool) -> Option<(String, Bytes, bool)> {
+    let file = |name: &str| match root {
+        Some(root) => std::fs::read(file_in(root, name)?).ok().map(Bytes::from),
+        None => embedded_file(name).map(Bytes::from_static),
     };
-    let named = (!path.is_empty()).then(|| file_in(root, &path)).flatten();
-    let (served, file) = match named {
-        Some(file) => (path, file),
-        None => ("index.html".to_owned(), file_in(root, "index.html")?),
-    };
-    let bytes = std::fs::read(&file).ok()?;
-    Some((served, Bytes::from(bytes)))
+    if brotli && path.starts_with("assets/") && super::compressible(mime_of(&path)) {
+        if let Some(bytes) = file(&format!("{path}.br")) {
+            return Some((path, bytes, true));
+        }
+    }
+    if !path.is_empty() {
+        if let Some(bytes) = file(&path) {
+            return Some((path, bytes, false));
+        }
+    }
+    Some(("index.html".to_owned(), file("index.html")?, false))
 }
 
 /// `path` (relative, from a URL) inside `root`, or `None` when it would leave it or isn't a file.
@@ -125,14 +124,15 @@ pub async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response
     }
     let path = percent_decode(request.uri().path().trim_start_matches('/'));
     let accepts = super::immutable::encoding(request.headers());
+    let brotli = method == Method::GET && accepts == Some("br");
     let found = match app.web.clone() {
-        None => read(None, path),
-        Some(root) => tokio::task::spawn_blocking(move || read(Some(&root), path))
+        None => read(None, path, brotli),
+        Some(root) => tokio::task::spawn_blocking(move || read(Some(&root), path, brotli))
             .await
             .ok()
             .flatten(),
     };
-    let Some((served, body)) = found else {
+    let Some((served, body, precompressed)) = found else {
         return text(
             StatusCode::SERVICE_UNAVAILABLE,
             "Edit's web UI is not built. Run `just web` (or `bun run --cwd apps/web build`) and restart.",
@@ -148,18 +148,20 @@ pub async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response
     let kind = mime_of(&served);
     let keep = served.starts_with("assets/")
         && super::compressible(kind)
-        && body.len() >= usize::from(super::SMALLEST);
-    let compressed = if let (true, Some(codec)) = (keep && method == Method::GET, accepts) {
+        && (precompressed || body.len() >= usize::from(super::SMALLEST));
+    let (body, encoding) = if precompressed {
+        (body, Some("br"))
+    } else if let (true, Some(codec)) = (keep && method == Method::GET, accepts) {
         let plain = body.clone();
-        tokio::task::spawn_blocking(move || super::immutable::compressed(&plain, codec))
-            .await
-            .ok()
-            .flatten()
-            .map(|v| (v, codec))
+        let compressed =
+            tokio::task::spawn_blocking(move || super::immutable::compressed(&plain, codec))
+                .await
+                .ok()
+                .flatten();
+        compressed.map_or((body, None), |bytes| (bytes, Some(codec)))
     } else {
-        None
+        (body, None)
     };
-    let (body, encoding) = compressed.map_or((body, None), |(bytes, codec)| (bytes, Some(codec)));
     let length = body.len();
     let mut response = Response::new(if method == Method::HEAD {
         Body::empty()
@@ -226,7 +228,7 @@ mod tests {
             std::fs::write(&secret, "private").unwrap();
             std::os::unix::fs::symlink(secret, root.path().join("link.js")).unwrap();
             assert!(file_in(root.path(), "link.js").is_none());
-            let (name, body) = read(Some(root.path()), "link.js".to_owned()).unwrap();
+            let (name, body, _) = read(Some(root.path()), "link.js".to_owned(), false).unwrap();
             assert_eq!(name, "index.html");
             assert_eq!(body, "x");
         }
@@ -236,6 +238,23 @@ mod tests {
         assert!(embedded_file("/etc/passwd").is_none());
     }
 
+    #[test]
+    fn a_brotli_asset_keeps_the_original_name_and_mime_type() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("assets")).unwrap();
+        std::fs::write(root.path().join("assets/app.js"), "source").unwrap();
+        std::fs::write(root.path().join("assets/app.js.br"), "compressed").unwrap();
+        let asset = "assets/app.js";
+        let (served, bytes, encoded) = read(Some(root.path()), asset.to_owned(), true).unwrap();
+        assert_eq!(served, asset);
+        assert_eq!(mime_of(&served), "text/javascript");
+        assert!(encoded);
+        assert_eq!(bytes, "compressed");
+        let (_, bytes, encoded) = read(Some(root.path()), asset.to_owned(), false).unwrap();
+        assert!(!encoded);
+        assert_eq!(bytes, "source");
+    }
+
     /// A build with the UI inside serves it from memory: the shell, a hashed asset, and the shell for any page.
     #[cfg(feature = "embed-web")]
     #[test]
@@ -243,13 +262,13 @@ mod tests {
         assert!(embedded());
         assert!(embedded_file("index.html").is_some());
         assert!(embedded_file("./index.html").is_some());
-        let (served, _) = read(None, "p/some-project".to_owned()).unwrap();
+        let (served, _, _) = read(None, "p/some-project".to_owned(), false).unwrap();
         assert_eq!(served, "index.html");
         let asset = EMBEDDED
             .iter()
             .find(|(served, _)| served.starts_with("assets/"))
             .map(|(served, _)| (*served).to_owned())
             .unwrap();
-        assert_eq!(read(None, asset.clone()).unwrap().0, asset);
+        assert_eq!(read(None, asset.clone(), false).unwrap().0, asset);
     }
 }

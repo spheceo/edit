@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use edit_core::{evaluate_seen, ClipContent, Layer, Project};
+use edit_core::{evaluate_seen, ClipContent, Layer, Project, Scene};
 use edit_render::{text::BUNDLED_FONTS, wgpu, Renderer};
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -444,12 +444,13 @@ impl Player {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
-        let mut renderer = Renderer::new(device, queue, 1920, 1080);
+        let mut renderer = Renderer::new(device, queue, 1, 1);
         for (family, weight, file) in BUNDLED_FONTS {
             if let Some(bytes) = edit_render::text::bundled_font_bytes(file) {
                 renderer.fonts_mut().add(family, *weight, bytes)?;
             }
         }
+        Self::warm_compositor(&mut renderer, format);
         Ok(Self {
             renderer,
             surface,
@@ -478,6 +479,59 @@ impl Player {
             reading: None,
             read_before: None,
         })
+    }
+
+    /// Submit the same video and presentation passes the first frame will use while the
+    /// editor is loading. Metal can defer compiling them until their first submission.
+    /// A private target also lets the passes run when the window has no visible drawable.
+    fn warm_compositor(renderer: &mut Renderer, format: wgpu::TextureFormat) {
+        let started = Instant::now();
+        let clip = "preview warmup";
+        renderer.upload_video(clip, 1, 1, &[0, 0, 0, 255], true);
+        renderer.render(&Scene {
+            width: 1,
+            height: 1,
+            layers: vec![Layer::Video {
+                clip: clip.to_owned(),
+                media: String::new(),
+                source_time: 0.0,
+                transform: Default::default(),
+                opacity: 1.0,
+                crop: Default::default(),
+                frame: None,
+                blend: edit_core::BlendMode::Normal,
+                stacked: false,
+                media_size: [1, 1],
+                masks: Vec::new(),
+            }],
+        });
+        let target = renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("edit preview warmup"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        renderer.present(
+            &target.create_view(&wgpu::TextureViewDescriptor::default()),
+            format,
+            [0.0, 0.0, 1.0, 1.0],
+            wgpu::Color::BLACK,
+        );
+        renderer.forget_video(clip);
+        trace(|| {
+            format!(
+                "compositor warmed in {:.1} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            )
+        });
     }
 
     /// The edit to draw (the page's JSON, as its engine takes it) at the

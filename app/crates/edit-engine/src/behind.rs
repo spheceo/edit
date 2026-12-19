@@ -1,5 +1,5 @@
-//! Pictures decoded behind the playhead, so a drag back reads them instead of
-//! seeking. A reader only decodes forward: every step back was a seek, the
+//! Pictures decoded around the playhead, so a drag reads them without waiting
+//! for the decoder. A reader only decodes forward: every step back was a seek, the
 //! decoder starting over from the keyframe before (35–40 ms a picture on an M1,
 //! against 2 ms a step forward: a drag back drew 25 pictures a second, Nov 16).
 //!
@@ -15,7 +15,9 @@
 //!
 //! The fill follows the drag's speed (a kenobi M1, Nov 16: a drag of 5 frames a
 //! step drew 18 pictures a second, against 51 at 1 a step, its fixed lead of
-//! ~20 frames being less than one seek ahead). Steps k frames apart keep every
+//! ~20 frames being less than one seek ahead). A quick drag forward also
+//! predicts its next steps, which can otherwise cost several decodes per draw.
+//! Steps k frames apart keep every
 //! k-th picture (`Run::stride`), so the budget covers k times the timeline, and
 //! the stretches asked reach at least `LEAD_STEPS` steps below the playhead.
 //! Mid-drag, a frame with no picture of its own shows the nearest one kept
@@ -25,7 +27,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -57,6 +59,9 @@ const LEAD_STEPS: i64 = 10;
 /// A step back farther than this is a jump (a click on the bar), not a drag's step: nothing is filled for it.
 const STEP_SECONDS: f64 = 2.0;
 
+/// After three frame intervals without a draw, a forward jump no longer predicts the next step.
+const FORWARD_DRAG_INTERVALS: f64 = 3.0;
+
 /// A picture standing in mid-drag is of the same stretch of footage: its
 /// source time within what this many times the frames between would play
 /// (so a second layer of the same file, or the other side of a cut in it, is
@@ -84,6 +89,7 @@ pub(crate) struct Cache {
     generation: u64,
     /// The frame last looked up.
     at: i64,
+    forward: bool,
 }
 
 impl Cache {
@@ -94,6 +100,7 @@ impl Cache {
             budget,
             generation: 0,
             at: 0,
+            forward: false,
         }
     }
 
@@ -135,7 +142,10 @@ impl Cache {
             return false;
         }
         let at = self.at;
-        let worth = |frame: i64| (frame > at, (frame - at).abs());
+        let worth = |frame: i64| {
+            let passed = if self.forward { frame < at } else { frame > at };
+            (passed, frame.abs_diff(at))
+        };
         let this = worth(kept.frame);
         while self.bytes + pixels.len() > self.budget {
             let least = self
@@ -193,6 +203,7 @@ struct Run {
     /// The frames asked for, `[low, top]`.
     low: i64,
     top: i64,
+    forward: bool,
     /// The cache's generation then (gone idle since, what was asked is gone too).
     generation: u64,
     /// The pictures of the stretch asked last are kept every this many frames: the drag's step then.
@@ -214,7 +225,7 @@ pub(crate) struct Behind {
     /// This drag's steps back, while there's one.
     asked: Option<Run>,
     /// The frame drawn last at rest.
-    last: Option<i64>,
+    last: Option<(i64, Instant)>,
     /// The edit's frame rate, as `moved` last had it.
     fps: f64,
     /// Readers the fill threads hold (they all go after `IDLE`).
@@ -256,13 +267,22 @@ impl Behind {
         }
     }
 
-    /// The pictures kept for `requests` at `frame`. Mid-drag (stepping back
-    /// from the frame drawn last at rest, and not `exact`), a request with no
-    /// picture of its own takes the nearest kept within the step (`Cache::near`).
+    /// The pictures kept for `requests` at `frame`. Mid-drag, a request with
+    /// no exact picture takes the nearest one kept within the step (`Cache::near`).
     pub(crate) fn lookup(&self, frame: i64, requests: &[(Source, f64)], exact: bool) -> Found {
         let step = self
             .last
-            .map(|last| last - frame)
+            .and_then(|(last, when)| {
+                let step = i64::try_from(frame.abs_diff(last)).ok()?;
+                if frame > last
+                    && (step == 1
+                        || !self.asked.is_some_and(|run| run.forward)
+                        || when.elapsed().as_secs_f64() * self.fps > FORWARD_DRAG_INTERVALS)
+                {
+                    return None;
+                }
+                Some(step)
+            })
             .filter(|step| !exact && *step > 0 && (*step as f64) <= STEP_SECONDS * self.fps);
         let mut cache = self.cache.lock();
         cache.at = frame;
@@ -280,14 +300,9 @@ impl Behind {
         Found { pictures, stood_in }
     }
 
-    /// The playhead is at `frame` at rest. Stepping back (by less than
-    /// `STEP_SECONDS`: a click farther back is a jump, not a drag), the
-    /// stretches below it are asked for, each of `stretch` frames (from the
-    /// bytes a frame's pictures take, and at most a second) with a picture kept
-    /// every step's frames, reaching `AHEAD` stretches and `LEAD_STEPS` steps
-    /// below the playhead; `layers` says what each frame reads. A step forward
-    /// asks for nothing; a step back outside what this run asked, or much
-    /// slower than its stride (its pictures too sparse now), starts another.
+    /// Fills stretches in the drag's direction, keeping a picture per step.
+    /// Forward, a single frame can be read cheaply by the drawing path, so
+    /// only quick multi-frame steps start a fill.
     pub(crate) fn moved(
         &mut self,
         frame: i64,
@@ -295,11 +310,18 @@ impl Behind {
         mut layers: impl FnMut(i64) -> Vec<(Source, f64)>,
     ) {
         self.fps = fps;
-        let Some(last) = self.last.replace(frame) else {
+        let Some((last, when)) = self.last.replace((frame, Instant::now())) else {
             return;
         };
-        let step = last - frame;
-        if step <= 0 || step as f64 > STEP_SECONDS * fps {
+        let Ok(step) = i64::try_from(frame.abs_diff(last)) else {
+            return;
+        };
+        let forward = frame > last;
+        if step == 0
+            || step as f64 > STEP_SECONDS * fps
+            || (forward
+                && (step == 1 || when.elapsed().as_secs_f64() * fps > FORWARD_DRAG_INTERVALS))
+        {
             return;
         }
         let bytes: usize = layers(frame).iter().map(|(source, _)| source.bytes()).sum();
@@ -307,21 +329,23 @@ impl Behind {
             return;
         }
         let (budget, generation) = {
-            let cache = self.cache.lock();
+            let mut cache = self.cache.lock();
+            cache.forward = forward;
             (cache.budget, cache.generation)
         };
         let second = fps.round().max(2.0) as i64;
         // Never sparser than a third of a second: a drag that fast shows a picture a step all the same.
         let stride = step.min(second / 3).max(1);
-        // Two thirds of the pictures kept are the stretches asked below the
+        // Two thirds of the pictures kept are the stretches asked ahead of the
         // playhead; the rest the ones passed, for a drag that turns.
         let pictures = (budget / 3 / bytes) as i64;
         let stretch = (pictures * stride).clamp(2, second);
         let lead = (AHEAD * stretch).max((LEAD_STEPS * step).min(2 * pictures * stride));
-        let (mut low, top) = match self.asked {
+        let (mut low, mut top) = match self.asked {
             Some(run)
                 if run.low <= frame
                     && frame <= run.top
+                    && run.forward == forward
                     && run.generation == generation
                     && stride * 2 > run.stride =>
             {
@@ -333,14 +357,26 @@ impl Behind {
                 (frame, frame)
             }
         };
-        while low > 0 && frame - low < lead {
-            let from = (low - stretch).max(0);
-            self.ask(from..low, frame, stride, &mut layers);
-            low = from;
+        if forward {
+            while top - frame < lead {
+                let next = top.saturating_add(stretch).min(i64::MAX - 1);
+                if next <= top {
+                    break;
+                }
+                self.ask(top + 1..next + 1, frame, stride, &mut layers);
+                top = next;
+            }
+        } else {
+            while low > 0 && frame - low < lead {
+                let from = (low - stretch).max(0);
+                self.ask(from..low, frame, stride, &mut layers);
+                low = from;
+            }
         }
         self.asked = Some(Run {
             low,
             top,
+            forward,
             generation,
             stride,
         });
@@ -506,7 +542,6 @@ mod tests {
     use super::*;
     use crate::render::Order;
     use std::path::{Path, PathBuf};
-    use std::time::Instant;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -602,6 +637,25 @@ mod tests {
             assert!(kept.as_deref() == Some(&read), "frame {frame}");
         }
         assert!(behind.lookup(61, &layers(61), false).pictures[0].is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_forward_drag_reads_a_nearby_picture_while_the_playhead_moves() {
+        let dir = temp_dir("forward");
+        let path = video(&dir, 320, 180, 3, 30);
+        let file = source(&path, 320, 180);
+        let mut behind = Behind::new(BUDGET);
+        let layers = |frame: i64| vec![(file.clone(), frame as f64 / 30.0)];
+        behind.moved(10, 30.0, layers);
+        behind.moved(18, 30.0, layers);
+        wait_for(&behind, &file, [26, 34].into_iter());
+        behind.last = Some((18, Instant::now()));
+        let nearby = behind.lookup(27, &layers(27), false);
+        let frame_26 = behind.cache.lock().get(&file.key, 26.0 / 30.0);
+        assert!(nearby.stood_in && nearby.pictures[0] == frame_26);
+        let exact = behind.lookup(27, &layers(27), true);
+        assert!(!exact.stood_in && exact.pictures[0].is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

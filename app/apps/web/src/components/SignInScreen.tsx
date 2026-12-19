@@ -12,9 +12,7 @@ import { ExternalLink } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { accountAskAgainMs, accountGate, checkAccountsSite, loadAccount, onThisMac, signIn, signInWithCode, useAccount } from "../lib/account";
-import { Tile } from "./Logo";
-import { Loader } from "./Logo";
-import { Button } from "./ui";
+import { Loader, Mark } from "./Logo";
 import { UpdateButton } from "./UpdateButton";
 
 /** The app once someone’s signed in; this screen until then. */
@@ -55,7 +53,7 @@ export function SignInGate({ children }: { children: ReactNode }) {
 /** Google’s "G", as the kit’s sign-in shows it. */
 function GoogleG() {
   return (
-    <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
       <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
       <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
       <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
@@ -64,7 +62,7 @@ function GoogleG() {
   );
 }
 
-// The kit’s full-window sign-in (design/kit/templates/sign-in-edit.html): left-aligned, Edit’s tile, one outlined Google button.
+// Show instructions only when a code, a pending sign-in or a connection problem needs attention.
 function SignInScreen() {
   const account = useAccount((state) => state.account)!;
   const waiting = useAccount((state) => state.waiting);
@@ -73,9 +71,11 @@ function SignInScreen() {
   const unreachable = account.available === false;
   return (
     <div className="grid h-full place-items-center overflow-y-auto px-6 py-12 text-[14px] leading-normal">
-      <div className="w-[330px]">
-        <Tile size={56} />
-        <h1 className="mt-[18px] text-[24px] leading-[1.2] font-semibold tracking-[-0.03em]">Sign in to Edit</h1>
+      <div className="w-full max-w-[330px] text-center">
+        <h1 className="mb-9 flex items-center justify-center gap-3 text-[36px] leading-none font-semibold tracking-[-0.055em] text-[#f6f6f6]">
+          <Mark size={44} />
+          <span><span className="sr-only">Sign in to </span>Edit</span>
+        </h1>
 
         {device !== null ? (
           <>
@@ -93,32 +93,24 @@ function SignInScreen() {
           </>
         ) : (
           <>
-            <p className="mt-2 mb-[22px] text-muted">
+            <button
+              className="inline-flex min-h-12 w-full max-w-[272px] items-center justify-center gap-2.5 rounded-full border border-[#353535] bg-[#181818] px-3 py-2 font-medium tracking-[-0.015em] text-[#f4f4f4] transition-colors duration-[160ms] ease-out enabled:hover:bg-[#222] disabled:opacity-45"
+              disabled={waiting || unreachable}
+              onClick={() => void (local ? signIn() : signInWithCode())}
+            >
+              {local && <GoogleG />}
               {local
-                ? "Use the Google account an admin added. Your browser opens to finish, then brings you back to Edit."
-                : "Use the Google account an admin added. You’ll get a code to enter on any device."}
-            </p>
-            {local ? (
-              <>
-                <Button size="lg" className="w-full border-line-strong bg-panel hover:bg-raised" disabled={waiting || unreachable} onClick={() => void signIn()}>
-                  <GoogleG />
-                  {waiting ? "Finish signing in in your browser…" : "Continue with Google"}
-                </Button>
-                <p className="mt-3.5 text-[13px] text-muted">
-                  On another device?{" "}
-                  <button
-                    className="text-secondary underline decoration-line-strong underline-offset-[3px] hover:text-fg disabled:opacity-45"
-                    disabled={waiting || unreachable}
-                    onClick={() => void signInWithCode()}
-                  >
-                    Sign in with a code
-                  </button>
-                </p>
-              </>
-            ) : (
-              <Button size="lg" className="w-full border-line-strong bg-panel hover:bg-raised" disabled={waiting || unreachable} onClick={() => void signInWithCode()}>
-                {waiting ? "Starting…" : "Sign in with a code"}
-              </Button>
+                ? waiting ? "Finish signing in in your browser…" : "Continue with Google"
+                : waiting ? "Starting…" : "Sign in with a code"}
+            </button>
+            {local && (
+              <button
+                className="mx-auto mt-[19px] block text-[13px] leading-normal text-[#999] transition-colors duration-[160ms] enabled:hover:text-white disabled:opacity-45"
+                disabled={waiting || unreachable}
+                onClick={() => void signInWithCode()}
+              >
+                Sign in with a code
+              </button>
             )}
           </>
         )}
@@ -129,7 +121,6 @@ function SignInScreen() {
           </div>
         )}
         {account.problem !== null && <div className="mt-4 text-[13px] text-danger">{account.problem}</div>}
-        <p className="mt-6 text-[12px] text-faint">Only people an admin has added can sign in.</p>
         <div className="mt-4 empty:hidden">
           <UpdateButton />
         </div>

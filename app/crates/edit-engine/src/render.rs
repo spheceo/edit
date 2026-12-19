@@ -1738,8 +1738,12 @@ fn decode_all_into(
 /// of the UI's (covers and thumbnails can wait; an agent's turn can't).
 pub struct FrameRenderer {
     queue: Arc<JobQueue>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Hangs up once the thread has ended and dropped its renderer and readers (`stop` waits for it).
+    ended: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
+
+/// How long `stop` waits for the frame being drawn to finish and the GPU to be let go.
+const STOP_WAIT: Duration = Duration::from_secs(10);
 
 struct JobQueue {
     jobs: Mutex<Queues>,
@@ -1786,7 +1790,10 @@ impl FrameRenderer {
             stopped: AtomicBool::new(false),
         });
         let jobs = Arc::clone(&queue);
-        let worker = std::thread::spawn(move || {
+        let (gone, ended) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            // Declared first, so dropped last: it hangs up once the renderer and readers below are gone.
+            let _gone = gone;
             let mut renderer: Option<Renderer> = None;
             // Whether the renderer has let go of the last job's textures since it rendered.
             let mut released = true;
@@ -1880,24 +1887,26 @@ impl FrameRenderer {
         });
         Arc::new(Self {
             queue,
-            worker: Mutex::new(Some(worker)),
+            ended: Mutex::new(Some(ended)),
         })
     }
 
     /// Ends the renderer's thread once the frame it's on is done; renders
     /// waiting, and any asked for later, fail with "renderer stopped".
-    /// Joins the thread after pipeline creation, the active render and GPU cleanup finish. NVIDIA's driver can
-    /// crash if the process exits during any of them. Call this off async workers.
+    /// Returns once the thread has let go of its GPU (10 s at most): a
+    /// renderer still being dropped on its thread as the process exited
+    /// crashed in NVIDIA's Vulkan driver, whose teardown runs at exit (S6c:
+    /// serve, draw one frame, stop, exit). Blocking: call it off an async worker.
     pub fn stop(&self) {
         self.queue.stopped.store(true, Ordering::Release);
         {
             let _held = self.queue.jobs.lock();
             self.queue.ready.notify_all();
         }
-        // Hold the lock through join so concurrent callers also wait for the thread to exit.
-        let mut worker = self.worker.lock();
-        if let Some(thread) = worker.take() {
-            let _ = thread.join();
+        let ended = self.ended.lock().take();
+        if let Some(ended) = ended {
+            // Disconnected (the thread's end) or the wait's end: either way, nothing more to wait for.
+            let _ = ended.recv_timeout(STOP_WAIT);
         }
     }
 

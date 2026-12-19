@@ -909,7 +909,7 @@ async fn prepare(
 // ── Seen and Done ──
 
 fn seen_key(key: &str) -> bool {
-    key_with(key, &["edit", "script", "idea"])
+    key_with(key, &["edit", "script", "idea", "thumbnail"])
 }
 
 fn later_key(key: &str) -> bool {
@@ -975,7 +975,7 @@ async fn mark_seen(State(app): State<Arc<App>>, request: Request) -> ApiResult<R
         .and_then(Value::as_str)
         .filter(|key| seen_key(key))
     else {
-        return Err(bad("key is edit:, script: or idea: and an id."));
+        return Err(bad("key is edit:, script:, idea: or thumbnail: and an id."));
     };
     let at = body
         .value("at")?
@@ -1108,6 +1108,7 @@ mod tests {
     #[test]
     fn keys_are_checked() {
         assert!(seen_key("edit:p1-2"));
+        assert!(seen_key("thumbnail:t1-2"));
         assert!(!seen_key("card:abc"));
         assert!(later_key("card:abc"));
         assert!(!later_key("edit:"));

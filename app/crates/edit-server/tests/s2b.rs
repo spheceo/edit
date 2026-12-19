@@ -482,7 +482,7 @@ async fn signed_out_marks_and_notes_say_so() {
     assert_eq!(bad.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         bad.json()["error"],
-        "key is edit:, script: or idea: and an id."
+        "key is edit:, script:, idea: or thumbnail: and an id."
     );
     assert_eq!(
         client

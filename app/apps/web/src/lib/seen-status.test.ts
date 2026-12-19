@@ -94,6 +94,8 @@ describe("the marks", () => {
     expect(seenKeyOf("/scripts/0f3a-9")).toBe("script:0f3a-9");
     expect(seenKeyOf("/ideas/i1")).toBe("idea:i1");
     expect(seenKeyOf("/ideas")).toBe(null);
+    expect(seenKeyOf("/thumbnails/t1-2")).toBe("thumbnail:t1-2");
+    expect(seenKeyOf("/thumbnails")).toBe(null);
     navigate("/");
     const stop = watchSeen();
     navigate("/p/p1");

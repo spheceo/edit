@@ -496,6 +496,8 @@ export interface ProjectStatus {
   working: boolean;
   /** That turn in words: how long, waiting on renders, the agent's latest words (optional: statuses Home kept from before lack it). */
   working_line?: string | null;
+  agent_finished_ms?: number | null;
+  needs_input?: boolean;
   /** How its share is going, while it runs. */
   sharing: string | null;
   /** How far its footage has got coming down to this machine, while it does (optional: statuses Home kept from before lack it). */

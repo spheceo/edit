@@ -152,6 +152,9 @@ fn remember(app: &App, project: &str, name: &str, source: &str, local: &str) {
 async fn one(app: &Arc<App>, project: &str, own: &super::Needed) -> Result<(), String> {
     let name = &own.name;
     let dir = super::folder(&app.store, project, name)?;
+    // Matching saved source files can bridge old file keys, but can't make a native shadow
+    // render current once the same source is served with the shared roof glow.
+    let can_bridge = || super::map::roof_glow_key(&dir).is_none();
     let rendered = own.media.effect_key.as_deref();
     let here = own.current.as_ref().map(|e| e.key.as_str());
     let state = &app.effects.versions;
@@ -208,10 +211,12 @@ async fn one(app: &Arc<App>, project: &str, own: &super::Needed) -> Result<(), S
                 return Ok(());
             }
             if let (Some(source), Some(key)) = (rendered, here) {
-                if versions.iter().any(|v| {
-                    v.source.as_deref() == Some(source)
-                        && v.files.as_ref().is_some_and(|kept| code(kept) == read)
-                }) {
+                if can_bridge()
+                    && versions.iter().any(|v| {
+                        v.source.as_deref() == Some(source)
+                            && v.files.as_ref().is_some_and(|kept| code(kept) == read)
+                    })
+                {
                     remember(app, project, name, source, key);
                 }
             }
@@ -255,11 +260,11 @@ async fn one(app: &Arc<App>, project: &str, own: &super::Needed) -> Result<(), S
             if let Some(source) =
                 rendered.filter(|source| Some(*source) == target.source.as_deref())
             {
-                if let Some(live) = app.store.get(project) {
+                if let Some(live) = app.store.get(project).filter(|_| can_bridge()) {
                     let key = app.effects.code_key(
                         &code(files),
                         Frame::of(&live.project),
-                        &app.effects.fonts_used(&app.store, project, &dir),
+                        &app.effects.render_inputs(&app.store, project, &dir),
                     );
                     remember(app, project, name, source, &key);
                 }
@@ -386,7 +391,7 @@ pub(super) fn keep(app: &Arc<App>, project: &str, name: &str, key: &str, reason:
                         app.effects.code_key(
                             &code(files),
                             Frame::of(&live.project),
-                            &app.effects.fonts_used(&app.store, &project, &dir),
+                            &app.effects.render_inputs(&app.store, &project, &dir),
                         ) == key
                     })
             })

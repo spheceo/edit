@@ -589,7 +589,7 @@ impl Effects {
     }
 
     /// The version of an effect's code: its files by name and content, Edit's runtime and faces, and the frame it's
-    /// drawn at (effects.ts `codeKey`). The fonts it names beyond Edit's own count only when there are some.
+    /// drawn at (effects.ts `codeKey`). Extra render inputs count only when the effect uses them.
     pub fn code_key(&self, code: &[Code], frame: Frame, used: &str) -> String {
         let mut rest = vec!["content".to_owned()];
         if !used.is_empty() {
@@ -630,7 +630,7 @@ impl Effects {
 
     /// The fonts beyond Edit's own an effect's code names, for its key (effects.ts `fontsUsed`): named anywhere in its
     /// code, in any case.
-    pub fn fonts_used(&self, store: &Store, project: &str, dir: &Path) -> String {
+    fn fonts_used(&self, store: &Store, project: &str, dir: &Path) -> String {
         let all = self.fonts_for(store, project);
         if all.is_empty() {
             return String::new();
@@ -668,6 +668,16 @@ impl Effects {
         fonts::key_of(&used)
     }
 
+    /// Edit's extra rendering inputs beyond the runtime and bundled faces.
+    fn render_inputs(&self, store: &Store, project: &str, dir: &Path) -> String {
+        let mut used = self.fonts_used(store, project, dir);
+        if let Some(key) = map::roof_glow_key(dir) {
+            used.push_str("\0canvas-roof-glow:");
+            used.push_str(key);
+        }
+        used
+    }
+
     /// An effect's folder's version now.
     pub fn key_of(
         &self,
@@ -677,7 +687,7 @@ impl Effects {
         frame: Frame,
     ) -> std::io::Result<String> {
         let code = self.code_in(dir)?;
-        Ok(self.code_key(&code, frame, &self.fonts_used(store, project, dir)))
+        Ok(self.code_key(&code, frame, &self.render_inputs(store, project, dir)))
     }
 
     /// What effect folder `dir`'s code asks for by font family, and what it declares itself, over all its files.
@@ -791,7 +801,7 @@ impl Effects {
             let Ok(code) = self.code_in(&dir) else {
                 continue;
             };
-            let used = self.fonts_used(store, project, &dir);
+            let used = self.render_inputs(store, project, &dir);
             found.push(Effect {
                 changed: files.iter().map(|one| one.2).max().unwrap_or(0),
                 page: format!("{}{ENTRY}", self.address_of(project, &name)),
@@ -826,7 +836,7 @@ impl Effects {
         Some(self.code_key(
             &code,
             Frame::of(&live.project),
-            &self.fonts_used(store, project, &dir),
+            &self.render_inputs(store, project, &dir),
         ))
     }
 

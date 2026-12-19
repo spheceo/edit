@@ -899,8 +899,8 @@ async fn draw_turn(
     Ok(out)
 }
 
-/// Whether WebKit draws effect folder `dir` here. The Linux helper draws live 3D tiles as Chrome does, but its
-/// Canvas2D shadows differ on map-palmcoast and map-chula-vista. WebGL with footage also needs Chrome on Linux.
+/// Whether WebKit draws effect folder `dir` here. On Linux, maps with native Canvas2D shadows and WebGL with
+/// footage need Chrome. Edit's shared roof glow draws the same in both engines.
 /// Mac maps wait for a comparison through the Rust server.
 pub fn webkit_draws(dir: &Path, map: bool) -> bool {
     if !cfg!(target_os = "linux") {
@@ -922,8 +922,13 @@ pub fn webkit_draws(dir: &Path, map: bool) -> bool {
                     .iter()
                     .any(|kind| lower.ends_with(kind))
                 && (*size > 2 << 20
-                    || std::fs::read_to_string(dir.join(name))
-                        .map_or(true, |code| code.contains("shadowBlur"))))
+                    || std::fs::read_to_string(dir.join(name)).map_or(true, |code| {
+                        if name == ENTRY {
+                            super::map::with_roof_glow(dir, &code).contains("shadowBlur")
+                        } else {
+                            code.contains("shadowBlur")
+                        }
+                    })))
     })
 }
 

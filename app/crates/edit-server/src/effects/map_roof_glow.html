@@ -1,0 +1,82 @@
+<script>
+// The original coded-map roof glow, drawn from one layer in every browser. Chrome blurs path coverage
+// before applying paint. WebKitGTK blurs premultiplied paint, so quantization moves the colour bands
+// in translucent shadows. Rasterize opaque fill/stroke masks, blur coverage, then tint and composite.
+const drawRoofGlow = (() => {
+  let mask, layer;
+
+  // A separable Gaussian approximation using three box passes per axis. For an even window, the
+  // first two passes' half-pixel shifts cancel; the last pass has an odd window and stays centered.
+  function blurMask(pixels, width, height, window) {
+    const left = (window - 1) >> 1;
+    const right = window >> 1;
+    let input = new Float32Array(width * height);
+    let output = new Float32Array(input.length);
+    for (let i = 0; i < input.length; i++) input[i] = pixels[i * 4 + 3] / 255;
+    for (const [size, lines, step, stride] of [[width, height, 1, width], [height, width, width, 1]]) {
+      for (const [before, after] of [[left, right], [right, left], [right, right]]) {
+        const scale = 1 / (before + after + 1);
+        for (let line = 0; line < lines; line++) {
+          const origin = line * stride;
+          let sum = 0;
+          for (let x = 0; x <= after && x < size; x++) sum += input[origin + x * step];
+          for (let x = 0; x < size; x++) {
+            output[origin + x * step] = sum * scale;
+            if (x >= before) sum -= input[origin + (x - before) * step];
+            if (x + after + 1 < size) sum += input[origin + (x + after + 1) * step];
+          }
+        }
+        [input, output] = [output, input];
+      }
+    }
+    return input;
+  }
+
+  return (ctx, points, opacity, height) => {
+    const thickness = 10 * height / 1080;
+    const sigma = 45 * height / 1080;
+    const window = Math.max(1, Math.round(sigma * 3 * Math.sqrt(2 * Math.PI) / 4));
+    const pad = (window >> 1) * 3 + Math.ceil(thickness / 2) + 1;
+    const xs = points.map(p => p.x), ys = points.map(p => p.y);
+    // Keep enough offscreen coverage for a roof at the edge to cast a shadow into the frame.
+    const x = Math.max(-pad, Math.floor(Math.min(...xs)) - pad);
+    const y = Math.max(-pad, Math.floor(Math.min(...ys)) - pad);
+    const w = Math.min(ctx.canvas.width + pad, Math.ceil(Math.max(...xs)) + pad) - x;
+    const h = Math.min(ctx.canvas.height + pad, Math.ceil(Math.max(...ys)) + pad) - y;
+    if (w <= 0 || h <= 0) return;
+
+    mask ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    layer ??= document.createElement("canvas").getContext("2d");
+    mask.canvas.width = layer.canvas.width = w;
+    mask.canvas.height = layer.canvas.height = h;
+    mask.setTransform(1, 0, 0, 1, -x, -y);
+    mask.lineJoin = "round";
+    mask.lineWidth = thickness;
+    const path = new Path2D();
+    points.forEach((p, i) => i ? path.lineTo(p.x, p.y) : path.moveTo(p.x, p.y));
+    path.closePath();
+    mask.fill(path);
+    const fill = mask.getImageData(0, 0, w, h).data;
+    mask.clearRect(x, y, w, h);
+    mask.stroke(path);
+    const stroke = mask.getImageData(0, 0, w, h).data;
+    const fillGlow = blurMask(fill, w, h, window);
+    const strokeGlow = blurMask(stroke, w, h, window);
+
+    const image = layer.createImageData(w, h);
+    const opacityOfPaint = 0.16 * opacity;
+    for (let i = 0, p = 0; p < image.data.length; i++, p += 4) {
+      const fillThrough = (1 - fill[p + 3] * opacityOfPaint / 255) * (1 - fillGlow[i] * opacityOfPaint);
+      // The glow and fill share a colour. Draw them twice, then the stroke's glow and its lighter edge.
+      const strokeAlpha = stroke[p + 3] * opacityOfPaint / 255;
+      const alpha = 1 - fillThrough * fillThrough * (1 - strokeGlow[i] * opacityOfPaint) * (1 - strokeAlpha);
+      if (alpha <= 0) continue;
+      image.data[p] = 255;
+      image.data[p + 1] = image.data[p + 2] = 30 + 20 * strokeAlpha / alpha;
+      image.data[p + 3] = 255 * alpha;
+    }
+    layer.putImageData(image, 0, 0);
+    ctx.drawImage(layer.canvas, x, y);
+  };
+})();
+</script>

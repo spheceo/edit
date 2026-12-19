@@ -401,6 +401,11 @@ pub async fn file(
         .is_some_and(|extension| extension == "html")
     {
         let page = std::fs::read_to_string(&real).map_err(|_| not_found("no such file"))?;
+        let page = if joined == super::ENTRY {
+            super::map::with_roof_glow(&dir, &page)
+        } else {
+            std::borrow::Cow::Borrowed(page.as_str())
+        };
         let faces = fonts::faces_of(&effects.fonts_for(&app.store, project));
         let response = (
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],

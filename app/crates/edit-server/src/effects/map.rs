@@ -11,7 +11,10 @@
 //!
 //! All of it under the effect's own folder, so the page's walls stay as they are: it reaches the network only
 //! through Edit, and the key never leaves the relay.
+//! Existing map pages with the original canvas roof glow use the shared coverage blur at serve time.
+//! The exact drawing block is recognized so other Canvas2D shadows keep their old rendering path.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -33,6 +36,49 @@ fn cdn() -> String {
 
 const HELPER_PAGE: &str = include_str!("effect_map.html");
 const GLOW_PAGE: &str = include_str!("map_glow.html");
+const CANVAS_GLOW_PAGE: &str = include_str!("map_roof_glow.html");
+
+const LEGACY_ROOF_GLOW: &str = r#"  over.save();
+  over.globalAlpha = opacity;
+  over.shadowColor = "rgba(255, 30, 30, 1)";
+  over.shadowBlur = 90 * H / 1080;
+  over.lineJoin = "round";
+  over.lineWidth = 10 * H / 1080;
+  over.strokeStyle = "rgba(255, 50, 50, 0.16)";
+  over.fillStyle = "rgba(255, 30, 30, 0.16)";
+  over.beginPath(); top.forEach((p, k) => (k ? over.lineTo(p.x, p.y) : over.moveTo(p.x, p.y))); over.closePath();
+  over.fill(); over.fill(); over.stroke();
+  over.restore();"#;
+
+fn uses_legacy_roof_glow(dir: &Path, page: &str) -> bool {
+    page.len() <= 2 << 20
+        && page.contains("edit-map/map.js")
+        && page.contains(LEGACY_ROOF_GLOW)
+        && !dir.join("edit-map/map.js").exists()
+}
+
+pub(super) fn with_roof_glow<'a>(dir: &Path, page: &'a str) -> Cow<'a, str> {
+    if uses_legacy_roof_glow(dir, page) {
+        return page
+            .replace(
+                LEGACY_ROOF_GLOW,
+                "  EditMap.drawRoofGlow(over, top, opacity, H);",
+            )
+            .into();
+    }
+    page.into()
+}
+
+/// Render inputs for maps using Edit's canvas glow. Include the helper in their render key.
+pub(super) fn roof_glow_key(dir: &Path) -> Option<&'static str> {
+    static KEY: LazyLock<String> = LazyLock::new(|| super::fingerprint(&[CANVAS_GLOW_PAGE]));
+    let page = dir.join(super::ENTRY);
+    if std::fs::metadata(&page).ok()?.len() > 2 << 20 {
+        return None;
+    }
+    let page = std::fs::read_to_string(page).ok()?;
+    uses_legacy_roof_glow(dir, &page).then(|| KEY.as_str())
+}
 
 /// A page's code without its `<script>` tags.
 fn script_of(page: &str) -> &str {
@@ -46,8 +92,11 @@ fn script_of(page: &str) -> &str {
 pub static ROOF_GLOW: LazyLock<String> = LazyLock::new(|| script_of(GLOW_PAGE).to_owned());
 
 /// The helper's code, its `<script>` tags off.
-pub static HELPER: LazyLock<String> =
-    LazyLock::new(|| script_of(HELPER_PAGE).replacen("/*ROOF_GLOW*/", &ROOF_GLOW, 1));
+pub static HELPER: LazyLock<String> = LazyLock::new(|| {
+    script_of(HELPER_PAGE)
+        .replacen("/*ROOF_GLOW*/", &ROOF_GLOW, 1)
+        .replacen("/*CANVAS_ROOF_GLOW*/", script_of(CANVAS_GLOW_PAGE), 1)
+});
 
 fn type_of(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
@@ -410,7 +459,41 @@ mod tests {
     fn the_helper_is_the_maps_page_with_its_glow() {
         assert!(!HELPER.starts_with("<script>"));
         assert!(!HELPER.contains("/*ROOF_GLOW*/"));
+        assert!(!HELPER.contains("/*CANVAS_ROOF_GLOW*/"));
         assert!(HELPER.contains(ROOF_GLOW.as_str()));
+        assert!(HELPER.contains(script_of(CANVAS_GLOW_PAGE)));
         assert_eq!(urlencode("1 Main St, Tulsa"), "1+Main+St%2C+Tulsa");
+    }
+
+    #[test]
+    fn the_original_canvas_roof_glow_is_versioned_and_eligible_for_webkit() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join(super::super::ENTRY);
+        let page =
+            format!("<script src=\"edit-map/map.js\"></script><script>{LEGACY_ROOF_GLOW}</script>");
+        std::fs::write(&entry, &page).unwrap();
+
+        let served = with_roof_glow(dir.path(), &page);
+        assert!(served.contains("EditMap.drawRoofGlow(over, top, opacity, H);"));
+        assert!(!served.contains("shadowBlur"));
+        assert!(roof_glow_key(dir.path()).is_some());
+        assert_eq!(
+            super::super::render::webkit_draws(dir.path(), true),
+            cfg!(target_os = "linux")
+        );
+
+        // A map can still have other shadows, or supply a different map helper of its own.
+        std::fs::write(
+            &entry,
+            format!("{page}<script>ctx.shadowBlur = 12;</script>"),
+        )
+        .unwrap();
+        assert!(!super::super::render::webkit_draws(dir.path(), true));
+        std::fs::write(&entry, &page).unwrap();
+        std::fs::create_dir(dir.path().join("edit-map")).unwrap();
+        std::fs::write(dir.path().join("edit-map/map.js"), "").unwrap();
+        assert_eq!(with_roof_glow(dir.path(), &page), page);
+        assert!(roof_glow_key(dir.path()).is_none());
+        assert!(!super::super::render::webkit_draws(dir.path(), true));
     }
 }

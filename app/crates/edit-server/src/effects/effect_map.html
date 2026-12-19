@@ -181,6 +181,7 @@
     }));
 
 /*ROOF_GLOW*/
+/*CANVAS_ROOF_GLOW*/
 
   // V1's map grades (map_page.html), on the GPU as the scene's last stage:
   // natural is a stop down, dark greyer and darker, night dark blue; none is Google's picture as it is.
@@ -605,6 +606,6 @@
     return { Cesium, widget, scene, camera, tileset, find, look, fly, screen, stand, glow, draw, render };
   }
 
-  window.EditMap = { open: openMap };
+  window.EditMap = { open: openMap, drawRoofGlow };
 })();
 </script>

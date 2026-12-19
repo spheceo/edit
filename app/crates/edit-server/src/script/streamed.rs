@@ -273,6 +273,51 @@ pub struct InCloud {
     pub here: Option<PathBuf>,
 }
 
+/// Edit's own copy of YouTube video `id`, read in place of asking YouTube: a whole one a script on this Mac imported
+/// (`from_youtube` keeps it in the script's `.originals/youtube-<id>/` while there's room), else an address of the
+/// cloud's original; None when neither is there. Dec 19: JJ's style references were the videos he'd just imported,
+/// and every one was asked of YouTube again, which met its bot check.
+pub async fn own_copy(app: &App, id: &str) -> Option<String> {
+    let scripts = store::scripts_root(&super::data_of(app));
+    let folder = format!("youtube-{id}");
+    let here = tokio::task::spawn_blocking(move || {
+        std::fs::read_dir(&scripts)
+            .ok()?
+            .flatten()
+            .filter_map(|script| {
+                std::fs::read_dir(script.path().join(".originals").join(&folder)).ok()
+            })
+            .flat_map(|files| files.flatten())
+            .map(|file| file.path())
+            .find(|path| {
+                // A download underway is `<name>.downloading-<digest>.mp4` (sources.rs `fetch_through`).
+                path.file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.ends_with(".mp4") && !name.contains(".downloading-")
+                }) && std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            })
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(here) = here {
+        return Some(here.to_string_lossy().into_owned());
+    }
+    let record = app
+        .cloud
+        .query("edit:getMedia", &json!({"source": format!("youtube:{id}")}))
+        .await
+        .ok()?;
+    if record.get("originalReady") != Some(&json!(true)) {
+        return None;
+    }
+    let key = record.get("originalKey")?.as_str()?;
+    app.cloud
+        .presign(key, Verb::Get, Some(READ_SECONDS), false)
+        .await
+        .ok()
+}
+
 /// A YouTube video's original in Edit's originals: the cloud's when it's there, else downloaded here and put there.
 pub async fn from_youtube(
     app: &Arc<App>,

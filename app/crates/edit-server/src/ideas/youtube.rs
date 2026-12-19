@@ -411,6 +411,80 @@ pub async fn ask(
     answered: impl Fn(&Asked) -> bool,
     stop: Option<&Stop>,
 ) -> Result<Asked, Unanswered> {
+    ask_with(app, target, args, answered, stop, false).await
+}
+
+/// `ask` for a video an editor named (a style reference, a source they linked): when every way met YouTube's bot
+/// check, asked once more straight with their Chrome sign-in, as a download is (sources.rs `fetch`). Never for
+/// searches or ideas in bulk: a signed-in account asked too often is the one YouTube flags. Dec 19: JJ's Mac met the
+/// bot check on every proxy address and straight all afternoon; his footage came in with Chrome's sign-in while
+/// learning a style from the same videos read 1 of 5, as nothing but downloads ever used it.
+pub async fn ask_signed_in_last(
+    app: &App,
+    target: &str,
+    args: &[String],
+    answered: impl Fn(&Asked) -> bool,
+    stop: Option<&Stop>,
+) -> Result<Asked, Unanswered> {
+    ask_with(app, target, args, answered, stop, true).await
+}
+
+/// yt-dlp asked once, with `extra` (a proxy or the sign-in) before `args`, timed out after two minutes.
+async fn asked_once(
+    binary: &Path,
+    extra: &[String],
+    args: &[String],
+    url: &str,
+    stop: Option<&Stop>,
+    way: Way,
+    proxy: &str,
+) -> Result<Asked, Unanswered> {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .args(extra)
+        .args(crate::youtube_auth::runtime_args())
+        .args(args)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let run = tokio::time::timeout(Duration::from_secs(120), command.output());
+    let output = match stop {
+        Some(stop) => tokio::select! {
+            output = run => output,
+            () = stop.wait() => return Err(Unanswered::stopped()),
+        },
+        None => run.await,
+    };
+    let (stdout, stderr, code) = match output {
+        Ok(Ok(output)) => (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.code().unwrap_or(-1),
+        ),
+        Ok(Err(error)) => (String::new(), format!("ERROR: {error}"), -1),
+        Err(_) => (
+            String::new(),
+            "ERROR: YouTube took too long to answer and was timed out".to_owned(),
+            -1,
+        ),
+    };
+    Ok(Asked {
+        way,
+        proxy: proxy.to_owned(),
+        stdout,
+        stderr,
+        code,
+    })
+}
+
+async fn ask_with(
+    app: &App,
+    target: &str,
+    args: &[String],
+    answered: impl Fn(&Asked) -> bool,
+    stop: Option<&Stop>,
+    sign_in: bool,
+) -> Result<Asked, Unanswered> {
     let url = if target.len() == 11 {
         format!("https://www.youtube.com/watch?v={target}")
     } else {
@@ -430,6 +504,7 @@ pub async fn ask(
     queue.push(Way::Straight);
     let mut last = COOLING_DOWN.to_owned();
     let mut refreshed = false;
+    let mut bot_checked = false;
     for (at, way) in queue.iter().enumerate() {
         if stop.is_some_and(Stop::stopped) {
             return Err(Unanswered::stopped());
@@ -452,51 +527,18 @@ pub async fn ask(
             None
         };
         if *way == Way::Straight && !cooldown_left().is_zero() {
+            // Cooling down after this Mac was turned away: the sign-in is all that's left.
+            bot_checked = true;
             last = COOLING_DOWN.to_owned();
             continue;
         }
+        let extra = if *way == Way::Proxy {
+            vec!["--proxy".to_owned(), proxy.clone()]
+        } else {
+            Vec::new()
+        };
         let (asked, answered) = loop {
-            let mut command = tokio::process::Command::new(&binary);
-            if *way == Way::Proxy {
-                command.arg("--proxy").arg(&proxy);
-            }
-            command
-                .args(crate::youtube_auth::runtime_args())
-                .args(args)
-                .arg(&url)
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true);
-            let run = tokio::time::timeout(Duration::from_secs(120), command.output());
-            let output = match stop {
-                Some(stop) => tokio::select! {
-                    output = run => output,
-                    () = stop.wait() => return Err(Unanswered::stopped()),
-                },
-                None => run.await,
-            };
-            let asked = match output {
-                Ok(Ok(output)) => Asked {
-                    way: *way,
-                    proxy: proxy.clone(),
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                    code: output.status.code().unwrap_or(-1),
-                },
-                Ok(Err(error)) => Asked {
-                    way: *way,
-                    proxy: proxy.clone(),
-                    stdout: String::new(),
-                    stderr: format!("ERROR: {error}"),
-                    code: -1,
-                },
-                Err(_) => Asked {
-                    way: *way,
-                    proxy: proxy.clone(),
-                    stdout: String::new(),
-                    stderr: "ERROR: YouTube took too long to answer and was timed out".to_owned(),
-                    code: -1,
-                },
-            };
+            let asked = asked_once(&binary, &extra, args, &url, stop, *way, &proxy).await?;
             let accepted = answered(&asked);
             if !accepted {
                 last = error_line(&asked.stderr, &proxy);
@@ -541,6 +583,7 @@ pub async fn ask(
             return Ok(asked);
         }
         let error = last_error(&asked.stderr);
+        bot_checked |= error.to_ascii_lowercase().contains("not a bot");
         if gone(error) {
             if *way == Way::Straight {
                 straight_answered();
@@ -578,9 +621,66 @@ pub async fn ask(
             }
         }
     }
+    if sign_in && bot_checked {
+        return signed_in(&binary, args, &url, target, answered, stop, last).await;
+    }
     Err(Unanswered {
         message: last,
         gone: false,
+    })
+}
+
+/// The last try of `ask_signed_in_last`: straight, with Chrome's YouTube sign-in, one at a time across Edit. `last`
+/// is what's said when there's no sign-in or it isn't answered either.
+async fn signed_in(
+    binary: &Path,
+    args: &[String],
+    url: &str,
+    target: &str,
+    answered: impl Fn(&Asked) -> bool,
+    stop: Option<&Stop>,
+    last: String,
+) -> Result<Asked, Unanswered> {
+    let cookies = tokio::task::spawn_blocking(crate::youtube_auth::cookie_args)
+        .await
+        .unwrap_or_default();
+    if cookies.is_empty() {
+        return Err(Unanswered {
+            message: last,
+            gone: false,
+        });
+    }
+    let _line = match stop {
+        Some(stop) => tokio::select! {
+            biased;
+            () = stop.wait() => return Err(Unanswered::stopped()),
+            line = STRAIGHT_LINE.lock() => line,
+        },
+        None => STRAIGHT_LINE.lock().await,
+    };
+    let asked = asked_once(binary, &cookies, args, url, stop, Way::Straight, "").await?;
+    if answered(&asked) {
+        diag::info(
+            "youtube",
+            &format!(
+                "{}: every way met YouTube's bot check; it was answered with Chrome's sign-in",
+                diag::scrub(target)
+            ),
+        );
+        return Ok(asked);
+    }
+    let said = error_line(&asked.stderr, "");
+    diag::warn(
+        "youtube",
+        &format!(
+            "{}: Chrome's sign-in wasn't answered either (exit {}): {said}",
+            diag::scrub(target),
+            asked.code
+        ),
+    );
+    Err(Unanswered {
+        gone: gone(last_error(&asked.stderr)),
+        message: said,
     })
 }
 
@@ -834,7 +934,13 @@ fn kept(path: &Path) -> Option<Transcript> {
 
 /// The video's captions as words (a manual track's cues will do: an idea reads, never cuts), kept for every later
 /// reader. None when the video has none; Unanswered when YouTube couldn't be asked.
-async fn read(app: &App, id: &str, stop: &Stop) -> Result<Option<Transcript>, Unanswered> {
+/// `sign_in`: asked with `ask_signed_in_last`, for a video an editor named.
+async fn read(
+    app: &App,
+    id: &str,
+    stop: &Stop,
+    sign_in: bool,
+) -> Result<Option<Transcript>, Unanswered> {
     let dir = app
         .store
         .home()
@@ -895,7 +1001,7 @@ async fn read(app: &App, id: &str, stop: &Stop) -> Result<Option<Transcript>, Un
                 .any(|entry| entry.file_name().to_string_lossy().ends_with(".json3"))
         })
     };
-    let asked = ask(
+    let asked = ask_with(
         app,
         id,
         &args,
@@ -912,6 +1018,7 @@ async fn read(app: &App, id: &str, stop: &Stop) -> Result<Option<Transcript>, Un
                         .any(|line| line.trim_start().starts_with("ERROR:")))
         },
         Some(stop),
+        sign_in,
     )
     .await?;
     let info = asked
@@ -958,19 +1065,30 @@ pub(super) async fn idea_words(
     id: &str,
     stop: &Stop,
 ) -> Result<Transcript, NoWords> {
-    words_with(app, id, stop, true).await
+    words_with(app, id, stop, true, false).await
 }
 
 pub async fn words(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Transcript, NoWords> {
-    words_with(app, id, stop, false).await
+    words_with(app, id, stop, false, false).await
 }
 
-async fn words_with(app: &App, id: &str, stop: &Stop, hear: bool) -> Result<Transcript, NoWords> {
+/// `words` of a video an editor named: its captions asked with `ask_signed_in_last`.
+pub async fn named_words(app: &Arc<App>, id: &str, stop: &Stop) -> Result<Transcript, NoWords> {
+    words_with(app, id, stop, false, true).await
+}
+
+async fn words_with(
+    app: &App,
+    id: &str,
+    stop: &Stop,
+    hear: bool,
+    sign_in: bool,
+) -> Result<Transcript, NoWords> {
     let hook = app.ideas.hooks.lock().words.clone();
     if let Some(hook) = hook {
         return hook(id.to_owned()).await;
     }
-    words_or_hear(read(app, id, stop).await, hear, || async {
+    words_or_hear(read(app, id, stop, sign_in).await, hear, || async {
         let result = tokio::select! {
             result = hear_sound(app, id) => result,
             () = stop.wait() => Err("Stopped.".to_owned()),
@@ -1031,7 +1149,7 @@ async fn hear_sound(app: &App, id: &str) -> Result<Option<Transcript>, String> {
         .await
         .map_err(|error| error.to_string())?;
     let sound = tempfile::tempdir_in(&folder).map_err(|error| error.to_string())?;
-    let path = crate::script::sources::fetch_sound(app, id, sound.path()).await?;
+    let path = crate::script::sources::fetch_sound(app, id, sound.path(), false).await?;
     use crate::script::speech;
     let audio = path.clone();
     let apple_length = tokio::task::spawn_blocking(move || {
@@ -1057,7 +1175,7 @@ async fn hear_sound(app: &App, id: &str) -> Result<Option<Transcript>, String> {
 /// Scripts cut at individual words. Line-timed cues are useful only for reading.
 pub(crate) async fn timed_words(app: &App, id: &str) -> Option<Transcript> {
     let stop = Stop::default();
-    read(app, id, &stop).await.ok()??;
+    read(app, id, &stop, false).await.ok()??;
     kept(
         &app.store
             .home()

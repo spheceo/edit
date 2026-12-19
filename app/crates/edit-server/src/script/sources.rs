@@ -271,34 +271,36 @@ pub(super) fn trouble(message: String) -> (Option<String>, Option<String>) {
     }
 }
 
+/// Video `id`'s public details from the relay (YouTube's API, which has no bot check); None when it has none to give
+/// (no cloud, an age-restricted video, no length).
+pub(super) async fn relay_details(app: &App, id: &str) -> Option<Details> {
+    if !app.relay.cloud_enabled() {
+        return None;
+    }
+    let reply = app
+        .relay
+        .json(
+            axum::http::Method::GET,
+            &format!("/v1/youtube/check?ids={id}"),
+            None,
+            "YouTube's details",
+            Duration::from_secs(15),
+        )
+        .await
+        .ok()?;
+    let video = reply.get("videos")?.get(id)?;
+    (video["ageRestricted"] != true && video["durationSeconds"].as_f64().is_some_and(|n| n > 0.))
+        .then(|| details(video))
+}
+
 // Read public details through the relay first. Use the same fallback as
 // other YouTube metadata requests, with a direct-only gated video retry.
 pub(super) async fn probe(app: &App, url: &str) -> Result<Details, String> {
     let Some(id) = video_id(url) else {
         return Err("That isn't a YouTube video link.".into());
     };
-    if app.relay.cloud_enabled() {
-        if let Ok(reply) = app
-            .relay
-            .json(
-                axum::http::Method::GET,
-                &format!("/v1/youtube/check?ids={id}"),
-                None,
-                "YouTube's details",
-                Duration::from_secs(15),
-            )
-            .await
-        {
-            let video = reply
-                .get("videos")
-                .and_then(|videos| videos.get(&id))
-                .unwrap_or(&Value::Null);
-            if video["ageRestricted"] != true
-                && video["durationSeconds"].as_f64().is_some_and(|n| n > 0.)
-            {
-                return Ok(details(video));
-            }
-        }
+    if let Some(found) = relay_details(app, &id).await {
+        return Ok(found);
     }
     let mut args = base_args();
     args.extend(["--skip-download".into(), "--dump-single-json".into()]);
@@ -438,7 +440,7 @@ pub async fn fetch_video(
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    fetch(app, url, dest, on_percent, stop, Download::Video).await
+    fetch(app, url, dest, on_percent, stop, Download::Video, true).await
 }
 
 async fn fetch(
@@ -448,6 +450,8 @@ async fn fetch(
     on_percent: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop: Option<Arc<AtomicBool>>,
     download: Download,
+    // Chrome's sign-in for a video an editor named: footage always, a sound only when its caller says so.
+    sign_in: bool,
 ) -> Result<(), String> {
     let _writer = app.ideas.downloads.gate(dest).lock_owned().await;
     if dest.is_file() && std::fs::metadata(dest).is_ok_and(|meta| meta.len() > 0) {
@@ -500,7 +504,7 @@ async fn fetch(
                     }
                     return Ok(());
                 }
-                Err(error) if download == Download::Video && restricted(&error) => {
+                Err(error) if sign_in && restricted(&error) => {
                     match fetch_through(
                         app,
                         &url,
@@ -534,12 +538,7 @@ async fn fetch(
                 }
             }
         }
-        if download == Download::Video
-            && all_refused
-            && !signed_in_tried
-            && bot_check(&last)
-            && signed_in().await
-        {
+        if sign_in && all_refused && !signed_in_tried && bot_check(&last) && signed_in().await {
             signed_in_tried = true;
             let route = Route::SignedIn;
             match fetch_through(
@@ -827,15 +826,21 @@ async fn download_once(
     landed
 }
 
-/// YouTube sound uses the sparing download routes for research and ideas.
-pub async fn fetch_sound(app: &App, id: &str, folder: &Path) -> Result<PathBuf, String> {
+/// YouTube sound uses the sparing download routes for research and ideas; `named`: a video an editor named (a style
+/// reference), whose sound is fetched with Chrome's sign-in once every route met the bot check, as footage is.
+pub async fn fetch_sound(
+    app: &App,
+    id: &str,
+    folder: &Path,
+    named: bool,
+) -> Result<PathBuf, String> {
     let url = format!("https://www.youtube.com/watch?v={id}");
     let id = video_id(&url)
         .filter(|found| found == id)
         .ok_or("Invalid YouTube video ID.")?;
     // yt-dlp chooses the original audio container and FFmpeg detects it from the bytes.
     let dest = folder.join(format!("{id}.media"));
-    fetch(app, &url, &dest, None, None, Download::Sound).await?;
+    fetch(app, &url, &dest, None, None, Download::Sound, named).await?;
     Ok(dest)
 }
 

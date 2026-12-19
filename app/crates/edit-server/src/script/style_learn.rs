@@ -702,7 +702,34 @@ async fn details_of(app: &App, id: &str) -> Result<Details, youtube::Unanswered>
     .iter()
     .map(|one| (*one).to_owned())
     .collect();
-    let asked = youtube::ask(app, id, &args, |tried| tried.code == 0, None).await?;
+    let asked =
+        match youtube::ask_signed_in_last(app, id, &args, |tried| tried.code == 0, None).await {
+            Ok(asked) => asked,
+            // The relay's details (YouTube's API, which has no bot check) are enough to learn from, without the
+            // description and chapters.
+            Err(error) if !error.gone => {
+                let Some(found) = super::sources::relay_details(app, id).await else {
+                    return Err(error);
+                };
+                diag::info(
+                    "script",
+                    &format!(
+                        "style reference {id}: its details came from the relay ({})",
+                        error.message
+                    ),
+                );
+                return Ok(Details {
+                    title: found.title,
+                    channel: Some(found.channel)
+                        .filter(|channel| !channel.is_empty())
+                        .unwrap_or_else(|| "a YouTube channel".to_owned()),
+                    seconds: found.duration.map_or(0.0, |ms| ms / 1000.0),
+                    chapters: Vec::new(),
+                    description: String::new(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
     let info = asked
         .stdout
         .lines()
@@ -736,7 +763,8 @@ async fn details_of(app: &App, id: &str) -> Result<Details, youtube::Unanswered>
 }
 
 /// A video's words: heard from its sound (voices and punctuation, kept in `dir`), else its captions; whether they were
-/// heard with voices.
+/// heard with voices. The sound is Edit's own copy when there is one (`streamed::own_copy`), else YouTube's, fetched
+/// with Chrome's sign-in when every route meets the bot check, as the captions are too.
 async fn words_of(
     app: &Arc<App>,
     job: &Job,
@@ -756,8 +784,22 @@ async fn words_of(
         .tempdir_in(dir)
         .map_err(|error| error.to_string())?;
     let hearing = async {
+        if let Some(copy) = super::streamed::own_copy(app, id).await {
+            stage("Hearing the video");
+            match crate::transcribe::transcribe_file(app, &copy, &heard, &[], false).await {
+                Ok(()) => return Ok(()),
+                Err(error) => diag::warn(
+                    "script",
+                    &format!(
+                        "style reference {id}: Edit's own copy wasn't heard ({}): fetching YouTube's",
+                        error.message()
+                    ),
+                ),
+            }
+            job.check()?;
+        }
         stage("Fetching the video's sound");
-        let sound = super::sources::fetch_sound(app, id, folder.path())
+        let sound = super::sources::fetch_sound(app, id, folder.path(), true)
             .await
             .map_err(|message| ReadError {
                 retryable: youtube::download_retryable(&message),
@@ -792,7 +834,7 @@ async fn words_of(
     };
     stage("Reading the video's captions");
     let stop = crate::team_turn::Stop::default();
-    let captions = match scripting::or_stopped(job, youtube::words(app, id, &stop)).await? {
+    let captions = match scripting::or_stopped(job, youtube::named_words(app, id, &stop)).await? {
         Ok(captions) => captions,
         Err(none) => {
             if let Some(error) = sound_failure.filter(|_| none.message == youtube::NO_CAPTIONS) {

@@ -1787,6 +1787,25 @@ async fn a_youtube_original_goes_to_r2_once_and_is_read_from_there_after() {
         Value::Null
     );
 
+    // Edit's own copy is what a style reference is heard from, never YouTube: the whole one here (not one being
+    // downloaded), else the cloud's, and none for a video Edit doesn't have.
+    let partial = here.with_extension("downloading-0a1b.mp4");
+    std::fs::write(&partial, b"half").unwrap();
+    assert_eq!(
+        streamed::own_copy(&client.app, "dQw4w9WgXcQ")
+            .await
+            .as_deref(),
+        Some(here.to_str().unwrap())
+    );
+    std::fs::remove_file(&here).unwrap();
+    let cloud = streamed::own_copy(&client.app, "dQw4w9WgXcQ")
+        .await
+        .unwrap();
+    assert!(cloud.starts_with(&format!("{base}/r2/")), "{cloud}");
+    assert!(streamed::own_copy(&client.app, "aaaaaaaaaaa")
+        .await
+        .is_none());
+
     // Not a YouTube link.
     let wrong =
         streamed::from_youtube(&client.app, &other, "https://example.com/v.mp4", None).await;
@@ -2866,6 +2885,9 @@ async fn new_script_uses_relay_then_proxy_and_does_not_block_on_a_bot_check() {
         r#"#!/bin/sh
 echo "$@" >> "$0.log"
 case "$*" in
+  *--cookies-from-browser*--skip-download*ggggggggggg*) echo '{"title":"Signed","duration":60}'; exit 0 ;;
+  *--cookies-from-browser*ggggggggggg*) ;;
+  *ggggggggggg*) echo "ERROR: [youtube] ggggggggggg: Sign in to confirm you're not a bot" >&2; exit 1 ;;
   *--cookies-from-browser*ccccccccccc*) ;;
   *ccccccccccc*) echo "ERROR: Sign in to confirm your age" >&2; exit 1 ;;
   *--cookies-from-browser*) exit 10 ;;
@@ -2934,9 +2956,14 @@ echo footage > "$2"
     assert!(retry[..2].iter().all(|line| !line.contains("--proxy")));
     assert!(retry[2].contains("--proxy") && retry[2].contains("height<=720"));
 
-    let sound = fetch_sound(&client.app, "aaaaaaaaaaa", &scratch.path().join("sound"))
-        .await
-        .unwrap();
+    let sound = fetch_sound(
+        &client.app,
+        "aaaaaaaaaaa",
+        &scratch.path().join("sound"),
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(std::fs::read_to_string(sound).unwrap().trim(), "footage");
     let calls = std::fs::read_to_string(&log).unwrap();
     let audio: Vec<_> = calls
@@ -2976,7 +3003,7 @@ echo footage > "$2"
     edit_server::youtube_auth::use_chrome_root(None);
     assert_eq!(gated[0]["title"], "Checked");
     got.unwrap();
-    let all = std::fs::read_to_string(log).unwrap();
+    let all = std::fs::read_to_string(&log).unwrap();
     let signed: Vec<_> = all
         .lines()
         .filter(|line| line.contains("--cookies-from-browser"))
@@ -2993,6 +3020,55 @@ echo footage > "$2"
     assert!(signed
         .iter()
         .all(|line| !line.contains("--proxy") && line.contains("ccccccccccc")));
+
+    // A video an editor named (a style reference) that meets the bot check on every way is asked, and its sound
+    // fetched, once more with Chrome's sign-in; anything else (ideas, searches) never uses it (Dec 19, JJ).
+    use edit_server::ideas::youtube::{ask, ask_signed_in_last};
+    let question: Vec<String> = ["--skip-download", "--print", "%(.{title})j"]
+        .iter()
+        .map(|one| (*one).to_owned())
+        .collect();
+    let signed_lines = || {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("ggggggggggg") && line.contains("--cookies-from-browser"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    edit_server::youtube_auth::use_chrome_root(Some(scratch.path().to_owned()));
+    let plain = ask(&client.app, "ggggggggggg", &question, |a| a.code == 0, None).await;
+    let unnamed = fetch_sound(
+        &client.app,
+        "ggggggggggg",
+        &scratch.path().join("unnamed"),
+        false,
+    )
+    .await;
+    let before = signed_lines();
+    let named =
+        ask_signed_in_last(&client.app, "ggggggggggg", &question, |a| a.code == 0, None).await;
+    let heard = fetch_sound(
+        &client.app,
+        "ggggggggggg",
+        &scratch.path().join("named"),
+        true,
+    )
+    .await;
+    edit_server::youtube_auth::use_chrome_root(None);
+    assert!(plain.is_err());
+    assert!(unnamed.is_err());
+    assert!(before.is_empty(), "{before:?}");
+    assert!(named.unwrap().stdout.contains("Signed"));
+    assert_eq!(
+        std::fs::read_to_string(heard.unwrap()).unwrap().trim(),
+        "footage"
+    );
+    let signed = signed_lines();
+    assert_eq!(signed.len(), 2, "{signed:?}");
+    assert!(signed[0].contains("--skip-download"));
+    assert!(signed[1].contains("ba[ext=m4a]/ba/b"));
+    assert!(signed.iter().all(|line| !line.contains("--proxy")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

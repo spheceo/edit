@@ -1794,13 +1794,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     let full_key = full_key_of(&assets, &chosen.path);
     let seconds = chosen.frames as f64 / fps;
     let exported = PathBuf::from(&chosen.path);
-    let _export_pin = crate::file_pins::pin([&exported]);
     crate::drives::require(&exported).await?;
-    if !exported.exists() {
-        app.reviews
-            .say(project, "fetching the export back from the cloud");
-        fetch_back(app, project, &chosen).await?;
-    }
     let made = copy.exists() && poster.exists();
     if !(args.get("checked") == Some(&Value::Bool(true)) && made) {
         app.reviews.say(project, "making the review copy");
@@ -1808,6 +1802,12 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         reset.insert("checked".to_owned(), json!(false));
         reset.insert("uploaded".to_owned(), json!(false));
         step(app, project, "review copy", reset);
+        if !exported.exists() {
+            app.reviews
+                .say(project, "fetching the export back from the cloud");
+            fetch_back(app, project, &chosen).await?;
+            app.reviews.say(project, "making the review copy");
+        }
         let copying = std::time::Instant::now();
         good_copy(app, project, None, &exported, &copy, fps, &stop).await?;
         poster_of(&primary, seconds, &exported, &poster, &stop).await?;
@@ -2129,10 +2129,6 @@ fn own_copy(key: &str, project: &str, path: &str) -> bool {
                     .is_some_and(|(folder, _)| full_key_of(folder, path) == key)))
 }
 
-pub(crate) fn language_download(key: &str, project: &str, record: &ExportRecord) -> bool {
-    record.language.is_some() && own_copy(key, project, &record.path)
-}
-
 /// A full-quality file's row in the job table.
 fn full_args(file: &Full, version: Option<i64>, source: &str, project: &str) -> Map<String, Value> {
     let mut args = Map::new();
@@ -2308,18 +2304,6 @@ async fn restore_export(app: &App, record: &ExportRecord, path: &Path) -> Result
     }
     temp.persist_noclobber(path)
         .map_err(|e| format!("could not restore {}: {e}", path.display()))?;
-    let home = app.store.home();
-    if path == Path::new(&record.path) && crate::cache_cleanup::is_language_render(home, path) {
-        if let Some((id, _)) = app.exports.record_of(home, &record.path) {
-            let stamp = exports::file_stamp(path, size);
-            if let Err(error) =
-                app.exports
-                    .repoint_with_stamp(home, &id, record, key.to_owned(), stamp)
-            {
-                crate::diag::warn("review", &format!("keeping the restored export: {error}"));
-            }
-        }
-    }
     Ok(size)
 }
 async fn fetch_back(app: &App, project: &str, record: &ExportRecord) -> Result<(), String> {
@@ -2329,30 +2313,6 @@ async fn fetch_back(app: &App, project: &str, record: &ExportRecord) -> Result<(
         restore_export(app, record, Path::new(&record.path)),
     )
     .await??;
-    Ok(())
-}
-
-/// A Drive upload or local copy needs the bytes of an evicted language export.
-pub(crate) async fn restore_language_export(
-    app: &App,
-    project: Option<&str>,
-    path: &str,
-) -> Result<(), String> {
-    let home = app.store.home();
-    let file = Path::new(path);
-    if !crate::cache_cleanup::is_language_render(home, file) || file.is_file() {
-        return Ok(());
-    }
-    if let Some((id, record)) = app.exports.record_of(home, path) {
-        if project.is_none_or(|project| id == project)
-            && record
-                .cloud_key
-                .as_deref()
-                .is_some_and(|key| language_download(key, &id, &record))
-        {
-            restore_export(app, &record, file).await?;
-        }
-    }
     Ok(())
 }
 
@@ -2470,7 +2430,6 @@ async fn language_up(
         return Ok((path, entry));
     }
     let exported = PathBuf::from(&path);
-    let _export_pin = crate::file_pins::pin([&exported]);
     crate::drives::require(&exported).await?;
     if !exported.exists() {
         let listed = app.exports.list(app.store.home(), project);
@@ -3277,17 +3236,10 @@ pub async fn full_behind(
                         .as_ref()
                         .filter(|r| r.cloud_key.is_none() && r.bytes == Some(total))
                     {
-                        let stamp = stamp.filter(|stamp| {
-                            crate::cache_cleanup::is_language_render(app.store.home(), &file)
-                                && stamp / 1_000_000 <= record.finished_ms
-                        });
-                        if let Err(error) = app.exports.repoint_with_stamp(
-                            app.store.home(),
-                            project,
-                            record,
-                            key.clone(),
-                            stamp,
-                        ) {
+                        if let Err(error) =
+                            app.exports
+                                .repoint(app.store.home(), project, record, key.clone())
+                        {
                             crate::diag::warn(
                                 "review",
                                 &format!("keeping the full-quality copy: {error}"),

@@ -233,10 +233,6 @@ async fn drive_again(
     if !app.exports.exported(app.store.home(), &path) {
         return Err(not_found("not an export from this session"));
     }
-    let _pin = crate::file_pins::pin([&path]);
-    reviews::restore_language_export(&app, Some(&id), &path)
-        .await
-        .map_err(bad)?;
     crate::drive::start(&app, &live.project, &path);
     Ok(Json(json!({ "ok": true })).into_response())
 }
@@ -255,12 +251,6 @@ async fn export_to_drive(
         .list(app.store.home(), &id)
         .into_iter()
         .any(|(record, missing)| record.path == path && !missing);
-    let _pin = crate::file_pins::pin([&path]);
-    if listed {
-        reviews::restore_language_export(&app, Some(&id), &path)
-            .await
-            .map_err(bad)?;
-    }
     if !listed || !std::path::Path::new(&path).is_file() {
         return Err(bad(
             "that isn't one of this project's exports on this computer",

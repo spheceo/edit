@@ -23,9 +23,7 @@
 //! goes, nor anything an upload hasn't landed, nor a file of the person's.
 //!
 //! Done projects give up exact-size originals confirmed by R2, including
-//! confirmations from a manual backfill. Done on Home also lets go of
-//! language renders whose exact bytes are available as a review download
-//! or export archive. Under disk pressure, unused
+//! confirmations from a manual backfill. Under disk pressure, unused
 //! originals, completed Script recordings and resting projects' originals can
 //! go too. Recently opened projects must still have a whole local proxy.
 //! Unused media folders go after 30 days once their paid analysis is backed up.
@@ -45,8 +43,6 @@ use crate::ledger::{self, Entry, Ledger};
 
 pub(crate) use confirm::Originals;
 mod confirm;
-mod language_renders;
-pub(crate) use language_renders::is_language_render;
 mod storage;
 pub(crate) use storage::{admit, ask_for_room, cache_floor, room_to_go_on, work_floor};
 
@@ -926,15 +922,6 @@ fn whole_copy(expected: u64, remote: Option<u64>) -> bool {
     expected > 0 && remote == Some(expected)
 }
 
-fn unchanged(entry: &Entry) -> bool {
-    std::fs::symlink_metadata(&entry.path).is_ok_and(|meta| {
-        meta.is_file()
-            && meta.len() == entry.bytes
-            && mtime(&meta) == entry.at
-            && ledger::file_id(&meta).0 == entry.file
-    })
-}
-
 fn original_key(ctx: &Context, candidates: &OriginalCandidates<'_>, path: &str) -> Option<String> {
     let relative = Path::new(path).strip_prefix(ctx.cache.join("cloud")).ok();
     if let Some(relative) = relative.and_then(Path::to_str) {
@@ -1070,11 +1057,7 @@ impl Pass<'_> {
             let _ = scope
                 .spawn(|| {
                     runtime.block_on(originals.check(&keys, now, wait, |key| async move {
-                        if let Ok(head) = app.cloud.head(key).await {
-                            if !key.starts_with("edit/originals/") {
-                                originals.note(key, head.map(|head| head.size));
-                            }
-                        }
+                        let _ = app.cloud.head(key).await;
                     }));
                 })
                 .join();
@@ -1096,7 +1079,13 @@ impl Pass<'_> {
             return;
         }
         let path = Path::new(&entry.path);
-        if unchanged(entry)
+        let unchanged = std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_file()
+                && meta.len() == entry.bytes
+                && mtime(&meta) == entry.at
+                && ledger::file_id(&meta).0 == entry.file
+        });
+        if unchanged
             && pending_uploads(&self.ctx.home)
                 .is_some_and(|pending| !pending.contains(&entry.path) && !pending.contains(key))
             && !app
@@ -1544,7 +1533,6 @@ impl Pass<'_> {
         self.ledger.set_owners(&owners);
         let standing = standings(self.ctx, used, &done, now, self.limits.let_go_ms);
         let pending = pending_uploads(&self.ctx.home);
-        self.language_renders(entries, used, &standing, pending.as_ref(), now);
         let exporting = !self.ctx.busy.is_empty();
         let cleaning = clean_on_table(&self.ctx.home);
         let scripts = format!("{}/", text(&ledger::scripts_of(&self.ctx.home)));
@@ -2172,7 +2160,7 @@ impl Cleaner {
                 let (_, entries, why) = self.pass_unlocked(ctx, &limits, now);
                 for entry in &entries {
                     if entry.owners.iter().any(|owner| owner == id)
-                        && (is_copy(entry) || entry.kind == ledger::Kind::LanguageRenders)
+                        && is_copy(entry)
                         && self.ledger.get(&entry.path).is_none()
                     {
                         bytes += entry.bytes;

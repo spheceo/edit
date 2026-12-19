@@ -605,17 +605,6 @@ impl Exports {
         expected: &ExportRecord,
         key: String,
     ) -> Result<(), String> {
-        self.repoint_with_stamp(home, project, expected, key, None)
-    }
-
-    pub(crate) fn repoint_with_stamp(
-        &self,
-        home: &Path,
-        project: &str,
-        expected: &ExportRecord,
-        key: String,
-        stamp: Option<u64>,
-    ) -> Result<(), String> {
         let _held = self.records.lock();
         let mut records = read_records(home);
         let record = records
@@ -623,11 +612,6 @@ impl Exports {
             .and_then(|own| own.iter_mut().find(|r| **r == *expected))
             .ok_or("the exports changed during backup, please try again")?;
         record.cloud_key = Some(key);
-        if let Some(stamp) = stamp {
-            record
-                .rest
-                .insert("archiveModifiedNs".into(), stamp.to_string().into());
-        }
         write_records(home, &records)
     }
 
@@ -3405,7 +3389,7 @@ struct ArchiveFile {
     modified_ns: Option<u64>,
 }
 
-pub(crate) fn file_stamp(path: &Path, bytes: u64) -> Option<u64> {
+fn file_stamp(path: &Path, bytes: u64) -> Option<u64> {
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() != bytes {
         return None;

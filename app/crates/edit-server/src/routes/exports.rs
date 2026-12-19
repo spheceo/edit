@@ -611,12 +611,7 @@ async fn copy_export(State(app): State<Arc<App>>, request: Request) -> ApiResult
         return Err(bad("path and folder are required"));
     };
     reach(&app, &[&folder]).await?;
-    let pin = crate::file_pins::pin([&path]);
-    crate::reviews::restore_language_export(&app, None, &path)
-        .await
-        .map_err(bad)?;
     let to = blocking(move || {
-        let _pin = pin;
         if !app.exports.exported(app.store.home(), &path) {
             return Err(bad("not one of Edit's exports"));
         }

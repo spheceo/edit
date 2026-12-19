@@ -872,7 +872,7 @@ pub async fn read_turns(
     let name = super::cloud::named(store::text(script, "id"), store::text(script, "title"));
     let held = || {
         let now = now_ms();
-        app.agent.limit.until(now).map(|until| {
+        app.agent.limit.until_for(OPUS, now).map(|until| {
             format!("Who says each line waits for your Claude plan (back at {}): the turns stay unnamed for now. Retry unfinished speaker checks reads them once it's back.", crate::agent::plan::when(until, now))
         })
     };

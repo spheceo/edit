@@ -223,10 +223,33 @@ pub fn too_long(until: u64) -> String {
     )
 }
 
-/// The plan's state on this computer: used up until when, and what Claude said.
+/// The family a limit names ("hit your Fable limit"), "" when it's the whole plan's.
+fn limited_family(said: &str) -> &'static str {
+    static NAMED: std::sync::LazyLock<Option<Regex>> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?i)\bhit your (\w+) (?:weekly )?limit").ok());
+    NAMED
+        .as_ref()
+        .and_then(|named| named.captures(said))
+        .and_then(|found| family_of(found.get(1)?.as_str()))
+        .unwrap_or("")
+}
+
+/// The model family a limit or a model id names ("fable", "opus", …), or None: the whole plan, or a model Edit can't
+/// place.
+pub fn family_of(said: &str) -> Option<&'static str> {
+    let lower = said.to_ascii_lowercase();
+    ["fable", "mythos", "opus", "sonnet", "haiku"]
+        .into_iter()
+        .find(|family| lower.contains(family))
+}
+
+/// The plan's state on this computer: used up until when, and what Claude said, for the whole plan ("") or one model
+/// family when Claude names it ("You've hit your Fable limit · … Switch to another model"). Dec 19: JJ's edit chat ran
+/// out of Fable until Wednesday, and every Opus script on his Mac stopped with "Your Claude plan is used up", which
+/// Opus never said.
 #[derive(Default)]
 pub struct Limit {
-    limited: parking_lot::Mutex<Option<(u64, String)>>,
+    limited: parking_lot::Mutex<std::collections::HashMap<&'static str, (u64, String)>>,
 }
 
 impl Limit {
@@ -234,36 +257,65 @@ impl Limit {
     /// from now. True when it's news.
     pub fn note(&self, said: &str, now: u64, offset: i64) -> bool {
         let until = reset_of(said, now, offset).unwrap_or(now + UNKNOWN_WAIT_MS) + AFTER_RESET_MS;
+        let family = limited_family(said);
         let mut limited = self.limited.lock();
-        if limited.as_ref().is_some_and(|(at, _)| *at >= until) {
+        if limited.get(family).is_some_and(|(at, _)| *at >= until) {
             return false;
         }
-        *limited = Some((until, said.to_owned()));
+        limited.insert(family, (until, said.to_owned()));
         diag::warn(
             "claude",
             &format!(
-                "the Claude plan is used up (\"{}\"): Claude's work waits until {}, then carries on",
+                "the Claude plan is used up{} (\"{}\"): {} waits until {}, then carries on",
+                if family.is_empty() {
+                    String::new()
+                } else {
+                    format!(" for {family}")
+                },
                 said.chars().take(160).collect::<String>(),
+                if family.is_empty() {
+                    "Claude's work".to_owned()
+                } else {
+                    format!("{family}'s work")
+                },
                 diag::stamp(until)
             ),
         );
         true
     }
 
-    /// The plan is used up until this time (ms), or `None`.
-    pub fn until(&self, now: u64) -> Option<u64> {
+    /// When the plan comes back for `family` ("" the whole plan), forgetting a reset that's past.
+    fn at(&self, family: &str, now: u64) -> Option<u64> {
         let mut limited = self.limited.lock();
-        if limited.as_ref().is_some_and(|(at, _)| *at <= now) {
-            *limited = None;
-        }
-        limited.as_ref().map(|(at, _)| *at)
+        limited.retain(|_, (at, _)| *at > now);
+        let whole = limited.get("").map(|(at, _)| *at);
+        let own = (!family.is_empty())
+            .then(|| limited.get(family).map(|(at, _)| *at))
+            .flatten();
+        whole.max(own)
     }
 
-    /// Waits while the plan is used up; the words of `too_long` when the reset is too far off.
-    pub async fn room(&self) -> Result<(), String> {
+    /// Any of the plan is used up until this time (ms), or `None`: for a caller that can't say which model it asks.
+    pub fn until(&self, now: u64) -> Option<u64> {
+        let mut limited = self.limited.lock();
+        limited.retain(|_, (at, _)| *at > now);
+        limited.values().map(|(at, _)| *at).max()
+    }
+
+    /// The plan is used up for `model` until this time (ms), or `None`: the whole plan's limit, or its family's. A
+    /// model Edit can't place waits for any limit, as `until`.
+    pub fn until_for(&self, model: &str, now: u64) -> Option<u64> {
+        match family_of(model) {
+            Some(family) => self.at(family, now),
+            None => self.until(now),
+        }
+    }
+
+    /// Waits while the plan is used up for `model`; the words of `too_long` when the reset is too far off.
+    pub async fn room(&self, model: &str) -> Result<(), String> {
         loop {
             let now = now_ms();
-            let Some(at) = self.until(now) else {
+            let Some(at) = self.until_for(model, now) else {
                 return Ok(());
             };
             if at - now > MAX_WAIT_MS {
@@ -275,7 +327,7 @@ impl Limit {
 
     /// Tests: clear.
     pub fn reset(&self) {
-        *self.limited.lock() = None;
+        self.limited.lock().clear();
     }
 }
 
@@ -528,6 +580,26 @@ mod tests {
         assert_eq!(until, now + UNKNOWN_WAIT_MS + AFTER_RESET_MS);
         assert!(!limit.note("You've hit your limit", now, 0));
         assert_eq!(limit.until(until + 1), None);
+    }
+
+    #[test]
+    fn a_models_own_limit_holds_only_that_model() {
+        let limit = Limit::default();
+        let now = 1_000_000;
+        let said = "You've hit your Fable limit · resets Dec 23 at 8am (Europe/Copenhagen). Switch to another model, or manage usage credits";
+        assert!(limit.note(said, now, 60));
+        let fable = limit.until_for("claude-fable-5-2", now).unwrap();
+        assert!(fable > now);
+        assert_eq!(limit.until_for("claude-opus-5-5", now), None);
+        assert_eq!(limit.until_for("sonnet", now), None);
+        // A caller that can't say which model it asks waits for any.
+        assert_eq!(limit.until(now), Some(fable));
+        assert_eq!(limit.until_for("", now), Some(fable));
+        // The whole plan's limit holds every model.
+        assert!(limit.note("You've hit your limit · resets 9pm", now, 0));
+        assert!(limit.until_for("claude-opus-5-5", now).is_some());
+        assert_eq!(limited_family("You've hit your weekly limit"), "");
+        assert_eq!(limited_family("You've hit your Opus weekly limit"), "opus");
     }
 
     #[test]

@@ -344,7 +344,7 @@ pub async fn ask(
     let slot = tokio::select! {
         biased;
         () = stop.wait()=>return Err(Trouble::new(STOPPED,false)),
-        slot = crate::ask_claude::room(app,&question.label)=>slot.map_err(|message|Trouble::new(message,false))?,
+        slot = crate::ask_claude::room(app,&question.label,&question.model)=>slot.map_err(|message|Trouble::new(message,false))?,
     };
     let Some(binary) = crate::agent::binary(app).await else {
         return Err(Trouble::new(claude::NOT_INSTALLED, false));

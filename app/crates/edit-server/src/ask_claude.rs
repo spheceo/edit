@@ -139,8 +139,9 @@ pub async fn ask(app: &App, question: Question) -> Result<String, String> {
 pub(crate) async fn room<'a>(
     app: &'a App,
     label: &str,
+    model: &str,
 ) -> Result<crate::memory::QuestionSlot<'a>, String> {
-    app.agent.limit.room().await?;
+    app.agent.limit.room(model).await?;
     Ok(app.platform.memory.claude_turn(label).await)
 }
 
@@ -185,7 +186,7 @@ async fn ask_patiently(app: &App, question: &Question, waits: [u64; 2]) -> Resul
     let mut attempts = 0;
     let mut resets = 0;
     loop {
-        let slot = room(app, &question.label).await?;
+        let slot = room(app, &question.label, &question.model).await?;
         let binary = crate::agent::binary(app)
             .await
             .ok_or(claude::NOT_INSTALLED)?;

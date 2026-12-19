@@ -236,10 +236,10 @@ pub fn explain(said: &str) -> Trouble {
     Trouble::new(format!("Claude stopped: \"{quoted}\" Nothing was changed."))
 }
 
-/// Waits for the plan's reset when it's used up, saying so as the job's stage.
-async fn room(app: &App, job: &Job) -> Result<(), Trouble> {
+/// Waits for the plan's reset when it's used up for `model`, saying so as the job's stage.
+async fn room(app: &App, job: &Job, model: &str) -> Result<(), Trouble> {
     let now = now_ms();
-    let Some(until) = app.agent.limit.until(now) else {
+    let Some(until) = app.agent.limit.until_for(model, now) else {
         return Ok(());
     };
     if until.saturating_sub(now) > plan::MAX_WAIT_MS {
@@ -250,7 +250,7 @@ async fn room(app: &App, job: &Job) -> Result<(), Trouble> {
         "Waiting for your Claude plan (back at {})",
         plan::when(until, now)
     ));
-    while app.agent.limit.until(now_ms()).is_some() {
+    while app.agent.limit.until_for(model, now_ms()).is_some() {
         job.wait(5_000).await.map_err(Trouble::new)?;
     }
     if let Some(was) = was {
@@ -267,7 +267,7 @@ pub async fn ask(app: &Arc<App>, job: &Job, turn: &Turn) -> Result<Answer, Troub
     loop {
         job.check().map_err(Trouble::new)?;
         let waiting = Instant::now();
-        room(app, job).await?;
+        room(app, job, &turn.model).await?;
         attempt += 1;
         let trouble = match ask_now(app, job, &turn, attempt, waiting.elapsed()).await {
             Ok(answer) => return Ok(answer),

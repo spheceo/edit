@@ -1697,8 +1697,13 @@ async fn claude_turn(
     if app.agent.support.phase() == "needs_login" {
         return Err("Claude authentication_error: sign-in required".to_owned());
     }
-    // The plan is known to be used up: the message waits for the reset, not asked into it.
-    if app.agent.limit.until(now_ms()).is_some() {
+    // The plan is known to be used up for this turn's model: the message waits for the reset, not asked into it.
+    let model = turn.model.clone().or_else(|| {
+        let mut state = app.agent.state.lock();
+        chat_mut(&mut state, app, key).model.clone()
+    });
+    let model = model.unwrap_or_else(|| app.agent.turn_model(key));
+    if app.agent.limit.until_for(&model, now_ms()).is_some() {
         if hold_for_plan(
             app,
             key,

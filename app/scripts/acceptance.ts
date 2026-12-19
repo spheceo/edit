@@ -4,6 +4,7 @@
 //   bun scripts/acceptance.ts               the page: Check's Mac leg runs it
 //   bun scripts/acceptance.ts --native <edit-window>
 //                                           Edit.app's own player (a Mac with a screen)
+//                             --native-warm adds a second window on the same fixture
 //
 // Both start the server as package-app.sh's smoke start does (`--version`,
 // then `serve` until /api/health answers) with a home of its own, signed out
@@ -49,6 +50,7 @@ const CDP_PORT = 9343;
 const args = process.argv.slice(2);
 const nativeAt = args.indexOf("--native");
 const NATIVE = nativeAt >= 0 ? args[nativeAt + 1] ?? "" : null;
+const NATIVE_WARM = args.includes("--native-warm");
 if (NATIVE === "") throw new Error("--native needs the edit-window binary");
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -555,18 +557,19 @@ async function homeAudit(): Promise<void> {
 
 // ---- Edit.app's own player ----
 
-async function nativeChecks(id: string, helper: string): Promise<void> {
-  if (process.platform !== "darwin") {
-    record("native player", "skip", "Edit.app's player is the Mac's");
-    return;
-  }
-  const trace = join(OUT, "window.log");
+async function nativeChecks(id: string, helper: string, dir = OUT, label = ""): Promise<void> {
+  mkdirSync(dir, { recursive: true });
+  const trace = join(dir, "window.log");
+  const serverLog = join(OUT, "server.log");
+  const logStart = readFileSync(serverLog).length;
   // The last run's log said "check: done" already, so the wait below ended at once and the window was closed unseen.
   rmSync(trace, { force: true });
-  rmSync(join(OUT, "native.png"), { force: true });
+  rmSync(join(dir, "native.png"), { force: true });
+  // A fresh origin clears the page's saved playhead. Warm repeats still use the same
+  // server project, preview files, and on-disk Metal cache.
   const front = signedInFront(API);
   const window = (running.window = Bun.spawn([helper, "--url", `http://127.0.0.1:${front.port}/p/${id}`], {
-    env: { ...process.env, EDIT_PREVIEW_CHECK: "0", EDIT_PREVIEW_TRACE: "1", EDIT_PREVIEW_SHOT: join(OUT, "native.png") },
+    env: { ...process.env, EDIT_HOME: home, EDIT_PREVIEW_CHECK: "0", EDIT_PREVIEW_TRACE: "1", EDIT_PREVIEW_SHOT: join(dir, "native.png") },
     stdin: "pipe",
     stdout: "ignore",
     stderr: Bun.file(trace),
@@ -576,22 +579,51 @@ async function nativeChecks(id: string, helper: string): Promise<void> {
   while (performance.now() - started < 120_000 && !(existsSync(trace) && readFileSync(trace, "utf8").includes("check: done"))) await sleep(1000);
   const said = existsSync(trace) ? readFileSync(trace, "utf8") : "";
   void window.stdin.end();
+  window.kill();
+  await window.exited;
+  running.window = undefined;
+  await front.stop();
   if (!said.includes("check: done")) {
-    check("native check ran", false, "the window's check didn't finish in 120 s (window.log)");
+    check(`${label}native check ran`, false, "the window's check didn't finish in 120 s (window.log)");
     return;
   }
-  const draws = [...said.matchAll(/frame (-?\d+) in ([\d.]+) ms: (.*)/g)].map((m) => ({ frame: Number(m[1]), ms: Number(m[2]), ok: m[3]!.startsWith("Ok") }));
+  let phase = "open";
+  let titleSeen = false;
+  const draws = said.split("\n").flatMap((line) => {
+    if (line.includes("check: seek")) phase = line.includes("seek back") ? "seek back" : "seek";
+    if (line.includes("check: scrub")) phase = "scrub";
+    if (line.includes("check: play")) phase = "play";
+    const match = /frame (-?\d+) in ([\d.]+) ms: (.*)/.exec(line);
+    if (match === null) return [];
+    const frame = Number(match[1]);
+    const result = match[3]!;
+    const inTitle = frame >= frames(fixture.title.start) && frame < frames(fixture.title.start + fixture.title.duration);
+    const hasTitle = result.includes("title=") ? result.includes("title=true") : inTitle && result.includes("composite");
+    const title = hasTitle && !titleSeen;
+    if (title) titleSeen = true;
+    const step = phase === "scrub" && frame === 0 ? "seek back" : phase;
+    return [{ frame, ms: Number(match[2]), step, title, result, ok: result.startsWith("Ok") }];
+  });
   const times = draws.map((one) => one.ms).sort((a, b) => a - b);
   const at = (q: number) => (times.length === 0 ? 0 : times[Math.min(times.length - 1, Math.floor(q * times.length))]!);
   const slow = draws.filter((one) => one.ms > 100);
-  check("native frames drawn", draws.length > 0 && draws.every((one) => one.ok), `${draws.length} draws, ${draws.filter((one) => !one.ok).length} failed`);
-  check("no native frame over 100 ms", slow.length === 0, `p50 ${at(0.5).toFixed(1)} ms, p95 ${at(0.95).toFixed(1)} ms, worst ${(times.at(-1) ?? 0).toFixed(1)} ms${slow.length ? `; over 100 ms: ${slow.slice(0, 5).map((one) => `frame ${one.frame} ${one.ms} ms`).join(", ")}` : ""}`);
-  const log = readFileSync(join(OUT, "server.log"), "utf8");
+  const worst = draws.reduce<(typeof draws)[number] | undefined>((max, one) => max === undefined || one.ms > max.ms ? one : max, undefined);
+  if (worst !== undefined) {
+    const kind = worst.title ? `${worst.step}, first title` : worst.step;
+    console.log(`${label}Worst native draw (${kind}, frame ${worst.frame}, ${worst.ms.toFixed(1)} ms): ${worst.result}`);
+  }
+  check(`${label}native frames drawn`, draws.length > 0 && draws.every((one) => one.ok), `${draws.length} draws, ${draws.filter((one) => !one.ok).length} failed`);
+  const presented = draws.filter((one) => one.result.includes("composite"));
+  const exercised = ["open", "scrub", "play"].map((step) => ({ step, count: presented.filter((one) => one.step === step).length }));
+  check(`${label}native draws during the check`, titleSeen && exercised.every((one) => one.count > 0),
+    `${exercised.map((one) => `${one.step} ${one.count}`).join(", ")}, title ${titleSeen ? "drawn" : "missing"}`);
+  check(`${label}no native frame over 100 ms`, slow.length === 0, `p50 ${at(0.5).toFixed(1)} ms, p95 ${at(0.95).toFixed(1)} ms, worst ${(times.at(-1) ?? 0).toFixed(1)} ms${slow.length ? `; over 100 ms: ${slow.slice(0, 5).map((one) => `frame ${one.frame} ${one.ms} ms`).join(", ")}` : ""}`);
+  const log = readFileSync(serverLog).subarray(logStart).toString("utf8");
   const native = /preview check: native=(\w+)/.exec(log)?.[1] ?? "unknown";
   const refused = said.includes("the native preview refused") || said.includes("couldn't open");
-  check("no fallback to the page", native === "true" && !refused, `native=${native}${refused ? ", the player refused the project or couldn't open" : ""}`);
+  check(`${label}no fallback to the page`, native === "true" && !refused, `native=${native}${refused ? ", the player refused the project or couldn't open" : ""}`);
   const buckets = [5, 10, 16, 33, 50, 100, Infinity].map((top, i, all) => ({ label: top === Infinity ? `> ${all[i - 1]} ms` : `≤ ${top} ms`, n: times.filter((ms) => ms <= top && (i === 0 || ms > all[i - 1]!)).length }));
-  extra.push("Native frame timings:", "", "| Draw time | Frames |", "|---|---|", ...buckets.map((one) => `| ${one.label} | ${one.n} |`));
+  extra.push(`${label}Native frame timings`, "", "| Draw time | Frames |", "|---|---|", ...buckets.map((one) => `| ${one.label} | ${one.n} |`));
 }
 
 // ---- The run ----
@@ -603,8 +635,13 @@ try {
       return null;
     });
     if (id !== null) {
-      if (NATIVE !== null) await nativeChecks(id, NATIVE);
-      else {
+      if (NATIVE !== null) {
+        if (process.platform !== "darwin") record("native player", "skip", "Edit.app's player is the Mac's");
+        else {
+          await nativeChecks(id, NATIVE, OUT, NATIVE_WARM ? "initial " : "");
+          if (NATIVE_WARM) await nativeChecks(id, NATIVE, join(OUT, "warm"), "warm ");
+        }
+      } else {
         await pageChecks(id).catch((error: unknown) => check("the page's player", false, String(error)));
         running.chrome?.kill();
         await running.chrome?.exited;

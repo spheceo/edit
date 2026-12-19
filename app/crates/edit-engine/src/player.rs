@@ -23,6 +23,9 @@
 //! (`PreviewPictures::warm`), so the cut reads on from it instead of paying a
 //! 20-80 ms seek (and a 2-120 ms open) on the drawing path; a jump the page
 //! knows about ahead of time (`hint`) is warmed the same way.
+//! The picture worker also reads the current frame. The draw thread keeps
+//! the previous picture while a reader is busy and presents the new one when
+//! it arrives. Edits, seeks and resizes can supersede work in flight.
 //!
 //! It plays at a speed (`set_rate`, 0.25–4; Script mode's 2×): the mixer
 //! still mixes the timeline as it is, each window is made shorter or longer
@@ -54,7 +57,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use edit_core::{evaluate_seen, ClipContent, Layer, Project, Scene};
@@ -67,7 +70,7 @@ use crate::mac_media::Speaker;
 use crate::mix::{self, Part, RATE};
 use crate::preroll::{self, picture_streamed, through_server, Preroll};
 use crate::render::{
-    decode_stats, feed_peaks, heard_segments, PreviewPictures, READERS, READERS_A_FILE,
+    decode_stats, heard_segments, Picture, PreviewPictures, READERS, READERS_A_FILE,
 };
 use crate::tempo::{self, Clock, Tempo};
 
@@ -154,7 +157,8 @@ const READ_AHEAD_SECONDS: f64 = 10.0;
 const HELD_READERS: usize = 2;
 const PLAYING_READERS: usize = 1;
 
-/// Where one drawn frame's time went, in milliseconds (the decoders' share by kind in `decoders`).
+/// Draw timings in milliseconds. `decode` and `decoders` describe work on the picture worker,
+/// separately from scene evaluation, upload, compositing and presentation on the draw thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DrawTimes {
     pub evaluate: f64,
@@ -163,6 +167,7 @@ pub struct DrawTimes {
     pub composite: f64,
     pub present: f64,
     pub layers: usize,
+    pub title: bool,
     pub decoders: decode_stats::Taken,
 }
 
@@ -170,13 +175,15 @@ pub struct Player {
     renderer: Renderer,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    pictures: PreviewPictures,
-    project: Option<Project>,
+    pictures: mpsc::Sender<PictureWork>,
+    pending: Option<PendingPicture>,
+    picture_generation: u64,
+    project: Option<Arc<Project>>,
     /// The project as the page sent it (patches apply to this), and the page's revision of it.
     value: Option<Value>,
     revision: u64,
     /// What each media is decoded from: its preview file on this Mac, else a URL the server answers.
-    sources: HashMap<String, PathBuf>,
+    sources: Arc<HashMap<String, PathBuf>>,
     /// What each media's sound is read from (its picture's file when the page named none).
     sounds: HashMap<String, PathBuf>,
     /// The media cache: waveforms' sound levels.
@@ -212,6 +219,125 @@ pub struct Player {
     read_before: Option<Reading>,
 }
 
+type PictureSources = Arc<HashMap<String, PathBuf>>;
+
+enum PictureWork {
+    Draw(Box<PictureRequest>, mpsc::Sender<DecodedPicture>),
+    Warm {
+        project: Arc<Project>,
+        sources: PictureSources,
+        shown: (u32, u32),
+        cuts: Vec<(String, f64)>,
+    },
+    Recycle(Vec<Picture>),
+    KeepOnly(PictureSources),
+    Forget,
+    Clear,
+}
+
+struct PictureRequest {
+    frame: i64,
+    scene: Scene,
+    project: Arc<Project>,
+    sources: PictureSources,
+    shown: (u32, u32),
+    at_rest: bool,
+    exact: bool,
+    cache: PathBuf,
+    peaks: Vec<(String, PathBuf)>,
+    times: DrawTimes,
+}
+
+struct DecodedPicture {
+    scene: Scene,
+    pictures: Result<(Vec<Picture>, bool), String>,
+    peaks: Vec<(String, Vec<u8>)>,
+    times: DrawTimes,
+}
+
+struct PendingPicture {
+    frame: i64,
+    generation: u64,
+    asked: Instant,
+    ready: mpsc::Receiver<DecodedPicture>,
+    next: Option<(i64, bool)>,
+}
+
+fn picture_worker(work: mpsc::Receiver<PictureWork>, wake: impl Fn()) {
+    crate::util::interactive_thread();
+    let mut pictures = PreviewPictures::new();
+    for job in work {
+        match job {
+            PictureWork::Draw(request, reply) => {
+                if !request.at_rest {
+                    pictures.playing();
+                }
+                let started = Instant::now();
+                decode_stats::take();
+                let decoded = pictures.decode(
+                    &request.project,
+                    &request.scene,
+                    request.shown,
+                    &request.sources,
+                    request.at_rest.then_some(request.frame),
+                    request.exact,
+                );
+                let mut times = request.times;
+                times.decode = elapsed_ms(started);
+                times.decoders = decode_stats::take();
+                let peaks = request
+                    .peaks
+                    .into_iter()
+                    .filter_map(|(id, source)| {
+                        let path = request
+                            .cache
+                            .join(crate::media::media_key(&source))
+                            .join("peaks.bin");
+                        std::fs::read(path).ok().map(|bytes| (id, bytes))
+                    })
+                    .collect();
+                let moved = request.at_rest && decoded.is_ok();
+                let sent = reply.send(DecodedPicture {
+                    scene: request.scene,
+                    pictures: decoded,
+                    peaks,
+                    times,
+                });
+                if sent.is_err() {
+                    continue;
+                }
+                wake();
+                if moved {
+                    pictures.moved(
+                        &request.project,
+                        request.frame,
+                        request.shown,
+                        &request.sources,
+                    );
+                }
+            }
+            PictureWork::Warm {
+                project,
+                sources,
+                shown,
+                cuts,
+            } => {
+                for (media, time) in cuts {
+                    pictures.warm(&project, &media, time, shown, &sources);
+                }
+            }
+            PictureWork::Recycle(used) => pictures.recycle(used),
+            PictureWork::KeepOnly(sources) => pictures.keep_only(&sources.values().collect()),
+            PictureWork::Forget => pictures.forget(),
+            PictureWork::Clear => pictures.clear(),
+        }
+    }
+}
+
+fn elapsed_ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
+
 /// Timeline frames `from..end` read ahead of the picture, asked for with the
 /// playhead at `asked` (None to read: nothing there is streamed).
 struct Reading {
@@ -228,6 +354,8 @@ struct Playing {
     clock: Clock,
     until: i64,
     played_at_start: u64,
+    /// The latest picture asked for, even if the surface couldn't show it.
+    requested: Option<i64>,
 }
 
 /// A mixer thread filling the speaker from `from` seconds of the timeline at `rate`.
@@ -397,10 +525,16 @@ pub struct Position {
 
 impl Player {
     /// A player drawing into `layer`, `width`×`height` pixels.
+    /// `wake` tells the window to call `finish_picture` after the worker replies.
     ///
     /// # Safety
     /// `layer` is a `CAMetalLayer` that outlives the player.
-    pub unsafe fn new(layer: *mut c_void, width: u32, height: u32) -> Result<Self, String> {
+    pub unsafe fn new(
+        layer: *mut c_void,
+        width: u32,
+        height: u32,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         // SAFETY: the caller keeps the layer alive for as long as the player.
         let surface = unsafe {
@@ -451,15 +585,22 @@ impl Player {
             }
         }
         Self::warm_compositor(&mut renderer, format);
+        let (pictures, work) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("edit preview pictures".to_owned())
+            .spawn(move || picture_worker(work, wake))
+            .map_err(|error| format!("the preview's picture worker: {error}"))?;
         Ok(Self {
             renderer,
             surface,
             config,
-            pictures: PreviewPictures::new(),
+            pictures,
+            pending: None,
+            picture_generation: 0,
             project: None,
             value: None,
             revision: 0,
-            sources: HashMap::new(),
+            sources: Arc::default(),
             sounds: HashMap::new(),
             cache: PathBuf::new(),
             drawn: None,
@@ -481,7 +622,7 @@ impl Player {
         })
     }
 
-    /// Submit the same video and presentation passes the first frame will use while the
+    /// Submit the video, title and presentation passes the first frames will use while the
     /// editor is loading. Metal can defer compiling them until their first submission.
     /// A private target also lets the passes run when the window has no visible drawable.
     fn warm_compositor(renderer: &mut Renderer, format: wgpu::TextureFormat) {
@@ -491,19 +632,31 @@ impl Player {
         renderer.render(&Scene {
             width: 1,
             height: 1,
-            layers: vec![Layer::Video {
-                clip: clip.to_owned(),
-                media: String::new(),
-                source_time: 0.0,
-                transform: Default::default(),
-                opacity: 1.0,
-                crop: Default::default(),
-                frame: None,
-                blend: edit_core::BlendMode::Normal,
-                stacked: false,
-                media_size: [1, 1],
-                masks: Vec::new(),
-            }],
+            layers: vec![
+                Layer::Video {
+                    clip: clip.to_owned(),
+                    media: String::new(),
+                    source_time: 0.0,
+                    transform: Default::default(),
+                    opacity: 1.0,
+                    crop: Default::default(),
+                    frame: None,
+                    blend: edit_core::BlendMode::Normal,
+                    stacked: false,
+                    media_size: [1, 1],
+                    masks: Vec::new(),
+                },
+                Layer::Text {
+                    clip: clip.to_owned(),
+                    text: "Aa 0123456789".to_owned(),
+                    style: Default::default(),
+                    transform: Default::default(),
+                    animation: Default::default(),
+                    local_frame: 0.0,
+                    opacity: 1.0,
+                    shown_glyphs: None,
+                },
+            ],
         });
         let target = renderer.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("edit preview warmup"),
@@ -586,11 +739,14 @@ impl Player {
                 crate::excerpts::add(&object, list);
             }
         }
-        if sources != self.sources {
-            let read: std::collections::HashSet<&PathBuf> = sources.values().collect();
-            self.pictures.keep_only(&read);
+        let sources_changed = sources != *self.sources;
+        if sources_changed {
+            self.sources = Arc::new(sources);
+            let _ = self
+                .pictures
+                .send(PictureWork::KeepOnly(self.sources.clone()));
             // What's on screen may be from a file that's read from elsewhere now.
-            self.drawn = None;
+            self.invalidate_picture();
             self.warmed_from = None;
         }
         if sounds != self.sounds {
@@ -602,8 +758,7 @@ impl Player {
                 self.sound.stale = true;
             }
         }
-        let moved = sources != self.sources || sounds != self.sounds;
-        self.sources = sources;
+        let moved = sources_changed || sounds != self.sounds;
         self.sounds = sounds;
         self.cache = cache;
         if moved {
@@ -632,7 +787,7 @@ impl Player {
         {
             // A drag, a trim, a title typed: the clips that changed, not the whole edit parsed again
             // (2.4 MB of Cops Realize took 22 ms a patch that way, Nov 8).
-            edit_core::patch::patch_clips(project, &patch)?;
+            edit_core::patch::patch_clips(Arc::make_mut(project), &patch)?;
             self.value = Some(value);
             self.revision = revision;
             self.changed();
@@ -652,14 +807,14 @@ impl Player {
     fn take(&mut self, project: Project, value: Value, revision: u64) {
         if self.project.as_ref().map(|old| &old.id) != Some(&project.id) {
             self.renderer.clear_peaks();
-            self.pictures.clear();
+            let _ = self.pictures.send(PictureWork::Clear);
             self.stop();
             self.at = None;
             self.let_go_of_reads();
         }
         self.renderer
             .resize(project.settings.width, project.settings.height);
-        self.project = Some(project);
+        self.project = Some(Arc::new(project));
         self.value = Some(value);
         self.revision = revision;
         self.changed();
@@ -670,9 +825,9 @@ impl Player {
     /// picture is the new edit's, the sound catches up at the next play, not
     /// kept armed through a pause).
     fn changed(&mut self) {
-        self.drawn = None;
+        self.invalidate_picture();
         self.warmed_from = None;
-        self.pictures.forget();
+        let _ = self.pictures.send(PictureWork::Forget);
         if self.playing.is_none() {
             self.sound.disarm();
         } else {
@@ -696,7 +851,7 @@ impl Player {
             self.config.height = height;
             if !self.out_of_sight() {
                 self.surface.configure(self.renderer.device(), &self.config);
-                self.drawn = None;
+                self.invalidate_picture();
             }
         }
         // Playing, the pictures stay decoded at the size they were (fitted into the new one as they're drawn): each
@@ -707,9 +862,9 @@ impl Player {
         if !self.out_of_sight() && self.playing.is_none() && self.drawn.is_none() {
             if let Some(frame) = self.at {
                 let started = Instant::now();
-                let drawn = self.draw(frame);
-                let ms = started.elapsed().as_secs_f64() * 1000.0;
-                trace(|| describe_draw(frame, ms, &drawn, self.last));
+                if let Err(error) = self.draw(frame) {
+                    trace(|| describe_draw(frame, elapsed_ms(started), &Err(error), None));
+                }
             }
         }
     }
@@ -724,8 +879,24 @@ impl Player {
         }
         self.decoded = decoded;
         self.warmed_from = None;
-        self.pictures.forget();
+        let _ = self.pictures.send(PictureWork::Forget);
+        self.invalidate_picture();
+    }
+
+    fn invalidate_picture(&mut self) {
+        self.supersede_pending();
         self.drawn = None;
+        self.inexact = false;
+        if let Some(playing) = &mut self.playing {
+            playing.requested = None;
+        }
+    }
+
+    fn supersede_pending(&mut self) {
+        self.picture_generation += 1;
+        if let Some(pending) = &mut self.pending {
+            pending.next = None;
+        }
     }
 
     /// The layer is a pixel or two: where the page puts it to keep a cut
@@ -756,8 +927,8 @@ impl Player {
         )
     }
 
-    /// Draws `frame`, unless it's on screen already (nothing changed since). Mid-drag, a
-    /// neighbour's picture may stand in for a layer's (`inexact`); asked again, it's drawn exactly.
+    /// Requests `frame` unless it's on screen already. Mid-drag, a neighbour's picture may
+    /// stand in for a layer's (`inexact`); asked again, it reads the exact picture.
     pub fn draw(&mut self, frame: i64) -> Result<(), String> {
         // At rest: a size the layer took during a play is decoded for now.
         self.decode_at_layer_size();
@@ -769,6 +940,9 @@ impl Player {
         if again && !self.inexact {
             self.last = None;
             self.at = Some(frame);
+            if let Some(pending) = &mut self.pending {
+                pending.next = None;
+            }
             return Ok(());
         }
         self.draw_as(frame, again)
@@ -779,78 +953,200 @@ impl Player {
         self.inexact
     }
 
-    /// The playhead has rested on a frame drawn with a neighbour's picture standing in: its own
-    /// is drawn now. None when there's nothing to draw again.
+    /// Requests the exact picture once the playhead has rested on a neighbour's picture.
     pub fn sharpen(&mut self) -> Option<(i64, Result<(), String>)> {
-        if !std::mem::take(&mut self.inexact) || self.playing.is_some() {
+        if self.picture_pending() || self.playing.is_some() || !std::mem::take(&mut self.inexact) {
             return None;
         }
-        let frame = self.drawn.take()?;
+        let frame = self.drawn?;
         Some((frame, self.draw_as(frame, true)))
     }
 
     fn draw_as(&mut self, frame: i64, exact: bool) -> Result<(), String> {
-        // A play's first frame with nothing decoded yet at any size takes the layer's (`decoded_for`).
         self.decode_at_layer_size();
         self.last = None;
         self.at = Some(frame);
-        self.inexact = false;
         let Some(project) = &self.project else {
             return Err("no edit to draw yet".to_owned());
         };
         if self.out_of_sight() {
-            // The playhead is on this frame; its picture is drawn when the layer is back in sight.
+            // Remember which frame to draw when the layer comes back into view.
             self.drawn = Some(frame);
             return Ok(());
         }
-        let ms = |since: Instant| since.elapsed().as_secs_f64() * 1000.0;
-        let mut times = DrawTimes::default();
+        if let Some(pending) = &mut self.pending {
+            pending.next = Some((frame, exact));
+            return Ok(());
+        }
         let started = Instant::now();
-        decode_stats::take();
         let scene = evaluate_seen(project, frame);
-        times.evaluate = ms(started);
-        let shown = self.shown(project);
+        let peaks = scene
+            .layers
+            .iter()
+            .filter_map(|layer| match layer {
+                Layer::Waveform { sources, .. } => Some(sources),
+                _ => None,
+            })
+            .flatten()
+            .filter(|source| !self.renderer.has_peaks(&source.media))
+            .filter_map(|source| {
+                let media = project.media(&source.media)?;
+                Some((source.media.clone(), PathBuf::from(&media.path)))
+            })
+            .collect();
+        let times = DrawTimes {
+            evaluate: elapsed_ms(started),
+            title: scene
+                .layers
+                .iter()
+                .any(|layer| matches!(layer, Layer::Text { .. })),
+            ..DrawTimes::default()
+        };
+        let (reply, ready) = mpsc::channel();
+        self.pictures
+            .send(PictureWork::Draw(
+                Box::new(PictureRequest {
+                    frame,
+                    scene,
+                    project: project.clone(),
+                    sources: self.sources.clone(),
+                    shown: self.shown(project),
+                    at_rest: self.playing.is_none(),
+                    exact,
+                    cache: self.cache.clone(),
+                    peaks,
+                    times,
+                }),
+                reply,
+            ))
+            .map_err(|_| "the preview's picture worker stopped".to_owned())?;
+        self.pending = Some(PendingPicture {
+            frame,
+            generation: self.picture_generation,
+            asked: started,
+            ready,
+            next: None,
+        });
+        Ok(())
+    }
+
+    /// Whether the picture worker still owes the window a reply (`wake` in `new`).
+    pub fn picture_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Presents a ready picture. The worker never owns the surface. Superseded
+    /// requests leave the last good picture in place while the current one is read.
+    pub fn finish_picture(&mut self) -> Option<(i64, Result<(), String>, f64)> {
+        let pending = self.pending.as_ref()?;
+        let ready = match pending.ready.try_recv() {
+            Ok(ready) => Ok(ready),
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("the preview's picture worker stopped".to_owned())
+            }
+        };
+        let frame = pending.frame;
+        let wait_ms = elapsed_ms(pending.asked);
+        let superseded = pending.generation != self.picture_generation
+            || self.at != Some(frame)
+            || self.out_of_sight();
+        let next = pending.next;
+        self.pending = None;
+        if superseded {
+            if let Ok(DecodedPicture {
+                pictures: Ok((used, _)),
+                ..
+            }) = ready
+            {
+                let _ = self.pictures.send(PictureWork::Recycle(used));
+            }
+            if let Some((at, exact)) = next.filter(|_| self.playing.is_none()) {
+                let retry = self.draw_as(at, exact);
+                if retry.is_err() {
+                    return Some((at, retry, 0.0));
+                }
+            }
+            return None;
+        }
         let started = Instant::now();
-        // At rest (a drag, a step), pictures decoded behind the playhead stand in for a seek back.
-        let rest = self.playing.is_none().then_some(frame);
-        let pictures = self
-            .pictures
-            .decode(project, &scene, shown, &self.sources, rest, exact);
-        times.decoders = decode_stats::take();
+        self.last = None;
+        let previous = self.drawn;
+        let draw = match ready.and_then(|ready| self.draw_picture(frame, ready)) {
+            Ok(true) => Ok(()),
+            Ok(false) if self.playing.is_some() => {
+                trace(|| format!("picture {frame} held while the surface is occluded"));
+                return None;
+            }
+            Ok(false) => Err("the preview's surface is occluded".to_owned()),
+            Err(error) => Err(error),
+        };
+        let ms = elapsed_ms(started) + self.last.map_or(0.0, |times| times.evaluate);
+        if let Some(times) = self.last {
+            trace(|| {
+                format!(
+                    "picture {frame} ready in {wait_ms:.1} ms (worker decode {:.1} ms)",
+                    times.decode
+                )
+            });
+        }
+        if draw.is_ok() {
+            if let Some(playing) = &self.playing {
+                let stride = tempo::stride(playing.clock.speed(self.heard(playing)));
+                if let Some(previous) = previous {
+                    self.report.skipped += tempo::missed(previous, frame, stride);
+                }
+                self.report.drawn += 1;
+                self.report.draws.push(ms);
+                if ms > SLOW_MS {
+                    self.report.slow += 1;
+                }
+            }
+        }
+        Some((frame, draw, ms))
+    }
+
+    fn draw_picture(&mut self, frame: i64, ready: DecodedPicture) -> Result<bool, String> {
+        let DecodedPicture {
+            scene,
+            pictures,
+            peaks,
+            mut times,
+        } = ready;
         let (pictures, stood_in) = pictures?;
-        times.decode = ms(started);
         times.layers = pictures.len();
         let started = Instant::now();
         for (clip, width, height, pixels) in &pictures {
             self.renderer
                 .upload_video(clip, *width, *height, pixels, true);
         }
-        self.pictures.recycle(pictures);
-        feed_peaks(&mut self.renderer, project, &scene, &self.cache);
-        times.upload = ms(started);
+        let _ = self.pictures.send(PictureWork::Recycle(pictures));
+        for (id, peaks) in peaks {
+            self.renderer.set_peaks(&id, peaks);
+        }
+        times.upload = elapsed_ms(started);
         let started = Instant::now();
         self.renderer.render(&scene);
-        times.composite = ms(started);
+        times.composite = elapsed_ms(started);
         let started = Instant::now();
-        self.present()?;
-        times.present = ms(started);
+        if !self.present()? {
+            return Ok(false);
+        }
+        times.present = elapsed_ms(started);
         self.drawn = Some(frame);
         self.inexact = stood_in;
         self.last = Some(times);
-        match &self.project {
-            Some(project) if self.playing.is_none() => {
-                self.pictures.moved(project, frame, shown, &self.sources);
-            }
-            _ => self.pictures.playing(),
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// The last frame drawn, letterboxed into the layer as the page's canvas was (crates/edit-wasm `present`).
-    fn present(&mut self) -> Result<(), String> {
+    fn present(&mut self) -> Result<bool, String> {
         let texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            // During a Space transition, Metal cannot give the layer a drawable.
+            // Keep its last picture and let the next clock frame try.
+            wgpu::CurrentSurfaceTexture::Occluded => return Ok(false),
             other => {
                 self.surface.configure(self.renderer.device(), &self.config);
                 return Err(format!("the preview's surface: {other:?}"));
@@ -868,7 +1164,7 @@ impl Player {
         self.renderer
             .present(&view, self.config.format, viewport, wgpu::Color::BLACK);
         self.renderer.queue().present(texture);
-        Ok(())
+        Ok(true)
     }
 
     /// Lets go of the decoders and the sound (the preview is hidden); they open again on the next frame.
@@ -876,8 +1172,8 @@ impl Player {
         self.stop();
         self.let_go_of_reads();
         self.sound.disarm();
-        self.pictures.clear();
-        self.drawn = None;
+        let _ = self.pictures.send(PictureWork::Clear);
+        self.invalidate_picture();
         self.warmed_from = None;
     }
 
@@ -941,6 +1237,7 @@ impl Player {
                 }
             }
         }
+        let mut warm = Vec::new();
         for cut in cuts {
             let scene = evaluate_seen(project, cut);
             for layer in &scene.layers {
@@ -954,10 +1251,17 @@ impl Player {
                     }
                     *held += 1;
                     in_all += 1;
-                    self.pictures
-                        .warm(project, media, *source_time, shown, &self.sources);
+                    warm.push((media.clone(), *source_time));
                 }
             }
+        }
+        if !warm.is_empty() {
+            let _ = self.pictures.send(PictureWork::Warm {
+                project: project.clone(),
+                sources: self.sources.clone(),
+                shown,
+                cuts: warm,
+            });
         }
     }
 
@@ -1153,6 +1457,7 @@ impl Player {
             .feed
             .as_ref()
             .map_or(0, |feed| feed.speaker.state().played);
+        self.supersede_pending();
         self.playing = Some(Playing {
             clock: Clock {
                 from,
@@ -1161,6 +1466,7 @@ impl Player {
             },
             until,
             played_at_start,
+            requested: self.drawn,
         });
         match &self.sound.feed {
             Some(feed) => feed.speaker.run(true),
@@ -1198,6 +1504,7 @@ impl Player {
         // The mix goes on from where the speaker's ring stopped (what's buffered is the sound from
         // there), which is a speaker's latency ahead of what was heard.
         if let Some(playing) = self.playing.take() {
+            self.supersede_pending();
             let taken = match &self.sound.feed {
                 Some(feed) => feed.taken(&playing),
                 None => self.heard(&playing),
@@ -1379,33 +1686,28 @@ impl Player {
             self.report.ended = true;
             return None;
         }
-        // The next picture is a stride on from the one on screen (every other frame at 2×); now,
-        // when the edit changed under it.
+        // Pace requests from the last attempt. A surface occluded during a full-screen
+        // transition cannot present, and the worker's reply must not trigger the same frame again.
         let stride = tempo::stride(rate);
-        if self
-            .drawn
-            .is_none_or(|drawn| frame >= drawn + stride || frame < drawn)
+        if !self.picture_pending()
+            && self
+                .playing
+                .as_ref()?
+                .requested
+                .is_none_or(|last| frame >= last + stride || frame < last)
         {
-            if let Some(drawn) = self.drawn {
-                self.report.skipped += tempo::missed(drawn, frame, stride);
+            if let Err(error) = self.draw(frame) {
+                trace(|| format!("frame {frame} in 0.0 ms: Err({error:?})"));
             }
-            let started = Instant::now();
-            let drawn = self.draw(frame);
-            let ms = started.elapsed().as_secs_f64() * 1000.0;
-            if drawn.is_ok() {
-                self.report.drawn += 1;
-                self.report.draws.push(ms);
-                if ms > SLOW_MS {
-                    self.report.slow += 1;
-                }
-            }
-            trace(|| describe_draw(frame, ms, &drawn, self.last));
+            self.playing.as_mut()?.requested = Some(frame);
             self.warm_ahead(frame, false);
         }
         // Until the next picture's frame begins (a touch after it, so the clock has moved on).
         let due = self
-            .drawn
-            .map_or(frame + 1, |drawn| drawn + stride)
+            .playing
+            .as_ref()?
+            .requested
+            .map_or(frame + 1, |last| last + stride)
             .max(frame + 1);
         let next = (due as f64 - at) / fps / rate * 1000.0 + 0.5;
         Some(Duration::from_secs_f64(next.clamp(1.0, 50.0) / 1000.0))
@@ -1653,10 +1955,10 @@ pub fn describe_draw(
 ) -> String {
     match (drawn, times) {
         (Ok(()), Some(t)) => format!(
-            "frame {frame} in {ms:.1} ms: Ok, eval {:.1} decode {:.1} (layers {}, open {}×{:.1} seek {}×{:.1} fwd {}×{:.1} ffmpeg {}×{:.1} ahead {}×{:.1} kept {}) upload {:.1} composite {:.1} present {:.1}",
+            "frame {frame} in {ms:.1} ms: Ok, eval {:.1} async decode {:.1} (layers {}, open {}×{:.1} seek {}×{:.1} fwd {}×{:.1} ffmpeg {}×{:.1} ahead {}×{:.1} kept {}) upload {:.1} composite {:.1} present {:.1} title={}",
             t.evaluate, t.decode, t.layers, t.decoders.opens, t.decoders.open_ms, t.decoders.seeks, t.decoders.seek_ms,
             t.decoders.forward, t.decoders.forward_ms, t.decoders.ffmpeg, t.decoders.ffmpeg_ms, t.decoders.ahead, t.decoders.ahead_ms, t.decoders.kept,
-            t.upload, t.composite, t.present
+            t.upload, t.composite, t.present, t.title
         ),
         _ => format!("frame {frame} in {ms:.1} ms: {drawn:?}"),
     }

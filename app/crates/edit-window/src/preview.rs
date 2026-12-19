@@ -31,8 +31,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use objc2::rc::Retained;
@@ -89,6 +88,7 @@ impl Drop for Plays {
 
 /// An update's answer: the revision the window now draws, or why it refused (the last one stays).
 type Accepted = mpsc::Sender<Result<u64, String>>;
+type DrawReply = mpsc::Sender<Result<Drawn, String>>;
 
 enum Command {
     Project {
@@ -119,8 +119,9 @@ enum Command {
     },
     Draw {
         frame: i64,
-        reply: mpsc::Sender<Result<Drawn, String>>,
+        reply: DrawReply,
     },
+    PictureReady,
     Play {
         frame: i64,
         reply: mpsc::Sender<Result<(), String>>,
@@ -171,7 +172,8 @@ pub struct Where {
 
 /// A frame's answer to the page: the revision it shows, whether it was drawn
 /// (not: already on screen, or a newer ask took its place) and where its
-/// time went, in milliseconds, for the page's diagnostics.
+/// time went, in milliseconds, for the page's diagnostics. Decode time is
+/// measured on the picture worker, outside the draw's own time.
 #[derive(serde::Serialize, Clone, Copy, Default)]
 pub struct Drawn {
     revision: u64,
@@ -187,6 +189,14 @@ pub struct Drawn {
 }
 
 impl Drawn {
+    fn skipped(revision: u64) -> Self {
+        Self {
+            revision,
+            skipped: true,
+            ..Self::default()
+        }
+    }
+
     fn of(revision: u64, ms: f64, times: Option<DrawTimes>) -> Self {
         let Some(t) = times else {
             return Self {
@@ -213,7 +223,7 @@ impl Drawn {
 /// The preview open in the window: its player thread, and its view (kept as
 /// an address: it's only touched on the main thread).
 struct Open {
-    commands: mpsc::Sender<Command>,
+    commands: Arc<mpsc::Sender<Command>>,
     thread: std::thread::JoinHandle<()>,
     view: usize,
     webview: usize,
@@ -247,11 +257,21 @@ pub struct Previews(Mutex<Option<Open>>);
 /// wait drawn only if it's the newest. Playing, it draws the clock's frames
 /// as they come due between commands; at rest, a playhead left alone for a
 /// moment is settled (its sound armed, the cuts ahead decoded).
-fn player_thread(layer: usize, commands: mpsc::Receiver<Command>) {
+fn player_thread(
+    layer: usize,
+    commands: mpsc::Receiver<Command>,
+    wake: Weak<mpsc::Sender<Command>>,
+) {
     edit_engine::util::interactive_thread();
     // SAFETY: the layer is retained by its view until `preview_close` has
     // stopped this thread (its sender dropped, then the view removed).
-    let mut player = match unsafe { Player::new(layer as *mut std::ffi::c_void, 1, 1) } {
+    let mut player = match unsafe {
+        Player::new(layer as *mut std::ffi::c_void, 1, 1, move || {
+            if let Some(wake) = wake.upgrade() {
+                let _ = wake.send(Command::PictureReady);
+            }
+        })
+    } {
         Ok(player) => player,
         Err(error) => {
             eprintln!("edit: the native preview couldn't start: {error}");
@@ -273,6 +293,7 @@ fn player_thread(layer: usize, commands: mpsc::Receiver<Command>) {
                         let _ = reply.send(Err(error.clone()));
                     }
                     Command::Resize { .. }
+                    | Command::PictureReady
                     | Command::Rest
                     | Command::Hint { .. }
                     | Command::Rate { .. }
@@ -285,6 +306,7 @@ fn player_thread(layer: usize, commands: mpsc::Receiver<Command>) {
     let mut wait = SETTLE;
     let mut settled = false;
     let mut plays = Plays(false);
+    let mut awaiting: Option<(i64, DrawReply)> = None;
     // When the last command was done with: the playhead has rested since.
     let mut rested = std::time::Instant::now();
     loop {
@@ -295,7 +317,9 @@ fn player_thread(layer: usize, commands: mpsc::Receiver<Command>) {
         };
         let mut waiting: Vec<Command> = first.into_iter().collect();
         waiting.extend(commands.try_iter());
-        let asked = !waiting.is_empty();
+        let asked = waiting
+            .iter()
+            .any(|command| !matches!(command, Command::PictureReady));
         let newest = waiting
             .iter()
             .rposition(|command| matches!(command, Command::Draw { .. }));
@@ -364,6 +388,7 @@ fn player_thread(layer: usize, commands: mpsc::Receiver<Command>) {
                 }
                 Command::Resize { width, height } => player.resize(width, height),
                 Command::Rest => player.rest(),
+                Command::PictureReady => {}
                 Command::Hint { frame, hold: false } => player.hint(frame),
                 Command::Hint { frame, hold: true } => player.hold(frame),
                 Command::Rate { rate } => player.set_rate(rate),
@@ -404,12 +429,20 @@ fn player_thread(layer: usize, commands: mpsc::Receiver<Command>) {
                         }));
                         continue;
                     }
+                    if let Some((_, older)) = awaiting.take() {
+                        let _ = older.send(Ok(Drawn::skipped(player.revision())));
+                    }
                     let started = std::time::Instant::now();
                     let drawn = player.draw(frame);
                     let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    trace(|| describe_draw(frame, ms, &drawn, player.last));
-                    let _ =
-                        reply.send(drawn.map(|()| Drawn::of(player.revision(), ms, player.last)));
+                    if drawn.is_ok() && player.picture_pending() {
+                        awaiting = Some((frame, reply));
+                    } else {
+                        if drawn.is_err() {
+                            trace(|| describe_draw(frame, ms, &drawn, None));
+                        }
+                        let _ = reply.send(drawn.map(|()| Drawn::of(player.revision(), ms, None)));
+                    }
                 }
             }
         }
@@ -419,16 +452,33 @@ fn player_thread(layer: usize, commands: mpsc::Receiver<Command>) {
         }
         plays.set(player.is_playing());
         let quiet = rested.elapsed();
+        if let Some((frame, drawn, ms)) = player.finish_picture() {
+            trace(|| describe_draw(frame, ms, &drawn, player.last));
+            if awaiting
+                .as_ref()
+                .is_some_and(|(wanted, _)| *wanted == frame)
+            {
+                if let Some((_, reply)) = awaiting.take() {
+                    let _ =
+                        reply.send(drawn.map(|()| Drawn::of(player.revision(), ms, player.last)));
+                }
+            }
+        }
+        if !player.picture_pending() || player.is_playing() {
+            if let Some((_, reply)) = awaiting.take() {
+                let _ = reply.send(Ok(Drawn::skipped(player.revision())));
+            }
+        }
         if !player.is_playing() && player.inexact() && quiet >= SHARPEN {
             let started = std::time::Instant::now();
-            if let Some((frame, drawn)) = player.sharpen() {
+            if let Some((frame, drawn @ Err(_))) = player.sharpen() {
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 trace(|| format!("at rest, {}", describe_draw(frame, ms, &drawn, player.last)));
             }
         }
         if player.is_playing() {
             wait = player.tick().unwrap_or(SETTLE);
-        } else if settled {
+        } else if settled || player.picture_pending() {
             wait = SETTLE;
         } else {
             // Settled only once it has rested: after every command, a drag armed its sound at each
@@ -439,10 +489,10 @@ fn player_thread(layer: usize, commands: mpsc::Receiver<Command>) {
                 settled = true;
                 wait = SETTLE;
             } else {
-                wait = SETTLE - quiet;
+                wait = SETTLE.saturating_sub(quiet);
             }
         }
-        if !player.is_playing() && player.inexact() {
+        if !player.picture_pending() && !player.is_playing() && player.inexact() {
             wait = wait.min(SHARPEN.saturating_sub(quiet));
         }
     }
@@ -544,9 +594,12 @@ pub async fn preview_open(
     };
     trace(|| "opened".to_owned());
     let (commands, received) = mpsc::channel();
+    let commands = Arc::new(commands);
+    // A picture completion wakes this thread without keeping its command channel open.
+    let wake = Arc::downgrade(&commands);
     let thread = std::thread::Builder::new()
         .name("edit preview".to_owned())
-        .spawn(move || player_thread(layer, received))
+        .spawn(move || player_thread(layer, received, wake))
         .map_err(|error| error.to_string())?;
     *previews.0.lock().map_err(|error| error.to_string())? = Some(Open {
         commands,
@@ -639,6 +692,7 @@ fn commands(previews: &State<'_, Previews>) -> Result<mpsc::Sender<Command>, Str
         .as_ref()
         .ok_or("the preview isn't open")?
         .commands
+        .as_ref()
         .clone())
 }
 
@@ -912,6 +966,7 @@ pub fn check(app: &tauri::AppHandle) {
         trace(|| "check: scrub".to_owned());
         run(&format!("(() => {{ const p = window.__edit.preview; let f = {from}; const step = () => {{ f += 8; p.seek(f); if (f < {from} + 1000) setTimeout(step, 16); }}; step(); }})()"));
         wait(6);
+        trace(|| "check: seek back".to_owned());
         run(&format!("window.__edit?.preview.seek({from})"));
         wait(3);
         trace(|| "check: play".to_owned());

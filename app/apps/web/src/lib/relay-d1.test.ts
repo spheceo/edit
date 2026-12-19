@@ -159,9 +159,6 @@ describe("the relay on D1", () => {
     expect(marked.status).toBe("success");
     expect(marked.value.key).toBe("edit:p1");
     expect(await (await convexCall(env, "query", "edit:listSeen")).json()).toEqual({ status: "success", value: [marked.value] });
-    expect(await (await convexCall(env, "mutation", "edit:markSeen", { key: "thumbnail:t1-2" })).json()).toMatchObject({
-      status: "success", value: { key: "thumbnail:t1-2" },
-    });
     expect(await (await convexCall(env, "mutation", "edit:markSeen", { key: "p1" })).json()).toMatchObject({ status: "error", errorData: { code: "invalid" } });
     expect(await (await convexCall(env, "mutation", "edit:markSeen", { key: 7 })).json()).toMatchObject({ status: "error", errorMessage: expect.stringMatching(/^ArgumentValidationError/) });
     expect(upstream).not.toHaveBeenCalled();

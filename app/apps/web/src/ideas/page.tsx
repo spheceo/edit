@@ -32,6 +32,7 @@ import { teamPoll } from "../lib/team";
 
 /** Home, on its Ideas section. */
 export function backToIdeas(): void {
+  localStorage.setItem("edit.home.view", "ideas");
   navigate("/ideas");
 }
 

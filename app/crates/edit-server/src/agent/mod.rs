@@ -641,25 +641,6 @@ pub struct TurnView {
     pub found: bool,
 }
 
-/// A new answer on Home belongs to the latest completed turn only. Stopping,
-/// queuing a follow-up or failing a turn must never revive an older answer.
-pub(crate) fn last_answer_ms(app: &App, project: &str) -> Option<u64> {
-    let mut state = app.agent.state.lock();
-    if state.queued.contains(project) {
-        return None;
-    }
-    let chat = chat_mut(&mut state, app, project);
-    if chat.running || chat.halted || chat.dropped || !chat.queue.is_empty() {
-        return None;
-    }
-    let last = chat
-        .entries
-        .iter()
-        .rev()
-        .find(|entry| entry.kind != "note")?;
-    (last.kind == "assistant" && !last.text.trim().is_empty()).then_some(last.updated.max(last.at))
-}
-
 // Dec 18: Home lost the workflow completion marker from earlier turns.
 pub(crate) fn workflow_finished(app: &App, project: &str) -> bool {
     let mut state = app.agent.state.lock();

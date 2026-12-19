@@ -18,7 +18,7 @@ vi.mock("../lib/store", async (original) => ({
   connectEvents: () => {},
 }));
 
-it("shows the available nightly on Home, Edits, Scripts, Exports and when opening work", async () => {
+it("shows the available nightly on Edits, Scripts, Exports and when opening work", async () => {
   const update: UpdateStatus = {
     current: "nightly-146", latest: null, enabled: true, channel: "nightly",
     phase: "idle", progress: 0, error: null,
@@ -54,7 +54,7 @@ it("shows the available nightly on Home, Edits, Scripts, Exports and when openin
   const button = () => container.querySelector<HTMLButtonElement>('button[title^="Edit nightly-146 →"]');
   const homeHeader = () => container.querySelector("main > header")!;
   const expectHomeOffer = (page: string) => {
-    expect(homeHeader().querySelector("h1")?.firstChild?.textContent).toBe(page);
+    expect(homeHeader().querySelector("h1 span")?.textContent).toBe(page);
     expect(homeHeader().textContent).toContain("Low memory");
     expect(homeHeader().contains(button())).toBe(true);
     expect(button()?.textContent).toBe("Update to nightly-147");
@@ -65,8 +65,8 @@ it("shows the available nightly on Home, Edits, Scripts, Exports and when openin
 
     update.latest = "nightly-147";
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
-    expectHomeOffer("Current projects");
-    for (const page of ["Edits", "Scripts", "Exports"]) {
+    expectHomeOffer("Edits");
+    for (const page of ["Scripts", "Exports"]) {
       const tab = [...container.querySelectorAll<HTMLButtonElement>("aside button")]
         .find((tab) => tab.querySelector("span")?.textContent === page);
       expect(tab).toBeDefined();

@@ -1,4 +1,4 @@
-import { Archive, Check, ChevronDown, ChevronRight, ListFilter, CloudDownload, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Image as ImageIcon, Lightbulb, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Search, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
+import { Archive, Check, ChevronDown, ChevronRight, ListFilter, CloudDownload, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Search, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
 import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
@@ -36,10 +36,7 @@ import { toggleMenu, type MenuItem } from "./ContextMenu";
 import { BY, Category, CATEGORY, CHIP, COLUMNS, contextMenu, CreatorCell, DoneContext, DoneStatus, FreshMark, KindMark, LENGTH, LengthCell, layoutFor, NAME, NoteMark, PILL, ROW, RowButtons, StatusCell, TableShape, Updated, useDoneRow, useNote, withDone } from "./HomeTable";
 import { ExportsActions, ExportsView, useWatchExports } from "./ExportsView";
 import { HomeSidebar, nameOf, OpenSidebar, placeOf, placeOfSection, PLACES, useSidebarOpen, type Place as Spot, type Section, type Where } from "./HomeSidebar";
-import { CurrentProjects } from "./CurrentProjects";
-import { editActivity, runActivity, type CurrentProject } from "../lib/current-projects";
-import { renderUrl } from "../lib/thumbnails";
-import { ThumbnailGrid, useThumbnailRows } from "../thumbnails/list";
+import { ThumbnailGrid } from "../thumbnails/list";
 import { NewThumbnail } from "../thumbnails/new";
 import { Loader, Tile } from "./Logo";
 import { SetupCard } from "./SetupCard";
@@ -79,7 +76,6 @@ interface Item {
   kind?: Style | null;
   /** The channel it's for (an edit's), for the filter; none: made without one. */
   channel?: string | null;
-  current?: Omit<CurrentProject, "at" | "mine" | "title" | "channel">;
   row: () => ReactNode;
 }
 
@@ -160,9 +156,9 @@ export function Home() {
   const edits = makes || hasEdits || (!ideasAllowed && !writes && scripts.length === 0);
   const places: Spot[] = [...(ideasAllowed ? (["ideas"] as const) : []), ...(writes || scripts.length > 0 ? (["scripts"] as const) : []), ...(edits ? (["edits"] as const) : [])];
   const routePath = usePath();
-  // The root opens Current projects; /ideas is Home on its Ideas (the idea page's way back).
+  // One place at a time, remembered on this browser; /ideas is Home on its Ideas (the idea page's way back).
   // /thumbnails is Home on its Thumbnails (a thumbnail's way back), as /ideas is on its Ideas; /channels/<key> opens that channel's page.
-  const [where, setWhere] = useState<Where>(() => (window.location.pathname === "/ideas" ? "ideas" : window.location.pathname === "/thumbnails" ? "thumbnails" : window.location.pathname === "/channels" || window.location.pathname.startsWith("/channels/") ? "channels" : "home"));
+  const [where, setWhere] = useState<Where>(() => (window.location.pathname === "/ideas" ? "ideas" : window.location.pathname === "/thumbnails" ? "thumbnails" : window.location.pathname === "/channels" || window.location.pathname.startsWith("/channels/") ? "channels" : savedWhere()));
   useEffect(() => {
     const match = routePath.match(/^\/channels\/([^/]+)$/);
     if (match !== null) {
@@ -175,23 +171,9 @@ export function Home() {
   // This computer's exports: the sidebar's card and the Exports view.
   useWatchExports();
   const shownWhere: Where = (placeOf(where).place !== null && !places.includes(placeOf(where).place!)) || (where === "thumbnails" && !ideasAllowed) ? (places[0] ?? "edits") : where;
-  const home = shownWhere === "home";
-  const thumbs = useThumbnailRows(home && ideasAllowed);
   // Each section's New is its own kind (Sphe, Nov 14: no switching between them); elsewhere, an edit for someone who makes them.
   const newWork: "edit" | "script" | null = placeOf(shownWhere).place === "scripts" ? (writes ? "script" : null) : makes ? "edit" : writes ? "script" : null;
   const [thumbOpen, setThumbOpen] = useState(false);
-  const newProject = (event: React.MouseEvent<HTMLButtonElement>) => {
-    const choices = [
-      ...(ideasAllowed ? [
-        { label: "New idea", icon: <Lightbulb size={15} />, onSelect: () => setIdeaOpen(true) },
-        { label: "New thumbnail", icon: <ImageIcon size={15} />, onSelect: () => setThumbOpen(true) },
-      ] : []),
-      ...(writes ? [{ label: "New script", icon: <FileText size={15} />, onSelect: () => startNew("script") }] : []),
-      ...(makes ? [{ label: "New edit", icon: <Film size={15} />, onSelect: () => startNew("edit") }] : []),
-    ];
-    if (choices.length === 1) choices[0]!.onSelect();
-    else toggleMenu(event.currentTarget, choices, { width: 180 });
-  };
   // Yours, or everyone's (remembered on this browser); nobody signed in has nothing of their own.
   const [mineOnly, setMineOnly] = useState(() => localStorage.getItem(MINE) !== "0");
   const mine = mineOnly && account?.person != null;
@@ -428,20 +410,11 @@ export function Home() {
         fresh: fresh(row),
         kind: script.style,
         channel: script.channel ?? null,
-        current: {
-          key: `script:${script.id}`, kind: "Script", script: script.id, detail: script.createdBy?.name,
-          running: row.importing?.word ?? (row.writing ? "Agent writing" : undefined),
-          attention: !row.writing && script.runFailed ? "Run failed" : undefined,
-          finished: script.builtAt,
-          open: () => row.importing && !row.importing.in ? setWatching(script.id) : navigate(`/scripts/${script.id}`),
-        },
         row: () => <ScriptTableRow script={script} importing={row.importing} writing={row.writing === true} sharing={row.sharing ?? null} shareFailed={row.shareFailed ?? null} here={row.here === true} fresh={status} onChanged={refresh} onImport={row.importing && !row.importing.in ? () => setWatching(script.id) : undefined} />,
       });
       continue;
     }
     const stage = stageOf(row, statuses[id!]);
-    const frames = row.local?.duration_frames ?? row.cloud?.summary?.durationFrames;
-    const fps = row.local?.fps ?? row.cloud?.summary?.fps;
     // Test projects aren't listed unless brought forth (TestProjects.tsx); this machine's copy says, else the cloud's.
     if (!isListed(row.local ?? row.cloud?.summary)) continue;
     const status = freshOf(`edit:${id!}`, editWork({ id: id!, mine: isMe(starter(row)), modifiedMs: row.local?.modified_ms ?? null, cloud: row.cloud ?? remote.get(id!) ?? null, status: statuses[id!] }));
@@ -456,39 +429,17 @@ export function Home() {
       fresh: fresh(row),
       kind: row.local?.style ?? row.cloud?.summary?.style ?? row.script?.style ?? null,
       channel: row.local?.channel ?? row.cloud?.summary?.channel ?? null,
-      current: {
-        key: `edit:${id}`, kind: "Edit", ...editActivity(statuses[id!]),
-        detail: frames && fps ? shortDuration(frames / fps) : undefined,
-        image: row.local && frames ? `/api/projects/${id}/frame/${Math.floor(frames * 0.25)}.png?max=640&v=${row.at}` : undefined,
-        script: row.script?.id, excerpt: statuses[id!]?.working_line ?? undefined,
-        open: () => row.local?.problem ? useEditor.getState().toastError(row.local.problem, `open “${row.local.name}”`) : navigate(`/p/${id}`),
-      },
       row: () => (row.local !== null ? <TableRow {...cardProps(row.local)} subtitled={subtitled} script={row.script} fresh={status} /> : <CloudTableRow project={row.cloud!} script={row.script} fresh={status} onChanged={refresh} />),
     });
   }
   // Script imports that stopped: each waits on someone's answer, under Importing.
   for (const issue of issues.filter((one) => !writing.some((going) => going.id === one.id))) {
-    items.push({
-      id: `issue-${issue.id}`, key: doneKey("script", issue.id), section: "scripts", stage: "importing", at: issue.createdAt ?? 0, title: issue.title, channel: issue.channel, mine: isMe(issue.createdBy),
-      current: {
-        key: `script:${issue.id}`, kind: "Script", attention: issue.status === "needs_choice" ? "Needs your input" : "Import stopped",
-        excerpt: issue.error ?? issue.stage, open: () => setWatching(issue.id),
-      },
-      row: () => <ScriptIssue issue={issue} onOpen={setWatching} />,
-    });
+    items.push({ id: `issue-${issue.id}`, key: doneKey("script", issue.id), section: "scripts", stage: "importing", at: issue.createdAt ?? 0, title: issue.title, mine: isMe(issue.createdBy), row: () => <ScriptIssue issue={issue} onOpen={setWatching} /> });
   }
   if (ideasAllowed && ideasHome !== null) {
     for (const row of ideasHome.ideas) {
       const status = freshOf(`idea:${row.id}`, ideaWork({ mine: isMe(row.createdBy), run: row.summary.run, repackagedAt: row.summary.repackagedAt, updatedAt: row.updatedAt }));
-      items.push({
-        id: `idea-${row.id}`, key: doneKey("idea", row.id), section: "ideas", stage: ideaStage(row), at: row.updatedAt, title: row.summary.title, mine: isMe(row.createdBy), kind: row.workspace ?? "interrogation", channel: row.summary.channel ?? null,
-        current: {
-          key: `idea:${row.id}`, kind: "Idea", ...runActivity(row.summary.run, "Agent repackaging"),
-          image: row.summary.thumbnail ?? undefined, excerpt: row.summary.source, comments: row.summary.changes,
-          open: () => navigate(`/ideas/${row.id}`),
-        },
-        row: () => <IdeaTableRow row={row} fresh={status} />,
-      });
+      items.push({ id: `idea-${row.id}`, key: doneKey("idea", row.id), section: "ideas", stage: ideaStage(row), at: row.updatedAt, title: row.summary.title, mine: isMe(row.createdBy), kind: row.workspace ?? "interrogation", channel: row.summary.channel ?? null, row: () => <IdeaTableRow row={row} fresh={status} /> });
     }
     // A card waiting on changes with no idea yet is the ideas team's, on the board.
     for (const card of ideasHome.changes) {
@@ -498,23 +449,6 @@ export function Home() {
 
   // Marked done by hand: in Done, wherever it was.
   const markedDone = (item: Item) => item.key !== null && done.entries.has(item.key);
-  const current: CurrentProject[] = [];
-  if (home) {
-    for (const item of items) {
-      if (!item.current || item.stage === "done" || markedDone(item)) continue;
-      current.push({ ...item.current, title: item.title, mine: item.mine || !account?.person, at: item.at, channel: item.channel });
-    }
-    for (const thumb of ideasAllowed ? thumbs.rows ?? [] : []) {
-      const { summary, id, updatedAt } = thumb;
-      current.push({
-        key: `thumbnail:${id}`, kind: "Thumbnail", title: summary.title, at: updatedAt, channel: summary.channel,
-        mine: isMe(thumb.createdBy) || !account?.person,
-        ...runActivity(summary.run, "Agent designing"),
-        image: summary.render || summary.layers ? renderUrl(id, updatedAt) : undefined,
-        excerpt: summary.step ?? undefined, open: () => navigate(`/thumbnails/${id}`),
-      });
-    }
-  }
   const isIn = (item: Item, place: Where): boolean => {
     if (markedDone(item)) return place === "done";
     if (place === "done") return item.stage === "done";
@@ -535,7 +469,7 @@ export function Home() {
   });
   // A search looks through everything, everyone's, wherever it is.
   const words = query.trim().toLowerCase();
-  const searching = !home && words !== "";
+  const searching = words !== "";
   const newest = (a: Item, b: Item) => b.at - a.at;
   let groups: { key: string; label: string | null; items: Item[] }[];
   if (searching) {
@@ -577,6 +511,7 @@ export function Home() {
   const nothingAtAll = projects !== null && items.length === 0 && !ideasAllowed;
   const loading = projects === null;
   const choose = (place: Where) => {
+    localStorage.setItem(VIEW, place);
     setWhere(place);
     setQuery("");
     setAllDone(false);
@@ -630,11 +565,9 @@ export function Home() {
       <div className="flex h-full bg-black p-2">
         <HomeSidebar places={places} thumbnails={ideasAllowed} channels done={countOf("done")} where={searching ? ("" as Where) : shownWhere} onChoose={choose} open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
         <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel">
-          <header className={cx("flex shrink-0 items-center gap-3 border-b border-line", home ? "h-16 px-6" : "h-[52px] px-5")}>
+          <header className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line px-5">
             {!sidebarOpen && <OpenSidebar onOpen={() => setSidebarOpen(true)} />}
-            {home ? (
-              <h1 className="shrink-0 text-[21px] font-semibold tracking-[-0.035em]">Current projects</h1>
-            ) : inChannels ? (
+            {inChannels ? (
               <ChannelsTitle />
             ) : (
             <h1 className="flex min-w-0 items-center gap-1.5 text-[15px] font-semibold tracking-[-0.01em] whitespace-nowrap">
@@ -648,17 +581,11 @@ export function Home() {
               {!loading && !inThumbnails && !inExports && <span className="ml-1 text-[13px] font-normal text-faint tabular">{total}</span>}
             </h1>
             )}
-            <div className="ml-auto flex min-w-0 items-center gap-1.5">
-              {home && <input type="search" aria-label="Search projects" value={query} onChange={e => setQuery(e.target.value)}
-                className="h-[34px] min-w-0 w-[min(18vw,216px)] rounded-lg border border-line bg-bg px-3 outline-none placeholder:text-faint focus:border-line-strong" placeholder="Search projects…" />}
+            <div className="ml-auto flex items-center gap-1.5">
               <StatusChips />
               <UpdateButton />
               {/* One main action a screen, in white (the user, Oct 30). */}
-              {home && (newWork || ideasAllowed) ? (
-                <Button variant="light" onClick={newProject}>
-                  <Plus size={15} strokeWidth={2.2} /> New project
-                </Button>
-              ) : inIdeas ? (
+              {inIdeas ? (
                 <Button variant="light" onClick={() => setIdeaOpen(true)}>
                   <Plus size={15} strokeWidth={2.2} /> New idea
                 </Button>
@@ -680,12 +607,7 @@ export function Home() {
           <div className={cx("flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pt-3 pb-6")}>
             <SetupCard />
             {/* Thumbnails in the panel (Sphe, Nov 2: they "should sort of happen on that right hand side"), not a page of their own. */}
-            {home ? (
-              <>
-                {cloud?.on && cloud.error && <p className="px-3 py-2 text-warning">Can’t reach the cloud. Showing available projects.</p>}
-                {loading && !current.length ? <Loader size={32} /> : <CurrentProjects rows={current} query={query} />}
-              </>
-            ) : inChannels ? (
+            {inChannels ? (
               <ChannelsView work={channelWork} />
             ) : inExports ? (
               // Opening it clears "Exported" on the rows: their statuses again at once.
@@ -864,6 +786,21 @@ function StageSteps({ place, steps, stage, onChoose }: { place: Spot; steps: { k
   );
 }
 
+/** Which place Home shows (remembered on this browser), from before too ("subtitled" and "ideas" were tabs). */
+function savedWhere(): Where {
+  const saved = localStorage.getItem(VIEW) ?? "";
+  if (saved === "subtitled") return "edits:subtitled";
+  // Needs you went on Nov 2 ("let's remove needs you"): Home opens on Edits.
+  // Later went on Nov 18: Home opens on Edits from it.
+  if (saved === "done" || saved === "exports" || saved === "thumbnails" || saved === "channels") return saved;
+  // Videos (Scripts and Edits together) for an evening on Nov 2: its stage says which it was.
+  const [first, stage] = saved.split(":") as [string, string | undefined];
+  const fromVideos: Spot = stage !== undefined && PLACES.find((one) => one.key === "scripts")!.stages.some((one) => one.key === stage) ? "scripts" : "edits";
+  const place: Spot | null = first === "ideas" || first === "scripts" || first === "edits" ? first : first === "videos" ? fromVideos : null;
+  if (place === null) return "edits";
+  return stage !== undefined && PLACES.find((one) => one.key === place)!.stages.some((one) => one.key === stage) ? `${place}:${stage}` : place;
+}
+
 /** An empty Home: the way to the first edit. */
 function FirstEdit({ cloudOn, onNew }: { cloudOn: boolean; onNew: (() => void) | null }) {
   return (
@@ -999,6 +936,8 @@ export function stageOf(row: Listed, state: ProjectStatus | undefined): Stage {
   return "editing";
 }
 
+/** Which place Home shows (remembered on this browser). */
+export const VIEW = "edit.home.view";
 /** The kind of video Home's lists are filtered to (remembered on this browser). */
 const KIND = "edit.home.kind";
 /** A row's menu with its note's item after Rename (or first, when it has no Rename). */

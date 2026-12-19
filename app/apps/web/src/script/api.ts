@@ -43,8 +43,8 @@ export const takeOverScript = (id: string) => http<{ holder: string | null; writ
 export const listScripts = () =>
   http<Summary[]>("/api/script/scripts");
 
-export const getScript = (id: string, signal?: AbortSignal) =>
-  http<Script>(`/api/script/scripts/${id}`, { signal });
+export const getScript = (id: string) =>
+  http<Script>(`/api/script/scripts/${id}`);
 
 /** A title given is kept in place of the video's own. */
 /** `build`: built as soon as the import is ready, with that note ("" for none). */

@@ -17,7 +17,8 @@ import { Loader } from "../components/Logo";
 import { ProblemView } from "../components/ProblemView";
 import { teamPoll } from "../lib/team";
 
-export function useThumbnailRows(enabled: boolean) {
+/** The thumbnails' grid (or the way to the first), looked at again every 10 s. */
+export function ThumbnailGrid({ onMake }: { onMake: () => void }) {
   const [rows, setRows] = useState<ThumbRow[] | null>(null);
   const [problem, setProblem] = useState<unknown>(null);
   const load = useCallback(
@@ -32,17 +33,10 @@ export function useThumbnailRows(enabled: boolean) {
     [],
   );
   useEffect(() => {
-    if (!enabled) return;
     void load();
     // A teammate's thumbnail at once (lib/team.ts); polled every 45 s without the feed.
     return teamPoll(["thumbnails"], 45_000, () => void load());
-  }, [enabled, load]);
-  return { rows, problem, load, setRows };
-}
-
-/** The thumbnails' grid (or the way to the first), looked at again every 10 s. */
-export function ThumbnailGrid({ onMake }: { onMake: () => void }) {
-  const { rows, problem, load, setRows } = useThumbnailRows(true);
+  }, [load]);
   const [deleting, setDeleting] = useState<ThumbRow | null>(null);
   const toastError = useEditor((state) => state.toastError);
   const menu = (row: ThumbRow): MenuItem[] => [{ label: "Delete thumbnail", danger: true, icon: <Trash2 size={14} />, onSelect: () => setDeleting(row) }];

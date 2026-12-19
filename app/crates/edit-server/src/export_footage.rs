@@ -1,12 +1,142 @@
-//! Exports use the same missing-file checks and waiver as the editor.
+//! Footage an export can't read (missing_media.ts `held` and `playable`, the two an export asks): a file no longer on
+//! this machine with no cloud copy holds the export ("The export waits: …"), unless the person went on without it
+//! (`<home>/footage-gone-without.json`), when it plays nothing, its time kept.
+//!
+//! The same two calls, by the same names and words, as Slice 3a's `missing_media` (the top bar's cloud, its Retry
+//! and Go on without, and the job row that tries again by itself): that module takes this one's place where both are.
 
-pub use crate::missing_media::{held, playable};
+use std::collections::HashSet;
+use std::path::Path;
+
+use edit_core::{ClipContent, Media, Project};
+use serde_json::{json, Map, Value};
+
+/// The media of project `id` the person went on without.
+fn waived(home: &Path, id: &str) -> Vec<String> {
+    std::fs::read(home.join("footage-gone-without.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
+        .and_then(|found| found.get(id).and_then(Value::as_array).cloned())
+        .map(|list| {
+            list.iter()
+                .filter_map(|one| one.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `media` is something Edit makes for the edit (a coded effect, a map shot or its stand-in, smoothed
+/// slow motion, a cleaned strip): Edit's to make again, never "didn't come in".
+fn made_here(home: &Path, media: &Media) -> bool {
+    let name = Path::new(&media.path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if media.effect.is_some()
+        || media.cleans.is_some()
+        || (name.starts_with("map-") && name.ends_with("-first.jpg"))
+    {
+        return true;
+    }
+    let own = format!("{}/", home.join("media").display());
+    media.path.strip_prefix(&own).is_some_and(|rest| {
+        let mut parts = rest.splitn(3, '/');
+        let (_, kind) = (parts.next(), parts.next());
+        parts.next().is_some() && matches!(kind, Some("effect-renders" | "maps" | "smooth"))
+    })
+}
+
+/// The timeline's footage that isn't here, has no cloud copy, isn't Edit's own and wasn't gone on without.
+fn missing<'a>(home: &Path, project: &'a Project) -> Vec<&'a Media> {
+    let used: HashSet<&str> = project
+        .clips
+        .iter()
+        .filter_map(|clip| clip.media_id())
+        .collect();
+    let left: HashSet<String> = waived(home, &project.id).into_iter().collect();
+    project
+        .media
+        .iter()
+        .filter(|media| used.contains(media.id.as_str()))
+        .filter(|media| {
+            media.cloud.is_none()
+                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here)
+        })
+        .filter(|media| !made_here(home, media) && !left.contains(&media.id))
+        .collect()
+}
+
+/// Why an export of `project` waits, or `None` when its footage is all here (or gone on without).
+pub fn held(home: &Path, project: &Project) -> Option<String> {
+    if let Some(why) = crate::missing_media::drive_hold(project) {
+        return Some(format!("The export waits: {why}"));
+    }
+    let names: Vec<&str> = missing(home, project)
+        .iter()
+        .map(|media| media.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let listed = match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!(
+        "The export waits: {} {} didn't come in: {listed}. Retry it at the cloud in the top bar, or go on without it there.",
+        names.len(),
+        if names.len() == 1 { "file" } else { "files" }
+    ))
+}
+
+/// `project` as an export reads it: footage gone on without plays nothing, each of its pictures an empty card of
+/// the same length, its sound left out.
+pub fn playable(home: &Path, project: &Project) -> Project {
+    let without: HashSet<String> = waived(home, &project.id).into_iter().collect();
+    let gone: HashSet<&str> = project
+        .media
+        .iter()
+        .filter(|media| {
+            without.contains(&media.id)
+                && crate::drives::present_blocking(Path::new(&media.path)).is_ok_and(|here| !here)
+        })
+        .map(|media| media.id.as_str())
+        .collect();
+    if gone.is_empty() {
+        return project.clone();
+    }
+    let mut out = project.clone();
+    out.clips = project
+        .clips
+        .iter()
+        .filter_map(|clip| {
+            let Some(media) = clip.media_id() else {
+                return Some(clip.clone());
+            };
+            if !gone.contains(media) {
+                return Some(clip.clone());
+            }
+            if !matches!(clip.content, ClipContent::Video { .. }) {
+                return None;
+            }
+            let mut card = clip.clone();
+            card.keyframes.clear();
+            card.content = serde_json::from_value(json!({
+                "type": "solid",
+                "fill": [0, 0, 0, 0],
+                "opacity": 0,
+            }))
+            .ok()?;
+            Some(card)
+        })
+        .collect();
+    out
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use edit_core::Project;
-    use serde_json::json;
 
     #[test]
     fn footage_not_here_holds_the_export_until_it_is_gone_on_without() {

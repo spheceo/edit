@@ -374,57 +374,18 @@ pub async fn effect_footage(call: Call) -> Answer {
         let partial = dir.join(format!("{stem}.partial.mp4"));
         let out_width = width.min(f64::from(media.width));
         let fit = format!("scale='min({},iw)':-2", project.settings.width);
+        let picture = match mask_filter(&media, start, end, out_width) {
+            None => fit,
+            Some(masks) => format!("{fit}[scaled];{}", masks.replacen("[0:v]", "[scaled]", 1)),
+        };
         let mut args: Vec<String> = quiet.to_vec();
         args.push("-y".to_owned());
-        if media.is_sparse() {
-            let spans = crate::picture_input::spans(&project, &media, start, end)?;
-            let w = (media.width.min(project.settings.width) & !1).max(2);
-            let h = (((f64::from(w) / f64::from(media.width.max(1))) * f64::from(media.height))
-                .round() as u32
-                & !1)
-                .max(2);
-            let (_, mut graph) =
-                crate::picture_input::video(&mut args, &spans, start, media.fps.max(1.0), (w, h))?;
-            let mut picture = "picture";
-            let mut masked = media.clone();
-            for span in spans.iter().filter(|span| span.media.id != media.id) {
-                for mask in &span.media.masks {
-                    let from = mask.from.unwrap_or(start).max(span.time.start);
-                    let to = mask.to.unwrap_or(end).min(span.time.end);
-                    if to > from {
-                        masked.masks.push(edit_core::MediaMask {
-                            from: Some(from),
-                            to: Some(to),
-                            ..*mask
-                        });
-                    }
-                }
-            }
-            if let Some(masks) = mask_filter(&masked, start, end, f64::from(w)) {
-                graph.push(';');
-                graph.push_str(&masks.replacen("[0:v]", "[picture]", 1));
-                graph.push_str("[masked]");
-                picture = "masked";
-            }
-            args.extend([
-                "-filter_complex_threads".to_owned(),
-                "1".to_owned(),
-                "-filter_complex".to_owned(),
-                graph,
-                "-map".to_owned(),
-                format!("[{picture}]"),
-            ]);
-        } else {
-            let picture = match mask_filter(&media, start, end, out_width) {
-                None => fit,
-                Some(masks) => format!("{fit}[scaled];{}", masks.replacen("[0:v]", "[scaled]", 1)),
-            };
-            args.extend(range.iter().cloned());
-            args.extend(["-vf".to_owned(), picture]);
-        }
+        args.extend(range.iter().cloned());
         args.extend(
             [
                 "-an",
+                "-vf",
+                &picture,
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -774,11 +735,12 @@ async fn track(
             });
         }
         let source = anchors.first().map_or([0.0; 4], |anchor| anchor.region);
-        let (from, to) = (to_source_time(first), to_source_time(last));
-        let read = project
-            .picture_through(&media, from.min(to), from.max(to))
-            .ok_or("the original picture is missing")?;
-        let (path, media_fps) = (PathBuf::from(&read.path), read.fps);
+        let (path, media_fps, from, to) = (
+            PathBuf::from(&media.path),
+            media.fps,
+            to_source_time(first),
+            to_source_time(last),
+        );
         let tracked = tokio::task::spawn_blocking(move || {
             edit_engine::track::track_anchors_with_options(
                 &path,

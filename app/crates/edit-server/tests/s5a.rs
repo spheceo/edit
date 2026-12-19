@@ -3872,7 +3872,7 @@ async fn local_first_builds_a_working_copy_from_the_cleaners_hevc() {
         )
         .unwrap();
         let original = worker.store.get(&project).unwrap().project.media[0].clone();
-        let cleaned = edit_server::clean::clean_file(
+        edit_server::clean::clean_file(
             &worker,
             &path,
             &output,
@@ -3884,7 +3884,7 @@ async fn local_first_builds_a_working_copy_from_the_cleaners_hevc() {
             |_, _| {},
         )
         .unwrap();
-        edit_server::clean::adopt_cleaned(&worker, &project, &original, &cleaned, &[], &path)
+        edit_server::clean::adopt_cleaned(&worker, &project, &original, &output, &[], &path)
             .unwrap();
         hex_of(&std::fs::read(output).unwrap())
     })

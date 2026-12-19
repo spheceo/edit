@@ -814,8 +814,7 @@ pub async fn caption_speakers(
         let Some(video) = video else {
             continue;
         };
-        // Where a sparse cleaned copy isn't clean, its original holds the picture (edit-core cleaned.rs).
-        let Some(media) = project.clip_picture(video) else {
+        let Some(media) = video_media(video).and_then(|media| project.media(media)) else {
             continue;
         };
         lines.push(Spoken {
@@ -1324,7 +1323,7 @@ pub async fn place_captions(
                 .unwrap_or(base)
         };
         let footage = picture_at(&project, middle).and_then(|picture| {
-            let media = project.clip_picture(picture)?.clone();
+            let media = project.media(video_media(picture)?)?.clone();
             Some((picture.clone(), media))
         });
         let indexes = footage.as_ref().map_or_else(Vec::new, |(picture, _)| {
@@ -1690,7 +1689,10 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
         .max_by_key(|clip| rank(&clip.track).map_or(-1, |own| own as i64))
         .ok_or("no footage at that time to track")?
         .clone();
-    let media = project.clip_picture(&shot).ok_or("missing media")?.clone();
+    let media = video_media(&shot)
+        .and_then(|media| project.media(media))
+        .ok_or("missing media")?
+        .clone();
     let size = (media.width, media.height);
     let base = video_transform(&shot);
     let (source_in, speed) = video_timing(&shot);

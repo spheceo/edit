@@ -688,7 +688,6 @@ pub fn draw_frames(
 pub(crate) struct MediaFrames {
     pub media: edit_core::Media,
     cache: PathBuf,
-    original: Option<edit_core::Media>,
     source: Option<(Arc<App>, String, String)>,
 }
 
@@ -703,14 +702,8 @@ impl MediaFrames {
         } else {
             None
         };
-        let original = media
-            .cleaned_from
-            .as_deref()
-            .filter(|_| media.is_sparse())
-            .and_then(|id| app.store.get(project)?.project.media(id).cloned());
         Self {
             media,
-            original,
             cache: app.store.cache_dir(),
             source,
         }
@@ -727,26 +720,7 @@ impl MediaFrames {
     ) -> Result<Vec<edit_engine::render::RgbaImage>, String> {
         use edit_engine::render::media_frames_at;
         let Some((app, project, name)) = &self.source else {
-            if !self.media.is_sparse() {
-                return media_frames_at(&self.media, Some(&self.cache), times, side);
-            }
-            let (own, original): (Vec<_>, Vec<_>) = times
-                .iter()
-                .copied()
-                .enumerate()
-                .partition(|(_, time)| self.media.picture_id(*time) == self.media.id);
-            let mut read = Vec::new();
-            for (samples, media) in [(own, Some(&self.media)), (original, self.original.as_ref())] {
-                if samples.is_empty() {
-                    continue;
-                }
-                let media = media.ok_or("the original picture is missing")?;
-                let times: Vec<_> = samples.iter().map(|(_, time)| *time).collect();
-                let frames = media_frames_at(media, Some(&self.cache), &times, side)?;
-                read.extend(samples.into_iter().map(|(index, _)| index).zip(frames));
-            }
-            read.sort_by_key(|(index, _)| *index);
-            return Ok(read.into_iter().map(|(_, picture)| picture).collect());
+            return media_frames_at(&self.media, Some(&self.cache), times, side);
         };
         let live = app.store.get(project).ok_or("no such project")?;
         let fps = live.project.fps();

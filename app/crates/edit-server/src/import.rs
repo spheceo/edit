@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use edit_core::{CleanedRanges, MediaKind, Project, TrackKind};
+use edit_core::{MediaKind, Project, TrackKind};
 use edit_engine::media::Probe;
 use serde_json::json;
 
@@ -75,24 +75,6 @@ enum Placement<'a> {
     Bin,
     Timeline,
     Earlier(Option<&'a str>),
-    Cleaned(&'a str, Option<&'a CleanedRanges>),
-}
-
-/// Store the clean's source and coverage in the same revision that first names the file.
-pub(crate) fn import_cleaned(
-    app: &App,
-    id: &str,
-    path: String,
-    source: &str,
-    ranges: Option<&CleanedRanges>,
-) -> Result<Imported, String> {
-    import_files(
-        app,
-        id,
-        &[(path, None)],
-        Placement::Cleaned(source, ranges),
-        "clean",
-    )
 }
 
 /// A regenerated earlier-video excerpt keeps its media ID so every clip
@@ -362,11 +344,6 @@ fn add_prepared(
         _ => None,
     };
     let (live, added) = app.store.update(id, origin, |project| {
-        if let Placement::Cleaned(source, _) = placement {
-            if project.media(source).is_none() {
-                return Err("the original footage was removed while cleaning".to_owned());
-            }
-        }
         if prepared.values().any(|p| p.local_video) {
             if !local_first::eligible(project) {
                 return Err("the project's media changed while importing, try again".to_owned());
@@ -443,12 +420,6 @@ fn add_prepared(
                     media_id
                 }
             };
-            if let Placement::Cleaned(source, ranges) = placement {
-                if let Some(clean) = project.media.iter_mut().find(|media| media.id == media_id) {
-                    clean.cleaned_from = Some(source.to_owned());
-                    clean.cleaned_ranges = ranges.cloned();
-                }
-            }
             if place {
                 place_at_end(project, &media_id)?;
             }

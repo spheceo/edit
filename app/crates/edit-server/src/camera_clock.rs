@@ -1429,23 +1429,6 @@ pub async fn find(media: &[Media], times: &[String]) -> Result<Value, String> {
 
 /// The videos to search in `project`: `ids` when given, else every video, the ones on the timeline first.
 pub fn footage_of(project: &Project, ids: Option<&[String]>) -> Result<Vec<Media>, String> {
-    // A sparse cleaned copy is filler where it isn't clean: its clock is read in its original's file, under its own
-    // id (edit-core cleaned.rs).
-    let read = |media: Media| match project
-        .media(&media.id)
-        .and_then(|own| project.picture_through(own, 0.0, own.duration))
-    {
-        Some(shown) if shown.id != media.id => Media {
-            id: media.id,
-            name: media.name,
-            ..shown.clone()
-        },
-        _ => media,
-    };
-    footage_listed(project, ids).map(|all| all.into_iter().map(read).collect())
-}
-
-fn footage_listed(project: &Project, ids: Option<&[String]>) -> Result<Vec<Media>, String> {
     if let Some(ids) = ids {
         return ids
             .iter()

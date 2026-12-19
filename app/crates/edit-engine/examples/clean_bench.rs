@@ -70,7 +70,6 @@ fn main() {
         chunk_seconds: None,
         encoder: None,
         used: None,
-        sparse: false,
         source_id: None,
     };
     let t = Instant::now();

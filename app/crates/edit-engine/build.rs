@@ -36,7 +36,6 @@ fn main() {
         "../edit-render/Cargo.toml",
         "../edit-render/fonts",
         "../edit-core/src/eval.rs",
-        "../edit-core/src/cleaned.rs",
         "src/render.rs",
         "src/nut.rs",
         "src/export.rs",

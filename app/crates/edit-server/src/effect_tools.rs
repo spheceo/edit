@@ -766,11 +766,6 @@ async fn effect_picture(call: Call) -> Answer {
             ));
         };
         let file = format!("{stem}.png");
-        // A sparse cleaned copy where it isn't clean: the original's picture (edit-core cleaned.rs).
-        let media = live
-            .project
-            .picture_at(media, time)
-            .ok_or("the original picture is missing")?;
         let argv: Vec<String> = vec![
             crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
             "-v".into(),

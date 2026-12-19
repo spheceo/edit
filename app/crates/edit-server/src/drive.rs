@@ -740,21 +740,29 @@ pub fn resumers(app: &Arc<App>) -> crate::jobs::Resumers {
                 let modified = meta
                     .modified()
                     .ok()
-                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|t| t.as_millis() as u64);
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+                let modified_ms = modified.map(|at| at.as_millis() as u64);
+                let restored_stamp = modified
+                    .filter(|_| {
+                        crate::cache_cleanup::is_language_render(app.store.home(), Path::new(path))
+                    })
+                    .map(|at| at.as_nanos().to_string());
                 if !meta.is_file()
                     || meta.len() == 0
                     || !app.exports.list(app.store.home(), &job.project).iter().any(
                         |(record, _)| {
                             record.path == path
                                 && record.bytes == Some(meta.len())
-                                && modified.is_some_and(|at| {
+                                && (modified_ms.is_some_and(|at| {
                                     at <= record.finished_ms.saturating_add(60_000)
-                                })
+                                }) || restored_stamp.as_deref().is_some_and(|stamp| {
+                                    record.rest.get("archiveModifiedNs").and_then(Value::as_str)
+                                        == Some(stamp)
+                                }))
                         },
                     )
                     || Session::of(job.args.get("session"))
-                        .is_some_and(|s| s.size != meta.len() || Some(s.mtime_ms) != modified)
+                        .is_some_and(|s| s.size != meta.len() || Some(s.mtime_ms) != modified_ms)
                 {
                     return Err(Resume::Gone("the export was replaced or removed".into()));
                 }

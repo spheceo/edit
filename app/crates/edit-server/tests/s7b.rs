@@ -1258,7 +1258,8 @@ async fn a_short_follow_up_keeps_legacy_feedback_and_a_long_transcript() {
 }
 
 /// JJ's 19-hour case at Max (Dec 18): the outline's thinking met the output limit and Claude Code thought on until the
-/// turn's 40 minutes ran out. Stopped there and asked a level lower, the build carries on at once.
+/// turn's 40 minutes ran out. Stopped there and asked a level lower, the build carries on at once. At Max the outline
+/// now starts at xhigh (`build.rs` `outline_effort`), so this one overthinks there and goes on at high.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_outline_that_thinks_through_its_whole_output_is_asked_again_a_level_lower() {
     let _turn = SERIAL.lock().await;
@@ -1278,7 +1279,7 @@ async fn an_outline_that_thinks_through_its_whole_output_is_asked_again_a_level_
         .await;
     assert_eq!(status, 200, "{picked}");
     edit.phases(&json!([
-        { "when": "YOUR PHASE: THE OUTLINE", "overthinkAt": ["max"], "answer": "Outlined.", "calls": [["set_outline", {
+        { "when": "YOUR PHASE: THE OUTLINE", "overthinkAt": ["xhigh"], "answer": "Outlined.", "calls": [["set_outline", {
             "opening": "one-run",
             "report": "One cut-in before the interview.",
             "sections": [{ "title": "Opening", "plan": "Her first answer, w00000 to w00002.", "seconds": 2 }],
@@ -1333,7 +1334,7 @@ async fn an_outline_that_thinks_through_its_whole_output_is_asked_again_a_level_
             outlines.push(effort.clone());
         }
     }
-    assert_eq!(outlines, ["max", "xhigh"]);
+    assert_eq!(outlines, ["xhigh", "high"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

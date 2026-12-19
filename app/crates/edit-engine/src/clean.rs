@@ -3047,7 +3047,7 @@ mod tests {
                 "-i",
                 "sine=d=8.8",
                 "-vf",
-                "setsar=4/3",
+                "setsar=4/3,setparams=colorspace=bt709:color_trc=bt709:color_primaries=bt709",
                 "-c:v",
                 "libx264",
                 "-colorspace",

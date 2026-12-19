@@ -84,7 +84,7 @@ Deploy dev relay manually (`npx wrangler deploy --env dev` in `app/apps/relay/`)
 - **Changed limits/thresholds:** add to `apps/server/test/storage_machines.test.ts` and paste the per-Mac lines into the commit message.
 - **Every wait names what ends it** (checked by `apps/server/test/census.test.ts` and `remote_actions.ts` `selfCheck`); run relevant `just bad-day` cases before shipping.
 - **Never block the server's single thread:** no sync media I/O, sync subprocesses, or long loops without `breather()` (`apps/server/src/thread.ts`). Any ≥2 s hold logs `[thread]`.
-- **Run CI-style tests before pushing:** `bun test --timings=test/timings-mac.json --shard=N/3` in `app/apps/server` and `vitest run` in `app/apps/web`.
+- **Run CI-style tests before pushing:** `just check-server` in `app/` and `vitest run` in `app/apps/web`.
 
 ## By hand on a Mac (before nightlies touching playback, sync, or imports)
 1. **Native player:** `just web && cargo build -p edit-window --release`, then `bun scripts/acceptance.ts --native target/release/edit-window` (no frame >100 ms, `native=true`, every draw `Ok`).

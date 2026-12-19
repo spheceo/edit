@@ -1364,9 +1364,25 @@ static double edit_luma_difference(CVPixelBufferRef a, CVPixelBufferRef b) {
     return count ? sum / count : 0;
 }
 
+// macOS 15.4–15.x has the class but not its `isSupported` (macOS 15.6, Chris, Dec 19): asking threw "unrecognized
+// selector", and as this is asked inline from a cut-in plan, the exception unwound into the agent tool's Rust task and
+// aborted the whole app, three times a minute while the turn resumed. Asked only when the class answers it, guarded.
+static BOOL frame_rate_conversion_supported(void) {
+    if (@available(macOS 15.4, *)) {
+        @try {
+            Class conversion = NSClassFromString(@"VTFrameRateConversionConfiguration");
+            if (!conversion || ![conversion respondsToSelector:@selector(isSupported)]) return NO;
+            return VTFrameRateConversionConfiguration.isSupported;
+        } @catch (NSException *exception) {
+            caught(exception, "edit_smooth_supported", NULL, 0);
+            return NO;
+        }
+    }
+    return NO;
+}
+
 int edit_smooth_supported(void) {
-    if (@available(macOS 15.4, *)) return VTFrameRateConversionConfiguration.isSupported ? 1 : 0;
-    return 0;
+    return frame_rate_conversion_supported() ? 1 : 0;
 }
 
 static int smooth_inner(const char *path, double start, double length, double speed, double fps,
@@ -1375,7 +1391,7 @@ static int smooth_inner(const char *path, double start, double length, double sp
     if (@available(macOS 15.4, *)) {
     @autoreleasepool {
         if (!(speed > 0 && speed < 1) || !(fps > 0) || !(length > 0)) { fail(error, capacity, @"Smoothing needs a speed below 1, a rate and a length"); return 0; }
-        if (!VTFrameRateConversionConfiguration.isSupported) { fail(error, capacity, @"This Mac's VideoToolbox has no frame rate conversion"); return 0; }
+        if (!frame_rate_conversion_supported()) { fail(error, capacity, @"This Mac's VideoToolbox has no frame rate conversion"); return 0; }
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@(path)] options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         if (!track) { fail(error, capacity, @"No video track"); return 0; }

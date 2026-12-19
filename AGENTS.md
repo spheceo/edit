@@ -65,7 +65,7 @@ Rust is for the engine, player, and project model; TypeScript is for what waits 
 
 ## Commands (`just` from repo root or `app/`)
 - `just dev` — server (`:7700`) + Vite (`:5173`); `just dev-server` — server alone (auto-restarts on change/exit/hang)
-- `just native` / `just wasm` / `just types` — rebuild Rust napi addon, WASM engine, or `@edit/types` (`ts-rs`)
+- `just wasm` / `just types` / `just window` — rebuild the WASM engine, `@edit/types` (`ts-rs`), or the native window (`edit-window`)
 - `just app` / `just check` / `just trial-server` (`:7710`, `~/.edit-trials`) / `just nightly` (with permission only)
 - Data lives in `~/.edit` (prod) or `~/.edit-dev` (`just dev`). Copy a prod project to dev read-only: `just copy-to-dev --list` / `<id or name>`.
 - On Linux, processes started in an agent shell end with the turn (even under `setsid nohup`); use `systemd-run --user --same-dir --unit=<name> …` to outlive a turn. A source server serves `apps/web/dist` (rebuild with `just wasm && just web`, no restart needed).
@@ -87,7 +87,7 @@ Deploy dev relay manually (`npx wrangler deploy --env dev` in `app/apps/relay/`)
 - **Run CI-style tests before pushing:** `bun test --timings=test/timings-mac.json --shard=N/3` in `app/apps/server` and `vitest run` in `app/apps/web`.
 
 ## By hand on a Mac (before nightlies touching playback, sync, or imports)
-1. **Native player:** `just native && just web && cargo build -p edit-window --release`, then `bun scripts/acceptance.ts --native target/release/edit-window` (no frame >100 ms, `native=true`, every draw `Ok`).
+1. **Native player:** `just web && cargo build -p edit-window --release`, then `bun scripts/acceptance.ts --native target/release/edit-window` (no frame >100 ms, `native=true`, every draw `Ok`).
 2. **Cold cloud cuts:** `rm -rf ~/.edit/cache/cloud`, open a cloud-only edit, play across 5 cuts, scrub twice (first frame ≤3 s, second scrub <100 ms/pos).
 3. **Full screen:** `F` while playing for 10 s, then `Esc` (no black frames).
 4. **Script mode:** play 10 s mid-script and scrub words (in sync, every word shows its frame).

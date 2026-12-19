@@ -916,9 +916,24 @@ fn finish_phase(outline: &Outline, notes: &[String], empty: &[usize]) -> String 
 
 // ------------------------------------------------------------------------------------------------- the build
 
+/// The outline is asked at most at xhigh. At max it thought through all 128,000 output tokens without an outline
+/// (every one of Mathias's six outlines, Dec 17-19, then asked again at xhigh by `asking`'s `Overthought`; the Dec 19
+/// trial on a 20,155-word 911 Calls case the same, $2.59 and its minutes for nothing), so starting at xhigh keeps the
+/// outline the team got and drops the wasted turn.
+fn outline_effort(effort: &str) -> &str {
+    if effort == "max" {
+        "xhigh"
+    } else {
+        effort
+    }
+}
+
 /// One Opus turn on a draft's tools, at a token of its own.
 async fn ask(app: &Arc<App>, job: &Job, draft: &Draft, mut turn: Turn) -> Result<Answer, Trouble> {
     let mut effort = app.agent.choice().effort;
+    if draft.state.lock().phase == Phase::Outline {
+        effort = outline_effort(&effort).to_owned();
+    }
     if let Some(trial) = super::trial::Trial::of(app, &job.id) {
         effort = trial.load("effort.json").map_err(Trouble::new)?;
         if trial.mode == super::trial::Mode::Outline && draft.state.lock().phase == Phase::Outline {
@@ -1280,4 +1295,16 @@ async fn fast(app: &Arc<App>, job: &Job, brief: &Brief, path: &Path) -> Result<B
     }
     built.cost = cost;
     Ok(built)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outline_effort;
+
+    #[test]
+    fn the_outline_is_asked_at_most_at_xhigh() {
+        assert_eq!(outline_effort("max"), "xhigh");
+        assert_eq!(outline_effort("xhigh"), "xhigh");
+        assert_eq!(outline_effort("high"), "high");
+    }
 }

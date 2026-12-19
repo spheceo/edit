@@ -30,6 +30,7 @@ pub mod master_encode;
 pub mod media;
 pub mod mix;
 pub mod motion;
+mod nut;
 pub mod pipe_writer;
 #[cfg(target_os = "macos")]
 pub mod player;

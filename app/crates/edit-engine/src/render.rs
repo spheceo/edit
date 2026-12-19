@@ -11,7 +11,7 @@
 
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Stdio};
@@ -523,18 +523,23 @@ pub(crate) struct VideoReader {
     pub(crate) source: Source,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    child: Option<(crate::util::Watched, ChildStdout)>,
+    child: Option<(
+        crate::util::Watched,
+        BufReader<PicturePipe>,
+        Box<super::nut::Nut>,
+    )>,
     sleep: SleepStamp,
     #[cfg(target_os = "macos")]
     native: Option<crate::mac_media::Reader>,
     #[cfg(target_os = "macos")]
     native_failed: bool,
-    start: f64,
-    next_index: i64,
+    seek_start: f64,
+    before: DecodedPicture,
+    after: DecodedPicture,
+    copied_pts: Option<f64>,
     frame: Vec<u8>,
     has_frame: bool,
     eof: bool,
-    spare: Vec<u8>,
     /// Source seconds last asked for: which pooled reader continues best.
     position: Option<f64>,
     /// The frame asked for now continues from the last one (for `decode_stats`).
@@ -551,6 +556,7 @@ pub(crate) struct VideoReader {
     excerpts_seen: u64,
     /// The excerpt being read (its index) and its reader.
     excerpt: Option<(usize, Box<VideoReader>)>,
+    excerpt_copied: Option<(PathBuf, f64)>,
     /// Excerpts that wouldn't read: the URL for those stretches.
     broken: Vec<usize>,
     /// The next excerpt's reader, opened and standing on its first frame on a thread of its own while this
@@ -609,12 +615,13 @@ impl VideoReader {
             // AVAssetReader only reads local files: a cloud original's URL is FFmpeg's, and so is a file
             // it refused before, unchanged since (`refused`).
             native_failed: std::env::var_os("EDIT_FFMPEG_VIDEO").is_some() || ffmpeg_only,
-            start: 0.0,
-            next_index: 0,
+            seek_start: 0.0,
+            before: DecodedPicture::default(),
+            after: DecodedPicture::default(),
+            copied_pts: None,
             frame: Vec::new(),
             has_frame: false,
             eof: false,
-            spare: Vec::new(),
             position: None,
             forward: false,
             ahead: None,
@@ -623,6 +630,7 @@ impl VideoReader {
             excerpts,
             excerpts_seen,
             excerpt: None,
+            excerpt_copied: None,
             broken: Vec::new(),
             next: None,
             failed: false,
@@ -738,21 +746,17 @@ impl VideoReader {
     ) -> Option<bool> {
         let excerpts = self.excerpts.clone()?;
         let playing = self.forward;
-        // The frame nearest `time` is read from the excerpt that holds it, at
-        // its own time. A time in a piece's last half-frame is nearest the next
-        // piece's first frame, which a piece cut to its own frames doesn't have:
-        // its last frame was shown again in its place (Nov 10, a 29.99992 fps
-        // preview at 30 fps, a repeat and a frame missed at piece 20's start).
-        let time = if self.source.fps > 0.0 {
-            self.nearest(time) as f64 / self.source.fps
-        } else {
-            time
-        };
+        // A following piece already selected before its own start remains
+        // nearest as playback advances towards that start.
+        let mut preferred = self.excerpt.as_ref().and_then(|(index, _)| {
+            (playing && time < excerpts.get(*index)?.from).then_some(*index)
+        });
         loop {
-            let index = crate::excerpts::covering(&excerpts, time, &self.broken)?;
+            let index = preferred
+                .take()
+                .or_else(|| crate::excerpts::covering(&excerpts, time, &self.broken))?;
             let excerpt = excerpts.get(index)?;
-            let switched = self.excerpt.as_ref().is_none_or(|(at, _)| *at != index);
-            if switched {
+            if self.excerpt.as_ref().is_none_or(|(at, _)| *at != index) {
                 if !excerpt.path.is_file() {
                     self.broken.push(index);
                     continue;
@@ -765,13 +769,38 @@ impl VideoReader {
                 self.excerpt = Some((index, Box::new(reader)));
             }
             let (_, reader) = self.excerpt.as_mut()?;
-            // Another excerpt's reader (a primed one has read its first frame already) says the picture changed.
-            match reader.frame_into_mapped(
-                (time - excerpt.from).max(0.0),
-                out.slice(..),
-                if_changed && !switched,
-            ) {
-                Ok(changed) => {
+            let local = time - excerpt.from;
+            match reader.frame_at(local) {
+                Ok(_) => {
+                    let (local_pts, pixels) = reader.decoded_picture(local)?;
+                    let pts = excerpt.from + local_pts;
+                    // Across a seam, compare the real PTS of the picture
+                    // this piece could supply with the next piece's start.
+                    preferred =
+                        excerpts
+                            .iter()
+                            .enumerate()
+                            .skip(index + 1)
+                            .find_map(|(i, next)| {
+                                (!self.broken.contains(&i)
+                                    && time < next.from
+                                    && next.from <= excerpt.to + 1e-6
+                                    && pts < next.from
+                                    && at_or_after_midpoint(time, pts, next.from))
+                                .then_some(i)
+                            });
+                    if preferred.is_some() {
+                        continue;
+                    }
+                    let changed = !if_changed
+                        || self
+                            .excerpt_copied
+                            .as_ref()
+                            .is_none_or(|(path, copied)| path != &excerpt.path || *copied != pts);
+                    if changed {
+                        out.copy_from_slice(pixels.get(..out.len())?);
+                        self.excerpt_copied = Some((excerpt.path.clone(), pts));
+                    }
                     if playing {
                         self.prime_next(&excerpts, index, time);
                     }
@@ -792,24 +821,23 @@ impl VideoReader {
         }
     }
 
-    /// The source frame nearest `time` (as the preview's `videoTime` and the
-    /// native reader pick it): frame n covers `[(n - 0.5) / fps, (n + 0.5) / fps)`.
-    fn nearest(&self, time: f64) -> i64 {
-        (time.max(0.0) * self.source.fps + 0.5 + 1e-7).floor() as i64
+    /// The sample selected by the immediately preceding `frame_at` of an excerpt.
+    fn decoded_picture(&self, time: f64) -> Option<(f64, &[u8])> {
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &self.native {
+            return Some((native.selected_pts()?, &self.frame));
+        }
+        let picture = self.picture(time);
+        Some((picture.pts?, &picture.pixels))
     }
 
-    /// Restarts FFmpeg at the frame nearest `time`. FFmpeg begins at the first
-    /// frame at or after the time it's given, so it's given half a frame
-    /// before that frame (seeking to `time` itself landed a frame late when
-    /// `time` was in the first half of a frame), and the timestamps are
-    /// re-based on it (`setpts`) so `fps=` keeps every frame in its own slot
-    /// rather than rounding half-frame times one way or the other.
-    fn restart(&mut self, time: f64) -> Result<(), String> {
+    /// Starts a timestamped stream with room for the picture before a seek.
+    fn restart(&mut self, seek_start: f64) -> Result<(), String> {
         self.stop();
-        self.spare.resize(self.source.bytes(), 0);
-        let first = self.nearest(time);
-        let fps = self.source.fps;
-        let time = ((first as f64 - 0.5) / fps).max(0.0);
+        self.before.pts = None;
+        self.after.pts = None;
+        self.seek_start = seek_start;
+        self.eof = false;
         // On a Linux workstation, give FFmpeg more parallelism for decoding
         // and bicubic scaling. Keep the smaller pools during playback and
         // on machines with fewer than eight CPUs.
@@ -825,8 +853,10 @@ impl VideoReader {
                 if parallel { "4" } else { "2" },
                 "-filter_threads",
                 if parallel { "4" } else { "1" },
+                "-copyts",
+                "-start_at_zero",
                 "-ss",
-                &format!("{time:.6}"),
+                &format!("{seek_start:.6}"),
                 "-protocol_whitelist",
                 crate::util::protocols(&self.source.key.path),
             ])
@@ -842,16 +872,22 @@ impl VideoReader {
             .arg("-i")
             .arg(&self.source.key.path)
             .args([
-                "-an",
+                "-map",
+                "0:V:0",
                 "-vf",
-                &format!(
-                    "setpts=PTS-STARTPTS,fps={:.6},scale={}:{}:flags=bicubic",
-                    self.source.fps, self.width, self.height
-                ),
+                &format!("scale={}:{}:flags=bicubic", self.width, self.height),
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base",
+                "filter",
                 "-threads",
                 "1",
-                "-f",
+                "-c:v",
                 "rawvideo",
+                "-f",
+                "nut",
+                "-write_index",
+                "0",
                 "-pix_fmt",
                 match self.source.key.order {
                     Order::Rgba => "rgba",
@@ -866,11 +902,14 @@ impl VideoReader {
             .spawn()
             .map_err(|error| format!("ffmpeg: {error}"))?;
         let stdout = child.stdout.take().ok_or("ffmpeg stdout")?;
-        self.child = Some((crate::util::Watched::new(child), stdout));
-        self.start = first as f64 / fps;
-        self.next_index = 0;
-        self.eof = false;
-        self.has_frame = false;
+        self.child = Some((
+            crate::util::Watched::new(child),
+            BufReader::new(PicturePipe {
+                stdout,
+                wait: FrameWait::new(PICTURE_WAIT, self.sleep),
+            }),
+            Box::default(),
+        ));
         Ok(())
     }
 
@@ -971,7 +1010,7 @@ impl VideoReader {
         self.restart_after_wake();
         self.forward = self
             .position
-            .is_some_and(|position| position <= time + 1e-6 && time - position <= 2.0);
+            .is_some_and(|position| position <= time && time - position <= 2.0);
         self.position = Some(time);
         if self.source.key.still {
             if !self.has_frame {
@@ -1000,7 +1039,7 @@ impl VideoReader {
             }
         }
         self.read_ffmpeg(time)?;
-        Ok(&self.frame)
+        Ok(&self.picture(time).pixels)
     }
 
     /// The frame covering `time` into `out` (sized for this reader). With
@@ -1040,7 +1079,7 @@ impl VideoReader {
         // Read on from just behind (as the pool picks one), else a seek.
         self.forward = self
             .position
-            .is_some_and(|position| position <= time + 1e-6 && time - position <= 2.0);
+            .is_some_and(|position| position <= time && time - position <= 2.0);
         self.position = Some(time);
         if self.source.key.still {
             if !self.has_frame {
@@ -1059,7 +1098,8 @@ impl VideoReader {
                 return Ok(changed);
             }
             // Off the excerpts: what `out` holds is the excerpt's, not this reader's last picture.
-            if self.excerpt.take().is_some() || dropped {
+            if self.excerpt.take().is_some() || self.excerpt_copied.take().is_some() || dropped {
+                self.excerpt_copied = None;
                 return self.frame_into_url(time, out, false);
             }
         }
@@ -1079,21 +1119,21 @@ impl VideoReader {
                 return Ok(changed);
             }
         }
-        // FFmpeg already holds the requested frame on a slowed clip. The
-        // first frame of each clip still uploads, even when a reader is reused.
-        #[cfg(not(target_os = "macos"))]
-        if if_changed
-            && self.child.is_some()
-            && self.has_frame
-            && self.nearest(time) - (self.start * self.source.fps).round() as i64
-                == self.next_index - 1
-        {
-            return Ok(false);
-        }
         let started = Instant::now();
         self.read_ffmpeg(time)?;
         decode_stats::add(&decode_stats::FFMPEG, &decode_stats::FFMPEG_NS, started);
-        out.copy_from_slice(self.frame.get(..out.len()).ok_or("decoded size changed")?);
+        let picture = self.picture(time);
+        let pts = picture.pts;
+        if if_changed && pts == self.copied_pts {
+            return Ok(false);
+        }
+        out.copy_from_slice(
+            picture
+                .pixels
+                .get(..out.len())
+                .ok_or("decoded size changed")?,
+        );
+        self.copied_pts = pts;
         Ok(true)
     }
 
@@ -1131,6 +1171,7 @@ impl VideoReader {
             read
         })();
         if let Err(error) = &decoded {
+            self.copied_pts = None;
             crate::log::warn(
                 "render",
                 format!(
@@ -1185,19 +1226,30 @@ impl VideoReader {
         }
     }
 
+    fn picture(&self, time: f64) -> &DecodedPicture {
+        match (self.before.pts, self.after.pts) {
+            (_, None) => &self.before,
+            (Some(before), Some(after)) if !at_or_after_midpoint(time, before, after) => {
+                &self.before
+            }
+            _ => &self.after,
+        }
+    }
+
     fn read_ffmpeg_once(&mut self, time: f64, limit: Duration) -> Result<(), DecodeWait> {
         crate::util::check_cancel()?;
-        let fps = self.source.fps;
-        // Index 0 is the frame at `start`; the one wanted is the nearest to `time`.
-        let target = |reader: &Self| reader.nearest(time) - (reader.start * fps).round() as i64;
-        let ahead = time - (self.start + self.next_index as f64 / fps);
-        let wanted = target(self);
-        if self.child.is_none()
-            || wanted < 0
-            || (!self.eof && ahead > 2.0)
-            // Already past it: the frame held now is index `next_index - 1`.
-            || (self.next_index > 0 && wanted < self.next_index - 1)
-        {
+        if !time.is_finite() {
+            return Err("video frame time is not finite".to_owned().into());
+        }
+        let time = time.max(0.0);
+        let lead = (2.0 / self.source.fps.max(1.0)).max(0.1);
+        let starts_after = self.before.pts.is_some_and(|pts| pts > time);
+        let jump = self
+            .after
+            .pts
+            .or(self.before.pts)
+            .is_some_and(|pts| time - pts > 2.0);
+        if self.child.is_none() || starts_after || (!self.eof && jump) {
             if stalled_sources()
                 .lock()
                 .get(&self.source.key.path)
@@ -1209,54 +1261,55 @@ impl VideoReader {
                         .into(),
                 );
             }
-            self.restart(time)?;
+            self.restart((time - lead).max(0.0))?;
         }
-        self.frame.resize(self.source.bytes(), 0);
-        let mut want = target(self);
-        // How far the next look back goes when nothing comes (`back_off` below).
-        let mut back = 1.0;
-        while !self.eof && self.next_index <= want {
-            let Some((child, stdout)) = self.child.as_mut() else {
-                break;
-            };
-            let wait = FrameWait::new(limit, self.sleep);
-            match wait.read(stdout, &mut self.spare)? {
-                true => {
-                    std::mem::swap(&mut self.frame, &mut self.spare);
-                    self.has_frame = true;
-                    self.next_index += 1;
+
+        let mut lookback = lead.max(0.5) * 2.0;
+        loop {
+            if self.after.pts.is_some_and(|pts| pts > time) {
+                if self.before.pts.is_some() || self.seek_start == 0.0 {
+                    return Ok(());
                 }
-                false if self.has_frame => {
-                    wait.check_exit(child)?;
-                    // End of source: hold the last frame.
+                // A long cadence gap or an open GOP can still put the
+                // first decoded picture after the request. Widen the seek.
+            } else {
+                if self.after.pts.is_some() {
+                    std::mem::swap(&mut self.before, &mut self.after);
+                    self.after.pts = None;
+                }
+                if !self.eof {
+                    let bytes = self.source.bytes();
+                    let (child, pipe, nut) = self
+                        .child
+                        .as_mut()
+                        .ok_or_else(|| "FFmpeg decoder missing".to_owned())?;
+                    pipe.get_mut().wait = FrameWait::new(limit, self.sleep);
+                    self.after.pixels.resize(bytes, 0);
+                    self.after.pts = nut
+                        .picture(pipe, &mut self.after.pixels)
+                        .map_err(DecodeWait::from_io)?;
+                    if self.after.pts.is_some() {
+                        continue;
+                    }
+                    pipe.get_ref().wait.check_exit(child)?;
                     self.eof = true;
-                    break;
                 }
-                // Asked for its very end (an 8.0 s map's frame at 8.0 s, a
-                // look_at_media sample at a clip's last instant), or past it
-                // (Dec 13, Predator Teacher: two b-roll clips set at their
-                // footage's last frame ran 3.4 s on past it, and every export
-                // of the edit failed where a chunk began inside one): the seek
-                // lands past the last frame and nothing comes. Start earlier,
-                // twice as far each time, and hold the last frame there is.
-                false if back <= 64.0 && self.start > 0.0 => {
-                    wait.check_exit(child)?;
-                    let earlier = (self.start - back).max(0.0);
-                    back *= 2.0;
-                    self.restart(earlier)?;
-                    want = target(self);
+                if self.before.pts.is_some() {
+                    return Ok(());
                 }
-                false => {
-                    wait.check_exit(child)?;
+                if self.seek_start == 0.0 {
                     return Err("FFmpeg returned no picture".to_owned().into());
                 }
+                // A fresh request can land past the end. Seek earlier until
+                // decoding reaches the last picture, even on sparse footage.
             }
+            self.restart((self.seek_start - lookback).max(0.0))?;
+            lookback *= 2.0;
         }
-        Ok(())
     }
 
     fn stop(&mut self) {
-        if let Some((mut child, _)) = self.child.take() {
+        if let Some((mut child, _, _)) = self.child.take() {
             child.stop();
         }
     }
@@ -1306,6 +1359,19 @@ impl SleepStamp {
     }
 }
 
+#[derive(Default)]
+struct DecodedPicture {
+    pts: Option<f64>,
+    pixels: Vec<u8>,
+}
+
+fn at_or_after_midpoint(time: f64, before: f64, after: f64) -> bool {
+    let midpoint = before + (after - before) * 0.5;
+    // Account for rounding when converting two rational time bases to f64.
+    time >= midpoint - f64::EPSILON * midpoint.abs() * 2.0
+}
+
+#[derive(Debug)]
 enum DecodeWait {
     Timeout,
     Wake,
@@ -1315,6 +1381,69 @@ enum DecodeWait {
 impl From<String> for DecodeWait {
     fn from(error: String) -> Self {
         Self::Failed(error)
+    }
+}
+
+impl DecodeWait {
+    fn from_io(error: io::Error) -> Self {
+        let message = error.to_string();
+        error
+            .into_inner()
+            .and_then(|error| error.downcast::<Self>().ok())
+            .map_or_else(|| Self::Failed(message), |wait| *wait)
+    }
+}
+
+impl std::fmt::Display for DecodeWait {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => out.write_str("FFmpeg picture wait expired"),
+            Self::Wake => out.write_str("interrupted by system sleep"),
+            Self::Failed(error) => out.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for DecodeWait {}
+
+struct PicturePipe {
+    stdout: ChildStdout,
+    wait: FrameWait,
+}
+
+impl Read for PicturePipe {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let mut pipe = libc::pollfd {
+            fd: self.stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let ms = self
+                .wait
+                .remaining()
+                .map_err(io::Error::other)?
+                .as_millis()
+                .max(1) as i32;
+            // The decoder owns the pipe for the entire wait.
+            match unsafe { libc::poll(&mut pipe, 1, ms) } {
+                0 => continue,
+                -1 => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                _ => {
+                    self.wait.remaining().map_err(io::Error::other)?;
+                    match self.stdout.read(bytes) {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        result => return result,
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1341,38 +1470,6 @@ impl FrameWait {
             return Err(DecodeWait::Timeout);
         }
         Ok(remaining.min(Duration::from_millis(100)))
-    }
-
-    /// Waits for the full picture, stdout EOF, cancellation, wake or the deadline.
-    fn read(&self, stdout: &mut ChildStdout, mut frame: &mut [u8]) -> Result<bool, DecodeWait> {
-        let mut pipe = libc::pollfd {
-            fd: stdout.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        while !frame.is_empty() {
-            let ms = self.remaining()?.as_millis().max(1) as i32;
-            // The pipe belongs exclusively to this decoder and is valid throughout.
-            match unsafe { libc::poll(&mut pipe, 1, ms) } {
-                0 => continue,
-                -1 => {
-                    let error = std::io::Error::last_os_error();
-                    if error.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(error.to_string().into());
-                }
-                _ => {}
-            }
-            let _ = self.remaining()?;
-            match stdout.read(frame) {
-                Ok(0) => return Ok(false),
-                Ok(n) => frame = frame.get_mut(n..).unwrap_or_default(),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.to_string().into()),
-            }
-        }
-        Ok(true)
     }
 
     /// EOF alone isn't completion: the child may still be stuck shutting down.
@@ -3425,64 +3522,11 @@ fn export_chunked(
             faststart: false,
             ..settings
         };
-        let total_these = these.iter().map(|c| c.frames()).sum::<i64>().max(1) as f32;
-        let mut done_direct: i64 = 0;
-        let mut composited: Vec<&chunks::Chunk> = Vec::with_capacity(these.len());
-        // Direct 100% GPU NVENC fast-path for plain single-clip chunks (zero wgpu upload/readback/pipe):
-        // ~550 fps vs ~190 fps composited, identical nvenc_args/BT.709/key_interval for seamless concat.
-        if framed.is_none() && chunk_opts.profile == EncoderProfile::HwNvenc {
-            crate::util::killed_on_cancel(cancel, || {
-                for &chunk in these {
-                    if cancel.load(Ordering::Acquire) {
-                        return Err("cancelled".to_owned());
-                    }
-                    let out = chunks::made(dir, &chunk.key, extension);
-                    if let Some((src, source_in)) =
-                        plain_direct_chunk(project, chunk, plan.width, plan.height)
-                    {
-                        match direct_nvenc_chunk(
-                            &src,
-                            source_in,
-                            chunk.frames(),
-                            fps,
-                            &out,
-                            chunk_opts,
-                            cancel,
-                        ) {
-                            Ok(()) => {
-                                done_direct += chunk.frames();
-                                progress(from + (done_direct as f32 / total_these) * share);
-                                continue;
-                            }
-                            Err(err) if err == "cancelled" => return Err(err),
-                            Err(err) => {
-                                crate::log::warn(
-                                    "export",
-                                    format!(
-                                        "direct GPU chunk {} fell back to compositor: {err}",
-                                        chunk.key
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    composited.push(chunk);
-                }
-                Ok::<_, String>(())
-            })?;
-        } else {
-            composited.extend_from_slice(these);
-        }
-        if composited.is_empty() {
-            return Ok(());
-        }
-        let direct_frac = done_direct as f32 / total_these;
-        let ranges: Vec<(i64, i64)> = composited
-            .iter()
-            .map(|chunk| (chunk.start, chunk.end))
-            .collect();
+        // Every export uses the timestamped reader to select source
+        // pictures. NVENC still encodes the selected output frames.
+        let ranges: Vec<(i64, i64)> = these.iter().map(|chunk| (chunk.start, chunk.end)).collect();
         let sink = Sink::Chunks(ChunkSink {
-            todo: composited
+            todo: these
                 .iter()
                 .map(|chunk| {
                     (
@@ -3501,7 +3545,7 @@ fn export_chunked(
         });
         crate::log::time_on("export", "export: native video", &project.id, || {
             render_frames(project, &ranges, sink, cache, cancel, &mut |done| {
-                progress(from + (direct_frac + done * (1.0 - direct_frac)) * share)
+                progress(from + done * share)
             })
         })
     };
@@ -4722,201 +4766,6 @@ impl Drop for ChunkSink {
             let _ = handle.join();
         }
     }
-}
-
-/// Returns `(source_path, source_in_s)` when `[chunk.start, chunk.end)` is a plain, unmodified
-/// single local video clip at native project dimensions — eligible for 100% GPU direct encoding
-/// with zero wgpu compositing or GPU->CPU readback.
-fn plain_direct_chunk(
-    project: &Project,
-    chunk: &crate::chunks::Chunk,
-    width: u32,
-    height: u32,
-) -> Option<(PathBuf, f64)> {
-    let scene = edit_core::evaluate_seen(project, chunk.start);
-    if scene.layers.len() != 1 {
-        return None;
-    }
-    let Some(edit_core::Layer::Video {
-        clip: clip_id,
-        media: media_id,
-        source_time,
-        transform,
-        opacity,
-        crop,
-        frame,
-        blend,
-        stacked,
-        media_size,
-        masks,
-    }) = scene.layers.first()
-    else {
-        return None;
-    };
-    if *stacked
-        || !masks.is_empty()
-        || frame.is_some()
-        || !crop.is_none()
-        || !blend.is_normal()
-        || (*opacity - 1.0).abs() > 1e-6
-        || *transform != edit_core::Transform::default()
-        || *media_size != [width, height]
-    {
-        return None;
-    }
-    let media = project.media(media_id)?;
-    if media.kind != edit_core::MediaKind::Video
-        || media.width != width
-        || media.height != height
-        || media.path.starts_with("http://")
-        || media.path.starts_with("https://")
-    {
-        return None;
-    }
-    let src = PathBuf::from(&media.path);
-    if !src.is_file() || !yuv420_source(&src) {
-        return None;
-    }
-    let clip = project.clips.iter().find(|c| c.id == *clip_id)?;
-    if clip.start > chunk.start
-        || clip.end() < chunk.end
-        || clip.fade_in != 0
-        || clip.fade_out != 0
-        || !clip.keyframes.is_empty()
-        || clip.parent.is_some()
-    {
-        return None;
-    }
-    let edit_core::ClipContent::Video { speed, .. } = &clip.content else {
-        return None;
-    };
-    if (*speed - 1.0).abs() > 1e-9 {
-        return None;
-    }
-    // Verify no other visible non-audio clip overlaps this chunk.
-    for other in &project.clips {
-        if other.id == clip.id || matches!(other.content, edit_core::ClipContent::Audio { .. }) {
-            continue;
-        }
-        if other.start < chunk.end && other.end() > chunk.start {
-            let hidden = project
-                .tracks
-                .iter()
-                .find(|t| t.id == other.track)
-                .is_some_and(|t| t.hidden);
-            if !hidden {
-                return None;
-            }
-        }
-    }
-    Some((src, *source_time))
-}
-
-/// Encodes a plain single-clip chunk 100% on GPU (`-hwaccel cuda -hwaccel_output_format cuda` -> NVENC)
-/// using identical codec/bitrate/keyframe/BT.709 settings as `pipe_writer::Writer`.
-fn direct_nvenc_chunk(
-    src: &Path,
-    source_in: f64,
-    frames: i64,
-    fps: f64,
-    out: &Path,
-    options: WriterOptions,
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    if cancel.load(Ordering::Acquire) {
-        return Err("cancelled".to_owned());
-    }
-    let started = Instant::now();
-    let partial = ChunkSink::partial(out);
-    let _card = crate::gpu::hold("an export's chunk");
-    let mut cmd = crate::util::ffmpeg_command();
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-hwaccel",
-        "cuda",
-        "-hwaccel_output_format",
-        "cuda",
-        "-ss",
-        &format!("{:.6}", source_in.max(0.0)),
-        "-i",
-    ])
-    .arg(src)
-    .args([
-        "-map",
-        "0:v:0",
-        "-an",
-        "-vf",
-        &format!("fps={}", crate::pipe_writer::rate(fps)),
-        "-frames:v",
-        &frames.max(1).to_string(),
-    ])
-    .args(crate::export::nvenc_args(options.hevc, options.bitrate))
-    .args([
-        "-g",
-        &options.key_interval.max(1).to_string(),
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_range",
-        "tv",
-    ])
-    .args(if options.hevc {
-        &["-tag:v", "hvc1"][..]
-    } else {
-        &[]
-    })
-    .args(["-threads", "2", "-f", "mp4"])
-    .arg(&partial)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
-
-    let mut child = crate::util::Watched::new(
-        cmd.spawn()
-            .map_err(|e| format!("direct gpu chunk spawn: {e}"))?,
-    );
-    let mut err_text = String::new();
-    if let Some(mut stderr) = child.child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut err_text);
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("direct gpu chunk wait: {e}"))?;
-    if cancel.load(Ordering::Acquire) {
-        let _ = std::fs::remove_file(&partial);
-        return Err("cancelled".to_owned());
-    }
-    if !status.success() {
-        let _ = std::fs::remove_file(&partial);
-        return Err(crate::util::ffmpeg_said(&err_text)
-            .unwrap_or_else(|| format!("ffmpeg exited {status}")));
-    }
-    if let Some((_, why)) = crate::chunks::not_whole(&[(partial.clone(), frames)])
-        .into_iter()
-        .next()
-    {
-        let _ = std::fs::remove_file(&partial);
-        return Err(format!("direct gpu chunk frame count mismatch: {why}"));
-    }
-    std::fs::rename(&partial, out).map_err(|e| {
-        let _ = std::fs::remove_file(&partial);
-        e.to_string()
-    })?;
-    crate::log::span(
-        "export",
-        "export: chunk",
-        "direct-gpu",
-        started.elapsed(),
-        None,
-        &[("frames", frames as f64), ("direct_gpu", 1.0)],
-    );
-    Ok(())
 }
 
 /// Where rendered frames go (on the encoder thread).
@@ -7579,6 +7428,11 @@ mod tests {
             object,
             [
                 crate::excerpts::Excerpt {
+                    from: 0.0,
+                    to: 0.5,
+                    path: cut("0.0", "start.mp4"),
+                },
+                crate::excerpts::Excerpt {
                     from: 0.5,
                     to: 1.0,
                     path: cut("0.5", "a.mp4"),
@@ -7808,13 +7662,19 @@ mod tests {
             .unwrap();
         let pid = child.id() as i32;
         let stdout = child.stdout.take().unwrap();
-        reader.spare.resize(reader.source.bytes(), 0);
-        reader.child = Some((crate::util::Watched::new(child), stdout));
-        reader.start = time;
+        reader.child = Some((
+            crate::util::Watched::new(child),
+            BufReader::new(PicturePipe {
+                stdout,
+                wait: FrameWait::new(PICTURE_WAIT, reader.sleep),
+            }),
+            Box::default(),
+        ));
+        reader.seek_start = time;
         reader
             .read_ffmpeg_with_limit(time, Duration::from_secs(1))
             .unwrap();
-        assert_eq!(counted(&reader.frame), 12);
+        assert_eq!(counted(&reader.picture(0.4).pixels), 12);
         assert_ne!(reader.child.as_ref().unwrap().0.child.id() as i32, pid);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         drop(reader);
@@ -7836,7 +7696,7 @@ mod tests {
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         reader.sleep = SleepStamp::now();
         reader.read_ffmpeg(9.0 / 30.0).unwrap();
-        assert_eq!(counted(&reader.frame), 9);
+        assert_eq!(counted(&reader.picture(9.0 / 30.0).pixels), 9);
         drop(reader);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -8364,3 +8224,7 @@ mod tests {
         assert_eq!((cut.position, cut.ahead.is_none()), (Some(532.0), true));
     }
 }
+
+#[cfg(test)]
+#[path = "frame_identity_tests.rs"]
+mod frame_identity;

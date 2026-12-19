@@ -762,6 +762,10 @@ impl Reader {
         ))
     }
 
+    pub(crate) fn selected_pts(&self) -> Option<f64> {
+        self.progress.last.map(|(_, pts)| pts)
+    }
+
     /// Where the pictures end (seconds into the source) and one frame's
     /// length: [`Reader::frame`] holds the last picture for any later time.
     pub fn span(&self) -> (f64, f64) {

@@ -537,7 +537,11 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
     };
     let mut chat = Chat {
         thread: option("thread")?,
-        provider: (option("provider")?.as_deref() == Some("claude")).then(|| "claude".to_owned()),
+        provider: match option("provider")?.as_deref() {
+            Some("claude") => Some("claude".to_owned()),
+            Some("opencode") => Some("opencode".to_owned()),
+            _ => None,
+        },
         model: option("model")?,
         effort: option("effort")?,
         tools: ToolSchema::read(given.get("tools")),
@@ -947,6 +951,13 @@ mod tests {
                 .unwrap()
                 .provider,
             None
+        );
+        assert_eq!(
+            read_chat(r#"{"provider": "opencode", "thread": "ses_1"}"#)
+                .unwrap()
+                .provider
+                .as_deref(),
+            Some("opencode")
         );
     }
 

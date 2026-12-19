@@ -47,6 +47,7 @@ use crate::claude;
 use crate::diag;
 use crate::files::now_ms;
 use crate::jobs::{self, Job, Resume, Resumer, Resumers};
+use crate::opencode;
 use crate::App;
 use chat::{Attached, Chat, Entry, Queued, ToolSchema};
 use follow::{agent_event, ClaudeTurn};
@@ -208,6 +209,37 @@ pub struct Catalog {
     pub models: Vec<Value>,
 }
 
+/// A chat's running turn: Claude Code or OpenCode.
+#[derive(Clone)]
+enum Running {
+    Claude(Arc<claude::Session>),
+    OpenCode(Arc<opencode::Session>),
+}
+
+impl Running {
+    async fn interrupt(&self, time: Duration) -> Result<(), String> {
+        match self {
+            Self::Claude(session) => session.interrupt(time).await,
+            Self::OpenCode(session) => session.interrupt(time).await,
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Claude(session) => session.close(),
+            Self::OpenCode(session) => session.close(),
+        }
+    }
+
+    fn is_claude(&self, session: &Arc<claude::Session>) -> bool {
+        matches!(self, Self::Claude(one) if Arc::ptr_eq(one, session))
+    }
+
+    fn is_opencode(&self, session: &Arc<opencode::Session>) -> bool {
+        matches!(self, Self::OpenCode(one) if Arc::ptr_eq(one, session))
+    }
+}
+
 #[derive(Default)]
 struct State {
     chats: HashMap<String, Chat>,
@@ -232,8 +264,8 @@ struct State {
     next_generation: u64,
     ready: Option<(Instant, Value)>,
     catalog: Option<Catalog>,
-    /// Each chat's running Claude Code.
-    queries: HashMap<String, Arc<claude::Session>>,
+    /// Each chat's running agent process.
+    queries: HashMap<String, Running>,
     /// The turn jobs this run listed (and so may cross off).
     noted: HashSet<String>,
     quitting: bool,
@@ -265,6 +297,10 @@ pub struct Agents {
     claude: RwLock<Option<PathBuf>>,
     /// The binary last found, and when.
     found: Mutex<Option<(Instant, PathBuf)>>,
+    /// The `opencode` to run, named outright (tests' stand-ins); else `EDIT_OPENCODE`, then where it's installed.
+    opencode: RwLock<Option<PathBuf>>,
+    /// The OpenCode binary last found, and when.
+    found_opencode: Mutex<Option<(Instant, PathBuf)>>,
     pub limit: plan::Limit,
     pub support: support::Support,
     disk: disk::Writer,
@@ -340,6 +376,8 @@ impl Agents {
             timing: RwLock::new(Timing::default()),
             claude: RwLock::new(None),
             found: Mutex::new(None),
+            opencode: RwLock::new(None),
+            found_opencode: Mutex::new(None),
             limit: plan::Limit::default(),
             disk: disk::Writer::default(),
         }
@@ -352,6 +390,30 @@ impl Agents {
         let mut state = self.state.lock();
         state.ready = None;
         state.catalog = None;
+    }
+
+    /// Runs `binary` as OpenCode (tests' stand-in); `None`: the installed one.
+    pub fn use_opencode(&self, binary: Option<PathBuf>) {
+        *self.opencode.write() = binary;
+        *self.found_opencode.lock() = None;
+    }
+
+    /// The `opencode` to run: the one named for this server, else found.
+    pub async fn binary_opencode(&self) -> Option<PathBuf> {
+        if let Some((at, path)) = self.found_opencode.lock().clone() {
+            if at.elapsed() < Duration::from_secs(300) {
+                return Some(path);
+            }
+        }
+        let given = self.opencode.read().clone();
+        let found = tokio::task::spawn_blocking(move || opencode::find(given.as_deref()))
+            .await
+            .ok()
+            .flatten();
+        if let Some(path) = &found {
+            *self.found_opencode.lock() = Some((Instant::now(), path.clone()));
+        }
+        found
     }
 
     pub fn timing(&self) -> Timing {
@@ -990,9 +1052,11 @@ pub async fn models(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
     let found = claude_models(app, refresh).await?;
     let choice = app.agent.choice();
     let model = choice.project_model("").id;
+    let mut rows = models::rows(&found.models);
+    rows.extend(models::opencode_rows());
     Ok(json!({
         "models": claude::catalog(&found.models),
-        "rows": models::rows(&found.models),
+        "rows": rows,
         "default": { "model": model, "name": models::name_of(model), "effort": choice.edit_effort },
         "used": app.agent.turns_used().iter().map(models::use_json).collect::<Vec<_>>(),
         "fetched_ms": found.fetched_ms,
@@ -1643,16 +1707,6 @@ async fn claude_turn(
     let shown: Vec<String> = given.iter().map(|one| one.media.clone()).collect();
     let about = chat::attached_text(&turn.attached, &shown);
     let context = format!("{}{about}", turn.context);
-    {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        if chat.provider.as_deref() != Some("claude") {
-            chat.thread = None;
-            chat.model.clone_from(&turn.model);
-            chat.effort.clone_from(&turn.effort);
-            chat.provider = Some("claude".to_owned());
-        }
-    }
     if !turn.replay {
         let mut entry = Entry::new(new_id("user"), "user", turn.text.clone());
         if !turn.attached.is_empty() {
@@ -1663,6 +1717,30 @@ async fn claude_turn(
             entry.by = Some("edit".to_owned());
         }
         upsert(app, key, entry);
+    }
+    save(app, key);
+    let fallback = app.agent.turn_model(key);
+    let model = {
+        let mut state = app.agent.state.lock();
+        let chat = chat_mut(&mut state, app, key);
+        if turn.model.is_some() {
+            chat.model.clone_from(&turn.model);
+        }
+        chat.model.clone().unwrap_or_else(|| fallback.clone())
+    };
+    if opencode::is_model(&model) {
+        drop(guard);
+        return opencode_turn(app, key, turn, generation, model, given, context).await;
+    }
+    {
+        let mut state = app.agent.state.lock();
+        let chat = chat_mut(&mut state, app, key);
+        if chat.provider.as_deref() != Some("claude") {
+            chat.thread = None;
+            chat.model.clone_from(&turn.model);
+            chat.effort.clone_from(&turn.effort);
+            chat.provider = Some("claude".to_owned());
+        }
     }
     save(app, key);
     // Claude Code's setup finishes before a new run starts; the chat's slot isn't held through it.
@@ -1679,11 +1757,6 @@ async fn claude_turn(
         return Err("Claude authentication_error: sign-in required".to_owned());
     }
     // The plan is known to be used up for this turn's model: the message waits for the reset, not asked into it.
-    let model = turn.model.clone().or_else(|| {
-        let mut state = app.agent.state.lock();
-        chat_mut(&mut state, app, key).model.clone()
-    });
-    let model = model.unwrap_or_else(|| app.agent.turn_model(key));
     if app.agent.limit.until_for(&model, now_ms()).is_some() {
         if hold_for_plan(
             app,
@@ -1703,7 +1776,6 @@ async fn claude_turn(
         .await
         .ok_or_else(|| "Claude Code isn't installed. Choose Set up Claude.".to_owned())?;
     let code = workshop(app, &project).await;
-    let fallback = app.agent.turn_model(key);
     let choice = app.agent.choice();
     let (model, effort, thread, old_tools, budget, entries) = {
         let mut state = app.agent.state.lock();
@@ -1866,7 +1938,7 @@ fn run_claude<'a>(
             .state
             .lock()
             .queries
-            .insert(key.to_owned(), Arc::clone(&session));
+            .insert(key.to_owned(), Running::Claude(Arc::clone(&session)));
         let follow = Follow {
             key: key.to_owned(),
             generation,
@@ -1945,7 +2017,7 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
         if state
             .queries
             .get(key)
-            .is_some_and(|running| Arc::ptr_eq(running, &session))
+            .is_some_and(|running| running.is_claude(&session))
         {
             state.queries.remove(key);
         }
@@ -2195,6 +2267,441 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
         }
     }
     turn_ended(&app, key, error);
+}
+
+/// A turn on OpenCode (a model whose id is OpenCode's): the project's generated OpenCode config, Edit's MCP server
+/// as its only tool server, the chat's OpenCode session resumed, and its translated events followed like Claude's.
+#[allow(clippy::too_many_arguments)]
+async fn opencode_turn(
+    app: &Arc<App>,
+    key: &str,
+    turn: &Turn,
+    generation: u64,
+    model: String,
+    given: Vec<pictures::Picture>,
+    context: String,
+) -> Result<(), String> {
+    let project = project_of(key).to_owned();
+    let live = app
+        .store
+        .get(&project)
+        .ok_or_else(|| "no such project".to_owned())?;
+    let choice = app.agent.choice();
+    let (effort, thread, old_tools, budget, entries) = {
+        let mut state = app.agent.state.lock();
+        let chat = chat_mut(&mut state, app, key);
+        if chat.provider.as_deref() != Some("opencode") {
+            chat.thread = None;
+            chat.model.clone_from(&turn.model);
+            chat.effort.clone_from(&turn.effort);
+            chat.provider = Some("opencode".to_owned());
+        } else if turn.model.is_some() {
+            chat.model.clone_from(&turn.model);
+        }
+        if turn.effort.is_some() {
+            chat.effort.clone_from(&turn.effort);
+        }
+        (
+            chat.effort
+                .clone()
+                .unwrap_or_else(|| choice.edit_effort.clone()),
+            chat.thread.clone(),
+            chat.tools.clone(),
+            chat.budget,
+            chat.entries.clone(),
+        )
+    };
+    save(app, key);
+    if !still_on(app, key, generation) {
+        return Err("Stopped.".to_owned());
+    }
+    let found = app
+        .agent
+        .binary_opencode()
+        .await
+        .ok_or_else(|| opencode::NOT_INSTALLED.to_owned())?;
+    let code = workshop(app, &project).await;
+    let (max_turns, cap) = app.mcp.review_guard.limits(&project, budget);
+    tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
+    let system = instructions::agent_instructions_for(app, &live.project, "opencode");
+    let (config_path, config_dir) =
+        write_opencode_config(app, &project, &system, max_turns).await?;
+    let selector = opencode::selector(&model, &effort);
+    let mut options = opencode::Options::base(&found, &code, &config_path, &config_dir, &selector);
+    options.resume = thread.clone();
+    let scratch = if given.is_empty() {
+        None
+    } else {
+        let cache = app.store.cache_dir();
+        let (scratch, files) = tokio::task::spawn_blocking(move || {
+            use base64::Engine as _;
+            let scratch = crate::effects::Scratch::new(&cache, "opencode-")
+                .map_err(|error| format!("a folder for OpenCode's pictures: {error}"))?;
+            let mut files = Vec::new();
+            for (at, picture) in given.iter().enumerate() {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(picture.data.as_bytes())
+                    .map_err(|error| format!("an attached picture for OpenCode: {error}"))?;
+                let extension = if picture.mime.contains("png") {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                let path = scratch
+                    .path()
+                    .join(format!("picture-{}.{extension}", at + 1));
+                std::fs::write(&path, bytes)
+                    .map_err(|error| format!("an attached picture for OpenCode: {error}"))?;
+                files.push(path);
+            }
+            Ok::<_, String>((scratch, files))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        options.files = files;
+        Some(scratch)
+    };
+    {
+        let mut state = app.agent.state.lock();
+        state.used.note_turn(
+            TurnUse {
+                chat: key.to_owned(),
+                project: project.clone(),
+                model: model.clone(),
+                effort: Some(effort.clone()),
+                budget_usd: cap,
+                spent_usd: None,
+                started: now_ms(),
+                ended: None,
+            },
+            generation,
+        );
+        app.agent.save_used(&state);
+    }
+    let tools_now = ToolSchema::current();
+    let updated = match (&thread, &old_tools) {
+        (Some(_), Some(before)) => before.changes(&tools_now),
+        _ => String::new(),
+    };
+    {
+        let mut state = app.agent.state.lock();
+        let chat = chat_mut(&mut state, app, key);
+        chat.tools = Some(tools_now);
+    }
+    save(app, key);
+    let mut prompt = if updated.is_empty() {
+        format!("{}{context}", turn.text)
+    } else {
+        format!("{updated}\n\n{}{context}", turn.text)
+    };
+    if thread.is_none() {
+        let brief =
+            chat::handoff_brief(app.store.get(&project).map(|live| live.project).as_deref());
+        let own = entries.iter().rposition(|one| one.kind == "user");
+        let before = own.unwrap_or(entries.len().saturating_sub(1));
+        let prior = entries
+            .iter()
+            .take(before)
+            .any(|one| matches!(one.kind.as_str(), "user" | "assistant" | "tool"));
+        if prior {
+            prompt = chat::fresh_prompt(&entries, &prompt, &brief);
+        } else if !brief.is_empty() {
+            prompt =
+                format!("(Edit, automatically) Where the edit stands now:\n{brief}\n\n{prompt}");
+        }
+    }
+    run_opencode(
+        app, key, generation, prompt, options, scratch, model, effort, cap,
+    )
+}
+
+/// Writes the project's OpenCode config: Edit's instructions, its MCP server and the tool permissions.
+async fn write_opencode_config(
+    app: &Arc<App>,
+    project: &str,
+    system: &str,
+    steps: u32,
+) -> Result<(PathBuf, PathBuf), String> {
+    let root = app.agent.dir().join("opencode").join(project);
+    let config_dir = root.join("config");
+    let config_path = root.join("opencode.json");
+    let url = format!(
+        "http://127.0.0.1:{}/mcp?project={project}&by=edit",
+        app.port()
+    );
+    let text = serde_json::to_string_pretty(&opencode::config(
+        system,
+        &url,
+        app.api_token.as_deref(),
+        steps,
+    ))
+    .map_err(|error| format!("OpenCode's config: {error}"))?;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&config_dir)
+            .map_err(|error| format!("OpenCode's config folder: {error}"))?;
+        crate::files::write_atomic(&config_path, text.as_bytes())
+            .map_err(|error| format!("OpenCode's config: {error}"))?;
+        Ok::<_, String>((config_path, config_dir))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// What an OpenCode turn's follower needs to start it again.
+struct OpencodeFollow {
+    key: String,
+    generation: u64,
+    text: String,
+    options: opencode::Options,
+    scratch: Option<crate::effects::Scratch>,
+    model: String,
+    effort: String,
+    cap: Option<f64>,
+}
+
+/// Starts an OpenCode turn, sends its prompt and follows it in the background.
+#[allow(clippy::too_many_arguments)]
+fn run_opencode(
+    app: &Arc<App>,
+    key: &str,
+    generation: u64,
+    text: String,
+    options: opencode::Options,
+    scratch: Option<crate::effects::Scratch>,
+    model: String,
+    effort: String,
+    cap: Option<f64>,
+) -> Result<(), String> {
+    let session = opencode::Session::start(&options)
+        .map_err(|error| format!("OpenCode couldn't start: {error}"))?;
+    {
+        let session = Arc::clone(&session);
+        let text = text.clone();
+        tokio::spawn(async move {
+            let sent = tokio::time::timeout(Duration::from_secs(60), session.send(&text)).await;
+            if !matches!(sent, Ok(Ok(()))) {
+                session.close();
+            }
+        });
+    }
+    app.agent
+        .state
+        .lock()
+        .queries
+        .insert(key.to_owned(), Running::OpenCode(Arc::clone(&session)));
+    let follow = OpencodeFollow {
+        key: key.to_owned(),
+        generation,
+        text,
+        options,
+        scratch,
+        model,
+        effort,
+        cap,
+    };
+    tokio::spawn(follow_opencode(
+        Arc::clone(app),
+        follow,
+        Arc::clone(&session),
+    ));
+    if !still_on(app, key, generation) {
+        let grace = app.agent.timing().stop_grace;
+        tokio::spawn(async move {
+            let _ = session.interrupt(grace).await;
+        });
+    }
+    Ok(())
+}
+
+/// Reads an OpenCode turn's translated messages until its result, then ends the turn.
+async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<opencode::Session>) {
+    let key = run.key.clone();
+    let mut turn = ClaudeTurn::new(now_ms());
+    let mut result: Option<Value> = None;
+    while let Some(message) = session.next().await {
+        if message.get("type").and_then(Value::as_str) == Some("result") {
+            result = Some(message.clone());
+        }
+        let done = {
+            let mut state = app.agent.state.lock();
+            let chat = chat_mut(&mut state, &app, &key);
+            if chat.generation != run.generation {
+                None
+            } else {
+                chat.heard = Instant::now();
+                Some(follow::on_message(
+                    chat,
+                    &key,
+                    &mut turn,
+                    &message,
+                    now_ms(),
+                ))
+            }
+        };
+        if let Some(done) = done {
+            emit(&app, done.events);
+            if let Some(line) = done.log {
+                diag::info("agent", &line);
+            }
+            if done.save {
+                save(&app, &key);
+            }
+            if let Some(id) = done.pictures {
+                let (app, key) = (Arc::clone(&app), key.clone());
+                tokio::spawn(async move { pictures::show(&app, &key, &id).await });
+            }
+        }
+        if result.is_some() {
+            break;
+        }
+    }
+    {
+        let mut state = app.agent.state.lock();
+        if state
+            .queries
+            .get(&key)
+            .is_some_and(|running| running.is_opencode(&session))
+        {
+            state.queries.remove(&key);
+        }
+    }
+    let stderr = session.stderr();
+    tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.finish().await }
+    });
+    let mut error: Option<String>;
+    match &result {
+        Some(result) => {
+            error = opencode::result_error(result);
+            let spent = result.get("total_cost_usd").and_then(Value::as_f64);
+            {
+                let mut state = app.agent.state.lock();
+                if state.used.note_end(&key, spent, now_ms()) {
+                    app.agent.save_used(&state);
+                }
+            }
+            let usage = result.get("usage");
+            let tokens = |name: &str| {
+                usage
+                    .and_then(|usage| usage.get(name))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
+            let read = tokens("input_tokens")
+                + tokens("cache_creation_input_tokens")
+                + tokens("cache_read_input_tokens");
+            let cost =
+                spent.map_or_else(String::new, |spent| format!("; ${spent:.2} at API prices"));
+            diag::info(
+                "agent",
+                &format!(
+                    "{key}: the OpenCode turn ({}) took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
+                    run.model,
+                    diag::human(f64::from(
+                        u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX)
+                    )),
+                    turn.calls,
+                    turn.tools,
+                    tokens("cache_read_input_tokens"),
+                    tokens("output_tokens"),
+                ),
+            );
+        }
+        None => {
+            {
+                let mut state = app.agent.state.lock();
+                if state.used.note_end(&key, None, now_ms()) {
+                    app.agent.save_used(&state);
+                }
+            }
+            if !stderr.is_empty() {
+                diag::warn(
+                    "agent",
+                    &format!(
+                        "{key}: OpenCode ended without a result: {}",
+                        diag::gist(&stderr, 300)
+                    ),
+                );
+            }
+            error = Some(
+                "OpenCode stopped before the turn finished; send your message again.".to_owned(),
+            );
+        }
+    }
+    let (on, halted, steering) = {
+        let mut state = app.agent.state.lock();
+        let steering = state.steering.contains(&key);
+        let chat = chat_mut(&mut state, &app, &key);
+        (
+            chat.generation == run.generation && chat.running,
+            chat.halted,
+            steering,
+        )
+    };
+    if !on {
+        return;
+    }
+    if halted && error.is_some() {
+        error = if steering {
+            None
+        } else {
+            Some("Stopped.".to_owned())
+        };
+    }
+    if let Some(said) = error.clone() {
+        let lower = said.to_lowercase();
+        let gone = (lower.contains("session")
+            && (lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("unknown")
+                || lower.contains("no such")))
+            || lower.contains("no conversation found");
+        let fresh = run.options.resume.is_some();
+        if gone || (fresh && turn.calls == 0 && chat::stuck_conversation(&said)) {
+            {
+                let mut state = app.agent.state.lock();
+                chat_mut(&mut state, &app, &key).thread = None;
+            }
+            save(&app, &key);
+            if fresh && turn.calls == 0 {
+                diag::warn(
+                    "agent",
+                    &format!("{key}: OpenCode no longer has the conversation; starting a new one"),
+                );
+                let mut options = run.options.clone();
+                options.resume = None;
+                let entries = {
+                    let mut state = app.agent.state.lock();
+                    chat_mut(&mut state, &app, &key).entries.clone()
+                };
+                let brief = chat::handoff_brief(
+                    app.store
+                        .get(project_of(&key))
+                        .map(|live| live.project)
+                        .as_deref(),
+                );
+                let prompt = chat::fresh_prompt(&entries, &run.text, &brief);
+                match run_opencode(
+                    &app,
+                    &key,
+                    run.generation,
+                    prompt,
+                    options,
+                    run.scratch.take(),
+                    run.model.clone(),
+                    run.effort.clone(),
+                    run.cap,
+                ) {
+                    Ok(()) => return,
+                    Err(failed) => error = Some(failed),
+                }
+            } else {
+                error = Some("The earlier conversation couldn't be picked up again; send your message again to start a new one.".to_owned());
+            }
+        }
+    }
+    turn_ended(&app, &key, error);
 }
 
 // ------------------------------------------------------------------------------------------- a turn's end
@@ -2965,7 +3472,7 @@ pub fn shutdown(app: &Arc<App>, said: Option<&str>) {
     for key in running {
         abandon(app, &key, &words);
     }
-    let sessions: Vec<Arc<claude::Session>> = app
+    let sessions: Vec<Running> = app
         .agent
         .state
         .lock()

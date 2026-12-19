@@ -21,6 +21,10 @@ const PICTURES: &str = "Your reply is Markdown and shows pictures: ![what it is]
 
 const PREAMBLE: &str = "You are the agent built into Edit, a video editor, working with the person watching: what you change appears in their viewer at once. You work through the `edit` tools (core tools are loaded directly; use ToolSearch to load any other `mcp__edit__*` tool when needed) and write code with your file tools (Read, Write, Edit, Glob, Grep), which work only in your working directory, the project's effects folder; you have no shell. Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ";
 
+/// OpenCode's preamble: its tools are listed directly and named `edit_<name>`, with lowercase file tools and no
+/// ToolSearch tool.
+const OPENCODE_PREAMBLE: &str = "You are the agent built into Edit, a video editor, working with the person watching: what you change appears in their viewer at once. You work through the Edit tools, which are listed directly and named `edit_<name>` (for example `edit_get_edit_context` is get_edit_context and `edit_build_edit_stage` is build_edit_stage), and write code with your file tools (read, write, edit, glob, grep), which work only in your working directory, the project's effects folder; you have no shell. Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ";
+
 /// "30", or the NTSC rate ("29.97").
 pub fn rate_text(settings: &edit_core::Settings) -> String {
     if !settings.ntsc {
@@ -350,6 +354,11 @@ fn library_text(app: &App, places: &[String]) -> (String, String) {
 
 /// The instructions every turn of `project`'s agent carries.
 pub fn agent_instructions(app: &App, project: &Project) -> String {
+    agent_instructions_for(app, project, "claude")
+}
+
+/// The instructions every turn of `project`'s agent carries on `provider` ("claude" or "opencode").
+pub fn agent_instructions_for(app: &App, project: &Project, provider: &str) -> String {
     let key = project.channel.as_deref().filter(|one| !one.is_empty());
     let channel = key.map(|key| channel_text(app, project, key));
     let addons = key
@@ -381,8 +390,22 @@ pub fn agent_instructions(app: &App, project: &Project) -> String {
         format!("\n\n{state}")
     };
     let settings = &project.settings;
+    let opencode = provider == "opencode";
+    let preamble = if opencode {
+        OPENCODE_PREAMBLE
+    } else {
+        PREAMBLE
+    };
+    let video = if opencode {
+        VIDEO_INSTRUCTIONS.replace(
+            "Use ToolSearch for build_edit_stage.",
+            "Use edit_build_edit_stage (all Edit tools are listed directly; there is no ToolSearch).",
+        )
+    } else {
+        VIDEO_INSTRUCTIONS.to_owned()
+    };
     format!(
-        "{PREAMBLE}{PICTURES}\n\n{VIDEO_INSTRUCTIONS}\n\n{}{addons}{keeping}{memory}{skills}{state}\n\nTHIS PROJECT: \"{}\" ({}x{} at {} fps).",
+        "{preamble}{PICTURES}\n\n{video}\n\n{}{addons}{keeping}{memory}{skills}{state}\n\nTHIS PROJECT: \"{}\" ({}x{} at {} fps).",
         channel.unwrap_or_default(),
         project.name,
         settings.width,

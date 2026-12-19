@@ -8,8 +8,9 @@
 // whatever was picked in another (Sphe, Nov 16: "Opus is for most things"),
 // and a pick in it holds for it (`projects`). Scripts and ideas keep one pick
 // for all (`revision`). Thumbnails stay on Opus. An Edit V2 chat offers every
-// model at any time (Fable 5.2 among them) and thinks at its own level (high
-// until they pick). The chats show the name of whichever answers next.
+// model at any time (Fable 5.2 among them, and OpenCode's DeepSeek V4.1 Flash
+// 1214 and GLM-5.3-Flash) and thinks at its own level (high until they pick).
+// The chats show the name of whichever answers next.
 
 export interface ClaudeModel {
   /** What Claude Code is asked for. */
@@ -22,6 +23,9 @@ export const OPUS: ClaudeModel = { id: "claude-opus-5-5", name: "Opus 5.5" };
 export const SONNET: ClaudeModel = { id: "claude-sonnet-5-5", name: "Sonnet 5.5" };
 /** Edit V2's: it writes the graphics as code, which is what Fable did best in the session that proved the idea (Sphe, Nov 11: "for edit v2, let us use fable 5.2 high"). */
 export const FABLE: ClaudeModel = { id: "claude-fable-5-2", name: "Fable 5.2" };
+/** OpenCode's cheap models, offered in an edit chat beside the Claude ones. */
+export const DEEPSEEK: ClaudeModel = { id: "opencode-go/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash 1214" };
+export const GLM: ClaudeModel = { id: "opencode-go/glm-5.3-flash", name: "GLM-5.3-Flash" };
 
 /** Every build. */
 export const BUILD_MODEL = OPUS;
@@ -38,7 +42,7 @@ export const DEFAULT_EFFORT: Effort = "medium";
 export const EDIT_MODEL = OPUS;
 export const EDIT_EFFORT: Effort = "high";
 /** Models available in an edit chat at any time, in menu order. */
-export const EDIT_MODELS: readonly ClaudeModel[] = [FABLE, OPUS, SONNET];
+export const EDIT_MODELS: readonly ClaudeModel[] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM];
 
 /** The person's choice in the model menu. */
 export interface ModelChoice {
@@ -83,7 +87,8 @@ export function projectModel(choice: ModelChoice, project: string): ClaudeModel 
 export const revisionModel = (choice: ModelChoice): ClaudeModel => REVISION_MODELS.find((model) => model.id === choice.revision) ?? OPUS;
 
 /** A model id's name as the chat shows it ("Sonnet 5.5"); Claude Code's own `opus` is Opus's. */
-export const nameOf = (id: string): string => (id === FABLE.id ? FABLE.name : REVISION_MODELS.find((model) => model.id === id)?.name ?? (/sonnet/u.test(id) ? SONNET.name : OPUS.name));
+export const nameOf = (id: string): string =>
+  EDIT_MODELS.find((model) => model.id === id)?.name ?? REVISION_MODELS.find((model) => model.id === id)?.name ?? (/sonnet/u.test(id) ? SONNET.name : OPUS.name);
 
 /** A thinking level as the menu shows it ("Medium", "Extra high"). */
 export const effortName = (effort: Effort): string => (effort === "xhigh" ? "Extra high" : effort[0]!.toUpperCase() + effort.slice(1));

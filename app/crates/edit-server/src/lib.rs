@@ -113,6 +113,7 @@ pub mod music_removal;
 pub mod names;
 pub mod native_sources;
 pub mod old_copies;
+pub mod opencode;
 pub mod other_projects;
 pub mod outages;
 pub mod paid;

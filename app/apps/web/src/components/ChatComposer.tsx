@@ -855,7 +855,7 @@ function ModelMenu({ name: given, revising, editChat = false, project }: { name?
           open ? "bg-white/[0.14] text-fg" : "bg-white/[0.08] text-secondary hover:bg-white/[0.14] hover:text-fg",
         )}
       >
-        <ClaudeMark size={12} />
+        {!model.startsWith("opencode") && <ClaudeMark size={12} />}
         <RollingName name={name} />
         <span className="text-[#5b5b64]">·</span>
         <RollingName name={effortName(effort)} />
@@ -876,7 +876,7 @@ function ModelMenu({ name: given, revising, editChat = false, project }: { name?
                 {models.map((one) => (
                   <button key={one.id} type="button" role="menuitemradio" aria-checked={model === one.id} className={row} onClick={() => pick(one.id)}>
                     {tick(model === one.id)}
-                    <ClaudeMark size={13} />
+                    {!one.id.startsWith("opencode") && <ClaudeMark size={13} />}
                     {one.name}
                   </button>
                 ))}

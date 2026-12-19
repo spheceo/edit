@@ -1,8 +1,8 @@
 //! Who answers (`@edit/types/models`, model_choice.ts, agent_models.ts): the person's pick in the chats' model menu,
 //! kept in `<home>/models.json` (how hard every chat thinks, the model a script's or idea's revisions run on, each
 //! project's own model); Claude Code's own models as one list for everything that picks one (`edit models`, `edit do
-//! --model --effort`, the app's menu), kept a day in `<home>/agent/claude-models.json`; and what each chat's latest
-//! turn ran on and spent (`<home>/agent/turns-used.json`).
+//! --model --effort`, the app's menu), kept a day in `<home>/agent/claude-models.json`, beside the two OpenCode models
+//! an edit chat offers; and what each chat's latest turn ran on and spent (`<home>/agent/turns-used.json`).
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -28,6 +28,15 @@ pub const FABLE: ClaudeModel = ClaudeModel {
     id: "claude-fable-5-2",
     name: "Fable 5.2",
 };
+/// OpenCode's two cheap models, offered in an edit's chat beside the Claude ones.
+pub const DEEPSEEK: ClaudeModel = ClaudeModel {
+    id: crate::opencode::DEEPSEEK,
+    name: "DeepSeek V4.1 Flash 1214",
+};
+pub const GLM: ClaudeModel = ClaudeModel {
+    id: crate::opencode::GLM,
+    name: "GLM-5.3-Flash",
+};
 
 /// What a revision can be asked of, in the menu's order.
 pub const REVISION_MODELS: [ClaudeModel; 2] = [OPUS, SONNET];
@@ -38,7 +47,7 @@ pub const DEFAULT_EFFORT: &str = "medium";
 pub const EDIT_MODEL: ClaudeModel = OPUS;
 pub const EDIT_EFFORT: &str = "high";
 /// Models available in an edit chat at any time, in menu order.
-pub const EDIT_MODELS: [ClaudeModel; 3] = [FABLE, OPUS, SONNET];
+pub const EDIT_MODELS: [ClaudeModel; 5] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM];
 /// How many projects' picks are kept (the oldest go first).
 pub const PROJECT_PICKS: usize = 500;
 
@@ -164,6 +173,9 @@ impl ModelChoice {
 
 /// A model id's name as the chat shows it ("Sonnet 5.5"); Claude Code's own `opus` is Opus's.
 pub fn name_of(id: &str) -> &'static str {
+    if let Some(name) = crate::opencode::name_of(id) {
+        return name;
+    }
     if id == FABLE.id {
         return FABLE.name;
     }
@@ -212,6 +224,20 @@ pub fn rows(models: &[Value]) -> Vec<ModelRow> {
                 .unwrap_or("")
                 .to_owned(),
             efforts: claude::efforts_of(model),
+        })
+        .collect()
+}
+
+/// The OpenCode models the edit chat menu offers, as `edit models` lists them beside Claude Code's.
+pub fn opencode_rows() -> Vec<ModelRow> {
+    [DEEPSEEK, GLM]
+        .into_iter()
+        .map(|model| ModelRow {
+            alias: model.id.to_owned(),
+            resolved: Some(model.id.to_owned()),
+            name: model.name.to_owned(),
+            description: "OpenCode".to_owned(),
+            efforts: EFFORTS.iter().map(|one| (*one).to_owned()).collect(),
         })
         .collect()
 }
@@ -287,6 +313,9 @@ pub fn check_turn(
                 EFFORTS.join(", ")
             ));
         }
+    }
+    if crate::opencode::is_model(model.unwrap_or(fallback)) {
+        return None;
     }
     if models.is_empty() {
         return None;
@@ -485,6 +514,8 @@ mod tests {
         assert_eq!(name_of("claude-fable-5-2"), "Fable 5.2");
         assert_eq!(name_of("claude-sonnet-4"), "Sonnet 5.5");
         assert_eq!(name_of("opus"), "Opus 5.5");
+        assert_eq!(name_of(DEEPSEEK.id), "DeepSeek V4.1 Flash 1214");
+        assert_eq!(name_of(GLM.id), "GLM-5.3-Flash");
     }
 
     fn listed() -> Vec<Value> {

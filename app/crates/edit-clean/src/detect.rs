@@ -1788,7 +1788,7 @@ fn fill_holes(mask: &mut [bool], w: usize, area: (usize, usize, usize, usize)) {
 }
 
 /// 4 hex characters from FNV-1a over the parts. Stable across runs and machines.
-fn fingerprint(parts: &[&str]) -> String {
+pub(crate) fn fingerprint(parts: &[&str]) -> String {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in parts.join("|").bytes() {
         hash = (hash ^ byte as u32).wrapping_mul(0x0100_0193);

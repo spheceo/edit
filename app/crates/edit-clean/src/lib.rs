@@ -23,6 +23,7 @@
 #![allow(clippy::indexing_slicing)]
 
 pub mod detect;
+pub mod fixed;
 pub mod frame;
 pub mod inpaint;
 #[cfg(feature = "gpu")]

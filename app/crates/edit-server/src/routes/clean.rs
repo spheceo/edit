@@ -31,6 +31,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/projects/{id}/clean/start", post(start))
         .route("/api/projects/{id}/clean/verify", post(verify))
         .route("/api/projects/{id}/clean/preview", post(preview))
+        .route("/api/projects/{id}/clean/watermark", post(watermark))
         .route("/api/projects/{id}/clean/status", get(status))
         .route("/api/projects/{id}/clean/detect", post(detect))
         .route("/api/projects/{id}/clean/remove", post(remove))
@@ -121,6 +122,27 @@ async fn status(State(app): State<Arc<App>>, Path(id): Path<String>) -> ApiResul
         }
     }
     Ok(answer(&row))
+}
+
+async fn watermark(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let args = args_of(request).await?;
+    let media = args
+        .get("media")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("name one footage item with --media"))?;
+    let span = serde_json::from_value(args.get("span").cloned().unwrap_or_default())
+        .map_err(|_| bad("span must be [start, end] in seconds"))?;
+    let flag = Arc::new(AtomicBool::new(false));
+    let _held = CancelOnDrop(Some(flag.clone()));
+    let with_astra = args.get("astra").and_then(Value::as_bool).unwrap_or(false);
+    let made = clean::watermark::preview(app, id, media.to_owned(), span, with_astra, flag)
+        .await
+        .map_err(bad)?;
+    Ok(answer(&made))
 }
 
 async fn detect(

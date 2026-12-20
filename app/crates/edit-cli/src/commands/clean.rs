@@ -24,6 +24,9 @@ USAGE
   edit clean detect <video|project> [--media <id|name>] [--force] [--json]
   edit clean remove <video|project> [flags] [--on <machine> | --anywhere] [--wait for a project]
   edit clean verify <video|project> [--media <id|name>] [-o <sheet.png>] [--json]
+  edit clean watermark <project> --media <id|name> --range a-b [--astra] [--json]
+      Preview a fixed watermark removal on up to 30 seconds, without changing the project.
+      --astra sends only that excerpt to Codex for a persistent native video and audio review.
 
 REMOVE FLAGS
   --media <id|name>            (project) Clean only this footage item
@@ -623,6 +626,7 @@ struct Asked {
     anywhere: bool,
     json: bool,
     preview: bool,
+    astra: bool,
     chunk_seconds: Option<f64>,
     subs_expand: Option<f64>,
     threads: Option<f64>,
@@ -662,8 +666,19 @@ fn read(args: &[String]) -> Res<Option<Asked>> {
             "--texture-strength" => Some("texture_strength"),
             _ => None,
         };
+        let watermark = args.first().is_some_and(|s| s == "watermark");
+        if watermark
+            && flag.starts_with('-')
+            && !matches!(
+                flag,
+                "-h" | "--help" | "--media" | "--range" | "--json" | "--astra"
+            )
+        {
+            return Err(Fail::new(format!("unsupported watermark option {flag}")));
+        }
         match flag {
             "-h" | "--help" => return Ok(None),
+            "--astra" if watermark => asked.astra = true,
             "--wait" => asked.wait = true,
             "--on" => asked.on = Some(value()?),
             "--anywhere" => asked.anywhere = true,
@@ -746,6 +761,45 @@ fn clean_args(args: &[String]) -> Vec<String> {
     rest
 }
 
+/// This operation never starts a full clean, even when the media has no saved detections.
+async fn watermark(client: &Client, args: &[String]) -> Res<()> {
+    let Some(asked) = read(args)? else {
+        out(USAGE);
+        return Ok(());
+    };
+    let (Some(target), Some(media), [span]) =
+        (&asked.target, &asked.media, asked.range_specs.as_slice())
+    else {
+        return Err(Fail::new(
+            "usage: edit clean watermark <project> --media <id> --range <start>-<end>",
+        ));
+    };
+    let (start, end) = parse_preview_span(span)?;
+    if !end.is_finite() || end - start > 30. + 1e-8 {
+        return Err(Fail::new("Watermark previews must be at most 30 seconds."));
+    }
+    let project = client.resolve_project(target).await?;
+    let route = format!("/api/projects/{}/clean/watermark", encode(&project.id));
+    let body = obj! { "media" => J::from(media.as_str()), "span" => J::Arr(vec![J::Num(start),J::Num(end)]), "astra" => J::Bool(asked.astra) };
+    let result = client.api_wait("POST", &route, Some(&body), DETECT).await?;
+    if asked.json {
+        out(&result.pretty());
+    } else {
+        out(&format!(
+            "{} ms to detect · {} ms to render · {} ms total\nBefore  {}\nAfter   {}",
+            result.get("detectMs").cell(),
+            result.get("renderMs").cell(),
+            result.get("totalMs").cell(),
+            result.get("before").text(),
+            result.get("file").text()
+        ));
+        if asked.astra {
+            out(result.get("astra").get("review").text());
+        }
+    }
+    Ok(())
+}
+
 /// `edit clean detect|remove|verify …`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let args = clean_args(args);
@@ -754,6 +808,9 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         out(USAGE);
         return Ok(());
     };
+    if sub == "watermark" {
+        return watermark(client, &args).await;
+    }
     if !matches!(sub, "detect" | "remove" | "verify") {
         return Err(Fail::new(format!("unknown clean subcommand '{sub}' (use 'edit clean detect', 'edit clean remove' or 'edit clean verify')")));
     }
@@ -1096,6 +1153,23 @@ async fn follow_clean(client: &Client, status: &str, key: &str, ticket: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn astra_is_opt_in_and_only_for_the_bounded_preview() {
+        let request =
+            read(&["watermark", "p", "--media", "m6", "--range", "10-40"].map(String::from))
+                .unwrap()
+                .unwrap();
+        assert!(!request.astra);
+        assert!(
+            read(&["watermark", "p", "--astra"].map(String::from))
+                .unwrap()
+                .unwrap()
+                .astra
+        );
+        assert!(read(&["remove", "p", "--astra"].map(String::from)).is_err());
+        assert!(read(&["watermark", "p", "--anywhere"].map(String::from)).is_err());
+    }
 
     #[test]
     fn a_target_before_or_after_clean_leaves_the_project_and_options_alone() {

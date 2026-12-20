@@ -36,6 +36,7 @@
 
 pub(crate) mod prepare;
 mod room;
+pub(crate) mod watermark;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};

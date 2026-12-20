@@ -129,6 +129,8 @@ USAGE
   edit clean detect|remove <video|project> [--method auto|texture|smooth|math|inpaint|keep] [--range a-b=method] [--add box@a-b=method]
                           Detect and remove burned-in subtitles, logos, and watermarks (on a standalone
                           file or a project's footage; run `edit clean --help` for all flags)
+  edit clean watermark <project> --media <id|name> --range a-b [--astra] [--json]
+                          Preview up to 30 seconds with an optional Codex video and audio review
   edit jobs [--all] [cancel <key>]
                           This machine's work under way and just ended, with progress and time left
                           (--all: what ended earlier too); any key it lists cancels, saying what was kept

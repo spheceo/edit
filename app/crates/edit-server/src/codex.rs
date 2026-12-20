@@ -10,6 +10,8 @@
 //! tool use + result, token usage → summed tokens, and `turn/completed` → a result. A stored chat's thread is Codex's
 //! thread id, resumed with `thread/resume`. Stopping interrupts the turn (`turn/interrupt`) and kills the process group.
 
+pub(crate) mod media;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -33,7 +35,7 @@ pub const MODEL: &str = "codex/gpt-6.3-astra";
 pub const API_MODEL: &str = "gpt-6.3-astra";
 /// The model's name as the menu shows it.
 pub const NAME: &str = "GPT-6.3 Astra";
-/// The reasoning effort every Codex turn runs at.
+/// Default effort for the edit chat. A dedicated media turn uses persistent effort.
 pub const EFFORT: &str = "low";
 
 /// Said when there's no `codex` to start.
@@ -211,6 +213,7 @@ impl Options {
 /// its process group for stopping.
 pub struct Session {
     options: Options,
+    media: Option<Arc<dyn media::Tools>>,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     sender: mpsc::UnboundedSender<Value>,
@@ -232,8 +235,30 @@ pub struct Session {
 impl Session {
     /// Starts `codex app-server --stdio` with `options`; `send` performs the handshake and starts the turn.
     pub fn start(options: &Options) -> std::io::Result<Arc<Self>> {
+        Self::launch(options, None)
+    }
+
+    /// A new read-only turn. Its tools take a selected excerpt, never arbitrary paths.
+    pub(crate) fn start_media(
+        binary: &Path,
+        cwd: &Path,
+        instructions: &str,
+        tools: Arc<dyn media::Tools>,
+    ) -> std::io::Result<Arc<Self>> {
+        let mut options = Options::base(binary, cwd, API_MODEL, instructions, "", None);
+        options.effort = media::EFFORT.to_owned();
+        Self::launch(&options, Some(tools))
+    }
+
+    fn launch(
+        options: &Options,
+        media: Option<Arc<dyn media::Tools>>,
+    ) -> std::io::Result<Arc<Self>> {
         let _ = std::fs::create_dir_all(&options.cwd);
         let mut command = tokio::process::Command::new(&options.binary);
+        if media.is_some() {
+            media::restrict(&mut command);
+        }
         command
             .args(["app-server", "--stdio"])
             .current_dir(&options.cwd)
@@ -267,6 +292,7 @@ impl Session {
                 Arc::clone(&waiting),
                 Arc::clone(&thread_id),
                 Arc::clone(&turn_id),
+                media.clone(),
             ));
         } else {
             let _ = sender.send(json!({ "method": "edit/eof" }));
@@ -294,6 +320,7 @@ impl Session {
         let translator = Translator::new(options.model.clone(), Arc::clone(&thread_id));
         Ok(Arc::new(Self {
             options: options.clone(),
+            media,
             stdin,
             events: tokio::sync::Mutex::new(receiver),
             sender,
@@ -359,7 +386,7 @@ impl Session {
             "initialize",
             json!({
                 "clientInfo": { "name": "edit", "title": "Edit", "version": "0.0.0" },
-                "capabilities": null,
+                "capabilities": self.media.as_ref().map(|_| json!({"experimentalApi":true})),
             }),
         )
         .await?;
@@ -371,7 +398,18 @@ impl Session {
             }
         }
         let config = json!({ "mcp_servers": { "edit": edit } });
-        let thread = if let Some(resume) = &self.options.resume {
+        let thread = if let Some(tools) = &self.media {
+            let settings = self
+                .request("config/read", json!({"cwd": self.options.cwd}))
+                .await?;
+            let config = settings
+                .get("config")
+                .ok_or("Codex didn't return its configuration")?;
+            let params = media::start(&self.options, tools.as_ref(), config);
+            let thread = self.request("thread/start", params).await?;
+            media::validate(&thread)?;
+            thread
+        } else if let Some(resume) = &self.options.resume {
             self.request(
                 "thread/resume",
                 json!({
@@ -595,6 +633,7 @@ async fn read_events(
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     thread_id: Arc<Mutex<Option<String>>>,
     turn_id: Arc<Mutex<Option<String>>>,
+    media: Option<Arc<dyn media::Tools>>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -610,7 +649,11 @@ async fn read_events(
         if let Some(method) = value.get("method").and_then(Value::as_str) {
             if let Some(id) = value.get("id").cloned() {
                 let params = value.get("params").unwrap_or(&Value::Null);
-                let answer = match server_response(method, params) {
+                let response = match &media {
+                    Some(tools) => media::respond(tools.as_ref(), method, params).await,
+                    None => server_response(method, params),
+                };
+                let answer = match response {
                     Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                     Err(message) => json!({
                         "jsonrpc": "2.0",
@@ -622,6 +665,9 @@ async fn read_events(
                     break;
                 }
             } else {
+                if let Some(tools) = &media {
+                    tools.observe(method, value.get("params").unwrap_or(&Value::Null));
+                }
                 if method == "thread/started" {
                     if let Some(id) = value
                         .get("params")

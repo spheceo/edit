@@ -41,31 +41,37 @@ pub(super) fn restrict(command: &mut tokio::process::Command) {
 }
 
 pub(super) fn start(options: &Options, tools: &dyn Tools, inherited: &Value) -> Value {
-    let mut config = json!({
-        "web_search": "disabled", "model_reasoning_effort": EFFORT,
-        "apps": { "_default": { "enabled": false }, "connector_openai_video_tool": { "enabled": true } },
-        "features": {}, "mcp_servers": {},
-    });
-    for key in OFF {
-        config["features"][*key] = json!(false);
-    }
     // Thread config merges by key. Explicitly switch off any servers the person
     // uses for coding, as well as apps they enabled individually.
-    for group in ["mcp_servers", "apps"] {
+    let disabled = |group: &str| {
+        let mut out = serde_json::Map::new();
         if let Some(entries) = inherited.get(group).and_then(Value::as_object) {
             for name in entries.keys() {
-                if group != "apps" || name != "connector_openai_video_tool" {
-                    config[group][name] = json!({ "enabled": false });
-                }
+                out.insert(name.clone(), json!({ "enabled": false }));
             }
         }
-    }
+        out
+    };
+    let mut apps = disabled("apps");
+    apps.insert("_default".into(), json!({"enabled":false}));
+    apps.insert(
+        "connector_openai_video_tool".into(),
+        json!({"enabled":true}),
+    );
+    let features: serde_json::Map<_, _> = OFF
+        .iter()
+        .map(|key| ((*key).into(), Value::Bool(false)))
+        .collect();
     // The video connector needs the local environment to resolve its file input.
     // Shell, editor tools, hooks and web search remain disabled.
     json!({
         "model": API_MODEL, "allowProviderModelFallback": false, "cwd": options.cwd,
         "approvalPolicy": "never", "sandbox": "read-only",
-        "config": config, "baseInstructions": options.instructions, "ephemeral": true,
+        "config": {
+            "web_search": "disabled", "model_reasoning_effort": EFFORT,
+            "apps": apps, "features": features, "mcp_servers": disabled("mcp_servers"),
+        },
+        "baseInstructions": options.instructions, "ephemeral": true,
         "dynamicTools": tools.specs(),
     })
 }

@@ -12,6 +12,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+// Keep working paths and coordinates typed until the preview has been published.
+// The agent can ask for a crop but never supplies a file name or a rectangle.
+#[derive(Clone)]
+struct Repair {
+    file: PathBuf,
+    bbox: [u32; 4],
+    corner: &'static str,
+    pixels: usize,
+    info: edit_engine::media::Probe,
+    encoder: &'static str,
+    detect_ms: u128,
+    render_ms: u128,
+    astra: Option<Value>,
+}
+
 fn range(start: f64, end: f64, duration: f64) -> Result<(), String> {
     if !duration.is_finite()
         || start < 0.0
@@ -61,7 +76,7 @@ pub(crate) async fn preview(
     };
     let input = scratch.path().join("before.mp4");
     let prepare_ms = started.elapsed().as_millis();
-    let mut result = if with_astra {
+    let result = if with_astra {
         astra::run(&app, input, cancel).await?
     } else {
         tokio::task::spawn_blocking(move || repair(input, &cancel, None))
@@ -78,15 +93,17 @@ pub(crate) async fn preview(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-    result["before"] = json!(dir.join("before.mp4"));
-    result["file"] = json!(dir.join("after.mp4"));
-    result["sourceRange"] = json!(span);
-    result["prepareMs"] = json!(prepare_ms);
-    result["totalMs"] = json!(started.elapsed().as_millis());
-    Ok(result)
+    Ok(json!({
+        "before":dir.join("before.mp4"), "file":dir.join("after.mp4"), "sourceRange":span,
+        "bbox":result.bbox, "corner":result.corner, "pixels":result.pixels,
+        "width":result.info.width, "height":result.info.height,
+        "fps":result.info.fps, "duration":result.info.duration, "encoder":result.encoder,
+        "prepareMs":prepare_ms, "detectMs":result.detect_ms, "renderMs":result.render_ms,
+        "totalMs":started.elapsed().as_millis(), "astra":result.astra,
+    }))
 }
 
-fn repair(input: PathBuf, cancel: &AtomicBool, expected: Option<&str>) -> Result<Value, String> {
+fn repair(input: PathBuf, cancel: &AtomicBool, expected: Option<&str>) -> Result<Repair, String> {
     let dir = input.parent().ok_or("missing preview folder")?;
     let output = dir.join("after.mp4");
     let start = Instant::now();
@@ -103,16 +120,20 @@ fn repair(input: PathBuf, cancel: &AtomicBool, expected: Option<&str>) -> Result
     if expected.is_some_and(|candidate| candidate != corner) {
         return Err("Astra and Edit disagree about the logo position. No repair was made.".into());
     }
-    let count = mark.pixels.len();
     let _lease = crate::encoder::background_blocking(|| cancel.load(Ordering::Acquire))?;
     let render = Instant::now();
     let encoder = watermark::render(&input, &output, &mark, cancel)?;
-    let finished = edit_engine::media::probe(&output)?;
-    Ok(
-        json!({"file":output,"bbox":bbox,"corner":corner,"pixels":count,"width":finished.width,
-        "height":finished.height,"fps":finished.fps,"duration":finished.duration,"encoder":encoder.name(),
-        "detectMs":detect_ms,"renderMs":render.elapsed().as_millis()}),
-    )
+    Ok(Repair {
+        info: edit_engine::media::probe(&output)?,
+        file: output,
+        bbox: [bbox.0, bbox.1, bbox.2, bbox.3].map(|n| n as u32),
+        corner,
+        pixels: mark.pixels.len(),
+        encoder: encoder.name(),
+        detect_ms,
+        render_ms: render.elapsed().as_millis(),
+        astra: None,
+    })
 }
 
 #[cfg(test)]

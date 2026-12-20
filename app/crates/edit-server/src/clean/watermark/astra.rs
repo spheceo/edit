@@ -44,7 +44,7 @@ struct Trial {
     input: PathBuf,
     info: edit_engine::media::Probe,
     cancel: Arc<AtomicBool>,
-    result: OnceCell<Result<Value, String>>,
+    result: OnceCell<Result<Repair, String>>,
     audit: Mutex<Audit>,
 }
 
@@ -62,7 +62,7 @@ impl Trial {
             .await;
         let made = made.as_ref().map_err(Clone::clone)?;
         Ok(
-            json!({"type":"inputText","text": format!("Repair ready. Box in pixels [left, top, right, bottom] {}. Inspect the repaired frames using 'after'.", made["bbox"])}),
+            json!({"type":"inputText","text": format!("Repair ready. Box in pixels [left, top, right, bottom] {:?}. Inspect the repaired frames using 'after'.", made.bbox)}),
         )
     }
 
@@ -74,13 +74,12 @@ impl Trial {
         };
         let result = self.result.get().and_then(|r| r.as_ref().ok());
         let path = if after {
-            result
-                .and_then(|v| v.get("file"))
-                .and_then(Value::as_str)
-                .ok_or("No repaired copy yet.")?
+            &result.ok_or("No repaired copy yet.")?.file
         } else {
-            self.input.to_str().ok_or("Invalid excerpt path")?
-        };
+            &self.input
+        }
+        .to_str()
+        .ok_or("Invalid excerpt path")?;
         let (time, flags) = if audio {
             let t = args
                 .get("start")
@@ -130,10 +129,7 @@ impl Trial {
             .map(str::to_owned)
             .into();
             if args.get("detail").and_then(Value::as_bool) == Some(true) {
-                let [x, y, r, b]: [u32; 4] = serde_json::from_value(
-                    result.ok_or("Detail is available after repair")?["bbox"].clone(),
-                )
-                .map_err(|e| e.to_string())?;
+                let [x, y, r, b] = result.ok_or("Detail is available after repair")?.bbox;
                 let (x, y) = (x.saturating_sub(48), y.saturating_sub(48));
                 let (w, h) = (
                     (r + 48).min(self.info.width) - x,
@@ -249,22 +245,28 @@ impl media::Tools for Trial {
         let Some(name) = item.get("tool").and_then(Value::as_str) else {
             return;
         };
-        let ok = item["status"] == "completed"
-            && item["success"] != false
-            && item["result"]["isError"] != true;
+        let ok = item.get("status").and_then(Value::as_str) == Some("completed")
+            && item.get("success").and_then(Value::as_bool) != Some(false)
+            && item.pointer("/result/isError").and_then(Value::as_bool) != Some(true);
         crate::diag::info(
             "watermark",
             &format!("Astra {name} {}", if ok { "completed" } else { "failed" }),
         );
         let mut audit = self.audit.lock();
         audit.viewed |= ok
-            && name.ends_with("video_view")
-            && item["server"] == "codex_apps"
+            && name == "video_understanding.video_view"
+            && item.get("server").and_then(Value::as_str) == Some("codex_apps")
             && item
                 .pointer("/result/content")
                 .and_then(Value::as_array)
-                .is_some_and(|parts| parts.iter().any(|p| p["type"] == "image"));
-        let mut call = json!({"tool":name,"ok":ok});
+                .is_some_and(|parts| {
+                    parts
+                        .iter()
+                        .any(|p| p.get("type").and_then(Value::as_str) == Some("image"))
+                });
+        let mut call = serde_json::Map::new();
+        call.insert("tool".into(), json!(name));
+        call.insert("ok".into(), json!(ok));
         for key in [
             "version",
             "frame",
@@ -275,11 +277,11 @@ impl media::Tools for Trial {
             "end",
             "fps",
         ] {
-            if let Some(value) = item["arguments"].get(key) {
-                call[key] = value.clone();
+            if let Some(value) = item.get("arguments").and_then(|args| args.get(key)) {
+                call.insert(key.into(), value.clone());
             }
         }
-        audit.calls.push(call);
+        audit.calls.push(Value::Object(call));
     }
 }
 
@@ -287,7 +289,7 @@ pub(super) async fn run(
     app: &App,
     input: PathBuf,
     cancel: Arc<AtomicBool>,
-) -> Result<Value, String> {
+) -> Result<Repair, String> {
     let binary = app.agent.binary_codex().await.ok_or(codex::NOT_INSTALLED)?;
     let source = input.clone();
     let info = tokio::task::spawn_blocking(move || edit_engine::media::probe(&source))
@@ -308,11 +310,14 @@ pub(super) async fn run(
     let turn = async {
         session.send(&ask).await?;
         while let Some(event) = session.next().await {
-            if event["type"] == "result" {
+            if event.get("type").and_then(Value::as_str) == Some("result") {
                 if let Some(error) = codex::result_error(&event) {
                     return Err(error);
                 }
-                return Ok(event["result"].clone());
+                return event
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| "Codex returned no review".to_owned());
             }
         }
         Err("Codex closed before the review ended".into())
@@ -338,7 +343,11 @@ pub(super) async fn run(
     if !audit.checked {
         return Err(format!("Astra did not inspect the repair. {summary}"));
     }
-    made["astra"] = json!({"model":codex::API_MODEL, "effort":media::EFFORT, "review":summary,"durationMs":start.elapsed().as_millis(),"usage":audit.usage,"peakRequestInputTokens":audit.peak_input,"calls":audit.calls});
+    made.astra = Some(json!({
+        "model":codex::API_MODEL, "effort":media::EFFORT, "review":summary,
+        "durationMs":start.elapsed().as_millis(),"usage":audit.usage,
+        "peakRequestInputTokens":audit.peak_input,"calls":audit.calls,
+    }));
     Ok(made)
 }
 
@@ -370,8 +379,28 @@ mod tests {
         let names: Vec<_> = trial.specs().iter().map(|v| v["name"].clone()).collect();
         assert_eq!(names, ["repair_watermark", "inspect_frame", "listen"]);
         let request = json!({"corner":"bottom-left"});
+        for (server, tool, failed) in [
+            ("codex_apps", "another.video_view", false),
+            ("other", "video_understanding.video_view", false),
+            ("codex_apps", "video_understanding.video_view", true),
+        ] {
+            trial.observe(
+                "item/completed",
+                &json!({"item": {
+                    "tool":tool, "server":server, "status":"completed",
+                    "result":{"isError":failed, "content":[{"type":"image"}]}
+                }}),
+            );
+            assert!(!trial.audit.lock().viewed);
+        }
         for part in ["text", "audio", "image"] {
-            trial.observe("item/completed",&json!({"item":{"tool":"video_understanding.video_view","server":"codex_apps","status":"completed","result":{"content":[{"type":part}]}}}));
+            trial.observe(
+                "item/completed",
+                &json!({"item": {
+                    "tool":"video_understanding.video_view","server":"codex_apps",
+                    "status":"completed", "result":{"content":[{"type":part}]}
+                }}),
+            );
             if part != "image" {
                 assert!(trial
                     .call("repair_watermark", request.clone())

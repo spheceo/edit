@@ -208,7 +208,7 @@ mod tests {
             pixels: (72..98)
                 .flat_map(|y| {
                     (12..40)
-                        .filter(move |&x| x < 18 || y < 78 || y >= 92)
+                        .filter(move |&x| x < 18 || !(78..92).contains(&y))
                         .map(move |x| y * 160 + x)
                 })
                 .collect(),

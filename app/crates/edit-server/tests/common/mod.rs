@@ -96,11 +96,7 @@ impl Answer {
 
 impl Client {
     pub fn open(home: &Home) -> Self {
-        Self::configured(home.config())
-    }
-
-    pub fn configured(config: Config) -> Self {
-        let app = App::open(&config).unwrap();
+        let app = App::open(&home.config()).unwrap();
         // Tests never ask the real Claude: a test that needs an answer sets its own stand-in.
         app.asks
             .stand_in(Arc::new(|question: &edit_server::ask_claude::Question| {

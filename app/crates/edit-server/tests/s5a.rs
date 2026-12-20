@@ -647,10 +647,7 @@ async fn mock() -> (String, Shared) {
 
 /// An Edit on a temporary home with the cloud on (a relay token), asking the mock, with short waits.
 fn open(home: &Home, base: &str, start: bool) -> Client {
-    configured(Client::open(home), base, start)
-}
-
-fn configured(client: Client, base: &str, start: bool) -> Client {
+    let client = Client::open(home);
     let app = &client.app;
     app.accounts.configure(|settings| {
         settings.url = base.to_owned();
@@ -1030,19 +1027,9 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
         return;
     }
     let _turn = SERIAL.lock().await;
-    let timer = std::time::Instant::now();
     let (base, world) = mock().await;
     let home = Home::new();
-    // The editor's playback URL is opened outside the mock router too. Give the media reader a
-    // real loopback server, so it can see the missing object instead of connecting to port zero.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut config = home.config();
-    config.port = listener.local_addr().unwrap().port();
-    let client = configured(Client::configured(config), &base, true);
-    let router = client.router.clone();
-    let _reader = Viewer(tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    }));
+    let client = open(&home, &base, true);
     let app = &client.app;
     let id = client.new_project("A missing graphic").await;
     let name = "title";
@@ -1095,7 +1082,6 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
                 == Some(true)
     })
     .await;
-    eprintln!("graphic lease released {:?}", timer.elapsed());
     let reader = cloud_media::reader_url(app, &key, "title.mp4");
     let reader = reqwest::Url::parse(&reader).unwrap().path().to_owned();
     assert_eq!(
@@ -1103,7 +1089,6 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
         StatusCode::NOT_FOUND
     );
 
-    eprintln!("graphic missing block {:?}", timer.elapsed());
     // The agent can inspect the reference even though the project's shared video is missing.
     for (tool, args) in [
         ("look_at_media", json!({"media_id":"m1","times":[0.0]})),
@@ -1112,7 +1097,6 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
         let look = client.post(&format!("/mcp?project={id}&by=edit"), json!({
             "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}
         })).await;
-        eprintln!("graphic inspected {tool} {:?}", timer.elapsed());
         assert_eq!(look.status, StatusCode::OK, "{}", look.text());
         let answer = look.json();
         assert_eq!(
@@ -1131,7 +1115,6 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
     assert_eq!(uploads(), 0);
     assert!(edit_server::effects::render::under_way(app).is_empty());
 
-    eprintln!("graphic inspection complete {:?}", timer.elapsed());
     let _view = view(&client, &id, "holder");
     until("the editor's lease", || {
         app.cloud_projects
@@ -1139,24 +1122,14 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
             == Some(true)
     })
     .await;
-    eprintln!("graphic lease acquired {:?}", timer.elapsed());
     // A block's 404 by itself queues the redraw, even if no player retries the request.
     let missing = cloud_media::fetch_whole_copy(app, &key).await.unwrap_err();
     assert!(missing.message().contains("404"), "{missing:?}");
-    eprintln!("graphic whole copy returned {:?}", timer.elapsed());
     // A real render and encode: a busy Mac runner takes past `PATIENCE`.
-    let mut last = Vec::new();
     until_within(
         "the redraw uploaded at the key the project names",
         Duration::from_secs(180),
-        || {
-            let status = edit_server::effects::render::under_way(app);
-            if status != last {
-                eprintln!("graphic status {status:?} {:?}", timer.elapsed());
-                last = status;
-            }
-            world.lock().unwrap().objects.contains_key(&key)
-        },
+        || world.lock().unwrap().objects.contains_key(&key),
     )
     .await;
     until("the redraw finished placing", || {
@@ -1168,12 +1141,6 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
             && edit_server::effects::render::under_way(app).is_empty()
     })
     .await;
-    eprintln!("graphic redrawn {:?}", timer.elapsed());
-    for line in edit_server::diag::lines(100) {
-        if line.area == "effects" {
-            eprintln!("graphic diag {} {}", line.at, line.message);
-        }
-    }
     let live = project_of(&client, &id).unwrap();
     assert_eq!(live.media[0].effect_key.as_deref(), Some(code.as_str()));
     assert_eq!(live.media[0].cloud.as_ref().unwrap().original, key);
@@ -1183,7 +1150,6 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
         StatusCode::PARTIAL_CONTENT
     );
 
-    eprintln!("graphic served redraw {:?}", timer.elapsed());
     world.lock().unwrap().objects.remove(&key);
     std::fs::remove_file(edit_server::effect_cloud::cache_path(
         &app.store.cache_dir(),
@@ -1198,7 +1164,6 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
         ranged(&client, &preview, "bytes=0-99").await.status,
         StatusCode::NOT_FOUND
     );
-    eprintln!("graphic duplicate rejected {:?}", timer.elapsed());
     // A new queue entry or upload would make this wait finish early.
     assert!(tokio::time::timeout(Duration::from_secs(1), async {
         loop {

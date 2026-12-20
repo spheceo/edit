@@ -328,29 +328,8 @@ impl Ticket {
         while !render.cancelled() {
             let changed = self.turns.updated.notified();
             let machine = app.scheduler.changed.notified();
-            let (mut active, paused) = app.agent.heavy_projects();
-            active.extend(app.platform.cleaner.recent(crate::files::now_ms()));
-            active.sort();
-            active.dedup();
-            let view = app.scheduler.snapshot(app);
-            {
-                let mut line = self.turns.line.lock();
-                if line.admit_if(self.id, Instant::now(), &active, |project, urgent| {
-                    !paused.contains(project) && !view.holds_render(urgent, false)
-                }) {
-                    let urgent = line.requests.get(&self.id).is_some_and(|r| line.urgent(r));
-                    // Admission also checks the shared budget atomically: a clean
-                    // may have just taken the last free place.
-                    if let Some(lease) =
-                        app.scheduler
-                            .render(&active, &render.project, &render.name, urgent)
-                    {
-                        *self.heavy.lock() = Some(lease);
-                        self.turns.wake();
-                        return true;
-                    }
-                    line.release(self.id, Instant::now());
-                }
+            if self.try_take(app, &render.project, &render.name) {
+                return true;
             }
             tokio::select! {
                 _=changed=>{},
@@ -358,6 +337,30 @@ impl Ticket {
                 _=tokio::time::sleep(Duration::from_secs(1))=>{},
             }
         }
+        false
+    }
+
+    fn try_take(&self, app: &crate::App, project: &str, name: &str) -> bool {
+        let (agents, paused) = app.agent.heavy_projects();
+        // Viewing a project boosts its place in the queue. Only running agents use a worker
+        // slot, or a single-slot Mac can never render while the editor sends heartbeats.
+        let mut priority = app.platform.cleaner.recent(crate::files::now_ms());
+        priority.extend(agents.iter().cloned());
+        let view = app.scheduler.snapshot(app);
+        let mut line = self.turns.line.lock();
+        if !line.admit_if(self.id, Instant::now(), &priority, |project, urgent| {
+            !paused.contains(project) && !view.holds_render(urgent, false)
+        }) {
+            return false;
+        }
+        let urgent = line.requests.get(&self.id).is_some_and(|r| line.urgent(r));
+        // Check the shared budget atomically too. A clean may have taken the last free place.
+        if let Some(lease) = app.scheduler.render(&agents, project, name, urgent) {
+            *self.heavy.lock() = Some(lease);
+            self.turns.wake();
+            return true;
+        }
+        line.release(self.id, Instant::now());
         false
     }
 
@@ -419,6 +422,30 @@ mod tests {
         assert!(hold.defer(true, false, true, waited));
         assert!(hold.defer(true, false, true, waited + Duration::from_secs(4)));
         assert!(!hold.defer(true, true, true, waited + Duration::from_secs(5)));
+    }
+
+    #[tokio::test]
+    async fn recent_projects_get_priority_without_taking_worker_slots() {
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
+        // At least as many recent projects as worker slots, on any machine.
+        for project in ["open", "b", "c", "d"] {
+            app.platform
+                .cleaner
+                .worked_on(project, crate::files::now_ms());
+        }
+        let turns = Arc::new(Turns::default());
+        let first = turns.register("idle", "map", false);
+        let viewed = turns.register("open", "title", false);
+        let exports: Vec<_> = (0..4)
+            .map(|_| app.scheduler.export("other", "Film"))
+            .collect();
+        assert!(!viewed.try_take(&app, "open", "title"));
+        drop(exports);
+        assert!(!first.try_take(&app, "idle", "map"));
+        assert!(viewed.try_take(&app, "open", "title"));
+        drop(viewed);
+        assert!(first.try_take(&app, "idle", "map"));
     }
 
     #[test]

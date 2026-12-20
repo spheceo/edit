@@ -1,0 +1,9 @@
+name: Time Check
+on:
+  push:
+    branches: [ci/faster-nightlies]
+permissions:
+  contents: read
+jobs:
+  check:
+    uses: ./.github/workflows/check.yml

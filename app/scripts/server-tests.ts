@@ -38,7 +38,7 @@ async function run() {
   for (let test = pending.shift(); test; test = pending.shift()) {
     const started = performance.now();
     console.log(`Starting ${test.name}`);
-    const proc = Bun.spawn([test.path], { cwd: test.cwd, stdout: "pipe", stderr: "inherit" });
+    const proc = Bun.spawn(test.name === "s5a" ? [test.path, "--show-output"] : [test.path], { cwd: test.cwd, stdout: "pipe", stderr: "inherit" });
     const log = await new Response(proc.stdout).text();
     const status = await proc.exited;
     console.log(`::group::${test.name} (${((performance.now() - started) / 1000).toFixed(1)} s)`);

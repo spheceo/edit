@@ -9,7 +9,7 @@
 // and a pick in it holds for it (`projects`). Scripts and ideas keep one pick
 // for all (`revision`). Thumbnails stay on Opus. An Edit V2 chat offers every
 // model at any time (Fable 5.2 among them, and OpenCode's DeepSeek V4.1 Flash
-// 1214 and GLM-5.3-Flash) and thinks at its own level (high until they pick).
+// and GLM-5.3-Flash) and thinks at its own level (high until they pick).
 // The chats show the name of whichever answers next.
 
 export interface ClaudeModel {
@@ -24,7 +24,7 @@ export const SONNET: ClaudeModel = { id: "claude-sonnet-5-5", name: "Sonnet 5.5"
 /** Edit V2's: it writes the graphics as code, which is what Fable did best in the session that proved the idea (Sphe, Nov 11: "for edit v2, let us use fable 5.2 high"). */
 export const FABLE: ClaudeModel = { id: "claude-fable-5-2", name: "Fable 5.2" };
 /** OpenCode's cheap models, offered in an edit chat beside the Claude ones. */
-export const DEEPSEEK: ClaudeModel = { id: "opencode-go/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash 1214" };
+export const DEEPSEEK: ClaudeModel = { id: "opencode-go/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" };
 export const GLM: ClaudeModel = { id: "opencode-go/glm-5.3-flash", name: "GLM-5.3-Flash" };
 
 /** Every build. */

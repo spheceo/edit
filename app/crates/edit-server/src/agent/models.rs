@@ -31,7 +31,7 @@ pub const FABLE: ClaudeModel = ClaudeModel {
 /// OpenCode's two cheap models, offered in an edit's chat beside the Claude ones.
 pub const DEEPSEEK: ClaudeModel = ClaudeModel {
     id: crate::opencode::DEEPSEEK,
-    name: "DeepSeek V4.1 Flash 1214",
+    name: "DeepSeek V4.1 Flash",
 };
 pub const GLM: ClaudeModel = ClaudeModel {
     id: crate::opencode::GLM,
@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(name_of("claude-fable-5-2"), "Fable 5.2");
         assert_eq!(name_of("claude-sonnet-4"), "Sonnet 5.5");
         assert_eq!(name_of("opus"), "Opus 5.5");
-        assert_eq!(name_of(DEEPSEEK.id), "DeepSeek V4.1 Flash 1214");
+        assert_eq!(name_of(DEEPSEEK.id), "DeepSeek V4.1 Flash");
         assert_eq!(name_of(GLM.id), "GLM-5.3-Flash");
     }
 

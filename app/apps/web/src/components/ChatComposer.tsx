@@ -23,7 +23,7 @@ import { usePinChat } from "../lib/chatScroll";
 import { takeReturned, useReturnedOf } from "../lib/sentNow";
 import { formatBytes } from "../lib/time";
 import { useEditor } from "../lib/store";
-import { ClaudeMark } from "./ClaudeMark";
+import { ModelMark } from "./ModelMarks";
 import { BUILD_MODEL, DEFAULT_EFFORT, EFFORTS, effortName, EDIT_EFFORT, EDIT_MODELS, modelFor, projectModel, REVISION_MODELS } from "@edit/types/models";
 import { loadModelChoice, pickModel, pickProjectModel, useModelChoice } from "../lib/models";
 import { cx, ProgressRing } from "./ui";
@@ -795,7 +795,7 @@ const EASE = [0.2, 0, 0, 1] as const;
 function ModelPill({ name }: { name: string }) {
   return (
     <motion.span layout transition={{ layout: { duration: 0.3, ease: EASE } }} className="flex h-7 items-center gap-1.5 overflow-hidden rounded-full bg-white/[0.08] px-2.5 text-[11.5px] font-medium text-secondary">
-      {/\b(Opus|Sonnet|Haiku|Fable|Claude)\b/u.test(name) && <ClaudeMark size={12} />}
+      <ModelMark name={name} size={12} />
       <RollingName name={name} />
     </motion.span>
   );
@@ -855,7 +855,7 @@ function ModelMenu({ name: given, revising, editChat = false, project }: { name?
           open ? "bg-white/[0.14] text-fg" : "bg-white/[0.08] text-secondary hover:bg-white/[0.14] hover:text-fg",
         )}
       >
-        {!model.startsWith("opencode") && <ClaudeMark size={12} />}
+        <ModelMark id={model} size={12} />
         <RollingName name={name} />
         <span className="text-[#5b5b64]">·</span>
         <RollingName name={effortName(effort)} />
@@ -876,7 +876,7 @@ function ModelMenu({ name: given, revising, editChat = false, project }: { name?
                 {models.map((one) => (
                   <button key={one.id} type="button" role="menuitemradio" aria-checked={model === one.id} className={row} onClick={() => pick(one.id)}>
                     {tick(model === one.id)}
-                    {!one.id.startsWith("opencode") && <ClaudeMark size={13} />}
+                    <ModelMark id={one.id} size={13} />
                     {one.name}
                   </button>
                 ))}

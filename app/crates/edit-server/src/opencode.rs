@@ -53,7 +53,7 @@ pub fn is_model(id: &str) -> bool {
 /// The model's name as the menu shows it, or `None` for a Claude model.
 pub fn name_of(id: &str) -> Option<&'static str> {
     match id {
-        DEEPSEEK => Some("DeepSeek V4.1 Flash 1214"),
+        DEEPSEEK => Some("DeepSeek V4.1 Flash"),
         GLM => Some("GLM-5.3-Flash"),
         _ => None,
     }

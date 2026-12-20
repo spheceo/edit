@@ -37,6 +37,10 @@ pub const GLM: ClaudeModel = ClaudeModel {
     id: crate::opencode::GLM,
     name: "GLM-5.3-Flash",
 };
+pub const MUSE: ClaudeModel = ClaudeModel {
+    id: crate::opencode::MUSE,
+    name: "Muse Ember 1.1",
+};
 
 /// What a revision can be asked of, in the menu's order.
 pub const REVISION_MODELS: [ClaudeModel; 2] = [OPUS, SONNET];
@@ -47,7 +51,7 @@ pub const DEFAULT_EFFORT: &str = "medium";
 pub const EDIT_MODEL: ClaudeModel = OPUS;
 pub const EDIT_EFFORT: &str = "high";
 /// Models available in an edit chat at any time, in menu order.
-pub const EDIT_MODELS: [ClaudeModel; 5] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM];
+pub const EDIT_MODELS: [ClaudeModel; 6] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM, MUSE];
 /// How many projects' picks are kept (the oldest go first).
 pub const PROJECT_PICKS: usize = 500;
 
@@ -230,7 +234,7 @@ pub fn rows(models: &[Value]) -> Vec<ModelRow> {
 
 /// The OpenCode models the edit chat menu offers, as `edit models` lists them beside Claude Code's.
 pub fn opencode_rows() -> Vec<ModelRow> {
-    [DEEPSEEK, GLM]
+    [DEEPSEEK, GLM, MUSE]
         .into_iter()
         .map(|model| ModelRow {
             alias: model.id.to_owned(),
@@ -520,6 +524,7 @@ mod tests {
         assert_eq!(name_of("opus"), "Opus 5.5");
         assert_eq!(name_of(DEEPSEEK.id), "DeepSeek V4.1 Flash");
         assert_eq!(name_of(GLM.id), "GLM-5.3-Flash");
+        assert_eq!(name_of(MUSE.id), "Muse Ember 1.1");
     }
 
     fn listed() -> Vec<Value> {

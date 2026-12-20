@@ -30,7 +30,8 @@ use crate::files::now_ms;
 /// The two OpenCode models Edit offers in an edit chat.
 pub const DEEPSEEK: &str = "opencode-go/deepseek-v4.1-flash";
 pub const GLM: &str = "opencode-go/glm-5.3-flash";
-pub const MODELS: [&str; 2] = [DEEPSEEK, GLM];
+pub const MUSE: &str = "opencode-go/muse-ember-1.1";
+pub const MODELS: [&str; 3] = [DEEPSEEK, GLM, MUSE];
 
 /// Said when there's no `opencode` to start.
 pub const NOT_INSTALLED: &str =
@@ -55,13 +56,24 @@ pub fn name_of(id: &str) -> Option<&'static str> {
     match id {
         DEEPSEEK => Some("DeepSeek V4.1 Flash"),
         GLM => Some("GLM-5.3-Flash"),
+        MUSE => Some("Muse Ember 1.1"),
         _ => None,
     }
 }
 
-/// The OpenCode reasoning variant Edit's effort level asks for. Both models offer low, high and max; medium and
-/// xhigh land on the nearest level they do offer.
-pub fn variant_for_effort(effort: &str) -> &'static str {
+/// The OpenCode reasoning variant Edit's effort level asks for. DeepSeek and GLM offer low, high and max, so medium
+/// and xhigh land on the nearest level they do offer; Muse Ember offers low, medium, high and xhigh directly.
+pub fn variant_for_effort(model: &str, effort: &str) -> &'static str {
+    if model == MUSE {
+        return match effort {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" => "xhigh",
+            "max" => "max",
+            _ => "low",
+        };
+    }
     match effort {
         "max" => "max",
         "high" | "xhigh" => "high",
@@ -71,7 +83,7 @@ pub fn variant_for_effort(effort: &str) -> &'static str {
 
 /// `provider/model#variant` as `--model` takes it.
 pub fn selector(model: &str, effort: &str) -> String {
-    format!("{model}#{}", variant_for_effort(effort))
+    format!("{model}#{}", variant_for_effort(model, effort))
 }
 
 // ---------------------------------------------------------------------------------------------------- finding it
@@ -968,10 +980,16 @@ mod tests {
             "opencode-go/deepseek-v4.1-flash#high"
         );
         assert_eq!(selector(GLM, "max"), "opencode-go/glm-5.3-flash#max");
+        assert_eq!(selector(MUSE, "low"), "opencode-go/muse-ember-1.1#low");
+        assert_eq!(selector(MUSE, "medium"), "opencode-go/muse-ember-1.1#medium");
+        assert_eq!(selector(MUSE, "high"), "opencode-go/muse-ember-1.1#high");
+        assert_eq!(selector(MUSE, "xhigh"), "opencode-go/muse-ember-1.1#xhigh");
         assert!(is_model(DEEPSEEK));
         assert!(is_model(GLM));
+        assert!(is_model(MUSE));
         assert!(!is_model(OPUS_FOR_TEST));
         assert_eq!(name_of(GLM), Some("GLM-5.3-Flash"));
+        assert_eq!(name_of(MUSE), Some("Muse Ember 1.1"));
     }
 
     const OPUS_FOR_TEST: &str = "claude-opus-5-5";

@@ -8,8 +8,8 @@
 // whatever was picked in another (Sphe, Nov 16: "Opus is for most things"),
 // and a pick in it holds for it (`projects`). Scripts and ideas keep one pick
 // for all (`revision`). Thumbnails stay on Opus. An Edit V2 chat offers every
-// model at any time (Fable 5.2 among them, and OpenCode's DeepSeek V4.1 Flash
-// and GLM-5.3-Flash) and thinks at its own level (high until they pick).
+// model at any time (Fable 5.2 among them, and OpenCode's DeepSeek V4.1 Flash,
+// GLM-5.3-Flash and Muse Ember 1.1) and thinks at its own level (high until they pick).
 // The chats show the name of whichever answers next.
 
 export interface ClaudeModel {
@@ -26,6 +26,7 @@ export const FABLE: ClaudeModel = { id: "claude-fable-5-2", name: "Fable 5.2" };
 /** OpenCode's cheap models, offered in an edit chat beside the Claude ones. */
 export const DEEPSEEK: ClaudeModel = { id: "opencode-go/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" };
 export const GLM: ClaudeModel = { id: "opencode-go/glm-5.3-flash", name: "GLM-5.3-Flash" };
+export const MUSE: ClaudeModel = { id: "opencode-go/muse-ember-1.1", name: "Muse Ember 1.1" };
 
 /** Every build. */
 export const BUILD_MODEL = OPUS;
@@ -42,7 +43,7 @@ export const DEFAULT_EFFORT: Effort = "medium";
 export const EDIT_MODEL = OPUS;
 export const EDIT_EFFORT: Effort = "high";
 /** Models available in an edit chat at any time, in menu order. */
-export const EDIT_MODELS: readonly ClaudeModel[] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM];
+export const EDIT_MODELS: readonly ClaudeModel[] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM, MUSE];
 
 /** The person's choice in the model menu. */
 export interface ModelChoice {

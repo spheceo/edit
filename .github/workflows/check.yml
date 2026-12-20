@@ -60,7 +60,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - id: keys
-        run: scripts/ci-keys.sh ${{ matrix.part != 'ts' && matrix.target || '' }} >> "$GITHUB_OUTPUT"
+        run: |
+          scripts/ci-keys.sh ${{ matrix.part != 'ts' && matrix.target || '' }} >> "$GITHUB_OUTPUT"
+          echo "graph=${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}" >> "$GITHUB_OUTPUT"
+          echo "generation=$((GITHUB_RUN_NUMBER / 20))" >> "$GITHUB_OUTPUT"
       # Only reuse passes on the same target, Rust release and inputs. The server pass includes the
       # executable acceptance runs against, even when only the UI changed.
       - id: passed
@@ -109,24 +112,25 @@ jobs:
           # The unit build finishes first but contains none of the window dependencies. Giving it the
           # same immutable key made the server rebuild Tauri and its dependencies on every cache hit.
           key: ${{ matrix.part == 'server' && 'server-window' || (matrix.part == 'ts' && 'app' || matrix.part) }}
-      # Keep rustc's incremental state for both server builds and Clippy. Rust-cache keeps dependencies
-      # only. Seed once per toolchain and dependency graph, then let rustc recheck changes from that seed.
-      # Saving several GB per push would evict the dependencies from the repository's cache.
+      # Keep the compiler's work for the two server builds and Clippy. Start with the most recent
+      # snapshot, then refresh it every 20 runs. Never refreshing repeats every change since the
+      # first build. Saving several GB per push would evict the dependencies. Cargo still runs.
       - if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/target/debug/incremental/edit_server-*
-          key: incremental-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}
-      # The optimised engine, command and integration suite are much smaller. Keep their state separately
-      # so a change to the test runner doesn't discard the server's compilation.
-      - if: startsWith(matrix.part, 'server') && steps.passed.outputs.cache-hit != 'true'
+          key: incremental-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ steps.keys.outputs.graph }}-${{ steps.keys.outputs.generation }}
+          restore-keys: incremental-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ steps.keys.outputs.graph }}
+      # The optimised engine, command and integration suite change less often. Keep their compiler
+      # state separately, including the engine's test build on days when the engine changes.
+      - if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true' && steps.engine.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             app/target/debug/incremental/edit_*-*
             !app/target/debug/incremental/edit_server-*
             app/target/debug/incremental/ci_suites-*
-          key: workspace-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml', 'app/scripts/server-tests.ts') }}
+          key: workspace-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ steps.keys.outputs.graph }}
       - if: (steps.acceptance.outputs.runs == 'true' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true'
         run: scripts/build-wasm.sh
       # Pinned, as in release.yml: what Edit is built and checked with.
@@ -169,9 +173,17 @@ jobs:
           set -euo pipefail
           case "${{ matrix.part }}" in
             rust)
-              just check-lints
-              if [ "${{ steps.engine.outputs.cache-hit }}" != true ]; then
-                scripts/watch-tests.sh just check-engine
+              if [ "${{ steps.engine.outputs.cache-hit }}" = true ]; then
+                just check-lints
+              else
+                # Cargo serialises the builds. Once the engine tests start, Clippy can use the
+                # build directory while those tests render. Wait for both even when one fails.
+                scripts/watch-tests.sh just check-engine &
+                engine=$!
+                lint=0
+                just check-lints || lint=$?
+                wait "$engine"
+                if [ "$lint" -ne 0 ]; then exit "$lint"; fi
                 touch .engine-passed
               fi ;;
             server)
@@ -188,6 +200,8 @@ jobs:
               just lint ;;
           esac
           if [ "${{ matrix.part }}" != ts ]; then touch .rust-passed; fi
+      - if: startsWith(matrix.part, 'server') && steps.passed.outputs.cache-hit != 'true'
+        run: python3 ../.github/object-count.py target/debug/incremental ../.git/HEAD
       # Saved as soon as the tests pass, not at the job's end: acceptance failing after it (a flake) doesn't throw
       # away a server that passed its tests, and its rerun starts from it.
       - if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true'

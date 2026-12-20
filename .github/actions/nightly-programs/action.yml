@@ -30,11 +30,21 @@ runs:
         workspaces: app
         shared-key: nightly-${{ inputs.target }}
         save-if: ${{ github.ref_type == 'branch' }}
-    - if: steps.programs.outputs.cache-hit != 'true'
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+    # A compiler snapshot is a starting point, never a finished program. Periodically refresh it
+    # from the latest build so rustc doesn't redo all the work since the first push forever.
+    - id: snapshot
+      if: steps.programs.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        echo "prefix=incremental-${{ inputs.target }}-nightly-${{ inputs.compiler }}-${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}" >> "$GITHUB_OUTPUT"
+        echo "generation=$((GITHUB_RUN_NUMBER / 20))" >> "$GITHUB_OUTPUT"
+    - id: incremental
+      if: steps.programs.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: app/target/${{ inputs.target }}/nightly/incremental/edit_*-*
-        key: incremental-${{ inputs.target }}-nightly-${{ inputs.compiler }}-${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}
+        key: ${{ steps.snapshot.outputs.prefix }}-${{ steps.snapshot.outputs.generation }}
+        restore-keys: ${{ steps.snapshot.outputs.prefix }}
     - if: steps.programs.outputs.cache-hit != 'true'
       shell: bash
       working-directory: app
@@ -46,3 +56,9 @@ runs:
       with:
         path: app/.nightly-programs
         key: ${{ steps.programs.outputs.cache-primary-key }}
+    # Another tag cannot read a tag's cache. Save only on the branch that warms future builds.
+    - if: steps.programs.outputs.cache-hit != 'true' && steps.incremental.outputs.cache-hit != 'true' && github.ref_type == 'branch'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: app/target/${{ inputs.target }}/nightly/incremental/edit_*-*
+        key: ${{ steps.incremental.outputs.cache-primary-key }}

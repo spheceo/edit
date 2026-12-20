@@ -7,3 +7,40 @@ permissions:
 jobs:
   check:
     uses: ./.github/workflows/check.yml
+  trace:
+    if: startsWith(github.event.head_commit.message, 'Trace ')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: keys
+        working-directory: app
+        run: scripts/ci-keys.sh ${{ matrix.target }} >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/nightly-programs
+        with:
+          target: ${{ matrix.target }}
+          native: ${{ steps.keys.outputs.native }}
+          compiler: ${{ steps.keys.outputs.compiler }}
+      # The real programs and caches are already saved. These private experimental binaries
+      # are never cached, signed, uploaded or published.
+      - name: Follow a one-line server change on the same runner
+        working-directory: app
+        env:
+          CARGO_INCREMENTAL: '1'
+          TRIPLE: ${{ matrix.target }}
+          NATIVE: ${{ steps.keys.outputs.native }}
+        run: |
+          set -euo pipefail
+          python3 ../.github/object-count.py "target/$TRIPLE/nightly/incremental" ../.git/HEAD
+          touch "$RUNNER_TEMP/stamp"
+          sed -i.bak 's/mismatched nightly UI/mismatched UI in the nightly/' crates/edit-server/src/package.rs
+          time scripts/build-release.sh "$TRIPLE" "$RUNNER_TEMP/recompiled" --nightly "$NATIVE-test"
+          python3 ../.github/object-count.py "target/$TRIPLE/nightly/incremental" "$RUNNER_TEMP/stamp"

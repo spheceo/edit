@@ -87,7 +87,6 @@ async function run() {
     const started = performance.now();
     console.log(`Starting ${test.name}`);
     const args = test.cases ? ["--exact", ...test.cases] : [];
-    if (test.name === "s5a") args.push("--show-output");
     const proc = Bun.spawn([test.path, ...args], { cwd: test.cwd, stdout: "pipe", stderr: "inherit" });
     const log = await new Response(proc.stdout).text();
     const status = await proc.exited;

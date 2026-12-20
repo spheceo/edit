@@ -4,6 +4,9 @@
 //! cover the strokes and their compression fringe. A locked shot or a strip such
 //! as a clock is not enough evidence to repair pixels.
 
+mod brush;
+pub use brush::Brush;
+
 use crate::mask::grow_set;
 use crate::{Detection, Frame, Kind};
 
@@ -16,8 +19,8 @@ pub fn fixed_logo(samples: &[Frame]) -> Option<Detection> {
         || samples.len() > 64
         || w < 64
         || h < 64
-        || w % 2 != 0
-        || h % 2 != 0
+        || !w.is_multiple_of(2)
+        || !h.is_multiple_of(2)
         || samples
             .iter()
             .any(|s| (s.w, s.h) != (w, h) || s.y.len() != len || s.uv.len() != len / 2)
@@ -119,7 +122,8 @@ pub fn fixed_logo(samples: &[Frame]) -> Option<Detection> {
         return None;
     }
     let ink = marks.pop()?;
-    let pixels = grow_set(&ink, w, h, unit.div_ceil(216));
+    let pixels = grow_set(&ink, w, h, unit.div_ceil(270));
+    let pixels = align_strokes(&pixels, w, h);
     let bbox = bounds(&pixels, w, h);
     let hash = crate::detect::fingerprint(&["fixed", &format!("{bbox:?}")]);
     Some(Detection {
@@ -140,6 +144,45 @@ fn bounds(px: &[usize], w: usize, h: usize) -> (usize, usize, usize, usize) {
         let (x, y) = (i % w, i / w);
         (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1))
     })
+}
+
+// Cover a full chroma sample at the fringe. Close seams one or two blocks wide
+// inside thick letters, where isolated dark pixels would puncture a bright scene.
+fn align_strokes(pixels: &[usize], width: usize, height: usize) -> Vec<usize> {
+    let (w, h) = (width / 2, height / 2);
+    let mut cells = vec![false; w * h];
+    for &p in pixels {
+        cells[p / width / 2 * w + p % width / 2] = true;
+    }
+    let gap = (width.min(height) / 540).clamp(1, 2);
+    for step in [1, w] {
+        for i in 0..cells.len() {
+            if !cells[i] {
+                continue;
+            }
+            let room = if step == 1 {
+                w - 1 - i % w
+            } else {
+                h - 1 - i / w
+            };
+            for n in 1..=(gap + 1).min(room) {
+                if cells[i + n * step] {
+                    for k in 1..n {
+                        cells[i + k * step] = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let mut result = Vec::with_capacity(pixels.len());
+    for (i, filled) in cells.into_iter().enumerate() {
+        if filled {
+            let p = i / w * 2 * width + i % w * 2;
+            result.extend([p, p + 1, p + width, p + width + 1]);
+        }
+    }
+    result
 }
 
 #[cfg(test)]

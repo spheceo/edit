@@ -958,13 +958,7 @@ async fn keyframe_before(path: &Path, time: f64) -> Result<f64, String> {
 
 /// Cuts `start..to` seconds of `source` into `out`: picture copied from the keyframe at `start` (or encoded), sound
 /// re-encoded to start with it.
-pub(crate) async fn cut(
-    source: &Path,
-    start: f64,
-    to: f64,
-    out: &Path,
-    copy: bool,
-) -> Result<(), String> {
+async fn cut(source: &Path, start: f64, to: f64, out: &Path, copy: bool) -> Result<(), String> {
     let mut argv: Vec<String> = [
         tool("ffmpeg").as_str(),
         "-v",

@@ -293,7 +293,7 @@ pub(super) async fn run(
     let info = tokio::task::spawn_blocking(move || edit_engine::media::probe(&source))
         .await
         .map_err(|e| e.to_string())??;
-    let ask = format!("Review this {:.3}s excerpt at {:.4} fps. It {} sound. Use up to {FRAMES} frame checks and {REPLAYS} replays. The video path is {}", info.duration, info.fps, if info.has_audio { "has" } else { "has no" }, input.display());
+    let ask = format!("Review this {:.3}s excerpt at {:.4} fps. It {} sound. Use up to {FRAMES} frame checks and {REPLAYS} replays. The video path is {}", info.duration, info.fps, if info.has_audio { "has" } else { "has no" }, input.with_file_name("overview.mp4").display());
     let cwd = input.parent().ok_or("Missing excerpt folder")?.to_owned();
     let trial = Arc::new(Trial {
         input,

@@ -5,6 +5,7 @@
 mod astra;
 
 use crate::App;
+use edit_engine::clean::watermark;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 fn range(start: f64, end: f64, duration: f64) -> Result<(), String> {
-    if start < 0.0
+    if !duration.is_finite()
+        || start < 0.0
         || !(0.0..=30.0 + 1e-8).contains(&(end - start))
         || end <= start
         || end > duration + 1e-6
@@ -32,27 +34,32 @@ pub(crate) async fn preview(
 ) -> Result<Value, String> {
     let started = Instant::now();
     let [start, end] = span;
-    let (path, dir) = {
+    let (scratch, dir) = {
         let app = app.clone();
+        let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             let live = app.store.get(&id).ok_or("no such project")?;
             let original = super::resolve_original_media(&live.project, &media)?;
             range(start, end, original.duration)?;
             let path = PathBuf::from(super::local_original_path(&app, original)?);
-            let dir = app
-                .store
-                .cache_dir()
-                .join("clean-preview")
-                .join(&id)
-                .join(crate::transcribe::uuid());
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            Ok::<_, String>((path, dir))
+            let dir = app.store.cache_dir().join("clean-preview").join(&id);
+            let scratch =
+                crate::effects::Scratch::new(&dir, "watermark-").map_err(|e| e.to_string())?;
+            let overview = with_astra.then(|| scratch.path().join("overview.mp4"));
+            let _lease = crate::encoder::background_blocking(|| cancel.load(Ordering::Acquire))?;
+            watermark::excerpt(
+                &path,
+                &scratch.path().join("before.mp4"),
+                span,
+                overview.as_deref(),
+                &cancel,
+            )?;
+            Ok::<_, String>((scratch, dir.join(crate::transcribe::uuid())))
         })
         .await
         .map_err(|e| e.to_string())??
     };
-    let input = dir.join("before.mp4");
-    crate::script_import::cut(&path, start, end, &input, false).await?;
+    let input = scratch.path().join("before.mp4");
     let prepare_ms = started.elapsed().as_millis();
     let mut result = if with_astra {
         astra::run(&app, input, cancel).await?
@@ -61,6 +68,18 @@ pub(crate) async fn preview(
             .await
             .map_err(|e| e.to_string())??
     };
+    let ready = dir.clone();
+    tokio::task::spawn_blocking(move || {
+        if with_astra {
+            std::fs::remove_file(scratch.path().join("overview.mp4"))?;
+        }
+        std::fs::rename(scratch.path(), ready)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    result["before"] = json!(dir.join("before.mp4"));
+    result["file"] = json!(dir.join("after.mp4"));
     result["sourceRange"] = json!(span);
     result["prepareMs"] = json!(prepare_ms);
     result["totalMs"] = json!(started.elapsed().as_millis());
@@ -71,7 +90,7 @@ fn repair(input: PathBuf, cancel: &AtomicBool, expected: Option<&str>) -> Result
     let dir = input.parent().ok_or("missing preview folder")?;
     let output = dir.join("after.mp4");
     let start = Instant::now();
-    let mark = edit_engine::clean::fixed_watermark(&input, cancel)?;
+    let mark = watermark::detect(&input, cancel)?;
     let detect_ms = start.elapsed().as_millis();
     let bbox = mark.bbox;
     let (w, h) = mark.frame;
@@ -86,23 +105,12 @@ fn repair(input: PathBuf, cancel: &AtomicBool, expected: Option<&str>) -> Result
     }
     let count = mark.pixels.len();
     let _lease = crate::encoder::background_blocking(|| cancel.load(Ordering::Acquire))?;
-    let chunks = crate::effects::Scratch::new(dir, "chunks-").map_err(|e| e.to_string())?;
-    let request = super::CleanRequest {
-        input: input.clone(),
-        output: output.clone(),
-        work_dir: chunks.path().to_owned(),
-        detections: Some(vec![mark]),
-        options: serde_json::from_value(json!({"method":"math"})).map_err(|e| e.to_string())?,
-        chunk_seconds: None,
-        encoder: None,
-        used: None,
-        source_id: None,
-    };
     let render = Instant::now();
-    let finished = edit_engine::clean::clean_video(&request, Some(cancel), |_| {})?;
+    let encoder = watermark::render(&input, &output, &mark, cancel)?;
+    let finished = edit_engine::media::probe(&output)?;
     Ok(
-        json!({"before":input,"file":output,"bbox":bbox,"corner":corner,"pixels":count,"width":finished.width,
-        "height":finished.height,"fps":finished.fps,"duration":finished.duration,"encoder":finished.encoder,
+        json!({"file":output,"bbox":bbox,"corner":corner,"pixels":count,"width":finished.width,
+        "height":finished.height,"fps":finished.fps,"duration":finished.duration,"encoder":encoder.name(),
         "detectMs":detect_ms,"renderMs":render.elapsed().as_millis()}),
     )
 }

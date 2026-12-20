@@ -33,6 +33,8 @@
 //!   colour tags even when the cleaner pipes raw frames so the final hvc1 MP4 can use the
 //!   same decoder configuration across chunk joins. Copy the original audio.
 
+pub mod watermark;
+
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -243,29 +245,6 @@ pub fn detect_video(
 ) -> Result<DetectOutput, String> {
     run_with_cancel(cancel, || {
         detect_video_inner(path, cancel, progress, ocr_nv12_boxes, None)
-    })
-}
-
-/// One short, already isolated excerpt. Measure the native pixels, including coloured marks
-/// which disappear at OCR resolution. Never cache a partial scan as the source's full analysis.
-pub fn fixed_watermark(path: &Path, cancel: &AtomicBool) -> Result<Detection, String> {
-    let info = crate::media::probe(path)?;
-    if !(0.0..=30.2).contains(&info.duration) || info.duration == 0.0 || info.fps <= 0.0 {
-        return Err("Give a short video excerpt (up to 30 seconds)".into());
-    }
-    let (w, h) = (info.width as usize, info.height as usize);
-    if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || w * h > 4096 * 2160 {
-        return Err("Watermark previews need an even-sized picture up to 4K".into());
-    }
-    let rate = (24.0 / info.duration).min(info.fps);
-    run_with_cancel(Some(cancel), || {
-        let samples = decode_nv12_sampled(path, w, h, rate, Some(cancel))?;
-        if samples.len() < 6 {
-            return Err("Not enough readable frames to locate the watermark".into());
-        }
-        edit_clean::fixed::fixed_logo(&samples).ok_or_else(|| {
-            "Couldn't isolate one fixed corner watermark on a changing background".into()
-        })
     })
 }
 

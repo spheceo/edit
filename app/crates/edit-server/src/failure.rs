@@ -153,7 +153,7 @@ static PERSON: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ROOM: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r"no space left on device|ENOSPC|There isn't room on this|needs? (about )?[\d.]+ ?[MG]B free|out of room|disk is full",
+        r"no space left on device|ENOSPC|There isn't room on this|needs? (about )?[\d.]+ ?[MG]B free|out of room|disk is full|not enough disk space",
     )
 });
 static PASSING: LazyLock<Regex> = LazyLock::new(|| {
@@ -330,6 +330,10 @@ mod tests {
         assert_eq!(surely(&"something odd".into()), None);
         assert_eq!(kind_of(&"something odd".into()), Kind::Passing);
         assert_eq!(kind_of(&"No space left on device".into()), Kind::Room);
+        assert_eq!(
+            surely_words("clip.mp4 couldn't be imported: not enough disk space to keep the source and its working copy"),
+            Some(Kind::Room)
+        );
         assert_eq!(kind_of(&"This video is private".into()), Kind::Person);
         assert_eq!(kind_of(&"insufficient credits".into()), Kind::Quota);
         assert_eq!(kind_of(&"Sign in to Edit to go on.".into()), Kind::Signin);

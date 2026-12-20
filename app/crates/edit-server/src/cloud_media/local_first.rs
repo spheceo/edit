@@ -1,7 +1,10 @@
 //! Prepare footage locally. A bounded lookup can reuse a landed master on
 //! an online import. An unavailable relay leaves local preparation available.
 use super::{local_path, masters, remember_local_original, Upload};
-use crate::{import::Made, App};
+use crate::{
+    import::{Made, Preparation, Progress},
+    App,
+};
 use edit_core::{CloudMedia, MediaKind, Project};
 use std::os::unix::fs::MetadataExt;
 use std::{
@@ -104,11 +107,15 @@ pub(super) fn room(app: &App, needed: u64) -> Result<(), String> {
     let wanted = needed
         .saturating_add(floor)
         .saturating_add(super::claimed_bytes(app));
-    if crate::cache_cleanup::free_bytes(&app.store.cache_dir()) < wanted {
+    let free = crate::cache_cleanup::free_bytes(&app.store.cache_dir());
+    if free < wanted {
         if floor == crate::cache_cleanup::KEEP_FREE_BYTES {
             crate::cache_cleanup::ask_for_room(app, wanted);
         }
-        return Err("not enough disk space to keep the source and its working copy".to_owned());
+        let short = (wanted - free).div_ceil(1_000_000);
+        return Err(format!(
+            "not enough disk space to keep the source and its working copy (at least {short} MB more needed for this file)"
+        ));
     }
     Ok(())
 }
@@ -175,12 +182,38 @@ fn publish(temp: &Path, dest: &Path) -> Result<(), String> {
     fs::rename(temp, dest).map_err(|e| e.to_string())
 }
 
-pub(crate) fn prepare(app: &App, item: &mut Made, origin: &str) -> Result<Prepared, String> {
-    video(app, item, origin, true)
+pub(crate) fn prepare(
+    app: &App,
+    item: &mut Made,
+    origin: &str,
+    progress: Progress<'_>,
+) -> Result<Prepared, String> {
+    video(app, item, origin, true, progress)
 }
 
-fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepared, String> {
-    let _making = app.cloud_media.making.lock();
+/// The same cache lock protects the source, master and preview until they are published.
+fn making<'a>(app: &'a App, progress: Progress<'_>) -> parking_lot::MutexGuard<'a, ()> {
+    let gate = &app.cloud_media.making;
+    let guard = gate.try_lock().unwrap_or_else(|| {
+        if let Some(report) = progress {
+            report(Preparation::Queued);
+        }
+        gate.lock()
+    });
+    if let Some(report) = progress {
+        report(Preparation::Preparing);
+    }
+    guard
+}
+
+fn video(
+    app: &App,
+    item: &mut Made,
+    origin: &str,
+    local: bool,
+    progress: Progress<'_>,
+) -> Result<Prepared, String> {
+    let _making = making(app, progress);
     let cache = app.store.cache_dir();
     let input = PathBuf::from(&item.path);
     room(app, 0)?;
@@ -254,7 +287,7 @@ fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepar
         let video = folder.path().join("master.mp4");
         let proxy = folder.path().join("working.mp4");
         let goal = need_master.then_some(video.as_path());
-        match masters::converted(app, &input, goal, &proxy) {
+        match masters::converted(app, &input, goal, &proxy, progress) {
             Ok(keep) => {
                 if keep {
                     publish(&video, &master)?;
@@ -275,7 +308,7 @@ fn video(app: &App, item: &mut Made, origin: &str, local: bool) -> Result<Prepar
                     if goal.is_none() {
                         return Err(format!("the working copy could not be made: {error}"));
                     }
-                    masters::converted(app, &input, None, &proxy)
+                    masters::converted(app, &input, None, &proxy, progress)
                         .map_err(|why| format!("the working copy could not be made: {why}"))?;
                     publish(&proxy, &at)?;
                     has_working = true;
@@ -530,6 +563,7 @@ fn registered(
     record: super::Record,
     runtime: &tokio::runtime::Handle,
     recovering: bool,
+    progress: Progress<'_>,
 ) -> Result<Prepared, String> {
     let source = format!("sha256:{hex}");
     let key = &record.original_key;
@@ -579,7 +613,7 @@ fn registered(
     } else {
         let proxy = super::proxy_key(&source).ok_or("no proxy key")?;
         let local = local_path(&cache, &proxy);
-        let _held = app.cloud_media.making.lock();
+        let _held = making(app, progress);
         if file_size(&local).is_err()
             || stand_in(&local, &original)
             || !masters::reusable(&original, &local, false)
@@ -587,7 +621,7 @@ fn registered(
             let dir =
                 tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
             let pending = dir.path().join("preview.mp4");
-            masters::converted(app, &original, None, &pending)?;
+            masters::converted(app, &original, None, &pending, progress)?;
             publish(&pending, &local)?;
         }
         upload.local = Some(local.to_string_lossy().into_owned());
@@ -622,6 +656,7 @@ pub(crate) fn shared(
     origin: &str,
     waited: &mut bool,
     recovering: bool,
+    progress: Progress<'_>,
 ) -> Result<Prepared, String> {
     use crate::outages::Destination;
     let owner = app.cloud_media.owner.upgrade().ok_or("Edit is stopping")?;
@@ -630,6 +665,9 @@ pub(crate) fn shared(
         .or_else(|| app.effects.runtime())
         .ok_or("the cloud worker isn't running")?;
     let attempt = |made: &mut Made| -> Result<Prepared, String> {
+        if let Some(report) = progress {
+            report(Preparation::Preparing);
+        }
         let path = PathBuf::from(&made.path);
         if made.probe.kind != MediaKind::Video {
             let uploaded =
@@ -645,9 +683,9 @@ pub(crate) fn shared(
         let hex = super::sha256_file(app, &path)?;
         let source = format!("sha256:{hex}");
         let result = if let Some(record) = runtime.block_on(super::get_record(app, &source))? {
-            registered(app, made, &hex, record, &runtime, recovering)?
+            registered(app, made, &hex, record, &runtime, recovering, progress)?
         } else {
-            video(app, made, origin, false)?
+            video(app, made, origin, false, progress)?
         };
         super::carry_analysis(&app.store.cache_dir(), &path.to_string_lossy(), &made.path);
         Ok(result)

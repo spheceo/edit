@@ -3937,8 +3937,9 @@ async fn a_script_plays_a_whole_drive_file_from_the_import_master() {
     .await;
     edit_server::script_import::register(&client.app);
     edit_server::project_script::start(&client.app, &id, false);
-    until("the whole Drive recording is imported", || {
-        project_of(&client, &id).is_some_and(|p| !p.media.is_empty())
+    until("the whole Drive recording is imported and laid out", || {
+        !client.app.project_scripts.working(&id)
+            && project_of(&client, &id).is_some_and(|p| edit_server::project_script::laid_out(&p))
     })
     .await;
     let project = project_of(&client, &id).unwrap();
@@ -3970,6 +3971,135 @@ async fn a_script_plays_a_whole_drive_file_from_the_import_master() {
         .calls
         .iter()
         .any(|(route, value)| route == "jobs/drive" && value["file"] == file));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn script_import_resumes_after_disk_pressure_without_repeating_finished_work() {
+    use edit_server::{encoder, jobs::State as JobState, project_script, script_import};
+
+    let _turn = SERIAL.lock().await;
+    if common::ffmpeg().is_none() {
+        return;
+    }
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Room for the working copy").await;
+    client.app.cloud_projects.adopt(&id);
+    let recording = video(home.path(), "recording.mp4", 3, 12);
+    let audio = home.path().join("audio.wav");
+    assert!(std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=3"])
+        .arg(&audio)
+        .status()
+        .unwrap()
+        .success());
+    let mut blocks = Vec::new();
+    for (file, path) in [("audioRecording", audio), ("videoRecording", recording)] {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        world
+            .lock()
+            .unwrap()
+            .drive
+            .insert(file.into(), (name, std::fs::read(path).unwrap()));
+        blocks.push(json!({
+            "kind":"footage","file":file,"label":file,"start":0,"end":3,
+            "url":format!("https://drive.google.com/file/d/{file}/view")
+        }));
+    }
+    change(&client, &id, move |project| {
+        project.script = Some(serde_json::from_value(json!({"blocks": blocks})).unwrap());
+    })
+    .await;
+    script_import::register(&client.app);
+    // The audio can land, but the video cannot reserve space for its working copy.
+    client
+        .app
+        .cloud_media
+        .keep_free
+        .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+    project_script::start(&client.app, &id, false);
+    until("the first attempt stops for space", || {
+        !client.app.project_scripts.working(&id)
+    })
+    .await;
+    let key = format!("case:{id}");
+    let row = client.app.jobs.get(&key).unwrap();
+    assert_eq!(row.state, JobState::Waiting, "{row:?}");
+    assert!(row.retry_at.is_some());
+    assert_eq!(row.args["import"]["waiting_on"], "room");
+    assert!(edit_server::remote_actions::waiting_by_itself(&client.app)
+        .iter()
+        .any(|line| line.contains("1 import waiting for disk space")));
+    assert!(row.args["import"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("MB more"));
+    let first = project_of(&client, &id).unwrap();
+    assert!(first.clips.is_empty());
+    assert_eq!(first.media.len(), 1);
+    assert_eq!(project_script::missing_files(&first), ["videoRecording"]);
+
+    // Still out of room. A check must not save a new project revision or lose the retry.
+    let rev = client.app.store.get(&id).unwrap().rev;
+    project_script::start(&client.app, &id, false);
+    until("the next check also waits for space", || {
+        !client.app.project_scripts.working(&id)
+    })
+    .await;
+    assert_eq!(client.app.store.get(&id).unwrap().rev, rev);
+    let row = client.app.jobs.get(&key).unwrap();
+    assert_eq!(row.state, JobState::Waiting);
+    assert_eq!(row.args["import"]["files"].as_array().unwrap().len(), 1);
+    drop(client);
+
+    // Reopen with space, an export ahead of us, and no way to fetch the finished file again.
+    world.lock().unwrap().drive.remove("audioRecording");
+    let client = open(&home, &base, false);
+    let app = &client.app;
+    app.cloud_projects.adopt(&id);
+    script_import::register(app);
+    let status = client.get("/api/projects/status").await.json();
+    assert_eq!(status[&id]["importing"]["waiting_on"], "room");
+    assert_eq!(status[&id]["importing"]["retry_at"].as_u64(), row.retry_at);
+    let export = encoder::export().unwrap();
+    let mut events = app.store.events.subscribe();
+    app.jobs.resume(script_import::resumers(app)).await;
+    assert!(app.jobs.wake_now(&key, "space freed in the test"));
+    app.jobs.wake(None).await;
+    until("the resumed import waits for the export", || {
+        app.jobs
+            .get(&key)
+            .is_some_and(|job| job.state == JobState::Queued)
+    })
+    .await;
+    let status = client.get("/api/projects/status").await.json();
+    let queued = &status[&id]["importing"];
+    assert_eq!(queued["state"], "preparing");
+    assert_eq!(
+        queued["preparing"],
+        json!({"current":1,"total":1,"queued":true})
+    );
+    drop(export);
+    until("the resumed script finishes", || {
+        !app.project_scripts.working(&id)
+    })
+    .await;
+    assert!(app.jobs.get(&key).is_none(), "{:?}", app.jobs.get(&key));
+    let finished = project_of(&client, &id).unwrap();
+    assert_eq!(finished.media.len(), 2);
+    assert!(finished.media(&first.media[0].id).is_some());
+    assert!(project_script::missing_files(&finished).is_empty());
+    assert!(project_script::laid_out(&finished));
+    let mut saw_encode = false;
+    while let Ok(event) = events.try_recv() {
+        let event: Value = serde_json::from_str(&event.text).unwrap();
+        if event["type"] == "script" && event["id"] == id {
+            saw_encode |= event["job"]["preparing"]["percent"].is_number();
+        }
+    }
+    assert!(saw_encode);
+    app.jobs.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -4199,6 +4329,29 @@ async fn home_status_follows_imports_workflow_and_new_exports() {
     assert_eq!(first[&id]["importing"]["share"], 0.25);
     assert_eq!(first[&id]["complete"], true);
     assert_eq!(first[&id]["exported_new"], false);
+
+    client.app.project_scripts.set(
+        &id,
+        json!({
+            "state":"failed","error":"not enough disk space to keep the source and its working copy"
+        }),
+    );
+    let failed = client.get("/api/projects/status").await.json();
+    assert_eq!(failed[&id]["importing"]["waiting_on"], "room");
+    assert!(failed[&id]["importing"]["retry_at"].is_null());
+
+    for (other, reason) in [("done", "passing"), ("failed", "person")] {
+        client.app.project_scripts.set(
+            &id,
+            json!({
+                "state":"waiting","retry_at":1234,
+                "files":[{"state":"waiting","why":"passing"}, {"state":other}]
+            }),
+        );
+        let status = client.get("/api/projects/status").await.json();
+        assert_eq!(status[&id]["importing"]["waiting_on"], reason);
+        assert_eq!(status[&id]["importing"]["retry_at"], 1234);
+    }
 
     client
         .app

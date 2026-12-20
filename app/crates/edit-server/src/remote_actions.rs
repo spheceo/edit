@@ -109,7 +109,7 @@ pub fn self_check(app: &App) -> Vec<String> {
     out
 }
 
-/// Imports waiting by themselves on something the team shares, said once for all of them.
+/// Group imports waiting on the same resource so a machine report can explain the whole queue.
 pub fn waiting_by_itself(app: &App) -> Vec<String> {
     let waiting: Vec<_> = app
         .jobs
@@ -127,6 +127,13 @@ pub fn waiting_by_itself(app: &App) -> Vec<String> {
     };
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     let mut out = Vec::new();
+    let room = on("room");
+    if room > 0 {
+        out.push(format!(
+            "{} waiting for disk space. Edit checks again automatically.",
+            plural(room, "import")
+        ));
+    }
     let credit = on("quota");
     if credit > 0 {
         out.push(format!(

@@ -6,6 +6,7 @@ import { makesVideos, useAccount, writesScripts } from "../lib/account";
 import { api, type ProjectStatus, type ScriptRow } from "../lib/api";
 import { shareChip } from "../lib/export-face";
 import { hasImportLinks, importPaste } from "../lib/import-input";
+import { importBadge } from "../lib/import_progress";
 import { cloudApi, type CloudList, type CloudProject, type CloudStatus } from "../lib/cloud";
 import { copyDriveLink, openDrive, useDriveLink } from "../lib/drive";
 import { doneKey, useDone, type DoneKey } from "../lib/done";
@@ -1179,14 +1180,15 @@ function StateChips({ state, projectId, onChanged, editor = null }: { state?: Pr
     );
   }
   // One status a row, the one that matters most (the user, Oct 30: a row of chips was "a mess").
+  const badge = state.importing && importBadge(state.importing);
   const first = [
-    state.importing !== null && (
+    badge && (
         <span key="importing"
-          title={state.importing.error ?? `Importing: ${state.importing.state}`}
-          className={cx(CHIP, "tabular", importStuck(state.importing) ? "text-warning" : "text-info")}
+          title={state.importing?.error ?? badge.text}
+          className={cx(CHIP, "tabular", badge.warning ? "text-warning" : "text-info")}
         >
-          {importStuck(state.importing) ? <TriangleAlert size={12} className="shrink-0" /> : <Pulse size={12} />}
-          <span className="truncate">{importStuck(state.importing) ? "Import stuck" : `Importing ${importShare(state.importing)}`}</span>
+          {badge.warning ? <TriangleAlert size={12} className="shrink-0" /> : <Pulse size={12} />}
+          <span className="truncate">{badge.text}</span>
         </span>
       ),
     // Its footage still coming down here after the editor was left (Sphe, Nov 18): how far, as the top bar's cloud says it.
@@ -1244,15 +1246,6 @@ function StateChips({ state, projectId, onChanged, editor = null }: { state?: Pr
 /** "6.1 of 9.4 GB · 21 of 32 files here · about 3 min". */
 function footageTitle(footage: NonNullable<ProjectStatus["footage"]>): string {
   return [sizeWords(footage.bytes_done, footage.bytes_total), `${footage.files_done} of ${footage.files_total} files here`, aboutWords(footage.left_s)].filter((one) => one !== null).join(" · ");
-}
-
-/** An import waiting on the person (a file it couldn't get) or failed. */
-export const importStuck = (importing: NonNullable<ProjectStatus["importing"]>) => importing.state === "waiting" || importing.state === "failed";
-
-/** How far an import is: its bytes while it downloads, then the step it's on. */
-export function importShare(importing: NonNullable<ProjectStatus["importing"]>) {
-  if (importing.state === "downloading") return importing.share !== null ? `${Math.round(importing.share * 100)}%` : `${importing.ready}/${importing.files}`;
-  return { transcribing: "· hearing", placing: "· laying out", voicing: "· voicing" }[importing.state] ?? "";
 }
 
 /** A script being written from its videos (Script mode's import): what it's on and how far. */

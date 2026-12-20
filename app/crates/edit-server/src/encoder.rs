@@ -140,10 +140,22 @@ pub async fn background(stop: impl Fn() -> bool) -> Result<Lease, String> {
     MACHINE.preview(stop).await
 }
 pub fn background_blocking(stop: impl Fn() -> bool) -> Result<Lease, String> {
+    background_with_wait(stop, || {})
+}
+
+/// Tell a caller it is queued only if a higher-priority lease actually blocked it.
+pub(crate) fn background_with_wait(
+    stop: impl Fn() -> bool,
+    queued: impl FnOnce(),
+) -> Result<Lease, String> {
     let since = Instant::now();
+    let mut queued = Some(queued);
     while !stop() {
         if let Some(lease) = MACHINE.claim(Tier::Background, None, since.elapsed() >= LIMIT) {
             return Ok(lease);
+        }
+        if let Some(queued) = queued.take() {
+            queued();
         }
         MACHINE.freed.wait_for(&mut MACHINE.line.lock(), POLL);
     }

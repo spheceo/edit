@@ -68,7 +68,7 @@ fn run(app: &App, options: &[&str], out: &Path) -> Result<(), String> {
         .chain(["-f", "mp4", path.as_ref()])
         .map(str::to_owned),
     );
-    run_encode(app, &args, None, out)
+    run_encode(app, &args, None, out, None)
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {

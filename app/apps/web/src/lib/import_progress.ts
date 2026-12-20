@@ -1,4 +1,5 @@
 import { explain } from "@edit/types/problems";
+import type { ProjectStatus } from "./api";
 import type { ScriptJob } from "./types";
 
 /** The server's job, with when it last moved (a byte, an excerpt cut, a file's state): script.ts `moved_ms`. */
@@ -6,6 +7,35 @@ type Moving = ScriptJob & { moved_ms?: number };
 
 /** Not moved for this long while it says it's working: the line says since when instead (a slow line still moves bytes every few seconds). */
 const STILL_MS = 5 * 60_000;
+
+/** Only show a warning when the import stopped or someone can help. A timed retry needs no intervention. */
+export function importBadge(job: NonNullable<ProjectStatus["importing"]>, now = Date.now()): { text: string; warning: boolean } {
+  const active = (text: string) => ({ text, warning: false });
+  if (job.waiting_on === "room") return { text: "Needs disk space", warning: true };
+  if (job.state === "waiting") {
+    if (job.waiting_on === "person") return { text: "Needs footage", warning: true };
+    if (job.waiting_on === "encoder") return active("Import queued");
+    if (job.retry_at != null) return active(job.retry_at <= now ? "Retrying now" : `Retrying at ${timeOfDay(job.retry_at)}`);
+    return active("Waiting to import");
+  }
+  if (job.state === "failed") return { text: "Import stuck", warning: true };
+  if (job.state === "preparing") return active(preparingLine(job.preparing));
+  if (job.state === "downloading") {
+    // Totals only cover files with a known size. The last one may still be connecting.
+    const percent = job.share === null ? null : Math.round(job.share * 100);
+    return active(percent === null || (percent === 100 && job.ready < job.files)
+      ? `Importing ${job.ready}/${job.files}`
+      : `Importing ${percent}%`);
+  }
+  const step = { transcribing: "hearing", placing: "laying out", voicing: "voicing" }[job.state];
+  return active(step ? `Importing · ${step}` : "Importing");
+}
+
+function preparingLine(part: ScriptJob["preparing"] | null) {
+  if (part?.queued) return "Import queued";
+  const file = part && part.total > 1 ? `${part.current}/${part.total}` : "footage";
+  return `Preparing ${file}${part?.percent === undefined ? "" : ` · ${part.percent}%`}`;
+}
 
 /**
  * A script import as one line and one fraction (0–1), for the viewer, the tab and the panel. Nov 20: a time Edit
@@ -32,11 +62,19 @@ export function importProgress(job: Moving, now = Date.now()): { fraction: numbe
               0.6 * Math.min(file.bytes / file.total, 1)
             : 0;
   const footage = files.length === 0 ? 1 : files.reduce((sum, file) => sum + part(file), 0) / files.length;
+  if (job.state === "preparing") {
+    const copy = job.preparing;
+    const ready = copy && copy.total > 0 ? (copy.current - 1 + (copy.percent ?? 0) / 100) / copy.total : 0;
+    return { fraction: 0.85 + 0.03 * ready, line: preparingLine(copy) };
+  }
   if (job.state === "transcribing") return { fraction: 0.88, line: "Transcribing to find exact cuts…" };
   if (job.state === "placing") return { fraction: 0.94, line: "Laying out the edit…" };
   if (job.state === "voicing") return { fraction: 0.97, line: "Making the voice-over…" };
   if (job.state === "failed") return { fraction: footage * 0.85, line: explain(job.error ?? "The import stopped", "finish the import").title };
   if (job.state === "waiting") {
+    if (job.waiting_on === "room") {
+      return { fraction: footage * 0.85, line: `Waiting for disk space · Edit checks again ${job.retry_at === undefined ? "automatically" : at(job.retry_at)}` };
+    }
     const missing = job.files.filter((file) => file.state === "failed").length;
     // A dropped connection, a busy Google: tried again by itself, said as the in-run tries are, nothing to press.
     const again = job.files.filter((file) => file.state === "waiting" && file.why === "passing");

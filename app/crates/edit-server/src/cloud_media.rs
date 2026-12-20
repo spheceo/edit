@@ -2580,7 +2580,7 @@ pub(crate) fn encode_restored_proxy(
     out: &Path,
 ) -> Result<(), String> {
     if key.starts_with(local_first::WORKING) {
-        return masters::converted(app, from, None, out).map(|_| ());
+        return masters::converted(app, from, None, out, None).map(|_| ());
     }
     let probe = edit_engine::media::probe(from)?;
     if probe.kind == MediaKind::Audio {

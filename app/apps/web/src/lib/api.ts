@@ -491,7 +491,16 @@ export interface ProjectStatus {
   /** Archived on Repack (its big files freed), with a restore under way or failed. */
   archived: { restoring: boolean; error: string | null } | null;
   /** Its import while it runs: files ready of all, the share of their bytes in (null: sizes not known yet), what it's doing. */
-  importing: { state: string; ready: number; files: number; share: number | null; error: string | null } | null;
+  importing: {
+    state: string;
+    ready: number;
+    files: number;
+    share: number | null;
+    error: string | null;
+    preparing?: ScriptJob["preparing"] | null;
+    waiting_on?: ScriptJob["waiting_on"] | null;
+    retry_at?: number | null;
+  } | null;
   /** Its agent is on a turn. */
   working: boolean;
   /** That turn in words: how long, waiting on renders, the agent's latest words (optional: statuses Home kept from before lack it). */

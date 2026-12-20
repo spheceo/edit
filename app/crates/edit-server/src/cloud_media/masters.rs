@@ -5,6 +5,7 @@
 //! Edit stopped shipping it. Read the same fields with the engine probe.
 pub(super) mod checkpoints;
 
+use crate::import::{Preparation, Progress};
 use edit_engine::{master_encode, media::Probe};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
@@ -278,6 +279,7 @@ pub(super) fn converted(
     input: &Path,
     master: Option<&Path>,
     working: &Path,
+    progress: Progress<'_>,
 ) -> Result<bool, String> {
     let info = inspect(input)?;
     let size = master_size(info.shown.0, info.shown.1);
@@ -306,6 +308,9 @@ pub(super) fn converted(
         .round() as u64;
     let mut args = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
     let mut add = |list: &[&str]| args.extend(list.iter().map(|s| (*s).to_owned()));
+    if progress.is_some() {
+        add(&["-nostats", "-progress", "pipe:1"]);
+    }
     add(&[
         "-nostdin",
         "-hide_banner",
@@ -392,7 +397,13 @@ pub(super) fn converted(
         "mp4",
         &working.to_string_lossy(),
     ]);
-    run_encode(app, &args, master, working)?;
+    run_encode(
+        app,
+        &args,
+        master,
+        working,
+        progress.map(|report| (info.length, report)),
+    )?;
     verify(&info, working, work, desired, false)?;
     if let Some(master) = master {
         verify(&info, master, size, rate, true)?;
@@ -401,26 +412,76 @@ pub(super) fn converted(
     Ok(false)
 }
 
+/// Drain FFmpeg independently of the stall watchdog. At most 99 updates can be buffered.
+/// Only the owning worker publishes them, so a cancelled child cannot update a later import.
+fn encode_percent(
+    output: impl std::io::Read + Send + 'static,
+    duration: f64,
+) -> std::io::Result<std::sync::mpsc::Receiver<u8>> {
+    use std::io::{BufRead, BufReader};
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let mut last = 0;
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            let Some(us) = line
+                .strip_prefix("out_time_us=")
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            // Leave completion to the probe and publish checks after FFmpeg exits.
+            let percent = (us as f64 / 1e6 / duration * 100.).min(99.) as u8;
+            if percent > last {
+                if send.send(percent).is_err() {
+                    break;
+                }
+                last = percent;
+            }
+        }
+    })?;
+    Ok(receive)
+}
+
 fn run_encode(
     app: &crate::App,
     args: &[String],
     master: Option<&Path>,
     working: &Path,
+    progress: Option<(f64, &dyn Fn(Preparation))>,
 ) -> Result<(), String> {
-    let encoder = crate::encoder::background_blocking(|| {
-        app.cloud_media
-            .stopping
-            .load(std::sync::atomic::Ordering::Acquire)
-    })?;
+    let encoder = crate::encoder::background_with_wait(
+        || {
+            app.cloud_media
+                .stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+        },
+        || {
+            if let Some((_, report)) = progress {
+                report(Preparation::Queued);
+            }
+        },
+    )?;
     super::local_first::room(app, 0)?;
     // A wedged encoder must not keep the next import or a quit waiting.
     // Watch both files since FFmpeg can be moving the index for one of them.
     let mut command = crate::process::Group::command(args).map_err(|e| e.to_string())?;
     let log = tempfile::tempfile().map_err(|e| e.to_string())?;
     command
-        .stdout(std::process::Stdio::null())
+        .stdout(if progress.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stderr(log.try_clone().map_err(|e| e.to_string())?);
     let mut child = crate::process::Group::spawn(command).map_err(|e| e.to_string())?;
+    let updates =
+        if let Some(((duration, report), pipe)) = progress.zip(child.child().stdout.take()) {
+            let updates = encode_percent(pipe, duration).map_err(|e| e.to_string())?;
+            report(Preparation::Encoding(0));
+            Some((updates, report))
+        } else {
+            None
+        };
     let mut changed = std::time::Instant::now();
     let mut sampled = changed;
     let mut alone = Duration::ZERO;
@@ -451,6 +512,11 @@ fn run_encode(
             return Err("the server is stopping".to_owned());
         }
         super::local_first::room(app, 0)?;
+        if let Some((updates, report)) = &updates {
+            if let Some(percent) = updates.try_iter().last() {
+                report(Preparation::Encoding(percent));
+            }
+        }
         let stamp = |p: &Path| p.metadata().ok().map(|m| (m.len(), m.modified().ok()));
         let current = (stamp(working), master.and_then(stamp));
         let now = std::time::Instant::now();
@@ -511,6 +577,16 @@ pub(super) fn ownable(path: &Path, probe: &Probe) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn encoding_percent_follows_the_output_clock_and_waits_for_verification() {
+        let lines = b"frame=12\nout_time_us=N/A\nout_time_us=-1\nout_time_us=2500000\nout_time_us=2550000\nout_time_us=2400000\nout_time_us=5100000\nout_time_us=10050000\nprogress=end\n";
+        let values: Vec<_> = encode_percent(&lines[..], 10.)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(values, [25, 51, 99]);
+    }
+
     #[test]
     fn master_inspection_reads_local_video_with_the_engine_probe() {
         let dir = tempfile::tempdir().unwrap();

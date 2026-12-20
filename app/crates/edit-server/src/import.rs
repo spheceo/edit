@@ -70,11 +70,32 @@ pub fn import_paths(
     import_from(app, id, &given, place, origin)
 }
 
+/// One input can be a whole recording or one of several excerpts from it.
+#[derive(Clone, Copy)]
+pub(crate) enum Preparation {
+    Queued,
+    Preparing,
+    Encoding(u8),
+}
+
+pub(crate) type Progress<'a> = Option<&'a dyn Fn(Preparation)>;
+
 #[derive(Clone, Copy)]
 enum Placement<'a> {
     Bin,
+    Script(&'a dyn Fn(usize, usize, Preparation)),
     Timeline,
     Earlier(Option<&'a str>),
+}
+
+/// Script imports keep their downloads separate from the local copies about to be made.
+pub(crate) fn script_media(
+    app: &App,
+    id: &str,
+    paths: &[(String, Option<String>)],
+    report: &dyn Fn(usize, usize, Preparation),
+) -> Result<Imported, String> {
+    import_files(app, id, paths, Placement::Script(report), "script")
 }
 
 /// A regenerated earlier-video excerpt keeps its media ID so every clip
@@ -236,11 +257,20 @@ fn import_files(
             .is_some_and(|live| local_first::eligible(&live.project));
         let mut waited = false;
         let mut paths = inputs.iter_mut();
+        let total = items.len();
+        let mut current = 0;
         items.retain_mut(|item| {
+            current += 1;
+            let report = |stage| {
+                if let Placement::Script(report) = placement {
+                    report(current, total, stage);
+                }
+            };
+            let progress: Progress = matches!(placement, Placement::Script(_)).then_some(&report);
             let input = paths.next();
             let source = item.path.clone();
             let incoming = if local && item.probe.kind == MediaKind::Video {
-                local_first::prepare(app, item, origin)
+                local_first::prepare(app, item, origin, progress)
             } else {
                 local_first::shared(
                     app,
@@ -248,6 +278,7 @@ fn import_files(
                     origin,
                     &mut waited,
                     matches!(placement, Placement::Earlier(Some(_))),
+                    progress,
                 )
             };
             match incoming {
@@ -266,6 +297,14 @@ fn import_files(
                     false
                 }
             }
+        });
+    }
+    // A disk-space retry with no completed media must not save an empty revision every five minutes.
+    if items.is_empty() && matches!(placement, Placement::Script(_)) {
+        return Ok(Imported {
+            rev: app.store.get(id).ok_or("the project is gone")?.rev,
+            errors,
+            ..Imported::default()
         });
     }
     // Journal the uploads before any saved revision can name their keys.

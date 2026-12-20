@@ -18,6 +18,8 @@
 //!
 //! Script downloads run in three lanes. Per-file retries survive a restart, and a permanent gap is recorded
 //! as a question only when other footage can actually play.
+//! Preparing local copies can take longer than fetching them. Show the queue and the current encode separately
+//! from layout. If space runs out, keep the media already prepared and resume the missing work on the room timer.
 
 mod reuse_cases;
 mod streamed;
@@ -34,6 +36,7 @@ use serde_json::{json, Map, Value};
 
 use crate::failure::Failure;
 use crate::files::now_ms;
+use crate::import::Preparation;
 use crate::jobs::{Job, Resume, Resumers, Settled, State, Until};
 use crate::project_script::{laid_out, missing_files, pending_case, placed};
 use crate::script::preview;
@@ -146,13 +149,47 @@ fn change(app: &App, id: &str, edit: impl FnOnce(&mut Map<String, Value>)) {
             edit(fields);
             fields.insert("moved_ms".into(), json!(now_ms()));
         }
+        app.store
+            .events
+            .emit_value(&json!({"type":"script","id":id,"job":job}));
     });
 }
 
 fn set_state(app: &App, id: &str, state: &str) {
     change(app, id, |job| {
         job.insert("state".to_owned(), json!(state));
+        job.remove("preparing");
     });
+}
+
+/// A queued copy waits for the previous file or a foreground encode. Only real encoder progress
+/// refreshes the job's heartbeat, so a stalled conversion is still detectable.
+fn preparing(app: &App, id: &str, key: &str, current: usize, total: usize, stage: Preparation) {
+    let queued = matches!(stage, Preparation::Queued);
+    let mut part = Map::from_iter([
+        ("current".into(), json!(current)),
+        ("total".into(), json!(total)),
+        ("queued".into(), json!(queued)),
+    ]);
+    if let Preparation::Encoding(percent) = stage {
+        part.insert("percent".into(), json!(percent));
+    }
+    change(app, id, |job| {
+        job.insert("preparing".into(), Value::Object(part));
+    });
+    match stage {
+        Preparation::Queued => app
+            .jobs
+            .queued(key, "waiting to prepare footage", Map::new()),
+        Preparation::Preparing | Preparation::Encoding(0) => {
+            app.jobs.step(
+                key,
+                &format!("preparing footage {current} of {total}"),
+                Map::new(),
+            );
+        }
+        Preparation::Encoding(_) => app.jobs.beat(key),
+    }
 }
 
 /// Changes footage file `file`'s row.
@@ -217,6 +254,7 @@ fn fail(app: &App, id: &str, error: &str) {
     change(app, id, |job| {
         job.insert("state".to_owned(), json!("failed"));
         job.insert("error".to_owned(), json!(error));
+        job.remove("preparing");
     });
 }
 
@@ -528,7 +566,25 @@ async fn import(
             }));
         }
     }
-    match place(app, id, &done, &origins, recut).await {
+    match place(app, key, id, &done, &origins, recut).await {
+        Err(error) if crate::failure::surely_words(&error) == Some(crate::failure::Kind::Room) => {
+            let kind = crate::failure::Kind::Room;
+            let retry_at = crate::failure::next_try(kind, 0, now_ms(), None, false);
+            let line = crate::failure::wait_line(kind, &error, retry_at);
+            diag::warn("script", &format!("{id}: {line}"));
+            change(app, id, |job| {
+                job.remove("preparing");
+                job.insert("state".into(), json!("waiting"));
+                job.insert("waiting_on".into(), json!(kind));
+                job.insert("error".into(), json!(line));
+            });
+            Ok(Some(Settled {
+                retry_at,
+                args: Map::from_iter([("waiting_on".into(), json!(kind))]),
+                step: Some("waiting for disk space".to_owned()),
+                ..Settled::default()
+            }))
+        }
         Err(error) if crate::failure::CREDIT.is_match(&error) => {
             change(app, id, |job| {
                 job.insert("state".into(), json!("waiting"));
@@ -1381,12 +1437,12 @@ async fn words_for(
 /// Imports the excerpts, finds each range's media and exact cut, and lays out every block it can.
 async fn place(
     app: &Arc<App>,
+    key: &str,
     id: &str,
     done: &[(String, Vec<Excerpt>)],
     origins: &HashMap<PathBuf, String>,
     recut: bool,
 ) -> Result<(), String> {
-    set_state(app, id, "placing");
     let paths: Vec<(String, Option<String>)> = done
         .iter()
         .flat_map(|(_, cut)| cut)
@@ -1397,17 +1453,30 @@ async fn place(
             )
         })
         .collect();
+    let mut shortage = None;
     let by_input = if !paths.is_empty() {
+        set_state(app, id, "preparing");
+        app.jobs.step(key, "preparing footage", Map::new());
         let imported = {
-            let (app, id) = (Arc::clone(app), id.to_owned());
+            let (app, id, key) = (Arc::clone(app), id.to_owned(), key.to_owned());
             tokio::task::spawn_blocking(move || {
-                crate::import::import_from(&app, &id, &paths, false, "script")
+                crate::import::script_media(&app, &id, &paths, &|current, total, stage| {
+                    preparing(&app, &id, &key, current, total, stage);
+                })
             })
             .await
             .map_err(|error| error.to_string())??
         };
-        if let Some(error) = imported.errors.first() {
+        if let Some(error) = imported.errors.iter().find(|message| {
+            crate::failure::surely_words(message) != Some(crate::failure::Kind::Room)
+        }) {
             return Err(error.clone());
+        }
+        shortage = imported.errors.into_iter().next();
+        if imported.by_input.is_empty() {
+            if let Some(error) = shortage {
+                return Err(error);
+            }
         }
         crate::import::remember_added(app, id, &imported.added);
         imported.by_input
@@ -1469,6 +1538,11 @@ async fn place(
                 .filter(|id| project.media.iter().any(|item| &item.id == *id))
                 .or_else(|| by_path.get(&canonical(&found.path)))
             else {
+                // Only completed excerpts get a binding. The next run's missing_files will pick up
+                // the rest, and no clips are placed until the entire batch is ready.
+                if shortage.is_some() {
+                    continue;
+                }
                 return Err(
                     "The imported footage is no longer in the project. Retry the import."
                         .to_owned(),
@@ -1479,8 +1553,12 @@ async fn place(
         }
         Ok(())
     })?;
+    if let Some(error) = shortage {
+        return Err(error);
+    }
     // The words that time each cut.
     set_state(app, id, "transcribing");
+    app.jobs.step(key, "transcribing", Map::new());
     let mut heard: HashMap<String, Vec<Word>> = HashMap::new();
     let mut waveforms = HashMap::new();
     let wanted: HashSet<String> = live
@@ -1578,6 +1656,7 @@ async fn place(
         }
     }
     set_state(app, id, "placing");
+    app.jobs.step(key, "placing", Map::new());
     app.store.update(id, "script", |project| {
         let inserting = pending_case(project);
         let previous: HashSet<String> = project.clips.iter().map(|clip| clip.id.clone()).collect();

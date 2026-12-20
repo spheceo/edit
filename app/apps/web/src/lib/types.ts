@@ -107,10 +107,13 @@ export interface ScriptJob {
   /**
    * `waiting`: footage it couldn't get, even tried again (the person gives
    * another link or goes on without it), or footage waiting by itself on the
-   * transcription plan's credit or the hardware encoder (`retry_at`).
+   * transcription plan's credit, disk space or the hardware encoder (`retry_at`).
    * `done`: the footage is ready and laid out; what follows (`after`) has its own lines.
    */
-  state: "downloading" | "transcribing" | "placing" | "voicing" | "waiting" | "done" | "failed";
+  state: "downloading" | "preparing" | "transcribing" | "placing" | "voicing" | "waiting" | "done" | "failed";
+  /** A local copy being made after download. Each excerpt counts separately. */
+  preparing?: { current: number; total: number; queued: boolean; percent?: number };
+  waiting_on?: ImportWhy;
   error?: string;
   /** State waiting by itself: when Edit tries again (ms), or none while it waits for the encoder. */
   retry_at?: number;

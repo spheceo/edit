@@ -1,7 +1,41 @@
 import { describe, expect, it } from "vitest";
 
-import { importProgress, timeOfDay } from "./import_progress";
+import { importBadge, importProgress, timeOfDay } from "./import_progress";
 import type { ScriptJob } from "./types";
+
+describe("Home import badges", () => {
+  const status = { state: "waiting", ready: 2, files: 3, share: 1, error: null };
+
+  it("shows a scheduled proxy retry unless someone needs to supply footage", () => {
+    const retry_at = new Date(2026, 11, 20, 20, 49).getTime();
+    const retry = { ...status, retry_at, error: "502 NO_HOST_CONNECTION" };
+    expect(importBadge(retry, retry_at - 1)).toEqual({ text: `Retrying at ${timeOfDay(retry_at)}`, warning: false });
+    expect(importBadge(retry, retry_at)).toEqual({ text: "Retrying now", warning: false });
+    expect(importBadge({ ...retry, waiting_on: "person" })).toEqual({ text: "Needs footage", warning: true });
+    expect(importBadge({ ...status, state: "failed" }).warning).toBe(true);
+    expect(importBadge({ ...status, state: "downloading" }).text).toBe("Importing 2/3");
+  });
+
+  it("distinguishes a wait for disk space from an encode waiting its turn", () => {
+    expect(importBadge({ ...status, waiting_on: "room", retry_at: 20 })).toEqual({ text: "Needs disk space", warning: true });
+    expect(importBadge({ ...status, state: "failed", waiting_on: "room" })).toEqual({ text: "Needs disk space", warning: true });
+    expect(importProgress({ state: "waiting", waiting_on: "room", files: [], retry_at: 20 }, 10).line).toBe(`Waiting for disk space · Edit checks again at ${timeOfDay(20)}`);
+    expect(importBadge({ ...status, waiting_on: "encoder" })).toEqual({ text: "Import queued", warning: false });
+  });
+
+  it("shows the local file and actual encode percentage before the layout starts", () => {
+    const preparing = { current: 2, total: 4, queued: true };
+    const job = { ...status, state: "preparing", preparing };
+    expect(importBadge(job)).toEqual({ text: "Import queued", warning: false });
+    const active = { ...preparing, queued: false, percent: 43 };
+    const viewer = importProgress({ state: "preparing", files: [], preparing: active });
+    expect(viewer.line).toBe("Preparing 2/4 · 43%");
+    expect(importBadge({ ...job, preparing: active }).text).toBe(viewer.line);
+    expect(viewer.fraction).toBeGreaterThan(0.85);
+    expect(viewer.fraction).toBeLessThan(importProgress({ state: "transcribing", files: [] }).fraction);
+    expect(importBadge({ ...job, state: "placing" }).text).toBe("Importing · laying out");
+  });
+});
 
 describe("a script import's lines", () => {
   it("waiting by itself says the server's words, with nothing to press", () => {

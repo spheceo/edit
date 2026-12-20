@@ -278,10 +278,45 @@ fn importing(job: &Value) -> Option<Value> {
             };
         }
     }
-    Some(json!({
+    // A private or missing recording can still carry a retry time. Its question takes
+    // precedence over any automatic retry in the same batch.
+    let waiting_on = match state {
+        "waiting"
+            if files
+                .iter()
+                .any(|f| f.get("state").and_then(Value::as_str) == Some("failed")) =>
+        {
+            Some("person")
+        }
+        "waiting" => job.get("waiting_on").and_then(Value::as_str).or_else(|| {
+            files
+                .iter()
+                .find(|f| f.get("state").and_then(Value::as_str) == Some("waiting"))
+                .and_then(|f| f.get("why")?.as_str())
+        }),
+        // Older versions saved disk pressure as a terminal failure with only its message.
+        "failed" => job
+            .get("error")
+            .and_then(Value::as_str)
+            .and_then(crate::failure::surely_words)
+            .filter(|kind| *kind == crate::failure::Kind::Room)
+            .map(crate::failure::Kind::name),
+        _ => None,
+    };
+    let mut status = json!({
         "state": state, "ready": ready, "files": files.len(),
         "share": (total > 0.0).then(|| received / total), "error": job.get("error"),
-    }))
+    });
+    let fields = status.as_object_mut()?;
+    if let Some(why) = waiting_on {
+        fields.insert("waiting_on".into(), json!(why));
+    }
+    for name in ["retry_at", "preparing"] {
+        if let Some(value) = job.get(name).filter(|v| !v.is_null()) {
+            fields.insert(name.into(), value.clone());
+        }
+    }
+    Some(status)
 }
 
 /// Each project's line on Home. Include turns in any chat on the project,

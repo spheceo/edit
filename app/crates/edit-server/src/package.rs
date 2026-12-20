@@ -58,7 +58,11 @@ pub fn load() -> Result<(), String> {
     let Some(native) = option_env!("EDIT_BUILD").and_then(|s| s.strip_prefix("packaged-")) else {
         return Ok(());
     };
-    let path = crate::config::shipped("edit-ui").ok_or("this nightly is missing edit-ui")?;
+    // A command-line update keeps the previous program as <name>.prev, with its matching UI.
+    let previous =
+        std::env::current_exe().is_ok_and(|exe| exe.extension().is_some_and(|ext| ext == "prev"));
+    let path = crate::config::shipped(if previous { "edit-ui.prev" } else { "edit-ui" })
+        .ok_or("this nightly is missing edit-ui")?;
     let data = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let package = parse(data.into(), native).ok_or("incomplete or mismatched nightly UI")?;
     PACKAGE

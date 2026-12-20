@@ -33,7 +33,7 @@ export const BUILD_MODEL = OPUS;
 export const REVISION_MODELS: readonly ClaudeModel[] = [OPUS, SONNET];
 
 /** The thinking levels the menu offers, in order. */
-export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export const EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 export type Effort = (typeof EFFORTS)[number];
 /** Edit's own level: its work is mostly the house style applied again and again, which medium does as well as high in far less time. */
 export const DEFAULT_EFFORT: Effort = "medium";

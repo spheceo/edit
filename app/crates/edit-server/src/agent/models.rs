@@ -41,7 +41,7 @@ pub const GLM: ClaudeModel = ClaudeModel {
 /// What a revision can be asked of, in the menu's order.
 pub const REVISION_MODELS: [ClaudeModel; 2] = [OPUS, SONNET];
 /// The thinking levels the menu offers, in order.
-pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 pub const DEFAULT_EFFORT: &str = "medium";
 /// An edit's turns until the person picks: Opus 5.5, thinking high.
 pub const EDIT_MODEL: ClaudeModel = OPUS;
@@ -497,7 +497,11 @@ mod tests {
         }));
         assert_eq!(choice.revision, SONNET.id);
         assert_eq!(choice.effort, DEFAULT_EFFORT);
-        assert_eq!(choice.edit_effort, "max");
+        assert_eq!(choice.edit_effort, EDIT_EFFORT);
+        assert_eq!(
+            ModelChoice::read(&json!({ "edit_effort": "xhigh" })).edit_effort,
+            "xhigh"
+        );
         assert_eq!(choice.projects, vec![("a".to_owned(), FABLE.id.to_owned())]);
         assert_eq!(choice.project_model("a"), FABLE);
         assert_eq!(choice.project_model("z"), OPUS);
@@ -505,7 +509,7 @@ mod tests {
         assert!(back.projects.is_empty());
         assert_eq!(
             choice.file_text(),
-            "{\"revision\":\"claude-sonnet-5-5\",\"effort\":\"medium\",\"edit_effort\":\"max\",\"projects\":{\"a\":\"claude-fable-5-2\"}}\n"
+            "{\"revision\":\"claude-sonnet-5-5\",\"effort\":\"medium\",\"edit_effort\":\"high\",\"projects\":{\"a\":\"claude-fable-5-2\"}}\n"
         );
     }
 
@@ -540,7 +544,7 @@ mod tests {
         );
         assert_eq!(
             check_turn(&models, None, Some("fast"), "opus").as_deref(),
-            Some("effort is low, medium, high, xhigh, max, not \"fast\"")
+            Some("effort is low, medium, high, xhigh, not \"fast\"")
         );
         assert_eq!(
             check_turn(&models, Some("gpt"), None, "opus").as_deref(),

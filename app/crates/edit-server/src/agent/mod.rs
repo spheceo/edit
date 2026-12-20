@@ -2957,7 +2957,7 @@ async fn codex_turn(
                 format!("(Edit, automatically) Where the edit stands now:\n{brief}\n\n{prompt}");
         }
     }
-    run_codex(app, key, generation, prompt, options, scratch, model, cap)
+    run_codex(app, key, generation, prompt, options, scratch, model)
 }
 
 /// What a Codex turn's follower needs to start it again.
@@ -2968,7 +2968,6 @@ struct CodexFollow {
     options: codex::Options,
     scratch: Option<crate::effects::Scratch>,
     model: String,
-    cap: Option<f64>,
 }
 
 /// Starts a Codex turn, sends its prompt and follows it in the background.
@@ -2980,7 +2979,6 @@ fn run_codex(
     options: codex::Options,
     scratch: Option<crate::effects::Scratch>,
     model: String,
-    cap: Option<f64>,
 ) -> Result<(), String> {
     let session = codex::Session::start(&options)
         .map_err(|error| format!("Codex couldn't start: {error}"))?;
@@ -3007,7 +3005,6 @@ fn run_codex(
         options,
         scratch,
         model,
-        cap,
     };
     tokio::spawn(follow_codex(Arc::clone(app), follow, Arc::clone(&session)));
     if !still_on(app, key, generation) {
@@ -3205,7 +3202,6 @@ async fn follow_codex(app: Arc<App>, mut run: CodexFollow, session: Arc<codex::S
                     options,
                     run.scratch.take(),
                     run.model.clone(),
-                    run.cap,
                 ) {
                     Ok(()) => return,
                     Err(failed) => error = Some(failed),

@@ -981,7 +981,10 @@ mod tests {
         );
         assert_eq!(selector(GLM, "max"), "opencode-go/glm-5.3-flash#max");
         assert_eq!(selector(MUSE, "low"), "opencode-go/muse-ember-1.1#low");
-        assert_eq!(selector(MUSE, "medium"), "opencode-go/muse-ember-1.1#medium");
+        assert_eq!(
+            selector(MUSE, "medium"),
+            "opencode-go/muse-ember-1.1#medium"
+        );
         assert_eq!(selector(MUSE, "high"), "opencode-go/muse-ember-1.1#high");
         assert_eq!(selector(MUSE, "xhigh"), "opencode-go/muse-ember-1.1#xhigh");
         assert!(is_model(DEEPSEEK));

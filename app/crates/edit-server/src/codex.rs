@@ -209,6 +209,8 @@ impl Options {
     }
 }
 
+type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
 /// One running Codex app server: JSON-RPC requests over stdin, notifications translated as Claude Code messages, and
 /// its process group for stopping.
 pub struct Session {
@@ -218,7 +220,7 @@ pub struct Session {
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     sender: mpsc::UnboundedSender<Value>,
     pending: Mutex<std::collections::VecDeque<Value>>,
-    waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    waiting: PendingRequests,
     next_id: AtomicU64,
     translator: Mutex<Translator>,
     thread_id: Arc<Mutex<Option<String>>>,
@@ -278,8 +280,7 @@ impl Session {
         let stdout = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let (sender, receiver) = mpsc::unbounded_channel();
-        let waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let waiting = PendingRequests::default();
         let thread_id = Arc::new(Mutex::new(None));
         let turn_id = Arc::new(Mutex::new(None));
         let stderr = Arc::new(Mutex::new(String::new()));
@@ -630,7 +631,7 @@ async fn read_events(
     stdout: tokio::process::ChildStdout,
     sender: mpsc::UnboundedSender<Value>,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
-    waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    waiting: PendingRequests,
     thread_id: Arc<Mutex<Option<String>>>,
     turn_id: Arc<Mutex<Option<String>>>,
     media: Option<Arc<dyn media::Tools>>,
@@ -1328,8 +1329,8 @@ fn tool_spec(item: &Value) -> Option<(String, Value)> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let args = if paths.len() == 1 {
-                json!({ "file_path": paths[0] })
+            let args = if let [path] = paths.as_slice() {
+                json!({ "file_path": path })
             } else {
                 json!({ "files": paths.join(", ") })
             };

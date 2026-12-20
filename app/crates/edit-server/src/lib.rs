@@ -39,6 +39,7 @@ pub mod cloud;
 pub mod cloud_blocks;
 pub mod cloud_media;
 pub mod cloud_projects;
+pub mod codex;
 pub mod coming;
 pub mod commands;
 pub mod config;

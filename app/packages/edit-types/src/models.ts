@@ -9,7 +9,8 @@
 // and a pick in it holds for it (`projects`). Scripts and ideas keep one pick
 // for all (`revision`). Thumbnails stay on Opus. An Edit V2 chat offers every
 // model at any time (Fable 5.2 among them, and OpenCode's DeepSeek V4.1 Flash,
-// GLM-5.3-Flash and Muse Ember 1.1) and thinks at its own level (high until they pick).
+// GLM-5.3-Flash and Muse Ember 1.1, plus Codex's GPT-6.3 Astra at low
+// reasoning) and thinks at its own level (high until they pick).
 // The chats show the name of whichever answers next.
 
 export interface ClaudeModel {
@@ -27,6 +28,8 @@ export const FABLE: ClaudeModel = { id: "claude-fable-5-2", name: "Fable 5.2" };
 export const DEEPSEEK: ClaudeModel = { id: "opencode-go/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" };
 export const GLM: ClaudeModel = { id: "opencode-go/glm-5.3-flash", name: "GLM-5.3-Flash" };
 export const MUSE: ClaudeModel = { id: "opencode-go/muse-ember-1.1", name: "Muse Ember 1.1" };
+/** Codex's model, offered in an edit chat beside the Claude and OpenCode ones, fixed at low reasoning. */
+export const CODEX: ClaudeModel = { id: "codex/gpt-6.3-astra", name: "GPT-6.3 Astra" };
 
 /** Every build. */
 export const BUILD_MODEL = OPUS;
@@ -36,6 +39,8 @@ export const REVISION_MODELS: readonly ClaudeModel[] = [OPUS, SONNET];
 /** The thinking levels the menu offers, in order. */
 export const EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 export type Effort = (typeof EFFORTS)[number];
+/** Codex's fixed reasoning level. */
+export const CODEX_EFFORT: Effort = "low";
 /** Edit's own level: its work is mostly the house style applied again and again, which medium does as well as high in far less time. */
 export const DEFAULT_EFFORT: Effort = "medium";
 
@@ -43,7 +48,7 @@ export const DEFAULT_EFFORT: Effort = "medium";
 export const EDIT_MODEL = OPUS;
 export const EDIT_EFFORT: Effort = "high";
 /** Models available in an edit chat at any time, in menu order. */
-export const EDIT_MODELS: readonly ClaudeModel[] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM, MUSE];
+export const EDIT_MODELS: readonly ClaudeModel[] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM, MUSE, CODEX];
 
 /** The person's choice in the model menu. */
 export interface ModelChoice {

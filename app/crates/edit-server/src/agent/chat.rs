@@ -540,6 +540,7 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
         provider: match option("provider")?.as_deref() {
             Some("claude") => Some("claude".to_owned()),
             Some("opencode") => Some("opencode".to_owned()),
+            Some("codex") => Some("codex".to_owned()),
             _ => None,
         },
         model: option("model")?,
@@ -945,12 +946,12 @@ mod tests {
         assert!(read_chat(r#"{"thread": 3}"#).is_err());
         assert!(read_chat(r#"{"entries": [{"kind": "user"}]}"#).is_err());
         assert!(read_chat("[]").is_err());
-        // The Codex days' conversation isn't resumed.
         assert_eq!(
             read_chat(r#"{"provider": "codex", "thread": "x"}"#)
                 .unwrap()
-                .provider,
-            None
+                .provider
+                .as_deref(),
+            Some("codex")
         );
         assert_eq!(
             read_chat(r#"{"provider": "opencode", "thread": "ses_1"}"#)

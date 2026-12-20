@@ -25,6 +25,10 @@ const PREAMBLE: &str = "You are the agent built into Edit, a video editor, worki
 /// ToolSearch tool.
 const OPENCODE_PREAMBLE: &str = "You are the agent built into Edit, a video editor, working with the person watching: what you change appears in their viewer at once. You work through the Edit tools, which are listed directly and named `edit_<name>` (for example `edit_get_edit_context` is get_edit_context and `edit_build_edit_stage` is build_edit_stage), and write code with your file tools (read, write, edit, glob, grep), which work only in your working directory, the project's effects folder; you have no shell. Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ";
 
+/// Codex's preamble: its Edit tools are called inside `exec` as `tools.mcp__edit__<name>`, and it has a shell held to
+/// the effects folder.
+const CODEX_PREAMBLE: &str = "You are the agent built into Edit, a video editor, working with the person watching: what you change appears in their viewer at once. You work through the Edit tools, available in your `exec` tool as `tools.mcp__edit__<name>` (for example `tools.mcp__edit__get_edit_context` is get_edit_context and `tools.mcp__edit__build_edit_stage` is build_edit_stage; `ALL_TOOLS` lists them), and you can run shell commands in your working directory, the project's effects folder. Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ";
+
 /// "30", or the NTSC rate ("29.97").
 pub fn rate_text(settings: &edit_core::Settings) -> String {
     if !settings.ntsc {
@@ -357,7 +361,7 @@ pub fn agent_instructions(app: &App, project: &Project) -> String {
     agent_instructions_for(app, project, "claude")
 }
 
-/// The instructions every turn of `project`'s agent carries on `provider` ("claude" or "opencode").
+/// The instructions every turn of `project`'s agent carries on `provider` ("claude", "opencode" or "codex").
 pub fn agent_instructions_for(app: &App, project: &Project, provider: &str) -> String {
     let key = project.channel.as_deref().filter(|one| !one.is_empty());
     let channel = key.map(|key| channel_text(app, project, key));
@@ -391,8 +395,11 @@ pub fn agent_instructions_for(app: &App, project: &Project, provider: &str) -> S
     };
     let settings = &project.settings;
     let opencode = provider == "opencode";
+    let codex = provider == "codex";
     let preamble = if opencode {
         OPENCODE_PREAMBLE
+    } else if codex {
+        CODEX_PREAMBLE
     } else {
         PREAMBLE
     };
@@ -400,6 +407,11 @@ pub fn agent_instructions_for(app: &App, project: &Project, provider: &str) -> S
         VIDEO_INSTRUCTIONS.replace(
             "Use ToolSearch for build_edit_stage.",
             "Use edit_build_edit_stage (all Edit tools are listed directly; there is no ToolSearch).",
+        )
+    } else if codex {
+        VIDEO_INSTRUCTIONS.replace(
+            "Use ToolSearch for build_edit_stage.",
+            "Call build_edit_stage as tools.mcp__edit__build_edit_stage in exec (all Edit tools are available there; there is no ToolSearch).",
         )
     } else {
         VIDEO_INSTRUCTIONS.to_owned()

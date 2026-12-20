@@ -1,8 +1,8 @@
 //! Who answers (`@edit/types/models`, model_choice.ts, agent_models.ts): the person's pick in the chats' model menu,
 //! kept in `<home>/models.json` (how hard every chat thinks, the model a script's or idea's revisions run on, each
 //! project's own model); Claude Code's own models as one list for everything that picks one (`edit models`, `edit do
-//! --model --effort`, the app's menu), kept a day in `<home>/agent/claude-models.json`, beside the two OpenCode models
-//! an edit chat offers; and what each chat's latest turn ran on and spent (`<home>/agent/turns-used.json`).
+//! --model --effort`, the app's menu), kept a day in `<home>/agent/claude-models.json`, beside the OpenCode and Codex
+//! models an edit chat offers; and what each chat's latest turn ran on and spent (`<home>/agent/turns-used.json`).
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -41,6 +41,11 @@ pub const MUSE: ClaudeModel = ClaudeModel {
     id: crate::opencode::MUSE,
     name: "Muse Ember 1.1",
 };
+/// Codex's model, offered in an edit's chat beside the Claude and OpenCode ones, fixed at low reasoning.
+pub const CODEX: ClaudeModel = ClaudeModel {
+    id: crate::codex::MODEL,
+    name: crate::codex::NAME,
+};
 
 /// What a revision can be asked of, in the menu's order.
 pub const REVISION_MODELS: [ClaudeModel; 2] = [OPUS, SONNET];
@@ -51,7 +56,7 @@ pub const DEFAULT_EFFORT: &str = "medium";
 pub const EDIT_MODEL: ClaudeModel = OPUS;
 pub const EDIT_EFFORT: &str = "high";
 /// Models available in an edit chat at any time, in menu order.
-pub const EDIT_MODELS: [ClaudeModel; 6] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM, MUSE];
+pub const EDIT_MODELS: [ClaudeModel; 7] = [FABLE, OPUS, SONNET, DEEPSEEK, GLM, MUSE, CODEX];
 /// How many projects' picks are kept (the oldest go first).
 pub const PROJECT_PICKS: usize = 500;
 
@@ -180,6 +185,9 @@ pub fn name_of(id: &str) -> &'static str {
     if let Some(name) = crate::opencode::name_of(id) {
         return name;
     }
+    if let Some(name) = crate::codex::name_of(id) {
+        return name;
+    }
     if id == FABLE.id {
         return FABLE.name;
     }
@@ -244,6 +252,17 @@ pub fn opencode_rows() -> Vec<ModelRow> {
             efforts: EFFORTS.iter().map(|one| (*one).to_owned()).collect(),
         })
         .collect()
+}
+
+/// The Codex model the edit chat menu offers, as `edit models` lists it beside Claude Code's and OpenCode's.
+pub fn codex_rows() -> Vec<ModelRow> {
+    vec![ModelRow {
+        alias: CODEX.id.to_owned(),
+        resolved: Some(CODEX.id.to_owned()),
+        name: CODEX.name.to_owned(),
+        description: "Codex".to_owned(),
+        efforts: vec![crate::codex::EFFORT.to_owned()],
+    }]
 }
 
 /// "[1m]" and the like set aside.
@@ -319,6 +338,18 @@ pub fn check_turn(
         }
     }
     if crate::opencode::is_model(model.unwrap_or(fallback)) {
+        return None;
+    }
+    if crate::codex::is_model(model.unwrap_or(fallback)) {
+        if let Some(effort) = effort {
+            if effort != crate::codex::EFFORT {
+                return Some(format!(
+                    "{} takes effort {}, not \"{effort}\"",
+                    crate::codex::NAME,
+                    crate::codex::EFFORT
+                ));
+            }
+        }
         return None;
     }
     if models.is_empty() {
@@ -525,6 +556,7 @@ mod tests {
         assert_eq!(name_of(DEEPSEEK.id), "DeepSeek V4.1 Flash");
         assert_eq!(name_of(GLM.id), "GLM-5.3-Flash");
         assert_eq!(name_of(MUSE.id), "Muse Ember 1.1");
+        assert_eq!(name_of(CODEX.id), "GPT-6.3 Astra");
     }
 
     fn listed() -> Vec<Value> {
@@ -564,6 +596,14 @@ mod tests {
             Some("Opus takes effort low, high, not \"medium\"")
         );
         assert_eq!(check_turn(&[], Some("anything"), Some("low"), "opus"), None);
+        assert_eq!(
+            check_turn(&models, Some(CODEX.id), Some("low"), "opus"),
+            None
+        );
+        assert_eq!(
+            check_turn(&models, Some(CODEX.id), Some("high"), "opus").as_deref(),
+            Some("GPT-6.3 Astra takes effort low, not \"high\"")
+        );
     }
 
     #[test]

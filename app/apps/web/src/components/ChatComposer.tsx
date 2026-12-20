@@ -23,8 +23,9 @@ import { usePinChat } from "../lib/chatScroll";
 import { takeReturned, useReturnedOf } from "../lib/sentNow";
 import { formatBytes } from "../lib/time";
 import { useEditor } from "../lib/store";
+import { useAgent } from "../lib/agent";
 import { ModelMark } from "./ModelMarks";
-import { BUILD_MODEL, DEFAULT_EFFORT, EFFORTS, effortName, EDIT_EFFORT, EDIT_MODELS, modelFor, projectModel, REVISION_MODELS } from "@edit/types/models";
+import { BUILD_MODEL, CODEX, CODEX_EFFORT, DEFAULT_EFFORT, EFFORTS, effortName, EDIT_EFFORT, EDIT_MODELS, modelFor, projectModel, REVISION_MODELS } from "@edit/types/models";
 import { loadModelChoice, pickModel, pickProjectModel, useModelChoice } from "../lib/models";
 import { cx, ProgressRing } from "./ui";
 
@@ -808,16 +809,25 @@ function ModelPill({ name }: { name: string }) {
  * the models aren't offered (a build is always Opus's). The levels are one
  * pick for every chat on this computer (lib/models.ts); a project's model is
  * its own (`project`: Opus 5.5 until picked in it). An edit chat's (`editChat`)
- * offers every model at any time, at its own level (High until picked).
+ * offers every model at any time (OpenCode's and Codex's only when their CLIs
+ * are ready), at its own level (High until picked), except Codex which is
+ * fixed at Low.
  */
 function ModelMenu({ name: given, revising, editChat = false, project }: { name?: string; revising: boolean; editChat?: boolean; project?: string }) {
   const [open, setOpen] = useState(false);
   const choice = useModelChoice();
-  // the edit agent’s: every model, at any time.
-  const models = editChat ? EDIT_MODELS : revising ? REVISION_MODELS : [];
+  const status = useAgent((state) => state.status);
+  // the edit agent’s: every model, at any time, with optional providers shown only when their CLI is ready.
+  const all = editChat ? EDIT_MODELS : revising ? REVISION_MODELS : [];
+  const models = all.filter((one) => {
+    if (one.id.startsWith("opencode-go/")) return status?.opencode?.ready === true;
+    if (one.id === CODEX.id) return status?.codex?.ready === true;
+    return true;
+  });
   const own = project === undefined ? null : projectModel(choice, project);
   const model = own?.id ?? choice.revision;
-  const effort = editChat ? choice.edit_effort : choice.effort;
+  const codexSelected = model === CODEX.id;
+  const effort = codexSelected ? CODEX_EFFORT : editChat ? choice.edit_effort : choice.effort;
   const name = given || (own === null ? modelFor(revising, choice) : editChat || revising ? own : BUILD_MODEL).name;
   const pick = (id: string) => void (project === undefined ? pickModel({ revision: id }) : pickProjectModel(project, id));
   const box = useRef<HTMLDivElement>(null);
@@ -880,16 +890,17 @@ function ModelMenu({ name: given, revising, editChat = false, project }: { name?
                     {one.name}
                   </button>
                 ))}
-                <div className="mx-0.5 my-[5px] h-px bg-line" />
+                {!codexSelected && <div className="mx-0.5 my-[5px] h-px bg-line" />}
               </>
             )}
-            {EFFORTS.map((level) => (
-              <button key={level} type="button" role="menuitemradio" aria-checked={effort === level} className={row} onClick={() => void pickModel(editChat ? { edit_effort: level } : { effort: level })}>
-                {tick(effort === level)}
-                {effortName(level)}
-                {level === (editChat ? EDIT_EFFORT : DEFAULT_EFFORT) && <span className="ml-auto text-[11px] text-faint">Default</span>}
-              </button>
-            ))}
+            {!codexSelected &&
+              EFFORTS.map((level) => (
+                <button key={level} type="button" role="menuitemradio" aria-checked={effort === level} className={row} onClick={() => void pickModel(editChat ? { edit_effort: level } : { effort: level })}>
+                  {tick(effort === level)}
+                  {effortName(level)}
+                  {level === (editChat ? EDIT_EFFORT : DEFAULT_EFFORT) && <span className="ml-auto text-[11px] text-faint">Default</span>}
+                </button>
+              ))}
           </motion.div>
         )}
       </AnimatePresence>

@@ -44,6 +44,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
 
 use crate::claude;
+use crate::codex;
 use crate::diag;
 use crate::files::now_ms;
 use crate::jobs::{self, Job, Resume, Resumer, Resumers};
@@ -209,11 +210,12 @@ pub struct Catalog {
     pub models: Vec<Value>,
 }
 
-/// A chat's running turn: Claude Code or OpenCode.
+/// A chat's running turn: Claude Code, OpenCode or Codex.
 #[derive(Clone)]
 enum Running {
     Claude(Arc<claude::Session>),
     OpenCode(Arc<opencode::Session>),
+    Codex(Arc<codex::Session>),
 }
 
 impl Running {
@@ -221,6 +223,7 @@ impl Running {
         match self {
             Self::Claude(session) => session.interrupt(time).await,
             Self::OpenCode(session) => session.interrupt(time).await,
+            Self::Codex(session) => session.interrupt(time).await,
         }
     }
 
@@ -228,6 +231,7 @@ impl Running {
         match self {
             Self::Claude(session) => session.close(),
             Self::OpenCode(session) => session.close(),
+            Self::Codex(session) => session.close(),
         }
     }
 
@@ -237,6 +241,10 @@ impl Running {
 
     fn is_opencode(&self, session: &Arc<opencode::Session>) -> bool {
         matches!(self, Self::OpenCode(one) if Arc::ptr_eq(one, session))
+    }
+
+    fn is_codex(&self, session: &Arc<codex::Session>) -> bool {
+        matches!(self, Self::Codex(one) if Arc::ptr_eq(one, session))
     }
 }
 
@@ -301,6 +309,12 @@ pub struct Agents {
     opencode: RwLock<Option<PathBuf>>,
     /// The OpenCode binary last found, and when.
     found_opencode: Mutex<Option<(Instant, PathBuf)>>,
+    /// The `codex` to run, named outright (tests' stand-ins); else `EDIT_CODEX`, then where it's installed.
+    codex: RwLock<Option<PathBuf>>,
+    /// The Codex binary last found, and when.
+    found_codex: Mutex<Option<(Instant, PathBuf)>>,
+    /// Optional providers' status as the agent panel reads it, cached briefly by provider.
+    provider_status: Mutex<HashMap<&'static str, (Instant, Value)>>,
     pub limit: plan::Limit,
     pub support: support::Support,
     disk: disk::Writer,
@@ -378,6 +392,9 @@ impl Agents {
             found: Mutex::new(None),
             opencode: RwLock::new(None),
             found_opencode: Mutex::new(None),
+            codex: RwLock::new(None),
+            found_codex: Mutex::new(None),
+            provider_status: Mutex::new(HashMap::new()),
             limit: plan::Limit::default(),
             disk: disk::Writer::default(),
         }
@@ -396,6 +413,14 @@ impl Agents {
     pub fn use_opencode(&self, binary: Option<PathBuf>) {
         *self.opencode.write() = binary;
         *self.found_opencode.lock() = None;
+        self.provider_status.lock().remove("opencode");
+    }
+
+    /// Runs `binary` as Codex (tests' stand-in); `None`: the installed one.
+    pub fn use_codex(&self, binary: Option<PathBuf>) {
+        *self.codex.write() = binary;
+        *self.found_codex.lock() = None;
+        self.provider_status.lock().remove("codex");
     }
 
     /// The `opencode` to run: the one named for this server, else found.
@@ -412,6 +437,24 @@ impl Agents {
             .flatten();
         if let Some(path) = &found {
             *self.found_opencode.lock() = Some((Instant::now(), path.clone()));
+        }
+        found
+    }
+
+    /// The `codex` to run: the one named for this server, else found.
+    pub async fn binary_codex(&self) -> Option<PathBuf> {
+        if let Some((at, path)) = self.found_codex.lock().clone() {
+            if at.elapsed() < Duration::from_secs(300) {
+                return Some(path);
+            }
+        }
+        let given = self.codex.read().clone();
+        let found = tokio::task::spawn_blocking(move || codex::find(given.as_deref()))
+            .await
+            .ok()
+            .flatten();
+        if let Some(path) = &found {
+            *self.found_codex.lock() = Some((Instant::now(), path.clone()));
         }
         found
     }
@@ -954,8 +997,62 @@ pub async fn binary(app: &App) -> Option<PathBuf> {
     found
 }
 
-/// Whether Claude Code is installed and signed in: `state` "missing", "logged_out" or "ready", or its setup's phase.
+/// Whether Claude Code is installed and signed in, plus each optional CLI provider's readiness for the model menu.
 pub async fn status(app: &Arc<App>) -> Value {
+    let mut status = claude_status(app).await;
+    let (opencode, codex) = tokio::join!(
+        optional_provider_status(app, "opencode"),
+        optional_provider_status(app, "codex"),
+    );
+    if let Some(fields) = status.as_object_mut() {
+        fields.insert("opencode".into(), opencode);
+        fields.insert("codex".into(), codex);
+    }
+    status
+}
+
+/// An optional provider's CLI status, cached briefly so polling `/api/agent` doesn't rerun its checks.
+async fn optional_provider_status(app: &Arc<App>, provider: &'static str) -> Value {
+    let ready_for = app.agent.timing().ready_for;
+    if let Some((at, cached)) = app.agent.provider_status.lock().get(provider).cloned() {
+        let age = at.elapsed();
+        let fresh = if cached.get("ready").and_then(Value::as_bool) == Some(true) {
+            age < ready_for
+        } else {
+            age < Duration::from_secs(10)
+        };
+        if fresh {
+            return cached;
+        }
+    }
+    let status = match provider {
+        "opencode" => {
+            let binary = app.agent.binary_opencode().await;
+            tokio::task::spawn_blocking(move || opencode::check(binary))
+                .await
+                .unwrap_or_else(
+                    |_| json!({ "provider": "opencode", "ready": false, "state": "missing" }),
+                )
+        }
+        "codex" => {
+            let binary = app.agent.binary_codex().await;
+            tokio::task::spawn_blocking(move || codex::check(binary))
+                .await
+                .unwrap_or_else(
+                    |_| json!({ "provider": "codex", "ready": false, "state": "missing" }),
+                )
+        }
+        _ => json!({ "ready": false, "state": "missing" }),
+    };
+    app.agent
+        .provider_status
+        .lock()
+        .insert(provider, (Instant::now(), status.clone()));
+    status
+}
+
+/// Claude Code's own readiness: `{provider, ready, state, error?, support?}`.
+async fn claude_status(app: &Arc<App>) -> Value {
     let support = app.agent.support.status();
     let phase = support
         .get("phase")
@@ -1053,7 +1150,16 @@ pub async fn models(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
     let choice = app.agent.choice();
     let model = choice.project_model("").id;
     let mut rows = models::rows(&found.models);
-    rows.extend(models::opencode_rows());
+    let (opencode, codex) = tokio::join!(
+        optional_provider_status(app, "opencode"),
+        optional_provider_status(app, "codex"),
+    );
+    if opencode.get("ready").and_then(Value::as_bool) == Some(true) {
+        rows.extend(models::opencode_rows());
+    }
+    if codex.get("ready").and_then(Value::as_bool) == Some(true) {
+        rows.extend(models::codex_rows());
+    }
     Ok(json!({
         "models": claude::catalog(&found.models),
         "rows": rows,
@@ -1731,6 +1837,10 @@ async fn claude_turn(
     if opencode::is_model(&model) {
         drop(guard);
         return opencode_turn(app, key, turn, generation, model, given, context).await;
+    }
+    if codex::is_model(&model) {
+        drop(guard);
+        return codex_turn(app, key, turn, generation, model, given, context).await;
     }
     {
         let mut state = app.agent.state.lock();
@@ -2691,6 +2801,410 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
                     run.scratch.take(),
                     run.model.clone(),
                     run.effort.clone(),
+                    run.cap,
+                ) {
+                    Ok(()) => return,
+                    Err(failed) => error = Some(failed),
+                }
+            } else {
+                error = Some("The earlier conversation couldn't be picked up again; send your message again to start a new one.".to_owned());
+            }
+        }
+    }
+    turn_ended(&app, &key, error);
+}
+
+/// A turn on Codex (the model whose id is Codex's): Edit's MCP server as the thread's only configured MCP server,
+/// Codex's app server in the project's effects folder, the chat's Codex thread resumed, and its translated
+/// notifications followed like Claude's.
+#[allow(clippy::too_many_arguments)]
+async fn codex_turn(
+    app: &Arc<App>,
+    key: &str,
+    turn: &Turn,
+    generation: u64,
+    model: String,
+    given: Vec<pictures::Picture>,
+    context: String,
+) -> Result<(), String> {
+    let project = project_of(key).to_owned();
+    let live = app
+        .store
+        .get(&project)
+        .ok_or_else(|| "no such project".to_owned())?;
+    let (thread, old_tools, budget, entries) = {
+        let mut state = app.agent.state.lock();
+        let chat = chat_mut(&mut state, app, key);
+        if chat.provider.as_deref() != Some("codex") {
+            chat.thread = None;
+            chat.model.clone_from(&turn.model);
+            chat.provider = Some("codex".to_owned());
+        } else if turn.model.is_some() {
+            chat.model.clone_from(&turn.model);
+        }
+        chat.effort = Some(codex::EFFORT.to_owned());
+        (
+            chat.thread.clone(),
+            chat.tools.clone(),
+            chat.budget,
+            chat.entries.clone(),
+        )
+    };
+    save(app, key);
+    if !still_on(app, key, generation) {
+        return Err("Stopped.".to_owned());
+    }
+    let found = app
+        .agent
+        .binary_codex()
+        .await
+        .ok_or_else(|| codex::NOT_INSTALLED.to_owned())?;
+    let code = workshop(app, &project).await;
+    let (_max_turns, cap) = app.mcp.review_guard.limits(&project, budget);
+    tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
+    let system = instructions::agent_instructions_for(app, &live.project, "codex");
+    let mcp_url = format!(
+        "http://127.0.0.1:{}/mcp?project={project}&by=edit",
+        app.port()
+    );
+    let mut options = codex::Options::base(
+        &found,
+        &code,
+        codex::API_MODEL,
+        &system,
+        &mcp_url,
+        app.api_token.as_deref(),
+    );
+    options.resume = thread.clone();
+    let scratch = if given.is_empty() {
+        None
+    } else {
+        let cache = app.store.cache_dir();
+        let (scratch, files) = tokio::task::spawn_blocking(move || {
+            use base64::Engine as _;
+            let scratch = crate::effects::Scratch::new(&cache, "codex-")
+                .map_err(|error| format!("a folder for Codex's pictures: {error}"))?;
+            let mut files = Vec::new();
+            for (at, picture) in given.iter().enumerate() {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(picture.data.as_bytes())
+                    .map_err(|error| format!("an attached picture for Codex: {error}"))?;
+                let extension = if picture.mime.contains("png") {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                let path = scratch
+                    .path()
+                    .join(format!("picture-{}.{extension}", at + 1));
+                std::fs::write(&path, bytes)
+                    .map_err(|error| format!("an attached picture for Codex: {error}"))?;
+                files.push(path);
+            }
+            Ok::<_, String>((scratch, files))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        options.images = files;
+        Some(scratch)
+    };
+    {
+        let mut state = app.agent.state.lock();
+        state.used.note_turn(
+            TurnUse {
+                chat: key.to_owned(),
+                project: project.clone(),
+                model: model.clone(),
+                effort: Some(codex::EFFORT.to_owned()),
+                budget_usd: cap,
+                spent_usd: None,
+                started: now_ms(),
+                ended: None,
+            },
+            generation,
+        );
+        app.agent.save_used(&state);
+    }
+    let tools_now = ToolSchema::current();
+    let updated = match (&thread, &old_tools) {
+        (Some(_), Some(before)) => before.changes(&tools_now),
+        _ => String::new(),
+    };
+    {
+        let mut state = app.agent.state.lock();
+        let chat = chat_mut(&mut state, app, key);
+        chat.tools = Some(tools_now);
+    }
+    save(app, key);
+    let mut prompt = if updated.is_empty() {
+        format!("{}{context}", turn.text)
+    } else {
+        format!("{updated}\n\n{}{context}", turn.text)
+    };
+    if thread.is_none() {
+        let brief =
+            chat::handoff_brief(app.store.get(&project).map(|live| live.project).as_deref());
+        let own = entries.iter().rposition(|one| one.kind == "user");
+        let before = own.unwrap_or(entries.len().saturating_sub(1));
+        let prior = entries
+            .iter()
+            .take(before)
+            .any(|one| matches!(one.kind.as_str(), "user" | "assistant" | "tool"));
+        if prior {
+            prompt = chat::fresh_prompt(&entries, &prompt, &brief);
+        } else if !brief.is_empty() {
+            prompt =
+                format!("(Edit, automatically) Where the edit stands now:\n{brief}\n\n{prompt}");
+        }
+    }
+    run_codex(app, key, generation, prompt, options, scratch, model, cap)
+}
+
+/// What a Codex turn's follower needs to start it again.
+struct CodexFollow {
+    key: String,
+    generation: u64,
+    text: String,
+    options: codex::Options,
+    scratch: Option<crate::effects::Scratch>,
+    model: String,
+    cap: Option<f64>,
+}
+
+/// Starts a Codex turn, sends its prompt and follows it in the background.
+fn run_codex(
+    app: &Arc<App>,
+    key: &str,
+    generation: u64,
+    text: String,
+    options: codex::Options,
+    scratch: Option<crate::effects::Scratch>,
+    model: String,
+    cap: Option<f64>,
+) -> Result<(), String> {
+    let session = codex::Session::start(&options)
+        .map_err(|error| format!("Codex couldn't start: {error}"))?;
+    {
+        let session = Arc::clone(&session);
+        let text = text.clone();
+        tokio::spawn(async move {
+            let sent = tokio::time::timeout(Duration::from_secs(90), session.send(&text)).await;
+            match sent {
+                Ok(Ok(())) | Ok(Err(_)) => {}
+                Err(_) => session.fail("Codex didn't start in time."),
+            }
+        });
+    }
+    app.agent
+        .state
+        .lock()
+        .queries
+        .insert(key.to_owned(), Running::Codex(Arc::clone(&session)));
+    let follow = CodexFollow {
+        key: key.to_owned(),
+        generation,
+        text,
+        options,
+        scratch,
+        model,
+        cap,
+    };
+    tokio::spawn(follow_codex(Arc::clone(app), follow, Arc::clone(&session)));
+    if !still_on(app, key, generation) {
+        let grace = app.agent.timing().stop_grace;
+        tokio::spawn(async move {
+            let _ = session.interrupt(grace).await;
+        });
+    }
+    Ok(())
+}
+
+/// Reads a Codex turn's translated messages until its result, then ends the turn.
+async fn follow_codex(app: Arc<App>, mut run: CodexFollow, session: Arc<codex::Session>) {
+    let key = run.key.clone();
+    let mut turn = ClaudeTurn::new(now_ms());
+    let mut result: Option<Value> = None;
+    while let Some(message) = session.next().await {
+        if message.get("type").and_then(Value::as_str) == Some("result") {
+            result = Some(message.clone());
+        }
+        let done = {
+            let mut state = app.agent.state.lock();
+            let chat = chat_mut(&mut state, &app, &key);
+            if chat.generation != run.generation {
+                None
+            } else {
+                chat.heard = Instant::now();
+                Some(follow::on_message(
+                    chat,
+                    &key,
+                    &mut turn,
+                    &message,
+                    now_ms(),
+                ))
+            }
+        };
+        if let Some(done) = done {
+            emit(&app, done.events);
+            if let Some(line) = done.log {
+                diag::info("agent", &line);
+            }
+            if done.save {
+                save(&app, &key);
+            }
+            if let Some(id) = done.pictures {
+                let (app, key) = (Arc::clone(&app), key.clone());
+                tokio::spawn(async move { pictures::show(&app, &key, &id).await });
+            }
+        }
+        if result.is_some() {
+            break;
+        }
+    }
+    {
+        let mut state = app.agent.state.lock();
+        if state
+            .queries
+            .get(&key)
+            .is_some_and(|running| running.is_codex(&session))
+        {
+            state.queries.remove(&key);
+        }
+    }
+    let stderr = session.stderr();
+    tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.finish().await }
+    });
+    let mut error: Option<String>;
+    match &result {
+        Some(result) => {
+            error = codex::result_error(result);
+            let spent = result
+                .get("total_cost_usd")
+                .and_then(Value::as_f64)
+                .filter(|spent| *spent > 0.0);
+            {
+                let mut state = app.agent.state.lock();
+                if state.used.note_end(&key, spent, now_ms()) {
+                    app.agent.save_used(&state);
+                }
+            }
+            let usage = result.get("usage");
+            let tokens = |name: &str| {
+                usage
+                    .and_then(|usage| usage.get(name))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
+            let read = tokens("input_tokens")
+                + tokens("cache_creation_input_tokens")
+                + tokens("cache_read_input_tokens");
+            let cost =
+                spent.map_or_else(String::new, |spent| format!("; ${spent:.2} at API prices"));
+            diag::info(
+                "agent",
+                &format!(
+                    "{key}: the Codex turn ({}) took {} over {} model calls and {} tool calls, reading {read} tokens ({} cached) and writing {}{cost}",
+                    run.model,
+                    diag::human(f64::from(
+                        u32::try_from(now_ms().saturating_sub(turn.started)).unwrap_or(u32::MAX)
+                    )),
+                    turn.calls,
+                    turn.tools,
+                    tokens("cache_read_input_tokens"),
+                    tokens("output_tokens"),
+                ),
+            );
+        }
+        None => {
+            {
+                let mut state = app.agent.state.lock();
+                if state.used.note_end(&key, None, now_ms()) {
+                    app.agent.save_used(&state);
+                }
+            }
+            if !stderr.is_empty() {
+                diag::warn(
+                    "agent",
+                    &format!(
+                        "{key}: Codex ended without a result: {}",
+                        diag::gist(&stderr, 300)
+                    ),
+                );
+            }
+            error =
+                Some("Codex stopped before the turn finished; send your message again.".to_owned());
+        }
+    }
+    let (on, halted, steering) = {
+        let mut state = app.agent.state.lock();
+        let steering = state.steering.contains(&key);
+        let chat = chat_mut(&mut state, &app, &key);
+        (
+            chat.generation == run.generation && chat.running,
+            chat.halted,
+            steering,
+        )
+    };
+    if !on {
+        return;
+    }
+    if halted && error.is_some() {
+        error = if steering {
+            None
+        } else {
+            Some("Stopped.".to_owned())
+        };
+    }
+    if let Some(said) = error.clone() {
+        let lower = said.to_lowercase();
+        let gone = ((lower.contains("thread")
+            || lower.contains("session")
+            || lower.contains("rollout")
+            || lower.contains("conversation"))
+            && (lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("unknown")
+                || lower.contains("no such")
+                || lower.contains("could not find")
+                || lower.contains("failed to read")
+                || lower.contains("no rollout")))
+            || lower.contains("no conversation found")
+            || lower.contains("no rollout found");
+        let fresh = run.options.resume.is_some();
+        if gone || (fresh && turn.calls == 0 && chat::stuck_conversation(&said)) {
+            {
+                let mut state = app.agent.state.lock();
+                chat_mut(&mut state, &app, &key).thread = None;
+            }
+            save(&app, &key);
+            if fresh && turn.calls == 0 {
+                diag::warn(
+                    "agent",
+                    &format!("{key}: Codex no longer has the conversation; starting a new one"),
+                );
+                let mut options = run.options.clone();
+                options.resume = None;
+                let entries = {
+                    let mut state = app.agent.state.lock();
+                    chat_mut(&mut state, &app, &key).entries.clone()
+                };
+                let brief = chat::handoff_brief(
+                    app.store
+                        .get(project_of(&key))
+                        .map(|live| live.project)
+                        .as_deref(),
+                );
+                let prompt = chat::fresh_prompt(&entries, &run.text, &brief);
+                match run_codex(
+                    &app,
+                    &key,
+                    run.generation,
+                    prompt,
+                    options,
+                    run.scratch.take(),
+                    run.model.clone(),
                     run.cap,
                 ) {
                     Ok(()) => return,

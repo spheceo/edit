@@ -50,6 +50,16 @@ export interface QueuedMessage {
 
 export type AgentProvider = "claude";
 
+export interface ProviderStatus {
+  ready: boolean;
+  provider?: string;
+  /** "missing" (not installed), "logged_out", "ready" or "error". */
+  state?: string;
+  error?: string;
+  path?: string;
+  version?: string | null;
+}
+
 export interface AgentStatus {
   ready: boolean;
   /** Where the agent runs: the user's Claude Code. */
@@ -62,6 +72,9 @@ export interface AgentStatus {
   error?: string;
   path?: string;
   version?: string | null;
+  /** Optional CLI providers: their models show in the edit chat's menu only when ready. */
+  opencode?: ProviderStatus;
+  codex?: ProviderStatus;
 }
 
 export interface ClaudeSupport {

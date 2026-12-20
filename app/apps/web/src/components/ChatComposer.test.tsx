@@ -177,4 +177,29 @@ describe("the model menu", () => {
     expect(menu("new", false)).toContain("Opus 5.5");
     globalThis.fetch = fetched;
   });
+
+  it("shows optional providers only when their CLI is ready, and keeps Codex at Low", async () => {
+    const { useModelChoice } = await import("../lib/models");
+    const { useAgent } = await import("../lib/agent");
+    const fetched = globalThis.fetch;
+    globalThis.fetch = (() => new Promise(() => {})) as typeof fetch;
+    act(() => {
+      useAgent.setState({ status: { ready: true, opencode: { ready: false }, codex: { ready: true } } });
+      useModelChoice.setState({ revision: "claude-sonnet-5-5", effort: "medium", edit_effort: "high", projects: { p: "codex/gpt-6.3-astra" } }, true);
+    });
+    const container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root.render(<ChatComposer chat={CHAT} running={false} disabled={false} placeholder="Ask" project="p" editChat onSend={() => true} onStop={() => {}} />));
+    const pill = container.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!;
+    expect(pill.textContent).toContain("GPT-6.3 Astra");
+    expect(pill.textContent).toContain("Low");
+    act(() => pill.click());
+    const items = [...container.querySelectorAll('[role="menuitemradio"]')].map((one) => one.textContent ?? "");
+    expect(items.some((text) => text.includes("GPT-6.3 Astra"))).toBe(true);
+    expect(items.some((text) => text.includes("DeepSeek"))).toBe(false);
+    expect(items.some((text) => text.includes("Low"))).toBe(false);
+    globalThis.fetch = fetched;
+    act(() => useAgent.setState({ status: null }));
+  });
 });

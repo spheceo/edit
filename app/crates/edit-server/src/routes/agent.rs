@@ -1,6 +1,6 @@
 //! The agent panel's routes (media_tools.ts, project_state.ts), answered as the Bun server answers them:
 //!
-//!   GET  /api/agent                                  Claude Code's status ({ready, state, …}), `{ready: false}` failing
+//!   GET  /api/agent                                  Claude Code's status ({ready, state, …}) plus the optional CLI providers' readiness, `{ready: false}` failing
 //!   GET  /api/agent/claude · POST {action}           Claude Code's setup: its status, or diagnose|repair|login|cancel
 //!   GET  /api/agent/models?refresh=                  Claude Code's models, as the model menu lists them
 //!   GET  /api/models · PUT                           the person's pick: {revision, effort, edit_effort} or {project, model}

@@ -8,7 +8,7 @@
 # row on all four Linux parts (5 minutes of retries each); Homebrew is the
 # same kind of outside dependency for the Mac.
 #
-#   scripts/ci-tools.sh <target> <dir>   then put <dir>/bin on PATH
+#   scripts/ci-tools.sh <target> <dir> [part]   then put <dir>/bin on PATH
 set -euo pipefail
 target="$1"
 mkdir -p "$2/bin"
@@ -28,6 +28,9 @@ if ! "$dir/bin/just" --version 2>/dev/null | grep -qx "just $JUST"; then
   tar -xzf "$work/just.tar.gz" -C "$dir/bin" just
   rm -rf "$work"
 fi
+
+# The web checks need only just. Avoid downloading FFmpeg and installing the Linux GPU driver there.
+if [ "${3:-}" = ts ]; then "$dir/bin/just" --version; exit 0; fi
 
 # A matching copy is kept as it is (ffmpeg.sh checks it).
 scripts/ffmpeg.sh "$target" "$dir/ffmpeg"

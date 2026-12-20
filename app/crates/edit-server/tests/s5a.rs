@@ -647,7 +647,10 @@ async fn mock() -> (String, Shared) {
 
 /// An Edit on a temporary home with the cloud on (a relay token), asking the mock, with short waits.
 fn open(home: &Home, base: &str, start: bool) -> Client {
-    let client = Client::open(home);
+    configured(Client::open(home), base, start)
+}
+
+fn configured(client: Client, base: &str, start: bool) -> Client {
     let app = &client.app;
     app.accounts.configure(|settings| {
         settings.url = base.to_owned();
@@ -1030,7 +1033,16 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
     let timer = std::time::Instant::now();
     let (base, world) = mock().await;
     let home = Home::new();
-    let client = open(&home, &base, true);
+    // The editor's playback URL is opened outside the mock router too. Give the media reader a
+    // real loopback server, so it can see the missing object instead of connecting to port zero.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = home.config();
+    config.port = listener.local_addr().unwrap().port();
+    let client = configured(Client::configured(config), &base, true);
+    let router = client.router.clone();
+    let _reader = Viewer(tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    }));
     let app = &client.app;
     let id = client.new_project("A missing graphic").await;
     let name = "title";
@@ -1133,10 +1145,18 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
     assert!(missing.message().contains("404"), "{missing:?}");
     eprintln!("graphic whole copy returned {:?}", timer.elapsed());
     // A real render and encode: a busy Mac runner takes past `PATIENCE`.
+    let mut last = Vec::new();
     until_within(
         "the redraw uploaded at the key the project names",
         Duration::from_secs(180),
-        || world.lock().unwrap().objects.contains_key(&key),
+        || {
+            let status = edit_server::effects::render::under_way(app);
+            if status != last {
+                eprintln!("graphic status {status:?} {:?}", timer.elapsed());
+                last = status;
+            }
+            world.lock().unwrap().objects.contains_key(&key)
+        },
     )
     .await;
     until("the redraw finished placing", || {
@@ -1149,6 +1169,11 @@ async fn a_lost_graphic_is_restored_at_its_original_key_once_by_the_lock_holder(
     })
     .await;
     eprintln!("graphic redrawn {:?}", timer.elapsed());
+    for line in edit_server::diag::lines(100) {
+        if line.area == "effects" {
+            eprintln!("graphic diag {} {}", line.at, line.message);
+        }
+    }
     let live = project_of(&client, &id).unwrap();
     assert_eq!(live.media[0].effect_key.as_deref(), Some(code.as_str()));
     assert_eq!(live.media[0].cloud.as_ref().unwrap().original, key);

@@ -109,14 +109,24 @@ jobs:
           # The unit build finishes first but contains none of the window dependencies. Giving it the
           # same immutable key made the server rebuild Tauri and its dependencies on every cache hit.
           key: ${{ matrix.part == 'server' && 'server-window' || (matrix.part == 'ts' && 'app' || matrix.part) }}
-      # Keep rustc's incremental state for the two versions of the server. Rust-cache keeps dependencies
+      # Keep rustc's incremental state for both server builds and Clippy. Rust-cache keeps dependencies
       # only. Seed once per toolchain and dependency graph, then let rustc recheck changes from that seed.
       # Saving several GB per push would evict the dependencies from the repository's cache.
-      - if: (matrix.part == 'server' || matrix.part == 'server-unit') && steps.passed.outputs.cache-hit != 'true'
+      - if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/target/debug/incremental/edit_server-*
           key: incremental-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}
+      # The optimised engine, command and integration suite are much smaller. Keep their state separately
+      # so a change to the test runner doesn't discard the server's compilation.
+      - if: startsWith(matrix.part, 'server') && steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            app/target/debug/incremental/edit_*-*
+            !app/target/debug/incremental/edit_server-*
+            app/target/debug/incremental/ci_suites-*
+          key: workspace-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml', 'app/scripts/server-tests.ts') }}
       - if: (steps.acceptance.outputs.runs == 'true' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true'
         run: scripts/build-wasm.sh
       # Pinned, as in release.yml: what Edit is built and checked with.
@@ -129,17 +139,19 @@ jobs:
       # cached folder so a Check installs nothing from a package mirror (Nov
       # 11: apt's mirror stopped resolving and failed six Checks in a row).
       - id: image
-        run: echo "version=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "version=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "tools=ci-${{ matrix.part == 'ts' && 'just' || 'tools' }}-${{ matrix.target }}" >> "$GITHUB_OUTPUT"
       - if: steps.passed.outputs.cache-hit != 'true' || steps.acceptance.outputs.runs == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/ci-tools
-          key: ci-tools-${{ matrix.target }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh') }}
-          restore-keys: ci-tools-${{ matrix.target }}-
+          key: ${{ steps.image.outputs.tools }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh') }}
+          restore-keys: ${{ steps.image.outputs.tools }}-
       - name: Tools
         if: steps.passed.outputs.cache-hit != 'true' || steps.acceptance.outputs.runs == 'true'
         run: |
-          scripts/ci-tools.sh ${{ matrix.target }} ci-tools
+          scripts/ci-tools.sh ${{ matrix.target }} ci-tools ${{ matrix.part }}
           echo "$PWD/ci-tools/bin" >> "$GITHUB_PATH"
       # The window (crates/edit-window: clippy's workspace, and its tests in `server`) builds on Linux against WebKitGTK.
       - name: WebKitGTK
@@ -152,7 +164,7 @@ jobs:
       - name: Check
         if: matrix.part == 'ts' || steps.passed.outputs.cache-hit != 'true'
         env:
-          CARGO_INCREMENTAL: ${{ startsWith(matrix.part, 'server') && '1' || '0' }}
+          CARGO_INCREMENTAL: ${{ matrix.part == 'ts' && '0' || '1' }}
         run: |
           set -euo pipefail
           case "${{ matrix.part }}" in

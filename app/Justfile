@@ -354,7 +354,7 @@ check-server part="all":
     test=(cargo test --no-fail-fast --config 'profile.dev.package.edit-server.opt-level=0')
     case "{{part}}" in
         tests) "${test[@]}" -p edit-server -p edit-window --bins --test '*' ;;
-        ci) bun scripts/server-tests.ts "${test[@]}" -p edit-server -p edit-window --bins --test '*' ;;
+        ci) bun scripts/server-tests.ts "${test[@]}" -p edit-server -p edit-window --bins ;;
         unit) "${test[@]}" -p edit-server --lib ;;
         all) "${test[@]}" -p edit-server -p edit-window --bins --test '*' && "${test[@]}" -p edit-server --lib ;;
         *) echo "just check-server [tests|unit|all|ci]"; exit 1 ;;

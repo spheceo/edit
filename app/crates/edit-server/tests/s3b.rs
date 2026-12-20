@@ -1031,6 +1031,17 @@ async fn exports_wait_their_turn_and_their_files_are_kept() {
         return;
     };
     assert_eq!(long_file, out.join("Long.mp4").to_string_lossy());
+    // The POST returns before the renderer starts and even the first export can be queued for
+    // memory on a busy machine. Wait for it to run before putting a second export behind it.
+    let deadline = Instant::now() + PATIENCE;
+    while app.exports.now(&long).is_none_or(|a| a.state != "running") {
+        assert!(
+            Instant::now() < deadline,
+            "Long never started rendering: {:?}",
+            app.exports.now(&long).map(|a| (a.state, a.waiting))
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     // The same project twice is refused while the first runs; a second project waits its turn.
     let twice = live
         .post(

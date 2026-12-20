@@ -13,10 +13,11 @@ export function DeepSeekMark({ size = 16 }: { size?: number }) {
   );
 }
 
-/** Z.ai's mark: the Z glyph from lobe-icons' zai.svg, filled white. */
+/** Z.ai's mark: the Z glyph from lobe-icons' zai.svg, filled white. Its glyph fills 20 of the 24 units
+ *  tall, so its box is shorter than a square one to match Claude's and DeepSeek's visual height. */
 export function ZaiMark({ size = 16 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="#FFFFFF" fillRule="evenodd" aria-label="Z.ai" className="shrink-0">
+    <svg width={size} height={size * 0.88} viewBox="0 0 24 24" fill="#FFFFFF" fillRule="evenodd" aria-label="Z.ai" className="shrink-0">
       <path d="M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z" />
     </svg>
   );

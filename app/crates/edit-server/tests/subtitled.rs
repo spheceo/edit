@@ -81,6 +81,11 @@ struct Edit {
 
 /// A project with one 40 s file (1920×1080) on the timeline, picture and sound, its words heard.
 async fn footage(heard: Transcript) -> Edit {
+    // The engine keeps its first cache directory for the process. A sibling test finishing and
+    // dropping its home must not delete the face samples while a subtitle is being placed.
+    edit_engine::util::use_cache_dir(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("subtitled-cache"),
+    );
     let home = Home::new();
     let client = Client::open(&home);
     let id = client.new_project("Subtitled").await;

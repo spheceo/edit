@@ -353,6 +353,14 @@ impl Live {
         .await
     }
 
+    // The command can answer before the agent's background writer has replaced the file.
+    async fn flush(&self) {
+        let app = Arc::clone(&self.app);
+        tokio::task::spawn_blocking(move || app.agent.flush())
+            .await
+            .unwrap();
+    }
+
     async fn socket(
         &self,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
@@ -744,6 +752,7 @@ async fn pause_resume_cancel_and_stop() {
     assert_eq!(paused, json!({ "ok": true, "paused": true }));
     live.idle(&id).await;
     assert!(live.log().iter().any(|line| line["interrupt"] == true));
+    live.flush().await;
     let kept: Value =
         serde_json::from_str(&std::fs::read_to_string(home.path().join("paused.json")).unwrap())
             .unwrap();
@@ -770,6 +779,7 @@ async fn pause_resume_cancel_and_stop() {
         .find_map(|line| line["session"].as_str())
         .unwrap();
     assert_eq!(flag(&starts(&log)[1], "--resume"), Some(first));
+    live.flush().await;
     let kept: Value =
         serde_json::from_str(&std::fs::read_to_string(home.path().join("paused.json")).unwrap())
             .unwrap();
@@ -1000,17 +1010,8 @@ async fn models_status_and_what_a_message_may_ask_for() {
         json!(["low", "medium", "high"])
     );
     assert_eq!(models["provider"], "claude");
-    assert!(
-        home.path().join("agent/claude-models.json").exists() || {
-            tokio::task::spawn_blocking({
-                let app = Arc::clone(&live.app);
-                move || app.agent.flush()
-            })
-            .await
-            .unwrap();
-            home.path().join("agent/claude-models.json").exists()
-        }
-    );
+    live.flush().await;
+    assert!(home.path().join("agent/claude-models.json").exists());
 
     // The person's pick, and a project's own.
     let choice = live.get("/api/models").await;

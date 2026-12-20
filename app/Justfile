@@ -326,33 +326,38 @@ check-web: web-install
     bun run --cwd apps/web typecheck
     bun run --cwd apps/web test
 
-# Check's parts, which CI runs as jobs side by side on each platform (Nov 11: Check in ~5 minutes).
-check-rust:
+# Check runs the workspace lints on any Rust change. The tests below have no dependency on the server or
+# window apart from the CLI's tool declarations, so they can keep a pass when only the server changes.
+check-rust: check-lints check-engine
+
+check-lints:
     cargo fmt --all --check
     cargo clippy {{rust_crates}} --all-targets -- -D warnings
+    cargo clippy -p edit-wasm --target wasm32-unknown-unknown -- -D warnings
+
+check-engine:
     # Uncaptured: CI's Mac stopped the engine's tests four times on Nov 11 with SIGTRAP and nothing else, what an
     # abort prints first (a panic that can't unwind, a failed unsafe check) gone with the harness's captured
     # output. Not reproduced in 20 runs under lldb since; uncaptured, the next one says what it was. One run for
     # the workspace: `-p edit-engine` on its own unifies features differently and compiled it again (3 min 54 s).
     # The server's tests and the window's (built on the server) are check-server's, so this never compiles the server.
     cargo test {{rust_crates}} --exclude edit-server --exclude edit-window -- --nocapture
-    cargo clippy -p edit-wasm --target wasm32-unknown-unknown -- -D warnings
 
 # Edit's server's tests (crates/edit-server). `tests`: its test files and its programs', and the window's
 # (crates/edit-window, built on the server), all on one build of the server, which CI's acceptance then runs (`server`).
 # `unit`: its own unit tests, which compile it a second way (cfg(test)), so CI runs them beside it (`server-unit`).
-# `all`: both. Dec 17: dealt out in halves, with acceptance and the window's tests elsewhere, the server was compiled
-# five times a Check, ~16 minutes each on CI's Mac. The server's own code unoptimised for its tests (what it depends
-# on, the engine with it, stays as the dev profile has it): Dec 18 on mandalorian, 161 s to compile it, not 871.
+# `all`: both. CI schedules the independent test programs together, keeping their processes and each test's
+# temp home separate. The server alone is unoptimised for tests. The engine keeps its normal dev optimisations.
 check-server part="all":
     #!/usr/bin/env bash
     set -euo pipefail
     test=(cargo test --no-fail-fast --config 'profile.dev.package.edit-server.opt-level=0')
     case "{{part}}" in
         tests) "${test[@]}" -p edit-server -p edit-window --bins --test '*' ;;
+        ci) bun scripts/server-tests.ts "${test[@]}" -p edit-server -p edit-window --bins --test '*' ;;
         unit) "${test[@]}" -p edit-server --lib ;;
         all) "${test[@]}" -p edit-server -p edit-window --bins --test '*' && "${test[@]}" -p edit-server --lib ;;
-        *) echo "just check-server [tests|unit|all]"; exit 1 ;;
+        *) echo "just check-server [tests|unit|all|ci]"; exit 1 ;;
     esac
 
 # The generated TS types are committed: they must match the Rust.

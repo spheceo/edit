@@ -89,6 +89,16 @@ strip = "debuginfo"
 [profile.release.build-override]
 strip = "none"
 
+# Nightlies link the already optimised crates directly. Cross-crate LTO would optimise the engine and all of
+# Tauri again on a one-line server change. Keep full optimisation for rendering, encoding and dependencies.
+[profile.nightly]
+inherits = "release"
+lto = "off"
+
+[profile.nightly.package.edit-server]
+codegen-units = 128
+opt-level = 2
+
 # The dev server's addon (`just serve-build`): release speed where it matters,
 # minutes less to link. No LTO and many codegen units with incremental
 # compilation, so a one-line change rebuilds just that crate's changed units.

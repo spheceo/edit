@@ -38,15 +38,9 @@ defaults:
 
 jobs:
   check:
-    # The Mac's parts and the TypeScript that's the same anywhere, side by side, on as few Macs as can be (GitHub gives
-    # five at a time, the release's build and engine-cache.yml use them too). Edit's server is compiled once, by
-    # `server`: its tests and the window's (`just check-server tests`), then acceptance with that very build. Its own
-    # unit tests compile it a second way (cfg(test)), so they're `server-unit`, beside it. Dec 17: the server was
-    # compiled five times a Check, by two halves of its tests, its unit tests, acceptance and the window's tests in
-    # `rust`, ~16 minutes each, and Check took 55 minutes with the Macs queued. The web app (`ts`: the generated
-    # types, its typecheck, tests and lint) is on a Linux runner. The Mac's other Rust (`just check-rust`) is the
-    # `rust` job below. Linux's own parts run only for a stable release (`parts: linux`, release.yml; Sphe, Nov 11).
-    # Nightlies build Linux too since Nov 30 but aren't held on these: the build's smoke test starts the Linux server.
+    # The two ways the server is compiled (unit tests and the server with its window) run on separate
+    # Macs. The latter also serves the UI for acceptance. Every push checks the web on Linux and the
+    # native code on the Mac. Stable releases call this again for the Linux native code.
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +48,7 @@ jobs:
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"rust"},
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server"},
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"server-unit"}]' || '[
+          {"os":"macos-latest","target":"aarch64-apple-darwin","part":"rust"},
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server"},
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server-unit"},
           {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts"}]') }}
@@ -64,16 +59,10 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # A Rust part passed already for these very sources on this Rust (stable's release, by its manifest's hash):
-      # the tests can't say anything new, so they're skipped (Nov 16: most commits change no Rust). Beside crates/,
-      # the files the Rust builds in or its tests read. `server`'s also keeps the server it built, so acceptance on a
-      # commit that changes no Rust starts from it, not from 16 minutes of compiling.
-      - id: stable
-        if: matrix.part != 'ts'
-        run: echo "sha=$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - id: key
-        if: matrix.part != 'ts'
-        run: echo "key=${{ matrix.part }}-passed-${{ matrix.target }}-${{ steps.stable.outputs.sha }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/scripts/watch-tests.sh', 'app/clippy.toml', 'app/Justfile') }}" >> "$GITHUB_OUTPUT"
+      - id: keys
+        run: scripts/ci-keys.sh ${{ matrix.part != 'ts' && matrix.target || '' }} >> "$GITHUB_OUTPUT"
+      # Only reuse passes on the same target, Rust release and inputs. The server pass includes the
+      # executable acceptance runs against, even when only the UI changed.
       - id: passed
         if: matrix.part != 'ts'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -81,7 +70,13 @@ jobs:
           path: |
             app/.rust-passed
             app/.server-bin
-          key: ${{ steps.key.outputs.key }}
+          key: ${{ matrix.part }}-passed-${{ steps.keys.outputs.rust }}
+      - id: engine
+        if: matrix.part == 'rust' && steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/.engine-passed
+          key: ${{ steps.keys.outputs.engine }}
       - id: acceptance
         run: echo "runs=${{ matrix.part == 'server' && runner.os == 'macOS' }}" >> "$GITHUB_OUTPUT"
       # The web app (and acceptance's UI) needs the WASM preview engine (gitignored, built
@@ -91,18 +86,13 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/apps/web/src/engine/pkg
-          key: wasm-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/scripts/build-wasm.sh') }}
-      # The TS types generated from the Rust matched what's committed for these very Rust sources and types before:
-      # regenerating them (a Rust build, 48 s, and setting Rust up for it, ~45 s) can't say anything new.
-      - id: recipe
-        if: matrix.part == 'ts'
-        run: echo "hash=$(sed -n -e '/^types:/,/^$/p' -e '/^types-committed:/,/^$/p' Justfile | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          key: ${{ steps.keys.outputs.wasm }}
       - id: types
         if: matrix.part == 'ts'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/.types-matched
-          key: types-matched-${{ steps.recipe.outputs.hash }}-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/packages/edit-types/**', '!app/packages/edit-types/node_modules/**') }}
+          key: ${{ steps.keys.outputs.types }}
       # Rust only where something is compiled: a Rust part that didn't pass already, the TypeScript's generated
       # types (`just types`) when they're to be made again, or a WASM engine the cache above didn't have.
       - id: rust
@@ -116,9 +106,17 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: app
-          # Three caches: the Rust part's (clippy and the tests), the server's (its tests, its unit tests and
-          # acceptance's build), and the web app's (the types and the WASM engine).
-          key: ${{ matrix.part == 'rust' && 'rust' || (matrix.part == 'ts' && 'app' || 'server') }}
+          # The unit build finishes first but contains none of the window dependencies. Giving it the
+          # same immutable key made the server rebuild Tauri and its dependencies on every cache hit.
+          key: ${{ matrix.part == 'server' && 'server-window' || (matrix.part == 'ts' && 'app' || matrix.part) }}
+      # Keep rustc's incremental state for the two versions of the server. Rust-cache keeps dependencies
+      # only. Seed once per toolchain and dependency graph, then let rustc recheck changes from that seed.
+      # Saving several GB per push would evict the dependencies from the repository's cache.
+      - if: (matrix.part == 'server' || matrix.part == 'server-unit') && steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/target/debug/incremental/edit_server-*
+          key: incremental-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}
       - if: (steps.acceptance.outputs.runs == 'true' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true'
         run: scripts/build-wasm.sh
       # Pinned, as in release.yml: what Edit is built and checked with.
@@ -153,16 +151,29 @@ jobs:
       # A test program that runs past 8 minutes is stopped with its threads' stacks (scripts/watch-tests.sh).
       - name: Check
         if: matrix.part == 'ts' || steps.passed.outputs.cache-hit != 'true'
+        env:
+          CARGO_INCREMENTAL: ${{ startsWith(matrix.part, 'server') && '1' || '0' }}
         run: |
+          set -euo pipefail
           case "${{ matrix.part }}" in
-            rust) scripts/watch-tests.sh just check-rust ;;
+            rust)
+              just check-lints
+              if [ "${{ steps.engine.outputs.cache-hit }}" != true ]; then
+                scripts/watch-tests.sh just check-engine
+                touch .engine-passed
+              fi ;;
             server)
-              scripts/watch-tests.sh just check-server tests
-              mkdir -p .server-bin && cp "${CARGO_TARGET_DIR:-target}/debug/edit-server" .server-bin/ ;;
+              scripts/watch-tests.sh just check-server ci
+              mkdir -p .server-bin
+              cp "${CARGO_TARGET_DIR:-target}/debug/edit-server" .server-bin/ ;;
             server-unit) scripts/watch-tests.sh just check-server unit ;;
             ts)
-              if [ "${{ steps.types.outputs.cache-hit }}" != true ]; then just types-committed && touch .types-matched; fi
-              just check-web && just lint ;;
+              if [ "${{ steps.types.outputs.cache-hit }}" != true ]; then
+                just types-committed
+                touch .types-matched
+              fi
+              just check-web
+              just lint ;;
           esac
           if [ "${{ matrix.part }}" != ts ]; then touch .rust-passed; fi
       # Saved as soon as the tests pass, not at the job's end: acceptance failing after it (a flake) doesn't throw
@@ -173,7 +184,7 @@ jobs:
           path: |
             app/.rust-passed
             app/.server-bin
-          key: ${{ steps.key.outputs.key }}
+          key: ${{ matrix.part }}-passed-${{ steps.keys.outputs.rust }}
       # Acceptance on the Mac (Nov 8 audit, item I; scripts/acceptance.ts): the server from this commit (the debug
       # build its tests just ran on, or the one kept for these Rust sources) serving the UI built here, a fixture
       # project made with FFmpeg, the editor opened in headless Chrome (first frame, play, scrub, full screen, no
@@ -200,64 +211,3 @@ jobs:
           name: acceptance
           path: ${{ runner.temp }}/acceptance
           if-no-files-found: ignore
-
-  # Whether the Mac's Rust part (fmt, clippy, the tests but the server's) has anything to say: not when these very
-  # Rust sources passed it already on today's stable Rust (its release manifest's hash), which a marker in the cache
-  # says, saved only by a pass. Most commits change no Rust (Nov 16: 3-4 minutes of every Check). Looked up on Linux,
-  # so no Mac runner is held for it.
-  rust-passed:
-    if: inputs.parts != 'linux'
-    runs-on: ubuntu-24.04
-    outputs:
-      key: ${{ steps.key.outputs.key }}
-      passed: ${{ steps.passed.outputs.cache-hit }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # Of the Justfile, only what says what the Rust part runs: a recipe changed elsewhere in it (Nov 16) ran 12 minutes of cold Rust.
-      - id: key
-        run: |
-          recipe="$(sed -n -e '/^rust_crates :=/p' -e '/^check-rust:/,/^$/p' Justfile | shasum -a 256 | cut -c1-16)"
-          echo "key=rust-passed-aarch64-apple-darwin-$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 | cut -c1-16)-$recipe-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/assets/**', 'app/apps/web/src/lib/people-cases.json', 'app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh', 'app/clippy.toml') }}" >> "$GITHUB_OUTPUT"
-      - id: passed
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/.rust-passed
-          key: ${{ steps.key.outputs.key }}
-          lookup-only: true
-
-  rust:
-    needs: rust-passed
-    if: inputs.parts != 'linux' && needs.rust-passed.outputs.passed != 'true'
-    name: check (macos-latest, rust)
-    runs-on: macos-latest
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: aarch64-apple-darwin, wasm32-unknown-unknown
-          components: rustfmt, clippy
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: app
-          key: rust
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.0
-      - id: image
-        run: echo "version=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/ci-tools
-          key: ci-tools-aarch64-apple-darwin-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh') }}
-          restore-keys: ci-tools-aarch64-apple-darwin-
-      - name: Tools
-        run: |
-          scripts/ci-tools.sh aarch64-apple-darwin ci-tools
-          echo "$PWD/ci-tools/bin" >> "$GITHUB_PATH"
-      - name: Check
-        run: scripts/watch-tests.sh just check-rust && touch .rust-passed
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/.rust-passed
-          key: ${{ needs.rust-passed.outputs.key }}

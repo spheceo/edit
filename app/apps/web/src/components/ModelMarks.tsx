@@ -1,6 +1,6 @@
 // The lab marks beside model names in the edit chat's picker: Claude's orange mark (ClaudeMark.tsx),
-// DeepSeek's whale (Simple Icons' deepseek path, in DeepSeek's blue), and Z.ai's square Z (from z.ai's
-// official logo.svg: the white Z on its dark rounded square). OpenCode models show their own lab's mark.
+// DeepSeek's whale (Simple Icons' deepseek path, in DeepSeek's blue), and Z.ai's Z (lobe-icons' zai.svg,
+// filled white). OpenCode models show their own lab's mark.
 
 import { ClaudeMark } from "./ClaudeMark";
 
@@ -13,14 +13,11 @@ export function DeepSeekMark({ size = 16 }: { size?: number }) {
   );
 }
 
-/** Z.ai's mark, from z.ai's official logo.svg: the white Z on its dark rounded square. */
+/** Z.ai's mark: the Z glyph from lobe-icons' zai.svg, filled white. */
 export function ZaiMark({ size = 16 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 30 30" aria-label="Z.ai" className="shrink-0">
-      <path d="M24.51,28.51H5.49c-2.21,0-4-1.79-4-4V5.49c0-2.21,1.79-4,4-4h19.03c2.21,0,4,1.79,4,4v19.03C28.51,26.72,26.72,28.51,24.51,28.51z" fill="#2D2D2D" stroke="#FFFFFF" strokeWidth="0.6317" />
-      <path fill="#FFFFFF" d="M15.47,7.1l-1.3,1.85c-0.2,0.29-0.54,0.47-0.9,0.47h-7.1V7.09C6.16,7.1,15.47,7.1,15.47,7.1z" />
-      <polygon fill="#FFFFFF" points="24.3,7.1 13.14,22.91 5.7,22.91 16.86,7.1" />
-      <path fill="#FFFFFF" d="M14.53,22.91l1.31-1.86c0.2-0.29,0.54-0.47,0.9-0.47h7.09v2.33H14.53z" />
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="#FFFFFF" fillRule="evenodd" aria-label="Z.ai" className="shrink-0">
+      <path d="M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z" />
     </svg>
   );
 }

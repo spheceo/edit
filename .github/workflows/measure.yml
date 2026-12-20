@@ -7,3 +7,112 @@ permissions:
 jobs:
   check:
     uses: ./.github/workflows/check.yml
+
+  upgrade:
+    if: startsWith(github.event.head_commit.message, 'Test the signed nightly')
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d66ad23648c93e7993a10a06df8ae65f8936b5ec
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: edit-aarch64-apple-darwin.tar.gz
+          run-id: 50689804727
+          github-token: ${{ github.token }}
+          path: next
+      - name: Install a disposable copy of nightly 150
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download nightly-150 --dir old -p 'Edit-aarch64-apple-darwin.zip*' -p 'edit-aarch64-apple-darwin.tar.gz*'
+          for folder in old next; do (cd "$folder"; shasum -a 256 -c ./*.sha256); done
+          ditto -x -k old/Edit-aarch64-apple-darwin.zip installed
+          codesign --verify --strict --deep installed/Edit.app
+          mkdir cli incoming
+          tar -xzf old/edit-aarch64-apple-darwin.tar.gz -C cli
+          tar -xzf next/edit-aarch64-apple-darwin.tar.gz -C incoming
+          for p in installed/Edit.app/Contents/MacOS/edit-window cli/edit; do
+            [ "$("$p" --version)" = 'edit nightly-150' ]
+          done
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          targets: aarch64-apple-darwin, wasm32-unknown-unknown
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: app
+          shared-key: server-window-check
+          save-if: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: app/target/debug/incremental/edit_server-*
+          key: incremental-aarch64-apple-darwin-server-5b7037aed7436905-080336302347ed4741400200c40ea280080a611c93fe2a949e14f6a3442e34f
+      - name: Ask nightly 150's updater to install the signed test build through its local API
+        env:
+          CARGO_INCREMENTAL: 1
+        run: |
+          set -euo pipefail
+          cat >app/crates/edit-server/tests/upgrade.rs <<'RS'
+          mod common;
+          use axum::{Router, Json, routing::get};
+          use common::{Client,Home};
+          use edit_server::update;
+          use serde_json::json;
+          use std::path::PathBuf;
+          use std::time::Duration;
+          #[tokio::test(flavor="multi_thread", worker_threads=3)]
+          async fn old_updater() {
+              let root = PathBuf::from(std::env::var("GITHUB_WORKSPACE").unwrap());
+              let exe = root.join("installed/Edit.app/Contents/MacOS/edit-window");
+              let asset = "Edit-aarch64-apple-darwin.zip";
+              let dir = root.join("next");
+              let bytes = std::fs::read(dir.join(asset)).unwrap();
+              let digest = std::fs::read_to_string(dir.join(format!("{asset}.sha256"))).unwrap();
+              let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+              let base = format!("http://{}",listener.local_addr().unwrap());
+              let data = json!([{"tag_name":"nightly-99999","draft":false,"published_at":"2026-12-21T00:00:00Z",
+                  "assets":[{"name":asset,"browser_download_url":format!("{base}/download"),"size":bytes.len(),
+                  "digest":format!("sha256:{}",digest.split_whitespace().next().unwrap())}]}]);
+              let api = Router::new().route("/releases", get(move || async move { Json(data) }))
+                  .route("/download", get(move || async move { bytes }));
+              tokio::spawn(async move { axum::serve(listener,api).await.unwrap() });
+              let home=Home::new();
+              let client=Client::open(&home);
+              client.app.updater.use_sources(|s| {
+                  s.api=format!("{base}/releases"); s.feed=None; s.enabled=Some(true); s.exe=Some(exe.clone());
+              });
+              let status=client.get("/api/update").await.json();
+              println!("Offered signed fixture {status}");
+              assert_eq!(status["latest"],"nightly-99999");
+              assert_eq!(client.post("/api/update",json!({})).await.json()["phase"],"downloading");
+              tokio::time::timeout(Duration::from_secs(90),async {
+                  while !update::restarting() {
+                      let now=client.get("/api/update").await.json();
+                      assert!(now["error"].is_null(),"{now}");
+                      tokio::time::sleep(Duration::from_millis(100)).await;
+                  }
+              }).await.expect("restart into signed app");
+              assert_eq!(update::take_restart().unwrap(),exe);
+              let live=root.join("cli/edit-window");
+              assert_eq!(update::swap_all(&root.join("incoming"),&live).unwrap(),live);
+          }
+          RS
+          cd app
+          time cargo test -p edit-server -p edit-window --bins --test upgrade --config 'profile.dev.package.edit-server.opt-level=0' --no-run --message-format json-render-diagnostics >report.json
+          exe="$(jq -r 'select(.target.name=="upgrade" and .executable!=null) | .executable' report.json)"
+          cd ..
+          mkdir -p Runner.app/Contents/MacOS
+          cp "$exe" Runner.app/Contents/MacOS/test
+          Runner.app/Contents/MacOS/test --nocapture
+          codesign --verify --strict --deep installed/Edit.app
+          cmp cli/edit-ui installed/Edit.app/Contents/Resources/edit-ui
+          for p in installed/Edit.app/Contents/MacOS/edit-window installed/Edit.app/Contents/Resources/edit cli/edit cli/edit-window; do
+            echo "$p $("$p" --version)"
+            [ "$("$p" --version)" = 'edit nightly-0' ]
+          done

@@ -7,40 +7,53 @@ permissions:
 jobs:
   check:
     uses: ./.github/workflows/check.yml
-  trace:
-    if: startsWith(github.event.head_commit.message, 'Trace ')
+  compare:
+    if: startsWith(github.event.head_commit.message, 'Check the nightly number')
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 65
+        units: [128, 512, 2048]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - id: keys
-        working-directory: app
-        run: scripts/ci-keys.sh ${{ matrix.target }} >> "$GITHUB_OUTPUT"
-      - uses: ./.github/actions/nightly-programs
         with:
-          target: ${{ matrix.target }}
-          native: ${{ steps.keys.outputs.native }}
-          compiler: ${{ steps.keys.outputs.compiler }}
-      # The real programs and caches are already saved. These private experimental binaries
-      # are never cached, signed, uploaded or published.
-      - name: Follow a one-line server change on the same runner
+          fetch-depth: 30
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: app
+          shared-key: nightly-x86_64-unknown-linux-gnu
+          save-if: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/target/x86_64-unknown-linux-gnu/nightly/incremental/edit_*-*
+          key: temporary-compiler-trial-${{ github.run_id }}
+          restore-keys: incremental-x86_64-unknown-linux-gnu-nightly-
+      # Nothing saved or published here. Compare the same touches to three server modules.
+      - name: Replay server edits
         working-directory: app
         env:
           CARGO_INCREMENTAL: '1'
-          TRIPLE: ${{ matrix.target }}
-          NATIVE: ${{ steps.keys.outputs.native }}
+          TRIPLE: x86_64-unknown-linux-gnu
+          UNITS: ${{ matrix.units }}
         run: |
           set -euo pipefail
-          python3 ../.github/object-count.py "target/$TRIPLE/nightly/incremental" ../.git/HEAD
-          touch "$RUNNER_TEMP/stamp"
-          sed -i.bak 's/mismatched nightly UI/mismatched UI in the nightly/' crates/edit-server/src/package.rs
-          time scripts/build-release.sh "$TRIPLE" "$RUNNER_TEMP/recompiled" --nightly "$NATIVE-test"
-          python3 ../.github/object-count.py "target/$TRIPLE/nightly/incremental" "$RUNNER_TEMP/stamp"
+          build() {
+            echo "::group::$1"
+            touch "$RUNNER_TEMP/stamp"
+            export EDIT_BUILD="packaged-$TRIPLE-$1"
+            time cargo build --locked --profile nightly --target "$TRIPLE" -p edit-cli -p edit-server --config "profile.nightly.package.edit-server.codegen-units=$UNITS"
+            python3 ../.github/object-count.py "target/$TRIPLE/nightly/incremental" "$RUNNER_TEMP/stamp"
+            ls -l "target/$TRIPLE/nightly/edit-server"
+            echo "::endgroup::"
+          }
+          build seed
+          git restore --source HEAD^ -- crates/edit-server/src/package.rs
+          build small
+          git restore --source 1dc2a433 -- crates/edit-server/src/effects/render/turns.rs crates/edit-server/src/update.rs crates/edit-server/src/package.rs
+          build medium
+          git restore -- crates/edit-server/src/effects/render/turns.rs crates/edit-server/src/update.rs crates/edit-server/src/package.rs
+          build replay

@@ -26,10 +26,12 @@ fn parse(bytes: Bytes, native: &str) -> Option<Package> {
     let data = bytes.strip_prefix(b"#!/usr/bin/false\n")?;
     let end = data.iter().position(|&b| b == b'\n')?;
     let header: Header = serde_json::from_slice(data.get(..end)?).ok()?;
-    header.build.strip_prefix("nightly-")?.parse::<u64>().ok()?;
-    if header.native != native {
+    let number = header.build.strip_prefix("nightly-")?;
+    // Match pack-web.ts. Rust's integer parser alone also accepts a leading plus sign.
+    if header.native != native || !number.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    number.parse::<u64>().ok()?;
     let mut contents = bytes.slice(bytes.len() - data.len() + end + 1..);
     let mut files = BTreeMap::new();
     for (name, size) in header.files {
@@ -110,7 +112,14 @@ mod tests {
     fn incomplete_or_mixed_packages_are_rejected() {
         let files = json!([["index.html", 6]]);
         assert!(parse(archive("nightly-150", files.clone()), "linux").is_none());
-        assert!(parse(archive("v0.1.2", files), "mac").is_none());
+        for build in [
+            "v0.1.2",
+            "nightly-",
+            "nightly-+1",
+            "nightly-18446744073709551616",
+        ] {
+            assert!(parse(archive(build, files.clone()), "mac").is_none());
+        }
         for files in [
             json!([["other", 6]]),
             json!([["index.html", 7]]),

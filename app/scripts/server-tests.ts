@@ -73,7 +73,7 @@ function programs(output: string): Program[] {
     throw new Error("Cargo did not build the server, window and integration test programs");
   }
   // Start the longer suites first. New tests need no entry here.
-  const long = ["s5a", "p2_script_parity", "s6c", "s7a", "s5b"];
+  const long = ["s5a", "p2_script_parity", "s6c", "subtitled", "s3b", "s5b", "s7a", "s6a5", "p1_host_issues", "s3a", "p3_footage_search", "s7b"];
   const priority = (name: string) => long.includes(name) ? long.indexOf(name) : long.length;
   return tests.flatMap(test => test.name === "ci_suites" ? split(test) : [test])
     .sort((a, b) => priority(a.name) - priority(b.name));

@@ -1275,7 +1275,11 @@ async fn an_outline_that_thinks_through_its_whole_output_is_asked_again_a_level_
         true,
     );
     let (status, picked) = edit
-        .send(Method::PUT, "/api/models", Some(json!({ "effort": "max" })))
+        .send(
+            Method::PUT,
+            "/api/models",
+            Some(json!({ "effort": "xhigh" })),
+        )
         .await;
     assert_eq!(status, 200, "{picked}");
     edit.phases(&json!([

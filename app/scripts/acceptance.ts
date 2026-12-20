@@ -16,8 +16,8 @@
 // - the page: headless Chrome opens the editor (window.__edit.preview) and asserts the first frame within 3 s, no
 //   decode error, a 3 s play with videoMisses at most 5 and no audio
 //   underrun, a scrub of 60 positions showing over half of them, full screen
-//   in and out with the picture still drawn after; then scripts/home-audit.ts
-//   at two widths against the same server. Between them it opens a script
+//   in and out with the picture still drawn after; scripts/home-audit.ts
+//   at two widths against the same server. It also opens a script
 //   as well (Script mode plays on the editor's player):
 //   one written as an import leaves it, its preview made the same
 //   way, and through window.__editScript (script/player.ts) asserts the
@@ -479,7 +479,6 @@ async function scriptChecks(): Promise<void> {
     record("the script's player", "skip", "no Chrome on this machine");
     return;
   }
-  if (!makeScript()) return;
   const page = await openPage(`/scripts/${SCRIPT_ID}`);
   const opened = page.navigated;
   const S = "window.__editScript";
@@ -642,12 +641,21 @@ try {
           if (NATIVE_WARM) await nativeChecks(id, NATIVE, join(OUT, "warm"), "warm ");
         }
       } else {
-        await pageChecks(id).catch((error: unknown) => check("the page's player", false, String(error)));
-        running.chrome?.kill();
-        await running.chrome?.exited;
-        await scriptChecks().catch((error: unknown) => check("the script's player", false, String(error)));
-        running.chrome?.kill();
-        await homeAudit();
+        // Home uses its own Chrome profile and debugging port. Give it both fixtures before checking
+        // layouts alongside playback on CI. Keep real-machine playback timings free of that extra work.
+        const scriptReady = chromePath() === null || makeScript();
+        const players = async () => {
+          await pageChecks(id).catch((error: unknown) => check("the page's player", false, String(error)));
+          running.chrome?.kill();
+          await running.chrome?.exited;
+          if (scriptReady) await scriptChecks().catch((error: unknown) => check("the script's player", false, String(error)));
+          running.chrome?.kill();
+        };
+        if (HOSTED) await Promise.all([players(), homeAudit()]);
+        else {
+          await players();
+          await homeAudit();
+        }
       }
     }
   }

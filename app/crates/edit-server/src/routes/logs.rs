@@ -24,7 +24,7 @@ use axum::{Json, Router};
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::diag;
 use crate::files::now_ms;
 use crate::http::body::Body;
@@ -309,7 +309,7 @@ async fn diagnostics(State(app): State<Arc<App>>) -> ApiResult<Response> {
         "os": format!("{} {}", diag::os_name(), diag::arch_name()),
         "timings": diag::timings(),
         "uptime": diag::human(diag::uptime()),
-        "version": BUILD,
+        "version": current_build(),
         // The agent's setup comes with the agent panel.
         "claude": null,
     }))

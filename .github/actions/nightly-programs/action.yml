@@ -1,0 +1,48 @@
+name: Nightly programs
+description: Build or reuse the exact native programs for a nightly, before adding the UI and signing.
+inputs:
+  target:
+    required: true
+    description: Rust target triple
+  native:
+    required: true
+    description: Target, compiler and native source fingerprint from scripts/ci-keys.sh
+  compiler:
+    required: true
+    description: Stable toolchain fingerprint
+runs:
+  using: composite
+  steps:
+    # Only a full match can skip Cargo. A tag can read main's cache. A branch or PR cannot overwrite it.
+    - id: programs
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: app/.nightly-programs
+        key: programs-${{ inputs.native }}
+    - if: steps.programs.outputs.cache-hit != 'true'
+      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      with:
+        targets: ${{ inputs.target }}
+    # shared-key replaces rust-cache's per-job prefix. Both workflows must see the same dependencies.
+    - if: steps.programs.outputs.cache-hit != 'true'
+      uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        workspaces: app
+        shared-key: nightly-${{ inputs.target }}
+        save-if: ${{ github.ref_type == 'branch' }}
+    - if: steps.programs.outputs.cache-hit != 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: app/target/${{ inputs.target }}/nightly/incremental/edit_*-*
+        key: incremental-${{ inputs.target }}-nightly-${{ inputs.compiler }}-${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}
+    - if: steps.programs.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: app
+      env:
+        CARGO_INCREMENTAL: '1'
+      run: scripts/build-release.sh "${{ inputs.target }}" .nightly-programs --nightly "${{ inputs.native }}"
+    - if: steps.programs.outputs.cache-hit != 'true' && github.ref_type == 'branch'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: app/.nightly-programs
+        key: ${{ steps.programs.outputs.cache-primary-key }}

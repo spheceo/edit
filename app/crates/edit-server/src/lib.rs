@@ -115,6 +115,7 @@ pub mod native_sources;
 pub mod old_copies;
 pub mod other_projects;
 pub mod outages;
+pub mod package;
 pub mod paid;
 pub mod patch;
 pub mod people;
@@ -224,7 +225,7 @@ pub struct App {
     pub allowed_hosts: RwLock<Vec<String>>,
     /// The home's token internal routes want (`None`: not asked, as in tests that say so).
     pub api_token: Option<String>,
-    /// The web UI's built files on disk; `None`: the UI built into this binary (http/assets.rs).
+    /// The web UI's built files on disk; `None`: the packaged or embedded UI (http/assets.rs).
     pub web: Option<PathBuf>,
     pub started: Instant,
     port: AtomicU16,
@@ -529,7 +530,7 @@ pub async fn serve(config: Config) -> std::io::Result<Server> {
         "edit",
         &format!(
             "{} answering on http://{addr} for {}",
-            config::BUILD,
+            config::current_build(),
             app.store.home().display()
         ),
     );

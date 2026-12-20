@@ -27,7 +27,7 @@ use futures_util::StreamExt;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::events::{matches, Event};
 use crate::files::now_ms;
 use crate::App;
@@ -141,7 +141,7 @@ async fn events(
         let line = |value: serde_json::Value| format!("{value}\n");
         if send
             .send(line(
-                json!({ "hello": { "pid": std::process::id(), "build": BUILD } }),
+                json!({ "hello": { "pid": std::process::id(), "build": current_build() } }),
             ))
             .await
             .is_err()
@@ -253,7 +253,7 @@ pub(super) mod tests {
     async fn events_end_cleanly_through_compression() {
         for lines in ndjson_through_compression(routes(), "/api/events").await {
             let build = lines.first().and_then(|line| line.pointer("/hello/build"));
-            assert_eq!(build.and_then(Value::as_str), Some(BUILD));
+            assert_eq!(build.and_then(Value::as_str), Some(current_build()));
         }
     }
 }

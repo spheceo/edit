@@ -212,7 +212,7 @@ async fn the_window_poll_is_answered_nothing_after_its_hold() {
     let answer = answer.json();
     assert_eq!(answer["focus"], json!(false));
     assert_eq!(answer["notices"], json!([]));
-    assert_eq!(answer["build"], json!(edit_server::config::BUILD));
+    assert_eq!(answer["build"], json!(edit_server::config::current_build()));
     // A window of another build is told to relaunch, at once.
     let other = client
         .get("/api/window/next?build=some-other-build")

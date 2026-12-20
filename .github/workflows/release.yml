@@ -39,7 +39,7 @@ defaults:
 env:
   TAG: ${{ github.ref_name }}
   GH_REPO: ${{ github.repository }}
-  RELEASE: ${{ github.event_name == 'push' }}
+  RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
   NIGHTLY: ${{ github.event_name == 'push' && startsWith(github.ref_name, 'nightly-') }}
 
 jobs:
@@ -53,6 +53,7 @@ jobs:
   # no override: fix Check, then tag again. A test build (run by hand) isn't
   # gated.
   checked:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:
@@ -68,8 +69,7 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "$RELEASE" != true ]; then echo "A test build: not gated on Check."; exit 0; fi
-          runs() { gh api "repos/$GH_REPO/actions/workflows/check.yml/runs?head_sha=$SHA&event=push&per_page=20" --jq '.workflow_runs | sort_by(.run_number) | last // empty | "\(.id) \(.status) \(.conclusion // "")"'; }
+          runs() { gh api "repos/$GH_REPO/actions/workflows/check.yml/runs?head_sha=$SHA&event=push&branch=main&per_page=20" --jq '.workflow_runs | sort_by(.run_number) | last // empty | "\(.id) \(.status) \(.conclusion // "")"'; }
           # `just nightly` pushes main and the tag together: give Check a few minutes to start.
           run=""
           for _ in $(seq 1 30); do
@@ -108,10 +108,9 @@ jobs:
           if [ "$status" != completed ]; then echo "::error::Check for $SHA didn't finish in 70 minutes"; exit 1; fi
           jobs="$(gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=50" --jq '.jobs[] | "\(.conclusion)|\(.name)"')"
           echo "$jobs"
-          # The Mac's legs and the TypeScript's (on a Linux runner) must be there and green; a job skipped by design
-          # (the self-hosted Mac's, until one is enrolled) is fine. Linux's own parts aren't in a push's Check.
-          for leg in "check (macos" "check (ubuntu-24.04, ts)"; do
-            if ! grep -q "^success|$leg" <<<"$jobs"; then
+          # All four jobs must actually have passed, including the Mac acceptance run.
+          for leg in "check (macos-latest, server)" "check (macos-latest, server-unit)" "check (macos-latest, rust)" "check (ubuntu-24.04, ts)"; do
+            if ! grep -Fxq "success|$leg" <<<"$jobs"; then
               echo "::error::Check's '$leg…' leg didn't pass for $SHA: https://github.com/$GH_REPO/actions/runs/$id (fix it on main and tag the fixed commit; there is no override)"
               exit 1
             fi
@@ -126,6 +125,7 @@ jobs:
   # a nightly took ~35 minutes): the draft and its archives are made while
   # Check runs, and only the publish waits for it. A draft no install sees.
   prepare:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -177,8 +177,10 @@ jobs:
     # The Mac's and Linux's, for a nightly as for a release (Nov 30; from Nov 11
     # until then nightlies were the Mac's alone). Linux on 22.04: glibc 2.35, so
     # the server runs on 22.04 and newer; its window is Chrome's (`edit app`).
-    # Since S10 (MIGRATION.md) what ships is Rust: `edit` (crates/edit-cli) and the server with the UI inside it,
-    # Edit.app's window (crates/edit-window, the server inside it) on a Mac, edit-server on Linux. No Bun, no addon.
+    # Only a tag can publish. A manual nightly exercises the same packaging path as nightly-0.
+    env:
+      BUILD_NIGHTLY: ${{ (github.event_name == 'push' && startsWith(github.ref_name, 'nightly-')) || (github.event_name == 'workflow_dispatch' && inputs.as == 'nightly') }}
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -186,159 +188,81 @@ jobs:
     runs-on: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'ubuntu-22.04' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # The UI's WASM preview engine engine-cache.yml built on main for these Rust sources; compiled here only when it
-      # isn't there yet. The UI is built in this job: a job of its own before it, it was ~30 s more of the release's
-      # path (its start, its upload, the download).
+      - id: keys
+        run: scripts/ci-keys.sh ${{ matrix.target }} >> "$GITHUB_OUTPUT"
       - id: wasm
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/apps/web/src/engine/pkg
-          key: wasm-${{ hashFiles('app/Cargo.toml', 'app/Cargo.lock', 'app/.cargo/**', 'app/crates/**', '!app/crates/**/node_modules/**', 'app/scripts/build-wasm.sh') }}
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+          key: ${{ steps.keys.outputs.wasm }}
+      - if: env.BUILD_NIGHTLY != 'true' || steps.wasm.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: ${{ matrix.target }}, wasm32-unknown-unknown
-      # The dependencies engine-cache.yml built on main (a tag's own cache is only readable by that tag): only Edit's
-      # own crates compile here, the UI and the build's name being inside the server.
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: env.BUILD_NIGHTLY != 'true'
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: stable-${{ matrix.target }}
           workspaces: app
           save-if: false
       - if: steps.wasm.outputs.cache-hit != 'true'
         run: scripts/build-wasm.sh
-      # The UI's build (Vite) and the nightly's notes; nothing of Bun ships.
+      - if: env.BUILD_NIGHTLY == 'true'
+        uses: ./.github/actions/nightly-programs
+        with:
+          target: ${{ matrix.target }}
+          native: ${{ steps.keys.outputs.native }}
+          compiler: ${{ steps.keys.outputs.compiler }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.0
-      # Linux's slow-motion smoothing (crates/edit-server/src/slowed.rs), shipped beside the server as rife/:
-      # kept between runs, its release zip is 431 MB.
-      - if: runner.os == 'Linux'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/rife
-          key: rife-${{ matrix.target }}-${{ hashFiles('app/scripts/rife.sh') }}
-      # The UI, then `edit` and the server with it inside (scripts/build-release.sh), signed ad hoc on a Mac
-      # (package-app.sh signs Edit.app's with the Developer ID). EDIT_BUILD, the tag, makes them release builds that
-      # update themselves (crates/edit-server/src/update.rs); a test build is named as the build it stands in for. No
-      # token is built in: each person signs in (crates/edit-server/src/accounts.rs).
+      # Always build the UI for the tagged commit. Stable builds embed it as before. A nightly packages
+      # it alongside the already-built programs and signs the entire bundle.
       - name: Build
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           if [ "$RELEASE" = true ]; then
             export EDIT_BUILD="$TAG"
-          elif [ "${{ inputs.as }}" = nightly ]; then
+          elif [ "$BUILD_NIGHTLY" = true ]; then
             export EDIT_BUILD=nightly-0
           else
             export EDIT_BUILD="v$version"
           fi
+          echo "EDIT_BUILD=$EDIT_BUILD" >> "$GITHUB_ENV"
+          echo "NAME=edit-${{ matrix.target }}.tar.gz" >> "$GITHUB_ENV"
           bun install --frozen-lockfile
           bun run --cwd apps/web build
-          scripts/build-release.sh ${{ matrix.target }} package
-          if [ "${{ runner.os }}" = Linux ]; then
-            scripts/rife.sh ${{ matrix.target }} rife
-            mkdir -p package/rife
-            cp -R rife/. package/rife/
+          if [ "$BUILD_NIGHTLY" = true ]; then
+            mkdir package
+            cp .nightly-programs/* package/
+            bun scripts/pack-web.ts apps/web/dist package/edit-ui "$EDIT_BUILD" "${{ steps.keys.outputs.native }}"
+            chmod 755 package/edit-ui
+          else
+            scripts/build-release.sh ${{ matrix.target }} package
           fi
-      # Each runner runs its own build (no GPU renders: hosted runners have none): `edit serve` as the team runs
-      # it (the command hands it to the server beside it), the UI from inside the server, MCP, and the command
-      # talking to it.
       - name: Smoke test
-        run: |
-          set -euo pipefail
-          package/edit --version
-          server=package/edit-server
-          if [ "${{ runner.os }}" = macOS ]; then server=package/edit-window; fi
-          "$server" --version
-          home="$(mktemp -d)"
-          EDIT_KEYCHAIN_FILE="$home/keychain.json" EDIT_NO_BROWSER=1 package/edit serve --home "$home" --port 7799 &
-          pid=$!
-          trap 'kill $pid 2>/dev/null || true' EXIT
-          for _ in $(seq 1 100); do curl -fsS http://127.0.0.1:7799/api/health && break; sleep 0.2; done
-          curl -fsS http://127.0.0.1:7799/api/health | grep -q '"name":"edit"'
-          curl -fsS http://127.0.0.1:7799/ | grep -qi '<!doctype html'
-          curl -fsS -X POST http://127.0.0.1:7799/mcp -H 'content-type: application/json' \
-            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | grep -q '"serverInfo"'
-          package/edit status --home "$home" --port 7799
-          package/edit stop --home "$home" --port 7799
-      # FFmpeg, qjs (yt-dlp's JavaScript runtime), edit-firecrawl and, on a Mac, edit-speech ship beside `edit`
-      # (crates/edit-server/src/config.rs `shipped`), pinned in scripts/ffmpeg.sh and
-      # scripts/fetch-quickjs.sh; kept between runs so a build doesn't need
-      # their hosts up (both scripts skip a matching copy).
-      # Restored here and saved once they're made, not at the job's end: a build that fails later (Nov 16: Apple's
-      # notary refusing) kept nothing, and every build after fetched and compiled them again.
-      - id: tools-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        run: scripts/smoke-release.sh package "$EDIT_BUILD"
+      - uses: ./.github/actions/package-tools
         with:
-          path: |
-            app/ffmpeg
-            app/quickjs
-          key: ffmpeg-${{ matrix.target }}-${{ hashFiles('app/scripts/ffmpeg.sh', 'app/scripts/fetch-quickjs.sh') }}
-      # Firecrawl Local (the web page and PDF reader, apps/server/src/web_page.ts) is compiled from its crate, about
-      # 7 minutes, so engine-cache.yml builds it on main once per scripts/fetch-firecrawl.sh and it's restored here;
-      # compiled here only when it isn't there yet. Restored, never saved: a tag's cache is only readable by that tag.
-      - id: firecrawl-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/firecrawl
-          key: firecrawl-${{ matrix.target }}-${{ hashFiles('app/scripts/fetch-firecrawl.sh') }}
-      # edit-speech compiled once for its source (20 s of Swift each build), and
-      # dmgbuild installed once (scripts/make-dmg.sh), kept by the runner's image.
-      - id: image
-        if: runner.os == 'macOS'
-        run: echo "version=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-      - id: mac-cache
-        if: runner.os == 'macOS'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            app/speech
-            app/webkit
-            ~/Library/Caches/edit/dmgbuild
-          key: mac-tools-${{ matrix.target }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/edit-speech.swift', 'app/scripts/build-speech.sh', 'app/scripts/edit-webkit.swift', 'app/scripts/build-webkit.sh', 'app/scripts/make-dmg.sh', 'app/scripts/dmg/background.swift') }}
+          target: ${{ matrix.target }}
       - name: Package
         run: |
           set -euo pipefail
-          name="edit-${{ matrix.target }}.tar.gz"
           mkdir dist
-          scripts/ffmpeg.sh "${{ matrix.target }}" ffmpeg
           cp ffmpeg/ffmpeg package/edit-ffmpeg
-          scripts/fetch-quickjs.sh "${{ matrix.target }}" quickjs
           cp "quickjs/qjs-${{ matrix.target }}" package/
           "package/qjs-${{ matrix.target }}" --version
-          # AGPL-3.0: shipped unmodified, as its own program, with its licence and where its source is (licenses/).
-          scripts/fetch-firecrawl.sh "${{ matrix.target }}" firecrawl
+          # AGPL-3.0: shipped unmodified as its own program, with its licence and where its source is.
           cp firecrawl/edit-firecrawl package/
           cp licenses/firecrawl-local.txt package/edit-firecrawl-LICENSE.txt
           package/edit-firecrawl --version
-          # The Mac's on-device word source (apps/server/src/mac_speech.ts), built from scripts/edit-speech.swift.
           if [ "${{ runner.os }}" = macOS ]; then
-            [ -x speech/edit-speech ] || scripts/build-speech.sh speech/edit-speech
-            cp speech/edit-speech package/
-            # The Mac's own WebKit effects are drawn in (apps/server/src/webkit_page.ts), built from scripts/edit-webkit.swift.
-            [ -x webkit/edit-webkit ] || scripts/build-webkit.sh webkit/edit-webkit
-            cp webkit/edit-webkit package/
+            cp speech/edit-speech webkit/edit-webkit package/
+          else
+            cp -R rife package/
+            if [ -x webkit/edit-webkit ]; then cp webkit/edit-webkit package/; fi
           fi
-          # Linux's WebKit effects are drawn in (WebKitGTK: apps/server/src/webkit_page.ts, scripts/edit-webkit-linux.c),
-          # never the build's undoing: without it Linux draws effects in Chrome, as before Dec 3.
-          if [ "${{ runner.os }}" = Linux ]; then
-            if ! { sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev && scripts/build-webkit.sh package/edit-webkit; } > webkit.log 2>&1; then
-              echo "::warning::edit-webkit didn't build, so Linux draws effects in Chrome: $(tail -n 1 webkit.log)"
-              rm -f package/edit-webkit
-            fi
-          fi
-          if [ "${{ runner.os }}" = macOS ] && [ ! -x ~/Library/Caches/edit/dmgbuild/bin/dmgbuild ]; then
-            python3 -m venv ~/Library/Caches/edit/dmgbuild
-            ~/Library/Caches/edit/dmgbuild/bin/pip install -q dmgbuild
-          fi
-          echo "NAME=$name" >> "$GITHUB_ENV"
-      - if: steps.tools-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            app/ffmpeg
-            app/quickjs
-          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       # The archive `edit` updates from outside Edit.app (install.sh, crates/edit-server/src/update.rs): on a Mac,
       # made while Edit.app is packaged and signed beside it (14 s of gzip), from package/ as it is.
       - name: The archive, and Edit.app with its disk image
@@ -351,6 +275,7 @@ jobs:
         run: |
           set -euo pipefail
           files=(edit edit-ffmpeg "qjs-${{ matrix.target }}" edit-firecrawl edit-firecrawl-LICENSE.txt)
+          if [ "$BUILD_NIGHTLY" = true ]; then files+=(edit-ui); fi
           if [ "${{ runner.os }}" = macOS ]; then files+=(edit-window edit-speech edit-webkit); fi
           if [ "${{ runner.os }}" = Linux ]; then files+=(edit-server rife); fi
           if [ "${{ runner.os }}" = Linux ] && [ -x package/edit-webkit ]; then files+=(edit-webkit); fi
@@ -360,15 +285,6 @@ jobs:
           # signed with the Developer ID and notarised when these secrets are set, ad hoc until then.
           if [ "${{ runner.os }}" = macOS ]; then scripts/package-app.sh "${{ matrix.target }}" package dist; fi
           wait "$archive"
-      # After the disk image, whose background is drawn into that folder once; kept even when the notary refuses.
-      - if: always() && runner.os == 'macOS' && steps.mac-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            app/speech
-            app/webkit
-            ~/Library/Caches/edit/dmgbuild
-          key: ${{ steps.mac-cache.outputs.cache-primary-key }}
       # Handed to the upload job: this job's token can't write the release.
       - name: Keep for the release
         if: env.RELEASE == 'true'
@@ -376,20 +292,24 @@ jobs:
         with:
           name: dist-${{ matrix.target }}
           path: app/dist
+          compression-level: 0
+          if-no-files-found: error
       - name: Keep as a test build
         if: env.RELEASE != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.NAME }}
           path: app/dist
+          compression-level: 0
+          if-no-files-found: error
 
   # The only steps with a token that writes the release: its files, then its publishing. It runs when a build leg
   # failed too, and decides: the Mac's archive is always needed, Linux's for a release; a nightly whose Linux leg
   # failed ships the Mac's alone (the team's Macs never wait on Linux), and Linux installs keep the nightly before
   # (update.ts `latestBuild` takes only a build with this machine's archive).
   upload:
-    needs: build
-    if: github.event_name == 'push' && !cancelled()
+    needs: [build, prepare]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !cancelled() && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write

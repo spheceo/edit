@@ -19,7 +19,7 @@ use crate::json::J;
 use crate::{err_raw, obj, out, say, Fail, Res};
 
 /// The server program's `sub` in this process's place, with `args`.
-fn hand_over(sub: &str, args: &[String]) -> Res<()> {
+pub(crate) fn hand_over(sub: &str, args: &[String]) -> Res<()> {
     use std::os::unix::process::CommandExt;
     let program = server_binary().ok_or_else(|| Fail::new(no_server()))?;
     let error = std::process::Command::new(&program)

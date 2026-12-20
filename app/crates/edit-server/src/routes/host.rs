@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::http::body::Body;
 use crate::http::error::{bad, ApiResult};
 use crate::http::host::query_param;
@@ -126,7 +126,7 @@ fn started_by(home: &std::path::Path) -> Value {
 }
 
 async fn health(State(app): State<Arc<App>>) -> Response {
-    Json(json!({ "machine": app.machine, "name": "edit", "version": BUILD, "busy": busy(&app) }))
+    Json(json!({ "machine": app.machine, "name": "edit", "version": current_build(), "busy": busy(&app) }))
         .into_response()
 }
 
@@ -204,7 +204,7 @@ async fn status(State(app): State<Arc<App>>) -> ApiResult<Response> {
     };
     Ok(Json(json!({
         "pid": std::process::id(),
-        "build": BUILD,
+        "build": current_build(),
         "port": app.port(),
         "home": app.store.home(),
         "machine": app.machine,

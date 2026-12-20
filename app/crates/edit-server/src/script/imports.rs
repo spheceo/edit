@@ -961,7 +961,7 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
             fields.insert("error".to_owned(), json!(message));
             fields.remove("stage");
             if kind == Kind::Broken {
-                fields.insert("stuckOn".to_owned(), json!(crate::config::BUILD));
+                fields.insert("stuckOn".to_owned(), json!(crate::config::current_build()));
             }
         },
         true,

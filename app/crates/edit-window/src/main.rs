@@ -98,6 +98,10 @@ fn main() -> ExitCode {
     if let Some(exit) = edit_engine::util::media_guard_main() {
         return exit;
     }
+    if let Err(why) = edit_server::package::load() {
+        eprintln!("edit: {why}");
+        return std::process::ExitCode::FAILURE;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The server program's own commands (`edit serve`, `edit update` … hand them here on a Mac).
     if args

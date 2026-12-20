@@ -370,7 +370,7 @@ fn user_agent(via: &str) -> String {
     } else {
         std::env::consts::OS
     };
-    let build = crate::config::BUILD.trim_start_matches('v');
+    let build = crate::config::current_build().trim_start_matches('v');
     if via.is_empty() {
         format!("Edit/{build} ({system})")
     } else {

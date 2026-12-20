@@ -11,10 +11,12 @@ use serde_json::json;
 use crate::files::{now_ms, user_home, write_atomic};
 
 /// This build as people see it: `nightly-12`, `v1.2.3`, or the crate's version in a dev build.
-pub const BUILD: &str = match option_env!("EDIT_BUILD") {
-    Some(build) => build,
-    None => concat!("v", env!("CARGO_PKG_VERSION")),
-};
+pub fn current_build() -> &'static str {
+    crate::package::build().unwrap_or(match option_env!("EDIT_BUILD") {
+        Some(build) => build,
+        None => concat!("v", env!("CARGO_PKG_VERSION")),
+    })
+}
 
 /// The port Edit answers on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 7700;
@@ -104,7 +106,7 @@ pub fn api_token(home: &Path) -> String {
 pub fn mark_running(home: &Path, port: u16, token: &str) {
     let dir = home.join("logs");
     let path = dir.join("running.json");
-    let mark = json!({ "pid": std::process::id(), "started": now_ms(), "build": BUILD, "port": port, "token": token });
+    let mark = json!({ "pid": std::process::id(), "started": now_ms(), "build": current_build(), "port": port, "token": token });
     let written = std::fs::create_dir_all(&dir)
         .and_then(|()| write_atomic(&path, mark.to_string().as_bytes()));
     match written {

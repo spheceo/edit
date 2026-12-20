@@ -32,7 +32,7 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::config::BUILD;
+use crate::config::current_build;
 use crate::files::now_ms;
 use crate::{diag, App};
 
@@ -147,11 +147,13 @@ pub fn release_build() -> bool {
 
 /// This build's version ("0.2.0"), and its nightly number when it's one.
 fn version() -> &'static str {
-    BUILD.strip_prefix('v').unwrap_or(env!("CARGO_PKG_VERSION"))
+    current_build()
+        .strip_prefix('v')
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 fn nightly() -> Option<u64> {
-    BUILD.strip_prefix("nightly-")?.parse().ok()
+    current_build().strip_prefix("nightly-")?.parse().ok()
 }
 
 /// The release archive for this machine, as the release workflow names it.
@@ -593,7 +595,7 @@ fn snapshot(app: &App) -> Value {
     let channel = channel_of(app);
     let state = app.updater.state.lock();
     json!({
-        "current": BUILD,
+        "current": current_build(),
         "latest": state.latest.as_ref().map(|release| release.tag.clone()),
         "channel": channel,
         "phase": state.phase,

@@ -18,7 +18,7 @@ vi.mock("../lib/store", async (original) => ({
   connectEvents: () => {},
 }));
 
-it("shows the available nightly on Edits, Scripts, Exports and when opening work", async () => {
+it("offers the nightly across screens and reloads only when the new build answers", async () => {
   const update: UpdateStatus = {
     current: "nightly-146", latest: null, enabled: true, channel: "nightly",
     phase: "idle", progress: 0, error: null,
@@ -34,7 +34,13 @@ it("shows the available nightly on Edits, Scripts, Exports and when opening work
     "/api/exports/activity": [],
     "/api/exports/list": { exports: [], viewed_ms: 0 },
   };
-  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+  const install = vi.fn();
+  vi.stubGlobal("fetch", vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === "/api/update" && options?.method === "POST") {
+      install();
+      update.phase = "downloading";
+      update.progress = 0.35;
+    }
     return path in replies ? Response.json(replies[path]) : Response.json({ error: "Unavailable in this test" }, { status: 404 });
   }));
   Object.defineProperty(document, "fonts", {
@@ -83,6 +89,22 @@ it("shows the available nightly on Edits, Scripts, Exports and when opening work
     await act(async () => root.render(<ScriptMode />));
     expect(button()?.closest("header")).toBe(container.querySelector("header"));
     expect(button()?.textContent).toBe("Update to nightly-147");
+
+    const reload = vi.spyOn(location, "reload").mockImplementation(() => {});
+    await act(async () => button()!.click());
+    expect(button()?.textContent).toBe("Updating… 35%");
+    await act(async () => button()!.click());
+    expect(install).toHaveBeenCalledTimes(1);
+    update.phase = "restarting";
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(button()?.textContent).toBe("Restarting…");
+    expect(reload).not.toHaveBeenCalled();
+
+    update.current = "nightly-147";
+    update.latest = null;
+    update.phase = "idle";
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(reload).toHaveBeenCalledTimes(1);
   } finally {
     await act(async () => root.unmount());
     container.remove();

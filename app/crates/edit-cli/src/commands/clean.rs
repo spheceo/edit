@@ -26,6 +26,12 @@ USAGE
   edit clean verify <video|project> [--media <id|name>] [-o <sheet.png>] [--json]
   edit clean watermark <project> --media <id|name> --range a-b [--astra] [--json]
       Preview a fixed watermark removal on up to 30 seconds, without changing the project.
+  edit clean overlays <project> --media <id|name> --range a-b [--astra] [--json]
+      Preview math-only logo and caption repair for up to 30 seconds. Preserve camera stamps.
+      --guide '{\"kind\":\"logo\",\"bounds\":[0.02,0.7,0.16,0.94],\"start\":0,\"end\":2}'
+          Repeat for missed logos or subtitles. Use logo or subtitle, fractional left, top,
+          right and bottom bounds, and seconds within the excerpt.
+      --remove-timestamp   Explicitly request top-right camera text removal.
       --astra sends only that excerpt to Codex for a persistent native video and audio review.
 
 REMOVE FLAGS
@@ -627,6 +633,8 @@ struct Asked {
     json: bool,
     preview: bool,
     astra: bool,
+    guides: Vec<J>,
+    remove_timestamp: bool,
     chunk_seconds: Option<f64>,
     subs_expand: Option<f64>,
     threads: Option<f64>,
@@ -666,9 +674,11 @@ fn read(args: &[String]) -> Res<Option<Asked>> {
             "--texture-strength" => Some("texture_strength"),
             _ => None,
         };
-        let watermark = args.first().is_some_and(|s| s == "watermark");
+        let overlays = args.first().is_some_and(|s| s == "overlays");
+        let watermark = overlays || args.first().is_some_and(|s| s == "watermark");
         if watermark
             && flag.starts_with('-')
+            && !(overlays && matches!(flag, "--guide" | "--remove-timestamp"))
             && !matches!(
                 flag,
                 "-h" | "--help" | "--media" | "--range" | "--json" | "--astra"
@@ -679,6 +689,12 @@ fn read(args: &[String]) -> Res<Option<Asked>> {
         match flag {
             "-h" | "--help" => return Ok(None),
             "--astra" if watermark => asked.astra = true,
+            "--remove-timestamp" if overlays => asked.remove_timestamp = true,
+            "--guide" if overlays => {
+                let guide = J::parse(&value()?)
+                    .map_err(|e| Fail::new(format!("Invalid guide JSON. {e}")))?;
+                asked.guides.push(guide);
+            }
             "--wait" => asked.wait = true,
             "--on" => asked.on = Some(value()?),
             "--anywhere" => asked.anywhere = true,
@@ -771,7 +787,7 @@ async fn watermark(client: &Client, args: &[String]) -> Res<()> {
         (&asked.target, &asked.media, asked.range_specs.as_slice())
     else {
         return Err(Fail::new(
-            "usage: edit clean watermark <project> --media <id> --range <start>-<end>",
+            "usage: edit clean watermark|overlays <project> --media <id> --range <start>-<end>",
         ));
     };
     let (start, end) = parse_preview_span(span)?;
@@ -780,7 +796,10 @@ async fn watermark(client: &Client, args: &[String]) -> Res<()> {
     }
     let project = client.resolve_project(target).await?;
     let route = format!("/api/projects/{}/clean/watermark", encode(&project.id));
-    let body = obj! { "media" => J::from(media.as_str()), "span" => J::Arr(vec![J::Num(start),J::Num(end)]), "astra" => J::Bool(asked.astra) };
+    let mut body = obj! { "media" => J::from(media.as_str()), "span" => J::Arr(vec![J::Num(start),J::Num(end)]), "astra" => J::Bool(asked.astra) };
+    if args.first().is_some_and(|s| s == "overlays") {
+        body.set("overlays",obj!{"guides"=>J::Arr(asked.guides),"removeTimestamp"=>J::Bool(asked.remove_timestamp)});
+    }
     let result = client.api_wait("POST", &route, Some(&body), DETECT).await?;
     if asked.json {
         out(&result.pretty());
@@ -793,6 +812,9 @@ async fn watermark(client: &Client, args: &[String]) -> Res<()> {
             result.get("before").text(),
             result.get("file").text()
         ));
+        if !result.get("reviewWarning").text().is_empty() {
+            out(result.get("reviewWarning").text());
+        }
         if asked.astra {
             out(result.get("astra").get("review").text());
         }
@@ -808,7 +830,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         out(USAGE);
         return Ok(());
     };
-    if sub == "watermark" {
+    if matches!(sub, "watermark" | "overlays") {
         return watermark(client, &args).await;
     }
     if !matches!(sub, "detect" | "remove" | "verify") {
@@ -1169,6 +1191,34 @@ mod tests {
         );
         assert!(read(&["remove", "p", "--astra"].map(String::from)).is_err());
         assert!(read(&["watermark", "p", "--anywhere"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn the_overlay_preview_alone_accepts_timed_hints_and_explicit_timestamp_removal() {
+        let guide = r#"{"kind":"subtitle","bounds":[0.2,0.7,0.9,0.9],"start":1,"end":2}"#;
+        let request = |args: &[&str]| read(&args.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        let automatic = request(&["overlays", "p", "--range", "6-16", "--media", "m"])
+            .unwrap()
+            .unwrap();
+        assert!(!automatic.astra && !automatic.remove_timestamp && automatic.guides.is_empty());
+        let manual = request(&[
+            "overlays",
+            "p",
+            "--guide",
+            guide,
+            "--guide",
+            guide,
+            "--remove-timestamp",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(manual.remove_timestamp);
+        assert_eq!(manual.guides.len(), 2);
+        assert!(request(&["overlays", "p", "--guide", "bad"]).is_err());
+        for mode in ["watermark", "remove", "detect"] {
+            assert!(request(&[mode, "p", "--remove-timestamp"]).is_err());
+            assert!(request(&[mode, "p", "--guide", guide]).is_err());
+        }
     }
 
     #[test]

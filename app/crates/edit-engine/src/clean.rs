@@ -33,6 +33,7 @@
 //!   colour tags even when the cleaner pipes raw frames so the final hvc1 MP4 can use the
 //!   same decoder configuration across chunk joins. Copy the original audio.
 
+pub mod overlays;
 pub mod watermark;
 
 use std::collections::hash_map::DefaultHasher;
@@ -2296,11 +2297,33 @@ fn stream_nv12_sampled(
     h: usize,
     sample_fps: f64,
     cancel: Option<&AtomicBool>,
+    on_frame: impl FnMut(usize, Frame, &mut Option<Vec<u8>>) -> bool,
+) -> Result<(), String> {
+    stream_samples(path, (w, h), sample_fps, false, cancel, on_frame)
+}
+
+fn stream_samples(
+    path: &Path,
+    (w, h): (usize, usize),
+    sample_fps: f64,
+    keyframes: bool,
+    cancel: Option<&AtomicBool>,
     mut on_frame: impl FnMut(usize, Frame, &mut Option<Vec<u8>>) -> bool,
 ) -> Result<(), String> {
     let mut cmd = crate::util::ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error"]);
-    if cfg!(target_os = "macos") {
+    if keyframes {
+        // Request discard at the demuxer too. A decoder-only skip still
+        // decodes the inter frames of some long VP9 sources.
+        cmd.args([
+            "-discard:v",
+            "nokey",
+            "-skip_frame",
+            "nokey",
+            "-threads",
+            "3",
+        ]);
+    } else if cfg!(target_os = "macos") {
         cmd.args(hw_decode_args(hw_decodes(path)));
     }
     cmd.arg("-i")
@@ -2431,7 +2454,16 @@ fn decode_nv12_at_times(
                     let mut cmd = crate::util::ffmpeg_command();
                     cmd.args(["-hide_banner", "-loglevel", "error"]);
                     if !accurate {
-                        cmd.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
+                        // Seeks run in parallel. Each decoder only needs one keyframe.
+                        cmd.args([
+                            "-skip_frame",
+                            "nokey",
+                            "-noaccurate_seek",
+                            "-threads",
+                            "1",
+                            "-filter_threads",
+                            "1",
+                        ]);
                     }
                     let Ok(spawned) = cmd
                         .args(["-ss", &format!("{t_s:.3}"), "-i"])

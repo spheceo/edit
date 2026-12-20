@@ -1,0 +1,555 @@
+//! A controlled moving background gives a known clean pixel value and
+//! explicit cut/clock boundaries. No network access, models or video fixtures.
+
+use super::*;
+use crate::Time;
+
+fn frame(at: i64, value: u8) -> Frame {
+    Frame {
+        w: 640,
+        h: 360,
+        y: vec![value; 640 * 360],
+        uv: vec![128; 640 * 180],
+        pts: Time {
+            value: at,
+            scale: 6,
+        },
+    }
+}
+fn paint(f: &mut Frame, (l, t, r, b): Rect, [value, u, v]: [u8; 3]) {
+    for y in t..b {
+        f.y[y * f.w + l..y * f.w + r].fill(value);
+        for x in (l..r).step_by(2) {
+            let p = y / 2 * f.w + (x & !1);
+            f.uv[p] = u;
+            f.uv[p + 1] = v;
+        }
+    }
+}
+fn frames() -> Vec<Frame> {
+    (0..18).map(|i| frame(i, 66 + 7 * i as u8)).collect()
+}
+fn stripes(f: &mut Frame, ink: [u8; 3]) {
+    for x in (46..126).step_by(10) {
+        paint(f, (x, 260, x + 4, 302), ink);
+    }
+    paint(f, (46, 260, 120, 264), ink);
+}
+fn caption(f: &mut Frame, x0: usize, x1: usize, top: usize, ink: [u8; 3]) {
+    for x in (x0..x1).step_by(14) {
+        paint(f, (x - 2, top - 2, x + 6, top + 24), [20, 128, 128]);
+        paint(f, (x, top, x + 4, top + 22), ink);
+    }
+}
+fn unchanged(plan: &mut Plan, f: &Frame) {
+    let mut copy = f.clone();
+    plan.apply(&mut copy).unwrap();
+    assert_eq!(copy.y.iter().zip(&f.y).filter(|(a, b)| a != b).count(), 0);
+    assert_eq!(copy.uv.iter().zip(&f.uv).filter(|(a, b)| a != b).count(), 0);
+}
+
+#[test]
+fn never_learn_a_still_sign_or_apply_a_publisher_mask_after_a_cut() {
+    let mut shot = frames();
+    for f in &mut shot {
+        stripes(f, [225, 128, 128]);
+    }
+    let still = vec![shot[0].clone(); 18];
+    let mut known = Plan::fit(None, &still, 3., &Options::default()).unwrap();
+    assert!(known.regions.is_empty());
+    unchanged(&mut known, &still[2]);
+    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions.len(), 1);
+    assert_eq!(plan.regions[0].method, "strokes");
+    unchanged(&mut plan, &frame(6, 117));
+    let mut cleaned = shot[6].clone();
+    plan.apply(&mut cleaned).unwrap();
+    assert_eq!(cleaned.y[280 * 640 + 46], 108);
+    assert!(cleaned.y.iter().all(|v| *v == 108));
+}
+
+#[test]
+fn a_cut_to_credits_does_not_change_the_ink_or_erase_the_titles() {
+    let mut reference = frames();
+    for f in &mut reference {
+        stripes(f, [225, 128, 128]);
+    }
+    let mut shot = reference.clone();
+    for (i, f) in shot.iter_mut().enumerate().skip(6) {
+        *f = frame(i as i64, 34);
+        caption(f, 134, 506, 280, [225, 128, 128]);
+    }
+    let mut plan = Plan::fit(Some(&reference), &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions.len(), 1);
+    assert_eq!(plan.regions[0].method, "strokes");
+    let mut first = shot[0].clone();
+    plan.apply(&mut first).unwrap();
+    assert_eq!(first.y[280 * 640 + 46], 66);
+    unchanged(&mut plan, &shot[6]);
+}
+
+#[test]
+fn logo_hints_bound_the_real_render_not_just_the_detector() {
+    let mut shot = frames();
+    for f in &mut shot {
+        stripes(f, [225, 128, 128]);
+    }
+    let hint = Guide {
+        kind: Target::Logo,
+        bounds: [0.06, 0.7, 0.21, 0.86],
+        start: 1.,
+        end: 2.,
+    };
+    let opts = Options {
+        guides: vec![hint],
+        ..Options::default()
+    };
+    let mut plan = Plan::fit(None, &shot, 3., &opts).unwrap();
+    assert_eq!(plan.regions.len(), 1);
+    assert_eq!(plan.regions[0].span, [1., 2.]);
+    unchanged(&mut plan, &shot[5]);
+    unchanged(&mut plan, &shot[12]);
+    let mut first = shot[6].clone();
+    plan.apply(&mut first).unwrap();
+    assert_eq!(first.y[281 * 640 + 46], 108);
+}
+
+#[test]
+fn inverse_blend_keeps_the_light_change_through_the_glyph() {
+    let mut shot = frames();
+    for f in &mut shot {
+        let bright = (0.7 * f.y[0] as f32 + 0.3 * 235.).round() as u8;
+        stripes(f, [bright, 128, 128]);
+    }
+    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions[0].method, "inverse-blend");
+    for i in [1, 8, 16] {
+        let mut f = shot[i].clone();
+        plan.apply(&mut f).unwrap();
+        assert!(f.y[281 * 640 + 47].abs_diff(f.y[0]) < 10);
+        assert_eq!(f.y[281 * 640 + 480], f.y[0]);
+    }
+    unchanged(&mut plan, &frame(4, 85));
+}
+
+#[test]
+fn coloured_letters_are_traced_again_and_do_not_authorize_erasing_a_similar_coat() {
+    let refs = frames();
+    let mut shot = refs.clone();
+    for f in &mut shot[2..12] {
+        caption(f, 160, 480, 272, [193, 40, 155]);
+    }
+    let mut plan = Plan::fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions[0].method, "tracked-ink");
+    let mut shifted = refs[5].clone();
+    caption(&mut shifted, 172, 464, 278, [193, 40, 155]);
+    plan.apply(&mut shifted).unwrap();
+    assert!(shifted.y[287 * 640 + 174].abs_diff(101) < 4);
+    assert_eq!(shifted.uv[143 * 640 + 174], 128);
+    let mut coat = refs[7].clone();
+    paint(&mut coat, (112, 255, 306, 306), [193, 40, 155]);
+    unchanged(&mut plan, &coat);
+    unchanged(&mut plan, &refs[12]);
+}
+
+#[test]
+fn a_blue_caption_on_blue_footage_only_seeds_the_lettering() {
+    let refs = frames();
+    let mut shot = refs.clone();
+    for f in &mut shot[2..12] {
+        caption(f, 260, 380, 272, [79, 171, 89]);
+    }
+    let mut plan = Plan::fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions[0].method, "tracked-ink");
+    let mut f = shot[4].clone();
+    paint(&mut f, (10, 246, 244, 314), [92, 153, 105]);
+    let before = f.clone();
+    plan.apply(&mut f).unwrap();
+    assert!(f.y[282 * 640 + 262].abs_diff(94) < 4);
+    for y in 246..314 {
+        let row = y * 640..y * 640 + 248;
+        assert_eq!(f.y[row.clone()], before.y[row]);
+    }
+}
+
+#[test]
+fn inverse_plate_keeps_photometry_and_does_not_paint_through_a_bright_cut() {
+    let refs = frames();
+    let mut shot = refs.clone();
+    for f in &mut shot[2..12] {
+        let dark = (f.y[0] - 16) / 2 + 16;
+        paint(f, (150, 264, 486, 300), [dark, 128, 128]);
+        caption(f, 160, 480, 272, [231, 128, 128]);
+    }
+    let mut plan = Plan::fit(Some(&refs), &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions[0].method, "inverse-plate");
+    let mut f = shot[7].clone();
+    plan.apply(&mut f).unwrap();
+    assert!(f.y[279 * 640 + 162].abs_diff(115) < 7);
+    let mut blank = frame(12, 201);
+    paint(&mut blank, (120, 260, 280, 312), [192, 132, 121]);
+    unchanged(&mut plan, &blank);
+}
+
+#[test]
+fn camera_header_is_preserved_and_the_clock_opt_in_leaves_the_id_and_badge() {
+    let mut shot = frames();
+    for f in &mut shot {
+        paint(f, (318, 2, 636, 56), [31, 128, 128]);
+        for x in (360..568).step_by(6) {
+            let shift = if x > 534 && f.pts.value % 2 != 0 {
+                2
+            } else {
+                0
+            };
+            paint(f, (x + shift, 12, x + shift + 2, 22), [235, 128, 128]);
+            paint(f, (x, 32, x + 2, 42), [235, 128, 128]);
+        }
+        paint(f, (582, 12, 606, 36), [210, 32, 143]);
+        stripes(f, [225, 128, 128]);
+    }
+    let mut def = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    let mut opt = Plan::fit(
+        None,
+        &shot,
+        3.,
+        &Options {
+            remove_timestamp: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for original in shot.iter().take(2) {
+        let mut f = original.clone();
+        def.apply(&mut f).unwrap();
+        assert!(
+            f.y[..60 * 640] == original.y[..60 * 640]
+                && f.uv[..30 * 640] == original.uv[..30 * 640]
+        );
+        opt.apply(&mut f).unwrap();
+        assert_eq!(f.y[15 * 640 + 360], 31);
+        assert_eq!(f.y[35 * 640 + 360], 235);
+        assert_eq!(f.uv[10 * 640 + 582], 32);
+    }
+}
+
+#[test]
+fn the_camera_number_next_to_a_ticking_clock_is_a_separate_field() {
+    let mut shot = frames();
+    for f in &mut shot {
+        paint(f, (318, 2, 636, 56), [31, 128, 128]);
+        for x in (338..514).step_by(6).chain((540..626).step_by(6)) {
+            let shift = usize::from((492..514).contains(&x) && f.pts.value % 2 != 0) * 2;
+            paint(f, (x + shift, 12, x + shift + 2, 22), [235, 128, 128]);
+        }
+    }
+    let opt = Options {
+        remove_timestamp: true,
+        ..Options::default()
+    };
+    let mut plan = Plan::fit(None, &shot, 3., &opt).unwrap();
+    let mut f = shot[1].clone();
+    plan.apply(&mut f).unwrap();
+    assert_eq!(f.y[15 * 640 + 338], 31);
+    assert_eq!(f.y[15 * 640 + 540], 235);
+}
+
+#[test]
+fn reject_invalid_media_or_guides_including_attempts_to_change_the_camera_stamp() {
+    let mut frames = frames();
+    let opts = Options::default();
+    assert!(Plan::fit(None, &[], 3., &opts).is_err());
+    let mut plan = Plan::fit(None, &frames, 3., &opts).unwrap();
+    let bad = |g: Guide| {
+        assert!(Options {
+            guides: vec![g],
+            ..Options::default()
+        }
+        .validate(3.)
+        .is_err())
+    };
+    let g = Guide {
+        kind: Target::Logo,
+        bounds: [0.12, 0.7, 0.21, 0.84],
+        start: 0.,
+        end: 1.,
+    };
+    for bounds in [
+        [0.70, 0.0, 1., 0.12],
+        [0.65, 0.94, 1., 0.99],
+        [0., 0.35, 1., 0.93],
+        [0.2, 0.8, 0.1, 0.9],
+        [f64::NAN, 0.5, 0.1, 0.6],
+    ] {
+        bad(Guide {
+            bounds,
+            ..g.clone()
+        });
+    }
+    bad(Guide {
+        end: 3.2,
+        ..g.clone()
+    });
+    bad(Guide {
+        start: 2.,
+        ..g.clone()
+    });
+    assert!(Options {
+        guides: vec![g; 9],
+        ..Options::default()
+    }
+    .validate(3.)
+    .is_err());
+    assert!(serde_json::from_str::<Guide>(
+        r#"{"kind":"logo","bounds":[0,0.6,1,0.7],"start":0,"end":2,"removeTimestamp":true}"#
+    )
+    .is_err());
+    frames[0].uv.pop();
+    assert!(plan.apply(&mut frames[0]).is_err());
+    assert!(Plan::fit(None, &frames, 3., &opts).is_err());
+}
+
+#[test]
+fn a_timed_offcentre_translation_can_coexist_with_the_regular_line() {
+    let refs = frames();
+    let mut shot = refs.clone();
+    for f in &mut shot {
+        caption(f, 160, 480, 282, [193, 40, 155]);
+        caption(f, 20, 178, 184, [193, 40, 155]);
+    }
+    let guide = Guide {
+        kind: Target::Subtitle,
+        bounds: [0.01, 0.45, 0.31, 0.62],
+        start: 1.,
+        end: 2.,
+    };
+    let opts = Options {
+        guides: vec![guide],
+        ..Options::default()
+    };
+    let mut plan = Plan::fit(Some(&refs), &shot, 3., &opts).unwrap();
+    assert_eq!(plan.regions.len(), 2);
+    for i in [4, 6, 10, 12, 14] {
+        let mut f = shot[i].clone();
+        plan.apply(&mut f).unwrap();
+        assert!(f.y[292 * 640 + 162].abs_diff(refs[i].y[0]) < 5);
+        if (6..12).contains(&i) {
+            assert!(f.y[190 * 640 + 22].abs_diff(refs[i].y[0]) < 5);
+        } else {
+            assert_eq!(f.y[190 * 640 + 22], 193);
+        }
+    }
+}
+
+#[test]
+fn dense_logo_fill_stays_within_the_mask_and_never_imports_an_unrelated_scene() {
+    let mut frames = frames();
+    for f in &mut frames {
+        paint(f, (44, 236, 126, 306), [47, 184, 91]);
+        stripes(f, [225, 128, 128]);
+    }
+    let mut plan = Plan::fit(None, &frames, 3., &Options::default()).unwrap();
+    let block = plan
+        .regions
+        .iter()
+        .find(|r| r.method == "motion-fill")
+        .unwrap();
+    let (l, t, r, b) = block.bounds;
+    let mut f = frames[7].clone();
+    let mut other = f.clone();
+    plan.clone().apply(&mut other).unwrap();
+    plan.apply(&mut f).unwrap();
+    assert!(f.y == other.y && f.uv == other.uv);
+    assert!(f.y[248 * 640 + 88].abs_diff(115) < 5);
+    for (p, (&a, &z)) in frames[7].y.iter().zip(f.y.iter()).enumerate() {
+        let (x, y) = (p % 640, p / 640);
+        if a != z {
+            assert!(x + 1 >= l && x <= r && y + 1 >= t && y <= b);
+        }
+    }
+}
+
+#[test]
+fn distorted_noisy_and_edge_touching_guides_never_index_out_of_bounds() {
+    for (w, h) in [(96, 96), (322, 242), (1280, 720), (96, 1200)] {
+        let samples = (0..6)
+            .map(|i| Frame {
+                w,
+                h,
+                pts: Time { value: i, scale: 3 },
+                y: vec![55 + i as u8 * 22; w * h],
+                uv: vec![128; w * h / 2],
+            })
+            .collect::<Vec<_>>();
+        let mut plan = Plan::fit(None, &samples, 2., &Options::default()).unwrap();
+        unchanged(&mut plan, &samples[0]);
+        let opts = Options {
+            guides: vec![Guide {
+                kind: Target::Subtitle,
+                bounds: [0.82, 0.76, 1., 1.],
+                start: 0.,
+                end: 1.,
+            }],
+            ..Options::default()
+        };
+        assert!(Plan::fit(None, &samples, 2., &opts).is_err());
+    }
+}
+
+#[test]
+fn a_guided_caption_limits_the_same_automatically_detected_line() {
+    let refs = frames();
+    let mut shot = refs.clone();
+    for f in &mut shot {
+        caption(f, 160, 480, 272, [193, 40, 155]);
+    }
+    let opts = Options {
+        guides: vec![Guide {
+            kind: Target::Subtitle,
+            bounds: [0.2, 0.7, 0.8, 0.85],
+            start: 1.,
+            end: 2.,
+        }],
+        ..Options::default()
+    };
+    let mut plan = Plan::fit(Some(&refs), &shot, 3., &opts).unwrap();
+    assert_eq!(plan.regions.len(), 1);
+    unchanged(&mut plan, &shot[5]);
+    unchanged(&mut plan, &shot[12]);
+    let mut first = shot[6].clone();
+    plan.apply(&mut first).unwrap();
+    assert!(first.y[285 * 640 + 162].abs_diff(refs[6].y[0]) < 5);
+}
+
+#[test]
+fn never_expand_a_too_short_or_ambiguous_logo_guide() {
+    let mut shot = frames();
+    for f in &mut shot {
+        stripes(f, [225, 128, 128]);
+    }
+    let hint = Guide {
+        kind: Target::Logo,
+        bounds: [0.06, 0.7, 0.21, 0.86],
+        start: 1.,
+        end: 2.,
+    };
+    for guides in [
+        vec![Guide {
+            start: 0.01,
+            end: 0.03,
+            ..hint.clone()
+        }],
+        vec![hint.clone(), hint],
+    ] {
+        let opts = Options {
+            guides,
+            ..Options::default()
+        };
+        assert!(Plan::fit(None, &shot, 3., &opts).is_err());
+    }
+}
+
+#[test]
+fn the_motion_window_is_bounded_and_drains_in_order_even_on_short_inputs() {
+    let mut shot = frames();
+    for f in &mut shot {
+        paint(f, (44, 236, 126, 306), [47, 184, 91]);
+        stripes(f, [225, 128, 128]);
+    }
+    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    for count in [3, 18] {
+        let mut window = plan.window(30.);
+        assert_eq!(window.radius, 7);
+        let mut output = Vec::new();
+        for mut frame in shot.iter().take(count).cloned() {
+            frame.pts.scale = 30;
+            window.push(frame).unwrap();
+            if let Some(picture) = window.pop(false) {
+                output.push(picture);
+            }
+        }
+        assert_eq!(output.len(), count.saturating_sub(7));
+        while let Some(picture) = window.pop(true) {
+            output.push(picture);
+        }
+        assert_eq!(output.len(), count);
+        for (i, p) in output.into_iter().enumerate() {
+            assert_eq!(p.nearby.len(), (i + 8).min(count) - i.saturating_sub(7));
+            let clean = plan.repair(p).unwrap();
+            assert_eq!(clean.pts.value, i as i64);
+            assert_eq!(clean.y[0], shot[i].y[0]);
+        }
+    }
+}
+
+#[test]
+fn a_hidden_moving_pattern_is_recovered_from_visible_neighbours() {
+    let rect = (244, 174, 336, 266);
+    let mut shot = frames();
+    for (i, f) in shot.iter_mut().enumerate() {
+        for (p, v) in f.y.iter_mut().enumerate() {
+            let x = (p % 640) as f32 + 16. * i as f32;
+            let y = (p / 640) as f32;
+            *v = (105.
+                + 34. * (x * 0.08 + y * 0.02).sin()
+                + 24. * (x * 0.021 - y * 0.055).cos()
+                + 15. * (x * 0.157 + y * 0.1).cos()) as u8;
+        }
+    }
+    let truth = shot[8].clone();
+    for f in &mut shot {
+        paint(f, rect, [105, 128, 128]);
+    }
+    let mut target = shot[8].clone();
+    let error = |f: &Frame| {
+        f.y.iter()
+            .zip(&truth.y)
+            .map(|(&a, &b)| a.abs_diff(b) as u64)
+            .sum::<u64>()
+    };
+    let before = error(&target);
+    motion::Motion::new(&shot, rect).apply(&mut target, &[], |_, _| true);
+    let after = error(&target);
+    assert!(after * 5 < before * 4, "{after} vs {before}");
+}
+
+#[test]
+fn a_long_caption_on_a_standalone_excerpt_is_not_a_fixed_logo() {
+    let mut shot = frames();
+    for f in &mut shot[0..13] {
+        caption(f, 160, 480, 272, [193, 40, 155]);
+    }
+    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    assert_eq!(plan.regions.len(), 1);
+    assert_eq!(plan.regions[0].kind, "subtitle");
+    let mut f = shot[6].clone();
+    plan.apply(&mut f).unwrap();
+    assert!(f.y[286 * 640 + 162].abs_diff(108) < 5);
+    unchanged(&mut plan, &shot[15]);
+}
+
+#[test]
+fn a_repeated_edge_that_moves_with_the_scene_is_not_locked_to_the_screen() {
+    let mut shot = frames();
+    for (i, f) in shot.iter_mut().enumerate() {
+        let dx = 2 * (i % 3);
+        for x in (48..144).step_by(16) {
+            paint(f, (x + dx, 244, x + dx + 8, 302), [235, 128, 128]);
+        }
+    }
+    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    assert!(plan.regions.is_empty(), "{:?}", plan.regions);
+    unchanged(&mut plan, &shot[7]);
+}
+
+#[test]
+fn edges_repeated_in_the_same_place_with_opposite_contrast_do_not_form_one_logo() {
+    let mut shot = frames();
+    for f in &mut shot {
+        let shade = if f.pts.value % 6 == 5 { 18 } else { 235 };
+        stripes(f, [shade, 128, 128]);
+    }
+    let mut plan = Plan::fit(None, &shot, 3., &Options::default()).unwrap();
+    assert!(plan.regions.is_empty());
+    unchanged(&mut plan, &shot[4]);
+}

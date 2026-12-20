@@ -61,6 +61,17 @@ use crate::jobs::{key_of, Cancelled, Job, Resume, Resumers, Settled, State};
 use crate::stills::to_fixed;
 use crate::{diag, stills, App};
 
+/// Stop blocking media work when its HTTP request or agent tool call goes away.
+pub(crate) struct CancelOnDrop(pub Option<Arc<AtomicBool>>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 const STATE_FILE: &str = "clean-v2.json";
 const CHUNKS_DIR: &str = "clean-chunks";
 /// `only`'s manual-regions selector: hand boxes are always added beside selected detections.

@@ -29,6 +29,7 @@ pub mod inpaint;
 #[cfg(feature = "gpu")]
 pub mod inpaint_gpu;
 mod mask;
+pub mod overlays;
 pub mod pipeline;
 pub mod remove;
 

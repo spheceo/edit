@@ -194,7 +194,7 @@ pub fn excerpt(
     })
 }
 
-fn picture(path: &Path) -> Result<crate::probe::Stream, String> {
+pub(super) fn picture(path: &Path) -> Result<crate::probe::Stream, String> {
     crate::probe::info(path)?
         .streams
         .into_iter()
@@ -217,12 +217,47 @@ pub fn render(
         return Err("Watermark does not match this excerpt".into());
     }
     let mut brush = Brush::new(mark).ok_or("The watermark needs clear pixels on each side")?;
-    let (x, y, w, h) = brush.crop();
+    let crop = brush.crop();
+    let mut buf = vec![0; crop.2 * crop.3 * 3 / 2];
+    render_pipe(
+        input,
+        output,
+        &info,
+        Some(crop),
+        cancel,
+        |mut frames, mut pipe| {
+            let mut written = 0;
+            while frames.read_exact(&mut buf).is_ok() {
+                check_cancel()?;
+                brush.apply(&mut buf)?;
+                pipe.write_all(&buf).map_err(|e| e.to_string())?;
+                written += 1;
+            }
+            Ok(written)
+        },
+    )
+}
+
+pub(super) fn render_pipe(
+    input: &Path,
+    output: &Path,
+    info: &crate::probe::Stream,
+    crop: Option<(usize, usize, usize, usize)>,
+    cancel: &AtomicBool,
+    mut process: impl FnMut(std::process::ChildStdout, std::process::ChildStdin) -> Result<i64, String>,
+) -> Result<EncoderProfile, String> {
+    let (x, y, w, h) = crop.unwrap_or((
+        0,
+        0,
+        info.width.unwrap_or_default() as usize,
+        info.height.unwrap_or_default() as usize,
+    ));
+    let rate = info.avg_frame_rate;
     let rate = format!("{}/{}", rate.num, rate.den);
     // The pipe drops the source colour tags. Without them FFmpeg converts the
     // entire crop from a different matrix and a rectangle shows even where
     // the repair left every pixel alone.
-    let mut tags = super::raw_frame_tags(&info);
+    let mut tags = super::raw_frame_tags(info);
     if let Some(range @ ("pc" | "tv")) = info.color_range.as_deref() {
         if !tags.is_empty() {
             tags.push(',');
@@ -239,7 +274,13 @@ pub fn render(
     } else {
         "[patch]"
     };
-    let overlay = format!("{patch}[0:v:0]{pad}overlay={x}:{y}:shortest=1:repeatlast=0[v]");
+    let overlay = if crop.is_some() {
+        format!("{patch}[0:v:0]{pad}overlay={x}:{y}:shortest=1:repeatlast=0[v]")
+    } else {
+        // Multiple disjoint bands. Send one complete frame and only read
+        // sound from the original input, avoiding a second video decode.
+        format!("{patch}{pad}null[v]")
+    };
     encode(cancel, |profile| {
         let mut dec = ffmpeg_command();
         dec.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
@@ -290,30 +331,19 @@ pub fn render(
             .stderr(Stdio::piped());
         let mut decoder = Watched::new(dec.spawn().map_err(|e| e.to_string())?);
         let mut encoder = Watched::new(enc.spawn().map_err(|e| e.to_string())?);
-        let mut frames = decoder
+        let frames = decoder
             .child
             .stdout
             .take()
             .ok_or("Missing preview decoder")?;
-        let mut pipe = encoder
+        let pipe = encoder
             .child
             .stdin
             .take()
             .ok_or("Missing preview encoder")?;
         let dec_err = stderr_tail(decoder.child.stderr.take());
         let enc_err = stderr_tail(encoder.child.stderr.take());
-        let mut buf = vec![0; w * h * 3 / 2];
-        let mut written = 0i64;
-        while frames.read_exact(&mut buf).is_ok() {
-            check_cancel()?;
-            brush.apply(&mut buf)?;
-            if pipe.write_all(&buf).is_err() {
-                decoder.stop();
-                break;
-            }
-            written += 1;
-        }
-        drop(pipe);
+        let written = process(frames, pipe)?;
         let decoded = decoder.wait().map_err(|e| e.to_string())?;
         let encoded = encoder.wait().map_err(|e| e.to_string())?;
         check_cancel()?;
@@ -395,6 +425,27 @@ mod tests {
             );
         }
         assert!(detect(&after, &flag).is_err());
+        // The overlay pass streams full frames to independent workers. The
+        // ordering and time base must match the fixed-crop path, even for a
+        // short source without an independent keyframe set.
+        let overlays = folder.join("overlays.mp4");
+        let plan =
+            super::super::overlays::fit(&source, &before, &Default::default(), &flag).unwrap();
+        super::super::overlays::render(&before, &overlays, &plan, &flag).unwrap();
+        let result = picture(&overlays).unwrap();
+        assert_eq!(result.nb_frames, a.nb_frames);
+        assert_eq!(result.avg_frame_rate, a.avg_frame_rate);
+        assert_eq!(audio(&overlays), audio(&before));
+        let sample =
+            |path: &Path| super::super::decode_nv12_sampled(path, 320, 192, 6., None).unwrap();
+        let (raw, cleaned) = (sample(&before), sample(&overlays));
+        assert_eq!(raw.len(), cleaned.len());
+        for (raw, cleaned) in raw.iter().zip(&cleaned) {
+            assert!(raw.y[1000].abs_diff(cleaned.y[1000]) <= 3);
+        }
+        assert!(
+            super::super::overlays::fit(&source, &before, &Default::default(), &cancelled).is_err()
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

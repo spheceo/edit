@@ -1,11 +1,11 @@
 //! A bounded watermark preview reads one local original and leaves the project's media, timeline,
-//! detections and clean settings alone. Only the excerpt is decoded by the detector and cleaner.
+//! detections and clean settings alone. Optional logo calibration samples local keyframes.
 //! The two playable copies live in the preview cache, outside project sync.
 
 mod astra;
 
 use crate::App;
-use edit_engine::clean::watermark;
+use edit_engine::clean::{overlays, watermark};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 // Keep working paths and coordinates typed until the preview has been published.
-// The agent can ask for a crop but never supplies a file name or a rectangle.
+// Astra never supplies a file name or authorizes timestamp removal.
 #[derive(Clone)]
 struct Repair {
     file: PathBuf,
@@ -25,6 +25,15 @@ struct Repair {
     detect_ms: u128,
     render_ms: u128,
     astra: Option<Value>,
+    regions: Option<Vec<overlays::Region>>,
+    guides: Vec<overlays::Guide>,
+}
+
+struct Scan {
+    source: PathBuf,
+    options: overlays::Options,
+    plan: overlays::Plan,
+    elapsed: u128,
 }
 
 fn range(start: f64, end: f64, duration: f64) -> Result<(), String> {
@@ -45,11 +54,16 @@ pub(crate) async fn preview(
     media: String,
     span: [f64; 2],
     with_astra: bool,
-    cancel: Arc<AtomicBool>,
+    options: Option<overlays::Options>,
 ) -> Result<Value, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _held = super::CancelOnDrop(Some(cancel.clone()));
     let started = Instant::now();
     let [start, end] = span;
-    let (scratch, dir) = {
+    if let Some(opts) = &options {
+        opts.validate(end - start)?;
+    }
+    let (scratch, dir, scan, prepare_ms) = {
         let app = app.clone();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
@@ -61,27 +75,49 @@ pub(crate) async fn preview(
             let scratch =
                 crate::effects::Scratch::new(&dir, "watermark-").map_err(|e| e.to_string())?;
             let overview = with_astra.then(|| scratch.path().join("overview.mp4"));
-            let _lease = crate::encoder::background_blocking(|| cancel.load(Ordering::Acquire))?;
-            watermark::excerpt(
-                &path,
-                &scratch.path().join("before.mp4"),
-                span,
-                overview.as_deref(),
-                &cancel,
-            )?;
-            Ok::<_, String>((scratch, dir.join(crate::transcribe::uuid())))
+            let before = scratch.path().join("before.mp4");
+            let lease = crate::encoder::background_blocking(|| cancel.load(Ordering::Acquire))?;
+            let mut prepare_ms = 0;
+            let prepare = || {
+                let made = watermark::excerpt(&path, &before, span, overview.as_deref(), &cancel);
+                drop(lease);
+                prepare_ms = started.elapsed().as_millis();
+                made.map(|_| ())
+            };
+            let scan = if let Some(options) = options {
+                let plan =
+                    overlays::fit_while_preparing(&path, &before, &options, &cancel, prepare)?;
+                // Keyframe reads overlap the trim. Report only the remaining wait.
+                Some(Arc::new(Scan {
+                    source: path,
+                    options,
+                    plan,
+                    elapsed: started.elapsed().as_millis().saturating_sub(prepare_ms),
+                }))
+            } else {
+                prepare()?;
+                None
+            };
+            Ok::<_, String>((
+                scratch,
+                dir.join(crate::transcribe::uuid()),
+                scan,
+                prepare_ms,
+            ))
         })
         .await
         .map_err(|e| e.to_string())??
     };
     let input = scratch.path().join("before.mp4");
-    let prepare_ms = started.elapsed().as_millis();
     let result = if with_astra {
-        astra::run(&app, input, cancel).await?
+        astra::run(&app, input, scan, cancel).await?
     } else {
-        tokio::task::spawn_blocking(move || repair(input, &cancel, None))
-            .await
-            .map_err(|e| e.to_string())??
+        tokio::task::spawn_blocking(move || match scan {
+            Some(scan) => repair_overlays(input, &cancel, &scan, vec![]),
+            None => repair(input, &cancel, None),
+        })
+        .await
+        .map_err(|e| e.to_string())??
     };
     let ready = dir.clone();
     tokio::task::spawn_blocking(move || {
@@ -93,14 +129,72 @@ pub(crate) async fn preview(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-    Ok(json!({
+    let mut report = json!({
         "before":dir.join("before.mp4"), "file":dir.join("after.mp4"), "sourceRange":span,
-        "bbox":result.bbox, "corner":result.corner, "pixels":result.pixels,
         "width":result.info.width, "height":result.info.height,
         "fps":result.info.fps, "duration":result.info.duration, "encoder":result.encoder,
         "prepareMs":prepare_ms, "detectMs":result.detect_ms, "renderMs":result.render_ms,
         "totalMs":started.elapsed().as_millis(), "astra":result.astra,
-    }))
+    });
+    let fields = report.as_object_mut().ok_or("Invalid preview result")?;
+    if let Some(regions) = result.regions {
+        if regions
+            .iter()
+            .any(|r| r.method == "motion-fill" || r.method == "opaque-plate")
+        {
+            fields.insert("reviewWarning".into(), json!("An opaque overlay hid the scene. Check movement and edges in the filled area before using this footage."));
+        }
+        fields.insert("regions".into(), json!(regions));
+        fields.insert("guides".into(), json!(result.guides));
+    } else {
+        fields.insert("bbox".into(), json!(result.bbox));
+        fields.insert("corner".into(), json!(result.corner));
+        fields.insert("pixels".into(), json!(result.pixels));
+    }
+    Ok(report)
+}
+
+fn repair_overlays(
+    input: PathBuf,
+    cancel: &AtomicBool,
+    scan: &Scan,
+    extra: Vec<overlays::Guide>,
+) -> Result<Repair, String> {
+    let start = Instant::now();
+    let mut options = scan.options.clone();
+    let revised;
+    let plan = if extra.is_empty() {
+        &scan.plan
+    } else {
+        options.guides.extend(extra);
+        revised = overlays::fit(&scan.source, &input, &options, cancel)?;
+        &revised
+    };
+    let detect_ms = scan.elapsed + start.elapsed().as_millis();
+    let mut boxes = plan.regions.iter().map(|r| r.bounds);
+    let first = boxes.next().ok_or(
+        "No confirmed overlays. Try a timed guide or select this range on the longer original so Edit can measure the background.",
+    )?;
+    let (l, t, r, b) = boxes.fold(first, |a, b| {
+        (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+    });
+    let file = input.with_file_name("after.mp4");
+    let _lease = crate::encoder::background_blocking(|| cancel.load(Ordering::Acquire))?;
+    let render = Instant::now();
+    let encoder = overlays::render(&input, &file, plan, cancel)?;
+    Ok(Repair {
+        info: edit_engine::media::probe(&file)?,
+        file,
+        bbox: [l, t, r, b].map(|n| n as u32),
+        corner: "",
+        pixels: 0,
+        encoder: encoder.name(),
+        detect_ms,
+        render_ms: render.elapsed().as_millis(),
+        astra: None,
+        regions: Some(plan.regions.clone()),
+        guides: options.guides,
+    })
 }
 
 fn repair(input: PathBuf, cancel: &AtomicBool, expected: Option<&str>) -> Result<Repair, String> {
@@ -133,6 +227,8 @@ fn repair(input: PathBuf, cancel: &AtomicBool, expected: Option<&str>) -> Result
         detect_ms,
         render_ms: render.elapsed().as_millis(),
         astra: None,
+        regions: None,
+        guides: Vec::new(),
     })
 }
 

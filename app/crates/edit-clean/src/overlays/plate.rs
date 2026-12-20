@@ -1,0 +1,181 @@
+//! Captions on a dark plate need two masks. Look for four long, straight
+//! changes in luminance near the lettering. Estimate transmission from
+//! pixels either side of its edges, leaving the moving background visible.
+//! When the backing is opaque, there is no stable inverse.
+
+use crate::{mask::Rect, Frame};
+#[derive(Debug, Clone)]
+pub(super) struct Plate {
+    pub rect: Rect,
+    pub transmit: f32,
+}
+#[derive(Debug, Copy, Clone)]
+struct Boundary {
+    at: usize,
+    score: f32,
+    fraction: f32,
+}
+fn edge(
+    samples: &[Frame],
+    fixed: (usize, usize),
+    pos: usize,
+    vertical: bool,
+    outer: bool,
+) -> Boundary {
+    let w = samples[0].w;
+    let d = (samples[0].h / 300).max(2);
+    let mut total = 0;
+    let mut votes = 0.;
+    let mut ratios = Vec::new();
+    let at = pos.clamp(d, if vertical { w - d } else { samples[0].h - d });
+    let density = (fixed.1 - fixed.0).div_ceil(180).max(1);
+    let offset = if vertical { 1 } else { w };
+    for f in samples.iter().step_by(samples.len().div_ceil(6)) {
+        for j in (fixed.0..fixed.1).step_by(density) {
+            let p = if vertical { j * w + at } else { at * w + j };
+            let read = |r| {
+                if !outer {
+                    (f.y[p - r * offset], f.y[p + (r - 1) * offset])
+                } else {
+                    (f.y[p + (r - 1) * offset], f.y[p - r * offset])
+                }
+            };
+            let (a, b) = read(d);
+            let (c, e) = read(1);
+            let diff = (a as f32 - b as f32) * 0.60 + (c as f32 - e as f32) * 0.40;
+            total += 1;
+            if b > 130 && a < 135 {
+                continue;
+            }
+            let refval = ((a.max(b) as f32 - 16.) * 0.25).max(5.);
+            votes += (diff / refval).clamp(-1., 1.) + (c as f32 - e as f32) * 0.0015;
+            if a > 36 && b < a {
+                ratios.push((b as f32 - 16.) / (a as f32 - 16.));
+            }
+        }
+    }
+    let m = ratios.len() / 2;
+    let fraction = if m == 0 {
+        1.
+    } else {
+        *ratios.select_nth_unstable_by(m, f32::total_cmp).1
+    };
+    Boundary {
+        at,
+        score: votes / (total.max(1) as f32),
+        fraction,
+    }
+}
+pub(super) fn measure(samples: &[Frame], rect: Rect, guide: Option<Rect>) -> Option<Plate> {
+    let f = &samples[0];
+    let (w, h) = (f.w, f.h);
+    let (l, t, r, b) = rect;
+    let pad = h / 25;
+    let get = |lo, hi, fixed, vertical, outer| {
+        let cmp = (lo..hi).map(|i| edge(samples, fixed, i, vertical, outer));
+        cmp.max_by(|a, b| a.score.total_cmp(&b.score))
+    };
+    let top = get(
+        t.saturating_sub(pad),
+        t + (h / 160).max(1),
+        (l, r),
+        false,
+        false,
+    )?;
+    let bot = get(b.saturating_sub(h / 40), b + pad, (l, r), false, true)?;
+    if top.at >= bot.at
+        || top.score.min(bot.score) < 0.40
+        || top.at > t + 1
+        || bot.at + 2 < b
+        || bot.at - top.at > h / 4
+    {
+        return None;
+    }
+    let mid = (top.at, bot.at);
+    let sides = |outer: bool| {
+        let start = if outer { r } else { l.saturating_sub(2 * pad) };
+        let end = if outer { r + 2 * pad } else { l + 3 * pad };
+        let through = (bot.fraction.min(0.85) + top.fraction.min(0.85)) * 0.5;
+        let score =
+            |edge: &Boundary| edge.score - 0.5 * ((edge.fraction - through).abs() - 0.14).max(0.);
+        (start..end)
+            .map(|pos| edge(samples, mid, pos, true, outer))
+            .max_by(|a, b| score(a).total_cmp(&score(b)))
+    };
+    let left = sides(false)?;
+    let right = sides(true)?;
+    if left.at >= right.at
+        || left.score.min(right.score) < 0.35
+        || right.at - left.at < (r - l) * 3 / 4
+        || guide.map_or_else(
+            || (left.at + right.at).abs_diff(w) > w / 12,
+            |(x0, y0, x1, y1)| left.at < x0 || top.at < y0 || right.at > x1 || bot.at > y1,
+        )
+    {
+        return None;
+    }
+    let mut fractions = [left.fraction, right.fraction, top.fraction, bot.fraction];
+    fractions.sort_unstable_by(f32::total_cmp);
+    let transmit = (fractions[1] + fractions[2]) * 0.5;
+    if transmit > 0.82 {
+        return None;
+    }
+    Some(Plate {
+        rect: (left.at, top.at, right.at, bot.at),
+        transmit,
+    })
+}
+
+impl Plate {
+    pub fn opaque(&self) -> bool {
+        self.transmit < 0.22
+    }
+    pub fn restore(&self, f: &mut Frame) {
+        if self.opaque() {
+            return;
+        }
+        let (l, t, r, b) = self.rect;
+        let gain = 1. / self.transmit;
+        // The publisher's black point need not be neutral after grading.
+        // Estimate the remaining level shift from clean edge crossings on
+        // this frame. Reject glyphs and real scene edges.
+        for channel in 0usize..3 {
+            let (plane, step, base) = if channel == 0 {
+                (&mut f.y, 1, 16.)
+            } else {
+                (&mut f.uv, 2, 128.)
+            };
+            let x0 = l / step * step + channel.saturating_sub(1);
+            let (start, end) = (t / step, b / step);
+            let d = (f.h / 200 / step).max(2);
+            let mut errors = Vec::new();
+            if start > d && end + d < f.h / step && end > start + 2 * d {
+                for x in (x0..r).step_by(4) {
+                    for (a, b) in [(start - d, start + d), (end + d, end - d)] {
+                        let outside = f32::from(plane[a * f.w + x]);
+                        let restored = (f32::from(plane[b * f.w + x]) - base) * gain + base;
+                        let error = outside - restored;
+                        if error.abs() < 18. {
+                            errors.push(error);
+                        }
+                    }
+                }
+            }
+            let mid = errors.len() / 2;
+            let bias = if mid >= 10 {
+                errors
+                    .select_nth_unstable_by(mid, f32::total_cmp)
+                    .1
+                    .clamp(-8., 8.)
+            } else {
+                0.
+            };
+            for y in start..end {
+                for x in (x0..r).step_by(step) {
+                    let a = &mut plane[y * f.w + x];
+                    *a = ((f32::from(*a) - base) * gain + base + bias + 0.5) as u8;
+                }
+            }
+        }
+    }
+}

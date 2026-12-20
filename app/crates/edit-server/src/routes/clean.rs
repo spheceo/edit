@@ -4,11 +4,12 @@
 //!                                          queued: true} | {key, items: []}: the clean runs in the background
 //!   POST /api/projects/{id}/clean/verify   {media?} → {items: [{sheet, windows, mediaId, cleanedMediaId, name}]}
 //!   POST /api/projects/{id}/clean/preview  {…args, span: [start, end]} → {mediaId, name, file, sheet}
+//!   POST /api/projects/{id}/clean/watermark {media, span, astra?, overlays?} → local before/after clips
 //!   GET  /api/projects/{id}/clean/status   the job row, with chunks {done, total} and eta_s when known
 //!   POST /api/projects/{id}/clean/detect   {media?, force?} → {items}
 //!   POST /api/projects/{id}/clean/remove   {…args} → {items}: the clean, held by the request (cancelled with it)
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
@@ -18,7 +19,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Map, Value};
 
-use crate::clean::{self, Args, RunAsk};
+use crate::clean::{self, Args, CancelOnDrop, RunAsk};
 use crate::http::body::{bad_shape, kind_of};
 use crate::http::error::{bad, failed, not_found, ApiResult};
 use crate::jobs::{chunk_progress, key_of};
@@ -136,10 +137,13 @@ async fn watermark(
         .ok_or_else(|| bad("name one footage item with --media"))?;
     let span = serde_json::from_value(args.get("span").cloned().unwrap_or_default())
         .map_err(|_| bad("span must be [start, end] in seconds"))?;
-    let flag = Arc::new(AtomicBool::new(false));
-    let _held = CancelOnDrop(Some(flag.clone()));
     let with_astra = args.get("astra").and_then(Value::as_bool).unwrap_or(false);
-    let made = clean::watermark::preview(app, id, media.to_owned(), span, with_astra, flag)
+    let overlays = args
+        .get("overlays")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| bad(format!("Invalid overlay preview options. {e}")))?;
+    let made = clean::watermark::preview(app, id, media.to_owned(), span, with_astra, overlays)
         .await
         .map_err(bad)?;
     Ok(answer(&made))
@@ -162,17 +166,6 @@ async fn detect(
         .await?
         .map_err(bad)?;
     Ok(answer(&json!({ "items": items })))
-}
-
-/// Cancels a run when the request holding it goes away (the caller hung up), as a fetch's abort signal does.
-struct CancelOnDrop(Option<Arc<AtomicBool>>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(flag) = self.0.take() {
-            flag.store(true, Ordering::Release);
-        }
-    }
 }
 
 async fn remove(

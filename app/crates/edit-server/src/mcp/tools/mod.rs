@@ -1,7 +1,7 @@
-//! Who answers each of the 130 MCP tools (registry.ts's `registerTool` calls, gathered in one table): the editing
+//! Who answers each MCP tool (registry.ts's `registerTool` calls, gathered in one table): the editing
 //! tools (`edit`, `plan`, `review`, `look`, `work`, `history`, `batch`), the media and library tools (`media`), what's
 //! heard in the footage (`hearing`: `transcribe`, `media_transcript`, `read_transcript`, `find_in_footage`, `listen`),
-//! the footage's own tools (`footage`: `clean_detect`, `clean_footage`, `set_loudness`, `level_footage`,
+//! the footage's own tools (`footage`: `clean_detect`, `preview_overlays`, `clean_footage`, `set_loudness`, `level_footage`,
 //! `smooth_slow_motion`), the report, log, export-range and add-on tools (`reports`), S6c's effect tools
 //! (`effect_tools::dispatch`, the library and teaching ones in `library_tools`), the channel tools (`channel_tools`),
 //! speaker captions and region tracking (`speaker_captions`), `reframe` (`reframe`), `extend_clip` (`word_cuts`),
@@ -144,6 +144,7 @@ pub fn table() -> HashMap<&'static str, Registered> {
     add("listen", handler!(hearing::listen));
     // clean_tools.ts, media_tools.ts (S6a-2)
     add("clean_detect", handler!(footage::clean_detect));
+    add("preview_overlays", handler!(footage::preview_overlays));
     add("clean_footage", handler!(footage::clean_footage));
     add("set_loudness", handler!(footage::set_loudness));
     add("level_footage", handler!(footage::level_footage));

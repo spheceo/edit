@@ -4,6 +4,7 @@
 //! an unrelated object across a cut. Only the small, even NV12 crop is needed.
 
 use crate::Detection;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Default)]
 struct Colour(f32, f32, f32);
@@ -33,17 +34,30 @@ struct Pair {
 
 /// Geometry is fixed for an excerpt. A compact list for each covered NV12
 /// block avoids rescanning the image, re-growing masks or fitting per frame.
+#[derive(Clone)]
 pub struct Brush {
     crop: (usize, usize, usize, usize),
-    lines: Vec<(usize, Vec<Pair>)>,
+    lines: Arc<[(usize, Vec<Pair>)]>,
+    covered: Arc<[bool]>,
     colours: Vec<Colour>,
     scratch: Vec<Colour>,
 }
 
 impl Brush {
     pub fn new(d: &Detection) -> Option<Self> {
-        let (fw, fh) = d.frame;
-        let (l, t, r, b) = d.bbox;
+        let (l, _, r, _) = d.bbox;
+        if r.saturating_sub(l) > d.frame.0 / 3 {
+            return None;
+        }
+        Self::masked(d.frame, d.bbox, &d.pixels)
+    }
+
+    // Subtitles can span the picture. Only the covered blocks need rays.
+    pub(crate) fn masked(
+        (fw, fh): (usize, usize),
+        (l, t, r, b): crate::mask::Rect,
+        pixels: &[usize],
+    ) -> Option<Self> {
         if fw > 8192
             || fh > 8192
             || !fw.is_multiple_of(2)
@@ -54,8 +68,7 @@ impl Brush {
             || t >= b
             || r > fw.saturating_sub(2)
             || b > fh.saturating_sub(2)
-            || d.pixels.is_empty()
-            || r - l > fw / 3
+            || pixels.is_empty()
             || b - t > fh / 3
         {
             return None;
@@ -63,7 +76,7 @@ impl Brush {
         let (x0, y0) = ((l & !1) - 2, (t & !1) - 2);
         let (w, h) = ((r - x0).div_ceil(2) + 1, (b - y0).div_ceil(2) + 1);
         let mut covered = vec![false; w * h];
-        for &k in &d.pixels {
+        for &k in pixels {
             let (x, y) = (k % fw, k / fw);
             if !(l..r).contains(&x) || !(t..b).contains(&y) {
                 return None;
@@ -120,7 +133,8 @@ impl Brush {
         }
         Some(Self {
             crop: (x0, y0, 2 * w, 2 * h),
-            lines,
+            lines: lines.into(),
+            covered: covered.into(),
             colours: vec![Colour::default(); w * h],
             scratch: vec![Colour::default(); w * h],
         })
@@ -129,6 +143,10 @@ impl Brush {
     /// Left, top, width and height, in the source picture.
     pub fn crop(&self) -> (usize, usize, usize, usize) {
         self.crop
+    }
+
+    pub(crate) fn covers(&self, block: usize) -> bool {
+        self.covered[block]
     }
 
     pub fn apply(&mut self, nv12: &mut [u8]) -> Result<(), String> {
@@ -150,7 +168,7 @@ impl Brush {
                 f32::from(uv[2 * i + 1]),
             );
         }
-        for (i, pairs) in &self.lines {
+        for (i, pairs) in self.lines.iter() {
             let mut avg = Colour::default();
             let mut sum = 0.;
             for p in pairs {
@@ -165,7 +183,7 @@ impl Brush {
         // Smooth sampling noise within the strokes, with visible edges fixed.
         self.scratch.copy_from_slice(&self.colours);
         for _ in 0..3 {
-            for &(i, _) in &self.lines {
+            for &(i, _) in self.lines.iter() {
                 let mut avg = Colour::default();
                 for j in [i - 1, i + 1, i - w, i + w] {
                     avg.add(self.colours[j], 0.25);
@@ -174,7 +192,7 @@ impl Brush {
             }
             std::mem::swap(&mut self.scratch, &mut self.colours);
         }
-        for &(i, _) in &self.lines {
+        for &(i, _) in self.lines.iter() {
             let Colour(l, u, v) = self.colours[i];
             uv[2 * i] = (u + 0.5) as u8;
             uv[2 * i + 1] = (v + 0.5) as u8;

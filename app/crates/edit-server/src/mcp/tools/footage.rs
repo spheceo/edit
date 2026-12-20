@@ -5,6 +5,8 @@
 //!   `clean_footage` cleans it in the background (S3a's `crate::clean`), answering with its results if it ends within
 //!   `CLEAN_QUICK_MS` and otherwise with its job and how far it is; `wait {for: ["clean"]}` follows it. The same ask
 //!   joins the clean under way; another replaces it (its finished chunks are reused).
+//! - `preview_overlays` tests an isolated original excerpt, optionally narrowing the search
+//!   to a missed logo or line of text. Only the user-facing preview can opt out of clock protection.
 //! - `set_loudness` brings clips to a loudness (by default the footage's own, measured over the timeline), and
 //!   `level_footage` brings each footage clip's speech (first word to last, by its transcript) to the voice-overs'.
 //! - `smooth_slow_motion` renders a slowed clip's stretch with new frames between the real ones (S3a's
@@ -494,6 +496,37 @@ pub async fn clean_detect(call: ToolCall) -> Answer {
         items: Vec<crate::clean::DetectSummary>,
     }
     Ok(text(pretty(&Detected { items })?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverlayPreview {
+    #[serde(rename = "project_id")]
+    _project: Option<String>,
+    media: String,
+    start: f64,
+    end: f64,
+    #[serde(default)]
+    guides: Vec<edit_engine::clean::overlays::Guide>,
+}
+
+pub async fn preview_overlays(call: ToolCall) -> Answer {
+    let ask: OverlayPreview =
+        serde_json::from_value(call.args).map_err(|e| format!("Invalid overlay preview. {e}"))?;
+    let options = edit_engine::clean::overlays::Options {
+        guides: ask.guides,
+        remove_timestamp: false,
+    };
+    let made = crate::clean::watermark::preview(
+        call.app,
+        call.project,
+        ask.media,
+        [ask.start, ask.end],
+        false,
+        Some(options),
+    )
+    .await?;
+    Ok(text(pretty(&made)?))
 }
 
 /// JSON as `JSON.stringify(value, null, 2)` writes it.
@@ -1685,6 +1718,23 @@ pub async fn smooth_slow_motion(call: ToolCall) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_overlay_preview_accepts_timed_guides_but_never_a_clock_override_or_a_file() {
+        let mut request = json!({
+            "media":"m1","start": 62.,"end":72.,
+            "guides":[{"kind":"logo","bounds":[0.05,0.72,0.19,0.9],"start":0.,"end":4.}]
+        });
+        let preview = serde_json::from_value::<OverlayPreview>(request.clone()).unwrap();
+        assert_eq!(preview.guides.len(), 1);
+        for key in ["removeTimestamp", "file", "astra"] {
+            request[key] = json!(true);
+            assert!(serde_json::from_value::<OverlayPreview>(request.clone()).is_err());
+            request.as_object_mut().unwrap().remove(key);
+        }
+        request["guides"][0]["kind"] = json!("timestamp");
+        assert!(serde_json::from_value::<OverlayPreview>(request).is_err());
+    }
 
     #[test]
     fn a_cut_refusal_follows_the_source_until_the_clip_is_trimmed() {

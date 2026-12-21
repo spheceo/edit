@@ -5,12 +5,12 @@
 import { useChannelChoice } from "../components/Channels";
 import { channelStyle } from "../lib/channels";
 import { ProblemView } from "../components/ProblemView";
-import { AREA, ChannelField, FIELD, Field, More, NewShell, useNewComputer } from "../components/NewWork";
-import { ArrowUpRight, CircleAlert, ExternalLink, Eye, Lightbulb, MessageSquare, Send, TriangleAlert } from "lucide-react";
+import { BOX, channelOf, NewShell, Option, TextBox, useNewComputer } from "../components/NewWork";
+import { ArrowUpRight, Check, CircleAlert, ExternalLink, Eye, Lightbulb, MessageSquare, Send, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
-import { Button, cx, Pulse, Switch } from "../components/ui";
-import { Category, CHIP, COLUMNS, contextMenu, CreatorCell, DoneStatus, FreshMark, KindMark, LengthCell, NAME, ROW, RowButtons, StatusCell, Updated, useDoneRow, withDone } from "../components/HomeTable";
+import { Button, cx, Pulse } from "../components/ui";
+import { Category, COLUMNS, ComputerCell, contextMenu, CreatorCell, DoneStatus, FreshMark, KindMark, LengthCell, NAME, ROW, RowButtons, Status, StatusCell, Updated, useDoneRow, withDone } from "../components/HomeTable";
 import { WORKSPACE_NAMES, type Workspace } from "@edit/types/ideas";
 import { ideasApi, NICHE, viewsLabel, type ChangeCard, type IdeaRow, type IdeasHome } from "../lib/ideas";
 import { useKept } from "../lib/kept";
@@ -50,51 +50,28 @@ export function useIdeasHome(enabled: boolean): [IdeasHome | null, () => void, s
   return [home, refresh, error];
 }
 
-/** What an idea's row says of where it stands. */
-function Status({ row }: { row: IdeaRow }) {
+/** Where an idea stands. */
+function IdeaStatus({ row }: { row: IdeaRow }) {
   const { summary, place } = row;
   if (place?.changes)
-    return (
-      <span className={cx(CHIP, "text-warning")} title={`Changes requested on its card (${place.list})`}>
-        <MessageSquare size={12} /> Changes requested
-      </span>
-    );
+    return <Status strong icon={<MessageSquare size={13} />} tone="text-warning" title={`Changes requested on its card (${place.list})`}>Changes requested</Status>;
   if (summary.run === "running" || summary.run === "queued")
-    return (
-      <span className={cx(CHIP, "max-w-full text-info")} title={summary.step ?? undefined}>
-        <Pulse size={12} /> <span className="truncate">{summary.run === "queued" ? "Waiting" : (summary.step ?? "Repackaging")}</span>
-      </span>
-    );
+    return <Status icon={<Pulse size={13} />} tone="text-agent" title={summary.step ?? undefined}>{summary.run === "queued" ? "Waiting" : (summary.step ?? "Repackaging")}</Status>;
   if (summary.status === "sent")
     return place?.missing ? (
-      <span className={cx(CHIP, "text-warning")}>Card gone</span>
+      <Status strong icon={<TriangleAlert size={13} />} tone="text-warning">Card gone</Status>
     ) : (
-      <span className={cx(CHIP, "max-w-full", place?.approved ? "text-success" : "text-secondary")} title={place?.list ?? summary.card?.list}>
-        <Send size={12} /> <span className="truncate">{place?.approved ? place.list : (place?.list ?? summary.card?.list ?? "On the board")}</span>
-      </span>
+      <Status icon={place?.approved ? <Check size={13} /> : <Send size={13} />} tone={place?.approved ? "text-success" : "text-muted"} title={place?.list ?? summary.card?.list}>{place?.list ?? summary.card?.list ?? "On the board"}</Status>
     );
   if (summary.duplicate !== null)
-    return (
-      <span className={cx(CHIP, "text-warning")} title={`Already on the board as “${summary.duplicate}”`}>
-        <CircleAlert size={12} /> On the board already
-      </span>
-    );
-  if (summary.skipped !== null)
-    return (
-      <span className={cx(CHIP, "text-warning")} title={summary.skipped}>
-        <TriangleAlert size={12} /> Skipped
-      </span>
-    );
+    return <Status strong icon={<CircleAlert size={13} />} tone="text-warning" title={`Already on the board as “${summary.duplicate}”`}>On the board already</Status>;
+  if (summary.skipped !== null) return <Status strong icon={<TriangleAlert size={13} />} tone="text-warning" title={summary.skipped}>Skipped</Status>;
   if (summary.run === "failed" || summary.run === "stopped")
-    return (
-      <span className={cx(CHIP, "text-danger")} title={summary.step ?? undefined}>
-        <TriangleAlert size={12} /> {summary.run === "failed" ? "Stopped short" : "Stopped"}
-      </span>
-    );
-  return <span className={cx(CHIP, summary.status === "ready" ? "text-success" : "text-muted")}>{summary.status === "ready" ? "Ready" : "Draft"}</span>;
+    return <Status strong icon={<TriangleAlert size={13} />} tone="text-danger" title={summary.step ?? undefined}>{summary.run === "failed" ? "Stopped short" : "Stopped"}</Status>;
+  return summary.status === "ready" ? <Status icon={<Check size={13} />} tone="text-success">Ready</Status> : <Status>Draft</Status>;
 }
 
-/** An idea in Home's table: its main title, where it stands (New or Changed for you first), its kind, who started it, the video's views. */
+/** An idea in Home's table: its main title, where it stands, its kind, who started it, the video's views. */
 export function IdeaTableRow({ row, fresh = null }: { row: IdeaRow; fresh?: Fresh }) {
   const { summary } = row;
   const marked = useDoneRow(doneKey("idea", row.id), summary.title);
@@ -104,22 +81,21 @@ export function IdeaTableRow({ row, fresh = null }: { row: IdeaRow; fresh?: Fres
   return (
     <div role="row" onClick={open} onContextMenu={contextMenu(items)} className={cx(COLUMNS, ROW)}>
       <div role="cell" className="flex min-w-0 items-center gap-2.5" title={details || undefined}>
+        {!marked.entry && <FreshMark fresh={fresh} />}
         <KindMark kind="idea" />
-        <span className={NAME}>{summary.title}</span>
+        <span className={cx(NAME, fresh !== null && !marked.entry && "font-medium")}>{summary.title}</span>
       </div>
       <StatusCell>
         {marked.entry ? (
           <DoneStatus entry={marked.entry} />
         ) : (
-          <>
-            <FreshMark fresh={fresh} />
-            <Status row={row} />
-          </>
+          <IdeaStatus row={row} />
         )}
       </StatusCell>
       {/* Its kind (Interrogation or Bodycam); a niche an older run gave beside it. */}
       <Category channel={summary.channel} text={[WORKSPACE_NAMES[row.workspace ?? "interrogation"], summary.niche ? NICHE[summary.niche].label : ""].filter(Boolean).join(" · ")} />
       <CreatorCell by={row.createdBy === null ? null : { sub: row.createdBy.sub, name: row.createdBy.name, ...(row.createdBy.picture !== null ? { picture: row.createdBy.picture } : {}) }} />
+      <ComputerCell where={null} />
       <LengthCell title={summary.views !== null ? `${summary.views.toLocaleString()} views` : undefined}>
         {summary.views !== null && (
           <>
@@ -167,13 +143,14 @@ export function CardTableRow({ card, onOpened }: { card: ChangeCard; onOpened?: 
         {marked.entry ? (
           <DoneStatus entry={marked.entry} />
         ) : (
-          <span className={cx(CHIP, "text-warning")} title={last ? `${last.author}: ${last.text}` : card.list}>
-            {opening ? <Pulse size={12} /> : <MessageSquare size={12} />} Changes requested
-          </span>
+          <Status strong icon={opening ? <Pulse size={13} /> : <MessageSquare size={13} />} tone="text-warning" title={last ? `${last.author}: ${last.text}` : card.list}>
+            Changes requested
+          </Status>
         )}
       </StatusCell>
       <Category text={card.list} />
       <CreatorCell by={null} />
+      <ComputerCell where={null} />
       <LengthCell />
       <span role="cell" />
       <RowButtons extra={marked.button} items={items} />
@@ -197,14 +174,14 @@ export function NoIdeas({ onNew }: { onNew: () => void }) {
 
 /** What a kind of idea is made from and an angle for it, as the dialog asks. */
 const KIND: Record<Workspace, { what: string; angle: string }> = {
-  interrogation: { what: "YouTube interrogations or articles", angle: "e.g. the GPS data, the moment her story collapses" },
-  bodycam: { what: "YouTube bodycam videos or articles", angle: "e.g. what officers find inside, the moment she plays the victim" },
+  interrogation: { what: "Paste YouTube interrogations or articles, one a line", angle: "An angle, like the moment her story collapses" },
+  bodycam: { what: "Paste YouTube bodycam videos or articles, one a line", angle: "An angle, like what officers find inside" },
 };
 
 /**
- * New idea, in New's frame (components/NewWork.tsx): the channel, the cases
- * (links, one idea each), interrogation or bodycam where both are theirs and
- * no channel says which; the angle, the footage and a summary under More.
+ * New idea, in New's frame (components/NewWork.tsx): the channel, then the
+ * cases (links, one idea each) and an angle for them; one case can have its
+ * footage given too. The channel says whether it's interrogation or bodycam.
  */
 export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () => void; onMade: () => void }) {
   const [links, setLinks] = useState("");
@@ -228,16 +205,15 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
   }, [open, machine]);
   // The channel it's for (V2's, always): its agent is taught that channel's Ideas lane.
   const channels = useChannelChoice(open);
-  const [channel, setChannel] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
+  const channel = channelOf(channels, picked);
   const unpicked = channel === null;
-  const pick = (key: string | null) => {
-    setChannel(key);
-    // The channel's kind of video decides (where both are theirs): an interrogation channel's ideas are interrogation ones, bodycam's bodycam.
-    const found = channels.find((one) => one.key === key);
-    const style = found?.narration || found?.style ? channelStyle(found) : null;
-    const kind: Workspace | null = style === "interrogation" || style === "bodycam" ? style : null;
-    if (kind !== null && workspaces.includes(kind)) setWorkspace(kind);
-  };
+  // The channel's kind of video decides, where both are theirs: an interrogation channel's ideas are interrogation ones, bodycam's bodycam.
+  const found = channels.find((one) => one.key === channel);
+  const style = found?.narration || found?.style ? channelStyle(found) : null;
+  useEffect(() => {
+    if ((style === "interrogation" || style === "bodycam") && workspaces.includes(style)) setWorkspace(style);
+  }, [style, workspaces]);
   const [steer, setSteer] = useState("");
   const [summary, setSummary] = useState(false);
   const [footage, setFootage] = useState("");
@@ -267,6 +243,7 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
           setLinks(others.map((one) => one.link).join("\n"));
           return;
         }
+        setPicked(null);
         setLinks("");
         setSteer("");
         setFootage("");
@@ -281,45 +258,41 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
   return (
     <NewShell
       kind="idea"
-      computer={picker}
       open={open}
       onClose={close}
       onSubmit={make}
+      channels={channels}
+      channel={channel}
+      onChannel={setPicked}
       ready={count > 0 && !busy && !unpicked}
       busy={busy}
       action={busy ? "Starting…" : count > 1 ? `Repackage ${count}` : "Repackage"}
+      options={
+        <>
+          {picker}
+          <Option on={summary} onChange={setSummary} title="Writes a one-paragraph summary too, 35–55 words">
+            Summary
+          </Option>
+        </>
+      }
       error={
         <>
-          {problem !== null && <ProblemView error={problem.error} doing={problem.doing} className="pt-3" />}
+          {problem !== null && <ProblemView error={problem.error} doing={problem.doing} />}
           {known.map((one) => (
-            <button key={one.id} type="button" onClick={() => show(`/ideas/${one.id}`)} className="mt-2 block text-left text-[12px] text-warning hover:underline hover:underline-offset-[3px]">
+            <button key={one.id} type="button" onClick={() => show(`/ideas/${one.id}`)} className="block text-left text-[12px] text-warning hover:underline hover:underline-offset-[3px]">
               {one.why} Open it ›
             </button>
           ))}
         </>
       }
     >
-      <ChannelField kind="idea" channels={channels} value={channel} onChange={pick} />
-      <Field label="Cases" hint={`${KIND[workspace].what}, one a line`}>
-        <textarea autoFocus value={links} onChange={(event) => setLinks(event.target.value)} placeholder="https://www.youtube.com/watch?v=…" rows={4} aria-label="Links" className={AREA} />
-      </Field>
-      <More names={count <= 1 ? "angle, footage, summary" : "angle, summary"} set={steer !== "" || footage !== "" || summary}>
-        <Field label="Angle" hint="optional">
-          <input value={steer} onChange={(event) => setSteer(event.target.value)} placeholder={KIND[workspace].angle} className={FIELD} />
-        </Field>
-        {count <= 1 && (
-          <Field label="Footage" hint="YouTube or Drive links; the idea's page adds more">
-            <input value={footage} onChange={(event) => setFootage(event.target.value)} placeholder="https://drive.google.com/drive/folders/…  https://youtu.be/…" className={FIELD} />
-          </Field>
-        )}
-        <label className="flex items-center justify-between gap-3">
-          <span>
-            <span className="block text-[13px]">Write a summary</span>
-            <span className="block text-[12px] text-faint">One paragraph, 35–55 words</span>
-          </span>
-          <Switch checked={summary} onChange={setSummary} />
-        </label>
-      </More>
+      <div className={BOX}>
+        <TextBox autoFocus aria-label="Links" rows={3} value={links} onChange={(event) => setLinks(event.target.value)} placeholder={KIND[workspace].what} />
+      </div>
+      <div className={BOX}>
+        <TextBox sends aria-label="Angle" rows={1} value={steer} onChange={(event) => setSteer(event.target.value)} placeholder={KIND[workspace].angle} />
+        {count === 1 && <TextBox sends aria-label="Footage" rows={1} value={footage} onChange={(event) => setFootage(event.target.value)} placeholder="Its footage, if you have it: YouTube or Drive" className="border-t border-line" />}
+      </div>
     </NewShell>
   );
 }

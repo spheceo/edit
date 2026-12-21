@@ -27,9 +27,3 @@ export function shapeOf({ kind, reused, title, picked, may, channel = null }: { 
   if (picked !== null) return { shape: picked, fixed: null };
   return { shape: /^\s*["“'‘]?when\b/i.test(title) ? "compilation" : "case", fixed: null };
 }
-
-/** The two shapes as New project offers them: the value, the chip's words, and what it makes (the chip's tooltip). */
-export const SHAPES: readonly [Shape, string, string][] = [
-  ["case", "One case, several videos", "One hearing filmed as several videos (its angles, its parts), joined in order and written as one case"],
-  ["compilation", "A compilation, a case each", "Each video its own case, written and divided as a compilation"],
-];

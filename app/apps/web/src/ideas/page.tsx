@@ -27,7 +27,7 @@ import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
 import { Loader as EditLoader } from "../components/Logo";
 import { ProblemView } from "../components/ProblemView";
-import type { NewProjectStart } from "../components/Home";
+import type { NewProjectStart } from "../components/NewProject";
 import { explain } from "@edit/types/problems";
 import { teamPoll } from "../lib/team";
 

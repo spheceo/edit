@@ -20,27 +20,27 @@ const CHANNEL = 160;
 
 /**
  * The most the table can show at `width` (px) and still leave a name its room:
- * name, then status, channel, by, length and updated together on the right
+ * name, then status, channel, by (or computer), length and updated together on the right
  * (Sphe, Nov 18: status pushed right beside the channel), the row's buttons
  * over its right end on hover, no column of their own. Status and Channel are
  * as wide as what's in them, up to their room (fit-content), so what they
  * don't use goes to the name (Sphe, Nov 14).
  */
-export function layoutFor(width: number, solo: boolean): Layout {
+export function layoutFor(width: number, solo: boolean, places = false): Layout {
   const steps = [
-    // Status as wide as two pills side by side ("Footage missing" and "On Drive ↗"), then narrower, its pills wrapping.
-    { compact: false, slim: false, faces: false, status: 236 },
-    { compact: true, slim: false, faces: false, status: 236 },
-    { compact: true, slim: true, faces: false, status: 236 },
-    { compact: true, slim: true, faces: true, status: 236 },
-    { compact: true, slim: true, faces: true, status: 180 },
+    // Status as wide as one line of it ("Getting footage · 12 left").
+    { compact: false, slim: false, faces: false, status: 168 },
+    { compact: true, slim: false, faces: false, status: 168 },
+    { compact: true, slim: true, faces: false, status: 168 },
+    { compact: true, slim: true, faces: true, status: 168 },
     { compact: true, slim: true, faces: true, status: 148 },
   ];
   // Each column's room, and whether it's as wide as what it holds (up to that) or fixed.
   const tracksOf = (step: (typeof steps)[number]) => [
     { px: step.status, fit: true },
     ...(step.slim ? [] : [{ px: CHANNEL, fit: true }]),
-    ...(solo ? [] : [{ px: step.faces ? 36 : 120, fit: false }]),
+    // Who started it, or in Mine which of the person's computers it's on.
+    ...(places ? [{ px: step.faces ? 36 : step.slim ? 120 : 152, fit: true }] : solo ? [] : [{ px: step.faces ? 36 : 120, fit: false }]),
     ...(step.compact ? [] : [{ px: 64, fit: false }]),
     { px: 76, fit: false },
   ];

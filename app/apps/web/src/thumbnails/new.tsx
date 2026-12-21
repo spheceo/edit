@@ -1,24 +1,23 @@
 // New thumbnail, in New's frame (components/NewWork.tsx; Sphe, Nov 14: "with
 // thumbnails, I guess our import stage could be uploading reference images…
 // Of course, we need a title… Or you can just go into it with nothing"): the
-// channel, the title, its thumbnail guide and reference pictures, both
-// optional, or an idea's title and guide picked in one go. Given a guide or
-// pictures, Claude starts on them as it opens; given only a title, the
-// thumbnail opens for the person's first word.
+// channel, then the title and one box for what it shows, its guide and
+// reference pictures together. Under the title are the newest ideas it could
+// be from, fewer as it's typed; picking one brings its title and guide. Given a guide or pictures,
+// Claude starts on them as it opens; given only a title, the thumbnail opens
+// for the person's first word.
 
-import { ImagePlus, Search, X } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { ImagePlus, Lightbulb, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useChannelChoice } from "../components/Channels";
-import { AREA, Aside, ChannelField, FIELD, Field, NewShell, useNewComputer } from "../components/NewWork";
+import { BOX, channelOf, NewShell, TextBox, TitleInput, useNewComputer } from "../components/NewWork";
 import { ProblemView } from "../components/ProblemView";
 import { cx } from "../components/ui";
 import type { Machine } from "../lib/devices";
 import { postFile } from "../lib/chatFiles";
 import { ideasApi } from "../lib/ideas";
 
-import { ago } from "../lib/time";
 import { thumbnailsApi } from "../lib/thumbnails";
 import type { IdeaRow } from "@edit/types/ideas";
 
@@ -29,11 +28,13 @@ type Picture = { file: File; url: string };
 
 export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => void }) {
   const channels = useChannelChoice(open);
-  const [channel, setChannel] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
+  const channel = channelOf(channels, picked);
   const [title, setTitle] = useState("");
   const [guide, setGuide] = useState("");
   const [pictures, setPictures] = useState<Picture[]>([]);
-  const [choosing, setChoosing] = useState(false);
+  /** The title is an idea's: none are offered until it's typed again. */
+  const [settled, setSettled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   /**
@@ -49,7 +50,7 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
 
   useEffect(() => {
     if (!open) return;
-    setChannel(null);
+    setPicked(null);
     setTitle("");
     setGuide("");
     // The last dialog's previews let go of.
@@ -57,7 +58,7 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
       was.forEach((one) => URL.revokeObjectURL(one.url));
       return [];
     });
-    setChoosing(false);
+    setSettled(false);
     setError(null);
     setMade(null);
     uploaded.current = new Map();
@@ -132,167 +133,132 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
   return (
     <NewShell
       kind="thumbnail"
-      computer={picker}
       open={open}
       onClose={onClose}
       onSubmit={() => void create()}
+      channels={channels}
+      channel={channel}
+      onChannel={setPicked}
+      locked={made !== null}
+      options={picker}
       ready={ready}
       busy={busy}
       action={busy ? "Starting…" : made !== null ? "Try again" : starts ? "Make the thumbnail" : "Start"}
-      error={error !== null && <ProblemView error={error} doing={made !== null ? "finish starting the thumbnail" : "start the thumbnail"} className="pt-3" />}
-      aside={<Aside onClick={() => setChoosing(!choosing)}>{choosing ? "Write it here instead" : "From an idea"}</Aside>}
+      error={error !== null && <ProblemView error={error} doing={made !== null ? "finish starting the thumbnail" : "start the thumbnail"} />}
     >
-      <ChannelField kind="thumbnail" channels={channels} value={channel} onChange={setChannel} />
-      <AnimatePresence initial={false} mode="wait">
-        {choosing ? (
-          <motion.div key="ideas" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.14 }}>
-            <IdeaPicker
-              key={machine}
-              machine={machine}
-              channel={channel}
-              onPick={(picked) => {
-                setTitle(picked.title);
-                setGuide(picked.guide);
-                if (picked.channel && channels.some((one) => one.key === picked.channel)) setChannel(picked.channel);
-                setChoosing(false);
-              }}
-            />
-          </motion.div>
-        ) : (
-          <motion.div key="write" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.14 }} className="flex flex-col gap-4">
-            <Field label="Title">
-              <input autoFocus value={title} onChange={(event) => setTitle(event.target.value)} placeholder="The video's title" className={FIELD} />
-            </Field>
-            <Field label="Thumbnail guide" hint="optional">
-              <textarea rows={3} value={guide} onChange={(event) => setGuide(event.target.value)} placeholder="What it shows: who, where, the moment, any words on it" className={AREA} />
-            </Field>
-            <Field label="Reference pictures" hint="optional">
-              <div
-                onDragOver={(event) => event.preventDefault()}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  add(event.dataTransfer.files);
+      <TitleInput
+        autoFocus
+        value={title}
+        onChange={(event) => {
+          setTitle(event.target.value);
+          setSettled(false);
+        }}
+      />
+      {made === null && !settled && (
+        <Ideas
+          key={machine}
+          machine={machine}
+          channel={channel}
+          title={title}
+          onPick={(picked) => {
+            setTitle(picked.title);
+            setGuide(picked.guide);
+            setSettled(true);
+          }}
+        />
+      )}
+      <div
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={(event) => {
+          event.preventDefault();
+          add(event.dataTransfer.files);
+        }}
+        className={BOX}
+      >
+        <TextBox aria-label="Thumbnail guide" rows={3} value={guide} onChange={(event) => setGuide(event.target.value)} placeholder="What it shows: who, where, the moment, any words on it" />
+        <div data-image-group className="flex flex-wrap items-center gap-2 px-2 pb-2">
+          {pictures.map((one, index) => (
+            <span key={one.url} className="group relative h-12 w-[86px] overflow-hidden rounded-md bg-active">
+              <img src={one.url} alt="" data-view-image="" className="size-full cursor-zoom-in object-cover" />
+              <button
+                type="button"
+                aria-label="Take it out"
+                onClick={() => {
+                  URL.revokeObjectURL(one.url);
+                  setPictures((now) => now.filter((_, at) => at !== index));
                 }}
-                data-image-group
-                className="flex min-h-[64px] flex-wrap items-center gap-2 rounded-lg border border-dashed border-line-strong bg-black/40 p-2"
+                className="absolute top-1 right-1 flex size-4 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
               >
-                {pictures.map((one, index) => (
-                  <span key={one.url} className="group relative h-12 w-[86px] overflow-hidden rounded-md bg-active">
-                    <img src={one.url} alt="" data-view-image="" className="size-full cursor-zoom-in object-cover" />
-                    <button
-                      type="button"
-                      aria-label="Take it out"
-                      onClick={() => {
-                        URL.revokeObjectURL(one.url);
-                        setPictures((now) => now.filter((_, at) => at !== index));
-                      }}
-                      className="absolute top-1 right-1 flex size-4 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition-opacity group-hover:opacity-100"
-                    >
-                      <X size={10} strokeWidth={3} />
-                    </button>
-                  </span>
-                ))}
-                {pictures.length < MOST && (
-                  <button type="button" onClick={() => files.current?.click()} className={cx("flex h-12 items-center gap-2 rounded-md px-3 text-[12px] text-faint transition-colors hover:text-fg", pictures.length === 0 && "flex-1 justify-center")}>
-                    <ImagePlus size={15} />
-                    {pictures.length === 0 ? "Drop, paste or choose pictures" : "More"}
-                  </button>
-                )}
-                <input
-                  ref={files}
-                  type="file"
-                  accept="image/*"
-                  multiple
-                  hidden
-                  onChange={(event) => {
-                    add(event.target.files ?? []);
-                    event.target.value = "";
-                  }}
-                />
-              </div>
-            </Field>
-          </motion.div>
-        )}
-      </AnimatePresence>
+                <X size={10} strokeWidth={3} />
+              </button>
+            </span>
+          ))}
+          {pictures.length < MOST && (
+            <button type="button" onClick={() => files.current?.click()} title="Drop, paste or choose them" className={cx("flex items-center gap-2 rounded-md px-2 text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-fg", pictures.length === 0 ? "h-8" : "h-12")}>
+              <ImagePlus size={15} />
+              {pictures.length === 0 && "Reference pictures"}
+            </button>
+          )}
+          <input
+            ref={files}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            onChange={(event) => {
+              add(event.target.files ?? []);
+              event.target.value = "";
+            }}
+          />
+        </div>
+      </div>
     </NewShell>
   );
 }
 
-/** An idea's title and thumbnail guide, picked: the channel's ideas first (or every one with none picked), newest first. */
-function IdeaPicker({ machine, channel, onPick }: { machine: Machine; channel: string | null; onPick: (picked: { title: string; guide: string; channel: string | null }) => void }) {
-  const [rows, setRows] = useState<IdeaRow[] | null>(null);
-  const [query, setQuery] = useState("");
+/** The ideas it could be from, the channel's (or no channel's): the three newest, or the newest the title being typed matches. */
+function Ideas({ machine, channel, title, onPick }: { machine: Machine; channel: string | null; title: string; onPick: (picked: { title: string; guide: string }) => void }) {
+  const [rows, setRows] = useState<IdeaRow[]>([]);
   const [reading, setReading] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
-    ideasApi.home(machine).then(
-      (home) => alive && setRows(home.ideas),
-      (error: unknown) => {
-        if (!alive) return;
-        setRows([]);
-        setProblem((error as Error).message);
-      },
-    );
+    // A help, not a step: a title is typed all the same when they can't be read.
+    ideasApi.home(machine).then((home) => alive && setRows(home.ideas), () => {});
     return () => {
       alive = false;
     };
   }, [machine]);
   const shown = useMemo(() => {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    return (rows ?? [])
+    const words = title.toLowerCase().split(/\s+/).filter(Boolean);
+    return rows
       .filter((row) => channel === null || !row.summary.channel || row.summary.channel === channel)
       .filter((row) => words.every((word) => row.summary.title.toLowerCase().includes(word)))
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 50);
-  }, [rows, query, channel]);
+      .slice(0, 3);
+  }, [rows, title, channel]);
   const pick = async (row: IdeaRow) => {
     setReading(row.id);
     setProblem(null);
     try {
       const { idea } = await ideasApi.get(row.id, machine);
-      onPick({ title: idea.main ?? idea.titles[0]?.text ?? row.summary.title, guide: idea.thumbnailGuide, channel: idea.channel ?? null });
+      onPick({ title: idea.main ?? idea.titles[0]?.text ?? row.summary.title, guide: idea.thumbnailGuide });
     } catch (error) {
       setProblem((error as Error).message);
     } finally {
       setReading(null);
     }
   };
+  if (shown.length === 0) return null;
   return (
-    <Field label="Idea" hint="its title and thumbnail guide">
-      <label className="flex h-9 items-center gap-2 rounded-lg border border-line bg-black px-3 text-muted transition-colors focus-within:border-muted">
-        <Search size={13} className="shrink-0" />
-        <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search the ideas" className="min-w-0 flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint" />
-      </label>
-      <div className="mt-1.5 max-h-[260px] overflow-y-auto rounded-lg border border-line">
-        {rows === null ? (
-          <div className="shimmer px-3 py-2.5 text-[12px] text-muted">Reading the ideas…</div>
-        ) : shown.length === 0 ? (
-          problem !== null ? (
-            <ProblemView error={problem} doing="read the ideas" className="px-3 py-3" />
-          ) : (
-            <div className="px-3 py-3 text-[12px] text-faint">{query.trim() ? "No idea by that name." : "No ideas yet."}</div>
-          )
-        ) : (
-          shown.map((row) => (
-            <button
-              type="button"
-              key={row.id}
-              disabled={reading !== null}
-              onClick={() => void pick(row)}
-              className="flex w-full items-center gap-3 border-b border-line px-3 py-2 text-left transition-colors last:border-b-0 hover:bg-hover disabled:opacity-60"
-            >
-              {row.summary.thumbnail ? <img src={row.summary.thumbnail} alt="" className="h-9 w-16 shrink-0 rounded object-cover" /> : <span className="h-9 w-16 shrink-0 rounded bg-active" />}
-              <span className="min-w-0 flex-1">
-                <span className={cx("block truncate text-[13px] font-medium", reading === row.id && "shimmer")}>{row.summary.title}</span>
-                <span className="block truncate text-[11.5px] text-faint">{[row.summary.source || null, ago(row.updatedAt)].filter(Boolean).join(" · ")}</span>
-              </span>
-            </button>
-          ))
-        )}
-      </div>
-      {problem !== null && shown.length > 0 && <ProblemView error={problem} doing="read that idea" className="mt-1.5" />}
-    </Field>
+    <div className="-mx-2.5 -mt-1">
+      {shown.map((row) => (
+        <button key={row.id} type="button" title="Use this idea’s title and guide" disabled={reading !== null} onClick={() => void pick(row)} className="flex h-9 w-full items-center gap-3 rounded-md px-2.5 text-left transition-colors hover:bg-hover disabled:opacity-60">
+          <Lightbulb size={14} className="shrink-0 text-faint" />
+          <span className={cx("min-w-0 flex-1 truncate text-[13px] text-secondary", reading === row.id && "shimmer")}>{row.summary.title}</span>
+        </button>
+      ))}
+      {problem !== null && <ProblemView error={problem} doing="read that idea" className="px-2.5 pt-1" />}
+    </div>
   );
 }
-

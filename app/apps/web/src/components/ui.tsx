@@ -289,7 +289,7 @@ export function Modal({
           {/* The kit’s dialog: 14 px corners, a fade and a 4 px rise, nothing bouncing. */}
           <motion.div
             role="dialog"
-            className="overflow-hidden rounded-[14px] border border-line-strong bg-panel text-[14px] shadow-[0_24px_64px_#000a]"
+            className="max-w-[calc(100vw-24px)] overflow-hidden rounded-[14px] border border-line-strong bg-panel text-[14px] shadow-[0_24px_64px_#000a]"
             style={{ width }}
             initial={{ opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
@@ -316,6 +316,7 @@ export function Tabs<T extends string>({
   onChange,
   id,
   framed,
+  fill,
   label,
 }: {
   value: T;
@@ -323,6 +324,8 @@ export function Tabs<T extends string>({
   onChange: (value: T) => void;
   id: string;
   framed?: boolean;
+  /** As wide as what it's in, its choices sharing it evenly. */
+  fill?: boolean;
   /** What the choice is, read out. */
   label?: string;
 }) {
@@ -338,6 +341,7 @@ export function Tabs<T extends string>({
           className={cx(
             "relative rounded-md px-2.5 text-[12px] font-medium transition-colors",
             framed ? "h-full" : "h-7",
+            fill && "flex-1",
             value === tab.value ? "text-fg" : "text-muted hover:text-fg",
           )}
         >

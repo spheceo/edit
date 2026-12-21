@@ -1,7 +1,8 @@
 //! Personal computers, from the relay's /v1/devices (never the team directory). GET /api/devices includes this
-//! computer even while its tunnel starts. /api/devices/{machine}/api/… runs an ordinary Edit request on that
-//! computer, including the live socket and streamed files. Only the loopback router mounts these routes. The
-//! browser and CLI supply an id, never a hostname or a credential. There is no fallback to another computer.
+//! computer even while its tunnel starts. DELETE /api/devices/{machine} takes one off the list.
+//! /api/devices/{machine}/api/… runs an ordinary Edit request on that computer, including the live socket and
+//! streamed files. Only the loopback router mounts these routes. The browser and CLI supply an id, never a hostname
+//! or a credential. There is no fallback to another computer.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -12,7 +13,7 @@ use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{any, get};
+use axum::routing::{any, delete, get};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ use crate::App;
 pub(crate) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/api/devices", get(list))
+        .route("/api/devices/{machine}", delete(forget))
         .route("/api/devices/{machine}/api/ws", get(socket))
         .route("/api/devices/{machine}/{*rest}", any(proxy))
         .route("/api/device-effects/{ticket}/{*rest}", get(preview))
@@ -317,6 +319,38 @@ async fn list(State(app): State<Arc<App>>) -> ApiResult<Response> {
         Json(json!({"local":local, "devices":devices})),
     )
         .into_response())
+}
+
+/// Takes a computer off this person's list. The relay deletes its tunnel and nothing on the computer itself; Edit
+/// opened there while signed in asks for a new one, so it comes back by being used.
+async fn forget(
+    State(app): State<Arc<App>>,
+    Path(machine): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !valid_id(&machine) {
+        return Err(bad("Invalid computer id."));
+    }
+    let person = app.accounts.person().ok_or_else(sign_in)?;
+    let devices = app.devices.devices(&app, &person.sub).await?;
+    if !devices.iter().any(|device| device.machine == machine) {
+        return Err(not_found("This computer isn't signed in to your account."));
+    }
+    if super::blocking(crate::accounts::machine_id).await? == machine {
+        return Err(bad("This is the computer you're using."));
+    }
+    let answer = app
+        .relay
+        .json(
+            Method::DELETE,
+            &format!("/v1/devices/{machine}"),
+            None,
+            "removing a computer",
+            Duration::from_secs(20),
+        )
+        .await;
+    *app.devices.listing.lock().await = None;
+    answer.map_err(|why| unavailable(why.message()))?;
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn destination(app: &App, machine: &str) -> ApiResult<(String, String, String)> {

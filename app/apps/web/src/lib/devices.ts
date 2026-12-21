@@ -53,6 +53,9 @@ export function pageOn(path: string, machine = selected): string {
   return url.pathname + url.search + url.hash;
 }
 
+/** An address that names no valid computer: the list to choose from, rather than whichever comes first. */
+export const CHOOSE: Machine = "";
+
 /** A full navigation on a change of machine retires the old store, timers, decoders and socket together. */
 export function switchMachine(machine: Machine, path = "/", replace = false) {
   const url = pageOn(path, machine);
@@ -65,6 +68,34 @@ export async function directory(signal?: AbortSignal): Promise<Directory> {
   const body = await answer.json();
   if (!answer.ok || !Array.isArray(body.devices)) throw new Error(body?.error ?? "Couldn’t load your computers.");
   return body as Directory;
+}
+
+/** Takes a computer off the person's list. Edit opened there again puts it back. */
+export async function forgetDevice(machine: string): Promise<void> {
+  const answer = await fetch("/api/devices/" + machine, { method: "DELETE" });
+  if (answer.ok) return;
+  const body = await answer.json().catch(() => null) as { error?: string } | null;
+  throw new Error(body?.error ?? "Couldn’t remove that computer.");
+}
+
+/** The computer last picked by hand on this browser: where the website opens while it's online. */
+const PICKED = "edit.web.computer";
+export const rememberPick = (machine: Machine) => { if (machine) localStorage.setItem(PICKED, machine); };
+
+/**
+ * Where the website opens when its address names no computer: the one last picked here while it's reachable, else the
+ * first online one, else the first whose state isn't known. Null: every one is offline.
+ */
+export function firstComputer(list: Directory): string | null {
+  const reachable = list.devices.filter((device) => device.online !== false);
+  const last = localStorage.getItem(PICKED);
+  return (reachable.find((device) => device.machine === last && device.online) ?? reachable.find((device) => device.online) ?? reachable[0])?.machine ?? null;
+}
+
+/** The one computer of theirs called `name`; none when two share it. */
+export function deviceNamed(list: Directory | null, name: string): Device | null {
+  const found = list?.devices.filter((device) => device.name === name) ?? [];
+  return found.length === 1 ? found[0]! : null;
 }
 
 export function deviceFor(list: Directory, machine: Machine): Device | undefined {

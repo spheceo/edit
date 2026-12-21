@@ -11,22 +11,24 @@ describe("Home's table at every width", () => {
     const tracks = columns.split(" ").slice(1).map((one) => Number.parseFloat(/(\d+(?:\.\d+)?)px/.exec(one)![1]!));
     return width - 24 - tracks.reduce((sum, px) => sum + px, 0) - tracks.length * 16;
   };
-  for (const solo of [true, false]) {
-    it(`a name keeps at least 260 px from a 960 px window up (${solo ? "Mine" : "Everyone"})`, () => {
+  for (const [solo, places] of [[true, false], [true, true], [false, false]] as const) {
+    it(`a name keeps at least 260 px from a 960 px window up (${solo ? (places ? "Mine, over several computers" : "Mine") : "Everyone"})`, () => {
       for (let width = 700; width <= 2000; width += 10) {
-        const layout = layoutFor(width, solo);
+        const layout = layoutFor(width, solo, places);
         expect(nameOf(layout.columns, width), `at ${width}`).toBeGreaterThanOrEqual(260);
-        // A row draws name, status and updated always (its buttons over its end, no column); channel, by and length when shown.
-        const cells = 3 + (layout.slim ? 0 : 1) + (solo ? 0 : 1) + (layout.compact ? 0 : 1);
+        // A row draws name, status and updated always (its buttons over its end, no column); channel, by (Mine's computer) and length when shown.
+        const cells = 3 + (layout.slim ? 0 : 1) + (solo && !places ? 0 : 1) + (layout.compact ? 0 : 1);
         expect(layout.columns.split(" ").length, `at ${width}`).toBe(cells);
       }
     });
   }
   it("goes without Length first, then Channel, then By's names; Status (beside Channel) and Channel as wide as what they hold", () => {
-    expect(layoutFor(1400, true).columns).toBe("minmax(0,1fr) fit-content(236px) fit-content(160px) 64px 76px");
+    expect(layoutFor(1400, true).columns).toBe("minmax(0,1fr) fit-content(168px) fit-content(160px) 64px 76px");
     expect(layoutFor(1400, false)).toMatchObject({ compact: false, slim: false, faces: false });
-    expect(layoutFor(1000, false)).toMatchObject({ compact: true, slim: false, faces: false });
-    expect(layoutFor(900, false)).toMatchObject({ compact: true, slim: true, faces: false });
-    expect(layoutFor(750, false)).toMatchObject({ compact: true, slim: true, faces: true });
+    expect(layoutFor(900, false)).toMatchObject({ compact: true, slim: false, faces: false });
+    expect(layoutFor(750, false)).toMatchObject({ compact: true, slim: true, faces: false });
+    expect(layoutFor(690, false)).toMatchObject({ compact: true, slim: true, faces: true });
+    // The narrowest window still says which computer by name, not by an icon alone.
+    expect(layoutFor(700, true, true)).toMatchObject({ faces: false });
   });
 });

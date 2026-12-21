@@ -66,7 +66,7 @@ vi.mock("../lib/channels", async () => ({
 }));
 
 import { useEditor } from "../lib/store";
-import { NewProject, type NewProjectStart } from "./Home";
+import { NewProject, type NewProjectStart } from "./NewProject";
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -81,8 +81,8 @@ function findButton(label: string | RegExp): HTMLButtonElement {
   return found;
 }
 
-/** The channels the picker shows as chosen. */
-const chosen = () => Array.from(document.querySelectorAll<HTMLButtonElement>('button[aria-pressed="true"]')).map((one) => one.textContent?.trim() ?? "");
+/** The channel in the dialog's heading ("New script for Inspector Ted"); null while it asks for one. */
+const chosen = () => (document.querySelector("[data-option]") !== null ? null : (document.querySelector('[title="Change the channel"]')?.textContent ?? null));
 
 async function flush() {
   await act(async () => {
@@ -128,7 +128,7 @@ afterEach(() => {
 describe("New script from an idea", () => {
   it("starts on the idea's channel, and the script is made for it", async () => {
     await fromIdea({ title: "Suspect Chase", text: "https://youtu.be/abc123", style: "bodycam", channel: "ch-ted" });
-    expect(chosen()).toEqual([expect.stringContaining("Inspector Ted")]);
+    expect(chosen()).toContain("Inspector Ted");
     await act(async () => {
       findButton("Write the script").click();
     });
@@ -139,9 +139,12 @@ describe("New script from an idea", () => {
   it("can still be changed to another channel", async () => {
     await fromIdea({ title: "Suspect Chase", text: "https://youtu.be/abc123", style: "bodycam", channel: "ch-ted" });
     await act(async () => {
+      findButton(/Inspector Ted/).click();
+    });
+    await act(async () => {
       findButton(/Snax Dirt/).click();
     });
-    expect(chosen()).toEqual([expect.stringContaining("Snax Dirt")]);
+    expect(chosen()).toContain("Snax Dirt");
     await act(async () => {
       findButton("Write the script").click();
     });
@@ -149,9 +152,9 @@ describe("New script from an idea", () => {
     expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Suspect Chase", undefined, "", "ch-snax", null);
   });
 
-  it("an idea with no channel starts on none, as before", async () => {
+  it("an idea with no channel is asked for one", async () => {
     await fromIdea({ title: "Suspect Chase", text: "https://youtu.be/abc123", style: "bodycam" });
-    expect(chosen()).toEqual([]);
+    expect(chosen()).toBeNull();
   });
 });
 

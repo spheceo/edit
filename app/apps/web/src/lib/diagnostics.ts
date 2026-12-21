@@ -1,3 +1,4 @@
+import { machineFetch } from "./devices";
 // This window's problems and playback timings, sent to Edit's server log
 // (which the Mac's automatic reports carry), and the copy helper. Nothing
 // here is shown: there's no report to fill in (Sphe, Nov 15).
@@ -11,7 +12,7 @@ setInterval(() => (sentThisMinute = 0), 60_000);
 export function tell(area: string, message: string) {
   note("info", area, message);
   if (sentThisMinute++ < 20) {
-    void fetch("/api/diagnostics/client", {
+    void machineFetch("/api/diagnostics/client", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ level: "info", message: `${area}: ${message}`.slice(0, 2000) }),
@@ -23,7 +24,7 @@ export function tell(area: string, message: string) {
 export function note(level: Level, area: string, message: string) {
   // Failed requests are already in the server's log; don't echo them back.
   if (level !== "info" && area !== "http" && sentThisMinute++ < 20) {
-    void fetch("/api/diagnostics/client", {
+    void machineFetch("/api/diagnostics/client", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ level, message: `${area}: ${message}`.slice(0, 2000) }),
@@ -46,7 +47,7 @@ function sendTimings() {
   if (unsent.size === 0) return;
   const batch = [...unsent].map(([name, ms]) => ({ name, ms: ms.slice(-200) }));
   unsent.clear();
-  void fetch("/api/diagnostics/timings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ timings: batch }), keepalive: true }).catch(() => {});
+  void machineFetch("/api/diagnostics/timings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ timings: batch }), keepalive: true }).catch(() => {});
 }
 if (typeof window !== "undefined") {
   setInterval(sendTimings, 60_000);

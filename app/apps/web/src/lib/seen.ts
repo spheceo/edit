@@ -6,6 +6,7 @@
 // computer, never a teammate's. A mark that doesn't go through is dropped
 // quietly: Home then shows a little more, never an error.
 
+import { machineFetch } from "./devices";
 import { create } from "zustand";
 
 import { onPath } from "./route";
@@ -19,7 +20,7 @@ const AGAIN_MS = 300_000;
 /** Reads the marks again (Home's refresh); one that doesn't answer leaves the last. */
 export async function loadSeen(): Promise<void> {
   try {
-    const response = await fetch("/api/seen");
+    const response = await machineFetch("/api/seen");
     if (!response.ok) return;
     const answer = (await response.json()) as { on?: unknown; seen?: unknown };
     const seen = typeof answer.seen === "object" && answer.seen !== null ? (answer.seen as Record<string, number>) : {};
@@ -34,7 +35,7 @@ export async function loadSeen(): Promise<void> {
 export function markSeen(key: string, leaving = false): void {
   const at = Date.now();
   useSeen.setState((state) => ({ seen: { ...state.seen, [key]: Math.max(at, state.seen[key] ?? 0) } }));
-  void fetch("/api/seen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key, at }), keepalive: leaving }).catch(() => {});
+  void machineFetch("/api/seen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key, at }), keepalive: leaving }).catch(() => {});
 }
 
 /** The mark an address opens: an edit's, a script's or an idea's (null: none). */

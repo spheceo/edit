@@ -1,3 +1,4 @@
+import { machineFetch } from "./devices";
 import { ImageDown } from "lucide-react";
 
 import type { MenuItem } from "../components/ContextMenu";
@@ -19,7 +20,7 @@ export function viewerMenu(): MenuItem[] {
       label: "Save frame as PNG",
       icon: <ImageDown size={14} />,
       onSelect: () =>
-        void fetch(`/api/projects/${project.id}/frame/${frame}.png`)
+        void machineFetch(`/api/projects/${project.id}/frame/${frame}.png`)
           .then((answer) => {
             if (!answer.ok) throw new Error(`the frame didn't draw (${answer.status})`);
             return answer.blob();

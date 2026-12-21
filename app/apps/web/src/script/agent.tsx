@@ -1,9 +1,10 @@
 import { type ReactNode, useEffect, useState } from "react";
+import { workKey } from "../lib/account";
 import { clock } from "./clips";
 import { Icon } from "./ui";
 
 /** Where a script's unsent message is kept, so a send that fails after the page is left still comes back to it. */
-export const chatDraftKey = (id: string) => `script.chat-draft.${id}`;
+export const chatDraftKey = (id: string) => workKey(`script.chat-draft.${id}`);
 
 export function useChatDraft(id: string) {
   const key = chatDraftKey(id);

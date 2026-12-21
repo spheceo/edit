@@ -5,7 +5,7 @@
 import { useChannelChoice } from "../components/Channels";
 import { channelStyle } from "../lib/channels";
 import { ProblemView } from "../components/ProblemView";
-import { AREA, ChannelField, FIELD, Field, More, NewShell } from "../components/NewWork";
+import { AREA, ChannelField, FIELD, Field, More, NewShell, useNewComputer } from "../components/NewWork";
 import { ArrowUpRight, CircleAlert, ExternalLink, Eye, Lightbulb, MessageSquare, Send, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
@@ -208,16 +208,24 @@ const KIND: Record<Workspace, { what: string; angle: string }> = {
  */
 export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () => void; onMade: () => void }) {
   const [links, setLinks] = useState("");
+  const [busy, setBusy] = useState(false);
+  const { machine, show, picker } = useNewComputer(open, busy, () => {
+    setKnown([]);
+    setProblem(null);
+  });
   // The kinds this person works on (both: they choose; the last choice is remembered on this Mac).
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [workspace, setWorkspace] = useState<Workspace>(() => (localStorage.getItem("ideas.workspace") === "bodycam" ? "bodycam" : "interrogation"));
   useEffect(() => {
     if (!open) return;
-    void ideasApi.workspaces().then(({ workspaces: mine }) => {
+    let alive = true;
+    void ideasApi.workspaces(machine).then(({ workspaces: mine }) => {
+      if (!alive) return;
       setWorkspaces(mine);
       setWorkspace((now) => (mine.length === 0 || mine.includes(now) ? now : mine[0]!));
     }, () => {});
-  }, [open]);
+    return () => { alive = false; };
+  }, [open, machine]);
   // The channel it's for (V2's, always): its agent is taught that channel's Ideas lane.
   const channels = useChannelChoice(open);
   const [channel, setChannel] = useState<string | null>(null);
@@ -233,7 +241,6 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
   const [steer, setSteer] = useState("");
   const [summary, setSummary] = useState(false);
   const [footage, setFootage] = useState("");
-  const [busy, setBusy] = useState(false);
   /** Why it didn't start, and what didn't ("repackage 2 of the links": those left in the box). */
   const [problem, setProblem] = useState<{ error: unknown; doing: string } | null>(null);
   // Links already an idea: theirs to open.
@@ -249,7 +256,7 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
     setProblem(null);
     setKnown([]);
     ideasApi
-      .create(links, steer, summary, count === 1 ? footage : "", workspace, channel)
+      .create(links, steer, summary, count === 1 ? footage : "", workspace, channel, machine)
       .then(({ ideas, refused }) => {
         onMade();
         const others = refused.filter((one) => one.id === undefined);
@@ -265,7 +272,8 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
         setFootage("");
         setSummary(false);
         onClose();
-        if (ideas.length === 1) navigate(`/ideas/${ideas[0]!.id}`);
+        if (ideas.length === 1) show(`/ideas/${ideas[0]!.id}`);
+        else show("/ideas");
       })
       .catch((failure: unknown) => setProblem({ error: failure, doing: "start repackaging" }))
       .finally(() => setBusy(false));
@@ -273,6 +281,7 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
   return (
     <NewShell
       kind="idea"
+      computer={picker}
       open={open}
       onClose={close}
       onSubmit={make}
@@ -283,7 +292,7 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
         <>
           {problem !== null && <ProblemView error={problem.error} doing={problem.doing} className="pt-3" />}
           {known.map((one) => (
-            <button key={one.id} type="button" onClick={() => navigate(`/ideas/${one.id}`)} className="mt-2 block text-left text-[12px] text-warning hover:underline hover:underline-offset-[3px]">
+            <button key={one.id} type="button" onClick={() => show(`/ideas/${one.id}`)} className="mt-2 block text-left text-[12px] text-warning hover:underline hover:underline-offset-[3px]">
               {one.why} Open it ›
             </button>
           ))}

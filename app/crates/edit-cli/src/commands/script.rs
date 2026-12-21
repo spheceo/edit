@@ -521,6 +521,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     "usage: edit script pull <id|title|review link> [--json]",
                 ));
             }
+            let reference = super::devices::linked_id(&reference, "scripts").unwrap_or(reference);
             let pulled = client
                 .api(
                     "POST",

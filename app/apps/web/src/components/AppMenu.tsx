@@ -1,6 +1,7 @@
 // The account menu and its dialogs. Settings covers the account, notifications,
 // running in the background, YouTube, exports, storage, the app's icon, and updates.
 
+import { hosted, machineFetch, selected } from "../lib/devices";
 import { ChevronDown, Ellipsis, LogIn, LogOut, ScrollText, Settings, UserRound } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -121,7 +122,7 @@ function LogsView() {
     let alive = true;
     const pull = async () => {
       try {
-        const answer = (await (await fetch(`/api/logs?since=${since}`)).json()) as { lines: LogLine[] };
+        const answer = (await (await machineFetch(`/api/logs?since=${since}`)).json()) as { lines: LogLine[] };
         if (!alive || answer.lines.length === 0) return;
         since = answer.lines.at(-1)!.at;
         setLines((old) => [...old, ...answer.lines].slice(-2000));
@@ -195,9 +196,9 @@ function LogsView() {
           {shown.length} of {lines.length} lines · the full log is kept in Edit’s data folder
         </span>
         <div className="flex gap-2">
-          <button className="h-8 rounded-lg px-3 text-[13px] text-muted hover:text-fg" onClick={() => void fetch("/api/logs/reveal", { method: "POST" })}>
+          {selected === null && <button className="h-8 rounded-lg px-3 text-[13px] text-muted hover:text-fg" onClick={() => void machineFetch("/api/logs/reveal", { method: "POST" })}>
             Show in {FILE_MANAGER}
-          </button>
+          </button>}
           <button className="h-8 rounded-lg bg-white px-3 text-[13px] font-medium text-black" onClick={() => void copy()}>
             {copied ? "Copied" : "Copy"}
           </button>
@@ -435,12 +436,12 @@ function SettingsDialog() {
       <div className="flex max-h-[72vh] flex-col gap-[18px] overflow-y-auto px-6">
         {person && <p className="text-[13px] text-muted">Signed in as {person.email}</p>}
         <NotificationsGroup />
-        <BackgroundGroup />
+        {selected === null && !hosted && <BackgroundGroup />}
         <YoutubeGroup />
         <ExportsSettings />
         <StorageSettings />
-        <AppIconGroup />
-        <Group title="Updates">
+        {!hosted && <AppIconGroup />}
+        {!hosted && <Group title="Updates">
           <Row name="Channel" detail={said} bad={error ?? undefined}>
             <Select
               value={status?.channel ?? "nightly"}
@@ -453,12 +454,12 @@ function SettingsDialog() {
               className="h-[34px] min-w-[128px] shrink-0 justify-between rounded-lg border border-line-strong bg-bg pr-2.5 pl-3 text-[13px] hover:border-muted"
             />
           </Row>
-        </Group>
+        </Group>}
       </div>
       <div className="flex items-center gap-3 px-6 pt-5 pb-6">
-        <span className="text-[13px] text-faint" title={status?.enabled ? "Built by the release workflow" : "A dev build: it never updates itself"}>
+        {!hosted && <span className="text-[13px] text-faint" title={status?.enabled ? "Built by the release workflow" : "A dev build: it never updates itself"}>
           Edit {status?.current ?? ""}
-        </span>
+        </span>}
         <Button variant="primary" className="ml-auto" onClick={closeDialog}>
           Done
         </Button>

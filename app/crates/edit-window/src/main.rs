@@ -281,6 +281,7 @@ fn run(
                 preview::preview_close,
                 notices::notices_status,
                 notices::notices_allow,
+                notices::notices_post,
                 notices::notices_test,
             ]);
     let app = builder

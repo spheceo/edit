@@ -160,6 +160,31 @@ fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// A Mac reached over SSH can have a user domain without a desktop login. Prefer
+/// the desktop when present, but keep managing a background job after a later login.
+fn launch_domain(name: &str) -> String {
+    let exists = |target: &str| {
+        Command::new("launchctl")
+            .args(["print", target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let gui = format!("gui/{}", uid());
+    let user = format!("user/{}", uid());
+    if exists(&gui) && (exists(&format!("{gui}/{name}")) || !exists(&format!("{user}/{name}"))) {
+        gui
+    } else {
+        user
+    }
+}
+
+fn launch_job(name: &str) -> String {
+    format!("{}/{name}", launch_domain(name))
+}
+
 fn user_name() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
@@ -286,7 +311,7 @@ pub fn plist_text(
         String::new()
     };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{}</string>\n\t<key>ProgramArguments</key>\n\t<array>\n{strings}\n\t</array>\n\t<key>EnvironmentVariables</key>\n\t<dict>\n{vars}\n\t</dict>\n\t<key>RunAtLoad</key>\n\t<true/>\n{keep}\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>StandardOutPath</key>\n\t<string>{log}</string>\n\t<key>StandardErrorPath</key>\n\t<string>{log}</string>\n{bundle}</dict>\n</plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{}</string>\n\t<key>ProgramArguments</key>\n\t<array>\n{strings}\n\t</array>\n\t<key>EnvironmentVariables</key>\n\t<dict>\n{vars}\n\t</dict>\n\t<key>LimitLoadToSessionType</key>\n\t<array>\n\t\t<string>Aqua</string>\n\t\t<string>Background</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n{keep}\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>StandardOutPath</key>\n\t<string>{log}</string>\n\t<key>StandardErrorPath</key>\n\t<string>{log}</string>\n{bundle}</dict>\n</plist>\n",
         xml(name),
         log = xml(log),
     )
@@ -345,19 +370,26 @@ pub fn enable_host(home: &str, port: u16) -> Result<Option<String>, String> {
         let bundled = args
             .first()
             .is_some_and(|program| program.contains(".app/"));
+        let installing = !one.file.exists();
         std::fs::write(
             &one.file,
             plist_text(&one.name, &args, &log, bundled, false, &[]),
         )
         .map_err(|error| error.to_string())?;
-        let domain = format!("gui/{}", uid());
+        let domain = launch_domain(&one.name);
         run_words(&["launchctl", "bootout", &format!("{domain}/{}", one.name)]);
-        must(&[
+        if let Err(error) = must(&[
             "launchctl",
             "bootstrap",
             &domain,
             &one.file.to_string_lossy(),
-        ])?;
+        ]) {
+            // An unregistered file alone would make the next login report success.
+            if installing {
+                let _ = std::fs::remove_file(&one.file);
+            }
+            return Err(error);
+        }
         return Ok(None);
     }
     std::fs::write(&one.file, unit_text(&args, &log)).map_err(|error| error.to_string())?;
@@ -378,11 +410,7 @@ pub fn enable_host(home: &str, port: u16) -> Result<Option<String>, String> {
 pub fn disable_host(home: &str) {
     let Some(one) = service(home) else { return };
     if one.kind == Kind::Launchd {
-        run_words(&[
-            "launchctl",
-            "bootout",
-            &format!("gui/{}/{}", uid(), one.name),
-        ]);
+        run_words(&["launchctl", "bootout", &launch_job(&one.name)]);
         let _ = std::fs::remove_file(&one.file);
         return;
     }
@@ -406,7 +434,7 @@ pub fn start_service(home: &str) -> bool {
         return false;
     }
     if one.kind == Kind::Launchd {
-        let domain = format!("gui/{}", uid());
+        let domain = launch_domain(&one.name);
         return run_words(&["launchctl", "kickstart", &format!("{domain}/{}", one.name)]).0 == 0
             || run_words(&[
                 "launchctl",
@@ -435,12 +463,13 @@ pub fn restart_service(home: &str, expected: Option<i32>) -> bool {
         return false;
     };
     if one.kind == Kind::Launchd {
-        let domain = format!("gui/{}", uid());
         for name in [Some(one.name), once_name(home)].into_iter().flatten() {
-            let job = format!("{domain}/{name}");
-            let (code, info) = run_words(&["launchctl", "print", &job]);
-            if code == 0 && manager_pid(&info, true) == Some(pid) {
-                return run_words(&["launchctl", "kickstart", "-k", &job]).0 == 0;
+            for domain in ["gui", "user"] {
+                let job = format!("{domain}/{}/{name}", uid());
+                let (code, info) = run_words(&["launchctl", "print", &job]);
+                if code == 0 && manager_pid(&info, true) == Some(pid) {
+                    return run_words(&["launchctl", "kickstart", "-k", &job]).0 == 0;
+                }
             }
         }
         return false;
@@ -481,12 +510,7 @@ pub fn stop_service(home: &str) -> bool {
         return false;
     }
     if one.kind == Kind::Launchd {
-        return run_words(&[
-            "launchctl",
-            "bootout",
-            &format!("gui/{}/{}", uid(), one.name),
-        ])
-        .0 == 0;
+        return run_words(&["launchctl", "bootout", &launch_job(&one.name)]).0 == 0;
     }
     run_words(&[
         "systemctl",
@@ -582,7 +606,7 @@ pub fn start_once(home: &str, port: u16, log: &str, program: &[String]) -> bool 
     private(&file);
     let file = file.to_string_lossy().into_owned();
     if one.kind == Kind::Launchd {
-        let domain = format!("gui/{}", uid());
+        let domain = launch_domain(&name);
         run_words(&["launchctl", "bootout", &format!("{domain}/{name}")]);
         return run_words(&["launchctl", "bootstrap", &domain, &file]).0 == 0;
     }
@@ -619,7 +643,7 @@ pub fn end_once(home: &str) {
         return;
     };
     if one.kind == Kind::Launchd {
-        run_words(&["launchctl", "bootout", &format!("gui/{}/{name}", uid())]);
+        run_words(&["launchctl", "bootout", &launch_job(&name)]);
     } else {
         run_words(&["systemctl", "--user", "stop", &format!("{name}.service")]);
     }

@@ -1,3 +1,4 @@
+import { machineFetch } from "./devices";
 // Tells Edit's server someone is using the window (apps/server/src/presence.ts),
 // so diagnostics can say how long the app has been idle before an admin acts
 // from afar. A key, a click or a scroll, at most every 30 s; nothing else.
@@ -17,7 +18,7 @@ export function throttled(send: () => void, every = EVERY_MS, now: () => number 
 
 /** Starts reporting use of this window; returns how to stop. */
 export function watchPresence(target: Window = window): () => void {
-  const used = throttled(() => void fetch("/api/presence", { method: "POST" }).catch(() => {}));
+  const used = throttled(() => void machineFetch("/api/presence", { method: "POST" }).catch(() => {}));
   const events = ["keydown", "pointerdown", "wheel"] as const;
   for (const event of events) target.addEventListener(event, used, { passive: true, capture: true });
   return () => {

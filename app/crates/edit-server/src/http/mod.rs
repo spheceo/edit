@@ -100,6 +100,8 @@ pub fn router(app: Arc<App>) -> Router {
             Arc::clone(&app),
             crate::folder_access::before_route,
         ))
+        // Only the local client may choose another device. Never chain tunnels.
+        .merge(crate::routes::devices::routes())
         .fallback(assets::fallback)
         .layer(compression())
         .layer(CatchPanicLayer::custom(panicked))

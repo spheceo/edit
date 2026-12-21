@@ -17,6 +17,8 @@ const mocks = vi.hoisted(() => ({
   firstPrompt: vi.fn(),
   scriptPreview: vi.fn(),
   navigate: vi.fn(),
+  switchMachine: vi.fn(),
+  directory: vi.fn(),
   toast: vi.fn(),
   checkVideos: vi.fn(),
   importYoutube: vi.fn(),
@@ -52,16 +54,22 @@ vi.mock("../script/api", () => ({
   rememberTrelloChannel: (place: { channel: string }) => mocks.rememberTrelloChannel(place),
 }));
 
+vi.mock("../lib/devices", async (original) => ({
+  ...(await original<typeof import("../lib/devices")>()),
+  directory: mocks.directory,
+  switchMachine: mocks.switchMachine,
+}));
+
 vi.mock("../lib/route", () => ({
   navigate: (...args: unknown[]) => mocks.navigate(...args),
 }));
 
 vi.mock("../lib/upload", () => ({
-  projectUploader: (project: string, chat: boolean) => (file: File) => mocks.upload(project, chat, file),
+  projectUploader: (project: string, options: { chat: boolean; machine: string | null }) => (file: File) => mocks.upload(project, options, file),
 }));
 
 vi.mock("../lib/account", () => ({
-  useAccount: (select: (state: { account: null }) => unknown) => select({ account: null }),
+  useAccount: (select: (state: unknown) => unknown) => select({ account: { person: { sub: "person" }, admin: true, perms: [] } }),
   makesVideos: () => true,
   writesScripts: () => true,
 }));
@@ -85,6 +93,8 @@ vi.mock("../lib/channels", async (original) => ({
 
 import { useEditor } from "../lib/store";
 import { NewProject } from "./Home";
+import { ContextMenuHost } from "./ContextMenu";
+import { Devices } from "./Devices";
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -180,6 +190,72 @@ afterEach(() => {
 });
 
 describe("NewProject auto-start after import", () => {
+  const mini = "mini-12345";
+
+  async function renderOnLaptop() {
+    mocks.directory.mockResolvedValue({
+      local: "laptop-123",
+      devices: [
+        { machine: "laptop-123", name: "Laptop", online: true },
+        { machine: mini, name: "Studio", online: true },
+        { machine: "asleep-123", name: "Other", online: false },
+      ],
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<Devices><NewProject work="edit" open onClose={vi.fn()} /><ContextMenuHost /></Devices>);
+    });
+    pickChannel();
+  }
+
+  it("keeps the typed title while changing computers and waiting for both Doc previews", async () => {
+    mocks.scriptRows.mockResolvedValue({ scripts: [] });
+    type Answer = (preview: { title: string }) => void;
+    let original!: Answer;
+    let remote!: Answer;
+    mocks.scriptPreview
+      .mockReturnValueOnce(new Promise<{ title: string }>((resolve) => { original = resolve; }))
+      .mockReturnValueOnce(new Promise<{ title: string }>((resolve) => { remote = resolve; }));
+    await renderOnLaptop();
+    const url = "https://docs.google.com/document/d/abc123/edit";
+    await act(async () => setInputValue(document.querySelector("textarea")!, url));
+    await act(async () => { vi.advanceTimersByTime(350); });
+    expect(mocks.scriptPreview).toHaveBeenCalledWith(url, null);
+    await act(async () => findButton(/Laptop/).click());
+    await act(async () => findButton(/Studio/).click());
+    await act(async () => { vi.advanceTimersByTime(350); });
+    expect(mocks.scriptPreview).toHaveBeenLastCalledWith(url, mini);
+    const title = document.querySelector<HTMLInputElement>('input[placeholder="What the video is called"]')!;
+    await act(async () => setInputValue(title, "My title"));
+    await act(async () => original({ title: "Old title" }));
+    expect(findButton("Start the edit").disabled).toBe(true);
+    await act(async () => remote({ title: "Suggested title" }));
+    expect(title.value).toBe("My title");
+    expect(findButton("Start the edit").disabled).toBe(false);
+  });
+
+  it("the chosen computer owns the script, its import and the first message even on retry", async () => {
+    await renderOnLaptop();
+    await act(async () => findButton(/Laptop/).click());
+    expect(findButton(/Other/).disabled).toBe(true);
+    await act(async () => findButton(/Studio/).click());
+    expect(mocks.scriptRows).toHaveBeenLastCalledWith(mini);
+    await act(async () => findButton(/Officer Stops Suspect/).click());
+    mocks.firstPrompt.mockRejectedValueOnce(new Error("Try again shortly"));
+    await act(async () => findButton("Start the edit").click());
+    expect(mocks.importScript).toHaveBeenCalledWith("script-1", { channel: "ch-test" }, mini);
+    expect(mocks.switchMachine).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLButtonElement>('[aria-label="Run on Studio"]')?.disabled).toBe(true);
+    await act(async () => findButton("Try again").click());
+    expect(mocks.importScript).toHaveBeenCalledTimes(1);
+    expect(mocks.firstPrompt).toHaveBeenCalledTimes(2);
+    expect(mocks.firstPrompt).toHaveBeenLastCalledWith("proj-from-script", "Start the editing workflow.", mini);
+    expect(mocks.switchMachine).toHaveBeenCalledWith(mini, "/p/proj-from-script");
+    expect(mocks.navigate).not.toHaveBeenCalled();
+  });
+
   it("queues firstPrompt by default when starting an edit from a script, and skips it when turned off", async () => {
     const onClose = vi.fn();
     await renderDialog({ work: "edit", onClose });
@@ -212,7 +288,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importScript).toHaveBeenCalledWith("script-1", { channel: "ch-test" });
+    expect(mocks.importScript).toHaveBeenCalledWith("script-1", { channel: "ch-test" }, null);
     expect(mocks.firstPrompt).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(mocks.navigate).toHaveBeenCalledWith("/p/proj-from-script");
@@ -229,7 +305,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.firstPrompt).toHaveBeenCalledWith("proj-from-script", "Start the editing workflow.");
+    expect(mocks.firstPrompt).toHaveBeenCalledWith("proj-from-script", "Start the editing workflow.", null);
   });
 
   it("respects the choice for edits from a pasted Google Doc and hides the toggle for blank edits", async () => {
@@ -267,7 +343,7 @@ describe("NewProject auto-start after import", () => {
     await flush();
 
     expect(mocks.createProject).toHaveBeenCalledTimes(1);
-    expect(mocks.attachScript).toHaveBeenCalledWith("proj-doc", "https://docs.google.com/document/d/abc123/edit", undefined);
+    expect(mocks.attachScript).toHaveBeenCalledWith("proj-doc", "https://docs.google.com/document/d/abc123/edit", undefined, null);
     expect(mocks.firstPrompt).not.toHaveBeenCalled();
     expect(mocks.toast).toHaveBeenCalledWith("“Doc Title”: importing its footage", "info");
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -305,12 +381,12 @@ describe("NewProject auto-start after import", () => {
     });
     expect(findButton("narrator.wav")).toBeTruthy();
     await act(async () => findButton("Start the edit").click());
-    expect(mocks.upload).toHaveBeenCalledWith("proj-doc", false, file);
+    expect(mocks.upload).toHaveBeenCalledWith("proj-doc", { chat: false, machine: null }, file);
     expect(mocks.createProject.mock.invocationCallOrder[0]!).toBeLessThan(mocks.upload.mock.invocationCallOrder[0]!);
     expect(mocks.attachScript).not.toHaveBeenCalled();
 
     await act(async () => finishUpload());
-    expect(mocks.attachScript).toHaveBeenCalledWith("proj-doc", url, fails ? "narrator.wav: connection lost" : undefined);
+    expect(mocks.attachScript).toHaveBeenCalledWith("proj-doc", url, fails ? "narrator.wav: connection lost" : undefined, null);
   });
 
   it("omits build for YouTube, Drive, and compilation scripts when Start writing after import is off", async () => {
@@ -340,7 +416,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Suspect Chase", undefined, undefined, "ch-test");
+    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Suspect Chase", undefined, undefined, "ch-test", null);
     expect(mocks.toast).toHaveBeenCalledWith("“Suspect Chase”: importing its footage", "info");
 
     // 2. Single Drive folder, default ON -> passes "" so server builds after import
@@ -360,7 +436,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importDrive).toHaveBeenCalledWith("https://drive.google.com/drive/folders/folder1", undefined, "Bodycam Folder", undefined, "", "ch-test");
+    expect(mocks.importDrive).toHaveBeenCalledWith("https://drive.google.com/drive/folders/folder1", undefined, "Bodycam Folder", undefined, "", "ch-test", null);
     expect(mocks.toast).toHaveBeenCalledWith("“Bodycam Folder”: importing its footage, then writing the script", "info");
 
     // 3. Compilation, opted out -> passes undefined for build
@@ -388,7 +464,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test");
+    expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test", null);
   });
 
   // Dec 17: a teammate on one channel read its unpicked tile as a label, and Start the edit stayed off.
@@ -423,6 +499,6 @@ describe("NewProject auto-start after import", () => {
       findButton("Write the script").click();
     });
     await flush();
-    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Teacher Lies to Detectives", undefined, "", "ch-test");
+    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Teacher Lies to Detectives", undefined, "", "ch-test", null);
   });
 });

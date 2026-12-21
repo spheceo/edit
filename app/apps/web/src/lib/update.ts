@@ -5,6 +5,7 @@
 import { create } from "zustand";
 
 import { request } from "./api";
+import { hosted } from "./devices";
 import { useEditor } from "./store";
 
 export type UpdateChannel = "nightly" | "stable";
@@ -80,12 +81,12 @@ async function poll() {
 
 /** Mount once: keeps the update status fresh. */
 export function watchUpdates() {
-  if (timer === undefined) void poll();
+  if (!hosted && timer === undefined) void poll();
 }
 
 /** Switches channel; the server asks GitHub again straight away. */
 export async function chooseChannel(channel: UpdateChannel): Promise<void> {
-  useUpdate.setState({ status: await request<UpdateStatus>("PUT", "/api/update/channel", { channel }) });
+  useUpdate.setState({ status: await request<UpdateStatus>("PUT", "/api/update/channel", { channel }, null) });
 }
 
 /** Downloads the newest version; the server restarts into it and the page reloads. */

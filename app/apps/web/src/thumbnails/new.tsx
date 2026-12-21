@@ -11,12 +11,13 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useChannelChoice } from "../components/Channels";
-import { AREA, Aside, ChannelField, FIELD, Field, NewShell } from "../components/NewWork";
+import { AREA, Aside, ChannelField, FIELD, Field, NewShell, useNewComputer } from "../components/NewWork";
 import { ProblemView } from "../components/ProblemView";
 import { cx } from "../components/ui";
+import type { Machine } from "../lib/devices";
 import { postFile } from "../lib/chatFiles";
 import { ideasApi } from "../lib/ideas";
-import { navigate } from "../lib/route";
+
 import { ago } from "../lib/time";
 import { thumbnailsApi } from "../lib/thumbnails";
 import type { IdeaRow } from "@edit/types/ideas";
@@ -44,6 +45,7 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
   /** Each picture already on the made thumbnail, and its image there. */
   const uploaded = useRef(new Map<File, string>());
   const files = useRef<HTMLInputElement>(null);
+  const { machine, show, picker } = useNewComputer(open, busy || made !== null, () => setError(null));
 
   useEffect(() => {
     if (!open) return;
@@ -92,13 +94,13 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
       const guided = guide.trim();
       let id: string;
       if (made === null) {
-        ({ id } = await thumbnailsApi.create(named, guided, channel));
+        ({ id } = await thumbnailsApi.create(named, guided, channel, machine));
         setMade({ id, title: named, guide: guided });
       } else {
         // Made already: its title and guide as they're now, then only what didn't go.
         id = made.id;
         if (named !== made.title || guided !== made.guide) {
-          await thumbnailsApi.change(id, { title: named, brief: guided });
+          await thumbnailsApi.change(id, { title: named, brief: guided }, machine);
           setMade({ id, title: named, guide: guided });
         }
       }
@@ -106,7 +108,7 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
       for (const one of pictures) {
         let image = uploaded.current.get(one.file);
         if (image === undefined) {
-          const answer = (await postFile(`/api/thumbnails/${encodeURIComponent(id)}/images?name=${encodeURIComponent(one.file.name || "reference.png")}`, one.file, () => {}, new AbortController().signal, { "content-type": one.file.type })) as { image: { id: string } };
+          const answer = (await postFile(`/api/thumbnails/${encodeURIComponent(id)}/images?name=${encodeURIComponent(one.file.name || "reference.png")}`, one.file, () => {}, new AbortController().signal, { "content-type": one.file.type }, machine)) as { image: { id: string } };
           image = answer.image.id;
           uploaded.current.set(one.file, image);
         }
@@ -115,11 +117,11 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
       // A guide or pictures given: Claude starts on them; only a title: the person's first word starts it.
       if (starts) {
         const asked = guide.trim() !== "" && ids.length > 0 ? "Make it from the guide, with these reference pictures." : guide.trim() !== "" ? "Make it from the guide." : "Make it from these reference pictures.";
-        await thumbnailsApi.chat(id, asked, ids);
+        await thumbnailsApi.chat(id, asked, ids, undefined, machine);
       }
       setMade(null);
       onClose();
-      navigate(`/thumbnails/${id}`);
+      show(`/thumbnails/${id}`);
     } catch (cause) {
       setError(cause ?? new Error("Can't reach Edit's server"));
     } finally {
@@ -130,6 +132,7 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
   return (
     <NewShell
       kind="thumbnail"
+      computer={picker}
       open={open}
       onClose={onClose}
       onSubmit={() => void create()}
@@ -144,6 +147,8 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
         {choosing ? (
           <motion.div key="ideas" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.14 }}>
             <IdeaPicker
+              key={machine}
+              machine={machine}
               channel={channel}
               onPick={(picked) => {
                 setTitle(picked.title);
@@ -214,14 +219,14 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
 }
 
 /** An idea's title and thumbnail guide, picked: the channel's ideas first (or every one with none picked), newest first. */
-function IdeaPicker({ channel, onPick }: { channel: string | null; onPick: (picked: { title: string; guide: string; channel: string | null }) => void }) {
+function IdeaPicker({ machine, channel, onPick }: { machine: Machine; channel: string | null; onPick: (picked: { title: string; guide: string; channel: string | null }) => void }) {
   const [rows, setRows] = useState<IdeaRow[] | null>(null);
   const [query, setQuery] = useState("");
   const [reading, setReading] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
-    ideasApi.home().then(
+    ideasApi.home(machine).then(
       (home) => alive && setRows(home.ideas),
       (error: unknown) => {
         if (!alive) return;
@@ -232,7 +237,7 @@ function IdeaPicker({ channel, onPick }: { channel: string | null; onPick: (pick
     return () => {
       alive = false;
     };
-  }, []);
+  }, [machine]);
   const shown = useMemo(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     return (rows ?? [])
@@ -245,7 +250,7 @@ function IdeaPicker({ channel, onPick }: { channel: string | null; onPick: (pick
     setReading(row.id);
     setProblem(null);
     try {
-      const { idea } = await ideasApi.get(row.id);
+      const { idea } = await ideasApi.get(row.id, machine);
       onPick({ title: idea.main ?? idea.titles[0]?.text ?? row.summary.title, guide: idea.thumbnailGuide, channel: idea.channel ?? null });
     } catch (error) {
       setProblem((error as Error).message);

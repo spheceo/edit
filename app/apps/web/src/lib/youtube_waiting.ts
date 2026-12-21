@@ -2,6 +2,7 @@
 // a download waiting a wave of refusals out, an idea waiting to read its case.
 // Asked every 10 s while a window shows the chip.
 
+import { machineFetch } from "./devices";
 import { create } from "zustand";
 
 export interface YoutubeWaiting {
@@ -16,7 +17,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 
 async function poll() {
   try {
-    const response = await fetch("/api/youtube/waiting", { signal: AbortSignal.timeout(5_000) });
+    const response = await machineFetch("/api/youtube/waiting", { signal: AbortSignal.timeout(5_000) });
     if (response.ok) useYoutubeWaiting.setState((await response.json()) as YoutubeWaiting, true);
   } catch {
     // The server is away; the chip keeps what it last knew.

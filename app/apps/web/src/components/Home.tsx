@@ -1,9 +1,11 @@
+import { ComputerPicker } from "./Devices";
+import { machineFetch, selected, switchMachine } from "../lib/devices";
 import { Archive, Check, ChevronDown, ChevronRight, ListFilter, CloudDownload, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Search, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
 import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
-import { makesVideos, useAccount, writesScripts } from "../lib/account";
-import { api, type ProjectStatus, type ScriptRow } from "../lib/api";
+import { makesVideos, useAccount, workKey, writesScripts } from "../lib/account";
+import { api, ApiError, type ProjectStatus, type ScriptRow } from "../lib/api";
 import { shareChip } from "../lib/export-face";
 import { hasImportLinks, importPaste } from "../lib/import-input";
 import { cloudApi, type CloudList, type CloudProject, type CloudStatus } from "../lib/cloud";
@@ -30,7 +32,7 @@ import { ProblemView } from "./ProblemView";
 import { explain } from "@edit/types/problems";
 import { ChannelAvatar } from "./Channels";
 import { ChannelsActions, ChannelsTitle, ChannelsView, useChannelsNav, type ChannelWork } from "./ChannelsHome";
-import { AREA, Aside, ChannelField, FIELD, Field, More, NewShell } from "./NewWork";
+import { AREA, Aside, ChannelField, FIELD, Field, More, NewShell, useNewComputer } from "./NewWork";
 import { loadChannels, useChannels, type Channel, type Form } from "../lib/channels";
 import { toggleMenu, type MenuItem } from "./ContextMenu";
 import { BY, Category, CATEGORY, CHIP, COLUMNS, contextMenu, CreatorCell, DoneContext, DoneStatus, FreshMark, KindMark, LENGTH, LengthCell, layoutFor, NAME, NoteMark, PILL, ROW, RowButtons, StatusCell, TableShape, Updated, useDoneRow, useNote, withDone } from "./HomeTable";
@@ -113,7 +115,7 @@ export function Home() {
     const look = () => {
       if (out.progress) return;
       out.progress = true;
-      void fetch("/api/script/progress")
+      void machineFetch("/api/script/progress")
         .then((answer) => (answer.ok ? answer.json() : []))
         .then((rows: unknown) => setWriting(Array.isArray(rows) ? (rows as Writing[]) : []), () => {})
         .finally(() => (out.progress = false));
@@ -122,7 +124,7 @@ export function Home() {
     const stopped = () => {
       if (out.scripts) return;
       out.scripts = true;
-      void fetch("/api/script/scripts")
+      void machineFetch("/api/script/scripts")
         .then((answer) => (answer.ok ? answer.json() : []))
         // Test scripts aren't listed unless brought forth (TestProjects.tsx).
         .then((rows: unknown) => setLocalScripts(Array.isArray(rows) ? (rows as ScriptIssueRow[]).filter(isListed) : []), () => {})
@@ -195,9 +197,10 @@ export function Home() {
   // An approved idea's "Write the script": New project opened with its title and links.
   const [start, setStart] = useState<NewProjectStart | null>(null);
   useEffect(() => {
-    const given = sessionStorage.getItem("edit.newProject");
+    const key = workKey("edit.newProject");
+    const given = sessionStorage.getItem(key);
     if (given === null) return;
-    sessionStorage.removeItem("edit.newProject");
+    sessionStorage.removeItem(key);
     try {
       setStart(JSON.parse(given) as NewProjectStart);
       startNew("script");
@@ -582,6 +585,7 @@ export function Home() {
             </h1>
             )}
             <div className="ml-auto flex items-center gap-1.5">
+              <ComputerPicker />
               <StatusChips />
               <UpdateButton />
               {/* One main action a screen, in white (the user, Oct 30). */}
@@ -2151,18 +2155,35 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     typedTitle.current = start !== null;
   }, [open]);
 
+  // Only the destination can say which scripts are ready or which links it can reuse.
+  // Keep the person's draft and recording when they move it to another computer.
+  const { machine, show, picker } = useNewComputer(open, busy || made !== null, () => {
+    setScripts(null);
+    setScriptId(null);
+    setPreview(null);
+    setSources(null);
+    checkedLines.current = new Map();
+    trelloPlace.current = null;
+    setError(null);
+  });
+  const openEdit = (id: string) => show(`/p/${id}`);
+  const importing = (message: string) => {
+    if (machine === selected) toast(message, "info");
+    else switchMachine(machine);
+  };
+
   // An edit's scripts: the team's, read as the dialog opens.
   useEffect(() => {
     if (!open || writing) return;
     let alive = true;
-    api.scriptRows().then(
+    api.scriptRows(machine).then(
       (answer) => alive && setScripts(answer.scripts),
       () => alive && setScripts([]),
     );
     return () => {
       alive = false;
     };
-  }, [open, writing]);
+  }, [open, writing, machine]);
 
   // The channels asked again as the dialog opens (one may have been added elsewhere).
   useEffect(() => {
@@ -2171,8 +2192,9 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
 
   // Writing: the paste read into its sources (a Trello card into its videos), each checked, reuses ticked.
   useEffect(() => {
-    if (!writing || links.length === 0) {
+    if (!open || !writing || links.length === 0) {
       setSources(null);
+      setReading(false);
       return;
     }
     let alive = true;
@@ -2180,10 +2202,12 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     const timer = setTimeout(async () => {
       try {
         const scriptApi = await import("../script/api");
+        if (!alive) return;
         const lines: string[] = [];
         for (const line of input.split(/\n+/).map((one) => one.trim()).filter(Boolean)) {
           if (TRELLO.test(line)) {
-            const card = await scriptApi.trelloCard(line.match(LINK)?.[0] ?? line);
+            const card = await scriptApi.trelloCard(line.match(LINK)?.[0] ?? line, machine);
+            if (!alive) return;
             if (trelloPlace.current === null) trelloPlace.current = { board: card.board ?? null, boardName: card.boardName ?? null, list: card.list ?? null, listName: card.listName ?? null };
             if (alive && !typedTitle.current && card.name) setTitle(card.name);
             // The card's channel, when Edit can tell it and none is picked yet (#104).
@@ -2208,10 +2232,11 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         const lane = async () => {
           for (let at = next++; at < fresh.length && alive; at = next++) {
             const line = fresh[at]!;
-            let checked = await scriptApi.checkVideos([line]);
+            let checked = await scriptApi.checkVideos([line], machine);
+            if (!alive) return;
             // A link YouTube didn't answer for (slow, or a sign-in asked) is asked once more before its row says so (Nov 6,
             // Marius: four of six links showed only their URL).
-            if (checked.some((one) => one.title === "" && one.problem === null && one.warning !== null && /youtu/.test(one.url))) checked = await scriptApi.checkVideos([line]).catch(() => checked);
+            if (checked.some((one) => one.title === "" && one.problem === null && one.warning !== null && /youtu/.test(one.url))) checked = await scriptApi.checkVideos([line], machine).catch(() => checked);
             known.set(line, checked.map((one) => ({ url: one.url, title: one.title, durationMs: one.durationMs, reuse: one.reuse, ...(one.earlier ? { earlier: one.earlier } : {}), problem: one.problem, warning: one.warning })));
             if (alive) {
               const now = shown();
@@ -2234,11 +2259,11 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       alive = false;
       clearTimeout(timer);
     };
-  }, [input, writing]);
+  }, [input, links.length, writing, machine, open]);
 
   // Editing: the script's Doc read at once, its title and kind taken when none were given.
   useEffect(() => {
-    if (writing || !hasImportLinks(input)) {
+    if (!open || writing || !hasImportLinks(input)) {
       setPreview(null);
       return;
     }
@@ -2246,11 +2271,12 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     setPreview({ url: input });
     const timer = setTimeout(() => {
       api
-        .scriptPreview(input)
+        .scriptPreview(input, machine)
         .then((result) => {
           if (!alive) return;
           setPreview({ url: input, result });
-          if (title.trim() === "" && result.title) setTitle(result.title);
+          const suggested = result.title;
+          if (suggested) setTitle((was) => typedTitle.current || was.trim() !== "" ? was : suggested);
         })
         .catch((cause) => alive && setPreview({ url: input, error: (cause as Error).message }));
     }, 300);
@@ -2258,7 +2284,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       alive = false;
       clearTimeout(timer);
     };
-  }, [input, writing]);
+  }, [input, writing, machine, open]);
   const footage = (sources ?? []).filter((one) => !one.reuse);
   const blocked = (sources ?? []).some((one) => one.problem !== null && !one.reuse);
   // Several videos make one case or a compilation (several.ts); one video alone is its case.
@@ -2292,15 +2318,15 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   /** The project's first message, then what's left: opened, or its import said to be under way. */
   const begin = async (project: string, message: string, then: "open" | "importing") => {
     try {
-      await api.firstPrompt(project, message);
+      await api.firstPrompt(project, message, machine);
     } catch (refused) {
       setMade({ project, message, then });
       throw refused;
     }
     setMade(null);
     onClose();
-    if (then === "open") navigate(`/p/${project}`);
-    else toast(`“${title.trim()}”: importing its footage, then editing`, "info");
+    if (then === "open") openEdit(project);
+    else importing(`“${title.trim()}”: importing its footage, then editing`);
   };
 
   const create = async () => {
@@ -2315,8 +2341,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
           const done = made;
           setMade(null);
           onClose();
-          if (done.then === "open") navigate(`/p/${done.project}`);
-          else toast(`“${title.trim()}”: importing its footage`, "info");
+          if (done.then === "open") openEdit(done.project);
+          else importing(`“${title.trim()}”: importing its footage`);
           return;
         }
         // Made already: only its first message again, never a second project.
@@ -2328,37 +2354,37 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         // Already edited: its edit, rather than a second one.
         if (pickedScript.project !== null) {
           onClose();
-          navigate(`/p/${pickedScript.project}`);
+          openEdit(pickedScript.project);
           return;
         }
-        const { project } = await api.importScript(pickedScript.id, { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked });
+        const { project } = await api.importScript(pickedScript.id, { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked }, machine);
         if (autoStart) {
           // The edit workflow starts once its footage is in, as a pasted Doc's does.
           await begin(project, `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`, "open");
         } else {
           onClose();
-          navigate(`/p/${project}`);
+          openEdit(project);
         }
         return;
       }
       if (writing) {
         const scriptApi = await import("../script/api");
-        if (trelloPlace.current !== null && typeof scriptApi.rememberTrelloChannel === "function") await scriptApi.rememberTrelloChannel({ ...trelloPlace.current, channel: channel.key }).catch(() => ({ ok: false }));
+        if (trelloPlace.current !== null && typeof scriptApi.rememberTrelloChannel === "function") await scriptApi.rememberTrelloChannel({ ...trelloPlace.current, channel: channel.key }, machine).catch(() => ({ ok: false }));
         // The script workflow starts once the footage is in when `build` is given; omitted, the import stops ready to script.
         const buildNote = autoStart ? extra : undefined;
         const work =
           footage.length === 1 && footage.length === sources!.length
             ? DRIVE.test(footage[0]!.url)
-              ? scriptApi.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
-              : scriptApi.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
-            : scriptApi.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key);
+              ? scriptApi.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)
+              : scriptApi.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)
+            : scriptApi.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key, machine);
         // The server answers once the script exists, or refuses (a bad link, no access, three imports running);
         // the import then runs on Home. It used to answer only when the whole import ended, so this guessed with a
         // 1.5 s timer and a busy Mac's refusal after it was lost (JJ, Nov 1: a compilation started twice, no row and
         // no error). A refusal now stays in this dialog.
         await work;
         onClose();
-        toast(autoStart ? `“${title.trim()}”: importing its footage, then writing the script` : `“${title.trim()}”: importing its footage`, "info");
+        importing(autoStart ? `“${title.trim()}”: importing its footage, then writing the script` : `“${title.trim()}”: importing its footage`);
         return;
       }
       const { project } = await api.createProject({
@@ -2366,13 +2392,13 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         channel: channel.key,
         ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}),
         ...asked,
-      });
+      }, machine);
       let recordingError: string | undefined;
       if (recording !== null) {
         // The import starts after the upload has landed or failed, so even a
         // script with no footage to download can find the recording.
         try {
-          const uploaded = await projectUploader(project.id, false)(recording, () => {}, new AbortController().signal);
+          const uploaded = await projectUploader(project.id, { chat: false, machine })(recording, () => {}, new AbortController().signal);
           if (!uploaded.media) throw new Error("Edit couldn't read it as audio");
         } catch (cause) {
           recordingError = `${recording.name}: ${cause instanceof Error ? cause.message : String(cause)}`;
@@ -2384,15 +2410,17 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         if (extra !== "") await begin(project.id, extra, "open");
         else {
           onClose();
-          navigate(`/p/${project.id}`);
+          openEdit(project.id);
         }
         return;
       }
       try {
-        await api.attachScript(project.id, input, recordingError);
+        await api.attachScript(project.id, input, recordingError, machine);
       } catch (refused) {
-        // A script refused leaves no empty project behind (each try had made one more).
-        await api.deleteProject(project.id).catch(() => undefined);
+        // Losing the tunnel can also mean a successful import lost its reply.
+        if (machine === null || (refused instanceof ApiError && refused.status >= 400 && refused.status < 500)) {
+          await api.deleteProject(project.id, machine).catch(() => undefined);
+        }
         throw refused;
       }
       if (autoStart) {
@@ -2400,7 +2428,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         await begin(project.id, `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`, "importing");
       } else {
         onClose();
-        toast(`“${title.trim()}”: importing its footage`, "info");
+        importing(`“${title.trim()}”: importing its footage`);
       }
     } catch (cause) {
       setError(cause ?? new Error("Can't reach Edit's server"));
@@ -2554,6 +2582,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
 
   return (
     <NewShell
+      computer={picker}
       kind={work}
       open={open}
       onClose={onClose}

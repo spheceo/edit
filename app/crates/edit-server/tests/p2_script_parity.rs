@@ -1805,6 +1805,49 @@ async fn a_drive_import_runs_through_to_ready_with_its_recordings_joined() {
 
     // A file attached to the chat: kept until its message adds it; one that isn't video or sound refused.
     let video = std::fs::read(scratch.path().join("one.mp4")).unwrap();
+    // A client's staged file must take the same validation and storage path as a direct attachment.
+    let root = format!("/api/script/scripts/{id}");
+    let start = client
+        .post(&format!("{root}/uploads"), json!({ "size": video.len() }))
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let started = start.json();
+    let key = started["transfer"].as_str().unwrap();
+    let part = started["chunk"].as_u64().unwrap() as usize;
+    for (n, piece) in video.chunks(part).enumerate() {
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("{root}/uploads/{key}?offset={}", n * part))
+            .header(header::HOST, HOST)
+            .header("x-edit-token", &client.token)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(piece.to_vec()))
+            .unwrap();
+        let received = client.send(request).await;
+        assert_eq!(
+            received.json()["next"],
+            n * part + piece.len(),
+            "{}",
+            received.text()
+        );
+    }
+    let transfer = client
+        .post(
+            &format!(
+                "{root}/upload?name=remote.mp4&size={}&transfer={key}",
+                video.len()
+            ),
+            json!({}),
+        )
+        .await;
+    assert_eq!(transfer.status, StatusCode::OK, "{}", transfer.text());
+    let transfer = transfer.json();
+    assert_eq!(transfer["name"], "remote.mp4");
+    let path = script_dir(&client, &id)
+        .join(".added/uploads")
+        .join(transfer["upload"].as_str().unwrap())
+        .join("remote.mp4");
+    assert_eq!(std::fs::read(path).unwrap(), video);
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(

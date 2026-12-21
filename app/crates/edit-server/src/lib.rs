@@ -253,6 +253,8 @@ pub struct App {
     /// the log's shipping to the team's cloud.
     pub machines: machines_line::Lines,
     pub tunnel: tunnel::Tunnel,
+    pub(crate) devices: routes::devices::Directory,
+    pub(crate) transfers: routes::transfers::Transfers,
     pub updater: update::Updater,
     pub log_ship: log_ship::LogShip,
     pub team_feed: team_feed::TeamFeed,
@@ -320,6 +322,8 @@ impl App {
             mcp: mcp::Mcp::default(),
             machines: machines_line::Lines::default(),
             tunnel: tunnel::Tunnel::default(),
+            devices: routes::devices::Directory::default(),
+            transfers: routes::transfers::Transfers::default(),
             updater: update::Updater::default(),
             log_ship: log_ship::LogShip::default(),
             team_feed: team_feed::TeamFeed::default(),

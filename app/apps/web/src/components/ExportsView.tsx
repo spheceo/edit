@@ -8,6 +8,7 @@
 // exports_view.ts); opening the view is what clears Home's "Exported". The
 // farm's tasks (FarmTasks.tsx) sit above them while there are any.
 
+import { machinePath } from "../lib/devices";
 import type { ExportActivity as Activity, Exported } from "../lib/api";
 import { Copy, Download, FolderSearch } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -155,7 +156,7 @@ function meta(file: Exported) {
 function ShowButton({ file }: { file: Exported }) {
   if (!onThisMac())
     return (
-      <a className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[12.5px] font-medium text-secondary transition-colors hover:bg-hover hover:text-fg" href={`/api/exports/file?path=${encodeURIComponent(file.path)}`} download>
+      <a className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[12.5px] font-medium text-secondary transition-colors hover:bg-hover hover:text-fg" href={machinePath(`/api/exports/file?path=${encodeURIComponent(file.path)}`)} download>
         <Download size={13} /> Download
       </a>
     );

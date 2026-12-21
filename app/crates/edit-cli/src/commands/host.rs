@@ -25,12 +25,12 @@ fn usage(command: &str) -> String {
         "start" => "usage: edit start [--json]".to_owned(),
         "stop" => "usage: edit stop [--json]".to_owned(),
         "host" => "usage: edit host [on|off] [--json]".to_owned(),
-        "login" => "usage: edit login [--json]".to_owned(),
+        "login" => "usage: edit login [--host] [--json]".to_owned(),
         "logout" => "usage: edit logout [--json]".to_owned(),
         "whoami" => "usage: edit whoami [--json]".to_owned(),
         "projects" => "usage: edit projects [--channel \"<name|id>\"] [--json]".to_owned(),
         "project" => "usage: edit project <id|link> [--json]".to_owned(),
-        "open" => "usage: edit open <id|link> [--json]".to_owned(),
+        "open" => "usage: edit open <id|link> [--machine <name|id>] [--json]".to_owned(),
         "jobs" => "usage: edit jobs [--all] [cancel <key>] [--json]".to_owned(),
         other => format!("usage: edit {other} [--json]"),
     }
@@ -45,6 +45,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         return Ok(());
     }
     let allowed: &[&str] = match command {
+        "login" => &["host"],
         "projects" => &["channel"],
         "jobs" => &["all"],
         _ => &[],
@@ -73,7 +74,15 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             None => Err(Fail::new("usage: edit open <id|link>")),
             Some(query) => {
                 let found = client.resolve_project(query).await?;
-                open_page(client, &format!("/p/{}", encode(&found.id))).await?;
+                // Resolve there, open here. A headless server should never get a window request.
+                let mut path = format!("/p/{}", encode(&found.id));
+                if let Some(machine) = client.machine() {
+                    path.push_str(&format!("?machine={machine}"));
+                    let local = Client::new(client.port, &client.home, Some(false));
+                    open_page(&local, &path).await?;
+                } else {
+                    open_page(client, &path).await?;
+                }
                 say(
                     given.json,
                     &obj! { "opened" => found.id.as_str() },
@@ -711,19 +720,38 @@ async fn host_mode(client: &Client, given: &Flags, what: Option<&str>) -> Res<()
     }
 }
 
+/// A headless computer can be set up in one command. Only install a login service after approval.
+fn signed_in(client: &Client, given: &Flags, mut account: J, already: bool) -> Res<()> {
+    let email = account.get("person").get("email").str().unwrap_or("?");
+    let mut words = format!(
+        "{} as {email}",
+        if already {
+            "Already signed in"
+        } else {
+            "Signed in"
+        }
+    );
+    if given.has("host") {
+        if !host_on(&client.home) {
+            let note = enable_host(&client.home, client.port)
+                .map_err(|why| Fail::new(format!("{words}. Couldn’t enable host mode: {why}")))?;
+            if let Some(note) = note {
+                words.push_str(&format!("\n{note}"));
+                account.set("note", J::from(note));
+            }
+        }
+        words.push_str("\nHost mode is on. This computer will appear in edit devices.");
+        account.set("host", J::Bool(true));
+    }
+    say(given.json, &account, &words);
+    Ok(())
+}
+
 /// Signs in through the running Edit: its browser sign-in on this machine's screen, else a code for any browser.
 async fn login(client: &Client, given: &Flags) -> Res<()> {
     let before = client.api("GET", "/api/account", None).await?;
     if before.get("signed_in").is_true() {
-        say(
-            given.json,
-            &before,
-            &format!(
-                "Already signed in as {}",
-                before.get("person").get("email").str().unwrap_or("?")
-            ),
-        );
-        return Ok(());
+        return signed_in(client, given, before, true);
     }
     let env = |name: &str| std::env::var_os(name).is_some();
     let ssh = env("SSH_CONNECTION") || env("SSH_TTY");
@@ -775,15 +803,7 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let now = client.api("GET", "/api/account", None).await?;
         if now.get("signed_in").is_true() {
-            say(
-                given.json,
-                &now,
-                &format!(
-                    "Signed in as {}",
-                    now.get("person").get("email").str().unwrap_or("?")
-                ),
-            );
-            return Ok(());
+            return signed_in(client, given, now, false);
         }
         if !now.get("signing_in").is_true() {
             if let Some(problem) = now

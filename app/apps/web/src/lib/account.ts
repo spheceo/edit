@@ -4,8 +4,10 @@
 import { create } from "zustand";
 
 import { keepFor } from "./kept";
+import { hosted, selected } from "./devices";
 
 export interface Account {
+  hosted?: boolean;
   signed_in: boolean;
   /** The server is still restoring the sign-in it kept (at its start): signed in or not isn't known yet. */
   restoring?: boolean;
@@ -37,6 +39,13 @@ export const writesScripts = (account: Account | null): boolean => everything(ac
 
 export const useAccount = create<{ account: Account | null; waiting: boolean }>(() => ({ account: null, waiting: false }));
 
+/** A remote file path or unfinished draft belongs to this person on this computer. Preserve existing local keys. */
+export function workKey(key: string): string {
+  if (selected === null) return key;
+  const person = useAccount.getState().account?.person;
+  return JSON.stringify([selected, person?.sub ?? person?.email, key]);
+}
+
 /** Who's signed in and what they may do, as one string: another means another account's view. */
 export function whoOf(account: Account): string {
   if (account.person === null) return "nobody";
@@ -47,7 +56,10 @@ export function whoOf(account: Account): string {
 // over, so it shows only what this account may see, nothing kept from the last.
 useAccount.subscribe((state, previous) => {
   if (state.account === null || state.account === previous.account) return;
-  if (keepFor(whoOf(state.account))) window.location.reload();
+  const changed = keepFor(JSON.stringify([whoOf(state.account), selected]));
+  // No workspace is mounted on the website's sign-in screen. Reloading on approval
+  // would discard the first directory request and race the sign-in poll in WebKit.
+  if (changed && previous.account && (!state.account.hosted || previous.account.signed_in)) window.location.reload();
 });
 
 /**
@@ -71,10 +83,14 @@ export function accountAskAgainMs(gate: ReturnType<typeof accountGate>, account:
 }
 
 export async function loadAccount(): Promise<Account | null> {
+  const previous = useAccount.getState().account;
   try {
-    const response = await fetch("/api/account");
+    const response = await fetch("/api/account", { signal: AbortSignal.timeout(15_000) });
     if (!response.ok) return null;
     const account = (await response.json()) as Account;
+    // The user may have started a new code or signed out while this poll was in flight.
+    const current = useAccount.getState().account;
+    if (current !== previous) return current;
     useAccount.setState({ account });
     return account;
   } catch {
@@ -118,14 +134,17 @@ async function waitForSignIn(): Promise<void> {
 export async function signInWithCode(): Promise<void> {
   useAccount.setState({ waiting: true });
   try {
-    const response = await fetch("/api/account/device", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    const response = await fetch("/api/account/device", { method: "POST", headers: { "content-type": "application/json" }, body: "{}", signal: AbortSignal.timeout(15_000) });
     const answer = (await response.json()) as Account & { error?: string };
     if (!response.ok) {
       useAccount.setState((state) => ({ account: state.account === null ? null : { ...state.account, problem: answer.error ?? "Couldn't start signing in." } }));
       return;
     }
     useAccount.setState({ account: answer });
-    await waitForSignIn();
+    // The web gate already polls for approval, including after a tab reload.
+    if (!answer.hosted) await waitForSignIn();
+  } catch {
+    useAccount.setState(({ account }) => ({ account: account && { ...account, problem: "Couldn't start signing in. Try again." } }));
   } finally {
     useAccount.setState({ waiting: false });
   }
@@ -136,8 +155,17 @@ export function onThisMac(): boolean {
   return ["127.0.0.1", "localhost", "[::1]", "::1"].includes(window.location.hostname);
 }
 
+// A browser can have a different machine open in every tab, but they share the one sign-in.
+// Reloading closes each live connection and drops its in-memory project on sign-out.
+const session = hosted && typeof BroadcastChannel === "function" ? new BroadcastChannel("edit-web-session") : null;
+if (session) session.onmessage = () => window.location.replace("/");
+
 export async function signOut(): Promise<void> {
   const response = await fetch("/api/account/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-  if (response.ok) useAccount.setState({ account: (await response.json()) as Account });
+  if (response.ok) {
+    session?.postMessage("signed-out");
+    if (selected !== null) window.location.replace("/");
+    else useAccount.setState({ account: (await response.json()) as Account });
+  }
 }
 

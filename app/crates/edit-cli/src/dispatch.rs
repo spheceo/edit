@@ -28,7 +28,8 @@ pub fn starts_server(command: Option<&str>, rest: &[String]) -> Option<bool> {
     };
     const READS: &[&str] = &[
         "status", "stop", "logs", "timeline", "timings", "host", "whoami", "logout", "projects",
-        "project", "jobs", "hold", "release", "scripts", "mcp", "wait", "watches", "events",
+        "devices", "project", "jobs", "hold", "release", "scripts", "mcp", "wait", "watches",
+        "events",
     ];
     if command.starts_with('-') || READS.contains(&command) {
         return Some(false);
@@ -154,13 +155,68 @@ pub fn command_of(args: &[String]) -> (Option<&str>, Vec<String>) {
 
 /// Runs `edit <args>`.
 pub async fn main(args: &[String]) -> Res<()> {
+    let (machine, rest) = commands::devices::take_machine(args)?;
+    let args = rest.as_slice();
     let (port, home) = target(args)?;
     let (command, all) = command_of(args);
     // The command's own arguments: everything but the command word (global flags stay; each command's parser takes them).
     let rest: Vec<String> = all;
     let start = starts_server(command, &rest);
-    let client = Client::new(port, home, start);
+    let mut client = Client::new(port, home, start);
     let wants_help = rest.iter().any(|one| one == "--help" || one == "-h");
+    let linked = if wants_help {
+        None
+    } else {
+        commands::devices::reference_machine(command, &rest)?
+    };
+    if let Some(machine) = machine
+        .or(linked.as_deref())
+        .filter(|_| !wants_help && !matches!(command, Some("help" | "--help" | "-h")))
+    {
+        if !matches!(
+            command,
+            Some(
+                "new"
+                    | "open"
+                    | "projects"
+                    | "project"
+                    | "jobs"
+                    | "import"
+                    | "answer"
+                    | "do"
+                    | "export"
+                    | "script"
+                    | "scripts"
+                    | "channels"
+                    | "agents"
+                    | "models"
+                    | "chat"
+                    | "queue"
+                    | "steer"
+                    | "pause"
+                    | "resume"
+                    | "feedback"
+                    | "clips"
+                    | "media"
+                    | "frame"
+                    | "wait"
+                    | "watches"
+                    | "events"
+                    | "idea"
+                    | "ideas"
+                    | "thumb"
+                    | "thumbs"
+            )
+        ) {
+            return Err(Fail::new(
+                "Use --machine with a project or work command (edit help).",
+            ));
+        }
+        client.choose_machine(machine).await?;
+        if let Some(wanted) = linked {
+            client.check_machine(&wanted)?;
+        }
+    }
     if matches!(
         command,
         Some(
@@ -184,6 +240,7 @@ pub async fn main(args: &[String]) -> Res<()> {
         return commands::host::run(&client, "status", &rest).await;
     };
     match command {
+        "devices" => commands::devices::list(&client, &rest).await,
         "--version" | "-V" | "-v" | "version" => {
             out(&format!("edit {BUILD}"));
             Ok(())

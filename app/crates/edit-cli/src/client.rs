@@ -96,6 +96,8 @@ pub struct Client {
     /// Whether this command starts a server when none runs (None: a call that changes something does, a GET doesn't).
     pub start: Option<bool>,
     http: reqwest::Client,
+    /// Chosen once from this server's personal directory. Reconnecting never changes the destination.
+    machine: Option<crate::commands::devices::Chosen>,
     ready: Mutex<Option<String>>,
 }
 
@@ -224,6 +226,7 @@ impl Client {
             home: home.into(),
             start,
             http,
+            machine: None,
             ready: Mutex::new(None),
         }
     }
@@ -502,9 +505,58 @@ impl Client {
         }
     }
 
+    /// The command's API base, including its machine for every call and event stream.
+    pub async fn server(&self, start: bool, quiet: bool) -> Res<(String, bool)> {
+        let (base, started) = self.local_server(start, quiet).await?;
+        let url = match self.machine() {
+            Some(machine) => format!("{base}/api/devices/{machine}"),
+            None => base,
+        };
+        Ok((url, started))
+    }
+
+    pub fn machine(&self) -> Option<&str> {
+        self.machine.as_ref().and_then(|chosen| chosen.remote())
+    }
+
+    pub fn remote(&self) -> bool {
+        self.machine().is_some()
+    }
+
+    /// A link to newly created work also pins subsequent CLI commands. Test and dev
+    /// homes use their own local gateway, never the production directory.
+    pub fn work_link(&self, lane: &str, id: &str) -> Option<String> {
+        let machine = self.machine()?;
+        let site = if self.home == host::default_home() {
+            "https://edit.spheceo.com".to_owned()
+        } else {
+            self.base()
+        };
+        Some(format!("{site}/{lane}/{}?machine={machine}", encode(id)))
+    }
+
+    pub async fn choose_machine(&mut self, name: &str) -> Res<()> {
+        let directory = self.api("GET", "/api/devices", None).await?;
+        self.machine = Some(crate::commands::devices::choose(&directory, name)?);
+        Ok(())
+    }
+
+    pub fn check_machine(&self, expected: &str) -> Res<()> {
+        if self
+            .machine
+            .as_ref()
+            .is_some_and(|chosen| chosen.id == expected)
+        {
+            return Ok(());
+        }
+        Err(Fail::new(format!(
+            "This link names another computer. Use --machine {expected}."
+        )))
+    }
+
     /// The running server's base URL, started headless first when `start` and none runs (said on stderr: its pid
     /// and sign-in; `quiet` leaves that to the caller). A server busy or still starting is the one running.
-    pub async fn server(&self, start: bool, quiet: bool) -> Res<(String, bool)> {
+    async fn local_server(&self, start: bool, quiet: bool) -> Res<(String, bool)> {
         let base = self.base();
         if let Some(ready) = self.ready.lock().ok().and_then(|ready| ready.clone()) {
             return Ok((ready, false));
@@ -810,6 +862,8 @@ impl Client {
 
     /// A script by review link, full UUID, short id, unique prefix, or title (#50, #54).
     pub async fn resolve_script(&self, reference: &str) -> Res<J> {
+        let id = crate::commands::devices::linked_id(reference, "scripts");
+        let reference = id.as_deref().unwrap_or(reference);
         self.api(
             "GET",
             &format!("/api/host/scripts/resolve?ref={}", encode(reference.trim())),
@@ -821,6 +875,9 @@ impl Client {
     /// A project by its full id, short id, a unique prefix (3+), a link to it, its review link, or a script
     /// id or review link (#50).
     pub async fn resolve_project(&self, query: &str) -> Res<Project> {
+        if let Some(expected) = crate::commands::devices::link_machine(query)? {
+            self.check_machine(&expected)?;
+        }
         if is_review_link(query) {
             let found = self
                 .api(

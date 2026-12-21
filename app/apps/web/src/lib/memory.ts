@@ -2,6 +2,7 @@
 // memory.ts decides when, and which app to name). Asked every 10 s while a
 // window shows the chip.
 
+import { machineFetch } from "./devices";
 import { create } from "zustand";
 
 export interface MemoryStatus {
@@ -19,7 +20,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 
 async function poll() {
   try {
-    const response = await fetch("/api/memory", { signal: AbortSignal.timeout(5_000) });
+    const response = await machineFetch("/api/memory", { signal: AbortSignal.timeout(5_000) });
     if (response.ok) useMemory.setState((await response.json()) as MemoryStatus, true);
   } catch {
     // The server is away; the chip keeps what it last knew.

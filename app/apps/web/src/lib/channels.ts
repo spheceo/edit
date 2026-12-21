@@ -6,6 +6,7 @@
 // is channels sharing one style, taught once: shown as one row, its channels'
 // names together; work still belongs to one channel.
 
+import { machineFetch, machinePath } from "./devices";
 import { useEffect } from "react";
 import { create } from "zustand";
 
@@ -172,7 +173,7 @@ export const channelApi = {
     request<{ channel: Channel }>("PUT", `/api/channels/${key}`, change).then((answer) => keep(answer.channel)),
   /** A picture uploaded as its watermark (a teacher's): kept with the channel, in place of a Drive one. */
   uploadWatermark: async (key: string, file: File) => {
-    const response = await fetch(`/api/channels/${key}/watermark`, { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: file });
+    const response = await machineFetch(`/api/channels/${key}/watermark`, { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: file });
     const parsed = (await response.json().catch(() => null)) as { channel?: Channel; error?: string } | null;
     if (!response.ok || parsed?.channel === undefined) throw new ApiError(parsed?.error ?? `The picture couldn't be uploaded (${response.status}).`, response.status, parsed);
     return keep(parsed.channel);
@@ -180,7 +181,7 @@ export const channelApi = {
   /** Its watermark's picture, as its exports draw it (null: none); named by the picture, so a new one is fetched. */
   watermarkUrl: (channel: Channel): string | null => {
     const picture = channel.watermarkUpload?.sha256 ?? (channel.watermark || null);
-    return picture === null ? null : `/api/channels/${channel.key}/watermark?p=${encodeURIComponent(picture)}`;
+    return picture === null ? null : machinePath(`/api/channels/${channel.key}/watermark?p=${encodeURIComponent(picture)}`);
   },
   /** Its newest video's picture on YouTube: a still of its own to try the watermark on. */
   latestStill: async (key: string): Promise<string | null> => {

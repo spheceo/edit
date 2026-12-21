@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
+import { workKey } from "../lib/account";
 import { api, type FsListing } from "../lib/api";
 import { message } from "./api";
 import { portalRoot } from "./portal";
@@ -41,11 +42,11 @@ function Picker({ title, extensions, onDone }: { title: string; extensions: stri
       .then((next) => {
         setListing(next);
         setProblem(null);
-        localStorage.setItem("script.pickFolder", next.path);
+        localStorage.setItem(workKey("script.pickFolder"), next.path);
       })
       .catch((cause) => setProblem(message(cause)));
   useEffect(() => {
-    void go(localStorage.getItem("script.pickFolder") ?? undefined);
+    void go(localStorage.getItem(workKey("script.pickFolder")) ?? undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const close = (path: string | null) => {

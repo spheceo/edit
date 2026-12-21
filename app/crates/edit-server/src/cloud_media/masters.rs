@@ -600,7 +600,7 @@ mod tests {
                 "-i",
                 "color=c=red:s=64x48:r=25:d=1",
                 "-c:v",
-                "mpeg4",
+                "libx264",
             ])
             .arg(&path)
             .status()

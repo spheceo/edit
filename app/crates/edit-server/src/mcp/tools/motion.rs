@@ -324,7 +324,7 @@ mod tests {
                 "-i",
                 "color=s=64x36:r=4:d=3.5",
                 "-c:v",
-                "mpeg4",
+                "libx264",
                 "sample.mp4",
             ])
             .status()

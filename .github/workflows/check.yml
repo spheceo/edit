@@ -159,7 +159,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/ci-tools
-          key: ${{ steps.image.outputs.tools }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh') }}
+          key: ${{ steps.image.outputs.tools }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/ci-tools.sh', 'app/scripts/build-slim-ffmpeg.sh', 'app/scripts/ffprobe.sh') }}
           restore-keys: ${{ steps.image.outputs.tools }}-
       - name: Tools
         if: steps.passed.outputs.cache-hit != 'true'
@@ -301,7 +301,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/ci-tools
-          key: ci-tools-aarch64-apple-darwin-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/ci-tools.sh', 'app/scripts/ffmpeg.sh') }}
+          key: ci-tools-aarch64-apple-darwin-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/ci-tools.sh', 'app/scripts/build-slim-ffmpeg.sh', 'app/scripts/ffprobe.sh') }}
           restore-keys: ci-tools-aarch64-apple-darwin-
       - name: Tools
         run: |

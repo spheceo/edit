@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# A slim static FFmpeg 9.0.2 for Edit: only the codecs, formats, filters and
-# video hardware Edit asks FFmpeg for (crates/edit-engine, apps/server), built
-# from sources pinned by SHA-256. Edit reads media itself (edit_engine::probe),
-# so there's no ffprobe. Not what ships yet: scripts/ffmpeg.sh fetches the
-# full static builds (Riedl's for macOS, BtbN's for Linux; CI caches them).
-# Switching means pointing it at this build's output on each platform's
-# runner, then a Mac playing, importing and exporting its usual footage.
+# The FFmpeg that ships with Edit: a slim static 9.0.2 with only the codecs,
+# formats, filters and video hardware Edit asks FFmpeg for (crates/edit-engine,
+# crates/edit-server), built from sources pinned by SHA-256. Edit reads media
+# itself (edit_engine::probe), so there's no ffprobe; the tests that check it
+# against one fetch it (scripts/ffprobe.sh).
 #
-#   scripts/build-slim-ffmpeg.sh <out-dir>            builds <out-dir>/ffmpeg
+# Built on each platform's own runner (.github/actions/package-tools, and
+# scripts/ci-tools.sh so Check tests the one that ships) and kept in their
+# caches; `just ffmpeg` builds it for `just bundle`. A push to main that
+# changes this file builds it before a nightly needs it (engine-cache.yml). A
+# source that can't be fetched fails the build rather than ship another FFmpeg.
+#
+#   scripts/build-slim-ffmpeg.sh <out-dir>            builds <out-dir>/ffmpeg, unless this
+#                                                     script already built the one there
 #   scripts/build-slim-ffmpeg.sh <out-dir> --dry-run  configures FFmpeg alone (every
 #                                                     name below must match one of its)
 #
@@ -41,8 +46,10 @@
 #   itself (format conversion, null sinks; its buffers are always there);
 #   drawtext with FreeType and HarfBuzz, no fontconfig (Edit's labels name
 #   their font file).
-# - Formats: MP4/MOV, Matroska/WebM, MPEG-TS/PS, AVI, ASF, FLV, raw streams,
-#   images, and the concat and lavfi inputs.
+# - Formats: MP4/MOV, Matroska/WebM, MPEG-TS/PS, AVI, ASF, FLV, MXF, raw
+#   streams, images, and the concat and lavfi inputs. Written too: an excerpt
+#   is copied into its recording's own kind of file (script_import.rs
+#   `excerpt_extension`), a cleaned stretch in segments (clean/copies.rs).
 # - TLS for presigned R2 links: mbedTLS (Apache-2.0, small), which reads the
 #   certificates `-ca_file` gives (crates/edit-engine util.rs `url_args`).
 # - Linux: NVENC, and NVDEC for `-hwaccel cuda`; scale_cuda needs clang (its
@@ -58,6 +65,13 @@ OUT="${1:?usage: scripts/build-slim-ffmpeg.sh <out-dir> [--dry-run]}"
 DRY="${2:-}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+VERSION="$(sha256 "$0")"
+if [ -z "$DRY" ] && [ "$(cat "$OUT/.version" 2>/dev/null)" = "$VERSION" ] && "$OUT/ffmpeg" -version >/dev/null 2>&1; then
+  exit 0
+fi
 WORK="$OUT/work"
 PREFIX="$WORK/prefix"
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
@@ -69,34 +83,37 @@ export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
 # and CMake take it from here. Unset, it was built for the Mac building it (Dec 15: minos 26.0 on macOS 26).
 if [ "$OS" = Darwin ]; then export MACOSX_DEPLOYMENT_TARGET=13.0; fi
 
-# name|url|sha256
+# name|url|sha256, and another place that serves the same file
 SOURCES='
 ffmpeg|https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz|8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
-nasm|https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/nasm-2.16.03.tar.xz|1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148
+nasm|https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/nasm-2.16.03.tar.xz|1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148|http://archive.ubuntu.com/ubuntu/pool/universe/n/nasm/nasm_2.16.03.orig.tar.xz
 x264|https://code.videolan.org/videolan/x264/-/archive/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.bz2|6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224
 x265|https://bitbucket.org/multicoreware/x265_git/downloads/x265_4.1.tar.gz|a31699c6a89806b74b0151e5e6a7df65de4b49050482fe5ebf8a4379d7af8f29
-opus|https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz|65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+opus|https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz|65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1|https://github.com/xiph/opus/releases/download/v1.5.2/opus-1.5.2.tar.gz
 lame|https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz|ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e
 dav1d|https://code.videolan.org/videolan/dav1d/-/archive/1.5.1/dav1d-1.5.1.tar.bz2|4eddffd108f098e307b93c9da57b6125224dc5877b1b3d157b31be6ae8f1f093
 mbedtls|https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.4/mbedtls-3.6.4.tar.bz2|ec35b18a6c593cf98c3e30db8b98ff93e8940a8c4e690e66b41dfc011d678110
 zlib|https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz|9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
-freetype|https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz|0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289
+freetype|https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz|0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289|https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz
 harfbuzz|https://github.com/harfbuzz/harfbuzz/releases/download/11.2.1/harfbuzz-11.2.1.tar.xz|093714c8548a285094685f0bdc999e202d666b59eeb3df2ff921ab68b8336a49
 nvheaders|https://github.com/FFmpeg/nv-codec-headers/releases/download/n13.0.19.0/nv-codec-headers-13.0.19.0.tar.gz|13da39edb3a40ed9713ae390ca89faa2f1202c9dda869ef306a8d4383e242bee
 '
 
-sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
-}
+fetch() { curl -fsSL --connect-timeout 20 --retry 5 --retry-all-errors -o "$2" "$1"; }
 
 # unpack <name>: its source fetched (once), checked and unpacked into $WORK/<name>; prints the folder.
 unpack() {
-  local line url sum file
+  local line url sum other file
   line="$(printf '%s\n' "$SOURCES" | grep "^$1|")"
   url="$(echo "$line" | cut -d'|' -f2)"
   sum="$(echo "$line" | cut -d'|' -f3)"
+  other="$(echo "$line" | cut -d'|' -f4)"
   file="$WORK/dl/$(basename "$url")"
-  [ -f "$file" ] || curl -fsSL --retry 3 -o "$file" "$url"
+  # To a name of its own first: a download cut off is no source.
+  [ -f "$file" ] || {
+    fetch "$url" "$file.part" || { [ -n "$other" ] && fetch "$other" "$file.part"; }
+    mv "$file.part" "$file"
+  }
   if [ "$(sha256 "$file")" != "$sum" ]; then
     echo "$1: $(basename "$url") isn't the source pinned here" >&2
     exit 1
@@ -115,16 +132,16 @@ truehd mlp wmav1 wmav2 wmapro wmavoice wmalossless amrnb amrwb gsm gsm_ms g723_1
 pcm_* adpcm_* ass ssa srt subrip webvtt movtext text'
 ENCODERS='libx264 libx265 prores_ks aac libmp3lame libopus flac pcm_s16le pcm_s16be pcm_s24le pcm_f32le
 pcm_f32be png mjpeg gif rawvideo wrapped_avframe'
-DEMUXERS='mov matroska avi asf mpegts mpegps mpegtsraw flv dv mxf mp3 aac ac3 eac3 dts wav w64 aiff caf flac ogg
+DEMUXERS='mov matroska avi asf mpegts mpegps mpegtsraw flv dv mxf gif mp3 aac ac3 eac3 dts wav w64 aiff au caf flac ogg
 amr amrnb amrwb gsm g729 h264 hevc m4v mpegvideo mjpeg rawvideo pcm_* image2 image2pipe *_pipe concat
 ffmetadata srt ass webvtt hls'
 MUXERS='mp4 mov ipod matroska webm mpegts adts mp3 opus ogg flac wav null rawvideo nut pcm_s16le pcm_s16be pcm_f32le
-pcm_f32be pcm_s24le image2 image2pipe gif ffmetadata h264 hevc'
+pcm_f32be pcm_s24le image2 image2pipe gif ffmetadata h264 hevc segment avi flv f4v mxf dv tgp tg2 hash framemd5'
 FILTERS='null anull format aformat scale aresample copy split asplit
 setpts asetpts settb asettb trim atrim fps pad crop overlay concat hstack vstack xstack select aselect metadata setsar
 setdar setparams setrange showinfo ashowinfo tpad apad afade fade adelay aecho aeval aevalsrc anoisesrc
 anullsrc sine asetrate atempo amix amerge pan volume ebur128 loudnorm astats alimiter acompressor agate lowpass
-highpass alphaextract alphamerge premultiply unpremultiply blend bbox color colorchannelmixer colorspace curves
+highpass alphaextract alphamerge extractplanes premultiply unpremultiply blend bbox color colorchannelmixer colorspace curves
 drawbox drawtext eq exposure gblur boxblur geq median multiply noise normalize lut lutrgb lutyuv palettegen paletteuse
 pixelize signalstats thumbnail tile transpose hflip vflip rotate unsharp vignette waveform minterpolate
 framerate loop aloop acrossfade xfade psnr ssim testsrc testsrc2 rgbtestsrc smptehdbars nullsrc
@@ -310,4 +327,11 @@ strip "$OUT/ffmpeg"
   -filter_complex "[0:v]split[c][m];[c]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2[v]" \
   -map "[v]" -map 1:a -c:v libx264 -c:a aac -f mp4 -y "$WORK/check.mp4"
 "$OUT/ffmpeg" -hide_banner -loglevel error -i "$WORK/check.mp4" -f null -
+# And what's easy to leave out, as no codec needs it: a copy into each kind of file an excerpt keeps, and in segments.
+for kind in avi flv mxf 3gp m4v mkv mov mts ts; do
+  "$OUT/ffmpeg" -hide_banner -loglevel error -i "$WORK/check.mp4" -map 0:v -c copy -y "$WORK/check.$kind"
+done
+"$OUT/ffmpeg" -hide_banner -loglevel error -i "$WORK/check.mp4" -map 0:v -c copy -f segment -segment_format mp4 -y "$WORK/check-%d.mp4"
+echo "$VERSION" >"$OUT/.version"
+rm -rf "$WORK" # about a gigabyte, and the folder is what CI's cache keeps
 echo "$OUT/ffmpeg: $(wc -c <"$OUT/ffmpeg" | tr -d ' ') bytes"

@@ -124,11 +124,11 @@ if [ -n "$LINUX" ]; then
   if [ ! -x /opt/google/chrome/chrome ] && ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
     echo "Edit's window, map shots and research need Google Chrome (its .deb, not the snap): https://www.google.com/chrome/"
   fi
-  # NVENC for exports and imports: NVIDIA's driver 610 or newer (scripts/ffmpeg.sh).
+  # NVENC for exports and imports: NVIDIA's driver 570 or newer (what scripts/build-slim-ffmpeg.sh's nv-codec-headers ask for).
   if command -v nvidia-smi >/dev/null 2>&1; then
     driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)"
-    if [ -n "$driver" ] && [ "${driver%%.*}" -lt 610 ] 2>/dev/null; then
-      echo "Exports and imports use the NVIDIA card with its driver 610 or newer (this one is $driver): pick a newer one in Software & Updates → Additional Drivers"
+    if [ -n "$driver" ] && [ "${driver%%.*}" -lt 570 ] 2>/dev/null; then
+      echo "Exports and imports use the NVIDIA card with its driver 570 or newer (this one is $driver): pick a newer one in Software & Updates → Additional Drivers"
     fi
   fi
 fi

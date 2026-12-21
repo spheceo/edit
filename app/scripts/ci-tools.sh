@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Check's tools, in one folder that actions/cache keeps between runs, so a
 # Check installs nothing from a package mirror: `just` (pinned by SHA-256),
-# the FFmpeg Edit ships (scripts/ffmpeg.sh, pinned the same way) and, on
+# the FFmpeg Edit ships (scripts/build-slim-ffmpeg.sh, built once and kept),
+# the ffprobe its answers are checked against (scripts/ffprobe.sh) and, on
 # Linux, Vulkan's software device for the renderer's tests (hosted runners
 # have no GPU), as the .deb files apt fetched once for this runner image.
 # Nov 11: Ubuntu's mirror stopped resolving and apt failed six Checks in a
@@ -32,10 +33,11 @@ fi
 # The web checks need only just. Avoid downloading FFmpeg and installing the Linux GPU driver there.
 if [ "${3:-}" = ts ]; then "$dir/bin/just" --version; exit 0; fi
 
-# A matching copy is kept as it is (ffmpeg.sh checks it).
-scripts/ffmpeg.sh "$target" "$dir/ffmpeg"
+# A matching copy is kept as it is (each script checks its own).
+scripts/build-slim-ffmpeg.sh "$dir/ffmpeg"
+scripts/ffprobe.sh "$target" "$dir/ffprobe"
 ln -sf "$dir/ffmpeg/ffmpeg" "$dir/bin/ffmpeg"
-ln -sf "$dir/ffmpeg/ffprobe" "$dir/bin/ffprobe"
+ln -sf "$dir/ffprobe/ffprobe" "$dir/bin/ffprobe"
 
 if [[ "$target" == *-linux-* ]]; then
   debs="$dir/debs"

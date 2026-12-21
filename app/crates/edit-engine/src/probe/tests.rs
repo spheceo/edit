@@ -300,17 +300,10 @@ fn media() -> &'static [(PathBuf, bool)] {
         );
         both(&at("picture.mkv"), &["-c:v", "libx264", "-c:a", "aac"]);
         both(&at("picture.ts"), &["-c:v", "libx264", "-c:a", "aac"]);
-        both(
-            &at("vp9.webm"),
-            &[
-                "-c:v",
-                "libvpx-vp9",
-                "-deadline",
-                "realtime",
-                "-c:a",
-                "libopus",
-            ],
-        );
+        // Edit's FFmpeg reads VP9 and never writes it, so this one is kept (3 s of testsrc2 and a tone, libvpx-vp9 and
+        // libopus).
+        let vp9 = include_bytes!("../test_footage/vp9.webm");
+        std::fs::write(at("vp9.webm"), vp9).expect("the VP9 file");
         let mut args: Vec<&str> = sound.to_vec();
         args.extend(["-c:a", "libmp3lame"]);
         let mp3 = at("sound.mp3");

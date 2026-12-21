@@ -1997,6 +1997,12 @@ async fn previews_blocks_and_the_reader_read_cloud_ranges() {
         "duration": 10.0, "width": 1920, "height": 1080,
         "cloud": { "source": format!("sha256:{hex}"), "original": original, "proxy": proxy, "size": size },
     })));
+    project.clips.push(
+        serde_json::from_value(json!({
+            "id": "c1", "track": "v1", "type": "video", "media": "m1", "start": 0, "duration": 30,
+        }))
+        .unwrap(),
+    );
     let reading = cloud_media::for_export(&app, &project);
     assert!(
         reading.media[0].path.contains("/api/cloud/reader/"),
@@ -4868,6 +4874,13 @@ async fn serving_cloud_stills_restores_an_evicted_local_copy() {
             "id":"still","name":"Still","kind":"image","path":file,
             "duration":1,"cloud":{"source":"test","original":key}
         })));
+        // An export brings only the media its clips use.
+        project.clips.push(
+            serde_json::from_value(json!({
+                "id":"c1","track":"v1","type":"video","media":"still","start":0,"duration":30
+            }))
+            .unwrap(),
+        );
     })
     .await;
     assert!(!path.exists());

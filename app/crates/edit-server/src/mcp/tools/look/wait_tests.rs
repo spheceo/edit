@@ -68,6 +68,37 @@ async fn a_look_stops_waiting_for_a_cloud_read_and_names_its_footage() {
     );
 }
 
+#[test]
+fn a_look_waits_only_for_footage_in_the_picture() {
+    let at = |over: Value, hidden: bool| {
+        let mut project = project(json!({
+            "id":"m1","name":"here.mp4","path":"here.mp4","kind":"video","duration":1,"width":1920,"height":1080
+        }));
+        project.media.push(
+            serde_json::from_value(json!({
+                "id":"m2","name":"away.mp4","path":"/Volumes/away/away.mp4","kind":"video","duration":1,
+                "width":1920,"height":1080
+            }))
+            .unwrap(),
+        );
+        project.clips.push(serde_json::from_value(over).unwrap());
+        for track in &mut project.tracks {
+            track.hidden = hidden && track.id == "v2";
+        }
+        let mut seen: Vec<_> = pictured(&project, &[0]).into_iter().collect();
+        seen.sort();
+        seen
+    };
+    let above = json!({"id":"c2","track":"v2","start":0,"duration":30,"type":"video","media":"m2"});
+    // On a hidden track: not drawn. Shown there, it's the picture, and what it covers isn't.
+    assert_eq!(at(above.clone(), true), ["m1"]);
+    assert_eq!(at(above, false), ["m2"]);
+    // Small in a corner, both are in the picture.
+    let inset = json!({"id":"c2","track":"v2","start":0,"duration":30,"type":"video","media":"m2",
+        "transform":{"x":0.0,"y":0.0,"scale":0.3,"rotation":0.0}});
+    assert_eq!(at(inset, false), ["m1", "m2"]);
+}
+
 #[tokio::test]
 async fn a_look_at_a_still_here_returns_a_picture() {
     let home = tempfile::tempdir().unwrap();

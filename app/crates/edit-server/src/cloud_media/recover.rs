@@ -39,6 +39,16 @@ fn root_of(id: &str, path: &str) -> Option<String> {
     root.is_absolute().then(|| hash(&root.to_string_lossy()))
 }
 
+/// Where each missing file was: the hash of the Edit home it was under, or `None` when that says nothing. This
+/// computer's own path says nothing: the file isn't here, so another Mac with the same username (and so the same
+/// `~/.edit`) wrote it. Those go to whichever computer last wrote the project.
+fn places(id: &str, files: &[Media], own: &str) -> Vec<Option<String>> {
+    files
+        .iter()
+        .map(|file| root_of(id, &file.path).filter(|root| root != own))
+        .collect()
+}
+
 pub(crate) fn address(app: &App) -> Value {
     json!({
         "t": "backfill-address",
@@ -92,13 +102,8 @@ async fn ask(app: &App, id: &str, files: &[Media]) -> Option<String> {
         asked.insert(id.to_owned(), (now + ASK_AGAIN, None));
     }
     let own = hash(&app.store.home().to_string_lossy());
-    let roots: Vec<Option<String>> = files.iter().map(|file| root_of(id, &file.path)).collect();
-    let mut targets = roots
-        .iter()
-        .flatten()
-        .filter(|root| **root != own)
-        .cloned()
-        .collect::<Vec<_>>();
+    let roots = places(id, files, &own);
+    let mut targets = roots.iter().flatten().cloned().collect::<Vec<_>>();
     targets.sort_unstable();
     targets.dedup();
     targets.truncate(32);
@@ -423,4 +428,30 @@ pub(crate) async fn check(app: &Arc<App>, edit: &mut Project) -> Option<String> 
     app.cloud_projects
         .set_missing(id, stranded_line(&names).map(append));
     Some(append(line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footage_from_a_mac_with_the_same_username_is_asked_of_the_last_writer() {
+        let media = |path: &str| -> Media {
+            serde_json::from_value(
+                json!({"id": path, "name": path, "path": path, "kind": "video", "duration": 1.0}),
+            )
+            .unwrap_or_else(|error| panic!("{error}"))
+        };
+        let files = [
+            media("/Users/sphe/.edit/media/p/a.mp4"),
+            media("/Users/jj/.edit/uploads/p/b.mp4"),
+            media("/Users/sphe/Desktop/c.mp4"),
+        ];
+        let own = hash("/Users/sphe/.edit");
+        // The first is under this computer's own path but isn't here, like the one no Edit path names.
+        assert_eq!(
+            places("p", &files, &own),
+            [None, Some(hash("/Users/jj/.edit")), None]
+        );
+    }
 }

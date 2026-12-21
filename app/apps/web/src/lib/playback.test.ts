@@ -672,6 +672,8 @@ describe("preview seeks and lifetime", () => {
   // The window's clock, as the page sees it: `preview_position` says this frame while playing. A window that says what
   // it read for a hold (`says`: crates/edit-window's `Where.ahead`/`sound`) says `ahead` and `sound` while `held`.
   const windowClock = { frame: 0, playing: false, ended: false, says: false, held: null as number | null, ahead: 0, sound: 0, drawn: 1, skipped: 0 };
+  // The edit's revision the window has: every frame's answer says it.
+  const taken = { revision: 0 };
   const inWindow = async (refuse: (command: string) => string | null = () => null) => {
     const calls: [string, Record<string, unknown>][] = [];
     Object.assign(windowClock, { frame: 0, playing: false, ended: false, says: false, held: null, ahead: 0, sound: 0, drawn: 1, skipped: 0 });
@@ -682,8 +684,8 @@ describe("preview seeks and lifetime", () => {
       if (refused === "hang") return new Promise(() => {});
       if (refused !== null) throw refused;
       if (command === "preview_open") return true;
-      if (command === "preview_project" || command === "preview_patch") return args.revision;
-      if (command === "preview_frame") return { revision: 0, drawn: true, skipped: false, ms: 4, decode: 3, composite: 0.5, present: 0.3, opens: 0, seeks: 0, ffmpeg: 0 };
+      if (command === "preview_project" || command === "preview_patch") return (taken.revision = Number(args.revision));
+      if (command === "preview_frame") return { revision: taken.revision, drawn: true, skipped: false, ms: 4, decode: 3, composite: 0.5, present: 0.3, opens: 0, seeks: 0, ffmpeg: 0 };
       if (command === "preview_play") { windowClock.frame = Number(args.frame); windowClock.playing = true; windowClock.held = null; return null; }
       if (command === "preview_pause") { windowClock.playing = false; windowClock.held = null; return Math.floor(windowClock.frame); }
       if (command === "preview_hint" && args.hold === true) { windowClock.playing = false; windowClock.held = Number(args.frame); return null; }
@@ -725,6 +727,37 @@ describe("preview seeks and lifetime", () => {
     expect(JSON.parse(String(sent("preview_project")[1]!.json)).clips[0].start).toBe(6);
     expect(preview.diagnostics.nativeFrames.accepted).toBe(4);
     expect(preview.native).toBe(true);
+  });
+
+  it("asks again for a frame an edit overtook, whether the window skipped it or drew it as the edit was", async () => {
+    const { produce } = await import("immer");
+    const sent = await inWindow();
+    let p = fixture();
+    preview.setProject(p, {}); await settle(); draw(); await settle(); draw(); await settle();
+    const invoke = (window as unknown as { __TAURI_INTERNALS__: { invoke: ReturnType<typeof vi.fn> } }).__TAURI_INTERNALS__.invoke;
+    const answer = invoke.getMockImplementation() as (command: string, args: Record<string, unknown>) => Promise<unknown>;
+    for (const skipped of [true, false]) {
+      let land: ((drawn: unknown) => void) | null = null;
+      invoke.mockImplementation(async (command: string, args: Record<string, unknown> = {}) => {
+        const said = await answer(command, args);
+        if (command !== "preview_frame" || land !== null) return said;
+        return new Promise((resolve) => (land = (over) => resolve({ ...(said as object), ...(over as object) })));
+      });
+      const frame = skipped ? 20 : 30;
+      const before = sent("preview_frame").length;
+      preview.seek(frame); draw(); await settle();
+      expect(sent("preview_frame")).toHaveLength(before + 1);
+      // The clip moves while the seek is still being read.
+      p = produce(p, (draft) => { draft.clips[0].start += 1; });
+      preview.setProject(p, {}); draw(); await settle();
+      expect(sent("preview_frame")).toHaveLength(before + 1);
+      land!(skipped ? { skipped: true, drawn: false, revision: taken.revision } : {}); await settle(); await settle();
+      // Asked once more, of the edit as it is now, with the playhead where it was; then left alone.
+      expect(sent("preview_frame")).toHaveLength(before + 2);
+      expect(sent("preview_frame").at(-1)!.frame).toBe(frame);
+      draw(); await settle();
+      expect(sent("preview_frame")).toHaveLength(before + 2);
+    }
   });
 
   it("asks the window for no frame until it has taken the edit: opened, a frame asked for first found no edit (\"no edit to draw yet\", JJ's Mac at every open)", async () => {

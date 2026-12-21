@@ -203,6 +203,9 @@ struct Transfer<'a> {
     size: Option<u64>,
     part: u64,
     journal: Mutex<Journal>,
+    /// What's on disk can't be carried on from (`read`): start at the first byte, but keep the old
+    /// bytes until Drive answers with new ones. A source that turns out to be no use costs nothing.
+    replace: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -252,6 +255,8 @@ impl Transfer<'_> {
         let start = n * self.part;
         let mut from = if parallel {
             start + self.journal.lock().await.have.get(&n).copied().unwrap_or(0)
+        } else if self.replace.load(Ordering::Acquire) {
+            0
         } else {
             fs::metadata(self.path).await.map_or(0, |m| m.len())
         };
@@ -327,6 +332,15 @@ impl Transfer<'_> {
                 return Err(Retry(
                     "Google Drive returned a different content length".into(),
                 ));
+            }
+        }
+        if self.replace.swap(false, Ordering::AcqRel) {
+            // The journal first: it must never speak for the new bytes.
+            match fs::remove_file(marker(self.path)).await {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into())
+                }
+                _ => {}
             }
         }
         let mut options = fs::OpenOptions::new();
@@ -500,7 +514,13 @@ pub(super) async fn read(
         ),
     );
     let url = if public { super::public_url(id) } else { url };
+    let ranged = remote.size.is_some_and(|size| size >= MIN)
+        && (remote.md5.is_some() || !remote.version.is_empty());
     let transfer = Transfer {
+        // A sparse partial from a large file is not a sequential prefix.
+        // Without a checksum there is no evidence that a legacy prefix
+        // came from this revision of the file.
+        replace: AtomicBool::new(!ranged && (remote.md5.is_none() || unfinished(path).await)),
         public,
         app,
         path,
@@ -516,22 +536,9 @@ pub(super) async fn read(
         remote.version,
         remote.md5.as_deref().unwrap_or_default()
     );
-    if remote.size.is_some_and(|size| size >= MIN)
-        && (remote.md5.is_some() || !remote.version.is_empty())
-    {
+    if ranged {
         transfer.parts(source, remote.md5.is_some()).await?;
     } else {
-        // A sparse partial from a large file is not a sequential prefix.
-        // Without a checksum there is no evidence that a legacy prefix
-        // came from this revision of the file.
-        if remote.md5.is_none() || unfinished(path).await {
-            if fs::try_exists(path).await.map_err(err)? {
-                fs::remove_file(path).await.map_err(err)?;
-            }
-            if unfinished(path).await {
-                fs::remove_file(marker(path)).await.map_err(err)?;
-            }
-        }
         transfer.retry(0, false).await?;
     }
     if remote.md5.is_none()
@@ -648,6 +655,7 @@ mod tests {
             size: Some(14),
             part: 4,
             journal: Mutex::new(Journal::default()),
+            replace: AtomicBool::new(false),
         };
         run.parts("abc".to_owned(), true).await.unwrap();
         assert_eq!(run.journal.lock().await.total(), 14);
@@ -664,6 +672,56 @@ mod tests {
         );
         assert!(!unfinished(&path).await);
         assert!(!path.exists());
+        server.abort();
+    }
+
+    /// Dec 21: Drive's details failed once, so the public link was tried; its 503 and then 403 came
+    /// after 32 MiB and their journal had already been deleted for it.
+    #[tokio::test]
+    async fn progress_is_kept_until_another_source_answers() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.accounts.hold_token_for_tests("test-access");
+        let answers = Arc::new(Mutex::new(vec![
+            (StatusCode::FORBIDDEN, "no"),
+            (StatusCode::SERVICE_UNAVAILABLE, "later"),
+        ]));
+        let next = Arc::clone(&answers);
+        let router = Router::new().route(
+            "/file",
+            get(move || {
+                let next = next.clone();
+                async move { next.lock().await.pop().unwrap() }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let path = home.path().join("example.partial");
+        let journal = br#"{"part":4,"size":14,"source":"abc","done":[0],"have":{"2":2}}"#;
+        fs::write(&path, b"abcd....ij....").await.unwrap();
+        fs::write(marker(&path), journal).await.unwrap();
+        let run = Transfer {
+            public: false,
+            app: &app,
+            path: &path,
+            url,
+            key: "",
+            stop: None,
+            size: None,
+            part: 4,
+            journal: Mutex::new(Journal::default()),
+            replace: AtomicBool::new(true),
+        };
+        run.retry(0, false).await.unwrap_err();
+        assert!(answers.lock().await.is_empty());
+        assert_eq!(fs::read(&path).await.unwrap(), b"abcd....ij....");
+        assert_eq!(fs::read(marker(&path)).await.unwrap(), journal);
+        // Once one does answer, its bytes are the file, and the old journal is gone.
+        answers.lock().await.push((StatusCode::OK, "whole"));
+        run.retry(0, false).await.unwrap();
+        assert_eq!(fs::read(&path).await.unwrap(), b"whole");
+        assert!(!unfinished(&path).await);
         server.abort();
     }
 }

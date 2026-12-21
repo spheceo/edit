@@ -218,7 +218,7 @@ fn covers(project: &Project, ours: impl Fn(&Clip) -> bool) -> (usize, Vec<[f64; 
 }
 
 /// The media the timeline uses.
-fn used_ids(project: &Project) -> HashSet<&str> {
+pub(crate) fn used_ids(project: &Project) -> HashSet<&str> {
     project
         .clips
         .iter()

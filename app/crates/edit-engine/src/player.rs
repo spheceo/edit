@@ -1758,9 +1758,7 @@ impl Player {
     /// Where the player is, and how playing went since the last ask.
     pub fn position(&mut self) -> Position {
         self.land(false);
-        let frame = self
-            .clock_position()
-            .unwrap_or_else(|| self.drawn.unwrap_or(0) as f64);
+        let frame = resting_at(self.clock_position(), self.at, self.drawn);
         let mut report = std::mem::take(&mut self.report);
         if let Some(feed) = &self.sound.feed {
             let starved = feed.speaker.state().starved;
@@ -2136,9 +2134,16 @@ fn decoded_for(decoded: (u32, u32), layer: (u32, u32), playing: bool) -> ((u32, 
     }
 }
 
+/// Where the playhead is: the clock's position playing, else the frame it was last put on, whether or not its picture
+/// has come. Read off the picture, a play that had just ended said frame 0 until its last picture was decoded, and the
+/// page paused at the start.
+fn resting_at(clock: Option<f64>, at: Option<i64>, drawn: Option<i64>) -> f64 {
+    clock.unwrap_or_else(|| at.or(drawn).unwrap_or(0) as f64)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decoded_for, speaker_dead, SPEAKER_DEAD};
+    use super::{decoded_for, resting_at, speaker_dead, SPEAKER_DEAD};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -2155,6 +2160,16 @@ mod tests {
         assert!(speaker_dead(Some(still), 900, later(500) + SPEAKER_DEAD, || false).is_none());
         // Nothing played for long, but the engine runs (a play held, short of sound): never taken for dead.
         assert!(speaker_dead(Some(still), 900, later(9000), || true).is_some());
+    }
+
+    #[test]
+    fn a_play_that_ended_says_its_last_frame_before_that_frame_has_a_picture() {
+        // `tick` at mark-out: the last frame asked for, nothing on screen counted as drawn yet.
+        assert_eq!(resting_at(None, Some(89), None), 89.0);
+        // A seek still being read rests on the frame asked for, not the picture still up.
+        assert_eq!(resting_at(None, Some(40), Some(12)), 40.0);
+        assert_eq!(resting_at(Some(41.5), Some(41), Some(40)), 41.5);
+        assert_eq!(resting_at(None, None, None), 0.0);
     }
 
     #[test]

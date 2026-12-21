@@ -1738,20 +1738,31 @@ fn ripple_range(project: &mut Project, clip: &edit_core::Clip, frames: i64, sour
 /// Lays out again every placed range at its words (after a transcript came in): each footage clip's in and out
 /// moved to its cut, what follows rippled. What changed.
 pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
-    realign_ranges(app, id, None).await
+    let live = app.store.get(id).ok_or("no such project")?;
+    let heard = hear(app, &live.project, None).await;
+    let (_, changed) = app
+        .store
+        .update(id, "agent", |project| Ok(recut(project, &heard, None)))?;
+    Ok(changed)
 }
 
-pub(crate) async fn realign_ranges(
+/// What `recut` lines ranges up with, by media id: its words, and their waveform.
+#[derive(Default)]
+pub(crate) struct Heard {
+    words: HashMap<String, Vec<Word>>,
+    waveforms: HashMap<String, Vec<u8>>,
+}
+
+/// The words under the project's placed ranges, or under `only` these clips' (transcribed now if they weren't).
+pub(crate) async fn hear(
     app: &Arc<App>,
-    id: &str,
+    project: &Project,
     only: Option<&HashSet<String>>,
-) -> Result<Vec<Value>, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
-    let mut heard: HashMap<String, Vec<Word>> = HashMap::new();
-    let mut waveforms = HashMap::new();
+) -> Heard {
+    let mut heard = Heard::default();
     let began = Instant::now();
     let mut checked = HashSet::new();
-    for block in live.project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script.iter().flat_map(|script| &script.blocks) {
         let ScriptBlock::Footage {
             media: Some(media),
             words,
@@ -1766,7 +1777,7 @@ pub(crate) async fn realign_ranges(
         {
             continue;
         }
-        if let Some(item) = live.project.media(media) {
+        if let Some(item) = project.media(media) {
             let words = if only.is_some() {
                 words_for(app, &item.path, item.has_audio, began).await
             } else {
@@ -1774,102 +1785,115 @@ pub(crate) async fn realign_ranges(
             };
             if let Some(words) = words {
                 if let Ok(peaks) = std::fs::read(app.media.paths(&item.path).peaks) {
-                    waveforms.insert(media.clone(), peaks);
+                    heard.waveforms.insert(media.clone(), peaks);
                 }
-                heard.insert(media.clone(), words);
+                heard.words.insert(media.clone(), words);
             }
         }
     }
-    let (_, changed) = app.store.update(id, "agent", |project| {
-        if only.is_some() && project.script != live.project.script {
-            return Err("The script changed while preparing its new cuts. Pull the Doc again.".into());
+    heard
+}
+
+/// Moves each placed range (or `only` these clips') to its cut and ripples what follows. What changed.
+pub(crate) fn recut(
+    project: &mut Project,
+    heard: &Heard,
+    only: Option<&HashSet<String>>,
+) -> Vec<Value> {
+    let fps = project.fps();
+    let blocks = project
+        .script
+        .as_ref()
+        .map(|script| script.blocks.clone())
+        .unwrap_or_default();
+    let mut changed = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let ScriptBlock::Footage {
+            start,
+            end,
+            media: Some(media),
+            media_start,
+            words: cue,
+            clip: Some(clip_id),
+            cut: was,
+            label,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        if !only.map_or_else(
+            || cue.is_some() && heard.words.contains_key(media),
+            |clips| clips.contains(clip_id),
+        ) || (only.is_some() && preview::reused_label(label))
+        {
+            continue;
         }
-        let fps = project.fps();
-        let blocks = project
-            .script
+        let offset = media_start.unwrap_or(0.0);
+        let words = heard.words.get(media).map_or(&[][..], Vec::as_slice);
+        let spoken = if cue.is_none() && only.is_some() {
+            spoken_cue(words, start - offset, end - offset)
+        } else {
+            None
+        };
+        let (cut_in, cut_out) = cue
             .as_ref()
-            .map(|script| script.blocks.clone())
-            .unwrap_or_default();
-        let mut changed = Vec::new();
-        for (index, block) in blocks.iter().enumerate() {
-            let ScriptBlock::Footage {
-                start,
-                end,
-                media: Some(media),
-                media_start,
-                words: cue,
-                clip: Some(clip_id),
-                cut: was,
-                label,
-                ..
-            } = block
-            else {
-                continue;
-            };
-            if !only.map_or_else(|| cue.is_some() && heard.contains_key(media), |clips| clips.contains(clip_id))
-                || (only.is_some() && preview::reused_label(label))
-            {
-                continue;
-            }
-            let offset = media_start.unwrap_or(0.0);
-            let words = heard.get(media).map_or(&[][..], Vec::as_slice);
-            let spoken = if cue.is_none() && only.is_some() {
-                spoken_cue(words, start - offset, end - offset)
-            } else {
-                None
-            };
-            let (cut_in, cut_out) = cue.as_ref().or(spoken.as_ref()).map_or((None, None), |cue| {
+            .or(spoken.as_ref())
+            .map_or((None, None), |cue| {
                 align_waveform(
                     words,
-                    waveforms.get(media).map_or(&[][..], Vec::as_slice),
+                    heard.waveforms.get(media).map_or(&[][..], Vec::as_slice),
                     cue,
                     start - offset,
                     end - offset,
                     pads_of(&blocks, index),
                 )
             });
-            let limit = project.media(media).map_or(f64::INFINITY, |item| item.duration + offset);
-            let now = [
-                cut_in.map_or(*start, |at| at + offset).max(offset),
-                cut_out.map_or(*end, |at| at + offset).min(limit),
-            ];
-            if now[1] <= now[0] {
-                continue;
-            }
-            if let Some(ScriptBlock::Footage { cut, .. }) = project
-                .script
-                .as_mut()
-                .and_then(|script| script.blocks.get_mut(index))
-            {
-                *cut = (cut_in.is_some() || cut_out.is_some()).then_some(now);
-            }
-            let Some(clip) = project.clip(clip_id).cloned() else {
-                continue;
-            };
-            let edit_core::ClipContent::Video { source_in, speed, .. } = &clip.content else {
-                continue;
-            };
-            if *speed <= 0.0 {
-                continue;
-            }
-            let new_in = now[0] - offset;
-            let new_out = now[1] - offset;
-            #[allow(clippy::cast_precision_loss)]
-            let old_out = *source_in + clip.duration as f64 / fps * *speed;
-            if (new_in - source_in).abs() < 0.5 / fps && (new_out - old_out).abs() < 0.5 / fps {
-                continue;
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            let frames = (((new_out - new_in) / speed * fps).round() as i64).max(1);
-            let delta = frames - clip.duration;
-            ripple_range(project, &clip, frames, new_in);
-            changed.push(json!({"clip": clip_id, "from": was, "to": now, "frames": delta,
+        let limit = project
+            .media(media)
+            .map_or(f64::INFINITY, |item| item.duration + offset);
+        let now = [
+            cut_in.map_or(*start, |at| at + offset).max(offset),
+            cut_out.map_or(*end, |at| at + offset).min(limit),
+        ];
+        if now[1] <= now[0] {
+            continue;
+        }
+        if let Some(ScriptBlock::Footage { cut, .. }) = project
+            .script
+            .as_mut()
+            .and_then(|script| script.blocks.get_mut(index))
+        {
+            *cut = (cut_in.is_some() || cut_out.is_some()).then_some(now);
+        }
+        let Some(clip) = project.clip(clip_id).cloned() else {
+            continue;
+        };
+        let edit_core::ClipContent::Video {
+            source_in, speed, ..
+        } = &clip.content
+        else {
+            continue;
+        };
+        if *speed <= 0.0 {
+            continue;
+        }
+        let new_in = now[0] - offset;
+        let new_out = now[1] - offset;
+        #[allow(clippy::cast_precision_loss)]
+        let old_out = *source_in + clip.duration as f64 / fps * *speed;
+        if (new_in - source_in).abs() < 0.5 / fps && (new_out - old_out).abs() < 0.5 / fps {
+            continue;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let frames = (((new_out - new_in) / speed * fps).round() as i64).max(1);
+        let delta = frames - clip.duration;
+        ripple_range(project, &clip, frames, new_in);
+        changed.push(json!({"clip": clip_id, "from": was, "to": now, "frames": delta,
                 "first_word_found":cut_in.is_some(), "last_word_found":cut_out.is_some(),
                 "frames_longer":delta, "now":[new_in,new_out], "range":label, "seconds":[source_in,old_out]}));
-        }
-        Ok(changed)
-    })?;
-    Ok(changed)
+    }
+    changed
 }
 
 fn spoken_cue(words: &[Word], from: f64, to: f64) -> Option<[String; 2]> {

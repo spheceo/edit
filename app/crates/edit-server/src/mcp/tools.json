@@ -3529,7 +3529,63 @@
     "name": "add_cut_in"
   },
   {
-    "description": "Look at a coded effect: stills of it at the seconds you give, drawn by the same page the viewer plays, with its length, what a frame costs to play from each of them on this computer (so you know it plays live), and everything its page gets wrong (an error it threw, a rule of the effect contract it breaks). Look after every change, at the moments the change touches: you can't see the effect any other way. The pictures come in the order of `times`. every_frame: each frame of a stretch (start\u2013end, at most 48), for what moves between frames (a shimmer, a jitter, an ease): 24 frames or more are looked at frame by frame for you, and you get what moves and what moves wrongly in words with the frames that show it (detail \"full\": every frame yourself); beside {media_id, start}: each frame next to the reference's at the same moment (at most 24); grid: a lettered grid over both, to say where things sit; zoom: a region at full size; detail \"full\": stills at the frame's size.",
+    "description": "Inspect or change a project graphic through its spec. Omit values to read. Send only the needed values, then check the rendered result with preview or look_at_effect. Changes stay in this project. Use add_effect again after length changes.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "description": "The effect: its folder's name under effects/.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        },
+        "detail": {
+          "description": "content (default) gives editable values. controls adds types, limits, timing and composition. source explicitly reads renderer code as a last resort.",
+          "type": "string",
+          "enum": [
+            "content",
+            "controls",
+            "source"
+          ]
+        },
+        "field": {
+          "description": "Focus on one field or nested item, e.g. windows.0 or lines.12 (zero-based).",
+          "type": "string"
+        },
+        "values": {
+          "description": "Only fields to change, e.g. {\"date\":\"May 5, 2024\"}, {\"windows.0.x\":0.43} or {\"files.avatar\":{\"media_id\":\"m7\"}}. For a video still include time in seconds. Use field.- to append one item.",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "revision": {
+          "description": "The revision from the last settings read. Send it to prevent overwriting a newer edit.",
+          "type": "string"
+        },
+        "preview": {
+          "description": "Include rendered stills and diagnostics in this reply after setup. No second model is called.",
+          "type": "boolean"
+        },
+        "times": {
+          "description": "Seconds to preview, up to eight. Implies preview.",
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0
+          },
+          "minItems": 1,
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "effect_settings"
+  },
+  {
+    "description": "Look at a coded effect: stills of it at the seconds you give, drawn by the same page the viewer plays, with its length, what a frame costs to play from each of them on this computer (so you know it plays live), and everything its page gets wrong (an error it threw, a rule of the effect contract it breaks). Look after every change, at the moments the change touches: you can't see the effect any other way. The pictures come in the order of `times`. every_frame: each frame of a stretch (start–end, at most 48), for what moves between frames (a shimmer, a jitter, an ease): contact sheets by default, with no second model call; beside {media_id, start}: each frame next to the reference's at the same moment (at most 24); grid: a lettered grid over both, to say where things sit; zoom: a region at full size; detail \"full\": stills at the frame's size.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -3600,6 +3656,10 @@
               "type": "number"
             }
           }
+        },
+        "opus_review": {
+          "description": "Only on explicit request to use Claude Opus for motion review. Requires Claude access. For a stretch of at least 24 frames. Omit for ordinary visual checks.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -3873,7 +3933,7 @@
     "name": "restore_effect"
   },
   {
-    "description": "Search Edit's library for an effect or a sound to start from. Each comes with its category, when to use it and a brief on how to change it; only what's in use, unless you ask for what was put away. Look here before writing one from nothing. kind font lists the team's fonts, each there in every effect by its family name. Lists what this channel's edit style has of its own. With name: that one's note, brief and code to see how the team builds such a thing, or an audio-file sound's metadata.",
+    "description": "Search Edit's library for an effect or a sound to start from. Each comes with its category, when to use it and a brief on how to change it; only what's in use, unless you ask for what was put away. Look here before writing one from nothing. kind font lists the team's fonts, each there in every effect by its family name. Lists what this channel's edit style has of its own. With a name, inspect an effect’s content settings, a coded sound’s page, or an audio file’s metadata.",
     "inputSchema": {
       "properties": {
         "archived": {
@@ -3898,7 +3958,20 @@
           "type": "string"
         },
         "name": {
-          "description": "One effect or sound to read: its note, brief and its page's code, for how it's made (not brought into the project).",
+          "description": "Read one effect or sound without importing it.",
+          "type": "string"
+        },
+        "detail": {
+          "description": "content (default) gives editable values. controls adds types, limits, timing and composition. source explicitly reads renderer code as a last resort.",
+          "type": "string",
+          "enum": [
+            "content",
+            "controls",
+            "source"
+          ]
+        },
+        "field": {
+          "description": "Focus on one field or nested item, e.g. windows.0 or lines.12 (zero-based).",
           "type": "string"
         }
       },
@@ -3910,7 +3983,7 @@
     "name": "library"
   },
   {
-    "description": "Bring an effect or a sound from Edit's library into this project. A coded effect or sound's files become a folder of yours (effects/<as>/) to place or change; a coded sound then needs make_sound. An audio-file sound saved from project media comes straight into this project's media, with its taught default source_in and volume_db in the reply; place it as an audio clip.",
+    "description": "Bring an effect or a sound from Edit's library into this project. A coded effect or sound's files become a folder of yours (effects/<as>/) to place or change; a coded sound then needs make_sound. An audio-file sound saved from project media comes straight into this project's media, with its taught default source_in and volume_db in the reply; place it as an audio clip. For an effect, supply values to populate this copy immediately. Preview once the required media and footage are ready, then add_effect.",
     "inputSchema": {
       "properties": {
         "as": {
@@ -3937,6 +4010,29 @@
         "version": {
           "description": "An older version (default the one in use).",
           "type": "integer"
+        },
+        "values": {
+          "description": "Only fields to change, e.g. {\"date\":\"May 5, 2024\"}, {\"windows.0.x\":0.43} or {\"files.avatar\":{\"media_id\":\"m7\"}}. For a video still include time in seconds. Use field.- to append one item.",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "revision": {
+          "description": "The revision from the last settings read. Send it to prevent overwriting a newer edit.",
+          "type": "string"
+        },
+        "preview": {
+          "description": "Include rendered stills and diagnostics in this reply after setup. No second model is called.",
+          "type": "boolean"
+        },
+        "times": {
+          "description": "Seconds to preview, up to eight. Implies preview.",
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0
+          },
+          "minItems": 1,
+          "maxItems": 8
         }
       },
       "required": [
@@ -4014,6 +4110,15 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "base_version": {
+          "description": "Only for an intentional update of the same effect. Give the exact latest version. A new effect needs a fresh name.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "allow_override": {
+          "description": "Only for a teacher's intentional same-name variation across a channel and its group.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -4252,6 +4357,15 @@
               "said": {
                 "description": "What the person said of it, in their words",
                 "type": "string"
+              },
+              "base_version": {
+                "description": "Only for an intentional update of the same effect. Give the exact latest version. A new effect needs a fresh name.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "allow_override": {
+                "description": "Only for a teacher's intentional same-name variation across a channel and its group.",
+                "type": "boolean"
               }
             },
             "required": [

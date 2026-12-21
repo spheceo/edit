@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent_library::{self as library, Item, Version};
-use crate::effect_tools::{text, Answer, Call, Content};
+use crate::effect_tools::{settings, text, Answer, Call, Content};
 use crate::effects::{self, fonts};
 use crate::lanes;
 use crate::skills::{self, Keeping};
@@ -283,10 +283,12 @@ fn for_library(dir: &Path) -> Result<(), String> {
 }
 
 /// Notes that the folder `dir` is library item `name`.
-fn note_from(dir: &Path, name: &str) -> Result<(), String> {
+fn note_from(dir: &Path, name: &str, version: &Version) -> Result<(), String> {
     crate::files::write_atomic(
         &dir.join(effects::FROM),
-        json!({ "name": name }).to_string().as_bytes(),
+        json!({ "name": name, "key":version.key, "n":version.n })
+            .to_string()
+            .as_bytes(),
     )
     .map_err(|error| error.to_string())
 }
@@ -332,6 +334,16 @@ fn normal(path: &str) -> String {
     parts.join("/")
 }
 
+fn entry_in(dir: &Path, sound: bool) -> &'static str {
+    if sound {
+        SOUND_ENTRY
+    } else if !dir.join(effects::ENTRY).is_file() && dir.join(effects::FAST_ENTRY).is_file() {
+        effects::FAST_ENTRY
+    } else {
+        effects::ENTRY
+    }
+}
+
 /// What of a folder is kept, and what's left out (with its size).
 pub struct Needed {
     pub keep: Vec<String>,
@@ -364,7 +376,19 @@ pub fn needed(dir: &Path, entry: &str, also: &[String]) -> Result<Needed, String
             queue.push_back(path.clone());
         }
     }
+    let has_settings =
+        matches!(entry, effects::ENTRY | effects::FAST_ENTRY) && settings::managed(dir);
     for (path, _) in &all {
+        // Sidecars describe the instance. Their defaults may name example
+        // assets that are no longer in use, so don't follow those references.
+        if has_settings
+            && matches!(
+                path.as_str(),
+                edit_effect_spec::SPEC | edit_effect_spec::VALUES
+            )
+        {
+            keep.insert(path.clone());
+        }
         if base_name(path).starts_with('.')
             && !path.contains('/')
             && path != effects::FROM
@@ -965,7 +989,7 @@ pub async fn library_tool(call: Call) -> Answer {
         .unwrap_or_default();
     let here = place_here(app, project).await;
     if args.get("name").is_some_and(Value::is_string) && kind != "font" {
-        return read_one(app, kind, &library_name(args.get("name"), "name")?, &here).await;
+        return read_one(&call, kind, &library_name(args.get("name"), "name")?, &here).await;
     }
     let all = library::list(app, kind, args.get("archived") == Some(&Value::Bool(true))).await?;
     let listed: Vec<Item> = if kind == "font" {
@@ -1075,8 +1099,10 @@ pub async fn library_tool(call: Call) -> Answer {
     Ok(text(format!("{}{elsewhere}", lines.join("\n"))))
 }
 
-/// One item read for how it's made, not brought in: its note and brief, then its page's code.
-async fn read_one(app: &Arc<App>, kind: &str, name: &str, here: &[String]) -> Answer {
+/// Read only settings sources by default. No media or renderer source in the
+/// conversation unless the agent explicitly asks for the implementation.
+async fn read_one(call: &Call, kind: &str, name: &str, here: &[String]) -> Answer {
+    let app = &call.app;
     let found = skills::for_place(&library::list(app, kind, false).await?, here)
         .into_iter()
         .find(|one| one.name == name)
@@ -1108,24 +1134,49 @@ async fn read_one(app: &Arc<App>, kind: &str, name: &str, here: &[String]) -> An
     let scratch = effects::Scratch::new(&app.store.cache_dir(), "library-read")
         .map_err(|error| error.to_string())?;
     let into = scratch.path().join("item");
-    let version = library::fetch_into(app, &found.key, Some(found.current), &into).await?;
-    let entry = into.join(if kind == "template" {
-        effects::ENTRY
-    } else {
+    let version = listed.as_ref().ok_or("Missing library version")?;
+    let files = version.files.as_ref().ok_or("Missing library files")?;
+    if kind == "template" && string(&call.args, "detail") != Some("source") {
+        let inputs = files
+            .iter()
+            .filter(|f| edit_effect_spec::INPUTS.contains(&f.path.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        library::get_files(app, &inputs, &into).await?;
+        let view = settings::inspect(call, &into, files).await?;
+        return Ok(text(format!(
+            "{} (version {}, latest {}, {}): {}\n{}\n{}",
+            found.name,
+            version.n,
+            found.latest,
+            skills::origin_of(&found.key, here),
+            found.note.as_deref().unwrap_or_default(),
+            found.brief.as_deref().unwrap_or_default(),
+            view
+        )));
+    }
+    let entry = if kind == "sound" {
         SOUND_ENTRY
-    });
-    let code = if version.is_some() {
-        std::fs::read_to_string(&entry).unwrap_or_default()
     } else {
-        String::new()
+        effects::ENTRY
     };
-    let files: Vec<String> = version
-        .as_ref()
-        .and_then(|one| one.files.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|file| file.path)
-        .filter(|path| path != effects::ENTRY && path != SOUND_ENTRY)
+    let page = files
+        .iter()
+        .find(|f| f.path == entry)
+        .or_else(|| {
+            files
+                .iter()
+                .find(|f| kind == "template" && f.path == effects::FAST_ENTRY)
+        })
+        .ok_or_else(|| format!("{name} has no {entry}"))?;
+    library::get_files(app, std::slice::from_ref(page), &into).await?;
+    let code = tokio::fs::read_to_string(into.join(&page.path))
+        .await
+        .map_err(|e| e.to_string())?;
+    let files: Vec<String> = files
+        .iter()
+        .filter(|file| file.path != page.path)
+        .map(|file| file.path.clone())
         .collect();
     let most = 60_000;
     let beside = if files.is_empty() {
@@ -1155,9 +1206,7 @@ async fn read_one(app: &Arc<App>, kind: &str, name: &str, here: &[String]) -> An
     Ok(text(format!(
         "{} (version {}; {}) [{}]: {}{}{beside}\n\n{shown}",
         found.name,
-        version
-            .as_ref()
-            .map_or_else(|| "?".to_owned(), |one| one.n.to_string()),
+        version.n,
         skills::origin_of(&found.key, here),
         found.category.as_deref().unwrap_or("no category"),
         found.note.as_deref().unwrap_or_default(),
@@ -1260,6 +1309,9 @@ pub async fn use_from_library(call: Call) -> Answer {
     project_of(app, project)?;
     cloud_on(app)?;
     let kind = kind_arg(args.get("kind"))?;
+    if kind != "template" && args.get("values").is_some_and(|v| !v.is_null()) {
+        return Err("values is for video effects".into());
+    }
     if kind == "font" {
         return Err("a font in the library is there in every effect already, by its family name (library kind font lists them): nothing to bring in".to_owned());
     }
@@ -1313,10 +1365,31 @@ pub async fn use_from_library(call: Call) -> Answer {
             "there's a folder called {as_name} already: give another with as"
         ));
     }
-    let from = library::fetch_into(app, &found.key, Some(n.unwrap_or(found.current)), &into)
-        .await?
-        .ok_or_else(missing)?;
-    note_from(&into, &name)?;
+    let from = listed;
+    let parent = into.parent().ok_or("Missing effects directory")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let stage = tempfile::Builder::new()
+        .prefix(".import-")
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
+    let fresh = stage.path().join("item");
+    library::get_files(app, from.files.as_deref().ok_or_else(missing)?, &fresh).await?;
+    note_from(&fresh, &name, &from)?;
+    let view = if kind == "template" {
+        settings::prepare(&call, &as_name, &fresh, true).await?
+    } else {
+        String::new()
+    };
+    {
+        let gate = library::save_gate(app.store.home(), &library::effect_key(project, &as_name));
+        let _lock = gate.lock().await;
+        if into.try_exists().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "{as_name} already exists. Pick another name with as."
+            ));
+        }
+        std::fs::rename(&fresh, &into).map_err(|e| e.to_string())?;
+    }
     let expected = given(&into);
     let footage: Vec<(&String, &Value)> = expected
         .iter()
@@ -1356,7 +1429,7 @@ pub async fn use_from_library(call: Call) -> Answer {
             names.join(", ")
         )
     };
-    Ok(text(format!(
+    let summary = format!(
         "effects/{as_name}/ is {name} (version {}, {} files): yours to change.{give}{}",
         from.n,
         from.files.as_ref().map_or(0, Vec::len),
@@ -1365,7 +1438,11 @@ pub async fn use_from_library(call: Call) -> Answer {
         } else {
             " Look at it, then add_effect."
         }
-    )))
+    );
+    if kind == "template" {
+        return settings::with_preview(&call, &as_name, format!("{summary}\n{view}")).await;
+    }
+    Ok(text(summary))
 }
 
 // ── save_to_library ──
@@ -1384,6 +1461,81 @@ fn reason_of(args: &Value) -> Option<String> {
     string(args, "reason")
         .filter(|reason| !reason.is_empty())
         .map(str::to_owned)
+}
+
+/// A group save also affects the channels inheriting it. Two unrelated
+/// channels can intentionally use the same slug. An existing item in the
+/// destination is a new version only with the exact version being replaced.
+fn template_publication(
+    all: &[Item],
+    place: &str,
+    related: &[String],
+    name: &str,
+    args: &Value,
+) -> Result<u64, String> {
+    let named = all
+        .iter()
+        .filter(|item| item.kind == "template" && item.name == name);
+    let own = named
+        .clone()
+        .find(|item| library::own_place_of(&item.key) == Some(place));
+    let expected = own.map_or(0, |item| item.latest);
+    let base = args
+        .get("base_version")
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_u64().ok_or("base_version must be a version number"))
+        .transpose()?
+        .unwrap_or(0);
+    if expected != base {
+        return Err(if expected == 0 {
+            format!("{name} has no version here. Check the destination and name before saving.")
+        } else {
+            format!("{name} already exists here (latest version {expected}). Use another name with as, or base_version {expected} only to deliberately publish the next version of this design.")
+        });
+    }
+    let intentional_variation = string(args, "for") == Some("channel")
+        && args.get("allow_override") == Some(&Value::Bool(true));
+    if own.is_none_or(|item| item.archived) && !intentional_variation {
+        if let Some(item) = named.filter(|item| !item.archived).find(|item| {
+            library::own_place_of(&item.key)
+                .is_some_and(|p| p != place && related.iter().any(|r| r == p))
+        }) {
+            return Err(format!("{name} is already used in this channel or its group (version {}). Use a distinct name with as. For an intentional channel variation, specify for channel and allow_override true.",item.current));
+        }
+    }
+    Ok(expected)
+}
+
+async fn template_base(
+    app: &App,
+    project: &str,
+    place: &str,
+    name: &str,
+    args: &Value,
+) -> Result<u64, String> {
+    let channel = channel_of(app, project).ok_or(NO_CHANNEL)?;
+    let mut related = skills::places_of(&channel, "edit");
+    if let Some(group) = app.channels.group_of(&channel) {
+        let parent = crate::channels::lane_key(crate::channels::key_of(&group), "edit");
+        if place == parent {
+            if let Some(channels) = group.get("channels").and_then(Value::as_array) {
+                related.extend(
+                    channels
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|c| crate::channels::lane_key(c, "edit")),
+                );
+            }
+        }
+        related.push(parent);
+    }
+    template_publication(
+        &library::list(app, "template", true).await?,
+        place,
+        &related,
+        name,
+        args,
+    )
 }
 
 pub async fn save_to_library(call: Call) -> Answer {
@@ -1452,11 +1604,7 @@ pub async fn save_to_library(call: Call) -> Answer {
         return Err("name is required: the effect's folder under effects/ (or give media_id for an audio file)".to_owned());
     }
     let dir = effects::folder(&app.store, project, &name)?;
-    let entry = if kind == "template" {
-        effects::ENTRY
-    } else {
-        SOUND_ENTRY
-    };
+    let entry = entry_in(&dir, kind == "sound");
     if !dir.join(entry).is_file() {
         return Err(format!("effects/{name}/ has no {entry}"));
     }
@@ -1483,11 +1631,19 @@ pub async fn save_to_library(call: Call) -> Answer {
                     .to_owned(),
             ),
         };
-    for_library(&dir)?;
-    let files = needed(&dir, entry, &also)?;
     place_here(app, project).await;
     let (place, words) = kept_in(app, project, args.get("for"))?;
+    let latest = if kind == "template" {
+        let base = template_base(app, project, &place, &as_name, args).await?;
+        settings::ensure(&call, &name, &dir).await?;
+        Some(base)
+    } else {
+        None
+    };
+    for_library(&dir)?;
+    let files = needed(&dir, entry, &also)?;
     let saving = library::Saving {
+        latest,
         category: Some(line(args, "category", 40)?),
         note: Some(line(args, "note", 160)?),
         brief: Some(line(args, "brief", 240)?),
@@ -2138,15 +2294,9 @@ pub async fn draft_teaching(call: Call) -> Answer {
         } else {
             "effect"
         };
-        let entry = if kind == "sound" {
-            SOUND_ENTRY
-        } else {
-            effects::ENTRY
-        };
-        if !effects::folder(&app.store, project, &name)?
-            .join(entry)
-            .is_file()
-        {
+        let dir = effects::folder(&app.store, project, &name)?;
+        let entry = entry_in(&dir, kind == "sound");
+        if !dir.join(entry).is_file() {
             return Err(format!(
                 "effects/{name}/ has no {entry}: draft an effect built in this project"
             ));
@@ -2166,6 +2316,8 @@ pub async fn draft_teaching(call: Call) -> Answer {
             at: now_ms,
             as_: as_name,
             for_: for_of(given.get("for"))?,
+            base_version: given.get("base_version").and_then(Value::as_u64),
+            allow_override: given.get("allow_override").and_then(Value::as_bool),
             asked: None,
         };
         let at = now.effects.iter().position(|one| one.name == name);
@@ -2326,6 +2478,8 @@ pub async fn teach_drafted(call: Call) -> Answer {
             "category": one.category,
             "note": one.note,
             "brief": one.brief,
+            "base_version": one.base_version,
+            "allow_override":one.allow_override,
             "reason": one.said,
         });
         if let Some(fields) = given.as_object_mut() {
@@ -2465,6 +2619,44 @@ pub async fn intro_sounds(app: &Arc<App>, project: &edit_core::Project) -> Vec<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effect_names_are_unique_across_the_visible_edit_style() {
+        let one = |place: &str| {
+            serde_json::from_value::<Item>(json!({
+                "key":library::own_key("template", place, "date"),
+                "kind":"template", "name":"date", "current":2, "latest":3
+            }))
+            .unwrap()
+        };
+        let related = ["channel".to_owned(), "group".to_owned()];
+        let save = |all: &[Item], place: &str, args: Value| {
+            template_publication(all, place, &related, "date", &args)
+        };
+        assert_eq!(save(&[one("other")], "channel", json!({})), Ok(0));
+        let inherited = [one("group")];
+        assert!(save(&inherited, "channel", json!({"for":"channel"})).is_err());
+        assert!(save(&inherited, "channel", json!({"base_version":3})).is_err());
+        assert_eq!(
+            save(
+                &inherited,
+                "channel",
+                json!({"for":"channel","allow_override":true})
+            ),
+            Ok(0)
+        );
+        let existing = [one("channel")];
+        assert!(save(&existing, "group", json!({})).is_err());
+        assert!(save(&existing, "group", json!({"allow_override":true})).is_err());
+        assert!(save(
+            &existing,
+            "channel",
+            json!({"for":"channel","allow_override":true})
+        )
+        .is_err());
+        assert!(save(&existing, "channel", json!({"base_version":2})).is_err());
+        assert_eq!(save(&existing, "channel", json!({"base_version":3})), Ok(3));
+    }
 
     #[test]
     fn a_folder_keeps_what_its_page_names() {

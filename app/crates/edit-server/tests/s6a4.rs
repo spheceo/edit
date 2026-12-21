@@ -65,12 +65,14 @@ struct Kept {
     note: Option<String>,
     archived: bool,
     current: u64,
-    /// Each version: its words (a lesson's) and reason.
-    versions: Vec<(Option<String>, String)>,
+    versions: Vec<Value>,
 }
 
 #[derive(Default)]
 struct World {
+    base: String,
+    objects: BTreeMap<String, Vec<u8>>,
+    downloads: Vec<String>,
     /// Each Convex call: its path and args.
     convex: Vec<(String, Value)>,
     library: BTreeMap<String, Kept>,
@@ -120,8 +122,8 @@ fn item_json(key: &str, kept: &Kept) -> Value {
 }
 
 fn version_json(key: &str, kept: &Kept, n: u64) -> Value {
-    let (text, reason) = kept.versions[(n - 1) as usize].clone();
-    json!({ "key": key, "n": n, "text": text, "reason": reason, "at": 1.0 })
+    let version = &kept.versions[(n - 1) as usize];
+    json!({ "key": key, "n": n, "text": version["text"], "reason": version["reason"], "files": version["files"], "at": 1.0 })
 }
 
 fn answer(world: &mut World, path: &str, args: &Value) -> Result<Value, String> {
@@ -178,10 +180,7 @@ fn answer(world: &mut World, path: &str, args: &Value) -> Result<Value, String> 
                     return Err("a newer version is kept: read the latest".to_owned());
                 }
             }
-            kept.versions.push((
-                args["text"].as_str().map(str::to_owned),
-                args["reason"].as_str().unwrap_or_default().to_owned(),
-            ));
+            kept.versions.push(args.clone());
             if let Some(note) = args["note"].as_str() {
                 kept.note = Some(note.to_owned());
             }
@@ -218,15 +217,53 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
     }
 }
 
+async fn r2(
+    State(world): State<Shared>,
+    axum::extract::Path(op): axum::extract::Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let world = world.lock().unwrap();
+    let key = body["key"].as_str().unwrap();
+    Json(match op.as_str() {
+        "url" => json!({"url":format!("{}/objects/{key}",world.base)}),
+        "head" => match world.objects.get(key) {
+            Some(bytes) => json!({"exists":true,"size":bytes.len()}),
+            None => json!({"exists":false}),
+        },
+        _ => panic!("unexpected R2 operation: {op}"),
+    })
+}
+
+async fn put_object(
+    State(world): State<Shared>,
+    axum::extract::Path(key): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    world.lock().unwrap().objects.insert(key, body.to_vec());
+    StatusCode::OK
+}
+
+async fn get_object(
+    State(world): State<Shared>,
+    axum::extract::Path(key): axum::extract::Path<String>,
+) -> Vec<u8> {
+    let mut world = world.lock().unwrap();
+    world.downloads.push(key.clone());
+    world.objects[&key].clone()
+}
+
 async fn mock() -> (String, Shared) {
     let world: Shared = Arc::default();
     let router = Router::new()
         .route("/v1/transcribe", post(transcribe))
         .route("/health", get(health))
         .route("/v1/cloud/convex", post(convex))
+        .route("/v1/cloud/r2/{op}", post(r2))
+        .route("/objects/{*key}", get(get_object).put(put_object))
         .with_state(Arc::clone(&world));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    world.lock().unwrap().base = base.clone();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -976,6 +1013,136 @@ async fn a_channel_keeps_its_lessons_drafts_and_add_ons() {
     assert!(
         calls.iter().any(|path| path == "edit:archiveLibrary"),
         "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn effect_specs_round_trip_through_the_library_and_project_tools() {
+    let home = Home::new();
+    let (base, world) = mock().await;
+    let client = open(&home, &base);
+    let asked = claude(&client);
+    let id = client.new_project("Graphics").await;
+    client
+        .app
+        .store
+        .update(&id, "test", |project| {
+            project.channel = Some("case-files".into());
+            Ok(())
+        })
+        .unwrap();
+    let root = edit_server::effects::root(&client.app.store, &id);
+    let source = root.join("date");
+    std::fs::create_dir_all(&source).unwrap();
+    let page = r#"<script>const SETTINGS={date:'May 3', x:0.25, picture:"a.png"};
+        window.duration=2; window.ready=Promise.resolve();
+        window.seek=()=>{document.body.textContent=SETTINGS.date};</script>"#;
+    std::fs::write(source.join("scene.html"), page).unwrap();
+    std::fs::write(source.join("a.png"), "picture").unwrap();
+    let save = json!({"kind":"effect","name":"date","category":"titles","note":"The date","brief":"Set date to the day in the story"});
+    ok(&client, &id, "save_to_library", save.clone()).await;
+    assert_eq!(
+        std::fs::read_to_string(source.join("scene.html")).unwrap(),
+        page
+    );
+    for file in ["spec.json", "values.json"] {
+        assert!(source.join(file).is_file());
+    }
+    let read = json!({"kind":"effect","name":"date"});
+    let said = ok(&client, &id, "library", read.clone()).await;
+    assert!(
+        said.contains("May 3") && !said.contains("window.seek") && !said.contains("0.25"),
+        "{said}"
+    );
+    assert_eq!(
+        world.lock().unwrap().downloads.len(),
+        3,
+        "only page and sidecars, no picture"
+    );
+    let full = ok(
+        &client,
+        &id,
+        "library",
+        json!({"name":"date","kind":"effect","detail":"source"}),
+    )
+    .await;
+    assert!(full.contains("window.seek"));
+    let failed = refused(
+        &client,
+        &id,
+        "use_from_library",
+        json!({"kind":"effect","name":"date","as":"event","values":{"picture":"missing.jpg"}}),
+    )
+    .await;
+    assert!(failed.contains("missing.jpg"), "{failed}");
+    let event = root.join("event");
+    assert!(
+        !event.exists(),
+        "failed setup cannot leave half an instance"
+    );
+    let imported = ok(
+        &client,
+        &id,
+        "use_from_library",
+        json!({"kind":"effect","name":"date","as":"event","values":{"date":"May 6"}}),
+    )
+    .await;
+    assert!(!imported.contains("window.seek") && imported.contains("May 6"));
+    assert_eq!(
+        std::fs::read_to_string(event.join("a.png")).unwrap(),
+        "picture"
+    );
+    let origin: Value =
+        serde_json::from_slice(&std::fs::read(event.join(edit_server::effects::FROM)).unwrap())
+            .unwrap();
+    assert_eq!(origin["name"], "date");
+    assert_eq!(origin["n"], 1);
+    let inspect = ok(
+        &client,
+        &id,
+        "effect_settings",
+        json!({"name":"event","detail":"controls"}),
+    )
+    .await;
+    let info: Value = serde_json::from_str(&inspect).unwrap();
+    assert_eq!(info["values"]["date"], "May 6");
+    assert_eq!(info["values"]["x"], 0.25);
+    let patch =
+        json!({"name":"event","revision":info["revision"],"values":{"date":"May 7","x":0.8}});
+    ok(&client, &id, "effect_settings", patch.clone()).await;
+    assert!(refused(&client, &id, "effect_settings", patch)
+        .await
+        .contains("changed"));
+    let saved = std::fs::read_to_string(event.join("scene.html")).unwrap();
+    assert!(saved.contains("May 7") && saved.contains("0.8"));
+    assert_eq!(
+        std::fs::read_to_string(source.join("scene.html")).unwrap(),
+        page
+    );
+    assert!(refused(&client, &id, "save_to_library", save.clone())
+        .await
+        .contains("base_version"));
+    let mut update = save;
+    update["name"] = json!("event");
+    update["as"] = json!("date");
+    update["base_version"] = json!(1);
+    ok(&client, &id, "save_to_library", update.clone()).await;
+    assert!(refused(&client, &id, "save_to_library", update)
+        .await
+        .contains("latest version 2"));
+    let latest = ok(&client, &id, "library", read).await;
+    assert!(latest.contains("May 7"), "{latest}");
+    let first = ok(
+        &client,
+        &id,
+        "use_from_library",
+        json!({"kind":"effect","name":"date","as":"original","version":1}),
+    )
+    .await;
+    assert!(first.contains("May 3"), "{first}");
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "reading and changing settings never calls another model"
     );
 }
 

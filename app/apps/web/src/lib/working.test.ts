@@ -46,6 +46,8 @@ test("Edit V2's steps say what they did, a group by its kinds", () => {
   const step = (tool: string, args: object) => ({ id: tool, kind: "tool", tool, text: "", status: "done", detail: JSON.stringify(args) }) as const;
   expect(callTitle(step("look_at_media", { media_id: "m1892", start: 18, end: 38, count: 24 }))).toBe("Studied the reference 18–38s");
   expect(callTitle(step("look_at_effect", { name: "paper-board-2", times: [5.6] }))).toBe("Looked at paper-board-2 at 5.6s");
+  expect(callTitle(step("effect_settings", { name: "date" }))).toBe("Checked settings for date");
+  expect(callTitle(step("effect_settings", { name: "date", values: { date: "May 6" } }))).toBe("Updated settings for date");
   expect(callTitle(step("Read", { file_path: "/x/effects/paper-board/scene.html", offset: 47 }))).toBe("Read paper-board/scene.html");
   expect(callTitle(step("Read", { file_path: "/x/frame.png" }))).toBe("Looked at a picture");
   expect(callTitle(step("look_at_found", {}))).toBe("Look at found");

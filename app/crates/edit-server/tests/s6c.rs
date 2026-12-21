@@ -572,7 +572,10 @@ async fn a_fast_effect_is_drawn_live_then_rendered_by_edits_compositor() {
     )
     .await;
     assert!(picture.unwrap_err().contains("is an effect itself"));
-    assert_eq!(effect_tools::TOOLS.len(), 19);
+    assert_eq!(effect_tools::TOOLS.len(), 20);
+    assert!(effect_tools::TOOLS
+        .iter()
+        .any(|(name, _)| *name == "effect_settings"));
 }
 
 /// Project `id`'s export once it's in one of `states`.
@@ -1303,6 +1306,222 @@ async fn cancel_takes_any_body() {
     assert_eq!(answer.json(), json!({ "cancelled": 0 }));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn effect_spec_edits_are_atomic_and_preview_with_the_same_renderer() {
+    let home = Home::new();
+    let server = edit_server::serve(home.config()).await.unwrap();
+    let app = Arc::clone(&server.app);
+    let client = Client {
+        router: edit_server::http::router(Arc::clone(&app)),
+        token: app.api_token.clone().unwrap(),
+        app,
+    };
+    let id = project(&client, "Spec", 320, 180, false).await;
+    let dir = folder(&client, &id, "card");
+    let page = r##"<!doctype html><body style="margin:0"><script>
+        const SETTINGS={title:'One', seconds:2, color:'#cc0000', image:null};
+        window.duration=SETTINGS.seconds;
+        window.ready=Promise.resolve();
+        window.seek=()=>{ document.body.style.background=SETTINGS.color; document.body.textContent=SETTINGS.title; };
+        </script></body>"##;
+    std::fs::write(dir.join("scene.html"), page).unwrap();
+    let before = tool(&client, &id, "effect_settings", json!({"name":"card"}))
+        .await
+        .unwrap();
+    let view: Value = serde_json::from_str(&words(&before)).unwrap();
+    assert_eq!(view["values"]["title"], "One");
+    assert!(view["values"].get("color").is_none());
+    assert!(
+        !dir.join("spec.json").exists(),
+        "a read must not migrate a saved project"
+    );
+    let still = effects::look::clear_still(&client.app, &id, "other").unwrap();
+    let imported = edit_server::import::import_paths(
+        &client.app,
+        &id,
+        &[still.to_string_lossy().into_owned()],
+        false,
+        "test",
+    )
+    .unwrap();
+    let picture = json!({"media_id":imported.added[0]});
+    for times in [json!([-1]), json!([]), json!([0, "invalid"])] {
+        assert!(tool(
+            &client,
+            &id,
+            "effect_settings",
+            json!({
+                "name":"card","values":{"title":"Should not be applied"},"times":times
+            })
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("scene.html")).unwrap(),
+            page
+        );
+    }
+    for values in [
+        json!({"image":picture,"seconds":-1}),
+        json!({"image":"../bad.png"}),
+        json!({"image":{"media_id":"nonexistent"}}),
+        json!({"title":"Replaced","typo":true}),
+    ] {
+        assert!(tool(
+            &client,
+            &id,
+            "effect_settings",
+            json!({"name":"card","values":values})
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("scene.html")).unwrap(),
+            page
+        );
+        assert_eq!(effects::files_in(&dir).unwrap().len(), 1);
+    }
+    let chrome = client.app.effects.browsers.has_chrome();
+    client.app.effects.browsers.use_webkit(None);
+    client.app.effects.browsers.allow_gpu(false);
+    let times = chrome.then_some([0.5, 1.5]);
+    let changed = tool(
+        &client,
+        &id,
+        "effect_settings",
+        json!({
+            "name":"card","revision":view["revision"],
+            "values":{"image":picture,"title":"Two","seconds":3,"color":"#0000cc"},
+            "times":times
+        }),
+    )
+    .await
+    .unwrap();
+    let values: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("values.json")).unwrap()).unwrap();
+    assert!(dir.join(values["image"].as_str().unwrap()).is_file());
+    assert_eq!(values["title"], "Two");
+    assert!(dir.join("spec.json").is_file());
+    let now = tool(&client, &id, "effect_settings", json!({"name":"card"}))
+        .await
+        .unwrap();
+    let fresh: Value = serde_json::from_str(&words(&now)).unwrap();
+    let edit = |title: &str| {
+        tool(
+            &client,
+            &id,
+            "effect_settings",
+            json!({"name":"card","revision":fresh["revision"],"values":{"title":title}}),
+        )
+    };
+    let (a, b) = tokio::join!(edit("A"), edit("B"));
+    assert_ne!(a.is_ok(), b.is_ok(), "only one writer can win");
+    let mut hand = values;
+    hand["title"] = json!("From JSON");
+    std::fs::write(dir.join("values.json"), hand.to_string()).unwrap();
+    let old = std::fs::read_to_string(dir.join("scene.html")).unwrap();
+    let message = tool(&client, &id, "look_at_effect", json!({"name":"card"}))
+        .await
+        .unwrap_err();
+    assert!(message.contains("values.json"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("scene.html")).unwrap(),
+        old
+    );
+    tool(
+        &client,
+        &id,
+        "effect_settings",
+        json!({"name":"card","values":{}}),
+    )
+    .await
+    .unwrap();
+    assert!(std::fs::read_to_string(dir.join("scene.html"))
+        .unwrap()
+        .contains("From JSON"));
+
+    let title = folder(&client, &id, "title");
+    let scene = json!({"width":320,"height":180,"fps":30,"duration":3,
+        "layers":[{"kind":"text","text":"Before"}]});
+    std::fs::write(title.join("scene.json"), scene.to_string()).unwrap();
+    tool(
+        &client,
+        &id,
+        "effect_settings",
+        json!({"name":"title","values":{"layers.0.text":"After"}}),
+    )
+    .await
+    .unwrap();
+    let updated = std::fs::read_to_string(title.join("scene.json")).unwrap();
+    assert!(updated.contains("After"));
+    assert!(title.join("spec.json").is_file());
+    assert!(tool(
+        &client,
+        &id,
+        "effect_settings",
+        json!({"name":"title","values":{"width":321}})
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        std::fs::read_to_string(title.join("scene.json")).unwrap(),
+        updated
+    );
+
+    // A pre-spec compositor effect that uses the same filename still works.
+    let legacy = folder(&client, &id, "legacy-title");
+    std::fs::write(legacy.join("scene.json"), scene.to_string()).unwrap();
+    std::fs::write(legacy.join("values.json"), "user-owned").unwrap();
+    tool(&client, &id, "add_effect", json!({"name":"legacy-title"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(legacy.join("values.json")).unwrap(),
+        "user-owned"
+    );
+    assert!(!legacy.join("spec.json").exists());
+    assert!(tool(
+        &client,
+        &id,
+        "effect_settings",
+        json!({"name":"legacy-title","values":{"duration":1}})
+    )
+    .await
+    .is_err());
+    if chrome {
+        let pictures = changed
+            .iter()
+            .filter_map(|part| match part {
+                Content::Image { data, .. } => Some(data),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(pictures.len(), 2, "{}", words(&changed));
+        if let Some(ffmpeg) = common::ffmpeg() {
+            let image = dir.parent().unwrap().join("preview.jpg");
+            std::fs::write(&image, pictures[0]).unwrap();
+            let frame = std::process::Command::new(ffmpeg)
+                .arg("-i")
+                .arg(image)
+                .args(["-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                frame.status.success(),
+                "{}",
+                String::from_utf8_lossy(&frame.stderr)
+            );
+            assert!(near(middle(&frame.stdout), [0, 0, 204]));
+        }
+        assert!(
+            words(&changed).contains("3.00 s long"),
+            "{}",
+            words(&changed)
+        );
+    }
+    server.stop().await;
+}
+
 /// A page looked at, added and rendered in Chrome (headless, over its DevTools pipe), from a server answering on a
 /// port of its own as Edit's does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1362,6 +1581,7 @@ window.seek = (t) => { document.body.style.background = t < 1 ? "#cc0000" : "#00
     );
 
     placed(&client, &id, "red-card", 60).await;
+    assert!(dir.join("spec.json").is_file() && dir.join("values.json").is_file());
     let started = client
         .post(
             &format!("/api/projects/{id}/effects/render"),

@@ -527,6 +527,7 @@ pub async fn call(
                     .map(str::to_owned)
             };
             let saving = Saving {
+                latest: None,
                 reason: text("reason"),
                 from: None,
                 source: None,

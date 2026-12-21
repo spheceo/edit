@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/edit-core",
+    "crates/edit-effect-spec",
     "crates/edit-clean",
     "crates/edit-render",
     "crates/edit-wasm",
@@ -19,6 +20,7 @@ publish = false
 
 [workspace.dependencies]
 edit-core = { path = "crates/edit-core" }
+edit-effect-spec = { path = "crates/edit-effect-spec" }
 edit-clean = { path = "crates/edit-clean" }
 edit-render = { path = "crates/edit-render" }
 edit-engine = { path = "crates/edit-engine" }

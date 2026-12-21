@@ -4,12 +4,13 @@
 //! its own file tools in the project's effects folder; these do what code can't from there: see the page drawn,
 //! bring a picture of the project's into its folder, put it among the project's media, and the library's versions.
 //!
-//! Each of the 19 is here by its name (`TOOLS`). The library's listing, use, save and putting away by a channel's
+//! Each is here by its name (`TOOLS`). The library's listing, use, save and putting away by a channel's
 //! places, skills and teaching are library_tools.rs's; `effect_footage` and `effect_track` are effect_inputs.rs's.
 //! `make_sound` is effect_sound.rs's and `effect_beneath` effect_beneath.rs's work, answered here.
 //! Reference comparisons use project pixels and the same grid on both sides.
 #[path = "effect_compare.rs"]
 mod compare;
+pub(crate) mod settings;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -108,7 +109,8 @@ macro_rules! handler {
 }
 
 /// Every effect tool by name, in effect_tools.ts's order.
-pub const TOOLS: [(&str, Handler); 19] = [
+pub const TOOLS: [(&str, Handler); 20] = [
+    ("effect_settings", handler!(settings::tool)),
     ("effect_track", handler!(crate::effect_inputs::effect_track)),
     ("effect_beneath", handler!(effect_beneath)),
     ("effect_versions", handler!(effect_versions)),
@@ -320,6 +322,7 @@ async fn house_line(call: &Call, name: &str) -> Result<String, String> {
 }
 async fn look_at_effect(call: Call) -> Answer {
     let name = call.named()?;
+    settings::check_preview(&call, &name).await?;
     if call.given("beside") || call.given("zoom") || call.flag("grid") {
         return compare::compare(&call, &name).await;
     }
@@ -516,7 +519,10 @@ async fn look_at_stretch(call: &Call, name: &str, fps: f64) -> Answer {
     .await?;
     let (sheets, looked, dir) = sheets;
     let mut out = Vec::new();
-    let reading = if looked.stills.len() >= 24 && call.string("detail") != Some("full") {
+    let reading = if call.flag("opus_review")
+        && looked.stills.len() >= 24
+        && call.string("detail") != Some("full")
+    {
         read_motion(
             call,
             first,
@@ -679,6 +685,10 @@ async fn fetch_font(call: Call) -> Answer {
 async fn add_effect(call: Call) -> Answer {
     let name = call.named()?;
     let fps = call.fps()?;
+    let dir = effects::folder(&call.app.store, &call.project, &name)?;
+    if dir.join(effects::ENTRY).is_file() || dir.join(effects::FAST_ENTRY).is_file() {
+        settings::ensure(&call, &name, &dir).await?;
+    }
     let (media, duration) = look::add(&call.app, &call.project, &name).await?;
     let words = house_line(&call, &name).await?;
     let words = if words.is_empty() {
@@ -720,6 +730,69 @@ fn stem_of(given: &str) -> String {
     }
 }
 
+fn picture_into(
+    app: &App,
+    project: &str,
+    dir: &Path,
+    media_id: &str,
+    time: Option<f64>,
+    as_name: Option<&str>,
+) -> Result<(String, u32, u32), String> {
+    let live = app.store.get(project).ok_or("no such project")?;
+    let media = live
+        .project
+        .media
+        .iter()
+        .find(|one| one.id == media_id)
+        .ok_or_else(|| format!("no media {media_id}"))?;
+    if media.kind == edit_core::MediaKind::Audio {
+        return Err(format!("{media_id} is a sound: an effect takes pictures"));
+    }
+    if media.effect.is_some() {
+        return Err(format!("{media_id} is an effect itself"));
+    }
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let stem = stem_of(as_name.unwrap_or(&media.name));
+    if media.kind == edit_core::MediaKind::Image {
+        let extension = Path::new(&media.path).extension().map_or_else(
+            || "png".to_owned(),
+            |extension| extension.to_string_lossy().to_lowercase(),
+        );
+        let file = format!("{stem}.{extension}");
+        std::fs::copy(&media.path, dir.join(&file)).map_err(|error| error.to_string())?;
+        return Ok((file, media.width, media.height));
+    }
+    let Some(time) = time.filter(|time| *time >= 0.0 && *time <= media.duration) else {
+        return Err(format!(
+            "{media_id} is a video: give the second of the frame to take (0 to {})",
+            fixed(media.duration, 2)
+        ));
+    };
+    let file = format!("{stem}.png");
+    let argv: Vec<String> = vec![
+        crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-ss".into(),
+        format!("{time:.3}"),
+        "-i".into(),
+        media.path.clone(),
+        "-frames:v".into(),
+        "1".into(),
+        dir.join(&file).to_string_lossy().into_owned(),
+    ];
+    let done = crate::process::run(&argv, Duration::from_secs(120))
+        .map_err(|error| format!("ffmpeg: {error}"))?;
+    if !done.status.success() || !dir.join(&file).is_file() {
+        return Err(format!(
+            "its frame couldn't be taken: {}",
+            crate::process::last_line(&done.stderr_text(), "ffmpeg stopped")
+        ));
+    }
+    Ok((file, media.width, media.height))
+}
+
 async fn effect_picture(call: Call) -> Answer {
     let name = call.named()?;
     let media_id = call
@@ -734,60 +807,8 @@ async fn effect_picture(call: Call) -> Answer {
     let (app, project) = (Arc::clone(&call.app), call.project.clone());
     let effect = name.clone();
     let (file, width, height) = blocking(move || {
-        let live = app.store.get(&project).ok_or("no such project")?;
-        let media = live
-            .project
-            .media
-            .iter()
-            .find(|one| one.id == media_id)
-            .ok_or_else(|| format!("no media {media_id}"))?;
-        if media.kind == edit_core::MediaKind::Audio {
-            return Err(format!("{media_id} is a sound: an effect takes pictures"));
-        }
-        if media.effect.is_some() {
-            return Err(format!("{media_id} is an effect itself"));
-        }
         let dir = effects::folder(&app.store, &project, &effect)?;
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        let stem = stem_of(as_name.as_deref().unwrap_or(&media.name));
-        if media.kind == edit_core::MediaKind::Image {
-            let extension = Path::new(&media.path).extension().map_or_else(
-                || "png".to_owned(),
-                |extension| extension.to_string_lossy().to_lowercase(),
-            );
-            let file = format!("{stem}.{extension}");
-            std::fs::copy(&media.path, dir.join(&file)).map_err(|error| error.to_string())?;
-            return Ok((file, media.width, media.height));
-        }
-        let Some(time) = time.filter(|time| *time >= 0.0 && *time <= media.duration) else {
-            return Err(format!(
-                "{media_id} is a video: give the second of the frame to take (0 to {})",
-                fixed(media.duration, 2)
-            ));
-        };
-        let file = format!("{stem}.png");
-        let argv: Vec<String> = vec![
-            crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
-            "-v".into(),
-            "error".into(),
-            "-y".into(),
-            "-ss".into(),
-            format!("{time:.3}"),
-            "-i".into(),
-            media.path.clone(),
-            "-frames:v".into(),
-            "1".into(),
-            dir.join(&file).to_string_lossy().into_owned(),
-        ];
-        let done = crate::process::run(&argv, Duration::from_secs(120))
-            .map_err(|error| format!("ffmpeg: {error}"))?;
-        if !done.status.success() {
-            return Err(format!(
-                "its frame couldn't be taken: {}",
-                crate::process::last_line(&done.stderr_text(), "ffmpeg stopped")
-            ));
-        }
-        Ok((file, media.width, media.height))
+        picture_into(&app, &project, &dir, &media_id, time, as_name.as_deref())
     })
     .await?;
     Ok(text(format!(
@@ -1122,7 +1143,7 @@ mod tests {
         assert_eq!(size_text(2_345_678), "2.3 MB");
         assert_eq!(size_text(23_456_789), "23 MB");
         assert_eq!(when(1_797_262_255_000.0), "2026-12-14 15:30");
-        assert_eq!(TOOLS.len(), 19);
+        assert_eq!(TOOLS.len(), 20);
         assert!(starved_tiles("the map's tiles failed to load"));
         assert!(told_of_webgl(format!("x {NO_WEBGL}")).starts_with("THIS COMPUTER'S"));
     }

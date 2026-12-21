@@ -238,6 +238,7 @@ const HQ_STAGES: Record<string, string> = {
   Edit: "Writing the graphic",
   effect_picture: "Bringing a picture in",
   look_at_effect: "Looking at what it made",
+  effect_settings: "Checking graphic settings",
   add_effect: "Placing it",
   add_clip: "Placing it",
   apply_edit_plan: "Placing it",
@@ -301,6 +302,7 @@ export function agentSpot(entries: readonly AgentEntry[], project: Project | nul
         frame = first === undefined ? null : (num(first.start) ?? num(first.at));
         break;
       }
+      case "effect_settings":
       case "look_at_effect":
       case "add_effect":
       case "effect_track":
@@ -310,7 +312,7 @@ export function agentSpot(entries: readonly AgentEntry[], project: Project | nul
       case "make_sound":
         name = typeof a.name === "string" ? a.name : null;
         frame = effectStart(name);
-        if (frame !== null && entry.tool === "look_at_effect") frame += (num(a.start) ?? num(Array.isArray(a.times) ? a.times[0] : null) ?? 0) * fps;
+        if (frame !== null && (entry.tool === "look_at_effect" || entry.tool === "effect_settings")) frame += (num(a.start) ?? num(Array.isArray(a.times) ? a.times[0] : null) ?? 0) * fps;
         break;
       case "Read":
       case "Write":

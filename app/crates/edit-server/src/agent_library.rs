@@ -275,7 +275,7 @@ fn checked_walk(dir: &Path) -> std::io::Result<Vec<String>> {
 
 const FILES_AT_ONCE: usize = 8;
 
-fn sha256_file(path: &Path) -> std::io::Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher)?;
@@ -348,7 +348,7 @@ pub async fn put_files(
 }
 
 type SaveGate = tokio::sync::Mutex<()>;
-fn save_gate(home: &Path, key: &str) -> Arc<SaveGate> {
+pub(crate) fn save_gate(home: &Path, key: &str) -> Arc<SaveGate> {
     use std::{
         collections::HashMap,
         sync::{LazyLock, Weak},
@@ -366,6 +366,9 @@ fn save_gate(home: &Path, key: &str) -> Arc<SaveGate> {
 /// Saving a version: why, where from, and what it's of.
 #[derive(Clone, Debug, Default)]
 pub struct Saving {
+    /// Conditional publication. Zero means a new name, otherwise the exact
+    /// latest version the teacher chose to replace.
+    pub latest: Option<u64>,
     pub reason: Option<String>,
     pub from: Option<From>,
     pub source: Option<String>,
@@ -430,6 +433,7 @@ pub async fn save_if(
         put("note", saving.note.map(Value::String));
         put("brief", saving.brief.map(Value::String));
         put("category", saving.category.map(Value::String));
+        put("latest", saving.latest.map(Value::from));
     }
     note_project(&mut args);
     let saved = mutation(app, "edit:saveLibraryVersion", args).await?;

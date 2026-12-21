@@ -21,6 +21,7 @@ const KINDS: Record<string, StepKind> = {
   listen: "reference",
   find_in_footage: "reference",
   look_at_effect: "graphic",
+  effect_settings: "graphic",
   review_motion: "graphic",
   search_web: "web",
   read_page: "web",
@@ -119,6 +120,8 @@ export function stepTitle(entry: AgentEntry): string {
       return `Listened${span(a)}`;
     case "find_in_footage":
       return `Found ${many(count(a.phrases) || 1, "line")} in the footage`;
+    case "effect_settings":
+      return `${a.values ? "Updated" : "Checked"} settings for ${str(a.name) || "the graphic"}`;
     case "look_at_effect":
       return `Looked at ${str(a.name) || "the graphic"}${span(a)}${a.every_frame === true ? ", frame by frame" : ""}${a.beside !== undefined ? ", beside the reference" : ""}${a.zoom !== undefined ? ", zoomed in" : ""}`;
     case "search_web":

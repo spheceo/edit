@@ -41,6 +41,7 @@ pub mod plan;
 pub mod posts;
 pub mod preview;
 pub mod reading;
+pub mod ready;
 pub(crate) mod recovery;
 pub mod research;
 pub mod reuse;
@@ -484,6 +485,9 @@ pub fn start(app: &Arc<App>) {
             && !scripting::resume(app, &data, &id)
         {
             app.script.jobs.mark_interrupted(&data, &id);
+            if let Ok(dir) = store::script_dir(&data, &id) {
+                ready::close(app, &dir);
+            }
         }
     }
     // Imports a restart cut off before they had a row of their own carry on (a stopped one never does).

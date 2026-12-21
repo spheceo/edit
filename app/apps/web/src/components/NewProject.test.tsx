@@ -502,7 +502,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test", null);
+    expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test", null, []);
   });
 
   // Dec 17: a teammate on one channel read its unpicked tile as a label, and Start the edit stayed off.
@@ -518,6 +518,25 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
     expect(findButton("Start the edit").disabled).toBe(false);
+  });
+
+  it("sends the cases a paste names without a link, so the script knows they're missing", async () => {
+    mocks.trelloCard.mockResolvedValue({ name: "Cops Thought No One Was Watching", lines: ["https://youtu.be/vid1", "https://youtu.be/vid2"], unlinked: ["Case 3: The park"], channel: "ch-test" });
+    mocks.checkVideos.mockImplementation((lines: string[]) => Promise.resolve(lines.map((url) => ({ url, title: url.slice(-4), durationMs: 600_000, reuse: false, problem: null, warning: null }))));
+    await renderDialog({ work: "script" });
+    await act(async () => {
+      setInputValue(document.querySelector("textarea")!, "https://trello.com/c/e2ILZPKP/12-cops\nCase 4: The diner");
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(550);
+    });
+    await flush();
+    await flush();
+    await act(async () => {
+      findButton("Write the script").click();
+    });
+    await flush();
+    expect(mocks.importCompilation.mock.calls.at(-1)?.at(-1)).toEqual(["Case 3: The park", "Case 4: The diner"]);
   });
 
   it("picks a pasted Trello card's channel when none is picked yet (#104)", async () => {

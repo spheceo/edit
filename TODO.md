@@ -7,62 +7,8 @@ Two lists: what's broken for the team, then what makes Edit faster, lighter or c
 ## Bugs
 
 - **Cleanup timing and image quality.** Recheck the 11 original Cuffed & Caught recordings end to end after batching. Two VP9 sources with millisecond timestamps picked a neighbouring frame on 26 of 3,600 timeline frames despite matching source order. Check exact frame selection at cuts. Review dark caption plates over moving edges and logos that change opacity between cases against unobstructed footage.
-
-- **Verify scripts before showing “Ready to edit”.** A saved draft can still be missing a case or its final review. Rust should decide readiness for the current revision and sync the result and reasons to Home on every machine (`script/store.rs`, `script_handoff.rs`, `apps/web/src/components/Home.tsx`). Keep draft availability separate from readiness. Neither `builtAt` nor a cut-in count proves completion.
-  - Require the same structured output from the existing `finish` tool in `script/build.rs` and the final review.
-
-    ```json
-    {
-      "report": "Five of the six cases are in.",
-      "blockers": [
-        {
-          "type": "missing_transcript",
-          "source": 2,
-          "reason": "No transcribed speech was available."
-        }
-      ]
-    }
-    ```
-
-    `report` summarizes the work for the producer. Rust reads `blockers` directly, without parsing prose or calling another model. Each blocker has a known `type` that selects a recovery action, a `source` identifying the affected input in the original brief (or `null` for a script-wide issue), and a short `reason` to show the team. Here Rust would retry transcription for source 2 and recheck its coverage. Keep source IDs stable even if imports fail or clips move.
-
-    Any blocker prevents **Ready to edit**. An explicit `"blockers": []` means the agent found no blockers. Rust still runs its own checks. Missing or malformed output leaves the run unverified.
-
-  - Preserve required cases before import. Give the final reviewer that brief and independently check the saved script for structural validity, required footage and narration per case, a successful finish and any requested fresh-eyes review. Distinguish cases from individual camera files and intentional reuses. Block unresolved material corrections, while keeping optional wording and spelling notes advisory.
-  - Keep salvaged work (`keep_anyway`) and record interrupted passes, including review errors in `script/scripting.rs`. Show **Writing** during verification and bounded retries. Resume only the missing work, then recheck. Show **Needs attention** with the specific reason when retries run out or human input is needed. Show **Ready to edit** only after all required checks pass.
-  - Test JJ’s “Ultra Psycho” (zero clips from case 2 of 6 even with an empty blocker list) and “Cops Thought No One Was Watching” (park case missing before import, seven pending corrections). Cover an interrupted review, a successful retry that clears the blocker, and a complete script with advisory notes only. Verify local and cloud statuses agree.
 - **R2's sweep after the next nightly**: the Dec 18 run overloaded D1 and stopped after 300 queued; the fix and idle scripts' archive in its own 03:20 slot (3ea171b0, fe0b24bf) go out with the next nightly. Then read the first run's `r2 sweep:` lines in Workers › edit-relay › Logs, check the `edit-sweep:*` rows settle, and open one done project's review (no Download, the 720p copy plays, its notes there). On Dec 20 switch `bodies` on with the way back's retirement.
 - **`edit clean` leftovers from the nightly-111 Mac trial (Dec 4, real crash/trooper/interrogation clips)**: the clips aren't on the M1 (Dec 19), so this needs them from whoever has them; then re-check that the box-edge line (interrogation 210 s, 290 s) and the mirrored word on the PTZ caption (trooper 200 s) are gone; a faint jagged streak where yellow text crossed a car (crash 58 s); detection still takes a poster on a wall as text (crash 106 s, "3 Ninjas") and misses one dark-box CCTV line (trooper ~199–201 s), and partly erases the camera's own captions and signs. Inside the letters on moving shots the fill is still a soft blur (the model per frame is too slow on an M1).
-- **P2s from the Dec 21 review of `nightly-150`…`8efb9550`** (the P1s are fixed). Each was reproduced or traced; fix with a regression test.
-  - Footage and storage:
-    - Re-registering a preview as ready leaves its `edit-sweep:intermediates` deletion queued; the reused object keeps its timestamp and ETag, so cleanup deletes the live preview. Cancel pending cleanup when footage becomes active again (`apps/relay/src/cloud.ts` ~696).
-    - Drive recovery compares Drive's original size against the smaller HEVC master's and rejects valid sources. Verify against the retained original's registry size (`apps/relay/src/db/ports/footage.ts` ~338).
-    - Each sweep checks at most 500 sources in the same order, so 500 unavailable ones starve every healthy source after them. Persist a cursor or rotate the start (`apps/relay/src/recovery_sources.ts` ~66).
-    - A visit recorded before the project's first cloud save gets `recorded: false`, which the server treats as success and the browser drops. Keep it for retry when the row is missing (`routes/channels.rs` ~1014).
-  - Remote editing and CLI:
-    - Both proxies reject the redirects cloud-only exports and externally hosted idea images legitimately return (a valid download becomes a 502). Stream through the host, or follow trusted redirects without forwarding credentials (`apps/web/worker/index.ts` ~110, `routes/devices.rs` ~455).
-    - After an ambiguous connection failure the new-project dialog keeps the remote project but forgets its id, so a retry creates another project and can upload the recording again. Keep the id and reconcile its import first (`apps/web/src/components/Home.tsx` ~2414).
-    - Remote CLI waits follow the selected computer's events, but restart recovery checks the local server, so a healthy local server ends the wait early (`crates/edit-cli/src/client.rs` ~512).
-    - `--machine` frame extraction and feedback go through MCP, whose path the device proxy refuses; they always fail remotely. Give them permitted endpoints (`crates/edit-cli/src/dispatch.rs` ~201).
-  - Agent reliability and graphics:
-    - An OpenCode process that errors after finishing one step and starting another is reported as success. Check the exit status and require a completed final step before advancing queued work (`opencode.rs` ~760).
-    - A settings change racing a library save published a template with the old PNG while its page and settings named the new one. Hold the effect lock through the snapshot or verify the whole revision before publishing (`library_tools.rs` ~1638).
-    - Appending a gallery row with a missing picture slot succeeds (editing an existing row's is refused); the compiled graphic then names a missing picture. Validate new rows by their field structure (`crates/edit-effect-spec/src/lib.rs` ~457).
-  - Footage cleanup quality:
-    - The cleanup rewrite dropped the censor-bar safeguard: the `nightly-150` fixture's black bar had all 2,988 luminance pixels changed. Preserve those regions in manual cleanup (`crates/edit-clean/src/pipeline.rs` ~318).
-    - A manual `math` box with no time interval has no spans, so fitting and validation skip it: one chunk "cleaned", all 60 frames untouched (`crates/edit-engine/src/clean.rs` ~806).
-    - Each parallel worker keeps its own temporal smoothing history while consecutive frames go to different workers; one and six workers give visibly different output (`crates/edit-engine/src/clean/overlays.rs` ~193).
-    - The current frame uses section-relative time and neighbouring motion samples absolute source time, so later sections reject good samples (shifting footage 20 s raised reconstruction error ~9×) (`crates/edit-clean/src/overlays/mod.rs` ~378).
-    - Chunk cache keys include only guides overlapping the chunk, but detection reads neighbouring footage: a guide just after 10 s changes the first chunk depending on whether the cache is warm (`crates/edit-engine/src/clean.rs` ~703).
-  - Releases: a relay-only deploy can finish while an earlier nightly is still packaging, and the nightly then deploys its older relay over it, possibly against already-applied migrations. Serialize production deploys and never replace a newer revision (`.github/workflows/release.yml` ~411).
-  - Older (`nightly-147`…`nightly-150`), still in `main`:
-    - Two Macs with the same username share Edit's home path, and recovery drops the matching path hash as local even when the other Mac last wrote the project, so no backfill reaches it (`cloud_media/recover.rs` ~99).
-    - An unused media entry on a disconnected drive keeps sending a fully playable project back to the export queue. Check only the media the export needs (`cloud_media.rs` ~2336).
-    - A transient signed-metadata failure falls back to the public download; a 503 then 403 deleted a 32 MiB partial and its journal. Keep progress until a replacement source is confirmed (`drive_import/ranged.rs` ~486).
-    - Shortening a shot in the Doc saved the new script times, failed repositioning a title, then reported no changes on retry while the timeline kept the old shot. Commit both together or keep the realignment pending (`project_script.rs` ~982).
-    - An offline clip on a hidden track blocks the agent from looking at a fully available frame. Use the renderer's real picture dependencies for frames and contact sheets (`mcp/tools/look.rs` ~71).
-    - At mark-out, position polling can return `ended=true` with frame 0 before the final picture arrives, and the web editor pauses at the start. Keep the final position independently of presentation (`crates/edit-engine/src/player.rs` ~1023; confirm on a Mac).
-    - A clip edit during a pending native seek skips the draw while the web player marks that frame drawn, so the old picture stays until the playhead moves. Retry skipped draws against the accepted revision (`crates/edit-window/src/preview.rs` ~468; confirm on a Mac).
 
 ## Performance
 
@@ -74,7 +20,7 @@ Two lists: what's broken for the team, then what makes Edit faster, lighter or c
 - **Footage local while a project is in work** (`cloud_media/local_first.rs`, on for every new project with no cloud video): verify by hand on a Mac (lid close/restart mid-copy or mid-upload, second Mac opening the project, Wi-Fi off, filled test volume, footage with close keyframes, 720p copy during play, lighter look reader limits on M1); then retire the old layers one caller at a time (`playback.rs`'s render path, `playback_stream.rs`, `cloud_blocks.rs`, `edit-engine/src/excerpts.rs`, `preroll.rs`).
 - **H.265 masters on a Mac** (`cloud_media/masters.rs`). On the M1, VideoToolbox at the measured x265 video bitrate met the size and SSIM targets for six-second 1080p60, nighttime bodycam, and synthetic 4K60 samples. The 4K sample needed VideoToolbox decoding as well as encoding to clear 5×. Constant quality 35 overshot the x265 size by 25%, 85%, and 1,041%. Before switching imports, derive the bitrate from source footage alone, validate it sequentially on an idle Mac with real high-motion 4K60 phone footage, and repeat direct master and working-copy playback and scrubs. Keep the existing GOP, colour handling, and bitrate cap, and retry failed hardware encodes with x265. Roll out the relay's conditional multipart completion and the clients' conditional single PUT before enabling hardware masters.
 - **Fast effects** (`crates/edit-engine/src/fast_effect.rs`): the render already draws a `scene.json` of text and solids on the compositor (`effects/render.rs`). Left: tell the agent it can write one, have the viewer play it as a text clip until its render lands, and make the RGBA-to-4:2:0 conversion on the GPU (`Renderer::copy_output_yuv420_to`, the alpha half as Y = 16 + a·219/255) to reach the encoder's ~230 fps.
-- **The slim FFmpeg (`scripts/build-slim-ffmpeg.sh`, 33 MB against BtbN's 173.5 MB ffmpeg beside a 173.3 MB ffprobe)**: build it on each platform's runner (a Mac: VideoToolbox, AudioToolbox), point `scripts/ffmpeg.sh` at its output (it still fetches Riedl's and BtbN's), and before a nightly have a Mac play, import (an Axon MP4, a DVR AVI, an ASF, a phone HEVC MOV, a 911 call's WAV) and export through it, with a presigned R2 read over mbedTLS. `effect_compare.rs`'s escaping test passes without FFmpeg installed: run it against the slim build.
+- **The slim FFmpeg on a Mac** (`scripts/build-slim-ffmpeg.sh`, built by CI and `just ffmpeg`): before a nightly ships it, play, import (an Axon MP4, a DVR AVI, an ASF, a phone HEVC MOV, a 911 call's WAV) and export through it, with a presigned R2 read over mbedTLS.
 - **Slim `v1-windows-desktop` (55 MB, Courtroom) and `v1-shorts-blur-bars` (14 MB, Shorts) in the library**: unblocked since nightly-147. Take the sample footage out with `remove_effect_files`, hand it back with `effect_footage` (the original, not the 720p proxy), check the effect looks the same, keep it; dev then prod.
 - **WebKit map parity on a Mac**. Compare live maps through the Rust server before enabling WebKit map renders and frames on demand there. Include Palm Coast and Chula Vista for the shared roof glow, and Gallup House as the control.
 - **Graphics drawn without a browser**: most effects are plain canvas JavaScript; a native engine running that code (Dec 15 trial: tiny-skia, name-brittany 15.9x, title-card 3.2x, frames near identical) was benchmarked but never built. Chrome stays as the fallback until its frames match on the team's effects.

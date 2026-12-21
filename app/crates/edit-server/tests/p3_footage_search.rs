@@ -403,8 +403,8 @@ impl Stand {
                 "sections": [{ "title": "Whole", "plan": "All of it.", "seconds": 5 }],
             }]] },
             { "when": "YOUR PHASE: SECTION", "answer": "", "calls": [["add_section", { "items": items }]] },
-            { "when": "YOUR PHASE: THE FINISH", "answer": "", "calls": [["finish", { "report": report }]] },
-            { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [] } },
+            { "when": "YOUR PHASE: THE FINISH", "answer": "", "calls": [["finish", { "report": report, "blockers": [] }]] },
+            { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [], "blockers": [] } },
         ]);
         std::fs::write(
             &self.script,

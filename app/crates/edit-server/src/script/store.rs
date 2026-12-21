@@ -430,6 +430,9 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     if let Some(built) = script.get("builtAt") {
         row.insert("builtAt".to_owned(), built.clone());
     }
+    if let Some(readiness) = super::ready::of(script) {
+        row.insert("readiness".to_owned(), readiness);
+    }
     if text(script, "status") == "error"
         && text(script, "stuckOn") == crate::config::current_build()
     {

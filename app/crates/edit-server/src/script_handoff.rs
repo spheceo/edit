@@ -452,6 +452,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
                 "style": style,
                 "compilation": summary.get("compilation") == Some(&Value::Bool(true)),
                 "runFailed": summary.get("runFailed").filter(|failed| failed.get("at").is_some_and(Value::is_number)),
+                "readiness": crate::script::ready::shown(&summary, crate::files::now_ms()),
                 "handoff": handoff,
                 "project": made.get(id).and_then(Value::as_str).filter(|project| app.store.get(project).is_some() && app.store.unavailable(project).is_none()),
             });

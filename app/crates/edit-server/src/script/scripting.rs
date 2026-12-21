@@ -10,7 +10,9 @@
 //! from the channel's Script lane, or the house's guides for a script of no channel); the timeline replaced, saved as
 //! Claude's version. Only the plan itself can fail a build.
 //! Then, unless it was asked without (`review: false`), a second turn reads the script with fresh eyes, as the team
-//! reviews it, and writes its fixes straight in; its failure keeps the script as built.
+//! reviews it, and writes its fixes straight in; its failure keeps the script as built. It ends by saying what still
+//! keeps the script from being ready to edit (ready.rs); a read that fails is tried once more, and what Edit can still
+//! put right itself (a case nobody transcribed, one left out of the cut) is done once and looked at again (`settle`).
 //!
 //! A revision is one turn (revise.rs) with the chat's tools (turn_tools.rs): its edits saved once, a lesson it carried
 //! kept in the channel's Script lane, starting over left for the producer to confirm, and the review notes it pulled
@@ -28,8 +30,8 @@ use serde_json::{json, Map, Value};
 
 use super::jobs::{Job, Outcome};
 use super::{
-    asking, audit, build, chat, edits, fixing, media, missing, naming, research, reuse, reviews,
-    revise, stamp, store, styles, tidy, turn_tools, versions,
+    asking, audit, build, chat, edits, fixing, media, missing, naming, ready, research, reuse,
+    reviews, revise, stamp, store, styles, tidy, turn_tools, versions,
 };
 use crate::mcp::scoped::Server;
 use crate::{channels, diag, lanes, App};
@@ -510,6 +512,7 @@ async fn build_once(
             fields.insert("builtAt".to_owned(), json!(crate::files::now_ms()));
         }
         muted = audit::with_mute_notes(script);
+        ready::set(script, built.blockers, asked.review);
     })
     .map_err(|error| failed(job, dir, error, Some(built.cost)))?;
     let mut report = Vec::new();
@@ -635,7 +638,22 @@ pub(crate) async fn build(
     fresh(app, job, id, dir, report, cost, false).await
 }
 
+/// The final read and what it leaves to put right; however it ends, the script's check ends with it.
 pub(super) async fn fresh(
+    app: &Arc<App>,
+    job: &Job,
+    id: &str,
+    dir: &Path,
+    report: String,
+    cost: f64,
+    resumed: bool,
+) -> Outcome {
+    let done = final_read(app, job, id, dir, report, cost, resumed).await;
+    ready::close(app, dir);
+    done
+}
+
+async fn final_read(
     app: &Arc<App>,
     job: &Job,
     id: &str,
@@ -651,22 +669,39 @@ pub(super) async fn fresh(
     if resumed && store::written(&built) {
         chat::asked(dir, chat::FRESH_EYES, true, &[]);
     }
-    let fresh = Revision {
+    let trial = super::trial::Trial::of(app, id);
+    let mut fresh = Revision {
         request: fresh_eyes_request(store::text(&built, "kind") == "courtroom", taught),
         focus: Value::Null,
         said: (!resumed).then(|| chat::FRESH_EYES.to_owned()),
         own: true,
     };
-    match revise(app, job, id, dir, &fresh).await {
+    let mut read_through = revise(app, job, id, dir, &fresh).await;
+    if let (Err(error), None) = (&read_through, &trial) {
+        job.check()?;
+        diag::warn(
+            "script",
+            &format!(
+                "{}: the fresh read didn't finish, so it's read once more: {error}",
+                store::text(&built, "title")
+            ),
+        );
+        job.stage("Reading it with fresh eyes again");
+        fresh.said = None;
+        read_through = revise(app, job, id, dir, &fresh).await;
+    }
+    match read_through {
         Ok((again, more)) => {
-            if let Some(trial) = super::trial::Trial::of(app, id) {
+            let report = format!("{report}\n\nFresh eyes: {again}");
+            if let Some(trial) = trial {
                 trial.output(&read(dir)?)?;
+                return Ok((report, cost + more));
             }
-            Ok((format!("{report}\n\nFresh eyes: {again}"), cost + more))
+            settle(app, job, id, dir, report, cost + more, None).await
         }
         Err(error) => {
             job.check()?;
-            if super::trial::Trial::of(app, id).is_some() {
+            if trial.is_some() {
                 return Err(error);
             }
             diag::warn(
@@ -676,9 +711,98 @@ pub(super) async fn fresh(
                     store::text(&built, "title")
                 ),
             );
-            Ok((report, cost))
+            settle(app, job, id, dir, report, cost, Some(error)).await
         }
     }
+}
+
+/// Ends a build's check: what the final read left that Edit can put right itself is done once, then the script is
+/// ready, or needs someone, with why said in the chat. `unread`: why the final read didn't finish.
+async fn settle(
+    app: &Arc<App>,
+    job: &Job,
+    id: &str,
+    dir: &Path,
+    mut report: String,
+    mut cost: f64,
+    unread: Option<String>,
+) -> Outcome {
+    let built = read(dir)?;
+    // Nothing written is nothing to check: its row says that already.
+    if !store::written(&built) {
+        return Ok((report, cost));
+    }
+    let title = store::text(&built, "title").to_owned();
+    let of = |script: &Value, kind: &str| {
+        ready::standing(script)
+            .iter()
+            .any(|one| store::text(one, "type") == kind)
+    };
+    super::recovery::checkpoint(job, &read(dir)?, None);
+    if of(&read(dir)?, "missing_transcript") {
+        // It says so in its own stages; one that hears nothing leaves the case to someone.
+        if let Err(error) = super::work::complete_now(app, job.clone(), id, dir).await {
+            job.check()?;
+            diag::warn(
+                "script",
+                &format!("{title}: transcribing what was missed: {error}"),
+            );
+        }
+        super::recovery::checkpoint(job, &read(dir)?, None);
+    }
+    let left: Vec<String> = ready::gaps(&read(dir)?)
+        .iter()
+        .filter(|gap| ready::fillable(gap))
+        .map(|gap| format!("- {}", store::text(gap, "reason")))
+        .collect();
+    if !left.is_empty() {
+        job.stage("Writing in what was left out");
+        let more = Revision {
+            request: format!("The final check found this still missing from the script:\n{}\nPut it in now, from the footage and transcript above: each case's own footage with its narration, as long as the script's other cases and written as they are, where THE BRIEF's order puts it. Leave everything else as it is, and say in a line what you added.", left.join("\n")),
+            focus: Value::Null,
+            said: None,
+            own: true,
+        };
+        match revise(app, job, id, dir, &more).await {
+            Ok((added, more)) => {
+                report = format!("{report}\n\nFinal check: {added}");
+                cost += more;
+            }
+            Err(error) => {
+                job.check()?;
+                diag::warn(
+                    "script",
+                    &format!("{title}: writing in what was left out: {error}"),
+                );
+            }
+        }
+    }
+    let script = app
+        .script
+        .update(
+            dir,
+            |script| {
+                let mut blockers = ready::left(script);
+                if let Some(why) = &unread {
+                    blockers.push(ready::unread(&format!(
+                        "The final read didn't finish: {why}"
+                    )));
+                }
+                ready::set(script, blockers, false);
+            },
+            true,
+        )
+        .map_err(|error| error.message)?;
+    let open: Vec<String> = ready::standing(&script)
+        .iter()
+        .map(|one| store::text(one, "reason").to_owned())
+        .collect();
+    if !open.is_empty() {
+        let said = format!("Not ready to edit yet: {}", open.join(" "));
+        job.say(dir, &said, None, false);
+        report = format!("{report}\n\n{said}");
+    }
+    Ok((report, cost))
 }
 
 // ------------------------------------------------------------------------------------------------- a revision
@@ -837,10 +961,17 @@ async fn turn(
         return Err(failed(job, dir, CHANGED.to_owned(), Some(cost)));
     }
     let pending = done.proposals.len();
+    // A pass of Edit's own that doesn't say what's left hasn't checked it.
+    let blockers = match done.blockers {
+        None if asked.own => Some(vec![ready::unread(
+            "The final read didn't say whether anything is missing.",
+        )]),
+        said => said,
+    };
     let clips =
         revision_clips(&now, done.clips).map_err(|said| failed(job, dir, said, Some(cost)))?;
     let (before, after) = save(app, job, dir, script, |script| {
-        apply_revision(script, clips, done.corrections, done.proposals);
+        apply_revision(script, clips, done.corrections, done.proposals, blockers);
     })
     .map_err(|error| failed(job, dir, error, Some(cost)))?;
     let pulled = tools
@@ -892,12 +1023,18 @@ pub(super) fn apply_revision(
     clips: Vec<Value>,
     corrections: Map<String, Value>,
     proposals: Vec<Value>,
+    blockers: Option<Vec<Value>>,
 ) {
     let fields = store::object(script);
     fields.insert("clips".to_owned(), json!(clips));
     fields.insert("corrections".to_owned(), Value::Object(corrections));
     fields.insert("proposals".to_owned(), json!(proposals));
     audit::with_mute_notes(script);
+    // A script from before there were checks is left as it was.
+    if let Some(blockers) = blockers.filter(|_| script.get("check").is_some()) {
+        let pending = script.pointer("/check/pending") == Some(&json!(true));
+        ready::set(script, blockers, pending);
+    }
 }
 
 // Local only. A stopped or finished build clears this marker. Only a job
@@ -984,7 +1121,9 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
             if read(&dir)?.get("clips") != saved.get("clips") {
                 return Err(CHANGED.into());
             }
-            build(&doing, &job, &which, &dir, &asked, None).await
+            let done = build(&doing, &job, &which, &dir, &asked, None).await;
+            ready::close(&doing, &dir);
+            done
         },
     );
     started.is_ok()

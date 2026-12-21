@@ -5,7 +5,7 @@ import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { makesVideos, useAccount, workKey, writesScripts } from "../lib/account";
-import { api, ApiError, type ProjectStatus, type ScriptRow } from "../lib/api";
+import { api, ApiError, type ProjectStatus, type Readiness, type ScriptRow } from "../lib/api";
 import { shareChip } from "../lib/export-face";
 import { hasImportLinks, importPaste } from "../lib/import-input";
 import { importBadge } from "../lib/import_progress";
@@ -290,7 +290,7 @@ export function Home() {
   const withKind = (one: ScriptRow): ScriptRow => {
     const here = localScripts.find((local) => local.id === one.id);
     // Its note: this Mac's copy's when it has one (a note just left here), else the list's.
-    return { ...one, compilation: one.compilation ?? here?.compilation, runFailed: one.runFailed ?? here?.runFailed ?? null, note: here !== undefined ? here.note : one.note };
+    return { ...one, compilation: one.compilation ?? here?.compilation, runFailed: one.runFailed ?? here?.runFailed ?? null, readiness: here?.readiness ?? one.readiness ?? null, note: here !== undefined ? here.note : one.note };
   };
   // An import running (or stopped) on this Mac isn't in the cloud's list until
   // it's in: listed from here meanwhile, so it shows in Importing at once (JJ,
@@ -320,6 +320,7 @@ export function Home() {
     style: null,
     ...("channel" in one && one.channel ? { channel: one.channel } : {}),
     ...("runFailed" in one && one.runFailed ? { runFailed: one.runFailed } : {}),
+    ...("readiness" in one && one.readiness ? { readiness: one.readiness } : {}),
     ...("compilation" in one && one.compilation !== undefined ? { compilation: one.compilation } : {}),
     ...("note" in one && one.note ? { note: one.note } : {}),
   }));
@@ -511,7 +512,10 @@ export function Home() {
   const inExports = !searching && shownWhere === "exports";
   // The open place's stages, steps over its list (empty ones greyed, so the order still reads).
   const shownPlace = searching ? null : placeOf(shownWhere).place;
-  const steps = shownPlace === null ? [] : PLACES.find((one) => one.key === shownPlace)!.stages.map((one) => ({ ...one, count: countOf(`${shownPlace}:${one.key}`) }));
+  const steps = shownPlace === null ? [] : PLACES.find((one) => one.key === shownPlace)!.stages
+    .map((one) => ({ ...one, count: countOf(`${shownPlace}:${one.key}`) }))
+    // Nothing usually needs anyone: that step is there only while something does.
+    .filter((one) => one.key !== "attention" || one.count > 0 || placeOf(shownWhere).stage === "attention");
   const nothingAtAll = projects !== null && items.length === 0 && !ideasAllowed;
   const loading = projects === null;
   const choose = (place: Where) => {
@@ -930,10 +934,16 @@ export type Importing = { word: string; stopped: boolean; percent?: number; step
  * editing, these projects are done editing … a natural progression of our
  * projects here instead of dumping the whole list").
  */
-export type Stage = "toscript" | "scripting" | "ready" | "importing" | "editing" | "review" | "done";
+export type Stage = "toscript" | "scripting" | "attention" | "ready" | "importing" | "editing" | "review" | "done";
 
 export function stageOf(row: Listed, state: ProjectStatus | undefined): Stage {
-  if (row.local === null && row.cloud === null) return row.importing ? "importing" : row.script.built ? "ready" : row.writing ? "scripting" : "toscript";
+  if (row.local === null && row.cloud === null) {
+    if (row.importing) return "importing";
+    // Written, then checked before it's said to be ready (script/ready.rs): until then it's still being written.
+    if (!row.script.built) return row.writing ? "scripting" : "toscript";
+    const checked = row.script.readiness?.state;
+    return checked === "writing" ? "scripting" : checked === "attention" ? "attention" : "ready";
+  }
   if (state === undefined) return "editing";
   if (state.importing !== null) return "importing";
   if (state.approved !== null) return "done";
@@ -1285,6 +1295,7 @@ export type ScriptIssueRow = {
   compilation?: boolean;
   /** Its last Claude run ended without finishing: when, and what it said. */
   runFailed?: { at: number; error: string } | null;
+  readiness?: Readiness | null;
   /** When it was started. */
   createdAt?: number;
   /** Being shared for review on this Mac (it runs on its own), with its steps; and the last share that stopped, why. */
@@ -1738,7 +1749,10 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
   const mayShare = useGrants().shares && here && script.built && !importing && !writing && sharing === null;
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const failed = script.runFailed ?? null;
+  // What its check left for someone (script/ready.rs); a check still running on another computer says Writing here too.
+  const missing = script.readiness?.state === "attention" ? script.readiness.reasons : null;
+  const working = writing || script.readiness?.state === "writing";
+  const failed = missing === null ? (script.runFailed ?? null) : null;
   // Its ⋯ (and right click), as an edit's: open it, and (when this Mac has it) rename or delete it; Done's too.
   const marked = useDoneRow(doneKey("script", script.id), script.title || "Untitled script");
   // The person's own change from Home: not Changed for them.
@@ -1874,7 +1888,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
             {importing.stopped ? <TriangleAlert size={12} className="shrink-0" /> : <Pulse size={12} />}
             <span className="truncate">{importing.word}</span>
           </span>
-        ) : writing ? (
+        ) : working ? (
           <span className={cx(CHIP, "text-info")}>
             <Pulse size={12} />
             Writing
@@ -1912,7 +1926,11 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
             {starting ? "Starting…" : script.built ? "Start edit" : "Write script"}
           </button>
         )}
-        {!marked.entry && !importing && !writing && stopped !== null && (
+        {!marked.entry && !importing && !working && missing !== null && missing.length > 0 && (
+          // Why it isn't ready to edit, beneath; Start edit stays, for whoever goes on without it.
+          <span className="basis-full text-[12px] leading-snug text-warning">{missing.join(" ")}</span>
+        )}
+        {!marked.entry && !importing && !working && stopped !== null && (
           // Its share stopped, was cancelled or refused: said beneath in plain words, what happened and what to do (Nov 22).
           <span className="basis-full text-[12px] leading-snug text-muted">
             {(({ where, why }) => [where, why].filter(Boolean).join(" "))(stoppedWords(stopped))}
@@ -2046,6 +2064,8 @@ const DOC = /docs\.google\.com\/document\//i;
 const TRELLO = /trello\.com\/c\//i;
 const DRIVE = /drive\.google\.com/i;
 const LINK = /https?:\/\/\S+/gi;
+/** A line that names a numbered case: "Case 3: the park". */
+const CASE = /^\W*case\s*(?:#|no\.?|number)?\s*\d{1,2}\b/i;
 const RECORDING_FILE = /\.(wav|mp3|m4a|aac|aiff|flac)$/i;
 
 
@@ -2088,6 +2108,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const trelloPlace = useRef<{ board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null } | null>(null);
   /** What each footage line was found to be, while the dialog is open: a line checked once isn't checked again. */
   const checkedLines = useRef(new Map<string, Source[]>());
+  /** The cases the paste names without a link: the script says they're missing until their footage is added. */
+  const unlinked = useRef<string[]>([]);
   /** Reuse ticked or unticked by hand, by link: kept when the list is shown again. */
   const ticked = useRef(new Map<string, boolean>());
   const [preview, setPreview] = useState<{ url: string; result?: Preview; error?: string } | null>(null);
@@ -2198,6 +2220,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         const scriptApi = await import("../script/api");
         if (!alive) return;
         const lines: string[] = [];
+        const named: string[] = [];
         for (const line of input.split(/\n+/).map((one) => one.trim()).filter(Boolean)) {
           if (TRELLO.test(line)) {
             const card = await scriptApi.trelloCard(line.match(LINK)?.[0] ?? line, machine);
@@ -2208,8 +2231,13 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
             const cardChannel = card.channel ?? null;
             if (alive && cardChannel !== null && useChannels.getState().channels?.some((one) => one.key === cardChannel)) setChannelKey((was) => was ?? cardChannel);
             lines.push(...card.lines);
-          } else lines.push(line);
+            named.push(...(card.unlinked ?? []));
+          } else {
+            lines.push(line);
+            if (CASE.test(line) && line.match(LINK) === null) named.push(line);
+          }
         }
+        unlinked.current = named;
         // The links at once; what each is (YouTube takes a few seconds a video) as it comes. A line already checked in this
         // dialog keeps its answer, so taking a link out (or adding one) checks only what's new (Nov 8, Marius: "it would be
         // good if it doesn't have to recheck all just because you remove one link").
@@ -2392,7 +2420,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
             ? DRIVE.test(footage[0]!.url)
               ? scriptApi.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)
               : scriptApi.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)
-            : scriptApi.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key, machine);
+            : scriptApi.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key, machine, unlinked.current);
         // The server answers once the script exists, or refuses (a bad link, no access, three imports running);
         // the import then runs on Home. It used to answer only when the whole import ended, so this guessed with a
         // 1.5 s timer and a busy Mac's refusal after it was lost (JJ, Nov 1: a compilation started twice, no row and

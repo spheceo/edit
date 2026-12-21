@@ -449,6 +449,12 @@ export const api = {
   importScript: (id: string, made: { channel?: string; compilation?: boolean; form?: "long" | "short" } = {}, machine?: Machine) => request<{ project: string }>("POST", `/api/script/handoff/${id}/import`, made, machine),
 };
 
+/** Whether a written script is ready to edit (script/ready.rs): its check still running, or what's left and why. */
+export interface Readiness {
+  state: "writing" | "attention" | "ready";
+  reasons: string[];
+}
+
 export interface ScriptRow {
   id: string;
   title: string;
@@ -474,6 +480,8 @@ export interface ScriptRow {
   compilation?: boolean;
   /** Its last Claude run ended without finishing (an API error, Edit closing, stopped): when, and what it said. */
   runFailed?: { at: number; error: string } | null;
+  /** Absent on a script not written yet, or written before there were checks. */
+  readiness?: Readiness | null;
   /** Its note, left from Home's ⋯. */
   note?: string;
   /** A test script (script/store.ts TEST_FILE): hidden on Home unless `shown`. */

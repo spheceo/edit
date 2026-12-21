@@ -69,6 +69,7 @@ export const PLACES: { key: Place; label: string; icon: LucideIcon; stages: { ke
       { key: "importing", label: "Importing" },
       { key: "toscript", label: "Ready to script" },
       { key: "scripting", label: "Scripting" },
+      { key: "attention", label: "Needs attention" },
       { key: "ready", label: "Ready to edit" },
     ],
   },

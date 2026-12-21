@@ -184,8 +184,9 @@ export const researchAgain = (id: string) =>
   http<Research>(`/api/script/scripts/${id}/research`, { method: "POST" });
 
 /** Videos joined in order: a compilation, one case each, or (`kase`) one Courtroom case across them. */
-export const importCompilation = (title: string, urls: string[], kase = false, kind?: Kind, build?: string, channel?: string, machine?: Machine) =>
-  http<Script>("/api/script/scripts/compilation", json({ title, urls, case: kase, kind, build, ...(channel ? { channel } : {}), ...byPerson() }), machine);
+/** `unlinked`: the cases named without a link, so the script says they're missing until their footage is added. */
+export const importCompilation = (title: string, urls: string[], kase = false, kind?: Kind, build?: string, channel?: string, machine?: Machine, unlinked: string[] = []) =>
+  http<Script>("/api/script/scripts/compilation", json({ title, urls, ...(unlinked.length > 0 ? { unlinked } : {}), case: kase, kind, build, ...(channel ? { channel } : {}), ...byPerson() }), machine);
 
 /** A compilation's lines checked before anything downloads, as Repack checks its videos. */
 export const checkVideos = (lines: string[], machine?: Machine) =>

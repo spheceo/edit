@@ -753,7 +753,7 @@ fn case_sections(description: &str) -> Vec<(Option<u32>, String)> {
 }
 
 /// Cases in the description lead; supported sources elsewhere supplement them.
-pub fn card_links(description: &str, more: &[String]) -> Vec<Link> {
+fn card_sections(description: &str, more: &[String]) -> Vec<(Option<u32>, String)> {
     let mut sections = case_sections(description);
     let excluded: Vec<String> = more
         .iter()
@@ -799,6 +799,38 @@ pub fn card_links(description: &str, more: &[String]) -> Vec<Link> {
             }
         }
     }
+    sections
+}
+
+/// The cases a card numbers and gives no link for, as it titles them ("Case 3: the park"), so a compilation missing one
+/// is known before its footage comes in (ready.rs). None when a link stands outside the cases: it may be theirs.
+pub fn unlinked_cases(description: &str, more: &[String]) -> Vec<String> {
+    let sections = card_sections(description, more);
+    let linked = |body: &str| !links_in(body).is_empty();
+    if sections
+        .iter()
+        .any(|(number, body)| number.is_none() && linked(body))
+    {
+        return Vec::new();
+    }
+    let mut seen = Vec::new();
+    sections
+        .iter()
+        .filter(|(number, body)| {
+            let told_elsewhere = sections
+                .iter()
+                .any(|(other, body)| other == number && (linked(body) || says_reuse(body)));
+            let first = number.is_some() && !seen.contains(number);
+            seen.push(*number);
+            first && !told_elsewhere && !linked(body)
+        })
+        .filter_map(|(_, body)| body.lines().next())
+        .map(|title| clip(lead_word(title).trim_matches(['*', '_', ':', ' ']), 180))
+        .collect()
+}
+
+pub fn card_links(description: &str, more: &[String]) -> Vec<Link> {
+    let sections = card_sections(description, more);
     let all: Vec<Link> = sections
         .iter()
         .flat_map(|(_, body)| links_in(body))
@@ -1042,6 +1074,10 @@ pub fn pasted_card(
         "lines".to_owned(),
         json!(links.iter().map(line).collect::<Vec<_>>()),
     );
+    card.insert(
+        "unlinked".to_owned(),
+        json!(unlinked_cases(&text(value.get("desc")), &more)),
+    );
     card.insert("videos".to_owned(), json!(videos));
     card.insert("reuses".to_owned(), json!(links.len() - videos));
     if videos == 1 {
@@ -1203,6 +1239,18 @@ fn trello_stages_follow_board_names_and_prefer_review() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_case_a_card_numbers_without_a_link_is_named() {
+        let desc = "Case 1:\nhttps://youtu.be/aaaaaaaaaaa\n**Case 2: The park**\nBodycam, asked for on Nov 3\nCase 3 - Reuse from the last one\nCase 4: https://youtu.be/bbbbbbbbbbb";
+        assert_eq!(unlinked_cases(desc, &[]), ["Case 2: The park"]);
+        // Its link can be on an attachment that names it, or anywhere else on the card.
+        let named = ["Case 2 https://youtu.be/ccccccccccc".to_owned()];
+        assert!(unlinked_cases(desc, &named).is_empty());
+        let loose = ["https://youtu.be/ccccccccccc".to_owned()];
+        assert!(unlinked_cases(desc, &loose).is_empty());
+        assert!(unlinked_cases("Notes only", &[]).is_empty());
+    }
 
     #[test]
     fn a_compilation_card_reads_its_cases_and_reuses() {

@@ -30,6 +30,7 @@ use axum::{Json, Router};
 use common::{Client, Home, HOST};
 use edit_core::ScriptBlock;
 use edit_server::cloud::SCRIPT_KEYS;
+use edit_server::skills::{use_for_tests, Skill};
 use edit_server::App;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -1298,9 +1299,9 @@ async fn an_outline_that_thinks_through_its_whole_output_is_asked_again_a_level_
             ["finish_section", {}],
         ] },
         { "when": "YOUR PHASE: THE FINISH", "answer": "Finished.", "calls": [
-            ["finish", { "report": "One cut-in before the interview." }],
+            ["finish", { "report": "One cut-in before the interview.", "blockers": [] }],
         ] },
-        { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [] } },
+        { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [], "blockers": [] } },
     ]));
     let began = Instant::now();
     let (status, started) = edit
@@ -1339,6 +1340,173 @@ async fn an_outline_that_thinks_through_its_whole_output_is_asked_again_a_level_
         }
     }
     assert_eq!(outlines, ["xhigh", "high"]);
+}
+
+/// JJ's "Ultra Psycho": a compilation written without one of its cases was Ready to edit. Now the case is written in
+/// once by itself and looked at again; a final read that never finishes leaves the script needing someone, with why, on
+/// the library row every computer reads, until a later turn says nothing is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_missing_a_case_or_its_final_read_is_not_ready_to_edit() {
+    const WHOLE: &str = "a7a0b000-0000-4000-8000-0000000000b1";
+    const CUT_OFF: &str = "a7a0b000-0000-4000-8000-0000000000b2";
+    let _turn = SERIAL.lock().await;
+    if !python() || !media_tools() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let app = Arc::clone(&edit.app);
+    let mut lesson = Skill::new("openings", "# Openings\n\nOpen on the strongest answer.");
+    lesson.key = Some("skill:@bodycam--script/openings".to_owned());
+    use_for_tests(&app, vec![lesson], Vec::new(), true);
+    let (home_case, park) = (
+        "https://youtu.be/aaaaaaaaaaa",
+        "https://youtu.be/bbbbbbbbbbb",
+    );
+    let two_cases = |id: &str| {
+        let mut script = footage_script(id, "Two Cases");
+        let fields = script.as_object_mut().unwrap();
+        fields.remove("kind");
+        for (field, value) in [
+            ("channel", json!("bodycam")),
+            ("sourceKind", json!("compilation")),
+            ("sourceUrl", json!(format!("{home_case}\n{park}"))),
+            ("compilation", json!(true)),
+            (
+                "brief",
+                json!([{ "url": home_case, "title": "Home" }, { "url": park, "title": "The park" }]),
+            ),
+            ("durationMs", json!(12_000)),
+            (
+                "parts",
+                json!([
+                    { "title": "Home", "url": home_case, "source": 1, "startMs": 0, "durationMs": 6000 },
+                    { "title": "The park", "url": park, "source": 2, "startMs": 6000, "durationMs": 6000 },
+                ]),
+            ),
+        ] {
+            fields.insert(field.to_owned(), value);
+        }
+        let words = fields["words"].as_array_mut().unwrap();
+        words.push(word(8, "Stop", 6500, 6900, "Officer"));
+        words.push(word(9, "right", 7000, 7300, "Officer"));
+        words.push(word(10, "there.", 7400, 7900, "Officer"));
+        put_script(&app, &script, true)
+    };
+    let phases = |fresh: Value| {
+        edit.phases(&json!([
+            { "when": "The producer asks: Is it all there now?", "answer": "", "calls": [], "structured": { "answer": "Both cases are in.", "edits": [], "blockers": [] } },
+            { "when": "The final check found this still missing", "answer": "", "calls": [], "structured": { "answer": "Added the park.", "blockers": [], "edits": [
+                { "op": "insert_words", "firstWordId": "w00008", "lastWordId": "w00010" },
+                { "op": "insert_cut_in", "afterId": "n1", "narration": "The park came next." },
+            ] } },
+            { "when": "YOUR PHASE: THE OUTLINE", "answer": "", "calls": [["set_outline", {
+                "report": "Built.", "sections": [{ "title": "Home", "plan": "Her answers.", "footageSeconds": 4 }],
+            }]] },
+            { "when": "YOUR PHASE: SECTION 1 OF 1", "answer": "", "calls": [["add_section", { "items": [
+                { "kind": "clip", "firstWordId": "w00000", "lastWordId": "w00002" },
+                { "kind": "cut-in", "narration": "She came in on a Monday." },
+                { "kind": "clip", "firstWordId": "w00003", "lastWordId": "w00007" },
+                { "kind": "cut-in", "narration": "Her answer never changed." },
+            ] }]] },
+            { "when": "YOUR PHASE: THE FINISH", "answer": "", "calls": [
+                ["finish", { "report": "Built." }],
+                ["finish", { "report": "Built.", "blockers": [] }],
+            ] },
+            fresh,
+        ]));
+    };
+    let build = async |id: &str| {
+        let (status, started) = edit
+            .send(
+                Method::POST,
+                &format!("/api/script/scripts/{id}/build"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(status, 200, "{started}");
+        let job = edit.job_ended(id).await;
+        assert!(job["error"].is_null(), "{job}");
+        job
+    };
+    let readiness = |dir: &FsPath| {
+        edit_server::script::store::summary(&read_json(&dir.join("script.json")), Some(dir))
+            ["readiness"]
+            .clone()
+    };
+
+    // The final read misses it too; Edit doesn't.
+    let whole = two_cases(WHOLE);
+    phases(
+        json!({ "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [], "blockers": [] } }),
+    );
+    let job = build(WHOLE).await;
+    assert_eq!(readiness(&whole)["state"], "ready", "{job}");
+    assert_eq!(readiness(&whole)["reasons"], json!([]));
+    let refused: Vec<Value> = edit
+        .log()
+        .into_iter()
+        .filter(|entry| entry["mcp"] == "finish" && entry["error"] == true)
+        .collect();
+    assert_eq!(
+        refused.len(),
+        1,
+        "a finish that doesn't say what's left isn't one: {refused:?}"
+    );
+    let clips = read_json(&whole.join("script.json"))["clips"].clone();
+    assert!(
+        clips
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|clip| clip["startMs"].as_f64().unwrap() > 6000.0),
+        "{clips}"
+    );
+    assert!(
+        job["report"]
+            .as_str()
+            .unwrap()
+            .ends_with("Final check: Added the park."),
+        "{job}"
+    );
+
+    // The final read never answers: asked again, then left for someone, with the draft kept.
+    let cut_off = two_cases(CUT_OFF);
+    let before = edit.prompts().len();
+    phases(json!({ "when": "", "answer": "", "calls": [] }));
+    let job = build(CUT_OFF).await;
+    let asked = edit
+        .prompts()
+        .split_off(before)
+        .iter()
+        .filter(|one| one["prompt"].as_str().unwrap().contains("with fresh eyes"))
+        .count();
+    assert_eq!(asked, 2, "read once more, and no further");
+    let left = readiness(&cut_off);
+    assert_eq!(left["state"], "attention", "{job}");
+    let why = left["reasons"][0].as_str().unwrap();
+    assert!(why.starts_with("The final read didn't finish"), "{left}");
+    let chat = read_json(&cut_off.join("chat.json"));
+    let last = chat.as_array().unwrap().last().unwrap();
+    assert!(
+        last["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Not ready to edit yet:"),
+        "{last}"
+    );
+    // The producer asks, and the answer settles it.
+    let (status, started) = edit
+        .send(
+            Method::POST,
+            &format!("/api/script/scripts/{CUT_OFF}/revise"),
+            Some(json!({ "request": "Is it all there now?" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{started}");
+    edit.job_ended(CUT_OFF).await;
+    assert_eq!(readiness(&cut_off)["state"], "ready");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1404,9 +1572,9 @@ async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_
         ] },
         { "when": "YOUR PHASE: THE FINISH", "answer": "Finished.", "calls": [
             ["read_plan", {}],
-            ["finish", { "report": "Two cut-ins around the interview." }],
+            ["finish", { "report": "Two cut-ins around the interview.", "blockers": [] }],
         ] },
-        { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [] } },
+        { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [], "blockers": [] } },
     ]));
     let (status, started) = edit
         .send(
@@ -1646,7 +1814,6 @@ async fn the_script_agent_builds_and_revises_through_its_scoped_servers_and_the_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_taught_channels_lessons_reach_the_build_and_the_revision_and_an_untaught_ones_invent_none(
 ) {
-    use edit_server::skills::{use_for_tests, Skill};
     const TAUGHT: &str = "a7a0b000-0000-4000-8000-0000000000a1";
     const UNTAUGHT: &str = "a7a0b000-0000-4000-8000-0000000000a2";
     const HOUSE: &str = "a7a0b000-0000-4000-8000-0000000000a3";
@@ -1710,8 +1877,8 @@ async fn a_taught_channels_lessons_reach_the_build_and_the_revision_and_an_untau
             { "kind": "clip", "firstWordId": "w0", "lastWordId": "w7" },
             { "kind": "cut-in", "narration": "Her answer never changed." },
         ] }]] },
-        { "when": "YOUR PHASE: THE FINISH", "answer": "", "calls": [["finish", { "report": "Built." }]] },
-        { "when": "", "answer": "", "calls": [], "structured": { "answer": "Done.", "edits": [] } },
+        { "when": "YOUR PHASE: THE FINISH", "answer": "", "calls": [["finish", { "report": "Built.", "blockers": [] }]] },
+        { "when": "", "answer": "", "calls": [], "structured": { "answer": "Done.", "edits": [], "blockers": [] } },
     ]));
 
     // What each script's build (four turns and the fresh read) and its revision were told, whole.

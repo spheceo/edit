@@ -33,7 +33,7 @@ web-install:
     @if [ ! -d apps/web/node_modules ]; then bun install; fi
     @git config core.hooksPath .githooks
 
-# Build the UI into apps/web/dist (embedded into the binaries that ship)
+# Build the UI into apps/web/dist (packaged with nightlies, embedded in stable releases)
 web: wasm web-install
     bun run --cwd apps/web build
 
@@ -274,7 +274,7 @@ nightly *args:
     if [ -n "$forced" ]; then message="$(printf '%s\n\nForced: %s' "$tag" "$forced")"; fi
     git tag -a "$tag" -m "$message"
     git push origin main "$tag"
-    echo "Pushed $tag. GitHub Actions waits for Check on it (Mac and Linux), then builds and publishes it (~10 min after):"
+    echo "Pushed $tag. GitHub Actions publishes it once Check and packaging pass."
     echo "  https://github.com/spheceo/edit/actions/workflows/release.yml"
 
 # Edit's Rust server on :7700 (built again and restarted on a Rust change) plus Vite with hot reload on :5173. Over Tailscale, open http://<machine>:5173 (redirects to HTTPS).
@@ -343,20 +343,19 @@ check-engine:
     # The server's tests and the window's (built on the server) are check-server's, so this never compiles the server.
     cargo test {{rust_crates}} --exclude edit-server --exclude edit-window -- --nocapture
 
-# Edit's server's tests (crates/edit-server). `tests`: its test files and its programs', and the window's
-# (crates/edit-window, built on the server), all on one build of the server, which CI's acceptance then runs (`server`).
-# `unit`: its own unit tests, which compile it a second way (cfg(test)), so CI runs them beside it (`server-unit`).
-# `all`: both. CI schedules the independent test programs together, keeping their processes and each test's
-# temp home separate. The server alone is unoptimised for tests. The engine keeps its normal dev optimisations.
+# Link the server integration suites once, then run each in its own process. `all` runs both CI
+# parts locally. `tests` keeps Cargo's separate binaries available for comparison and debugging.
+# The server alone is unoptimised for tests. The engine keeps its normal dev optimisations.
 check-server part="all":
     #!/usr/bin/env bash
     set -euo pipefail
     test=(cargo test --no-fail-fast --config 'profile.dev.package.edit-server.opt-level=0')
     case "{{part}}" in
         tests) "${test[@]}" -p edit-server -p edit-window --bins --test '*' ;;
-        ci) bun scripts/server-tests.ts "${test[@]}" -p edit-server -p edit-window --bins ;;
+        ci|all)
+            bun scripts/server-tests.ts "${test[@]}" -p edit-server -p edit-window --bins
+            if [ "{{part}}" = all ]; then "${test[@]}" -p edit-server --lib; fi ;;
         unit) "${test[@]}" -p edit-server --lib ;;
-        all) "${test[@]}" -p edit-server -p edit-window --bins --test '*' && "${test[@]}" -p edit-server --lib ;;
         *) echo "just check-server [tests|unit|all|ci]"; exit 1 ;;
     esac
 

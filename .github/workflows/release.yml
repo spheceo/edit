@@ -108,8 +108,8 @@ jobs:
           if [ "$status" != completed ]; then echo "::error::Check for $SHA didn't finish in 70 minutes"; exit 1; fi
           jobs="$(gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=50" --jq '.jobs[] | "\(.conclusion)|\(.name)"')"
           echo "$jobs"
-          # All four jobs must actually have passed, including the Mac acceptance run.
-          for leg in "check (macos-latest, server)" "check (macos-latest, server-unit)" "check (macos-latest, rust)" "check (ubuntu-24.04, ts)"; do
+          # Every job must have passed, including Mac acceptance and both halves of the web tests.
+          for leg in "check (macos-latest, server)" "check (macos-latest, server-unit)" "check (macos-latest, rust)" "check (ubuntu-24.04, ts)" "check (ubuntu-24.04, ts-2)"; do
             if ! grep -Fxq "success|$leg" <<<"$jobs"; then
               echo "::error::Check's '$leg…' leg didn't pass for $SHA: https://github.com/$GH_REPO/actions/runs/$id (fix it on main and tag the fixed commit; there is no override)"
               exit 1

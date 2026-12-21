@@ -40,7 +40,8 @@ jobs:
   check:
     # The two ways the server is compiled (unit tests and the server with its window) run on separate
     # Macs. The latter also serves the UI for acceptance. Every push checks the web on Linux and the
-    # native code on the Mac. Stable releases call this again for the Linux native code.
+    # native code on the Mac. Vitest splits the files across two Linux machines, keeping each
+    # workerd instance isolated. Stable releases call this again for the Linux native code.
     strategy:
       fail-fast: false
       matrix:
@@ -51,8 +52,9 @@ jobs:
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"rust"},
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server"},
           {"os":"macos-latest","target":"aarch64-apple-darwin","part":"server-unit"},
-          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts"}]') }}
-    name: check (${{ matrix.os }}, ${{ matrix.part }})
+          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts","shard":"1/2"},
+          {"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","part":"ts","shard":"2/2","name":"ts-2"}]') }}
+    name: check (${{ matrix.os }}, ${{ matrix.name || matrix.part }})
     runs-on: ${{ matrix.os }}
     # A hang fails the run, not the release waiting on it (Dec 17: a server test hung 70 minutes and nightly-144
     # took 2 h 13 min; scripts/watch-tests.sh now stops one in 8). The slowest that passed took 46 minutes (Dec 16).
@@ -64,6 +66,8 @@ jobs:
           scripts/ci-keys.sh ${{ matrix.part != 'ts' && matrix.target || '' }} >> "$GITHUB_OUTPUT"
           echo "graph=${{ hashFiles('app/Cargo.lock', 'app/Cargo.toml', 'app/.cargo/**', 'app/crates/*/Cargo.toml') }}" >> "$GITHUB_OUTPUT"
           echo "generation=$((GITHUB_RUN_NUMBER / 20))" >> "$GITHUB_OUTPUT"
+          # PRs can read main's caches. Writing gigabytes under each PR or stable tag evicts main's builds.
+          echo "save=${{ github.event_name == 'push' && github.ref_type == 'branch' }}" >> "$GITHUB_OUTPUT"
       # Only reuse passes on the same target, Rust release and inputs. The server pass includes the
       # executable acceptance runs against, even when only the UI changed.
       - id: passed
@@ -91,7 +95,7 @@ jobs:
           path: app/apps/web/src/engine/pkg
           key: ${{ steps.keys.outputs.wasm }}
       - id: types
-        if: matrix.part == 'ts'
+        if: matrix.shard == '1/2'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/.types-matched
@@ -99,7 +103,7 @@ jobs:
       # Rust only where something is compiled: a Rust part that didn't pass already, the TypeScript's generated
       # types (`just types`) when they're to be made again, or a WASM engine the cache above didn't have.
       - id: rust
-        run: echo "needed=${{ (matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true') || (matrix.part == 'ts' && steps.types.outputs.cache-hit != 'true') || ((steps.acceptance.outputs.runs == 'true' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true') }}" >> "$GITHUB_OUTPUT"
+        run: echo "needed=${{ (matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true') || (matrix.shard == '1/2' && steps.types.outputs.cache-hit != 'true') || ((steps.acceptance.outputs.runs == 'true' || matrix.part == 'ts') && steps.wasm.outputs.cache-hit != 'true') }}" >> "$GITHUB_OUTPUT"
       - if: steps.rust.outputs.needed == 'true'
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -109,22 +113,25 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: app
+          save-if: ${{ steps.keys.outputs.save == 'true' && matrix.shard != '2/2' }}
           # The unit build finishes first but contains none of the window dependencies. Giving it the
           # same immutable key made the server rebuild Tauri and its dependencies on every cache hit.
           key: ${{ matrix.part == 'server' && 'server-window' || (matrix.part == 'ts' && 'app' || matrix.part) }}
       # Keep the compiler's work for the two server builds and Clippy. Start with the most recent
       # snapshot, then refresh it every 20 runs. Never refreshing repeats every change since the
       # first build. Saving several GB per push would evict the dependencies. Cargo still runs.
-      - if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - id: incremental
+        if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/target/debug/incremental/edit_server-*
           key: incremental-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ steps.keys.outputs.graph }}-${{ steps.keys.outputs.generation }}
           restore-keys: incremental-${{ matrix.target }}-${{ matrix.part }}-${{ steps.keys.outputs.compiler }}-${{ steps.keys.outputs.graph }}
       # The optimised engine, command and integration suite change less often. Keep their compiler
       # state separately, including the engine's test build on days when the engine changes.
-      - if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true' && steps.engine.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - id: workspace
+        if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true' && steps.engine.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             app/target/debug/incremental/edit_*-*
@@ -192,16 +199,17 @@ jobs:
               cp "${CARGO_TARGET_DIR:-target}/debug/edit-server" .server-bin/ ;;
             server-unit) scripts/watch-tests.sh just check-server unit ;;
             ts)
-              if [ "${{ steps.types.outputs.cache-hit }}" != true ]; then
-                just types-committed
-                touch .types-matched
+              if [ "${{ matrix.shard }}" = 1/2 ]; then
+                if [ "${{ steps.types.outputs.cache-hit }}" != true ]; then
+                  just types-committed
+                  touch .types-matched
+                fi
+                bun run --cwd apps/web typecheck
+                just lint
               fi
-              just check-web
-              just lint ;;
+              bun run --cwd apps/web test --shard="${{ matrix.shard }}" ;;
           esac
           if [ "${{ matrix.part }}" != ts ]; then touch .rust-passed; fi
-      - if: startsWith(matrix.part, 'server') && steps.passed.outputs.cache-hit != 'true'
-        run: python3 ../.github/object-count.py target/debug/incremental ../.git/HEAD
       # Saved as soon as the tests pass, not at the job's end: acceptance failing after it (a flake) doesn't throw
       # away a server that passed its tests, and its rerun starts from it.
       - if: matrix.part != 'ts' && steps.passed.outputs.cache-hit != 'true'
@@ -211,6 +219,19 @@ jobs:
             app/.rust-passed
             app/.server-bin
           key: ${{ matrix.part }}-passed-${{ steps.keys.outputs.rust }}
+      - if: steps.keys.outputs.save == 'true' && steps.incremental.outputs.cache-primary-key && steps.incremental.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/target/debug/incremental/edit_server-*
+          key: ${{ steps.incremental.outputs.cache-primary-key }}
+      - if: steps.keys.outputs.save == 'true' && steps.workspace.outputs.cache-primary-key && steps.workspace.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            app/target/debug/incremental/edit_*-*
+            !app/target/debug/incremental/edit_server-*
+            app/target/debug/incremental/ci_suites-*
+          key: ${{ steps.workspace.outputs.cache-primary-key }}
       # Acceptance on the Mac (Nov 8 audit, item I; scripts/acceptance.ts): the server from this commit (the debug
       # build its tests just ran on, or the one kept for these Rust sources) serving the UI built here, a fixture
       # project made with FFmpeg, the editor opened in headless Chrome (first frame, play, scrub, full screen, no
@@ -237,3 +258,24 @@ jobs:
           name: acceptance
           path: ${{ runner.temp }}/acceptance
           if-no-files-found: ignore
+      # One-off timing experiment on the isolated CI branch. The whole suite has passed here already.
+      - if: steps.acceptance.outputs.runs == 'true' && startsWith(github.event.head_commit.message, 'Compile server modules separately')
+        name: Prepare a copy of the integration tests for timing
+        run: |
+          set -euo pipefail
+          test_program="$(find target/debug -name 'ci_suites-*' -type f -perm -u=x)"
+          test -x "$test_program"
+          ls -lh "$test_program"
+          zstd -q -T0 -1 "$test_program" -o "$RUNNER_TEMP/tests.zst"
+          basename "$test_program" > "$RUNNER_TEMP/binary"
+          ls -lh "$RUNNER_TEMP/tests.zst"
+      - if: steps.acceptance.outputs.runs == 'true' && startsWith(github.event.head_commit.message, 'Compile server modules separately')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: timing-only
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/tests.zst
+            ${{ runner.temp }}/binary

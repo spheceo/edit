@@ -67,9 +67,11 @@ opt-level = 3
 [profile.dev.package.edit-render]
 opt-level = 3
 
-# Split edit-server's dev codegen finely so incremental rebuilds and test links stay fast.
+# Keep unrelated server modules in separate compiler units. With 255 units a small
+# edit invalidated much of the cached code on the next runner. The same applies
+# to the nightly build below. This is an upper bound, not a thread count.
 [profile.dev.package.edit-server]
-codegen-units = 255
+codegen-units = 2048
 
 [profile.release]
 # Thin, so a release compiles its programs in minutes (scripts/build-release.sh;
@@ -96,7 +98,7 @@ inherits = "release"
 lto = "off"
 
 [profile.nightly.package.edit-server]
-codegen-units = 128
+codegen-units = 2048
 opt-level = 2
 
 # The dev server's addon (`just serve-build`): release speed where it matters,

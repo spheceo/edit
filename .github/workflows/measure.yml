@@ -7,98 +7,65 @@ permissions:
 jobs:
   check:
     uses: ./.github/workflows/check.yml
-  profile:
-    if: startsWith(github.event.head_commit.message, 'Wait for Home')
+  replay:
+    needs: check
+    if: startsWith(github.event.head_commit.message, 'Compile server modules separately')
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            cache: server-unit-check
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-            cache: nightly-x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+        lane: [1, 2, 3]
+    runs-on: macos-latest
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: app
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          fetch-depth: 35
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+          bun-version: 1.4.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          targets: ${{ matrix.target }}
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: app
-          shared-key: ${{ matrix.cache }}
-          save-if: 'false'
-      - if: runner.os == 'Linux'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: app/target/x86_64-unknown-linux-gnu/nightly/incremental/edit_*-*
-          key: temporary-compiler-trial-${{ github.run_id }}
-          restore-keys: incremental-x86_64-unknown-linux-gnu-nightly-
-      - if: runner.os == 'macOS'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            app/target/debug/incremental/edit_*-*
-            !app/target/debug/incremental/edit_server-*
-            app/target/debug/incremental/ci_suites-*
-          key: temporary-compiler-trial-${{ github.run_id }}
-          restore-keys: workspace-aarch64-apple-darwin-server-unit-
-      # Run the same edits on one runner. No signing, upload, or cache writes.
-      - name: Time server compilation and compare the shared worker functions
-        working-directory: app
-        env:
-          CARGO_INCREMENTAL: '1'
-          TRIPLE: ${{ matrix.target }}
+          name: timing-only
+          path: ${{ runner.temp }}
+      - name: Restore the test program
         run: |
-          set -euo pipefail
-          build() {
-            echo "::group::$1"
-            touch "$RUNNER_TEMP/stamp"
-            if [ "$RUNNER_OS" = macOS ]; then
-              time cargo test --no-run --locked --config 'profile.dev.package.edit-server.opt-level=0' --config 'profile.dev.package.edit-server.codegen-units=2048' -p edit-server --lib
-              base=target/debug
-            else
-              export EDIT_BUILD="packaged-$TRIPLE-$1"
-              time cargo build --locked --profile nightly --target "$TRIPLE" -p edit-cli -p edit-server --config 'profile.nightly.package.edit-server.codegen-units=2048'
-              base="target/$TRIPLE/nightly"
-              ls -l "$base/edit-server"
-            fi
-            python3 ../.github/object-count.py "$base/incremental" "$RUNNER_TEMP/stamp"
-            echo "::endgroup::"
-          }
-          changes() {
-            build "$1-seed"
-            git restore --source e27895b9 -- crates/edit-server/src/package.rs
-            build "$1-small"
-            git restore --source 1dc2a433 -- crates/edit-server/src/effects/render/turns.rs crates/edit-server/src/update.rs crates/edit-server/src/package.rs
-            build "$1-medium"
-            git restore -- crates/edit-server/src/effects/render/turns.rs crates/edit-server/src/update.rs crates/edit-server/src/package.rs
-            build "$1-replay"
-          }
-          changes current
-          if [ "$RUNNER_OS" = Linux ]; then
-            # Discard just the experimental server's code before comparing the same sequence.
-            rm -rf "target/$TRIPLE/nightly/incremental"/edit_server-*
-            python3 - <<'PY'
+          mkdir -p target/debug/deps target/tmp
+          test_program="$PWD/target/debug/deps/$(cat "$RUNNER_TEMP/binary")"
+          zstd -d -q "$RUNNER_TEMP/tests.zst" -o "$test_program"
+          chmod +x "$test_program"
+          echo "TEST_PROGRAM=$test_program" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: app/ci-tools
+          key: ci-tools-aarch64-apple-darwin-trial
+          restore-keys: ci-tools-aarch64-apple-darwin-
+      - run: |
+          scripts/ci-tools.sh aarch64-apple-darwin ci-tools
+          echo "$PWD/ci-tools/bin" >> "$GITHUB_PATH"
+          bun install --frozen-lockfile
+      - name: Time a third of the suites on this runner
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          python3 - <<'PY'
           from pathlib import Path
-          src=Path("crates/edit-server/src")
-          for path in src.rglob("*.rs"):
-              text=path.read_text()
-              call="tokio::task::spawn_blocking(work)"
-              if call in text: path.write_text(text.replace(call,"crate::on_worker(work)"))
-          with (src/"lib.rs").open("a") as file:
-              file.write("""
-          #[track_caller]
-          pub(crate) fn on_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> tokio::task::JoinHandle<T> {
-              let erased: Box<dyn FnOnce() -> T + Send> = Box::new(work);
-              tokio::task::spawn_blocking(erased)
-          }
-          """)
+          text=Path('scripts/server-tests.ts').read_text()
+          start=text.index('const pending = programs')
+          end=text.index('const failed:', start)
+          Path('replay.ts').write_text(text[:start]+"""
+          const all=split({ name: "ci_suites", path: process.env.TEST_PROGRAM!, cwd: "crates/edit-server" });
+          // Distribute by observed duration, without depending on a specific test count.
+          const seconds: Record<string,number> = {s5a:93, s6c:66, p2_script_parity:52, s5b:51, subtitled:35, s7a:33, s3a:26, p3_footage_search:26, p1_host_issues:25, s7b:22, s3b:22, s6b:17, s6a5:16, s8:13, s6a4:10};
+          const weight = (t:Program) => seconds[t.name] ?? 3;
+          const load=[0,0,0];
+          const pending = all.sort((a,b) => weight(b)-weight(a)).filter(t => {
+            const at=load.indexOf(Math.min(...load));
+            load[at] += weight(t);
+            return at+1 === Number(process.env.LANE);
+          });
+          console.log("CASES",pending.flatMap(t=>t.cases).join(" "));
+          console.log("Timing",pending.map(t=>t.name),pending.reduce((a,t)=>a+t.cases!.length,0),"tests");
+          """ + text[end:])
           PY
-            changes shared
-          fi
+          scripts/watch-tests.sh bun replay.ts

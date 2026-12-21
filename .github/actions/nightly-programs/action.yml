@@ -10,6 +10,9 @@ inputs:
   compiler:
     required: true
     description: Stable toolchain fingerprint
+  warm:
+    description: Save compiler snapshots on the branch that prepares future nightlies
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -29,7 +32,7 @@ runs:
       with:
         workspaces: app
         shared-key: nightly-${{ inputs.target }}
-        save-if: ${{ github.ref_type == 'branch' }}
+        save-if: ${{ inputs.warm }}
     # A compiler snapshot is a starting point, never a finished program. Periodically refresh it
     # from the latest build so rustc doesn't redo all the work since the first push forever.
     - id: snapshot
@@ -43,7 +46,7 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: app/target/${{ inputs.target }}/nightly/incremental/edit_*-*
-        key: ${{ steps.snapshot.outputs.prefix }}-${{ steps.snapshot.outputs.generation }}
+        key: ${{ steps.snapshot.outputs.prefix }}-${{ inputs.warm == 'true' && steps.snapshot.outputs.generation || 'latest' }}
         restore-keys: ${{ steps.snapshot.outputs.prefix }}
     - if: steps.programs.outputs.cache-hit != 'true'
       shell: bash
@@ -51,13 +54,13 @@ runs:
       env:
         CARGO_INCREMENTAL: '1'
       run: scripts/build-release.sh "${{ inputs.target }}" .nightly-programs --nightly "${{ inputs.native }}"
-    - if: steps.programs.outputs.cache-hit != 'true' && github.ref_type == 'branch'
+    - if: steps.programs.outputs.cache-hit != 'true' && inputs.warm == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: app/.nightly-programs
         key: ${{ steps.programs.outputs.cache-primary-key }}
     # Another tag cannot read a tag's cache. Save only on the branch that warms future builds.
-    - if: steps.programs.outputs.cache-hit != 'true' && steps.incremental.outputs.cache-hit != 'true' && github.ref_type == 'branch'
+    - if: steps.programs.outputs.cache-hit != 'true' && steps.incremental.outputs.cache-hit != 'true' && inputs.warm == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: app/target/${{ inputs.target }}/nightly/incremental/edit_*-*

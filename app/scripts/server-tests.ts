@@ -1,7 +1,7 @@
-// CI links the server and engine once for all integration tests. Build a temporary Cargo test root from
+// Link the server and engine once for all integration tests. Build a temporary Cargo test root from
 // Cargo's own list of targets. Run each suite in its own process as usual (some have process-wide locks)
 // with the same working directory, temporary homes, libtest defaults, watchdog and --no-fail-fast.
-// Local cargo test --test <name> and just check-server keep using each file directly.
+// cargo test --test <name> and just check-server tests keep using each file directly.
 import { unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -37,9 +37,18 @@ async function compile() {
     const cargo = Bun.spawn([...process.argv.slice(2), ...targets, "--no-run", "--message-format=json-render-diagnostics"], {
       stdout: "pipe", stderr: "inherit",
     });
-    const output = await new Response(cargo.stdout).text();
-    if (await cargo.exited !== 0) throw new Error("Could not build the server tests");
-    return output;
+    // A cancelled build must also remove the temporary target, or Cargo will discover it next time.
+    const cancel = () => cargo.kill();
+    process.once("SIGINT", cancel);
+    process.once("SIGTERM", cancel);
+    try {
+      const output = await new Response(cargo.stdout).text();
+      if (await cargo.exited !== 0) throw new Error("Could not build the server tests");
+      return output;
+    } finally {
+      process.off("SIGINT", cancel);
+      process.off("SIGTERM", cancel);
+    }
   } finally {
     unlinkSync(root);
   }

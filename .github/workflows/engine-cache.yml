@@ -50,6 +50,7 @@ jobs:
           target: ${{ matrix.target }}
           native: ${{ steps.keys.outputs.native }}
           compiler: ${{ steps.keys.outputs.compiler }}
+          warm: ${{ github.ref_type == 'branch' }}
       - uses: ./.github/actions/package-tools
         with:
           target: ${{ matrix.target }}

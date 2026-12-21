@@ -30,16 +30,19 @@ export function shapeOf({ kind, reused, title, picked, may, channel = null }: { 
 
 /** A line that names a numbered case: "Case 3: the park". */
 const CASE = /^\W*case\s*(?:#|no\.?|number)?\s*(\d{1,2})\b/i;
-const LINKED = /https?:\/\/|\bre-?use[ds]?\b/i;
+const LINK = /https?:\/\/\S+/gi;
+const REUSE = /\bre-?use[ds]?\b/i;
 
 /**
  * The cases a paste numbers and gives no link for, as it titles them, so a compilation missing one is known before its
- * footage comes in (the server's script/ready.rs). A case's links are on its own line or below it, up to the next
- * case. None when links stand outside the cases (above them, or all listed after them): they may be theirs.
+ * footage comes in (the server's script/ready.rs; a Trello card's are read the same way, trello.rs `unlinked_cases`).
+ * A case's links are on its own line or below it, up to the next case. Links outside the cases (above them, or after
+ * the whole list of them) are for the cases without their own, whichever: only as many as they fall short are missing.
  */
 export function unlinkedCases(lines: string[]): string[] {
-  const cases = new Map<string, { title: string; linked: boolean }>();
-  let open: { title: string; linked: boolean } | null = null;
+  const cases = new Map<string, { title: string; links: number }>();
+  let open: { title: string; links: number } | null = null;
+  let loose = 0;
   let headings = 0;
   /** How many were named before the first link on a line of its own; a case's own line says whose its link is. */
   let before: number | null = null;
@@ -47,16 +50,27 @@ export function unlinkedCases(lines: string[]): string[] {
     const number = line.match(CASE)?.[1];
     if (number !== undefined) {
       headings++;
-      open = cases.get(String(Number(number))) ?? { title: line, linked: false };
+      open = cases.get(String(Number(number))) ?? { title: line, links: 0 };
       cases.set(String(Number(number)), open);
     }
-    if (!LINKED.test(line)) continue;
-    if (open === null) return [];
-    before ??= number === undefined ? headings : 0;
-    open.linked = true;
+    const links = REUSE.test(line) ? 1 : new Set(line.match(LINK)).size;
+    if (links === 0) continue;
+    if (open === null) loose += links;
+    else {
+      before ??= number === undefined ? headings : 0;
+      open.links += links;
+    }
   }
-  if (headings > 1 && before === headings) return [];
-  return [...cases.values()].filter((one) => !one.linked).map((one) => one.title);
+  const all = [...cases.values()];
+  if (headings > 1 && before === headings && open !== null) {
+    loose += open.links;
+    open.links = 0;
+  }
+  const without = all.filter((one) => one.links === 0).map((one) => one.title);
+  const short = Math.max(0, without.length - loose);
+  if (short === without.length) return without;
+  const which = `${without.slice(0, -1).join(", ")} and ${without.at(-1)}`;
+  return Array.from({ length: short }, (_, at) => `${at === 0 ? "One" : "Another"} of ${which}`);
 }
 
 /** The two shapes as New project offers them: the value, the chip's words, and what it makes (the chip's tooltip). */

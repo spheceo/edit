@@ -58,7 +58,13 @@ describe("the cases a paste names without a link", () => {
   it("a case listed first and linked further down is linked", () => {
     expect(unlinkedCases(["Case 1", "Case 2", "Case 1: The arrest", A, "Case 2: The park", B])).toEqual([]);
   });
-  it("links outside the cases may be theirs, so none is said to be missing", () => {
+  it("links outside the cases are any of theirs: only as many as they fall short are missing", () => {
+    const listed = ["Case 1: The arrest", "Case 2: The park", "Case 3: The diner"];
+    const which = "of Case 1: The arrest, Case 2: The park and Case 3: The diner";
+    expect(unlinkedCases([...listed, A, B])).toEqual([`One ${which}`]);
+    expect(unlinkedCases([...listed, A])).toEqual([`One ${which}`, `Another ${which}`]);
+    expect(unlinkedCases([A, ...listed])).toEqual([`One ${which}`, `Another ${which}`]);
+    expect(unlinkedCases([...listed, `${A} ${B}`, "https://youtu.be/ccccccccccc"])).toEqual([]);
     expect(unlinkedCases(["Case 1: The arrest", "Case 2: The park", A, B])).toEqual([]);
     expect(unlinkedCases([A, B, "Case 1: The arrest"])).toEqual([]);
     expect(unlinkedCases([A, B])).toEqual([]);

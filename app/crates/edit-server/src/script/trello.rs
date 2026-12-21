@@ -803,29 +803,61 @@ fn card_sections(description: &str, more: &[String]) -> Vec<(Option<u32>, String
 }
 
 /// The cases a card numbers and gives no link for, as it titles them ("Case 3: the park"), so a compilation missing one
-/// is known before its footage comes in (ready.rs). None when a link stands outside the cases: it may be theirs.
+/// is known before its footage comes in (ready.rs). Links outside the cases, or after the whole list of them, are for
+/// the cases without their own, whichever: only as many as they fall short are missing (a paste's are read the same
+/// way, several.ts `unlinkedCases`).
 pub fn unlinked_cases(description: &str, more: &[String]) -> Vec<String> {
     let sections = card_sections(description, more);
-    let linked = |body: &str| !links_in(body).is_empty();
-    if sections
-        .iter()
-        .any(|(number, body)| number.is_none() && linked(body))
-    {
-        return Vec::new();
+    let mut loose = 0;
+    // Each case once: its number, its title and how many links it has.
+    let mut cases: Vec<(u32, String, usize)> = Vec::new();
+    for (number, body) in &sections {
+        let links = links_in(body).len();
+        let Some(number) = *number else {
+            loose += links;
+            continue;
+        };
+        let links = links.max(usize::from(says_reuse(body)));
+        if let Some(known) = cases.iter_mut().find(|(known, _, _)| *known == number) {
+            known.2 += links;
+        } else {
+            let title = body.lines().next().unwrap_or("");
+            let title = clip(lead_word(title).trim_matches(['*', '_', ':', ' ']), 180);
+            cases.push((number, title, links));
+        }
     }
-    let mut seen = Vec::new();
-    sections
-        .iter()
-        .filter(|(number, body)| {
-            let told_elsewhere = sections
-                .iter()
-                .any(|(other, body)| other == number && (linked(body) || says_reuse(body)));
-            let first = number.is_some() && !seen.contains(number);
-            seen.push(*number);
-            first && !told_elsewhere && !linked(body)
-        })
-        .filter_map(|(_, body)| body.lines().next())
-        .map(|title| clip(lead_word(title).trim_matches(['*', '_', ':', ' ']), 180))
+    // All of them listed first, then the links: the last one's are everyone's, unless its own line has one.
+    let numbered = sections.iter().rev().find(|(number, _)| number.is_some());
+    let listed_first = numbered.is_some_and(|(_, body)| {
+        !body
+            .lines()
+            .any(|row| case_line(row) && (!links_in(row).is_empty() || says_reuse(row)))
+    });
+    if let Some(((last, _, links), others)) = cases.split_last_mut() {
+        let its_own = sections
+            .iter()
+            .filter(|(number, _)| *number == Some(*last))
+            .count()
+            == 1;
+        if listed_first && its_own && !others.is_empty() && others.iter().all(|one| one.2 == 0) {
+            loose += std::mem::take(links);
+        }
+    }
+    let without: Vec<String> = cases
+        .into_iter()
+        .filter(|(_, _, links)| *links == 0)
+        .map(|(_, title, _)| title)
+        .collect();
+    let short = without.len().saturating_sub(loose);
+    if short == without.len() {
+        return without;
+    }
+    let Some((last, first)) = without.split_last() else {
+        return Vec::new();
+    };
+    let which = format!("{} and {last}", first.join(", "));
+    (0..short)
+        .map(|at| format!("{} of {which}", if at == 0 { "One" } else { "Another" }))
         .collect()
 }
 
@@ -1250,6 +1282,16 @@ mod tests {
         let loose = ["https://youtu.be/ccccccccccc".to_owned()];
         assert!(unlinked_cases(desc, &loose).is_empty());
         assert!(unlinked_cases("Notes only", &[]).is_empty());
+        // The cases listed first, then their links: as many as there are links are in, whichever they are.
+        let listed = "Case 1: The arrest\nCase 2: The park\nCase 3: The diner\nhttps://youtu.be/aaaaaaaaaaa\nhttps://youtu.be/bbbbbbbbbbb";
+        assert_eq!(
+            unlinked_cases(listed, &[]),
+            ["One of Case 1: The arrest, Case 2: The park and Case 3: The diner"]
+        );
+        assert!(unlinked_cases(listed, &loose).is_empty());
+        // The last one's own line has its link: it's the others that have none.
+        let own = "Case 1: The arrest\nCase 2: The park https://youtu.be/aaaaaaaaaaa";
+        assert_eq!(unlinked_cases(own, &[]), ["Case 1: The arrest"]);
     }
 
     #[test]

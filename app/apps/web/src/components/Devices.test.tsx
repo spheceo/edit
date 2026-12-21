@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { Devices } from "./Devices";
+import { Devices, useWhere } from "./Devices";
 import type { Device, Machine } from "../lib/devices";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -39,6 +39,7 @@ afterEach(() => {
   act(() => root.unmount());
   vi.resetAllMocks();
   history.replaceState(null, "", "/");
+  localStorage.clear();
 });
 
 async function show(devices: Device[], local: Machine = null) {
@@ -51,6 +52,55 @@ describe("opening a workspace", () => {
     await show([mini]);
     expect(calls.switchMachine).toHaveBeenCalledWith(mini.machine, "/p/edit?frame=35#clip", true);
     expect(node.textContent).not.toContain("Workspace");
+  });
+
+  it("opens on the first online computer by itself, or the one last picked here", async () => {
+    history.replaceState(null, "", "/");
+    await show([{ ...mini, online: false }, laptop]);
+    expect(calls.switchMachine).toHaveBeenCalledWith(laptop.machine, "/", true);
+    calls.switchMachine.mockClear();
+    act(() => root.unmount());
+    root = createRoot(node);
+    localStorage.setItem("edit.web.computer", mini.machine);
+    await show([laptop, mini]);
+    expect(calls.switchMachine).toHaveBeenCalledWith(mini.machine, "/", true);
+  });
+
+  it("leaves Home's offline computer for one that's on, and says so when none is", async () => {
+    calls.selected = mini.machine;
+    history.replaceState(null, "", "/?machine=" + mini.machine);
+    await show([{ ...mini, online: false }, { ...laptop, online: false }]);
+    expect(calls.switchMachine).not.toHaveBeenCalled();
+    expect(node.querySelector("h1")).not.toBeNull();
+    calls.directory.mockResolvedValue({ devices: [{ ...mini, online: false }, laptop], local: null });
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(calls.switchMachine).toHaveBeenCalledWith(laptop.machine, expect.stringMatching(/^\//), true);
+  });
+
+  it("shows the list when it's asked for", async () => {
+    calls.selected = "";
+    history.replaceState(null, "", "/?machine=");
+    await show([mini, laptop]);
+    expect(node.textContent).toContain("Choose a computer");
+    expect(calls.switchMachine).not.toHaveBeenCalled();
+  });
+
+  it("opens a project on its own computer while that's on, else on this one", async () => {
+    calls.selected = mini.machine;
+    let where!: ReturnType<typeof useWhere>;
+    const Read = () => { where = useWhere(); return null; };
+    calls.directory.mockResolvedValue({ devices: [mini, laptop, { ...mini, machine: "asleep-123", name: "Studio", online: false }], local: null });
+    await act(async () => root.render(<Devices><Read /></Devices>));
+    expect(where.several).toBe(true);
+    expect(where.of(null)).toMatchObject({ name: "Mini", here: true });
+    expect(where.of("Studio")).toMatchObject({ name: "Studio", here: false });
+    act(() => where.open(where.of("Laptop"), "/p/one"));
+    expect(calls.switchMachine).toHaveBeenCalledWith(laptop.machine, "/p/one");
+    calls.switchMachine.mockClear();
+    act(() => where.open(where.of("Studio"), "/p/two"));
+    act(() => where.open(where.of("A teammate's Mac"), "/p/two"));
+    expect(calls.switchMachine).not.toHaveBeenCalled();
+    expect(location.pathname).toBe("/p/two");
   });
 
   it("keeps offline links pinned until an explicit choice, and opens the other Home", async () => {

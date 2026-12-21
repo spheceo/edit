@@ -44,9 +44,6 @@ function mount() {
       />,
     ),
   );
-  const channel = document.querySelector<HTMLButtonElement>('button[data-option][title="Test Channel"]');
-  expect(channel, document.body.textContent ?? "").not.toBeNull();
-  act(() => channel!.click());
 }
 
 /** Words typed into a field, as React hears them. */
@@ -65,6 +62,8 @@ function paste(file: File) {
 }
 
 const button = (words: string) => [...document.querySelectorAll("button")].find((one) => one.textContent === words)!;
+
+const close = () => document.querySelector<HTMLButtonElement>('[aria-label="Close"]')!;
 
 async function submit(words: string) {
   await act(async () => {
@@ -99,7 +98,7 @@ describe("New thumbnail", () => {
     expect(create).toHaveBeenCalledOnce();
     expect(chat).not.toHaveBeenCalled();
     expect(closed).toBe(0);
-    expect(button("Cancel").disabled).toBe(false);
+    expect(close().disabled).toBe(false);
 
     postFile.mockResolvedValueOnce({ image: { id: "i2" } });
     fill(document.querySelector("textarea")!, "The officer at the door");
@@ -118,6 +117,6 @@ describe("New thumbnail", () => {
     mount();
     fill(document.querySelector("input:not([type=file])")!, "Cop's worst day");
     await submit("Start");
-    expect(button("Cancel").disabled).toBe(true);
+    expect(close().disabled).toBe(true);
   });
 });

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // New edit on a channel: what it offers comes from the channel's add-ons (Sphe, Nov 21: "when you create a project
 // in this channel because of the add-on it literally changes the ui and allows you two paths, short form or long
-// form"). Long form and Short form show only where the channel's `short-form` says "both" (the server's
+// form"). Short form can be turned on only where the channel's `short-form` says "both" (the server's
 // channels.ts `withMade` gives the row its `forms`); a channel making Shorts alone, or nothing set, shows nothing. The
 // page sends the form picked and never a frame: the server sets it.
 import { act } from "react";
@@ -63,7 +63,7 @@ vi.mock("../lib/channels", async () => ({
 }));
 
 import { useEditor } from "../lib/store";
-import { NewProject } from "./Home";
+import { NewProject } from "./NewProject";
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -99,7 +99,7 @@ async function newEdit(key: string) {
 
 const create = async () => {
   await act(async () => {
-    findButton("Create").click();
+    findButton("Create empty edit").click();
   });
   await flush();
 };
@@ -125,22 +125,21 @@ afterEach(() => {
 describe("New edit on a channel: long form or short form", () => {
   it("a channel with nothing set shows no choice, and sends no frame and no form", async () => {
     await newEdit("ch-ted");
-    expect([has("Long form"), has("Short form")]).toEqual([false, false]);
+    expect(has("Short form")).toBe(false);
     await create();
     expect(mocks.createProject).toHaveBeenCalledWith({ name: "Suspect Chase", channel: "ch-ted" }, null);
   });
 
   it("a channel making Shorts alone shows no choice either: the server makes the Short", async () => {
     await newEdit("ch-shorts");
-    expect([has("Long form"), has("Short form")]).toEqual([false, false]);
+    expect(has("Short form")).toBe(false);
     await create();
     expect(mocks.createProject).toHaveBeenCalledWith({ name: "Suspect Chase", channel: "ch-shorts" }, null);
   });
 
-  it('a channel set to "both" shows the two, long form first, and sends the one picked', async () => {
+  it('a channel set to "both" offers Short form, off, and sends the one picked', async () => {
     await newEdit("ch-both");
-    expect(findButton("Long form").className).toContain("bg-raised");
-    expect(findButton("Short form").className).not.toContain("bg-raised");
+    expect(findButton("Short form").getAttribute("aria-checked")).toBe("false");
     await create();
     expect(mocks.createProject).toHaveBeenLastCalledWith({ name: "Suspect Chase", channel: "ch-both", form: "long" }, null);
     act(() => root?.unmount());
@@ -149,7 +148,7 @@ describe("New edit on a channel: long form or short form", () => {
     await act(async () => {
       findButton("Short form").click();
     });
-    expect(findButton("Short form").className).toContain("bg-raised");
+    expect(findButton("Short form").getAttribute("aria-checked")).toBe("true");
     await create();
     expect(mocks.createProject).toHaveBeenLastCalledWith({ name: "Suspect Chase", channel: "ch-both", form: "short" }, null);
   });
@@ -160,13 +159,19 @@ describe("New edit on a channel: long form or short form", () => {
       findButton("Short form").click();
     });
     await act(async () => {
+      findButton(/Snax Dirt/).click();
+    });
+    await act(async () => {
       findButton(/Inspector Ted/).click();
     });
     expect(has("Short form")).toBe(false);
     await act(async () => {
+      findButton(/Inspector Ted/).click();
+    });
+    await act(async () => {
       findButton(/Snax Dirt/).click();
     });
-    expect(findButton("Long form").className).toContain("bg-raised");
+    expect(findButton("Short form").getAttribute("aria-checked")).toBe("false");
   });
 
   it("an edit from a script on that channel sends the form too", async () => {

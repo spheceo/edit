@@ -3,12 +3,14 @@
 // look at the ststudyportal ui and see if you can build it around that"), in
 // Edit's own kit, as the rest of the app (then: "make the theming and colors
 // of home and font sizes match the rest of the app"): the kit's list rows (56
-// px, a hairline between them), 14 px names and 13 px details, its filled
-// status pills, the row's buttons on hover, a right click for its menu. Its
-// status says only what needs you (Sphe, Nov 18): what's going on, review
-// comments, and New or Changed since you last opened it (lib/seen-status.ts).
+// px, a hairline between them), 14 px names and 13 px details, its one
+// status line, the row's buttons on hover, a right click for its menu. Its
+// status is one plain line (Sphe, Dec 21: two pills a row "sucks"): what's wrong,
+// what's going on, or where it stands, whichever matters most. A pill is only
+// ever a button. What's new or changed since you last opened it
+// (lib/seen-status.ts) is a dot before its name, as unread mail is.
 
-import { Captions, CircleCheck, Check, Ellipsis, FileText, Film, Lightbulb, Pencil, StickyNote, Undo2 } from "lucide-react";
+import { Captions, CircleCheck, Check, Ellipsis, FileText, Film, Lightbulb, StickyNote, Undo2 } from "lucide-react";
 import { createContext, useContext, useState, type ReactNode } from "react";
 
 import type { Done, DoneEntry, DoneKey } from "../lib/done";
@@ -18,6 +20,7 @@ import { ago } from "../lib/time";
 import { useChannels } from "../lib/channels";
 import { STYLES, type Creator, type Style } from "../lib/types";
 import { ChannelAvatar } from "./Channels";
+import { computerIcon, type Where } from "./Devices";
 import { openMenu, toggleMenu, type MenuItem } from "./ContextMenu";
 import { StartedBy } from "./StartedBy";
 import { useEditor } from "../lib/store";
@@ -35,10 +38,22 @@ const HOVER_BUTTON = "opacity-0 group-hover:opacity-100 group-data-[menu-open]:o
 /** A row's name: the body size. */
 export const NAME = "truncate text-[14px] text-fg";
 
-/** Every status looks alike: the kit's 22 px status pill, filled a grey step up, its words in the colour of how much it matters. */
+/** A status: an icon in the colour of what it is, and a word or three. */
+export const STATE = "inline-flex h-[22px] max-w-full min-w-0 items-center gap-1.5 text-[13px] whitespace-nowrap";
+
+/** `strong`: it waits on someone, so its words are in white; the rest (going by itself, or done) stays grey. */
+export function Status({ icon, tone, strong = false, title, children }: { icon?: ReactNode; tone?: string; strong?: boolean; title?: string; children: ReactNode }) {
+  return (
+    <span title={title} className={cx(STATE, "tabular", strong ? "text-fg" : "text-secondary")}>
+      {icon !== undefined && <span className={cx("flex shrink-0", tone)}>{icon}</span>}
+      <span className="truncate">{children}</span>
+    </span>
+  );
+}
+
+/** What can be pressed in a row: the kit's 22 px pill, filled a grey step up. */
 export const PILL = "inline-flex h-[22px] min-w-0 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[12px] leading-none whitespace-nowrap";
-const CHIP_SHAPE = `${PILL} max-w-full overflow-hidden font-medium`;
-export const CHIP = `${CHIP_SHAPE} bg-active`;
+export const CHIP = `${PILL} max-w-full overflow-hidden font-medium bg-active`;
 
 /** How the table is laid out now: `cross` (rows of every kind: each says what it is). */
 export const TableShape = createContext<{ cross: boolean }>({ cross: false });
@@ -50,18 +65,20 @@ export const DoneContext = createContext<Done | null>(null);
  * Columns the table can do without, hidden (out of the grid) by the table's
  * own switches, which its columns follow too, so a row never has a cell more
  * than the table has columns (one did, its buttons wrapping under its name):
- * By in Mine (data-solo: every row is yours); when the table is narrow,
- * Length (data-compact), then Channel (data-slim), then By's names (only
+ * By in Mine (data-solo: every row is yours), its place Computer's when the
+ * person has several (data-places); when the table is narrow, Length (data-compact), then Channel (data-slim), then By's names (only
  * the faces, data-faces), then a narrower Status, so a name always has room
  * (the user, Oct 31: "ensure on this new dashboard we have zero ui issues
  * like this"; Edit's window is 960 px wide at the least).
  */
 export const BY = "group-data-[solo]/table:hidden";
+/** Mine's Computer, where Everyone has By (data-places: there's more than one to tell apart). */
+export const COMPUTER = "hidden group-data-[places]/table:flex";
 export const LENGTH = "group-data-[compact]/table:hidden";
 export const CATEGORY = "group-data-[slim]/table:hidden";
-const BY_NAME = "group-data-[faces]/table:hidden";
+export const BY_NAME = "group-data-[faces]/table:hidden";
 
-/** A row's status: its pills from the left, as every column's words are (Sphe, Nov 18), onto a second line rather than into the next column. */
+/** A row's status, from the left as every column's words are (Sphe, Nov 18), onto a second line rather than into the next column. */
 export function StatusCell({ children }: { children: ReactNode }) {
   return (
     <div role="cell" className="flex min-w-0 flex-wrap items-center gap-1.5 py-0.5">
@@ -132,6 +149,17 @@ export function CreatorCell({ by, projectId }: { by: Creator | null | undefined;
   );
 }
 
+/** Which computer it's on: in Mine, in By's place, once the person has more than one. Another of theirs reads brighter than this one. */
+export function ComputerCell({ where }: { where: Where | null }) {
+  const Icon = computerIcon(where?.device);
+  return (
+    <span role="cell" title={where === null ? undefined : where.here ? "On this computer" : where.device?.online === false ? `On ${where.name}, which is offline` : `On ${where.name}`} className={cx("flex min-w-0 items-center gap-2 text-[13px]", where?.here === false ? "text-secondary" : "text-faint", COMPUTER)}>
+      {where !== null && <Icon size={14} className="shrink-0" />}
+      <span className={cx("truncate", BY_NAME)}>{where?.name}</span>
+    </span>
+  );
+}
+
 /** When it was last changed. */
 export function Updated({ at, title }: { at: number; title?: string }) {
   return (
@@ -145,31 +173,20 @@ export function Updated({ at, title }: { at: number; title?: string }) {
 export function DoneStatus({ entry }: { entry: DoneEntry }) {
   const who = entry.by?.name.split(/\s+/u)[0] ?? "Someone";
   return (
-    <span className={cx(CHIP_SHAPE, "bg-success-soft text-success")} title={`${who} marked it done ${ago(entry.at)}`}>
-      <Check size={12} />
+    <Status icon={<Check size={13} />} tone="text-success" title={`${who} marked it done ${ago(entry.at)}`}>
       Done
-    </span>
+    </Status>
   );
 }
 
 /**
- * New (done since you last opened it: a soft blue pill with a dot) or Changed
- * (changed since, by someone or something else: yellow, a pencil); opening it
- * clears either, for you alone (Sphe, Nov 18).
+ * New (done since you last opened it) or changed since, by someone or something else: a dot before the name, in the
+ * row's own padding so names stay in line. Opening it clears it, for you alone.
  */
 export function FreshMark({ fresh }: { fresh: Fresh }) {
   if (fresh === null) return null;
-  return fresh === "new" ? (
-    <span className={cx(CHIP_SHAPE, "bg-fresh-soft text-fresh")} title="Done since you last opened it">
-      <span className="size-1.5 shrink-0 rounded-full bg-fresh" />
-      New
-    </span>
-  ) : (
-    <span className={cx(CHIP_SHAPE, "bg-changed-soft text-changed")} title="Changed since you last opened it">
-      <Pencil size={12} className="shrink-0" />
-      Changed
-    </span>
-  );
+  const words = fresh === "new" ? "New since you last opened it" : "Changed since you last opened it";
+  return <span role="img" aria-label={words} title={words} className="absolute top-1/2 left-[2px] size-1.5 -translate-y-1/2 rounded-full bg-fresh" />;
 }
 
 /**

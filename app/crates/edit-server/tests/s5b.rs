@@ -3214,6 +3214,17 @@ async fn devices_only_names_this_persons_computers_and_never_falls_back_to_local
             Json(directory)
         }),
     );
+    let forgotten = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let kept = Arc::clone(&forgotten);
+    let relay = relay.route(
+        "/v1/devices/{machine}",
+        axum::routing::delete(
+            move |axum::extract::Path(machine): axum::extract::Path<String>| async move {
+                kept.lock().unwrap().push(machine.clone());
+                Json(json!({"forgotten": machine}))
+            },
+        ),
+    );
     tokio::spawn(async move {
         axum::serve(listener, relay).await.unwrap();
     });
@@ -3256,6 +3267,16 @@ async fn devices_only_names_this_persons_computers_and_never_falls_back_to_local
             "{path}"
         );
     }
+    // Only this person's own computers can be taken off the list, and never the one in use.
+    let local = found["local"].as_str().unwrap();
+    for id in ["other-1234", "typo-12345", local] {
+        let answer = client.delete(&format!("{route}/{id}")).await;
+        assert!(answer.status.is_client_error(), "{id}");
+    }
+    assert!(forgotten.lock().unwrap().is_empty());
+    let answer = client.delete(&format!("{route}/mini-12345")).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    assert_eq!(*forgotten.lock().unwrap(), ["mini-12345"]);
     let made = client
         .post(
             "/api/devices/mini-12345/api/projects",

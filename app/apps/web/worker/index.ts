@@ -154,6 +154,8 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
     if (logout) return withCookie(await ask("sign-out"), "");
     if (status) return await ask("account");
     if (path === "/api/devices" && method === "GET") return await ask("devices");
+    const forgotten = method === "DELETE" && /^\/api\/devices\/([^/]+)$/u.exec(path)?.[1];
+    if (forgotten && MACHINE.test(forgotten)) return await ask("forget?machine=" + forgotten);
     return await forward(request, url, session, String(objectId), send);
   } catch {
     return offline();

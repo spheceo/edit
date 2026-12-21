@@ -78,8 +78,8 @@ async function shareFromMenu(id: string) {
 describe("Home's script rows and sharing", () => {
   it("a row says how far its share is: the percent where bytes are counted, else the step in words", () => {
     show([{ script: row("a", "One"), sharing: SENDING }, { script: row("b", "Two"), sharing: PUBLISHING }]);
-    expect(status("a")).toBe("46%");
-    expect(container.querySelector<HTMLElement>('[data-row="a"] [style*="width"]')?.style.width).toBe("46%");
+    expect(status("a")).toBe("Sharing 46%");
+    expect(container.querySelector(`[data-row="a"] svg circle[stroke-dashoffset]`)).not.toBeNull();
     expect(status("b")).toBe("Publishing");
   });
 
@@ -91,7 +91,7 @@ describe("Home's script rows and sharing", () => {
     act(() => container.querySelector<HTMLButtonElement>('[data-row="a"] button[title="Share it again"]')!.click());
     await settle();
     expect(shareScript).toHaveBeenCalledWith("a");
-    expect(status("a")).toBe("46%");
+    expect(status("a")).toBe("Sharing 46%");
   });
 
   it("a stop nothing recognises keeps its own words, without file names or the library's tail; a full disk says to make room", () => {
@@ -130,7 +130,7 @@ describe("Home's script rows and sharing", () => {
     expect(await shareFromMenu("d")).toBe(false);
     expect(menuItems()).not.toContain("Share for review");
     expect(shareScript.mock.calls.map(([id]) => id)).toEqual(["a", "b", "c"]);
-    expect(status("a")).toBe("46%");
+    expect(status("a")).toBe("Sharing 46%");
     expect(status("b")).toBe("Publishing");
     expect(status("c")).toBe("Share againClaude is still working on this script. Share it when that's done.");
     expect(status("d")).toContain("Write script");

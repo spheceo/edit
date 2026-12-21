@@ -14,7 +14,7 @@ import { SignInGate } from "./components/SignInScreen";
 import { Toasts } from "./components/Toasts";
 import { ImageViewer } from "./components/ImageViewer";
 import { useConnection } from "./lib/api";
-import { hosted, selected, switchMachine } from "./lib/devices";
+import { CHOOSE, hosted, selected, switchMachine } from "./lib/devices";
 import { watchPresence } from "./lib/presence";
 import { watchNotices } from "./lib/notices";
 import { retryActivity } from "./lib/activity";
@@ -119,7 +119,7 @@ function ServerDown() {
           <p className="font-medium text-fg">Edit's server isn't answering</p>
           <p className="mt-1 leading-relaxed text-muted">
             {selected !== null ? (
-              <>Reconnecting to the same computer. <button className="text-fg underline" onClick={() => switchMachine(null)}>{hosted ? "Choose a computer" : "Back to this computer"}</button></>
+              <>Reconnecting to the same computer. <button className="text-fg underline" onClick={() => switchMachine(hosted ? CHOOSE : null)}>{hosted ? "Choose a computer" : "Back to this computer"}</button></>
             ) : import.meta.env.DEV ? (
               <>
                 Still trying. If it doesn't come back, it has stopped: run <code className="rounded bg-white/[0.06] px-1 py-0.5 text-fg">just dev</code> again.

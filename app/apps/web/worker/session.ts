@@ -7,6 +7,7 @@ import { decodeJwt } from "jose";
 import { labelOf, type Listed } from "../../relay/src/devices";
 
 const ISSUER = "https://accounts.spheceo.com";
+const RELAY = "https://edit-relay.sphe-g-personal.workers.dev";
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 export const SESSION_SECONDS = 30 * 24 * 60 * 60;
 export const MACHINE = /^[a-zA-Z0-9_-]{8,64}$/;
@@ -198,7 +199,7 @@ export class BrowserSession {
     if (!current || current instanceof Response || !("access" in current)) return json({ error: "Sign in to Edit." }, 401);
     const { sub } = current.person;
     if (!this.directory || this.directory.expires <= Date.now() || this.directory.sub !== sub) {
-      const answer = await this.env.RELAY.fetch(new Request("https://edit-relay.sphe-g-personal.workers.dev/v1/devices", {
+      const answer = await this.env.RELAY.fetch(new Request(RELAY + "/v1/devices", {
         headers: { authorization: "Bearer " + current.access }, signal: AbortSignal.timeout(12_000), redirect: "manual",
       }));
       if (answer.status === 401 || answer.status === 403) {
@@ -212,6 +213,16 @@ export class BrowserSession {
     if (path === "/devices") {
       const devices = this.directory.rows.map(({ machine, name, kind, model, online, build, persistent }) => ({ machine, name, kind, model, online, build, persistent }));
       return json({ local: null, devices });
+    }
+    // Taken off this person's list. The relay deletes its tunnel; Edit opened there while signed in asks for a new one.
+    if (path === "/forget") {
+      const machine = url.searchParams.get("machine");
+      if (!this.directory.rows.some((row) => row.machine === machine)) return json({ error: "This computer isn’t signed in to your account." }, 404);
+      const answer = await this.env.RELAY.fetch(new Request(RELAY + "/v1/devices/" + machine, {
+        method: "DELETE", headers: { authorization: "Bearer " + current.access }, signal: AbortSignal.timeout(20_000), redirect: "manual",
+      }));
+      this.directory = undefined;
+      return answer.ok || answer.status === 404 ? json({ ok: true }) : json({ error: "Couldn’t remove that computer. Try again." }, 502);
     }
     if (path !== "/target" && !effect) return json({ error: "No such route." }, 404);
     const machine = effect?.machine ?? url.searchParams.get("machine");

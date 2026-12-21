@@ -92,7 +92,7 @@ vi.mock("../lib/channels", async (original) => ({
 }));
 
 import { useEditor } from "../lib/store";
-import { NewProject } from "./Home";
+import { NewProject } from "./NewProject";
 import { ContextMenuHost } from "./ContextMenu";
 import { Devices } from "./Devices";
 
@@ -116,12 +116,7 @@ function findButton(label: string | RegExp): HTMLButtonElement {
   return found;
 }
 
-function findSwitch(label: RegExp): HTMLButtonElement {
-  const switches = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="switch"]'));
-  const found = switches.find((node) => label.test(node.closest("label")?.textContent ?? ""));
-  if (!found) throw new Error(`Switch not found: ${String(label)}`);
-  return found;
-}
+const field = (label: string) => document.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!;
 
 async function flush() {
   await act(async () => {
@@ -140,10 +135,6 @@ async function renderDialog(props: { work: "edit" | "script"; open?: boolean; on
     root!.render(<NewProject work={props.work} open={props.open ?? true} onClose={props.onClose ?? vi.fn()} />);
   });
   await flush();
-}
-
-function pickChannel(name = "Test Channel") {
-  act(() => findButton(new RegExp(name)).click());
 }
 
 beforeEach(() => {
@@ -207,7 +198,6 @@ describe("NewProject auto-start after import", () => {
     await act(async () => {
       root!.render(<Devices><NewProject work="edit" open onClose={vi.fn()} /><ContextMenuHost /></Devices>);
     });
-    pickChannel();
   }
 
   it("keeps the typed title while changing computers and waiting for both Doc previews", async () => {
@@ -220,14 +210,14 @@ describe("NewProject auto-start after import", () => {
       .mockReturnValueOnce(new Promise<{ title: string }>((resolve) => { remote = resolve; }));
     await renderOnLaptop();
     const url = "https://docs.google.com/document/d/abc123/edit";
-    await act(async () => setInputValue(document.querySelector("textarea")!, url));
+    await act(async () => setInputValue(field("Script"), url));
     await act(async () => { vi.advanceTimersByTime(350); });
     expect(mocks.scriptPreview).toHaveBeenCalledWith(url, null);
     await act(async () => findButton(/Laptop/).click());
     await act(async () => findButton(/Studio/).click());
     await act(async () => { vi.advanceTimersByTime(350); });
     expect(mocks.scriptPreview).toHaveBeenLastCalledWith(url, mini);
-    const title = document.querySelector<HTMLInputElement>('input[placeholder="What the video is called"]')!;
+    const title = field("Title");
     await act(async () => setInputValue(title, "My title"));
     await act(async () => original({ title: "Old title" }));
     expect(findButton("Start the edit").disabled).toBe(true);
@@ -259,27 +249,23 @@ describe("NewProject auto-start after import", () => {
   it("queues firstPrompt by default when starting an edit from a script, and skips it when turned off", async () => {
     const onClose = vi.fn();
     await renderDialog({ work: "edit", onClose });
-    pickChannel();
 
     await act(async () => {
       findButton(/Officer Stops Suspect/).click();
     });
     expect(findButton("Start the edit").disabled).toBe(false);
 
-    // Open More and toggle Start editing after import OFF; clicking the switch must NOT submit the form.
-    await act(async () => {
-      findButton(/^More/).click();
-    });
-    const toggle = findSwitch(/Start editing after import/i);
+    // Auto-start turned OFF; clicking it must NOT submit the form.
+    const toggle = findButton("Auto-start");
     expect(toggle.getAttribute("aria-checked")).toBe("true");
-    expect(document.querySelector('input[placeholder*="Start the editing workflow"]')).not.toBeNull();
+    expect(field("First message")).not.toBeNull();
 
     await act(async () => {
       toggle.click();
     });
     expect(mocks.importScript).not.toHaveBeenCalled();
     expect(toggle.getAttribute("aria-checked")).toBe("false");
-    expect(document.querySelector('input[placeholder*="Start the editing workflow"]')).toBeNull();
+    expect(field("First message")).toBeNull();
     expect(findButton("Import footage").disabled).toBe(false);
 
     // Submitting imports the script without queuing firstPrompt.
@@ -296,7 +282,6 @@ describe("NewProject auto-start after import", () => {
     // Reopening resets auto-start back to ON and queues firstPrompt again.
     await renderDialog({ work: "edit", open: false, onClose });
     await renderDialog({ work: "edit", open: true, onClose });
-    pickChannel();
     await act(async () => {
       findButton(/Officer Stops Suspect/).click();
     });
@@ -312,25 +297,21 @@ describe("NewProject auto-start after import", () => {
     const onClose = vi.fn();
     mocks.scriptRows.mockResolvedValue({ scripts: [] });
     await renderDialog({ work: "edit", onClose });
-    pickChannel();
 
-    // Blank edit: no auto-start switch in More.
-    await act(async () => {
-      findButton(/^More/).click();
-    });
-    expect(document.body.textContent).not.toMatch(/Start editing after import/i);
+    // Blank edit: nothing to import, so nothing to start after it.
+    expect(() => findButton("Auto-start")).toThrow("Button not found");
+    expect(findButton("Create empty edit").disabled).toBe(true);
 
     // Paste a Google Doc link: switch appears and defaults ON.
-    const textarea = document.querySelector("textarea")!;
     await act(async () => {
-      setInputValue(textarea, "https://docs.google.com/document/d/abc123/edit");
+      setInputValue(field("Script"), "https://docs.google.com/document/d/abc123/edit");
     });
     await act(async () => {
       vi.advanceTimersByTime(350);
     });
     await flush();
 
-    const toggle = findSwitch(/Start editing after import/i);
+    const toggle = findButton("Auto-start");
     expect(toggle.getAttribute("aria-checked")).toBe("true");
 
     // Turn OFF and submit: creates project + attaches script, skips firstPrompt.
@@ -359,27 +340,26 @@ describe("NewProject auto-start after import", () => {
       };
     }));
     await renderDialog({ work: "edit" });
-    pickChannel();
 
     const url = "https://docs.google.com/document/d/abc123/edit";
-    const textarea = document.querySelector("textarea")!;
     const file = new File(["voice"], "narrator.wav");
     const drop = () => {
       const data = new DataTransfer();
       data.items.add(file);
-      textarea.dispatchEvent(Object.assign(new Event("drop", { bubbles: true }), { dataTransfer: data }));
+      document.querySelector("[data-script]")!.dispatchEvent(Object.assign(new Event("drop", { bubbles: true }), { dataTransfer: data }));
     };
     await act(async () => {
-      setInputValue(textarea, url);
+      setInputValue(field("Script"), url);
       drop();
     });
-    await act(async () => findButton("narrator.wav").click());
+    expect(document.body.textContent).toContain("narrator.wav");
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Remove narrator.wav"]')!.click());
     expect(document.body.textContent).not.toContain("narrator.wav");
     await act(async () => {
       drop();
       vi.advanceTimersByTime(350);
     });
-    expect(findButton("narrator.wav")).toBeTruthy();
+    expect(document.body.textContent).toContain("narrator.wav");
     await act(async () => findButton("Start the edit").click());
     expect(mocks.upload).toHaveBeenCalledWith("proj-doc", { chat: false, machine: null }, file);
     expect(mocks.createProject.mock.invocationCallOrder[0]!).toBeLessThan(mocks.upload.mock.invocationCallOrder[0]!);
@@ -389,14 +369,13 @@ describe("NewProject auto-start after import", () => {
     expect(mocks.attachScript).toHaveBeenCalledWith("proj-doc", url, fails ? "narrator.wav: connection lost" : undefined, null);
   });
 
-  it("omits build for YouTube, Drive, and compilation scripts when Start writing after import is off", async () => {
+  it("omits build for YouTube, Drive, and compilation scripts when Auto-start is off", async () => {
     // 1. Single YouTube video, opted out
     mocks.checkVideos.mockResolvedValue([{ url: "https://youtu.be/abc123", title: "Suspect Chase", durationMs: 600_000, reuse: false, problem: null, warning: null }]);
     const onClose = vi.fn();
     await renderDialog({ work: "script", onClose });
-    pickChannel();
 
-    const textarea = document.querySelector("textarea")!;
+    const textarea = field("Footage");
     await act(async () => {
       setInputValue(textarea, "https://youtu.be/abc123");
     });
@@ -406,10 +385,7 @@ describe("NewProject auto-start after import", () => {
     await flush();
 
     await act(async () => {
-      findButton(/^More/).click();
-    });
-    await act(async () => {
-      findSwitch(/Start writing after import/i).click();
+      findButton("Auto-start").click();
     });
     await act(async () => {
       findButton("Import footage").click();
@@ -423,9 +399,8 @@ describe("NewProject auto-start after import", () => {
     mocks.checkVideos.mockResolvedValue([{ url: "https://drive.google.com/drive/folders/folder1", title: "Bodycam Folder", durationMs: 900_000, reuse: false, problem: null, warning: null }]);
     await renderDialog({ work: "script", open: false, onClose });
     await renderDialog({ work: "script", open: true, onClose });
-    pickChannel();
     await act(async () => {
-      setInputValue(document.querySelector("textarea")!, "https://drive.google.com/drive/folders/folder1");
+      setInputValue(field("Footage"), "https://drive.google.com/drive/folders/folder1");
     });
     await act(async () => {
       vi.advanceTimersByTime(550);
@@ -445,19 +420,15 @@ describe("NewProject auto-start after import", () => {
     ]);
     await renderDialog({ work: "script", open: false, onClose });
     await renderDialog({ work: "script", open: true, onClose });
-    pickChannel();
     await act(async () => {
-      setInputValue(document.querySelector("textarea")!, "https://youtu.be/vid1\nhttps://youtu.be/vid2");
+      setInputValue(field("Footage"), "https://youtu.be/vid1\nhttps://youtu.be/vid2");
     });
     await act(async () => {
       vi.advanceTimersByTime(550);
     });
     await flush();
     await act(async () => {
-      findButton(/^More/).click();
-    });
-    await act(async () => {
-      findSwitch(/Start writing after import/i).click();
+      findButton("Auto-start").click();
     });
     await act(async () => {
       findButton("Import footage").click();
@@ -467,13 +438,39 @@ describe("NewProject auto-start after import", () => {
     expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test", null);
   });
 
+  it("asks for the channel first when there are several, and goes on with one press", async () => {
+    useChannels.setState({ channels: [channel, { ...channel, key: "ch-other", title: "Other Channel" } as Channel] });
+    await renderDialog({ work: "edit" });
+    expect(field("Title")).toBeNull();
+    await act(async () => findButton(/Other Channel/).click());
+    await act(async () => findButton(/Officer Stops Suspect/).click());
+    expect((field("Title") as HTMLInputElement).value).toBe("Officer Stops Suspect");
+    await act(async () => findButton("Start the edit").click());
+    expect(mocks.importScript).toHaveBeenCalledWith("script-1", { channel: "ch-other" }, null);
+  });
+
+  it("offers the channel's latest four scripts, never a list to scroll, and finds the rest by name, with the edit one has", async () => {
+    const row = (n: number, more = {}) => ({ id: `s-${n}`, title: `Case ${n}`, updatedAt: n, updatedBy: null, createdBy: null, project: null, handoff: null, clips: 1, durationMs: 60_000, built: true, style: null, channel: "ch-test", ...more });
+    mocks.scriptRows.mockResolvedValue({ scripts: [...[1, 2, 3, 4, 5, 6].map((n) => row(n)), row(7, { project: "p-7" }), row(8, { channel: "ch-other" }), row(9, { built: false })] });
+    await renderDialog({ work: "edit" });
+    const offered = () => Array.from(document.querySelectorAll("button")).map((one) => /^Case \d/.exec(one.textContent ?? "")?.[0]).filter(Boolean);
+    expect(offered()).toEqual(["Case 6", "Case 5", "Case 4", "Case 3"]);
+    await act(async () => setInputValue(field("Script"), "case 7"));
+    expect(offered()).toEqual(["Case 7"]);
+    await act(async () => findButton(/^Case 7/).click());
+    await act(async () => findButton("Open its edit").click());
+    expect(mocks.navigate).toHaveBeenCalledWith("/p/p-7");
+    expect(mocks.importScript).not.toHaveBeenCalled();
+  });
+
   // Dec 17: a teammate on one channel read its unpicked tile as a label, and Start the edit stayed off.
   it("starts on the only channel, so a pasted Doc is ready to edit without picking it", async () => {
     mocks.scriptRows.mockResolvedValue({ scripts: [] });
     await renderDialog({ work: "edit" });
-    expect(findButton(/Test Channel/).getAttribute("aria-pressed")).toBe("true");
+    expect(document.querySelector("[data-option]")).toBeNull();
+    expect(document.querySelector("h2")!.parentElement!.textContent).toContain("Test Channel");
     await act(async () => {
-      setInputValue(document.querySelector("textarea")!, "https://docs.google.com/document/d/abc123/edit");
+      setInputValue(field("Script"), "https://docs.google.com/document/d/abc123/edit");
     });
     await act(async () => {
       vi.advanceTimersByTime(350);
@@ -487,9 +484,10 @@ describe("NewProject auto-start after import", () => {
     mocks.trelloCard.mockResolvedValue({ name: "Teacher Lies to Detectives", lines: ["https://youtu.be/abc123"], channel: "ch-test" });
     mocks.checkVideos.mockResolvedValue([{ url: "https://youtu.be/abc123", title: "Teacher Interview", durationMs: 600_000, reuse: false, problem: null, warning: null }]);
     await renderDialog({ work: "script" });
-    await act(async () => {
-      setInputValue(document.querySelector("textarea")!, "https://trello.com/c/e2ILZPKP/12-teacher");
-    });
+    // Pasted over the channels, before any is picked.
+    const paste = Object.assign(new Event("paste", { cancelable: true }), { clipboardData: { getData: (type: string) => (type === "text/plain" ? "https://trello.com/c/e2ILZPKP/12-teacher" : "") } });
+    await act(async () => void window.dispatchEvent(paste));
+    expect(document.body.textContent).toContain("Footage pasted");
     await act(async () => {
       vi.advanceTimersByTime(550);
     });

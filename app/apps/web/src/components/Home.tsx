@@ -1,13 +1,12 @@
-import { ComputerPicker } from "./Devices";
-import { machineFetch, selected, switchMachine } from "../lib/devices";
-import { Archive, Check, ChevronDown, ChevronRight, ListFilter, CloudDownload, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Search, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
+import { ComputerPicker, useWhere, type Where as Computer } from "./Devices";
+import { machineFetch } from "../lib/devices";
+import { Archive, Check, ChevronRight, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Share2, Square, Trash2, TriangleAlert, X } from "lucide-react";
 import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { makesVideos, useAccount, workKey, writesScripts } from "../lib/account";
-import { api, ApiError, type ProjectStatus, type ScriptRow } from "../lib/api";
+import { api, type ProjectStatus, type ScriptRow } from "../lib/api";
 import { shareChip } from "../lib/export-face";
-import { hasImportLinks, importPaste } from "../lib/import-input";
 import { importBadge } from "../lib/import_progress";
 import { cloudApi, type CloudList, type CloudProject, type CloudStatus } from "../lib/cloud";
 import { copyDriveLink, openDrive, useDriveLink } from "../lib/drive";
@@ -17,26 +16,24 @@ import { editWork, ideaWork, newOrChanged, scriptWork, type Fresh } from "../lib
 import { navigate, usePath } from "../lib/route";
 import { clientId, connectEvents, useEditor } from "../lib/store";
 import { onTeam, teamDue } from "../lib/team";
-import { ago, shortDuration } from "../lib/time";
+import { shortDuration } from "../lib/time";
 import { STYLES, type Creator, type ProjectSummary, type Style } from "../lib/types";
-import { projectUploader } from "../lib/upload";
 import { CardTableRow, IdeaTableRow, ideaStage, NewIdea, NoIdeas, useIdeasHome } from "../ideas/home";
 import { makesIdeas } from "../lib/ideas";
 import { creeping, elapsed, STEPS, stepOf, stillLine } from "../script/import-steps";
 import { prefetchScript } from "../script/opened";
 import { useGrants } from "../script/can";
-import { SHAPES, type Shape, shapeOf } from "../script/several";
 import type { Choice, Decision, ShareFailed, Sharing } from "../script/types";
 import { nowWords, stoppedWords } from "../script/share-steps";
 import { useKept } from "../lib/kept";
 import { ProblemView } from "./ProblemView";
 import { explain } from "@edit/types/problems";
-import { ChannelAvatar } from "./Channels";
 import { ChannelsActions, ChannelsTitle, ChannelsView, useChannelsNav, type ChannelWork } from "./ChannelsHome";
-import { AREA, Aside, ChannelField, FIELD, Field, More, NewShell, useNewComputer } from "./NewWork";
-import { loadChannels, useChannels, type Channel, type Form } from "../lib/channels";
+import { NewProject, type NewProjectStart } from "./NewProject";
+import { loadChannels, useChannels } from "../lib/channels";
 import { toggleMenu, type MenuItem } from "./ContextMenu";
-import { BY, Category, CATEGORY, CHIP, COLUMNS, contextMenu, CreatorCell, DoneContext, DoneStatus, FreshMark, KindMark, LENGTH, LengthCell, layoutFor, NAME, NoteMark, PILL, ROW, RowButtons, StatusCell, TableShape, Updated, useDoneRow, useNote, withDone } from "./HomeTable";
+import { BY, BY_NAME, Category, CATEGORY, CHIP, COLUMNS, COMPUTER, ComputerCell, contextMenu, CreatorCell, DoneContext, DoneStatus, FreshMark, KindMark, LENGTH, LengthCell, layoutFor, NAME, NoteMark, PILL, ROW, RowButtons, STATE, Status, StatusCell, TableShape, Updated, useDoneRow, useNote, withDone } from "./HomeTable";
+import { FindBar, isPerson, NothingHere, passes, useFilters } from "./FindBar";
 import { ExportsActions, ExportsView, useWatchExports } from "./ExportsView";
 import { HomeSidebar, nameOf, OpenSidebar, placeOf, placeOfSection, PLACES, useSidebarOpen, type Place as Spot, type Section, type Where } from "./HomeSidebar";
 import { ThumbnailGrid } from "../thumbnails/list";
@@ -46,7 +43,7 @@ import { SetupCard } from "./SetupCard";
 import { StartedBy } from "./StartedBy";
 import { StatusChips } from "./MemoryChip";
 import { UpdateButton } from "./UpdateButton";
-import { Button, ConfirmDialog, cx, Modal, ProgressRing, Pulse, spring, Switch } from "./ui";
+import { Button, ConfirmDialog, cx, Modal, ProgressRing, Pulse, spring } from "./ui";
 import { aboutWords, sizeWords } from "./FootageReady";
 import { isListed, promoteItem, TestBadge } from "./TestProjects";
 import { MoveToChannel, moveItem } from "./MoveToChannel";
@@ -73,7 +70,7 @@ interface Item {
   title: string;
   /** Started by the signed-in person (a board card is everyone's). */
   mine: boolean;
-  /** Started by the signed-in person in the last three days and not done: first in its Scripts or Edits, under New. */
+  /** Started by the signed-in person in the last three days and not done: first in its Scripts or Edits, under Just started. */
   fresh?: boolean;
   /** Its kind of video (an idea's workspace), for the filter; none for a board card or a stopped import. */
   kind?: Style | null;
@@ -177,23 +174,16 @@ export function Home() {
   // Each section's New is its own kind (Sphe, Nov 14: no switching between them); elsewhere, an edit for someone who makes them.
   const newWork: "edit" | "script" | null = placeOf(shownWhere).place === "scripts" ? (writes ? "script" : null) : makes ? "edit" : writes ? "script" : null;
   const [thumbOpen, setThumbOpen] = useState(false);
-  // Yours, or everyone's (remembered on this browser); nobody signed in has nothing of their own.
-  const [mineOnly, setMineOnly] = useState(() => localStorage.getItem(MINE) !== "0");
-  const mine = mineOnly && account?.person != null;
-  // One kind of video only (Sphe, Nov 2: Mine/Everyone "turned into like a dropdown with filters like category"), remembered on this browser.
-  const [kind, setKind] = useState<Style | null>(() => (STYLES.some((one) => one.value === localStorage.getItem(KIND)) ? (localStorage.getItem(KIND) as Style) : null));
+  // Whose, how far back, which channel and which kind (FindBar.tsx), the same over every list.
+  const filters = useFilters(account);
+  const { mine } = filters;
+  const computers = useWhere();
   const done = useDone();
-  // One channel only (Sphe, Nov 14: the kind filter as a channel filter), remembered on this browser.
   const channelList = useChannels((state) => state.channels);
-  const [channelPick, setChannelPick] = useState<string | null>(() => localStorage.getItem(CHANNEL));
-  const channelFilter = channelList?.some((one) => one.key === channelPick) ? channelPick : null;
   useEffect(() => {
     void loadChannels();
   }, []);
   const [allDone, setAllDone] = useState(false);
-  // How far back (Sphe, Nov 14: "the default view be this week's content"): this week unless widened, kept while the
-  // window is open (sessionStorage), so opening a project and coming back doesn't narrow it again.
-  const [period, setPeriod] = useState<Period>(() => PERIODS.find((one) => one.value === sessionStorage.getItem(PERIOD))?.value ?? "week");
   const [sidebarOpen, setSidebarOpen] = useSidebarOpen();
   // An approved idea's "Write the script": New project opened with its title and links.
   const [start, setStart] = useState<NewProjectStart | null>(null);
@@ -368,18 +358,26 @@ export function Home() {
     ...cloudOnly.filter((project) => project.summary?.subtitles === true).map((project): Listed => ({ at: project.updated_ms, local: null, cloud: project, script: null })),
   ].sort((a, b) => b.at - a.at);
   // A project the signed-in person started in the last three days is first
-  // in its list, under New (the user, Oct 30: "it's confusing to add a new
+  // in its list, under Just started (the user, Oct 30: "it's confusing to add a new
   // project and not have it right in front of you").
-  const me = account?.person?.name.trim().toLowerCase() ?? null;
-  const meSub = account?.person?.sub ?? "";
   const startedMs = (row: Listed): number => {
     const id = row.local?.id ?? row.cloud?.id ?? null;
     const at = id === null ? NaN : Number(/^p(\d{12,})-/u.exec(id)?.[1] ?? NaN);
     return Number.isFinite(at) ? at : (localScripts.find((one) => one.id === row.script?.id)?.createdAt ?? row.script?.updatedAt ?? 0);
   };
   const starter = (row: Listed) => (row.local !== null ? (remote.get(row.local.id)?.created_by ?? row.local.created_by) : row.cloud !== null ? row.cloud.created_by : row.script.createdBy);
-  // Whose it is: the same sign-in, else (older records) the same name.
-  const isMe = (by: { sub?: string; name: string } | null | undefined) => by != null && (meSub !== "" && by.sub ? by.sub === meSub : me !== null && by.name.trim().toLowerCase() === me);
+  const isMe = (by: { sub?: string; name: string } | null | undefined) => isPerson(account, by);
+  // The computer each is on: the one that last saved it (its footage and its agent are there), or this one while it's
+  // being worked on here. Said once the person has more than one.
+  const whereIs = (row: Listed): Computer | null => {
+    if (!computers.several) return null;
+    if (row.cloud !== null) return computers.of(row.cloud.updated_here ? null : (row.cloud.holder ?? row.cloud.updated_by));
+    if (row.local === null) return computers.of(row.importing !== undefined || row.writing ? null : row.script.updatedBy);
+    const saved = remote.get(row.local.id);
+    const now = statuses[row.local.id];
+    const going = now !== undefined && (now.importing !== null || now.working || now.sharing !== null || Boolean(now.footage));
+    return computers.of(saved === undefined || saved.updated_here || saved.here || going ? null : (saved.holder ?? saved.updated_by));
+  };
   const justStarted = (row: Listed) => isMe(starter(row)) && Date.now() - startedMs(row) < NEW_FOR_MS;
   const fresh = (row: Listed) => justStarted(row) && stageOf(row, row.local === null && row.cloud === null ? undefined : statuses[row.local?.id ?? row.cloud?.id ?? ""]) !== "done";
   const cardProps = (project: ProjectSummary) => ({
@@ -414,7 +412,7 @@ export function Home() {
         fresh: fresh(row),
         kind: script.style,
         channel: script.channel ?? null,
-        row: () => <ScriptTableRow script={script} importing={row.importing} writing={row.writing === true} sharing={row.sharing ?? null} shareFailed={row.shareFailed ?? null} here={row.here === true} fresh={status} onChanged={refresh} onImport={row.importing && !row.importing.in ? () => setWatching(script.id) : undefined} />,
+        row: () => <ScriptTableRow script={script} where={whereIs(row)} importing={row.importing} writing={row.writing === true} sharing={row.sharing ?? null} shareFailed={row.shareFailed ?? null} here={row.here === true} fresh={status} onChanged={refresh} onImport={row.importing && !row.importing.in ? () => setWatching(script.id) : undefined} />,
       });
       continue;
     }
@@ -433,7 +431,7 @@ export function Home() {
       fresh: fresh(row),
       kind: row.local?.style ?? row.cloud?.summary?.style ?? row.script?.style ?? null,
       channel: row.local?.channel ?? row.cloud?.summary?.channel ?? null,
-      row: () => (row.local !== null ? <TableRow {...cardProps(row.local)} subtitled={subtitled} script={row.script} fresh={status} /> : <CloudTableRow project={row.cloud!} script={row.script} fresh={status} onChanged={refresh} />),
+      row: () => (row.local !== null ? <TableRow {...cardProps(row.local)} where={whereIs(row)} subtitled={subtitled} script={row.script} fresh={status} /> : <CloudTableRow project={row.cloud!} where={whereIs(row)} script={row.script} fresh={status} onChanged={refresh} />),
     });
   }
   // Script imports that stopped: each waits on someone's answer, under Importing.
@@ -459,11 +457,7 @@ export function Home() {
     const { place: at, stage } = placeOf(place);
     return at !== null && placeOfSection(item.section) === at && (stage === null ? item.stage !== "done" : item.stage === stage);
   };
-  // In the period: changed since its start.
-  const since = periodStart(period);
-  const recent = (item: Item) => item.at >= since;
-  const ofChannel = (item: Item) => channelFilter === null || item.channel === channelFilter;
-  const ours = items.filter((item) => (!mine || item.mine) && (kind === null || item.kind === kind) && ofChannel(item) && recent(item));
+  const ours = items.filter((item) => passes(item, filters));
   const countOf = (place: Where) => ours.filter((item) => isIn(item, place)).length;
   // Channels' In progress: the team's work for a channel that isn't done (whoever's, whenever).
   const channelWork: ChannelWork[] = items.flatMap((item) => {
@@ -484,11 +478,11 @@ export function Home() {
     const here = ours.filter((item) => isIn(item, shownWhere));
     const { place, stage } = placeOf(shownWhere);
     if (place !== null && stage === null) {
-      // What you just started first, under New (the user, Oct 30: "it's confusing to add a new project and not have it right in front of you"), then by stage.
+      // What you just started first, on its own (the user, Oct 30: "it's confusing to add a new project and not have it right in front of you"), then by stage.
       const stages = PLACES.find((one) => one.key === place)!.stages;
       const isFresh = (item: Item) => item.fresh === true && item.mine;
       groups = [
-        { key: "new", label: "New", items: here.filter(isFresh).sort(newest) },
+        { key: "new", label: "Just started", items: here.filter(isFresh).sort(newest) },
         ...stages.map((one) => ({ key: one.key, label: one.label, items: here.filter((item) => !isFresh(item) && item.stage === one.key).sort(newest) })),
       ].filter((group) => group.items.length > 0);
     } else if (shownWhere === "done") {
@@ -504,6 +498,7 @@ export function Home() {
   const total = searching ? listed : countOf(shownWhere);
   const cross = searching || shownWhere === "done";
   const solo = mine && !searching;
+  const byComputer = solo && computers.several && placeOf(shownWhere).place !== "ideas";
   const title = searching ? { parent: null, name: "Search" } : nameOf(shownWhere);
   const inIdeas = !searching && placeOf(shownWhere).place === "ideas";
   const inThumbnails = !searching && shownWhere === "thumbnails";
@@ -527,42 +522,10 @@ export function Home() {
     }
     else if (window.location.pathname === "/ideas" || window.location.pathname === "/thumbnails" || window.location.pathname === "/channels" || window.location.pathname.startsWith("/channels/")) navigate("/", true);
   };
-  const chooseMine = (value: boolean) => {
-    localStorage.setItem(MINE, value ? "1" : "0");
-    setMineOnly(value);
-  };
-  const choosePeriod = (value: Period) => {
-    sessionStorage.setItem(PERIOD, value);
-    setPeriod(value);
-  };
-  const chooseChannel = (value: string | null) => {
-    if (value === null) localStorage.removeItem(CHANNEL);
-    else localStorage.setItem(CHANNEL, value);
-    setChannelPick(value);
-  };
-  const chooseKind = (value: Style | null) => {
-    if (value === null) localStorage.removeItem(KIND);
-    else localStorage.setItem(KIND, value);
-    setKind(value);
-  };
-  // The kinds in the list on screen (in Mine, yours), with how many of each: the filter's menu.
-  const kinds = STYLES.map((one) => ({ ...one, count: items.filter((item) => item.kind === one.value && (!mine || item.mine) && ofChannel(item) && recent(item) && isIn(item, shownWhere)).length })).filter((one) => one.count > 0 || one.value === kind);
-  // The channels, with how many of each are in the list on screen.
-  const channelCounts = (channelList ?? []).map((one) => ({ value: one.key, label: one.title, count: items.filter((item) => item.channel === one.key && (!mine || item.mine) && (kind === null || item.kind === kind) && recent(item) && isIn(item, shownWhere)).length }));
-  // Nothing in this list: why, and where to look.
-  const others = items.filter((item) => !item.mine && (kind === null || item.kind === kind) && recent(item) && isIn(item, shownWhere)).length;
-  const otherKinds = kind === null ? 0 : items.filter((item) => item.kind !== kind && (!mine || item.mine) && recent(item) && isIn(item, shownWhere)).length;
-  const older = period === "all" ? 0 : items.filter((item) => !recent(item) && (!mine || item.mine) && (kind === null || item.kind === kind) && isIn(item, shownWhere)).length;
-  const periodName = PERIODS.find((one) => one.value === period)!.label.toLowerCase();
-  const empty = searching
-    ? { title: "Nothing matches", text: `Nothing anywhere is called “${query.trim()}”.` }
-    : kind !== null && otherKinds > 0
-          ? { title: `No ${STYLES.find((one) => one.value === kind)!.label.toLowerCase()} here`, text: `${otherKinds} of other kinds: the filter shows them all again.` }
-          : mine && others > 0
-          ? { title: "Nothing of yours here", text: `Everyone shows the team’s ${others}.` }
-          : older > 0
-          ? { title: `Nothing ${periodName}`, text: `${older} from before: the filter goes further back.` }
-          : { title: "Nothing here", text: shownWhere === "done" ? "Approved edits and ideas move here by themselves, and anything marked done from its ⋯ menu." : "Nothing is at this stage now." };
+  // How many are in the list on screen under another filter: what the filter offers, and an empty list's way out.
+  const under = (by: Parameters<typeof passes>[1]) => items.filter((item) => isIn(item, shownWhere) && passes(item, by)).length;
+  const channelCounts = (channelList ?? []).map((one) => ({ value: one.key, count: under({ ...filters, channel: one.key }) }));
+  const kindCounts = STYLES.map((one) => ({ value: one.value, count: under({ ...filters, kind: one.value }) }));
 
   return (
     <DoneContext.Provider value={done}>
@@ -618,42 +581,12 @@ export function Home() {
               // Opening it clears "Exported" on the rows: their statuses again at once.
               <ExportsView channelOf={(id) => (projects ?? []).find((one) => one.id === id)?.channel ?? remote.get(id)?.summary?.channel ?? null} onViewed={() => void api.projectStatus().then(setStatuses).catch(() => {})} />
             ) : inThumbnails ? (
-              <div className="-mx-4 -mt-3">
-                <ThumbnailGrid onMake={() => setThumbOpen(true)} />
+              <div>
+                <ThumbnailGrid filters={filters} onMake={() => setThumbOpen(true)} />
               </div>
             ) : (
             <>
-            <div className="mb-3 flex items-center gap-2">
-              {/* Inset in black on the grey panel, as the chat's box is; an edge only in focus. */}
-              <label className="flex h-[34px] min-w-0 flex-1 items-center gap-2 rounded-lg border border-transparent bg-black px-2.5 text-muted focus-within:border-line-strong">
-                <Search size={14} className="shrink-0" />
-                <input
-                  value={query}
-                  placeholder="Search everything by name…"
-                  onChange={(event) => setQuery(event.target.value)}
-                  onKeyDown={(event) => event.key === "Escape" && setQuery("")}
-                  className="h-full min-w-0 flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint"
-                />
-                {searching && (
-                  <button onClick={() => setQuery("")} title="Clear" className="shrink-0 text-faint hover:text-fg">
-                    <X size={13} />
-                  </button>
-                )}
-              </label>
-              <FilterButton
-                who={account?.person != null ? (mineOnly ? "mine" : "everyone") : null}
-                kind={kind}
-                kinds={kinds}
-                period={period}
-                onPeriod={choosePeriod}
-                channel={channelFilter}
-                channels={channelCounts}
-                onChannel={chooseChannel}
-                disabled={searching}
-                onWho={(value) => chooseMine(value === "mine")}
-                onKind={chooseKind}
-              />
-            </div>
+            <FindBar query={query} onQuery={setQuery} placeholder="Search everything by name…" filters={filters} channels={channelCounts} kinds={kindCounts} searching={searching} />
             {steps.length > 0 && (
               <StageSteps place={shownPlace!} steps={steps} stage={placeOf(shownWhere).stage} onChoose={choose} />
             )}
@@ -672,7 +605,7 @@ export function Home() {
               <FirstEdit cloudOn={Boolean(cloud?.on)} onNew={newWork !== null ? () => startNew(newWork) : null} />
             ) : listed > 0 ? (
               <>
-                <HomeList groups={groups} solo={solo} cross={cross} lengthLabel={inIdeas ? "Views" : "Length"} />
+                <HomeList groups={groups} solo={solo} places={byComputer} cross={cross} lengthLabel={inIdeas ? "Views" : "Length"} />
                 {!searching && shownWhere === "done" && !allDone && total > DONE_SHOWN && (
                   <Button variant="subtle" className="mt-3 self-start" onClick={() => setAllDone(true)}>
                     Show all {total}
@@ -681,11 +614,10 @@ export function Home() {
               </>
             ) : inIdeas && (ideasHome?.ideas.length ?? 0) === 0 && (ideasHome?.changes.length ?? 0) === 0 ? (
               <NoIdeas onNew={() => setIdeaOpen(true)} />
+            ) : searching ? (
+              <div className="mt-16 text-center text-[14px] font-medium">Nothing is called “{query.trim()}”</div>
             ) : (
-              <div className="mt-16 text-center">
-                <div className="text-[14px] font-medium">{empty.title}</div>
-                <p className="mt-1.5 text-[13px] text-muted">{empty.text}</p>
-              </div>
+              <NothingHere filters={filters} count={under} otherwise={shownWhere === "done" ? "Approved edits and ideas move here by themselves, and anything marked done from its ⋯ menu." : "Nothing is at this stage now."} />
             )}
             </>
             )}
@@ -697,61 +629,6 @@ export function Home() {
       {ideasAllowed && <NewThumbnail open={thumbOpen} onClose={() => setThumbOpen(false)} />}
       {ideasAllowed && <NewIdea open={ideaOpen} onClose={() => setIdeaOpen(false)} onMade={refreshIdeas} />}
     </DoneContext.Provider>
-  );
-}
-
-/**
- * Whose and which kind (Sphe, Nov 2: "probably would help if we turned this
- * into like a dropdown with filters like category"): one button saying what's
- * shown ("Mine", "Everyone · Bodycam"), its menu Mine or Everyone, then every
- * kind there is with how many. A search looks through everything, as before.
- */
-function FilterButton({ who, kind, kinds, period, channel, channels, disabled, onWho, onKind, onPeriod, onChannel }: { who: "mine" | "everyone" | null; kind: Style | null; kinds: { value: Style; label: string; count: number }[]; period: Period; channel: string | null; channels: { value: string; label: string; count: number }[]; disabled: boolean; onWho: (value: "mine" | "everyone") => void; onKind: (value: Style | null) => void; onPeriod: (value: Period) => void; onChannel: (value: string | null) => void }) {
-  const kindLabel = kinds.find((one) => one.value === kind)?.label ?? STYLES.find((one) => one.value === kind)?.label ?? null;
-  const channelLabel = channels.find((one) => one.value === channel)?.label ?? null;
-  const label = [who === "mine" ? "Mine" : who === "everyone" ? "Everyone" : null, channelLabel, kindLabel, PERIODS.find((one) => one.value === period)!.label].filter(Boolean).join(" · ");
-  const filtered = kind !== null || channel !== null || period !== "week";
-  const open = (event: React.MouseEvent<HTMLButtonElement>) =>
-    toggleMenu(
-      event.currentTarget,
-      [
-        ...(who !== null
-          ? ([
-              { label: "Mine", hint: "what you started", checked: who === "mine", onSelect: () => onWho("mine") },
-              { label: "Everyone", hint: "the team’s", checked: who === "everyone", onSelect: () => onWho("everyone") },
-              { separator: true },
-            ] satisfies MenuItem[])
-          : []),
-        ...PERIODS.map((one): MenuItem => ({ label: one.label, checked: period === one.value, onSelect: () => onPeriod(one.value) })),
-        { separator: true },
-        // Channels first, followed by the saved categories.
-        ...(channels.length > 0
-          ? ([
-              { label: "Every channel", checked: channel === null, onSelect: () => onChannel(null) },
-              ...channels.map((one): MenuItem => ({ label: one.label, detail: String(one.count), checked: channel === one.value, onSelect: () => onChannel(one.value) })),
-              { separator: true },
-            ] satisfies MenuItem[])
-          : []),
-        { label: "Every kind", checked: kind === null, onSelect: () => onKind(null) },
-        ...kinds.map((one): MenuItem => ({ label: one.label, detail: String(one.count), checked: kind === one.value, onSelect: () => onKind(one.value) })),
-      ],
-      { width: 220 },
-    );
-  return (
-    <button
-      type="button"
-      onClick={open}
-      disabled={disabled}
-      title={disabled ? "A search looks through everything" : "Whose, how far back, and which kind"}
-      className={cx(
-        "flex h-[34px] shrink-0 items-center gap-1.5 rounded-[9px] bg-black px-2.5 text-[13px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45",
-        filtered ? "text-fg" : "text-secondary hover:text-fg",
-      )}
-    >
-      <ListFilter size={14} className={filtered ? "text-fg" : "text-muted"} />
-      <span className="max-w-[180px] truncate">{label}</span>
-      <ChevronDown size={13} className="text-faint" />
-    </button>
   );
 }
 
@@ -834,7 +711,7 @@ function FirstEdit({ cloudOn, onNew }: { cloudOn: boolean; onNew: (() => void) |
  * slides in, and a renamed row flashes once (state B laid over state A, not
  * the list built again).
  */
-function HomeList({ groups, solo, cross, lengthLabel }: { groups: { key: string; label: string | null; items: Item[] }[]; solo: boolean; cross: boolean; lengthLabel: string }) {
+function HomeList({ groups, solo, places, cross, lengthLabel }: { groups: { key: string; label: string | null; items: Item[] }[]; solo: boolean; /** Which computer each is on, in By's place. */ places: boolean; cross: boolean; lengthLabel: string }) {
   // As wide as the window lets it be: the columns a name can spare go first (Length, then Category).
   const table = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(1200);
@@ -846,7 +723,7 @@ function HomeList({ groups, solo, cross, lengthLabel }: { groups: { key: string;
     watch.observe(element);
     return () => watch.disconnect();
   }, []);
-  const layout = layoutFor(width, solo);
+  const layout = layoutFor(width, solo, places);
   // Unassigned rows show their saved category.
   const seen = useRef<Map<string, string> | null>(null);
   const [lately, setLately] = useState<{ added: Set<string>; renamed: Set<string> }>({ added: new Set(), renamed: new Set() });
@@ -872,6 +749,7 @@ function HomeList({ groups, solo, cross, lengthLabel }: { groups: { key: string;
         role="table"
         aria-label="Projects"
         data-solo={solo || undefined}
+        data-places={places || undefined}
         data-compact={layout.compact || undefined}
         data-slim={layout.slim || undefined}
         data-faces={layout.faces || undefined}
@@ -886,6 +764,9 @@ function HomeList({ groups, solo, cross, lengthLabel }: { groups: { key: string;
           </span>
           <span role="columnheader" className={BY}>
             By
+          </span>
+          <span role="columnheader" className={COMPUTER}>
+            <span className={BY_NAME}>Computer</span>
           </span>
           <span role="columnheader" className={LENGTH}>
             {lengthLabel}
@@ -911,9 +792,6 @@ function HomeList({ groups, solo, cross, lengthLabel }: { groups: { key: string;
     </TableShape.Provider>
   );
 }
-
-/** New project opened with a title, its links, a kind and the idea's channel (an approved idea's Write the script). */
-export type NewProjectStart = { title: string; text: string; style: Style; channel?: string };
 
 /** A row of Home's table: a project on this Mac, one only in the cloud, or a script with no edit yet; `script`: the script it's made from. */
 export type Listed =
@@ -943,61 +821,22 @@ export function stageOf(row: Listed, state: ProjectStatus | undefined): Stage {
 
 /** Which place Home shows (remembered on this browser). */
 export const VIEW = "edit.home.view";
-/** The kind of video Home's lists are filtered to (remembered on this browser). */
-const KIND = "edit.home.kind";
 /** A row's menu with its note's item after Rename (or first, when it has no Rename). */
 function withNote(items: MenuItem[], note: MenuItem[]): MenuItem[] {
   const at = items.findIndex((item) => "label" in item && item.label === "Rename");
   return at < 0 ? [...note, ...items] : [...items.slice(0, at + 1), ...note, ...items.slice(at + 1)];
 }
 
-/** Mine or Everyone (remembered on this browser). */
-const MINE = "edit.home.mine";
-/** The channel Home's lists are filtered to (remembered on this browser). */
-const CHANNEL = "edit.home.channel";
-
-/** How far back Home's lists look: what changed in the last 7, 30 or 365 days, or everything (`Home`'s period). */
-const PERIODS = [
-  { value: "week", label: "This week", days: 7 },
-  { value: "month", label: "This month", days: 30 },
-  { value: "year", label: "This year", days: 365 },
-  { value: "all", label: "All time", days: null },
-] as const;
-type Period = (typeof PERIODS)[number]["value"];
-/** The period, while this window is open. */
-const PERIOD = "edit.home.period";
-
-/** When `period` starts: anything changed since is in it. */
-function periodStart(period: Period): number {
-  const days = PERIODS.find((one) => one.value === period)!.days;
-  return days === null ? -Infinity : Date.now() - days * 24 * 3600_000;
-}
-
-export interface NoticeProps {
-  tone: "warn" | "bad" | "info";
+/** What's wrong with a project: it can't be opened, isn't in the cloud, or its footage is gone. */
+interface NoticeProps {
+  tone: "warn" | "bad";
   text: string;
   title: string;
 }
 
-/** A small chip on a card saying what’s off: footage missing, footage still in the cloud. */
-export function Notice({ tone, text, title }: NoticeProps) {
-  const Icon = tone === "info" ? CloudDownload : TriangleAlert;
-  return (
-    <span
-      title={title}
-      className={cx(
-        CHIP,
-        tone === "info" ? "text-fg" : tone === "bad" ? "text-danger" : "text-warning",
-      )}
-    >
-      <Icon size={12} />
-      {text}
-    </span>
-  );
-}
-
 /** What a project’s card says about it, and what can be done to it (rename, delete, move to cloud). */
-function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boolean, status?: CloudStatus, remote?: CloudProject, script: string | null = null) {
+function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boolean, status?: CloudStatus, remote?: CloudProject, script: string | null = null, where: Computer | null = null) {
+  const computers = useWhere();
   const [renaming, setRenaming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [moving, setMoving] = useState(false);
@@ -1051,10 +890,11 @@ function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boo
   const open = () => {
     if (renaming) return;
     if (project.problem) useEditor.getState().toastError(project.problem, `open “${project.name}”`);
-    else navigate(`/p/${project.id}`);
+    else computers.open(where, `/p/${project.id}`);
   };
   // Its ⋯ (and right click): Done's is added by the row.
   const items: MenuItem[] = [
+    ...computers.elsewhere(where, `/p/${project.id}`),
     // Made from a script: that script, its other mode.
     ...(script !== null ? [{ label: "Open its script", icon: <FileText size={14} />, onSelect: () => navigate(`/scripts/${script}`) }] : []),
     { label: "Rename", icon: <Pencil size={14} />, onSelect: () => setRenaming(true) },
@@ -1144,19 +984,26 @@ export interface CardProps {
   state?: ProjectStatus;
 }
 
-/** Chips for a project’s review notes waiting and a finished edit not exported as it is now. */
-function StateChips({ state, projectId, onChanged, editor = null }: { state?: ProjectStatus; projectId?: string; onChanged?: () => void; editor?: string | null }) {
+/**
+ * Where an edit stands, in one line: the one thing that matters most (the user, Oct 30: a row of chips was "a mess").
+ * What's wrong, then who has it, what's going on, what's waiting, and last what's finished; nothing when there's nothing to say.
+ */
+function EditStatus({ state, projectId, onChanged, editor = null, notice = null, sync, drive, subtitled = false }: { state?: ProjectStatus; projectId?: string; onChanged?: () => void; editor?: string | null; notice?: NoticeProps | null; /** Its cloud state, when it's out of step. */ sync?: CloudStatus; drive?: { name: string; menu: (event: React.MouseEvent<HTMLElement>) => void } | null; subtitled?: boolean }) {
   const toast = useEditor((store) => store.toast);
-  // Someone else has it open: that comes first (it opens read-only).
+  if (notice !== null)
+    return (
+      <Status strong icon={<TriangleAlert size={13} />} tone={notice.tone === "bad" ? "text-danger" : "text-warning"} title={notice.title}>
+        {notice.text}
+      </Status>
+    );
+  // Open on another computer: it opens read-only.
   if (editor !== null)
     return (
-      <span title={`${editor} is editing it now: it opens read-only until they close it.`} className={cx(CHIP, "text-warning")}>
-        <Lock size={12} className="shrink-0" />
-        <span className="truncate">Being edited</span>
-      </span>
+      <Status icon={<Lock size={13} />} tone="text-warning" title={`Being edited on ${editor}: it opens read-only until it’s closed there.`}>
+        Open on {editor}
+      </Status>
     );
-  if (state === undefined) return null;
-  if (state.archived !== null) {
+  if (state?.archived) {
     const restore = (event: React.MouseEvent) => {
       event.stopPropagation();
       if (projectId === undefined) return;
@@ -1169,82 +1016,82 @@ function StateChips({ state, projectId, onChanged, editor = null }: { state?: Pr
         .catch((error) => useEditor.getState().toastError(error, "restore it"));
     };
     return (
-      <span
-        title={state.archived.error ?? "Archived on Repack: its footage and exports were freed; the project and its transcripts are kept"}
-        className={cx(CHIP, "text-muted")}
-      >
-        <Archive size={12} />
-        {state.archived.restoring ? "Restoring…" : "Archived"}
+      <>
+        <Status icon={<Archive size={13} />} tone="text-muted" title={state.archived.error ?? "Archived on Repack: its footage and exports were freed; the project and its transcripts are kept"}>
+          {state.archived.restoring ? "Restoring…" : "Archived"}
+        </Status>
         {!state.archived.restoring && (
-          <button onClick={restore} className="text-info hover:text-info">
+          <button type="button" onClick={restore} className={cx(PILL, "bg-active font-medium text-fg transition-colors hover:bg-line-strong")}>
             Restore
           </button>
         )}
-      </span>
+      </>
     );
   }
-  // One status a row, the one that matters most (the user, Oct 30: a row of chips was "a mess").
-  const badge = state.importing && importBadge(state.importing);
-  const first = [
-    badge && (
-        <span key="importing"
-          title={state.importing?.error ?? badge.text}
-          className={cx(CHIP, "tabular", badge.warning ? "text-warning" : "text-info")}
-        >
-          {badge.warning ? <TriangleAlert size={12} className="shrink-0" /> : <Pulse size={12} />}
-          <span className="truncate">{badge.text}</span>
-        </span>
-      ),
-    // Its footage still coming down here after the editor was left (Sphe, Nov 18): how far, as the top bar's cloud says it.
-    state.footage && (
-        <span key="footage" title={footageTitle(state.footage)} className={cx(CHIP, "tabular text-info")}>
-          <ProgressRing value={state.footage.bytes_total > 0 ? state.footage.bytes_done / state.footage.bytes_total : 0} size={12} />
-          <span className="truncate">Getting footage · {state.footage.files_total - state.footage.files_done} left</span>
-        </span>
-      ),
-    state.working && (
-        <span key="working" title={state.working_line ? `Its agent is ${state.working_line}` : "Its agent is working on it"} className={cx(CHIP, "text-agent")}>
-          <span className="size-1.5 animate-pulse rounded-full bg-agent" />
-          Agent working
-        </span>
-      ),
-    state.sharing !== null && (
-        <span key="sharing" title={`Sharing: ${state.sharing}`} className={cx(CHIP, "max-w-[220px] text-info")}>
-          <Share2 size={12} className="shrink-0" />
-          <span className="min-w-0 truncate">{shareChip(state.sharing)}</span>
-        </span>
-      ),
-    // Its export finished here since the Exports view was last opened (Sphe, Nov 18): until it's opened, not the project.
-    state.exported_new === true && (
-        <span key="exported" title="Exported since you last opened Exports" className={cx(CHIP, "text-success")}>
-          <Check size={12} className="shrink-0" />
-          Exported
-        </span>
-      ),
-    state.approved !== null && (
-        <span key="approved" title={`Version ${state.approved} was approved on its review`} className={cx(CHIP, "text-success")}>
-          <Check size={12} />
-          Approved v{state.approved}
-        </span>
-      ),
-    state.approved === null && state.feedback > 0 && (
-        <span key="notes"
-          title={`${state.feedback} open comment${state.feedback === 1 ? "" : "s"} on its review`}
-          className={cx(CHIP, "text-info")}
-        >
-          <MessageSquare size={12} />
-          {state.feedback} {state.feedback === 1 ? "comment" : "comments"}
-        </span>
-      ),
-    state.complete && !state.exported && (
-        <span key="export" title="The edit is finished, but what it is now hasn’t been exported" className={cx(CHIP, "text-warning")}>
-          <FileVideo size={12} />
-          Not exported
-        </span>
-      ),
-    // Nothing pressing says nothing (Sphe, Nov 18: status "shows only what needs you"; "In progress" and "No comments" went).
-  ].find(Boolean);
-  return first || null;
+  const badge = state?.importing ? importBadge(state.importing) : null;
+  if (badge)
+    return (
+      <Status strong={badge.warning} icon={badge.warning ? <TriangleAlert size={13} /> : <Pulse size={13} />} tone={badge.warning ? "text-warning" : "text-info"} title={state!.importing?.error ?? badge.text}>
+        {badge.text}
+      </Status>
+    );
+  // Its footage still coming down here after the editor was left (Sphe, Nov 18): how far, as the top bar's cloud says it.
+  if (state?.footage)
+    return (
+      <Status icon={<ProgressRing value={state.footage.bytes_total > 0 ? state.footage.bytes_done / state.footage.bytes_total : 0} size={13} />} tone="text-info" title={footageTitle(state.footage)}>
+        Getting footage · {state.footage.files_total - state.footage.files_done} left
+      </Status>
+    );
+  if (state?.working)
+    return (
+      <Status icon={<Pulse size={13} />} tone="text-agent" title={state.working_line ? `Its agent is ${state.working_line}` : "Its agent is working on it"}>
+        Agent working
+      </Status>
+    );
+  if (state && state.sharing !== null)
+    return (
+      <Status icon={<Share2 size={13} />} tone="text-info" title={`Sharing: ${state.sharing}`}>
+        {shareChip(state.sharing)}
+      </Status>
+    );
+  if (sync?.dirty || sync?.sync === "offline")
+    return (
+      <Status icon={<CloudOff size={13} />} tone="text-warning" title={`Changes saved on ${THIS_MACHINE} haven’t reached the cloud yet.`}>
+        Not synced
+      </Status>
+    );
+  if (state && state.approved !== null)
+    return (
+      <Status icon={<Check size={13} />} tone="text-success" title={`Version ${state.approved} was approved on its review`}>
+        Approved v{state.approved}
+      </Status>
+    );
+  if (state && state.feedback > 0)
+    return (
+      <Status strong icon={<MessageSquare size={13} />} tone="text-info" title={`${state.feedback} open comment${state.feedback === 1 ? "" : "s"} on its review`}>
+        {state.feedback} {state.feedback === 1 ? "comment" : "comments"}
+      </Status>
+    );
+  if (state?.complete && !state.exported)
+    return (
+      <Status strong icon={<FileVideo size={13} />} tone="text-warning" title="The edit is finished, but what it is now hasn’t been exported">
+        Not exported
+      </Status>
+    );
+  if (drive)
+    return (
+      <button type="button" onClick={drive.menu} title={`On Drive: ${drive.name}`} className={cx(STATE, "text-secondary transition-colors hover:text-fg")}>
+        <Check size={13} className="shrink-0 text-success" />
+        On Drive ↗
+      </button>
+    );
+  if (state?.exported)
+    return (
+      <Status icon={<Check size={13} />} tone="text-success" title="Exported as it is now">
+        Exported
+      </Status>
+    );
+  return subtitled ? <Status tone="text-faint">Not uploaded</Status> : null;
 }
 
 /** "6.1 of 9.4 GB · 21 of 32 files here · about 3 min". */
@@ -1469,7 +1316,6 @@ function ScriptIssue({ issue, onOpen }: { issue: ScriptIssueRow; onOpen: (id: st
     >
       <div role="cell" className="flex min-w-0 items-center gap-2.5">
         <KindMark kind="script" />
-        <TriangleAlert size={14} className="shrink-0 text-warning" />
         <span className={NAME} title={issue.title}>
           {issue.title}
         </span>
@@ -1479,14 +1325,14 @@ function ScriptIssue({ issue, onOpen }: { issue: ScriptIssueRow; onOpen: (id: st
           <DoneStatus entry={marked.entry} />
         ) : (
           // Where it stopped, so it's plain what's being fixed.
-          <span title={`Stopped ${stageWords(issue.stage)}: ${explain(issue.decision?.summary ?? issue.error ?? "", "finish the import").title}`} className={cx(CHIP, "text-warning")}>
-            <TriangleAlert size={12} className="shrink-0" />
-            <span className="truncate">Stopped · {stageName(issue.stage)}</span>
-          </span>
+          <Status strong icon={<TriangleAlert size={13} />} tone="text-warning" title={`Stopped ${stageWords(issue.stage)}: ${explain(issue.decision?.summary ?? issue.error ?? "", "finish the import").title}`}>
+            Stopped · {stageName(issue.stage)}
+          </Status>
         )}
       </StatusCell>
       <Category text="" />
       <CreatorCell by={issue.createdBy} />
+      <ComputerCell where={null} />
       <LengthCell />
       <Updated at={issue.createdAt ?? 0} />
       <RowButtons extra={marked.button} items={items} width={220} />
@@ -1634,9 +1480,9 @@ export function ImportDialog({ id, writing, issues, onClose }: { id: string | nu
 }
 
 /** A project on this Mac: its name, what's worth a word about it, and its ⋯. */
-function TableRow({ subtitled, script = null, fresh, ...props }: CardProps & { subtitled: boolean; script?: ScriptRow | null; fresh: Fresh }) {
+function TableRow({ subtitled, script = null, fresh, where, ...props }: CardProps & { subtitled: boolean; where: Computer | null; script?: ScriptRow | null; fresh: Fresh }) {
   const { project, onChanged, remote, state } = props;
-  const card = useProject(project, onChanged, props.cloudOn, props.status, remote, script?.id ?? null);
+  const card = useProject(project, onChanged, props.cloudOn, props.status, remote, script?.id ?? null, where);
   const marked = useDoneRow(doneKey("edit", project.id), project.name);
   const note = useNote(
     project.note,
@@ -1661,9 +1507,10 @@ function TableRow({ subtitled, script = null, fresh, ...props }: CardProps & { s
         className={cx(COLUMNS, ROW)}
       >
         <div role="cell" className="flex min-w-0 items-center gap-2.5">
+          {!marked.entry && <FreshMark fresh={fresh} />}
           <KindMark kind={project.subtitles ? "subtitles" : "edit"} />
           {card.nameInput ?? (
-            <span className={NAME} title={project.problem ?? project.name}>
+            <span className={cx(NAME, fresh !== null && !marked.entry && "font-medium")} title={project.problem ?? project.name}>
               {project.name}
             </span>
           )}
@@ -1674,25 +1521,14 @@ function TableRow({ subtitled, script = null, fresh, ...props }: CardProps & { s
           {marked.entry ? (
             <DoneStatus entry={marked.entry} />
           ) : (
-            <>
-              {/* New or Changed for this person, where its files are when that's news, then its one status: what's wrong with it, else what's going on. */}
-              <FreshMark fresh={fresh} />
-              <Place sync={card.cloudNews ? card.status : undefined} />
-              {card.notice ? <Notice {...card.notice} /> : <StateChips state={state} projectId={project.id} onChanged={onChanged} editor={card.editor} />}
-              {card.drive ? (
-                <button onClick={card.driveMenu} title={`On Drive: ${card.drive.name}`} className={cx(CHIP, "text-success hover:bg-hover")}>
-                  On Drive ↗
-                </button>
-              ) : (
-                subtitled && <span className="shrink-0 text-[12px] text-faint">Not uploaded</span>
-              )}
-            </>
+            <EditStatus state={state} projectId={project.id} onChanged={onChanged} editor={card.editor} notice={card.notice} sync={card.cloudNews ? card.status : undefined} drive={card.drive && { name: card.drive.name, menu: card.driveMenu }} subtitled={subtitled} />
           )}
         </StatusCell>
         <Category style={project.style} compilation={script?.compilation} channel={project.channel} />
         <CreatorCell by={remote?.created_by ?? project.created_by} projectId={project.id} />
+        <ComputerCell where={where} />
         <LengthCell>{project.problem ? "" : shortDuration(project.duration_frames / project.fps)}</LengthCell>
-        <Updated at={project.modified_ms} />
+        <Updated at={project.modified_ms} title={where === null ? undefined : `on ${where.name}`} />
         <RowButtons extra={marked.button} items={items} width={190} />
       </div>
       {card.dialogs}
@@ -1701,7 +1537,8 @@ function TableRow({ subtitled, script = null, fresh, ...props }: CardProps & { s
   );
 }
 
-export function ScriptTableRow({ script, importing, writing, sharing: given, shareFailed, here, fresh, onChanged, onImport }: { script: ScriptRow; importing?: Importing; writing: boolean; sharing: Sharing | null; shareFailed: ShareFailed | null; here: boolean; fresh: Fresh; onChanged: () => void; onImport?: () => void }) {
+export function ScriptTableRow({ script, where = null, importing, writing, sharing: given, shareFailed, here, fresh, onChanged, onImport }: { script: ScriptRow; where?: Computer | null; importing?: Importing; writing: boolean; sharing: Sharing | null; shareFailed: ShareFailed | null; here: boolean; fresh: Fresh; onChanged: () => void; onImport?: () => void }) {
+  const computers = useWhere();
   const [starting, setStarting] = useState(false);
   // Shared for review from its ⋯, as an edit's row is (Sphe, Nov 22: "a very weird thing around sharing multiple
   // scripts"): each script its own share on its own link, side by side, its row saying how far. The server's answer
@@ -1770,7 +1607,8 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
   };
   const items = withDone(
     [
-      { label: "Open script", icon: <FileText size={14} />, onSelect: () => navigate(`/scripts/${script.id}`) },
+      { label: "Open script", icon: <FileText size={14} />, onSelect: () => computers.open(where, `/scripts/${script.id}`) },
+      ...computers.elsewhere(where, `/scripts/${script.id}`),
       ...(mayStop ? ([{ label: "Stop", icon: <Square size={14} />, onSelect: () => void stop() }] satisfies MenuItem[]) : []),
       ...(failed !== null ? ([{ label: "Run again", icon: <RotateCw size={14} />, onSelect: () => void write() }] satisfies MenuItem[]) : []),
       ...(mayShare ? ([{ label: "Share for review", icon: <Share2 size={14} />, onSelect: () => void shareNow() }] satisfies MenuItem[]) : []),
@@ -1844,55 +1682,37 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
       onMouseEnter={() => !onImport && prefetchScript(script.id)}
       onClick={() => {
         if (onImport) onImport();
-        else navigate(`/scripts/${script.id}`);
+        else computers.open(where, `/scripts/${script.id}`);
       }}
       onContextMenu={contextMenu(items, 180)}
       className={cx(COLUMNS, ROW)}
     >
       <div role="cell" className="flex min-w-0 items-center gap-2.5">
+        {!marked.entry && <FreshMark fresh={fresh} />}
         <KindMark kind="script" />
-        <span className={NAME} title={script.title}>
+        <span className={cx(NAME, fresh !== null && !marked.entry && "font-medium")} title={script.title}>
           {script.title || "Untitled script"}
         </span>
         {script.test === true && <TestBadge />}
         {note.mark}
       </div>
       <StatusCell>
-        {!marked.entry && <FreshMark fresh={fresh} />}
         {marked.entry ? (
           <DoneStatus entry={marked.entry} />
-        ) : importing && !importing.stopped && importing.percent !== undefined ? (
-          // Importing: how far (the step in its tooltip; its row opens the import).
-          <span className={cx(CHIP, "w-32 text-info tabular")} title={importing.step}>
-            <span className="h-1 min-w-10 flex-1 overflow-hidden rounded-full bg-line-strong">
-              <span className="block h-full rounded-full bg-info transition-[width] duration-500" style={{ width: `${Math.round(Math.max(0, Math.min(100, importing.percent)))}%` }} />
-            </span>
-            {Math.floor(Math.max(0, Math.min(100, importing.percent)))}%
-          </span>
         ) : importing ? (
-          <span className={cx(CHIP, "tabular", importing.stopped ? "text-warning" : "text-info")}>
-            {importing.stopped ? <TriangleAlert size={12} className="shrink-0" /> : <Pulse size={12} />}
-            <span className="truncate">{importing.word}</span>
-          </span>
+          // How far (the step in its tooltip; its row opens the import).
+          <Status strong={importing.stopped} icon={importing.stopped ? <TriangleAlert size={13} /> : importing.percent !== undefined ? <ProgressRing value={importing.percent / 100} size={13} /> : <Pulse size={13} />} tone={importing.stopped ? "text-warning" : "text-info"} title={importing.step}>
+            {importing.word}
+          </Status>
         ) : writing ? (
-          <span className={cx(CHIP, "text-info")}>
-            <Pulse size={12} />
+          <Status icon={<Pulse size={13} />} tone="text-agent">
             Writing
-          </span>
-        ) : sharing !== null && typeof sharing.progress === "number" ? (
-          // Shared for review on its own, as an edit's share is (JJ, Nov 1): how far by the bytes it sends, as an import's row says it (Sphe, Nov 22).
-          <span className={cx(CHIP, "w-32 text-info tabular")} title={nowWords(sharing)}>
-            <span className="h-1 min-w-10 flex-1 overflow-hidden rounded-full bg-line-strong">
-              <span className="block h-full rounded-full bg-info transition-[width] duration-500" style={{ width: `${Math.round(Math.max(0, Math.min(1, sharing.progress)) * 100)}%` }} />
-            </span>
-            {Math.floor(Math.max(0, Math.min(1, sharing.progress)) * 100)}%
-          </span>
+          </Status>
         ) : sharing !== null ? (
-          // A step with no bytes to count (checking, publishing): the step, in words.
-          <span className={cx(CHIP, "text-info")}>
-            <Pulse size={12} />
-            <span className="truncate">{nowWords(sharing)}</span>
-          </span>
+          // Shared for review on its own, as an edit's share is (JJ, Nov 1): how far by the bytes it sends (Sphe, Nov 22); a step with none to count, in words.
+          <Status icon={typeof sharing.progress === "number" ? <ProgressRing value={sharing.progress} size={13} /> : <Pulse size={13} />} tone="text-info" title={nowWords(sharing)}>
+            {typeof sharing.progress === "number" ? `Sharing ${Math.floor(Math.max(0, Math.min(1, sharing.progress)) * 100)}%` : nowWords(sharing)}
+          </Status>
         ) : stopped !== null && mayShare ? (
           // Its share stopped: the chip shares it again, only where sharing is something this script can do (its ⋯'s rule).
           <button title="Share it again" onClick={(event) => void shareNow(event)} className={cx(CHIP, "cursor-pointer text-warning transition-colors hover:bg-hover")}>
@@ -1921,8 +1741,9 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
       </StatusCell>
       <Category style={script.style} compilation={script.compilation} channel={script.channel} />
       <CreatorCell by={script.createdBy ?? undefined} />
+      <ComputerCell where={where} />
       <LengthCell>{script.durationMs > 0 ? shortDuration(script.durationMs / 1000) : ""}</LengthCell>
-      <Updated at={script.updatedAt} title={script.updatedBy ? `by ${script.updatedBy}` : undefined} />
+      <Updated at={script.updatedAt} title={script.updatedBy ? `on ${script.updatedBy}` : undefined} />
       <RowButtons extra={marked.button} items={items} width={180} />
     </div>
       {note.dialog}
@@ -1959,8 +1780,9 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
 }
 
 /** A project only in the cloud: opening it downloads it to this Mac. */
-function CloudTableRow({ project, script = null, fresh, onChanged }: { project: CloudProject; script?: ScriptRow | null; fresh: Fresh; onChanged: () => void }) {
+function CloudTableRow({ project, where, script = null, fresh, onChanged }: { project: CloudProject; where: Computer | null; script?: ScriptRow | null; fresh: Fresh; onChanged: () => void }) {
   const [deleting, setDeleting] = useState(false);
+  const computers = useWhere();
   const summary = project.summary ?? {};
   const seconds = summary.durationFrames && summary.fps ? summary.durationFrames / summary.fps : null;
   const remove = async () => {
@@ -1975,6 +1797,7 @@ function CloudTableRow({ project, script = null, fresh, onChanged }: { project: 
   const marked = useDoneRow(doneKey("edit", project.id), project.name);
   const items = withDone(
     [
+      ...computers.elsewhere(where, `/p/${project.id}`),
       ...(script !== null ? ([{ label: "Open its script", icon: <FileText size={14} />, onSelect: () => navigate(`/scripts/${script.id}`) }] satisfies MenuItem[]) : []),
       { separator: true },
       { label: "Delete…", icon: <Trash2 size={14} />, danger: true, onSelect: () => setDeleting(true) },
@@ -1985,13 +1808,14 @@ function CloudTableRow({ project, script = null, fresh, onChanged }: { project: 
     <>
       <div
         role="row"
-        onClick={() => navigate(`/p/${project.id}`)}
+        onClick={() => computers.open(where, `/p/${project.id}`)}
         onContextMenu={contextMenu(items, 180)}
         className={cx(COLUMNS, ROW)}
       >
         <div role="cell" className="flex min-w-0 items-center gap-2.5">
+          {!marked.entry && <FreshMark fresh={fresh} />}
           <KindMark kind={summary.subtitles ? "subtitles" : "edit"} />
-          <span className={NAME} title={project.name}>
+          <span className={cx(NAME, fresh !== null && !marked.entry && "font-medium")} title={project.name}>
             {project.name}
           </span>
           {summary.dev === true && <TestBadge />}
@@ -2002,16 +1826,14 @@ function CloudTableRow({ project, script = null, fresh, onChanged }: { project: 
           {marked.entry ? (
             <DoneStatus entry={marked.entry} />
           ) : (
-            <>
-              <FreshMark fresh={fresh} />
-              {project.holder && <StateChips editor={project.holder} />}
-            </>
+            project.holder && <EditStatus editor={project.holder} />
           )}
         </StatusCell>
         <Category style={summary.style} compilation={script?.compilation} channel={summary.channel} />
         <CreatorCell by={project.created_by} projectId={project.id} />
+        <ComputerCell where={where} />
         <LengthCell>{seconds !== null ? shortDuration(seconds) : ""}</LengthCell>
-        <Updated at={project.updated_ms} title={`by ${project.updated_by}`} />
+        <Updated at={project.updated_ms} title={`on ${project.updated_by}`} />
         <RowButtons extra={marked.button} items={items} width={180} />
       </div>
       <ConfirmDialog
@@ -2023,751 +1845,5 @@ function CloudTableRow({ project, script = null, fresh, onChanged }: { project: 
         onConfirm={() => void remove()}
       />
     </>
-  );
-}
-
-/** A project out of step with the cloud, said in its status: changes not synced yet; nothing when it's in sync (most projects, so no mark). */
-export function Place({ sync }: { sync?: CloudStatus }) {
-  const trouble = sync?.dirty || sync?.sync === "offline" ? ([CloudOff, "Not synced", `Changes saved on ${THIS_MACHINE} haven’t reached the cloud yet.`] as const) : null;
-  if (trouble === null) return null;
-  const [Icon, text, title] = trouble;
-  return (
-    <span title={title} className={cx(CHIP, "text-warning")}>
-      <Icon size={12} />
-      {text}
-    </span>
-  );
-}
-
-type Preview = Awaited<ReturnType<typeof api.scriptPreview>>;
-
-/** What a paste holds: script Docs, videos, Trello cards. */
-const DOC = /docs\.google\.com\/document\//i;
-const TRELLO = /trello\.com\/c\//i;
-const DRIVE = /drive\.google\.com/i;
-const LINK = /https?:\/\/\S+/gi;
-const RECORDING_FILE = /\.(wav|mp3|m4a|aac|aiff|flac)$/i;
-
-
-/** One source of a script to write, as Script mode checked it: a video or a reused case. */
-/** The forms a channel's new edits take: long form alone unless its add-on says (its row's `forms`). */
-const formsOf = (channel: Channel | null): Form[] => channel?.forms ?? ["long"];
-
-type Source = { url: string; title: string; durationMs: number | null; reuse: boolean; earlier?: string; problem: string | null; warning?: string | null; again?: boolean };
-
-/**
- * New edit and New script (Nov 14, the one New dialog's frame: NewWork.tsx),
- * each opened from its own section and staying that kind. A script takes the
- * footage (a Trello card opens into its videos, a reused case is ticked when
- * it's recognised), its title from the card or the video. An edit starts from
- * a script written in Edit, searched (Sphe, Nov 14: "we should probably favor
- * picking from in-app scripts"; prod since Nov 4: 26 of the 30 newest edits
- * were), or from a pasted Doc with a recording dropped on the Script field,
- * or blank for the agent's chat. The import runs
- * on Home, then the script or edit workflow starts by itself (the user, Oct 30).
- */
-export function NewProject({ work, open, onClose, start = null }: { work: "edit" | "script"; open: boolean; onClose: () => void; start?: NewProjectStart | null }) {
-  const [title, setTitle] = useState("");
-  const [text, setText] = useState("");
-  const [recording, setRecording] = useState<File | null>(null);
-  const [prompt, setPrompt] = useState("");
-  /** Whether the agent starts automatically once footage import finishes (default on, matching normal usage). */
-  const [autoStart, setAutoStart] = useState(true);
-  // A channel: with V2 on, every edit and script is made for one, and no niche is picked (Sphe, Nov 16); V1 picks the
-  // niche (today's kinds) and never sees channels. Whether it's a compilation: the channel's unless changed here.
-  const channels = useChannels((state) => state.channels);
-  const [channelKey, setChannelKey] = useState<string | null>(null);
-  const [compilation, setCompilation] = useState<boolean | null>(null);
-  /** A channel's new edit as a Short rather than long form, where its add-on offers both. */
-  const [form, setForm] = useState<Form>("long");
-  const [sources, setSources] = useState<Source[] | null>(null);
-  /** Several videos: one case or a compilation, as the person said (null: not yet). */
-  const [shape, setShape] = useState<Shape | null>(null);
-  const [reading, setReading] = useState(false);
-  /** The first pasted Trello card's place, remembered with the channel once created (#104). */
-  const trelloPlace = useRef<{ board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null } | null>(null);
-  /** What each footage line was found to be, while the dialog is open: a line checked once isn't checked again. */
-  const checkedLines = useRef(new Map<string, Source[]>());
-  /** Reuse ticked or unticked by hand, by link: kept when the list is shown again. */
-  const ticked = useRef(new Map<string, boolean>());
-  const [preview, setPreview] = useState<{ url: string; result?: Preview; error?: string } | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>(null);
-  /**
-   * The project already made, whose first message didn't go: trying again
-   * sends only that (never a second project), then does what was left
-   * (`open` it, or say its import is under way).
-   */
-  const [made, setMade] = useState<{ project: string; message: string; then: "open" | "importing" } | null>(null);
-  const toast = useEditor((state) => state.toast);
-
-  const input = text.trim();
-  const links = input.match(LINK) ?? [];
-  const writing = work === "script";
-  // An edit: from a script written in Edit (searched), or a pasted Doc.
-  const [from, setFrom] = useState<"list" | "paste">("list");
-  const [scripts, setScripts] = useState<ScriptRow[] | null>(null);
-  const [query, setQuery] = useState("");
-  const [scriptId, setScriptId] = useState<string | null>(null);
-  /** The title typed by hand: then it's never filled in from the footage. */
-  const typedTitle = useRef(false);
-  // With none ready to edit (the team's scripts read, none built), a pasted Doc is the way in.
-  const anyScripts = scripts === null || scripts.some((one) => one.built && isListed(one));
-  const listed = !writing && from === "list" && anyScripts;
-  const channel = channels?.find((one) => one.key === channelKey) ?? null;
-  const unpicked = channel === null;
-  // What a channel's work can be is its channel's, from its add-ons (Sphe, Nov 21: "because of the add-on it literally
-  // changes the ui and allows you two paths"): a choice shows only where the channel offers two, and the one thing it
-  // makes is made without asking. Its edits: long form, Shorts (`short-form`), or either; the server sets the frame.
-  const forms = formsOf(channel);
-  /** The form asked for, sent only where the channel offers both. */
-  const asked = !writing && channel !== null && forms.length > 1 ? { form } : {};
-
-  // A fresh dialog each time.
-  useEffect(() => {
-    if (!open) return;
-    setTitle(start?.title ?? "");
-    setText(start?.text ?? "");
-    setRecording(null);
-    setPrompt("");
-    setAutoStart(true);
-    setSources(null);
-    setShape(null);
-    checkedLines.current.clear();
-    ticked.current.clear();
-    setPreview(null);
-    setError(null);
-    setMade(null);
-    // Start with the idea's channel when turning it into a script.
-    setChannelKey(start?.channel ?? null);
-    setCompilation(null);
-    setForm("long");
-    setFrom("list");
-    setQuery("");
-    setScriptId(null);
-    typedTitle.current = start !== null;
-  }, [open]);
-
-  // Only the destination can say which scripts are ready or which links it can reuse.
-  // Keep the person's draft and recording when they move it to another computer.
-  const { machine, show, picker } = useNewComputer(open, busy || made !== null, () => {
-    setScripts(null);
-    setScriptId(null);
-    setPreview(null);
-    setSources(null);
-    checkedLines.current = new Map();
-    trelloPlace.current = null;
-    setError(null);
-  });
-  const openEdit = (id: string) => show(`/p/${id}`);
-  const importing = (message: string) => {
-    if (machine === selected) toast(message, "info");
-    else switchMachine(machine);
-  };
-
-  // An edit's scripts: the team's, read as the dialog opens.
-  useEffect(() => {
-    if (!open || writing) return;
-    let alive = true;
-    api.scriptRows(machine).then(
-      (answer) => alive && setScripts(answer.scripts),
-      () => alive && setScripts([]),
-    );
-    return () => {
-      alive = false;
-    };
-  }, [open, writing, machine]);
-
-  // The channels asked again as the dialog opens (one may have been added elsewhere).
-  useEffect(() => {
-    if (open) void loadChannels();
-  }, [open]);
-
-  // Writing: the paste read into its sources (a Trello card into its videos), each checked, reuses ticked.
-  useEffect(() => {
-    if (!open || !writing || links.length === 0) {
-      setSources(null);
-      setReading(false);
-      return;
-    }
-    let alive = true;
-    setReading(true);
-    const timer = setTimeout(async () => {
-      try {
-        const scriptApi = await import("../script/api");
-        if (!alive) return;
-        const lines: string[] = [];
-        for (const line of input.split(/\n+/).map((one) => one.trim()).filter(Boolean)) {
-          if (TRELLO.test(line)) {
-            const card = await scriptApi.trelloCard(line.match(LINK)?.[0] ?? line, machine);
-            if (!alive) return;
-            if (trelloPlace.current === null) trelloPlace.current = { board: card.board ?? null, boardName: card.boardName ?? null, list: card.list ?? null, listName: card.listName ?? null };
-            if (alive && !typedTitle.current && card.name) setTitle(card.name);
-            // The card's channel, when Edit can tell it and none is picked yet (#104).
-            const cardChannel = card.channel ?? null;
-            if (alive && cardChannel !== null && useChannels.getState().channels?.some((one) => one.key === cardChannel)) setChannelKey((was) => was ?? cardChannel);
-            lines.push(...card.lines);
-          } else lines.push(line);
-        }
-        // The links at once; what each is (YouTube takes a few seconds a video) as it comes. A line already checked in this
-        // dialog keeps its answer, so taking a link out (or adding one) checks only what's new (Nov 8, Marius: "it would be
-        // good if it doesn't have to recheck all just because you remove one link").
-        const known = checkedLines.current;
-        const linked = lines.filter((line) => line.match(LINK) !== null);
-        const shown = () =>
-          linked
-            .flatMap((line) => known.get(line) ?? (line.match(LINK) ?? []).map((url): Source => ({ url, title: "", durationMs: null, reuse: /^REUSE\b/i.test(line), problem: null, again: true })))
-            .map((one) => ({ ...one, reuse: ticked.current.get(one.url) ?? one.reuse }));
-        if (alive) setSources(shown());
-        const fresh = linked.filter((line) => !known.has(line));
-        // Four lines asked about at once, each on its own so its answer is its line's.
-        let next = 0;
-        const lane = async () => {
-          for (let at = next++; at < fresh.length && alive; at = next++) {
-            const line = fresh[at]!;
-            let checked = await scriptApi.checkVideos([line], machine);
-            if (!alive) return;
-            // A link YouTube didn't answer for (slow, or a sign-in asked) is asked once more before its row says so (Nov 6,
-            // Marius: four of six links showed only their URL).
-            if (checked.some((one) => one.title === "" && one.problem === null && one.warning !== null && /youtu/.test(one.url))) checked = await scriptApi.checkVideos([line], machine).catch(() => checked);
-            known.set(line, checked.map((one) => ({ url: one.url, title: one.title, durationMs: one.durationMs, reuse: one.reuse, ...(one.earlier ? { earlier: one.earlier } : {}), problem: one.problem, warning: one.warning })));
-            if (alive) {
-              const now = shown();
-              setSources(now);
-              // No title given or carded: the first video's own, to change (Sphe, Nov 14: the title comes from what's pasted).
-              const first = now.find((one) => !one.reuse && one.title !== "");
-              if (first !== undefined) setTitle((was) => (typedTitle.current || was.trim() !== "" ? was : first.title));
-            }
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(4, fresh.length) }, lane));
-        if (alive) setError(null);
-      } catch (cause) {
-        if (alive) setError((cause as Error).message);
-      } finally {
-        if (alive) setReading(false);
-      }
-    }, 500);
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [input, links.length, writing, machine, open]);
-
-  // Editing: the script's Doc read at once, its title and kind taken when none were given.
-  useEffect(() => {
-    if (!open || writing || !hasImportLinks(input)) {
-      setPreview(null);
-      return;
-    }
-    let alive = true;
-    setPreview({ url: input });
-    const timer = setTimeout(() => {
-      api
-        .scriptPreview(input, machine)
-        .then((result) => {
-          if (!alive) return;
-          setPreview({ url: input, result });
-          const suggested = result.title;
-          if (suggested) setTitle((was) => typedTitle.current || was.trim() !== "" ? was : suggested);
-        })
-        .catch((cause) => alive && setPreview({ url: input, error: (cause as Error).message }));
-    }, 300);
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [input, writing, machine, open]);
-  const footage = (sources ?? []).filter((one) => !one.reuse);
-  const blocked = (sources ?? []).some((one) => one.problem !== null && !one.reuse);
-  // Several videos make one case or a compilation (several.ts); one video alone is its case.
-  const several = writing && sources !== null && sources.length >= 2;
-  // A channel's script has no kind, whoever narrates it (the server's formats.ts `taught`); several videos are one case or a compilation as the channel makes them.
-  const videos = shapeOf({
-    kind: undefined,
-    reused: (sources ?? []).some((one) => one.reuse),
-    title,
-    picked: shape,
-    may: { single: true, compilation: true },
-    channel,
-  });
-  const editDoc = !writing && links.some((link) => DOC.test(link));
-  // The scripts an edit can start from: built, a person's, of the channel picked (or of none), the words searched.
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const choosable = (scripts ?? [])
-    .filter((one) => one.built && isListed(one) && (channel === null || !one.channel || one.channel === channel.key))
-    .filter((one) => words.every((word) => one.title.toLowerCase().includes(word)))
-    .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, 60);
-  const pickedScript = (scripts ?? []).find((one) => one.id === scriptId) ?? null;
-  const existingEdit = listed && pickedScript?.project != null;
-  // Whether creation runs a footage import whose agent workflow would normally start right after.
-  const canAutoStart = writing || (listed ? !existingEdit : input !== "");
-  const ready = !unpicked && (listed ? pickedScript !== null : title.trim() !== "" &&
-    (writing
-      ? sources !== null && !reading && footage.length > 0 && !blocked
-      : input === "" || (preview?.result !== undefined && (editDoc || links.length > 0))));
-
-  /** The project's first message, then what's left: opened, or its import said to be under way. */
-  const begin = async (project: string, message: string, then: "open" | "importing") => {
-    try {
-      await api.firstPrompt(project, message, machine);
-    } catch (refused) {
-      setMade({ project, message, then });
-      throw refused;
-    }
-    setMade(null);
-    onClose();
-    if (then === "open") openEdit(project);
-    else importing(`“${title.trim()}”: importing its footage, then editing`);
-  };
-
-  const create = async () => {
-    if (busy || (!ready && made === null)) return;
-    if (channel === null && made === null) return;
-    setBusy(true);
-    setError(null);
-    const extra = prompt.trim();
-    try {
-      if (made !== null) {
-        if (canAutoStart && !autoStart) {
-          const done = made;
-          setMade(null);
-          onClose();
-          if (done.then === "open") openEdit(done.project);
-          else importing(`“${title.trim()}”: importing its footage`);
-          return;
-        }
-        // Made already: only its first message again, never a second project.
-        await begin(made.project, made.message, made.then);
-        return;
-      }
-      if (channel === null) return;
-      if (listed && pickedScript !== null) {
-        // Already edited: its edit, rather than a second one.
-        if (pickedScript.project !== null) {
-          onClose();
-          openEdit(pickedScript.project);
-          return;
-        }
-        const { project } = await api.importScript(pickedScript.id, { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked }, machine);
-        if (autoStart) {
-          // The edit workflow starts once its footage is in, as a pasted Doc's does.
-          await begin(project, `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`, "open");
-        } else {
-          onClose();
-          openEdit(project);
-        }
-        return;
-      }
-      if (writing) {
-        const scriptApi = await import("../script/api");
-        if (trelloPlace.current !== null && typeof scriptApi.rememberTrelloChannel === "function") await scriptApi.rememberTrelloChannel({ ...trelloPlace.current, channel: channel.key }, machine).catch(() => ({ ok: false }));
-        // The script workflow starts once the footage is in when `build` is given; omitted, the import stops ready to script.
-        const buildNote = autoStart ? extra : undefined;
-        const work =
-          footage.length === 1 && footage.length === sources!.length
-            ? DRIVE.test(footage[0]!.url)
-              ? scriptApi.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)
-              : scriptApi.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key, machine)
-            : scriptApi.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key, machine);
-        // The server answers once the script exists, or refuses (a bad link, no access, three imports running);
-        // the import then runs on Home. It used to answer only when the whole import ended, so this guessed with a
-        // 1.5 s timer and a busy Mac's refusal after it was lost (JJ, Nov 1: a compilation started twice, no row and
-        // no error). A refusal now stays in this dialog.
-        await work;
-        onClose();
-        importing(autoStart ? `“${title.trim()}”: importing its footage, then writing the script` : `“${title.trim()}”: importing its footage`);
-        return;
-      }
-      const { project } = await api.createProject({
-        name: title.trim(),
-        channel: channel.key,
-        ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}),
-        ...asked,
-      }, machine);
-      let recordingError: string | undefined;
-      if (recording !== null) {
-        // The import starts after the upload has landed or failed, so even a
-        // script with no footage to download can find the recording.
-        try {
-          const uploaded = await projectUploader(project.id, { chat: false, machine })(recording, () => {}, new AbortController().signal);
-          if (!uploaded.media) throw new Error("Edit couldn't read it as audio");
-        } catch (cause) {
-          recordingError = `${recording.name}: ${cause instanceof Error ? cause.message : String(cause)}`;
-        }
-      }
-      if (input === "") {
-        if (recordingError !== undefined) toast(recordingError, "error");
-        // A blank project: the first message, if there is one, goes to its agent at once.
-        if (extra !== "") await begin(project.id, extra, "open");
-        else {
-          onClose();
-          openEdit(project.id);
-        }
-        return;
-      }
-      try {
-        await api.attachScript(project.id, input, recordingError, machine);
-      } catch (refused) {
-        // Losing the tunnel can also mean a successful import lost its reply.
-        if (machine === null || (refused instanceof ApiError && refused.status >= 400 && refused.status < 500)) {
-          await api.deleteProject(project.id, machine).catch(() => undefined);
-        }
-        throw refused;
-      }
-      if (autoStart) {
-        // The edit workflow starts once the import is in, with what was added to it.
-        await begin(project.id, `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`, "importing");
-      } else {
-        onClose();
-        importing(`“${title.trim()}”: importing its footage`);
-      }
-    } catch (cause) {
-      setError(cause ?? new Error("Can't reach Edit's server"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  /** Two ways the channel's work can go, as today's Kind pills look: shown only on a channel that offers both. */
-  const pills = <T,>(options: readonly (readonly [T, string, string])[], value: T, set: (value: T) => void) => (
-    <div className="flex flex-wrap gap-1.5">
-      {options.map(([one, name, note]) => (
-        <button
-          type="button"
-          key={name}
-          title={note}
-          onClick={() => set(one)}
-          className={cx(
-            "flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors",
-            value === one ? "border-line-strong bg-raised text-fg" : "border-line text-muted hover:text-fg",
-          )}
-        >
-          {name}
-        </button>
-      ))}
-    </div>
-  );
-  const choice =
-    channel === null
-      ? undefined
-      : writing
-        ? undefined
-        : forms.length > 1 && !existingEdit
-          ? pills([["long", "Long form", "16:9"], ["short", "Short form", "A 9:16 Short"]] as const, form, setForm)
-          : undefined;
-
-  const pickChannel = (key: string | null) => {
-    setChannelKey(key);
-    setCompilation(null);
-    setForm("long");
-    // A script of another channel is no longer one of the list's.
-    const chosenNow = (channels ?? []).find((one) => one.key === key) ?? null;
-    if (chosenNow !== null && pickedScript?.channel && pickedScript.channel !== chosenNow.key) setScriptId(null);
-  };
-  // The script picked: its channel picked with it, when it has one and none is yet.
-  const pickScript = (row: ScriptRow) => {
-    setScriptId(row.id === scriptId ? null : row.id);
-    if (row.id !== scriptId && channelKey === null && row.channel && (channels ?? []).some((one) => one.key === row.channel)) setChannelKey(row.channel);
-  };
-  // Compilation is a channel's edit's, set as the channel has it unless changed here.
-  const compiles = !writing && channel !== null;
-  const showCompiles = compiles && !existingEdit;
-  const showPrompt = !existingEdit && (!canAutoStart || autoStart);
-  const moreNames = [
-    ...(showCompiles ? ["compilation"] : []),
-    ...(canAutoStart ? ["start after import"] : []),
-    ...(showPrompt ? ["first message"] : []),
-  ].join(", ");
-  const action = busy
-    ? canAutoStart && !autoStart
-      ? "Importing…"
-      : "Starting…"
-    : made !== null
-      ? "Try again"
-      : writing
-        ? autoStart
-          ? "Write the script"
-          : "Import footage"
-        : listed
-          ? pickedScript?.project
-            ? "Open its edit"
-            : autoStart
-              ? "Start the edit"
-              : "Import footage"
-          : input === ""
-            ? "Create"
-            : autoStart
-              ? "Start the edit"
-              : "Import footage";
-
-  const footageList = writing && (reading || sources !== null) && (
-    <div className="mt-2 max-h-[220px] divide-y divide-line overflow-y-auto rounded-lg border border-line">
-      {reading && (sources === null || sources.length === 0) ? (
-        <div className="shimmer px-3 py-2 text-[12px] text-muted">Reading the footage…</div>
-      ) : (
-        (sources ?? []).map((one, index) => (
-          <div key={`${one.url}-${index}`} className="flex items-center gap-3 px-3 py-2 text-[12px]">
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-fg" title={one.url}>
-                {one.title || one.url}
-              </span>
-              {(reading || one.again) && one.title === "" && one.problem === null && <span className="shimmer block text-faint">Checking…</span>}
-              {one.problem !== null && <span className="block truncate text-danger">{one.problem}</span>}
-              {one.problem === null && !one.again && one.warning && <span className="block truncate text-faint" title={one.warning}>{one.warning}</span>}
-            </span>
-            {one.durationMs !== null && <span className="shrink-0 text-faint tabular">{shortDuration(one.durationMs / 1000)}</span>}
-            <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-muted" title="A case the channel already covered: put in as it was, not written again">
-              <input
-                type="checkbox"
-                checked={one.reuse}
-                onChange={(event) => {
-                  ticked.current.set(one.url, event.target.checked);
-                  setSources((all) => (all ?? []).map((other, at) => (at === index ? { ...other, reuse: event.target.checked } : other)));
-                }}
-              />
-              Reuse
-            </label>
-          </div>
-        ))
-      )}
-    </div>
-  );
-
-  const pasteBox = (
-    <textarea
-      rows={3}
-      autoFocus={writing}
-      value={text}
-      placeholder={
-        writing
-          ? "Paste the footage: YouTube or Drive videos, or a Trello card. A case the channel already covered goes in as a reuse."
-          : "Paste the script’s Google Doc, or leave this empty to start blank and send the footage in the chat."
-      }
-      onChange={(event) => setText(event.target.value)}
-      onPaste={(event) => {
-        const plain = event.clipboardData.getData("text/plain");
-        const pasted = importPaste(event.clipboardData.getData("text/html"), plain);
-        if (pasted === plain) return;
-        event.preventDefault();
-        const node = event.currentTarget;
-        setText(text.slice(0, node.selectionStart) + pasted + text.slice(node.selectionEnd));
-      }}
-      className={cx(AREA, !writing && recording !== null && "min-h-28 pb-9")}
-    />
-  );
-
-  const titleField = (
-    <Field label="Title" hint={writing && !typedTitle.current && title !== "" ? "from the footage" : undefined}>
-      <input
-        autoFocus={!writing}
-        value={title}
-        onChange={(event) => {
-          typedTitle.current = true;
-          setTitle(event.target.value);
-        }}
-        placeholder="What the video is called"
-        className={FIELD}
-      />
-    </Field>
-  );
-
-  return (
-    <NewShell
-      computer={picker}
-      kind={work}
-      open={open}
-      onClose={onClose}
-      onSubmit={() => void create()}
-      ready={(ready || made !== null) && !busy}
-      busy={busy}
-      action={action}
-      error={
-        <>
-          {error !== null && <ProblemView error={error} doing={made !== null ? "start the agent on the new project" : writing ? "start the script" : "make the project"} className="pt-3" />}
-          {error === null && blocked && !reading && <p className="pt-3 text-[12px] text-muted">Take out the video that can’t be imported, or tick it as a reuse.</p>}
-        </>
-      }
-      aside={
-        writing || scripts === null || !anyScripts ? undefined : listed ? (
-          <Aside onClick={() => setFrom("paste")}>Paste a Doc instead</Aside>
-        ) : (
-          <Aside onClick={() => setFrom("list")}>Pick a script instead</Aside>
-        )
-      }
-    >
-      <ChannelField
-        kind={work}
-        channels={channels ?? []}
-        value={channelKey}
-        onChange={pickChannel}
-        also={choice}
-      />
-
-      {listed ? (
-        <Field label="Script" hint={channel !== null ? `${channel.title}’s, newest first` : "ready to edit, newest first"}>
-          <label className="flex h-9 items-center gap-2 rounded-lg border border-line bg-black px-3 text-muted transition-colors focus-within:border-muted">
-            <Search size={13} className="shrink-0" />
-            <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search the scripts" className="min-w-0 flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint" />
-          </label>
-          <div className="mt-1.5 max-h-[248px] overflow-y-auto rounded-lg border border-line">
-            {scripts === null ? (
-              <div className="shimmer px-3 py-2.5 text-[12px] text-muted">Reading the scripts…</div>
-            ) : choosable.length === 0 ? (
-              <div className="px-3 py-3 text-[12px] text-faint">{words.length > 0 ? "No script by that name." : `None of ${channel?.title ?? "the team"}’s scripts are ready to edit yet.`}</div>
-            ) : (
-              choosable.map((one) => {
-                const on = one.id === scriptId;
-                const owner = one.channel ? (channels ?? []).find((each) => each.key === one.channel) : undefined;
-                return (
-                  <button
-                    type="button"
-                    key={one.id}
-                    onClick={() => pickScript(one)}
-                    aria-pressed={on}
-                    className={cx("flex w-full items-center gap-3 border-b border-line px-3 py-2 text-left transition-colors last:border-b-0", on ? "bg-active" : "hover:bg-hover")}
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] font-medium text-fg">{one.title}</span>
-                      <span className="block truncate text-[11.5px] text-faint">
-                        {[one.style ? (STYLES.find((each) => each.value === one.style)?.label ?? one.style) : null, one.compilation ? "compilation" : null, one.durationMs > 0 ? shortDuration(one.durationMs / 1000) : null, ago(one.updatedAt), one.createdBy?.name?.split(" ")[0] ?? null].filter(Boolean).join(" · ")}
-                      </span>
-                    </span>
-                    {one.project !== null && <span className="shrink-0 rounded-md bg-active px-1.5 py-0.5 text-[11px] text-muted">Has an edit</span>}
-                    {owner !== undefined && channel === null && <ChannelAvatar channel={owner} size={18} />}
-                    <span className={cx("flex size-4 shrink-0 items-center justify-center rounded-full transition-colors", on ? "bg-fg text-bg" : "text-transparent")}>
-                      <Check size={11} strokeWidth={3} />
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </Field>
-      ) : writing ? (
-        <>
-          <Field label="Footage" hint="YouTube, Drive or a Trello card">
-            {pasteBox}
-            {footageList}
-            {several && channel === null && (
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {SHAPES.map(([value, name, makes]) => (
-                  <button
-                    type="button"
-                    key={value}
-                    disabled={videos.fixed !== null && videos.shape !== value}
-                    title={videos.fixed !== null && videos.shape !== value ? videos.fixed : makes}
-                    onClick={() => setShape(value)}
-                    className={cx(
-                      "flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors",
-                      videos.shape === value ? "border-fg bg-fg text-bg" : "border-line text-muted hover:text-fg",
-                      "disabled:cursor-default disabled:opacity-40 disabled:hover:text-muted",
-                    )}
-                  >
-                    {name}
-                  </button>
-                ))}
-              </div>
-            )}
-          </Field>
-          {titleField}
-        </>
-      ) : (
-        <>
-          {titleField}
-          <Field label="Script" hint="a Google Doc, or empty to start blank">
-            <div
-              className="relative"
-              onDragOver={(event) => {
-                if (event.dataTransfer.types.includes("Files")) event.preventDefault();
-              }}
-              onDrop={(event) => {
-                if (event.dataTransfer.files.length === 0) return;
-                event.preventDefault();
-                const file = Array.from(event.dataTransfer.files).find((file) => RECORDING_FILE.test(file.name));
-                if (!busy && file !== undefined) setRecording(file);
-              }}
-            >
-              {pasteBox}
-              {recording !== null && (
-                <button
-                  type="button"
-                  aria-label={`Remove ${recording.name}`}
-                  title={recording.name}
-                  disabled={busy}
-                  onClick={() => setRecording(null)}
-                  className={cx(CHIP, "absolute bottom-3 left-3 max-w-[calc(100%-1.5rem)] bg-raised text-muted hover:text-fg")}
-                >
-                  <span className="truncate">{recording.name}</span>
-                  <X size={12} className="shrink-0" />
-                </button>
-              )}
-            </div>
-            {preview && (
-              <div className="mt-1.5 text-[12px] text-muted">
-                {preview.error ? (
-                  <ProblemView error={preview.error} doing="read the script" className="whitespace-normal" />
-                ) : preview.result ? (
-                  <>
-                    <span className="tabular">
-                      {preview.result.title || "Untitled script"} · {preview.result.files} {preview.result.files === 1 ? "source" : "sources"} · {preview.result.narration} cut-ins
-                      {preview.result.whole ? "" : ` · ${shortDuration(preview.result.seconds)}`}
-                    </span>
-                    {preview.result.finished?.map((one) => (
-                      <span key={one} className="block truncate text-faint">
-                        Reuse, whole: {one}
-                      </span>
-                    ))}
-                    {preview.result.reused?.map((one) => (
-                      <span key={one.doc} className="block truncate text-faint">
-                        Reuse, as written: {one.title || "a linked script"}
-                      </span>
-                    ))}
-                  </>
-                ) : (
-                  <span className="shimmer">Reading the script…</span>
-                )}
-              </div>
-            )}
-          </Field>
-        </>
-      )}
-
-      {moreNames !== "" && (
-        <More names={moreNames} set={(showPrompt && prompt !== "") || (showCompiles && compilation !== null) || (canAutoStart && !autoStart)}>
-          {showCompiles && channel !== null && (
-            <label className="flex cursor-pointer items-center justify-between gap-3">
-              <span>
-                <span className="block text-[13px]">Compilation</span>
-                <span className="block text-[12px] text-faint">{channel.title} {channel.compilation ? "makes compilations" : "makes one case a video"}; this one can differ</span>
-              </span>
-              <Switch checked={compilation ?? channel.compilation} onChange={setCompilation} />
-            </label>
-          )}
-          {canAutoStart && (
-            <label className="flex cursor-pointer items-center justify-between gap-3">
-              <span>
-                <span className="block text-[13px]">{writing ? "Start writing after import" : "Start editing after import"}</span>
-                <span className="block text-[12px] text-faint">
-                  {writing ? "Off imports the footage and waits for you to write the script" : "Off imports the footage and waits for you to start the edit"}
-                </span>
-              </span>
-              <Switch checked={autoStart} onChange={setAutoStart} />
-            </label>
-          )}
-          {showPrompt && (
-            <Field label="First message" hint="optional">
-              <input
-                value={prompt}
-                onChange={(event) => setPrompt(event.target.value)}
-                placeholder={writing ? "Added to “Start the script workflow” once the footage is in" : listed || input !== "" ? "Added to “Start the editing workflow” once the footage is in" : "Sent to the agent as the project opens: the footage’s links, and what you want"}
-                className={FIELD}
-              />
-            </Field>
-          )}
-        </More>
-      )}
-    </NewShell>
   );
 }

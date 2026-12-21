@@ -55,8 +55,9 @@ async function setup() {
     return Response.json({ access_token: access, refresh_token: refresh, user: { email: "test@example.org", name: "Web user" } });
   });
   const relay = vi.fn(async (req: Request) => {
-    expect(new URL(req.url).pathname).toBe("/v1/devices");
     expect(req.headers.get("authorization")).toBe("Bearer " + access);
+    if (req.method === "DELETE") return Response.json({ forgotten: true });
+    expect(new URL(req.url).pathname).toBe("/v1/devices");
     return Response.json({ devices: [mini, sleeping, { ...mini, machine: "badname123", hostname: "elsewhere.example" },
       { ...mini, machine: "other-123", sub: "another", hostname: (await labelOf("edit", "person", "other-123")) + ".spheceo.com" },
       { ...mini, machine: "dev-12345", hostname: (await labelOf("edit-dev", "person", "dev-12345")) + ".spheceo.com" },
@@ -147,6 +148,21 @@ describe("Edit's web client", () => {
       expect((await ask(PATH + route)).status).toBe(404);
     }
     expect(relay).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("removes only the person's own computer, and reads the list again after", async () => {
+    const { ask, relay, send, signIn } = await setup();
+    const remove = (id: string, init: RequestInit = {}) => ask("/api/devices/" + id, { method: "DELETE", ...init });
+    expect((await remove("asleep-123")).status).toBe(401);
+    await signIn();
+    expect((await remove("asleep-123", { headers: { origin: "https://elsewhere.example" } })).status).toBe(403);
+    for (const id of ["other-123", "badname123", "unknown-1"]) expect((await remove(id)).status).toBe(404);
+    expect(relay.mock.calls.every(([req]) => req.method === "GET")).toBe(true);
+    expect((await remove("asleep-123")).ok).toBe(true);
+    expect(relay.mock.calls.at(-1)![0].url).toMatch(/\/v1\/devices\/asleep-123$/u);
+    await ask("/api/devices");
+    expect(relay.mock.calls.at(-1)![0].method).toBe("GET");
     expect(send).not.toHaveBeenCalled();
   });
 

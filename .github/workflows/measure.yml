@@ -8,259 +8,171 @@ jobs:
   check:
     uses: ./.github/workflows/check.yml
 
-  upgrade:
-    if: startsWith(github.event.head_commit.message, 'Test the signed nightly')
+  compiler:
+    if: startsWith(github.event.head_commit.message, 'Queue matching')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [current, shared, all]
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 30
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: app
+          shared-key: nightly-x86_64-unknown-linux-gnu
+          save-if: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: app/target/x86_64-unknown-linux-gnu/nightly/incremental/edit_*-*
+          key: trial-${{ github.run_id }}
+          restore-keys: incremental-x86_64-unknown-linux-gnu-nightly-
+      # No results cached, signed, transferred or published. Check out both sides of an actual
+      # server fix, plus a change in a request handler, for each alternative.
+      - name: Compare compilation on the same edits
+        env:
+          CARGO_INCREMENTAL: '1'
+          VARIANT: ${{ matrix.variant }}
+          TARGET: x86_64-unknown-linux-gnu
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/trial.py" <<'PY'
+          import os,sys
+          from pathlib import Path
+          variant,step=sys.argv[1:]
+          src=Path("crates/edit-server/src")
+          if step=='route':
+              f=src/'routes/logs.rs'
+              original=f.read_text()
+              marker='let version = blocking(move || tool_version(&ffmpeg))'
+              assert marker in original
+              f.write_text(original.replace(marker,'let ffmpeg = std::sync::Arc::new(ffmpeg);\n    '+marker))
+          if variant=='current':sys.exit()
+          for f in src.rglob('*.rs'):
+              code=f.read_text()
+              if variant=='shared':
+                  new=code.replace('tokio::task::spawn_blocking(work)', 'crate::trial::blocking(work)')
+              else:
+                  new=code.replace('tokio::task::spawn_blocking(', 'crate::trial::blocking(').replace('tokio::spawn(', 'crate::trial::spawn(')
+              if new!=code:f.write_text(new)
+          with (src/'lib.rs').open('a') as f:
+              f.write('''
+          mod trial {
+              use std::future::Future;
+              use std::pin::Pin;
+              use tokio::task::JoinHandle;
+              #[track_caller]
+              pub fn blocking<R: Send + 'static>(task: impl FnOnce() -> R + Send + 'static) -> JoinHandle<R> {
+                  tokio::task::spawn_blocking(Box::new(task) as Box<dyn FnOnce() -> R + Send>)
+              }
+              #[track_caller]
+              pub fn spawn<R: Send + 'static>(task: impl Future<Output=R> + Send + 'static) -> JoinHandle<R> {
+                  tokio::spawn(Box::pin(task) as Pin<Box<dyn Future<Output=R> + Send>>)
+              }
+          }
+          ''')
+          PY
+          cat > "$RUNNER_TEMP/count.py" <<'PY'
+          from pathlib import Path
+          import sys
+
+          base, stamp = map(Path, sys.argv[1:])
+          start = stamp.stat().st_mtime
+          for crate in sorted(base.glob("*")):
+              objects = [p.stat() for p in crate.rglob("*.o")]
+              if not objects:
+                  continue
+              before = [obj for obj in objects if obj.st_mtime < start]
+              times = [obj.st_mtime - start for obj in objects if obj.st_mtime >= start]
+              span = f"wrote at {min(times):.1f}–{max(times):.1f}s" if times else "all reused"
+              size = sum(obj.st_size for obj in objects)
+              print(f"OBJECTS {crate.name} reused {len(before)}/{len(objects)}, {sum(obj.st_size for obj in before) / max(1,size):.0%} of {size/2**20:.1f} MiB, {span}")
+          PY
+          build_candidate() {
+            local step="$1"
+            echo "##[group]$step"
+            git restore -- crates/edit-server/src
+            if [ "$step" = seed ]; then
+                git restore --source 17bebeed -- crates/edit-server/src/update.rs
+            fi
+            python3 "$RUNNER_TEMP/trial.py" "$VARIANT" "$step"
+            export EDIT_BUILD="packaged-$TARGET-$step"
+            touch "$RUNNER_TEMP/stamp"
+            time cargo build --profile nightly --locked --target "$TARGET" -p edit-cli -p edit-server
+            python3 "$RUNNER_TEMP/count.py" "target/$TARGET/nightly/incremental" "$RUNNER_TEMP/stamp"
+            ls -l "target/$TARGET/nightly/edit-server"
+            echo "::endgroup::"
+          }
+          build_candidate seed
+          build_candidate fix
+          build_candidate route
+          build_candidate revert
+
+  playback:
+    needs: check
+    if: startsWith(github.event.head_commit.message, 'Queue matching')
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 16
     permissions:
       contents: read
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d66ad23648c93e7993a10a06df8ae65f8936b5ec
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: edit-aarch64-apple-darwin.tar.gz
           run-id: 50713207005
           github-token: ${{ github.token }}
-          path: next
-      - name: Install a disposable copy of nightly 150
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release download nightly-150 --dir old -p 'Edit-aarch64-apple-darwin.zip*' -p 'edit-aarch64-apple-darwin.tar.gz*'
-          for folder in old next; do (cd "$folder"; shasum -a 256 -c ./*.sha256); done
-          ditto -x -k old/Edit-aarch64-apple-darwin.zip installed
-          codesign --verify --strict --deep installed/Edit.app
-          mkdir cli incoming
-          tar -xzf old/edit-aarch64-apple-darwin.tar.gz -C cli
-          tar -xzf next/edit-aarch64-apple-darwin.tar.gz -C incoming
-          for p in installed/Edit.app/Contents/MacOS/edit-window cli/edit; do
-            [ "$("$p" --version)" = 'edit nightly-150' ]
-          done
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          targets: aarch64-apple-darwin, wasm32-unknown-unknown
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: app
-          shared-key: server-window-check
-          save-if: false
-      - name: Ask nightly 150's updater to install the signed test build through its local API
-        env:
-          CARGO_INCREMENTAL: 1
-        run: |
-          set -euo pipefail
-          cat >app/crates/edit-server/tests/upgrade.rs <<'RS'
-          mod common;
-          use axum::{Router, Json, routing::get};
-          use common::{Client,Home};
-          use edit_server::update;
-          use serde_json::json;
-          use std::path::PathBuf;
-          use std::time::Duration;
-          #[tokio::test(flavor="multi_thread", worker_threads=3)]
-          async fn old_updater() {
-              let root = PathBuf::from(std::env::var("GITHUB_WORKSPACE").unwrap());
-              let exe = root.join("installed/Edit.app/Contents/MacOS/edit-window");
-              let asset = "Edit-aarch64-apple-darwin.zip";
-              let dir = root.join("next");
-              let bytes = std::fs::read(dir.join(asset)).unwrap();
-              let digest = std::fs::read_to_string(dir.join(format!("{asset}.sha256"))).unwrap();
-              let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-              let base = format!("http://{}",listener.local_addr().unwrap());
-              let data = json!([{"tag_name":"nightly-99999","draft":false,"published_at":"2026-12-21T00:00:00Z",
-                  "assets":[{"name":asset,"browser_download_url":format!("{base}/download"),"size":bytes.len(),
-                  "digest":format!("sha256:{}",digest.split_whitespace().next().unwrap())}]}]);
-              let api = Router::new().route("/releases", get(move || async move { Json(data) }))
-                  .route("/download", get(move || async move { bytes }));
-              tokio::spawn(async move { axum::serve(listener,api).await.unwrap() });
-              let home=Home::new();
-              let client=Client::open(&home);
-              client.app.updater.use_sources(|s| {
-                  s.api=format!("{base}/releases"); s.feed=None; s.enabled=Some(true); s.exe=Some(exe.clone());
-              });
-              let status=client.get("/api/update").await.json();
-              println!("Offered signed fixture {status}");
-              assert_eq!(status["latest"],"nightly-99999");
-              assert_eq!(client.post("/api/update",json!({})).await.json()["phase"],"downloading");
-              tokio::time::timeout(Duration::from_secs(90),async {
-                  while !update::restarting() {
-                      let now=client.get("/api/update").await.json();
-                      assert!(now["error"].is_null(),"{now}");
-                      tokio::time::sleep(Duration::from_millis(100)).await;
-                  }
-              }).await.expect("restart into signed app");
-              assert_eq!(update::take_restart().unwrap(),exe);
-              let live=root.join("cli/edit-window");
-              assert_eq!(update::swap_all(&root.join("incoming"),&live).unwrap(),live);
-          }
-          RS
-          cd app
-          time cargo test -p edit-server -p edit-window --bins --test upgrade --config 'profile.dev.package.edit-server.opt-level=0' --no-run --message-format json-render-diagnostics >report.json
-          exe="$(jq -r 'select(.target.name=="upgrade" and .executable!=null) | .executable' report.json)"
-          cd ..
-          mkdir -p Runner.app/Contents/MacOS
-          cp "$exe" Runner.app/Contents/MacOS/test
-          Runner.app/Contents/MacOS/test --nocapture
-          codesign --verify --strict --deep installed/Edit.app
-          cmp cli/edit-ui installed/Edit.app/Contents/Resources/edit-ui
-          for p in installed/Edit.app/Contents/MacOS/edit-window installed/Edit.app/Contents/Resources/edit cli/edit cli/edit-window; do
-            echo "$p $("$p" --version)"
-            [ "$("$p" --version)" = 'edit nightly-0' ]
-          done
-
-          xcrun stapler validate installed/Edit.app
-          test "$(cli/edit-window.prev --version)" = 'edit nightly-150'
-          LC_ALL=C grep -aFq 'nightly update rehearsal' installed/Edit.app/Contents/Resources/edit-ui
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
           path: candidate
-          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: 1.4.0
-      - name: Run the editor and layout checks on the updated signed app
-        working-directory: candidate/app
+      - name: Exercise the full screen shortcut against the signed app
+        working-directory: app
         env:
-          EDIT_BIN: ${{ github.workspace }}/installed/Edit.app/Contents/Resources/edit
-          EDIT_FFMPEG: ${{ github.workspace }}/installed/Edit.app/Contents/Resources/edit-ffmpeg
-          OUT: ${{ runner.temp }}/updated
+          EDIT_BIN: ${{ github.workspace }}/candidate/Edit.app/Contents/Resources/edit
+          EDIT_FFMPEG: ${{ github.workspace }}/candidate/Edit.app/Contents/Resources/edit-ffmpeg
+          EDIT_RELAY_URL: http://127.0.0.1:9
+          EDIT_ACCOUNTS_URL: http://127.0.0.1:9
+          EDIT_KEYCHAIN_FILE: ${{ runner.temp }}/playback-keychain.json
+          EDIT_CLAUDE_MAINTENANCE: '0'
+          OUT: ${{ runner.temp }}/playback
         run: |
           set -euo pipefail
+          (cd ../candidate; shasum -a 256 -c Edit-*.sha256; ditto -x -k Edit-aarch64-apple-darwin.zip .; codesign --verify --strict --deep Edit.app)
           bun install --frozen-lockfile
-          bun scripts/acceptance.ts
-  install:
-    if: startsWith(github.event.head_commit.message, 'Test the signed nightly')
-    runs-on: ubuntu-22.04
-    timeout-minutes: 12
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: d66ad23648c93e7993a10a06df8ae65f8936b5ec
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: edit-x86_64-unknown-linux-gnu.tar.gz
-          run-id: 50712843491
-          github-token: ${{ github.token }}
-          path: original
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: edit-x86_64-unknown-linux-gnu.tar.gz
-          run-id: 50713207005
-          github-token: ${{ github.token }}
-          path: offline
-      - name: Install the Linux archive with the original installer and check the changed UI
-        working-directory: offline
-        run: |
-          set -euo pipefail
-          mkdir mock home bin tmp ../earlier
-          export BENCH="$GITHUB_WORKSPACE" EARLY="$PWD/tmp"
-          (cd ../original; sha256sum -c ./*.sha256; tar -xzf edit-*.tar.gz -C ../earlier edit-server edit edit-ui)
-          cat > mock/curl <<'SH'
-          #!/bin/sh
-          set -eu
-          while [ "$1" != "-o" ]; do shift; done
-          case "$3" in
-          https://github.com/spheceo/edit/releases/download/nightly-0/edit-x86_64-unknown-linux-gnu.tar.gz|https://github.com/spheceo/edit/releases/download/nightly-0/edit-x86_64-unknown-linux-gnu.tar.gz.sha256)
-          cp --reflink=auto "${3##*/}" "$2";;
-          *) exit 2;;
-          esac
-
-          SH
-          chmod +x mock/curl
-          HOME="$PWD/home" PATH="$PWD/mock:$PWD/home/.local/bin:$PATH" TMPDIR="$PWD/tmp" EDIT_VERSION=nightly-0 sh ../install.sh
-          test "$(home/.local/bin/edit --version)" = 'edit nightly-0'
-          test -d home/.local/bin/rife
-          test -x home/.local/bin/edit-ffmpeg
-          test -x home/.local/bin/edit-ui
-          sha256sum ../earlier/edit{,-server,-ui} home/.local/bin/edit{,-server,-ui}
-          cmp ../earlier/edit home/.local/bin/edit
-          cmp ../earlier/edit-server home/.local/bin/edit-server
-          if cmp -s ../earlier/edit-ui home/.local/bin/edit-ui; then echo 'UI did not change' >&2; exit 1; fi
           python3 - <<'PY'
-          import json,pathlib
-          def unpack(root):
-              intro,header,files=pathlib.Path(root+'/edit-ui').read_bytes().split(b'\n',2)
-              meta=json.loads(header)
-              for name,count in meta['files']:
-                  if name=='index.html':return meta['native'],files[:count]
-                  files=files[count:]
-              raise RuntimeError('missing index')
-          original,old=unpack('../earlier')
-          next_,new=unpack('home/.local/bin')
-          assert original==next_ and old!=new
-          assert b'nightly update rehearsal' in new and b'nightly update rehearsal' not in old
-          print('Fresh HTML with the same native key')
-          PY
-          python3 - <<'PY'
-          import os,tempfile,pathlib,sys,subprocess,time,socket,urllib.request,json
           from pathlib import Path
-          b=Path(os.environ['BENCH']); artifact=b/'offline'/'home/.local/bin'
-          with tempfile.TemporaryDirectory(dir=os.environ['EARLY']) as td:
-           root=Path(td)
-           home=root/'home'; home.mkdir()
-           for i in ('edit','edit-server','edit-ffmpeg'):
-            (root/i).symlink_to(artifact/i)
-           # Use an actual executable path beside the UI, rather than the resolved symlink.
-           (root/'edit').unlink(); (root/'edit-server').unlink()
-           subprocess.run(['cp','--reflink=auto',str(artifact/'edit'),str(artifact/'edit-server'),str(root)],check=True)
-           ui=root/'edit-ui'
-           old=(artifact/'edit-ui').read_bytes()
-           intro,data,files=old.split(b'\n',2)
-           original=json.loads(data)
-           def changed(rev=None,secret=None,change=False):
-            header=json.loads(data)
-            if rev:header['build']=rev
-            if secret:header['native']=secret
-            start=0
-            for name,size in header['files']:
-             if name=='index.html':break
-             start+=size
-            assert name=='index.html'
-            contents=files[:start]+b'X'+files[start+1:] if change else files
-            return (intro+b'\n'+json.dumps(header).encode()+b'\n'+contents,contents[start:start+size])
-           ui.write_bytes(old); ui.chmod(0o755)
-           env=dict(HOME=str(home),PATH='/usr/bin',EDIT_KEYCHAIN_FILE=str(home/'keychain.json'),EDIT_ACCOUNTS_URL='http://127.0.0.1:9',EDIT_RELAY_URL='http://127.0.0.1:9',EDIT_NO_BROWSER='1',EDIT_TRIALS='1',EDIT_CLAUDE_MAINTENANCE='0',TOKIO_WORKER_THREADS='2',TMPDIR=str(root))
-           def version(program='edit'):
-            return subprocess.check_output([root/program,'--version'],env=env,text=True,timeout=12).strip()
-           def launch(rev,html,change=None):
-            with socket.socket() as s:
-             s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
-            proc=subprocess.Popen([root/'edit','serve','--home',home/'tmp','--port',str(port)],env=env,cwd=home,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            def get(path):
-             with urllib.request.urlopen(f'http://127.0.0.1:{port}'+path,timeout=4) as resp:return resp.read()
-            try:
-             deadline=time.monotonic()+40
-             while True:
-              try: before=get('/api/health');break
-              except OSError:assert proc.poll() is None and time.monotonic()<deadline;time.sleep(.15)
-             assert json.loads(before)['version']==rev
-             assert get('/')==html
-             if change is not None:
-              (root/'incoming').write_bytes(change);(root/'incoming').chmod(0o755)
-              (root/'incoming').replace(ui)
-              assert version()=='edit nightly-12'
-              assert json.loads(get('/api/health'))['version']==rev
-              assert get('/')==html
-             print('Live Edit',rev,'returned its own HTML and version', 'while an update awaited restart' if change else 'after the restart')
-            finally:
-             if proc.poll() is None:proc.terminate()
-             try:proc.wait(timeout=10)
-             except subprocess.TimeoutExpired:proc.kill();proc.wait()
-           assert version()=='edit nightly-0'
-           new,newindex=changed('nightly-12',change=True)
-           launch('nightly-0',changed()[1],new)
-           launch('nightly-12',newindex)
-           ui.write_bytes(changed('nightly-3',secret='mismatched-binary')[0])
-           result=subprocess.run([root/'edit','--version'],env=env,capture_output=True,text=True,timeout=15)
-           assert result.returncode!=0 and 'mismatched' in result.stderr,result
-           print('A mismatched UI was rejected')
+          path=Path('scripts/acceptance.ts')
+          code=path.read_text()
+          start=code.index('  const key = async () => {')
+          code=code[:start]+'''
+            await page.send("Page.bringToFront");
+            await page.js("(window.trialKeys=[], ['keydown','fullscreenchange','fullscreenerror'].forEach(type=>window.addEventListener(type,e=>window.trialKeys.push([type,e.key,e.defaultPrevented,navigator.userActivation.isActive,performance.now(),document.visibilityState,document.activeElement?.nodeName,document.hasFocus(),document.fullscreenEnabled,!!document.fullscreenElement,!!document.querySelector('[role=dialog], [data-menu]')]))), true)");
+          '''+code[start:]
+          code=code.replace('    await sleep(600);\n  };', '''    for (let n=0; n<6; n++) {
+                await sleep(350);
+                console.log("F state",await page.js("JSON.stringify([window.trialKeys,document.fullscreenElement!==null,performance.now()])"));
+              }
+            };''')
+          assert 'F state' in code
+          path.write_text(code)
           PY
+          bun scripts/acceptance.ts
+          if swift -e 'import Metal; import Foundation; guard let device = MTLCreateSystemDefaultDevice() else {exit(1)}; print(device.name)'; then
+            OUT="$RUNNER_TEMP/native" bun scripts/acceptance.ts --native "$GITHUB_WORKSPACE/candidate/Edit.app/Contents/MacOS/edit-window"
+          else
+            echo 'No Metal device on this hosted Mac'
+          fi

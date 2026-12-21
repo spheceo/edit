@@ -27,6 +27,11 @@ use serde_json::{json, Value};
 
 const PATIENCE: Duration = Duration::from_secs(180);
 
+// The encoder queue is process-wide. Exports and playback can run together, but they
+// have priority over remaking a missing preview. Give that test the encoder to itself
+// so its 30-second deadline measures the actual request even on a busy machine.
+static ENCODER: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 // ---------------------------------------------------------------- a server on a socket
 
 struct Live {
@@ -636,6 +641,7 @@ async fn smooth_playback_is_rendered_and_the_one_before_kept_for_its_viewer() {
         return;
     }
     let home = Home::new();
+    let _encoder = ENCODER.read().await;
     let live = Live::start(&home).await;
     let id = live.solids("Smooth", &[(60, [1.0, 0.0, 0.0])]).await;
     let base = format!("/api/projects/{id}");
@@ -1013,6 +1019,7 @@ async fn exports_wait_their_turn_and_their_files_are_kept() {
         return;
     }
     let home = Home::new();
+    let _encoder = ENCODER.read().await;
     let live = Live::start(&home).await;
     let app = &live.server.app;
     app.exports.use_most(Some(1));
@@ -1271,6 +1278,7 @@ async fn a_re_export_reuses_the_chunks_that_did_not_change() {
         return;
     }
     let home = Home::new();
+    let _encoder = ENCODER.read().await;
     let live = Live::start(&home).await;
     let app = &live.server.app;
     let out = home.path().join("out");
@@ -1381,6 +1389,7 @@ async fn marked_stretches_export_each_and_joined() {
         return;
     }
     let home = Home::new();
+    let _encoder = ENCODER.read().await;
     let live = Live::start(&home).await;
     let out = home.path().join("Exports");
     live.ok(
@@ -1492,6 +1501,7 @@ async fn writer_cut_uses_cumulative_frames_and_serves_a_private_phone_playlist()
         return;
     }
     let home = Home::new();
+    let _encoder = ENCODER.read().await;
     let live = Live::start(&home).await;
     let id = "01234567-1234-1234-1234-123456789abc";
     let data = edit_server::script::data_of(&live.server.app);
@@ -1584,6 +1594,7 @@ async fn missing_cut_preview_waits_refuses_wrong_duration_and_retries_on_request
         return;
     }
     let home = Home::new();
+    let _encoder = ENCODER.write().await;
     let live = Live::start(&home).await;
     let id = "01234567-1234-1234-1234-123456789abc";
     let data = edit_server::script::data_of(&live.server.app);

@@ -30,6 +30,11 @@ defaults:
 
 jobs:
   programs:
+    # Share one queue per commit and platform with release.yml. If a tag arrives just before
+    # this build saves its programs, packaging can reuse them instead of starting Cargo again.
+    concurrency:
+      group: nightly-programs-${{ github.sha }}-${{ matrix.target }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:

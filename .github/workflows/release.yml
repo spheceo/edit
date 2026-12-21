@@ -189,6 +189,12 @@ jobs:
     # Only a tag can publish. A manual nightly exercises the same packaging path as nightly-0.
     env:
       BUILD_NIGHTLY: ${{ (github.event_name == 'push' && startsWith(github.ref_name, 'nightly-')) || (github.event_name == 'workflow_dispatch' && inputs.as == 'nightly') }}
+    # A matching build on main can still be saving its programs when Check goes green.
+    # Join its queue without holding a runner. On failure or cancellation, build here as usual.
+    # Stable builds use a different profile and never wait on the nightly build.
+    concurrency:
+      group: nightly-programs-${{ ((github.event_name == 'push' && startsWith(github.ref_name, 'nightly-')) || inputs.as == 'nightly') && github.sha || github.run_id }}-${{ matrix.target }}
+      queue: max
     timeout-minutes: 75
     strategy:
       fail-fast: false

@@ -52,7 +52,9 @@ fn login_enables_the_host_only_after_sign_in() {
                 r#"#!/bin/sh
 echo "$*" >> "$HOME/calls"
 case "$*" in
+    "print gui/"*/*) test "$NO_DESKTOP" != true && test "$USER_JOB" != true ;;
     "print gui/"*) test "$NO_DESKTOP" != true ;;
+    "print user/"*) test "$NO_JOB" != true ;;
     "bootstrap "*) test "$REFUSE_SERVICE" != true ;;
     *) exit 0 ;;
 esac
@@ -61,7 +63,8 @@ esac
             .unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let ran = Command::new(env!("CARGO_BIN_EXE_edit"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edit"));
+        command
             .args(["login", "--host", "--json", "--home"])
             .arg(dir)
             .args(["--port", &server.port.to_string()])
@@ -70,9 +73,8 @@ esac
             .env("PATH", dir)
             .env("SSH_TTY", "test")
             .env("NO_DESKTOP", no_desktop.to_string())
-            .env("REFUSE_SERVICE", refused.to_string())
-            .output()
-            .unwrap();
+            .env("REFUSE_SERVICE", refused.to_string());
+        let ran = command.output().unwrap();
         let calls = dir.join("calls");
         if !signed_in {
             assert!(!ran.status.success());
@@ -91,6 +93,31 @@ esac
                 assert!(!ran.status.success());
                 assert!(String::from_utf8_lossy(&ran.stderr).contains("enable host mode"));
                 assert!(agent.is_none(), "a later login must retry registration");
+
+                // Replacing an existing plist can fail after the old job was removed.
+                let service = edit_cli::host::service(dir.to_str().unwrap()).unwrap();
+                let plist = dir
+                    .join("Library/LaunchAgents")
+                    .join(format!("{}.plist", service.name));
+                fs::write(&plist, "old service").unwrap();
+                command.env("NO_JOB", "true");
+                assert!(!command.output().unwrap().status.success());
+                assert!(plist.is_file());
+                fs::write(&calls, "").unwrap();
+                command.env("REFUSE_SERVICE", "false");
+                assert!(command.output().unwrap().status.success());
+                assert!(fs::read_to_string(&calls)
+                    .unwrap()
+                    .contains("bootstrap user/"));
+
+                // A second login from the desktop must leave that user-domain job alone.
+                fs::write(&calls, "").unwrap();
+                command
+                    .env("NO_JOB", "false")
+                    .env("NO_DESKTOP", "false")
+                    .env("USER_JOB", "true");
+                assert!(command.output().unwrap().status.success());
+                assert!(!fs::read_to_string(&calls).unwrap().contains("bootstrap "));
                 continue;
             }
             let plist = fs::read_to_string(agent.unwrap().unwrap().path()).unwrap();

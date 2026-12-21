@@ -162,7 +162,8 @@ fn uid() -> u32 {
 
 /// A Mac reached over SSH can have a user domain without a desktop login. Prefer
 /// the desktop when present, but keep managing a background job after a later login.
-fn launch_domain(name: &str) -> String {
+/// Return both the domain and whether the job is already registered there.
+fn launch_target(name: &str) -> (String, bool) {
     let exists = |target: &str| {
         Command::new("launchctl")
             .args(["print", target])
@@ -174,11 +175,32 @@ fn launch_domain(name: &str) -> String {
     };
     let gui = format!("gui/{}", uid());
     let user = format!("user/{}", uid());
-    if exists(&gui) && (exists(&format!("{gui}/{name}")) || !exists(&format!("{user}/{name}"))) {
-        gui
-    } else {
-        user
+    let desktop = exists(&gui);
+    if desktop && exists(&format!("{gui}/{name}")) {
+        return (gui, true);
     }
+    let loaded = exists(&format!("{user}/{name}"));
+    if desktop && !loaded {
+        (gui, false)
+    } else {
+        (user, loaded)
+    }
+}
+
+fn launch_domain(name: &str) -> String {
+    launch_target(name).0
+}
+
+/// A failed replacement can leave a plist on disk with no job in either domain.
+/// Re-running login should retry registration without restarting a healthy host.
+pub fn host_registered(home: &str) -> bool {
+    service(home).is_some_and(|one| {
+        one.file.exists()
+            && match one.kind {
+                Kind::Launchd => launch_target(&one.name).1,
+                Kind::Systemd => enabled(&one),
+            }
+    })
 }
 
 fn launch_job(name: &str) -> String {
@@ -384,7 +406,7 @@ pub fn enable_host(home: &str, port: u16) -> Result<Option<String>, String> {
             &domain,
             &one.file.to_string_lossy(),
         ]) {
-            // An unregistered file alone would make the next login report success.
+            // Undo a new installation, but keep an existing configuration available to retry.
             if installing {
                 let _ = std::fs::remove_file(&one.file);
             }

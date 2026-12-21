@@ -803,37 +803,25 @@ fn show_page(handle: &AppHandle, path: &str) {
     }
 }
 
-/// launchd's label for Edit's login service (apps/server/src/host.ts `service`, the default home's).
-const SERVICE: &str = "com.spheceo.edit.server";
-
-/// Whether host mode is on: the login service's LaunchAgent is there.
+/// The login service might have been set up over SSH, before a desktop login.
+#[cfg(target_os = "macos")]
 fn host_mode() -> bool {
-    cfg!(target_os = "macos")
-        && std::env::var_os("HOME").is_some_and(|home| {
-            PathBuf::from(home)
-                .join("Library/LaunchAgents")
-                .join(format!("{SERVICE}.plist"))
-                .is_file()
-        })
+    edit_cli::host::host_on(&edit_cli::host::default_home())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_mode() -> bool {
+    false
 }
 
 /// The login service serving on `port`: already, or started now (true once it answers). False when
 /// launchd couldn't start it, or it didn't answer in 30 s.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn start_service(port: u16) -> bool {
     if TcpListener::bind(("127.0.0.1", port)).is_err() {
         return true;
     }
-    // SAFETY: getuid only reads this process's user id.
-    let uid = unsafe { libc::getuid() };
-    let started = Command::new("/bin/launchctl")
-        .args(["kickstart", &format!("gui/{uid}/{SERVICE}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if !started {
+    if !edit_cli::host::start_service(&edit_cli::host::default_home()) {
         eprintln!("edit: launchd couldn't start Edit's login service; starting the server here");
         return false;
     }
@@ -847,7 +835,7 @@ fn start_service(port: u16) -> bool {
     false
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "macos"))]
 fn start_service(_port: u16) -> bool {
     false
 }
@@ -1069,6 +1057,29 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
+
+    // Registering the Rust command isn't enough. A remote project is still shown
+    // by the local editor, and only its window should be able to post notices.
+    #[test]
+    fn remote_notifications_are_allowed_from_the_local_window() {
+        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = context.runtime_authority_mut();
+        let allowed = |window, address| {
+            let origin = tauri::ipc::Origin::Remote {
+                url: tauri::Url::parse(address).unwrap(),
+            };
+            authority
+                .resolve_access("notices_post", window, window, &origin)
+                .is_some()
+        };
+        assert!(allowed(
+            "main",
+            "http://127.0.0.1:7700/p/id?machine=studio-1"
+        ));
+        assert!(allowed("main", "http://localhost:7700/"));
+        assert!(!allowed("other", "http://localhost:7700/"));
+        assert!(!allowed("main", "https://edit.spheceo.com/"));
+    }
 
     /// Quit leaves nothing running: a server that exits on Ctrl-C but left
     /// something it started behind (Nov 4, "running in background" on macOS 27)

@@ -433,6 +433,14 @@ async fn a_turn_sent_through_a_personal_tunnel_uses_only_that_computers_project_
     }
     let home = Home::new();
     let live = Live::start(&home, |_| {}).await;
+    // Startup can finish restoring the empty test home after the server starts listening.
+    tokio::time::timeout(PATIENCE, async {
+        while live.app.accounts.status_json()["restoring"] == true {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("account restoration to finish before installing the test owner");
     live.app.relay.set_url("http://127.0.0.1:1");
     live.app
         .accounts

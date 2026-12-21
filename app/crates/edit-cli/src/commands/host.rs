@@ -9,7 +9,7 @@ use crate::client::{sign_in_line, Client, Found, SignIn};
 use crate::commands::cache::cache_status_line;
 use crate::commands::new::channel_named;
 use crate::flags::Flags;
-use crate::host::{disable_host, enable_host, host_on, stale_unit, started_words};
+use crate::host::{disable_host, enable_host, host_on, host_registered, stale_unit, started_words};
 use crate::json::J;
 use crate::short_id::encode;
 use crate::table::{table, table_fit, width, Fit};
@@ -732,7 +732,7 @@ fn signed_in(client: &Client, given: &Flags, mut account: J, already: bool) -> R
         }
     );
     if given.has("host") {
-        if !host_on(&client.home) {
+        if !host_registered(&client.home) {
             let note = enable_host(&client.home, client.port)
                 .map_err(|why| Fail::new(format!("{words}. Couldn’t enable host mode: {why}")))?;
             if let Some(note) = note {

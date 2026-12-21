@@ -16,6 +16,7 @@ fn main() {
         "preview_close",
         "notices_status",
         "notices_allow",
+        "notices_post",
         "notices_test",
     ]);
     if let Err(error) =

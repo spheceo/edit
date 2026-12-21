@@ -1010,8 +1010,13 @@ async fn mark_activity(State(app): State<Arc<App>>, request: Request) -> ApiResu
         }
     }
     let args = json!({ "key": key, "event": event, "at": at });
-    let marked =
-        !app.cloud.enabled() || app.cloud.mutation("edit:markActivity", &args).await.is_ok();
+    // Not yet in the cloud (its first save is still to come): the browser keeps the visit and sends it again.
+    let marked = !app.cloud.enabled()
+        || app
+            .cloud
+            .mutation("edit:markActivity", &args)
+            .await
+            .is_ok_and(|answer| answer.get("missing") != Some(&Value::Bool(true)));
     Ok(ok(json!({ "ok": marked })))
 }
 

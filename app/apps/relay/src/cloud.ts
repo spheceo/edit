@@ -693,6 +693,8 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
             continue;
           }
           if (row.kind === CLEANUP_KIND || isSweepKind(row.kind)) {
+            // Wanted again since this batch was read (media.ts `keepFootage` drops its row).
+            if (env.DB !== undefined && !(await stillQueued(env.DB, row.id))) continue;
             if (await removeOldCopy(r2, row.target, row.kind, row.createdAt)) deleted += 1;
           } else {
             await r2Fetch(r2, "DELETE", row.target, {}, { allow404: true });
@@ -727,6 +729,11 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
     if (due.length < 50) break;
   }
   return { deleted, failed };
+}
+
+/** Whether a cleanup is still waiting: bringing its footage back drops it. */
+async function stillQueued(db: D1, id: string): Promise<boolean> {
+  return (await db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(id).first()) !== null;
 }
 
 /** Whether a live review version names `key`: its video, its poster, or any key in its meta (a language's included). */

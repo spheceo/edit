@@ -5,7 +5,7 @@
 // The queue consumer rechecks for re-uploads before deleting an object.
 import { stringify } from "./db/cjson";
 import { activityColumns, activityOf, type Activity as TeamActivity } from "./db/ports/activity";
-import { clearedIds, DAY, identities as namedIn, INACTIVE_DAYS, lastActive, referenceParts, TEMPORARY_DAYS, UNTOUCHED_DAYS } from "./db/ports/footage-plan";
+import { clearedIds, DAY, identities as namedIn, INACTIVE_DAYS, lastActive, referenceParts, rotated, SWEEP_KIND, TEMPORARY_DAYS, UNTOUCHED_DAYS } from "./db/ports/footage-plan";
 import type { FileStore } from "./db/port-kit";
 import { SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "./script_names";
 
@@ -32,8 +32,8 @@ export const FRESH_MS = 7 * DAY;
 export const freshMs = (kind: string) =>
   kind === kindOf("intermediates") || kind === kindOf("cleaned") || kind === kindOf("effects") ? TEMPORARY_DAYS * DAY : FRESH_MS;
 /** The cleanup queue's kind for a class's targets. */
-export const kindOf = (one: SweepClass): string => `edit-sweep:${one}`;
-export const isSweepKind = (kind: unknown): kind is string => typeof kind === "string" && kind.startsWith("edit-sweep:");
+export const kindOf = (one: SweepClass): string => `${SWEEP_KIND}${one}`;
+export const isSweepKind = (kind: unknown): kind is string => typeof kind === "string" && kind.startsWith(SWEEP_KIND);
 
 /** R2's price a GB-month (standard storage). */
 const PER_GB_MONTH = 0.015;
@@ -625,7 +625,7 @@ export async function gather(source: SweepSource, now: number): Promise<SweepInp
   const archivedCopies: SweepInput["archivedCopies"] = new Map();
   if (copies.size && unreadShared === 0 && source.canRestore) {
     const candidates = new Map([...copies.values()].filter((copy) => !blocked.has(copy.source)).map((copy) => [copy.key, copy]));
-    await eachAtOnce(objects.filter((o) => candidates.has(o.key)), async (object) => {
+    await eachAtOnce(rotated(objects.filter((o) => candidates.has(o.key)), (o) => candidates.get(o.key)!.source, now), async (object) => {
       const copy = candidates.get(object.key)!;
       if (object.size === copy.size && now - object.at >= SHARED_ORIGINAL_MS
         && await source.canRestore!(copy.source, copy.size, Math.min(copy.saved, object.at)).catch(() => false)) {

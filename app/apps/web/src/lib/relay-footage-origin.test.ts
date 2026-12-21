@@ -174,8 +174,8 @@ describe("the footage sweep clears a master's kept source with its project", () 
   const masterKey = `${folder}/bodycam.master.mp4`;
   const sourceKey = `${folder}/source/bodycam.mov`;
   const medium = (JSON.parse(body).media as { cloud: { original: string } }[])[0]!;
-  const bodyWithMaster = JSON.stringify({
-    media: [{ ...medium, cloud: { ...medium.cloud, original: masterKey } }],
+  const bodyWithMaster = (origin?: string) => JSON.stringify({
+    media: [{ ...medium, ...(origin === undefined ? {} : { origin }), cloud: { ...medium.cloud, original: masterKey } }],
   });
 
   it.each([
@@ -183,10 +183,12 @@ describe("the footage sweep clears a master's kept source with its project", () 
     { name: "a project's other footage was already cleared", secondDone: 30, masterReady: true, objectExists: true, partial: true, cleared: 2 },
     { name: "one project has been Done for 29 days", secondDone: 29, masterReady: true, objectExists: true, cleared: 0 },
     { name: "one project is still in progress after 40 idle days", secondDone: null, masterReady: true, objectExists: true, cleared: 0 },
+    { name: "Drive has the size of the source its master was made from", secondDone: 30, masterReady: true, objectExists: true, driveSize: 2400, cleared: 2 },
+    { name: "Drive's file is another size", secondDone: 30, masterReady: true, objectExists: true, driveSize: 900, cleared: 0 },
     { name: "a source link no longer works", secondDone: 30, masterReady: true, objectExists: true, available: false, cleared: 0 },
     { name: "the master is registered but unready", secondDone: 30, masterReady: false, objectExists: true, cleared: 0 },
     { name: "the master is absent from R2 despite its ready flag", secondDone: 30, masterReady: true, objectExists: false, cleared: 0 },
-  ])("$name", async ({ secondDone, masterReady, objectExists, partial, available, cleared }) => {
+  ])("$name", async ({ secondDone, masterReady, objectExists, partial, available, driveSize, cleared }) => {
     const d1 = await local();
     try {
       const put = await seedFootageDb(d1.db);
@@ -197,21 +199,22 @@ describe("the footage sweep clears a master's kept source with its project", () 
         await put("editProjects", { projectId, name: projectId, rev: 3, body: storage, bodySize: 2, updatedAt: NOW - 40 * DAY, updatedBy: "Sphe's Mac", summary: {}, ...(partial ? { footageCleared } : {}) });
         if (done !== null) await put("editLater", { key: `edit:${projectId}`, done: true, at: NOW - done * DAY, by: { sub: "person-s", name: "Sphe" } });
       }
-      const addMedia = (source: string, originalKey: string, originalReady: boolean) =>
-        put("editMedia", { source, name: "bodycam.mov", originalKey, originalReady, proxyReady: false, size: 900, createdAt: NOW - 40 * DAY, updatedAt: NOW - 40 * DAY });
+      const addMedia = (source: string, originalKey: string, originalReady: boolean, size = 900) =>
+        put("editMedia", { source, name: "bodycam.mov", originalKey, originalReady, proxyReady: false, size, createdAt: NOW - 40 * DAY, updatedAt: NOW - 40 * DAY });
       await addMedia(source, masterKey, masterReady);
-      await addMedia(copy, sourceKey, true);
+      await addMedia(copy, sourceKey, true, 2400);
       const ctx: PortCtx = {
         db: d1.db,
         now: () => NOW,
         random: (n) => crypto.getRandomValues(new Uint8Array(n)),
         origin: "https://relay.test",
         files: {
-          text: async () => bodyWithMaster,
+          // A whole file has a size to check. An excerpt (the other cases) is judged by its link alone.
+          text: async () => bodyWithMaster(driveSize === undefined ? undefined : "drive:1AbCdEfGhIjKlMn"),
           delete: async () => {},
           url: async (key) => key,
           exists: async (key) => key === masterKey && objectExists,
-          canRestore: async () => available !== false,
+          canRestore: async (_source, size) => available !== false && (driveSize === undefined || size === driveSize),
         },
       };
       expect(await answerOf("footage:sweep", "action", ctx, { scriptShared: [] })).toMatchObject({ status: "success", value: { cleared } });

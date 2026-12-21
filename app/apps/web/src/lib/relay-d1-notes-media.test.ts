@@ -185,6 +185,8 @@ describe("a write meeting another between its reads and its batch", () => {
     expect(await valueOf(ctx, "query", "edit:getProject", { projectId, caller })).toMatchObject({ openedAt: NOW - 100 });
     const state = await valueOf(ctx, "query", "footage:state", {}, true);
     expect(state.projects).toContainEqual(expect.objectContaining({ projectId, activityAt: NOW }));
+    // A project whose first cloud save is still to come: the visit has to be sent again, unlike an older one.
+    expect(await valueOf(ctx, "mutation", "edit:markActivity", { caller, key: "edit:p-unsaved", event: "open", at: NOW })).toEqual({ recorded: false, missing: true });
     for (const bad of [{ caller: undefined }, { caller: { sub: "outsider", admin: false, perms: [] } }, { key: "idea:1" }, { event: "idle" }]) {
       expect(await call(ctx, "mutation", "edit:markActivity", { caller, key, event: "open", at: NOW, ...bad })).toMatchObject({ status: "error" });
     }
@@ -479,6 +481,17 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
       expect((await sweepStorage(env, now + 5 * DAY))?.classes.intermediates.objects).toBe(1);
       expect(await queue()).toEqual([{ kind: "edit-sweep:intermediates", target: proxy }]);
       expect(await flags()).toEqual({ originalReady: 1, proxyReady: 0 });
+      // Registered as ready again, the preview keeps its old timestamp and ETag: its deletion goes with the registration.
+      await put(d1.db, "cleanup", { kind: "edit-sweep:footage", target: "edit/pieces/v3/drive/visitDuringScan/head.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: now });
+      await put(d1.db, "cleanup", { kind: "edit-sweep:footage", target: "edit/pieces/v3/drive/visitDuringScanToo/head.mp4", attempts: 0, lastError: null, nextAt: now + 30 * DAY, createdAt: now });
+      await valueOf(ctxOn(d1.db), "mutation", "edit:putMedia", { source, proxyReady: true });
+      expect(await queue()).toEqual([{ kind: "edit-sweep:footage", target: "edit/pieces/v3/drive/visitDuringScanToo/head.mp4" }]);
+      expect(await emptyCleanups(env)).toEqual({ deleted: 0, failed: 0 });
+      expect(deleted).toEqual([]);
+      await d1.db.prepare('UPDATE "editMedia" SET "updatedAt" = ? WHERE "_id" = ?').bind(saved, mid).run();
+      await d1.db.prepare('DELETE FROM "cleanup"').run();
+      await sweepStorage(env, now + 5 * DAY);
+      expect(await queue()).toEqual([{ kind: "edit-sweep:intermediates", target: proxy }]);
       expect(await emptyCleanups(env)).toEqual({ deleted: 1, failed: 0 });
       expect(deleted).toEqual([proxy]);
     } finally {

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { RECOVERY_CHECKS, rotated } from "../../../relay/src/db/ports/footage-plan";
 import { recoveryCheck } from "../../../relay/src/recovery_sources";
 
 vi.mock("../../../relay/src/docs", () => ({ docsToken: async () => "test-token" }));
@@ -52,6 +53,26 @@ describe("verifying recovery before removing a cloud copy", () => {
       expect(await can(bad, undefined, saved)).toBe(false);
     }
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("reaches every source over a few nights, however many before it can't be fetched", async () => {
+    const day = 86_400_000;
+    const sources = Array.from({ length: 1_200 }, (_, i) => `drive:unavailable${String(i).padStart(4, "0")}`);
+    const asked = new Set<string>();
+    vi.stubGlobal("fetch", async (url: string) => {
+      asked.add(`drive:${new URL(url).pathname.split("/").at(-1)}`);
+      return new Response(null, { status: 404 });
+    });
+    for (let night = 0; night < 3; night++) {
+      const can = recoveryCheck(env);
+      const before = asked.size;
+      for (const source of rotated(sources, (one) => one, saved + night * day)) await can(source, undefined, saved);
+      expect(asked.size - before).toBeLessThanOrEqual(RECOVERY_CHECKS);
+    }
+    expect(asked.size).toBe(sources.length);
+    // Excerpts of one source count once and stay together. A list that fits keeps its order.
+    expect(rotated(["a#1", "b", "a#2", "c"], (one) => one.split("#")[0]!, day, 1)).toEqual(["b", "c", "a#1", "a#2"]);
+    expect(rotated(["b", "a"], (one) => one, day)).toEqual(["b", "a"]);
   });
 
   it("requires a processed, unrestricted YouTube video and a configured account", async () => {

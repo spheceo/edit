@@ -1,7 +1,7 @@
 import { forbidden, NO_FOOTAGE, usesFootage } from "../access";
 import type { D1, D1Statement } from "../d1";
 import { callerOf, fail, newRowId, type Port } from "../port-kit";
-import { CLEANUP_KIND, targetsOf } from "./footage-plan";
+import { CLEANUP_KIND, SWEEP_KIND, targetsOf } from "./footage-plan";
 import { callerArg, docOf, docsOf, guard, insertDoc, retried, rowVersionSql, setOf, v, validate, type Doc } from "./rows";
 
 /**
@@ -61,9 +61,18 @@ export async function mediaOf(db: D1, source: string): Promise<MediaDoc | null> 
 /** A registry row's own targets (footagePlan `targetsOf`), for `keepFootage`. */
 export const sourceTargets = (row: { source: string; originalKey: string; proxyKey?: string | null }) => targetsOf(row.source, row.originalKey, row.proxyKey ?? null, true);
 
-/** The footage sweep's deletions still waiting for these targets, dropped (convex/footage.ts `keepFootage`): statements for the caller's batch. */
+/**
+ * Every sweep's deletions still waiting for these targets, dropped: statements for the caller's batch. The footage
+ * sweep queues a target as it's named here. The R2 sweep (r2_sweep.ts) queues single files, so those under a target
+ * that's a folder go too. A reused object keeps its old timestamp and ETag, so the consumer alone can't tell it's
+ * wanted again. An object that's still unused is planned again the next day.
+ */
 export function keepFootage(db: D1, targets: string[]): D1Statement[] {
-  return [...new Set(targets)].map((target) => db.prepare('DELETE FROM "cleanup" WHERE "_id" = (SELECT "_id" FROM "cleanup" WHERE "kind" = ? AND "target" = ? ORDER BY "_creationTime" LIMIT 1)').bind(CLEANUP_KIND, target));
+  return [
+    db.prepare(`DELETE FROM "cleanup" WHERE ("kind" = ? OR substr("kind", 1, ${SWEEP_KIND.length}) = '${SWEEP_KIND}') AND EXISTS (
+      SELECT 1 FROM json_each(?) WHERE "cleanup"."target" = "value"
+        OR (substr("value", -1) = '/' AND substr("cleanup"."target", 1, length("value")) = "value"))`).bind(CLEANUP_KIND, JSON.stringify([...new Set(targets)])),
+  ];
 }
 
 const getMedia: Port = {

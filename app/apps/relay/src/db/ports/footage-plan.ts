@@ -33,6 +33,23 @@ export function idleDays(record: Activity, done: boolean): number {
 
 /** The cleanup queue's kind for footage the sweep cleared. */
 export const CLEANUP_KIND = "edit-footage";
+/** What the R2 sweep's kinds start with (r2_sweep.ts `kindOf`). */
+export const SWEEP_KIND = "edit-sweep:";
+
+/** The sources a sweep asks Drive or YouTube about in one run (recovery_sources.ts). */
+export const RECOVERY_CHECKS = 500;
+
+/**
+ * `items` in the order a run should check them. Past `limit` different keys, each day starts where the day before
+ * stopped, so sources that never answer can't keep the ones after them from being checked.
+ */
+export function rotated<T>(items: T[], keyOf: (item: T) => string, now: number, limit = RECOVERY_CHECKS): T[] {
+  const keys = [...new Set(items.map(keyOf))];
+  if (keys.length <= limit) return items;
+  const start = (Math.floor(now / DAY) * limit) % keys.length;
+  const place = new Map(keys.map((key, at) => [key, (at - start + keys.length) % keys.length]));
+  return [...items].sort((a, b) => place.get(keyOf(a))! - place.get(keyOf(b))!);
+}
 
 const FOOTAGE_PREFIXES = ["edit/originals/", "edit/excerpts/", "edit/proxies/", "edit/pieces/"];
 

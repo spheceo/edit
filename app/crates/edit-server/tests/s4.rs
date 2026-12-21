@@ -998,6 +998,21 @@ async fn seen_and_done_go_through_the_cloud() {
         );
     }
 
+    // A visit before the project's first cloud save isn't settled: the browser keeps it and tries again.
+    for (answer, ok) in [
+        (json!({ "recorded": false, "missing": true }), false),
+        (json!({ "recorded": false }), true),
+    ] {
+        world
+            .lock()
+            .unwrap()
+            .answers
+            .insert("edit:markActivity".to_owned(), answer);
+        let visit = json!({ "key": "edit:p1", "event": "open", "at": 99 });
+        let result = client.post("/api/activity", visit).await;
+        assert_eq!(result.json(), json!({ "ok": ok }));
+    }
+
     let later = client.get("/api/later").await.json();
     assert_eq!(
         later,
@@ -1033,7 +1048,7 @@ async fn seen_and_done_go_through_the_cloud() {
             .iter()
             .filter(|path| *path == "edit:markActivity")
             .count(),
-        4
+        6
     );
     assert!(paths.contains(&"edit:setLater".to_owned()));
     assert!(paths.contains(&"edit:clearLater".to_owned()));

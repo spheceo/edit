@@ -295,14 +295,19 @@ fn tool_version(tool: &std::ffi::OsStr) -> Option<String> {
 }
 
 async fn diagnostics(State(app): State<Arc<App>>) -> ApiResult<Response> {
-    let ffmpeg = crate::config::tool("ffmpeg");
-    let bundled = std::path::Path::new(&ffmpeg).is_absolute();
-    let version = blocking(move || tool_version(&ffmpeg)).await?;
+    // Looking for the packaged copy also touches the disk. Do that on the same worker as -version.
+    let ffmpeg = blocking(|| {
+        let tool = crate::config::tool("ffmpeg");
+        let origin = if std::path::Path::new(&tool).is_absolute() {
+            "shipped with Edit"
+        } else {
+            "from PATH"
+        };
+        tool_version(&tool).map(|version| format!("{version} ({origin})"))
+    })
+    .await?;
     Ok(Json(json!({
-        "ffmpeg": version.map(|version| format!(
-            "{version} ({})",
-            if bundled { "shipped with Edit" } else { "from PATH" }
-        )),
+        "ffmpeg": ffmpeg,
         "home": app.store.home(),
         "lines": diag::lines(400),
         "machine": app.machine,

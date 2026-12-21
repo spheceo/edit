@@ -1122,6 +1122,7 @@ pub async fn models(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
     let choice = app.agent.choice();
     let model = choice.project_model("").id;
     let mut rows = models::rows(&found.models);
+    rows.extend(models::unlisted_rows(&found.models));
     let (opencode, codex) = tokio::join!(
         optional_provider_status(app, "opencode"),
         optional_provider_status(app, "codex"),

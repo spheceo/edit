@@ -162,7 +162,7 @@ describe("times in a chat", () => {
   async function idea(times: import("./AgentPanel").ChatTimes) {
     const { AgentChat } = await import("./AgentPanel");
     return render(async () => (
-      <AgentChat adapter={{ key: "idea:i1", composer: "idea:i1", source: { entries: reply as never, running: false, loaded: true }, deliver: async () => {}, stop: () => {}, times, model: { name: "Opus 5.5" }, placeholder: "Ask" }} />
+      <AgentChat adapter={{ key: "idea:i1", composer: "idea:i1", source: { entries: reply as never, running: false, loaded: true }, deliver: async () => {}, stop: () => {}, times, model: { name: "Opus 5.6" }, placeholder: "Ask" }} />
     ));
   }
 

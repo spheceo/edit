@@ -116,9 +116,11 @@ async fn meter(binary: &Path, dir: &Path) -> Result<Option<Reading>, String> {
 
 fn dollars(model: &str, usage: &Value) -> f64 {
     // $ per million tokens for input, output and cache reads.
-    let (input, output, read) = if model.contains("fable") || model.contains("mythos") {
+    let (input, output, read) = if model.contains("fable-5-2") || model.contains("mythos-5-2") {
+        (8., 40., 0.2)
+    } else if model.contains("fable") || model.contains("mythos") {
         (10., 50., 0.25)
-    } else if model.contains("opus-5-5") {
+    } else if model.contains("opus-5-5") || model.contains("opus-5-6") {
         (4., 20., 0.2)
     } else if ["opus-5", "opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8"]
         .iter()
@@ -127,6 +129,8 @@ fn dollars(model: &str, usage: &Value) -> f64 {
         (5., 25., 0.5)
     } else if model.contains("opus") {
         (15., 75., 1.5)
+    } else if model.contains("sonnet-5-5") || model.contains("sonnet-5-6") {
+        (2., 10., 0.1)
     } else if model.contains("sonnet-5") {
         (2., 10., 0.2)
     } else if model.contains("sonnet") {
@@ -624,6 +628,14 @@ mod tests {
             dollars("claude-sonnet-5-5", &json!({"output_tokens":million})),
             10.
         );
+        for (model, usd) in [
+            ("claude-opus-5-6", 24.2),
+            ("claude-sonnet-5-6", 12.1),
+            ("claude-fable-5-2", 48.2),
+        ] {
+            let used = json!({"input_tokens":million,"output_tokens":million,"cache_read_input_tokens":million});
+            assert!((dollars(model, &used) - usd).abs() < 1e-9, "{model}");
+        }
         assert_eq!(
             dollars("claude-fable-5-1", &json!({"output_tokens":million})),
             50.

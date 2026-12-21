@@ -1,6 +1,6 @@
 // The person's pick in the chats' model menu (`@edit/types/models`): every
 // chat's thinking level and scripts' and ideas' model, one for every chat on
-// this computer, and each project's own model (Opus 5.5 until picked in it),
+// this computer, and each project's own model (Opus 5.6 until picked in it),
 // kept by the server (`/api/models`). The last answer is remembered on the
 // browser so the composer shows it from the first paint.
 

@@ -590,14 +590,14 @@ mod tests {
         assert!(limit.note(said, now, 60));
         let fable = limit.until_for("claude-fable-5-2", now).unwrap();
         assert!(fable > now);
-        assert_eq!(limit.until_for("claude-opus-5-5", now), None);
+        assert_eq!(limit.until_for("claude-opus-5-6", now), None);
         assert_eq!(limit.until_for("sonnet", now), None);
         // A caller that can't say which model it asks waits for any.
         assert_eq!(limit.until(now), Some(fable));
         assert_eq!(limit.until_for("", now), Some(fable));
         // The whole plan's limit holds every model.
         assert!(limit.note("You've hit your limit · resets 9pm", now, 0));
-        assert!(limit.until_for("claude-opus-5-5", now).is_some());
+        assert!(limit.until_for("claude-opus-5-6", now).is_some());
         assert_eq!(limited_family("You've hit your weekly limit"), "");
         assert_eq!(limited_family("You've hit your Opus weekly limit"), "opus");
     }

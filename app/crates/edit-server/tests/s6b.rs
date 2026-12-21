@@ -58,9 +58,9 @@ log({"start": argv, "cwd": os.getcwd()})
 MODELS = [
     {"value": "default", "displayName": "Default (recommended)", "description": "Opus for everything"},
     {"value": "opus", "displayName": "Opus", "description": "The most capable", "supportsEffort": True,
-     "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "resolvedModel": "claude-opus-5-5"},
+     "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "resolvedModel": "claude-opus-5-6"},
     {"value": "sonnet", "displayName": "Sonnet", "description": "Fast", "supportsEffort": True,
-     "supportedEffortLevels": ["low", "medium", "high"], "resolvedModel": "claude-sonnet-5-5"},
+     "supportedEffortLevels": ["low", "medium", "high"], "resolvedModel": "claude-sonnet-5-6"},
 ]
 
 lock = threading.Lock()
@@ -1085,10 +1085,10 @@ async fn models_status_and_what_a_message_may_ask_for() {
         )
         .await;
     assert_eq!(status, 200, "{saved}");
-    assert_eq!(saved["projects"][&id], "claude-sonnet-5-5", "{saved:#}");
+    assert_eq!(saved["projects"][&id], "claude-sonnet-5-6", "{saved:#}");
     assert_eq!(
         live.get("/api/models").await["projects"][&id],
-        "claude-sonnet-5-5"
+        "claude-sonnet-5-6"
     );
     let (status, refused) = live
         .send(

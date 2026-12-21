@@ -152,7 +152,7 @@ interface AgentState {
   running: boolean;
   /** Last streamed or changed moment, so "Thinking" only shows after a quiet spell. */
   activityAt: number;
-  /** The model Edit runs the agent on ("Opus 5.5"), shown in the composer; it isn't chosen there. */
+  /** The model Edit runs the agent on ("Opus 5.6"), shown in the composer; it isn't chosen there. */
   modelName: string | null;
   /** Who answers this project's next turn: Opus while the edit is built, then the model menu's pick for its revisions (the server's `model_name`). */
   chatModel: string | null;

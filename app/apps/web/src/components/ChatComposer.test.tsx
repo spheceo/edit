@@ -174,12 +174,12 @@ describe("the chat's composer", () => {
 });
 
 describe("the model menu", () => {
-  it("opens a new project on Opus 5.5 whatever another project picked, and shows a project's own pick (Sphe, Nov 16)", async () => {
+  it("opens a new project on Opus 5.6 whatever another project picked, and shows a project's own pick (Sphe, Nov 16)", async () => {
     const { useModelChoice } = await import("../lib/models");
     // The menu asks the server for the pick once; none here.
     const fetched = globalThis.fetch;
     globalThis.fetch = (() => new Promise(() => {})) as typeof fetch;
-    act(() => useModelChoice.setState({ revision: "claude-sonnet-5-5", effort: "medium", edit_effort: "high", projects: { old: "claude-fable-5-2" } }, true));
+    act(() => useModelChoice.setState({ revision: "claude-sonnet-5-6", effort: "medium", edit_effort: "high", projects: { old: "claude-fable-5-2" } }, true));
     const container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -188,8 +188,13 @@ describe("the model menu", () => {
       return container.querySelector('[aria-haspopup="menu"]')!.textContent;
     };
     expect(menu("old", true)).toContain("Fable 5.2");
-    expect(menu("new", true)).toContain("Opus 5.5");
-    expect(menu("new", false)).toContain("Opus 5.5");
+    expect(menu("new", true)).toContain("Opus 5.6");
+    expect(menu("new", false)).toContain("Opus 5.6");
+    // Picked before Sonnet 5.6 was out: it goes on to it, never back to Opus.
+    const { readChoice } = await import("@edit/types/models");
+    act(() => useModelChoice.setState(readChoice({ revision: "claude-sonnet-5-5", projects: { before: "claude-sonnet-5-5" } }), true));
+    expect(menu("before", true)).toContain("Sonnet 5.6");
+    expect(menu("before", false)).toContain("Sonnet 5.6");
     globalThis.fetch = fetched;
   });
 
@@ -200,7 +205,7 @@ describe("the model menu", () => {
     globalThis.fetch = (() => new Promise(() => {})) as typeof fetch;
     act(() => {
       useAgent.setState({ status: { ready: true, opencode: { ready: false }, codex: { ready: true } } });
-      useModelChoice.setState({ revision: "claude-sonnet-5-5", effort: "medium", edit_effort: "high", projects: { p: "codex/gpt-6.3-astra" } }, true);
+      useModelChoice.setState({ revision: "claude-sonnet-5-6", effort: "medium", edit_effort: "high", projects: { p: "codex/gpt-6.3-astra" } }, true);
     });
     const container = document.createElement("div");
     document.body.append(container);

@@ -20,8 +20,8 @@ use serde_json::Value;
 use crate::{agent::plan, claude, diag, files::now_ms, App};
 
 /// The models these questions use (script/claude.ts).
-pub const OPUS: &str = "claude-opus-5-5";
-pub const SONNET: &str = "claude-sonnet-5-5";
+pub const OPUS: &str = "claude-opus-5-6";
+pub const SONNET: &str = "claude-sonnet-5-6";
 
 /// One question.
 #[derive(Clone, Debug, Default)]

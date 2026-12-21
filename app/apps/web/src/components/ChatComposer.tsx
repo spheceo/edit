@@ -180,7 +180,7 @@ export function ChatComposer({
    * to queue (shown in `tray`), rather than waiting here.
    */
   editChat?: boolean;
-  /** The project this chat is on: its model is its own pick (Opus 5.5 until picked in it), not the other chats'. */
+  /** The project this chat is on: its model is its own pick (Opus 5.6 until picked in it), not the other chats'. */
   project?: string;
 }) {
   const [own, setOwn] = useState(() => (draft === undefined ? "" : (localStorage.getItem(draft) ?? "")));
@@ -810,7 +810,7 @@ function ModelPill({ name }: { name: string }) {
  * thinking levels, Medium marked as the default. While the chat is being built
  * the models aren't offered (a build is always Opus's). The levels are one
  * pick for every chat on this computer (lib/models.ts); a project's model is
- * its own (`project`: Opus 5.5 until picked in it). An edit chat's (`editChat`)
+ * its own (`project`: Opus 5.6 until picked in it). An edit chat's (`editChat`)
  * offers every model at any time (OpenCode's and Codex's only when their CLIs
  * are ready), at its own level (High until picked), except Codex which is
  * fixed at Low.

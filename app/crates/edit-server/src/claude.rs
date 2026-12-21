@@ -28,7 +28,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::diag;
 
-/// The model the agent builds on: Claude Code's `opus` (the newest Opus).
+/// Claude Code's own Opus, whichever it is there: the model list's default and the sign-in check, which must work on any
+/// version. Edit's turns name their model by id (`agent/models.rs`).
 pub const DEFAULT_MODEL: &str = "opus";
 
 /// The thinking levels Claude Code takes.
@@ -776,9 +777,17 @@ impl Session {
         }
     }
 
-    /// The last of what it wrote to stderr.
+    /// The last of what it wrote to stderr, without its note that a model is newer than it is (it runs it all the same),
+    /// which would otherwise stand in for the real reason a run ended.
     pub fn stderr(&self) -> String {
-        self.stderr.lock().trim().to_owned()
+        self.stderr
+            .lock()
+            .lines()
+            .filter(|line| !line.starts_with("[claude-code:unrecognized_model]"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned()
     }
 }
 

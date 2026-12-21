@@ -993,5 +993,5 @@ mod tests {
         assert_eq!(name_of(MUSE), Some("Muse Ember 1.1"));
     }
 
-    const OPUS_FOR_TEST: &str = "claude-opus-5-5";
+    const OPUS_FOR_TEST: &str = "claude-opus-5-6";
 }

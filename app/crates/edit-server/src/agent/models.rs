@@ -17,17 +17,42 @@ pub struct ClaudeModel {
 }
 
 pub const OPUS: ClaudeModel = ClaudeModel {
-    id: "claude-opus-5-5",
-    name: "Opus 5.5",
+    id: "claude-opus-5-6",
+    name: "Opus 5.6",
 };
 pub const SONNET: ClaudeModel = ClaudeModel {
-    id: "claude-sonnet-5-5",
-    name: "Sonnet 5.5",
+    id: "claude-sonnet-5-6",
+    name: "Sonnet 5.6",
 };
 pub const FABLE: ClaudeModel = ClaudeModel {
     id: "claude-fable-5-2",
     name: "Fable 5.2",
 };
+/// The versions before these, and what follows each: a pick saved as one (`models.json`, a browser's own copy) goes on
+/// to the new version by itself, never back to the default. A turn already run on one keeps its name.
+pub const OLDER: [(ClaudeModel, ClaudeModel); 2] = [
+    (
+        ClaudeModel {
+            id: "claude-opus-5-5",
+            name: "Opus 5.5",
+        },
+        OPUS,
+    ),
+    (
+        ClaudeModel {
+            id: "claude-sonnet-5-5",
+            name: "Sonnet 5.5",
+        },
+        SONNET,
+    ),
+];
+/// `id`, or the version that follows it.
+pub fn current(id: &str) -> &str {
+    OLDER
+        .iter()
+        .find(|(old, _)| old.id == id)
+        .map_or(id, |(_, new)| new.id)
+}
 /// OpenCode's two cheap models, offered in an edit's chat beside the Claude ones.
 pub const DEEPSEEK: ClaudeModel = ClaudeModel {
     id: crate::opencode::DEEPSEEK,
@@ -52,7 +77,7 @@ pub const REVISION_MODELS: [ClaudeModel; 2] = [OPUS, SONNET];
 /// The thinking levels the menu offers, in order.
 pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 pub const DEFAULT_EFFORT: &str = "medium";
-/// An edit's turns until the person picks: Opus 5.5, thinking high.
+/// An edit's turns until the person picks: Opus 5.6, thinking high.
 pub const EDIT_MODEL: ClaudeModel = OPUS;
 pub const EDIT_EFFORT: &str = "high";
 /// Models available in an edit chat at any time, in menu order.
@@ -88,7 +113,9 @@ impl ModelChoice {
         let defaults = Self::default();
         let revision = REVISION_MODELS
             .iter()
-            .find(|model| given.get("revision").and_then(Value::as_str) == Some(model.id))
+            .find(|model| {
+                given.get("revision").and_then(Value::as_str).map(current) == Some(model.id)
+            })
             .map_or(defaults.revision, |model| model.id.to_owned());
         let level = |value: Option<&Value>, fallback: String| {
             value
@@ -108,7 +135,7 @@ impl ModelChoice {
                 projects
                     .iter()
                     .filter_map(|(project, model)| {
-                        let model = model.as_str()?;
+                        let model = current(model.as_str()?);
                         EDIT_MODELS
                             .iter()
                             .any(|one| one.id == model)
@@ -126,8 +153,9 @@ impl ModelChoice {
         }
     }
 
-    /// `self` with `project`'s pick set to `model` (the newest kept), or taken back to Opus 5.5 when it isn't one.
+    /// `self` with `project`'s pick set to `model` (the newest kept), or taken back to Opus 5.6 when it isn't one.
     pub fn with_project_pick(&self, project: &str, model: &str) -> Self {
+        let model = current(model);
         let mut next = self.clone();
         next.projects.retain(|(one, _)| one != project);
         if EDIT_MODELS.iter().any(|one| one.id == model) {
@@ -180,7 +208,7 @@ impl ModelChoice {
     }
 }
 
-/// A model id's name as the chat shows it ("Sonnet 5.5"); Claude Code's own `opus` is Opus's.
+/// A model id's name as the chat shows it ("Sonnet 5.6"); Claude Code's own `opus` is Opus's.
 pub fn name_of(id: &str) -> &'static str {
     if let Some(name) = crate::opencode::name_of(id) {
         return name;
@@ -193,6 +221,7 @@ pub fn name_of(id: &str) -> &'static str {
     }
     REVISION_MODELS
         .iter()
+        .chain(OLDER.iter().map(|(old, _)| old))
         .find(|model| model.id == id)
         .map(|model| model.name)
         .unwrap_or(if id.contains("sonnet") {
@@ -236,6 +265,22 @@ pub fn rows(models: &[Value]) -> Vec<ModelRow> {
                 .unwrap_or("")
                 .to_owned(),
             efforts: claude::efforts_of(model),
+        })
+        .collect()
+}
+
+/// Edit's own Claude models that Claude Code's list doesn't name: it runs a model newer than itself when asked by id,
+/// and lists it only once it's updated.
+pub fn unlisted_rows(models: &[Value]) -> Vec<ModelRow> {
+    [OPUS, SONNET, FABLE]
+        .into_iter()
+        .filter(|model| find(models, model.id).is_none())
+        .map(|model| ModelRow {
+            alias: model.id.to_owned(),
+            resolved: Some(model.id.to_owned()),
+            name: model.name.to_owned(),
+            description: "Edit's own pick".to_owned(),
+            efforts: EFFORTS.iter().map(|one| (*one).to_owned()).collect(),
         })
         .collect()
 }
@@ -284,7 +329,7 @@ pub fn find<'a>(models: &'a [Value], model: &str) -> Option<&'a Value> {
     })
 }
 
-/// "opus (claude-opus-5-5), sonnet (claude-sonnet-5-5), and 9 older ones by id": the names a turn takes.
+/// "opus (claude-opus-5-6), sonnet (claude-sonnet-5-6), and 9 older ones by id": the names a turn takes.
 pub fn names(models: &[Value]) -> String {
     let all = rows(models);
     let aliased: Vec<&ModelRow> = all
@@ -357,6 +402,13 @@ pub fn check_turn(
     }
     let row = find(models, model.unwrap_or(fallback));
     if let (Some(model), None) = (model, row) {
+        // Edit's own models run by id before Claude Code lists them, at every level the menu has.
+        if [OPUS, SONNET, FABLE]
+            .iter()
+            .any(|one| one.id == base(model))
+        {
+            return None;
+        }
         return Some(format!(
             "\"{model}\" isn't one of Claude Code's models here: {} (edit models lists them)",
             names(models)
@@ -539,15 +591,53 @@ mod tests {
         assert!(back.projects.is_empty());
         assert_eq!(
             choice.file_text(),
-            "{\"revision\":\"claude-sonnet-5-5\",\"effort\":\"medium\",\"edit_effort\":\"high\",\"projects\":{\"a\":\"claude-fable-5-2\"}}\n"
+            "{\"revision\":\"claude-sonnet-5-6\",\"effort\":\"medium\",\"edit_effort\":\"high\",\"projects\":{\"a\":\"claude-fable-5-2\"}}\n"
+        );
+    }
+
+    #[test]
+    fn a_pick_of_an_older_version_goes_on_to_the_new_one() {
+        let choice = ModelChoice::read(&json!({
+            "revision": "claude-sonnet-5-5",
+            "projects": { "a": "claude-sonnet-5-5", "b": "claude-opus-5-5" },
+        }));
+        assert_eq!(choice.revision, SONNET.id);
+        assert_eq!(choice.project_model("a"), SONNET);
+        assert_eq!(choice.project_model("b"), OPUS);
+        let sent = choice.with_project_pick("c", "claude-sonnet-5-5");
+        assert_eq!(sent.project_model("c"), SONNET);
+    }
+
+    #[test]
+    fn edits_own_models_run_before_claude_code_lists_them() {
+        let models = listed();
+        assert_eq!(
+            check_turn(&models, Some(OPUS.id), Some("xhigh"), "opus"),
+            None
+        );
+        assert_eq!(
+            check_turn(&models, Some(SONNET.id), Some("low"), "opus"),
+            None
+        );
+        let ids = |models: &[Value]| -> Vec<String> {
+            unlisted_rows(models)
+                .into_iter()
+                .map(|row| row.alias)
+                .collect()
+        };
+        assert_eq!(ids(&models), [OPUS.id, SONNET.id, FABLE.id]);
+        assert_eq!(
+            ids(&[json!({ "value": "opus", "resolvedModel": OPUS.id })]),
+            [SONNET.id, FABLE.id]
         );
     }
 
     #[test]
     fn names_read_as_the_chat_shows_them() {
         assert_eq!(name_of("claude-fable-5-2"), "Fable 5.2");
-        assert_eq!(name_of("claude-sonnet-4"), "Sonnet 5.5");
-        assert_eq!(name_of("opus"), "Opus 5.5");
+        assert_eq!(name_of("claude-sonnet-4"), "Sonnet 5.6");
+        assert_eq!(name_of("opus"), "Opus 5.6");
+        assert_eq!(name_of("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(name_of(DEEPSEEK.id), "DeepSeek V4.1 Flash");
         assert_eq!(name_of(GLM.id), "GLM-5.3-Flash");
         assert_eq!(name_of(MUSE.id), "Muse Ember 1.1");

@@ -1658,7 +1658,7 @@ mod tests {
         assert!(is_model(MODEL));
         assert!(!is_model(API_MODEL));
         assert_eq!(name_of(MODEL), Some(NAME));
-        assert_eq!(name_of("claude-opus-5-5"), None);
+        assert_eq!(name_of("claude-opus-5-6"), None);
         assert_eq!(EFFORT, "low");
     }
 }

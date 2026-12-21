@@ -798,7 +798,7 @@ function Chat({ id, thumb, upload, viewing, onSending, onAsked }: { id: string; 
         // A picture has no timeline: times the agent gives are marked, and clicking them does nothing (Sphe, Nov 18).
         times: "inert",
         files,
-        model: { name: "Opus 5.5" },
+        model: { name: "Opus 5.6" },
         placeholder: "Ask for a thumbnail, or a change…",
         draft: workKey(`thumbnails.chat-draft.${id}`),
         thinking: quiet ? `On ${thumb.run?.holder}` : undefined,

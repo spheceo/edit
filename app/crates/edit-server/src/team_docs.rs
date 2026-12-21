@@ -113,8 +113,31 @@ impl From<ServiceError> for Failure {
 
 /// A document: its id, and its time of change set as it's made.
 pub trait Doc: Clone + Serialize + DeserializeOwned + Send + Sync + 'static {
+    const PROJECT_TYPE: &'static str;
+    fn channel(&self) -> Option<&str>;
     fn id(&self) -> &str;
     fn set_updated_at(&mut self, at: i64);
+}
+
+/// A stored document's creator is the relay's stamp, separate from the
+/// editable display name in its body. Keep it with offline copies as well.
+pub struct Fetched<T> {
+    body: T,
+    rev: i64,
+    creator_sub: Option<String>,
+}
+
+impl<T> Fetched<T> {
+    pub fn new(body: T, row: &Value) -> Self {
+        Self {
+            body,
+            rev: row_rev(row),
+            creator_sub: row
+                .pointer("/createdBy/sub")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }
+    }
 }
 
 /// How one kind of document is read and written in the cloud, and listed. Rows are the cloud's list's (`id`, `rev`,
@@ -127,7 +150,7 @@ pub trait Spec: Send + Sync + 'static {
         &self,
         app: &Arc<App>,
         id: &str,
-    ) -> impl Future<Output = Result<Option<(Self::Doc, i64)>, Failure>> + Send;
+    ) -> impl Future<Output = Result<Option<Fetched<Self::Doc>>, Failure>> + Send;
     fn list(&self, app: &Arc<App>) -> impl Future<Output = Result<Vec<Value>, Failure>> + Send;
     /// Commits `body` as the next rev after `base_rev`: the new rev, or `Failure::Conflict` when overtaken.
     fn commit(
@@ -187,6 +210,7 @@ struct Change<T> {
 #[serde(rename_all = "camelCase")]
 struct Kept<T> {
     body: T,
+    creator_sub: Option<String>,
     /// The cloud's rev this copy began from (0: made here, not yet up).
     rev: i64,
     /// The cloud's copy at `rev`, kept while changes wait (what a merge after a restart starts from).
@@ -200,6 +224,7 @@ struct Kept<T> {
 
 struct Held<T> {
     body: T,
+    creator_sub: Option<String>,
     rev: i64,
     base: Option<T>,
     waiting: bool,
@@ -416,6 +441,7 @@ impl<S: Spec> TeamDocs<S> {
                 self.quiet("the list", &error);
             }
         }
+        let who = self.app()?.store.signed.snapshot();
         let state = self.state.lock();
         let mut out: Vec<Value> = state.rows.clone().unwrap_or_default();
         for (id, held) in &state.docs {
@@ -433,6 +459,17 @@ impl<S: Spec> TeamDocs<S> {
                 }
             }
         }
+        out.retain(|row| {
+            let sub = row
+                .pointer("/createdBy/sub")
+                .and_then(Value::as_str)
+                .or_else(|| state.docs.get(row_id(row)?)?.creator_sub.as_deref());
+            who.channel_allows(
+                row.pointer("/summary/channel").and_then(Value::as_str),
+                S::Doc::PROJECT_TYPE,
+                sub,
+            )
+        });
         out.sort_by_key(|row| std::cmp::Reverse(row_updated(row)));
         Ok(out)
     }
@@ -454,7 +491,7 @@ impl<S: Spec> TeamDocs<S> {
             }
             Some(_) => {}
         }
-        Ok(self.out(id))
+        self.out(id)
     }
 
     /// Changes a document here (`change` may answer false: nothing to change, and may refuse), then pushes it.
@@ -486,14 +523,29 @@ impl<S: Spec> TeamDocs<S> {
                 return Err(self.spec.missing());
             }
         }
+        let who = self.app()?.store.signed.snapshot();
         let (seq, settled) = {
             let mut state = self.state.lock();
             let Some(held) = state.docs.get(id) else {
                 return Err(self.spec.missing());
             };
+            if !who.channel_allows(
+                held.body.channel(),
+                S::Doc::PROJECT_TYPE,
+                held.creator_sub.as_deref(),
+            ) {
+                return Err(self.spec.missing());
+            }
             let mut next = held.body.clone();
             if !change(&mut next)? {
                 return Ok((held.body.clone(), held.rev));
+            }
+            if !who.channel_allows(
+                next.channel(),
+                S::Doc::PROJECT_TYPE,
+                held.creator_sub.as_deref(),
+            ) {
+                return Err(self.spec.missing());
             }
             next.set_updated_at(now());
             let (sender, receiver) = if settle_ms > 0 {
@@ -521,7 +573,7 @@ impl<S: Spec> TeamDocs<S> {
                 }
             }
         }
-        self.out(id).ok_or_else(|| self.spec.missing())
+        self.out(id)?.ok_or_else(|| self.spec.missing())
     }
 
     /// A new document, made here and pushed behind (waiting `settle_ms`, as a change does).
@@ -531,6 +583,7 @@ impl<S: Spec> TeamDocs<S> {
         by: &str,
         settle_ms: Option<u64>,
     ) -> Result<(S::Doc, i64), Failure> {
+        let creator_sub = self.app()?.store.signed.creator().map(|by| by.sub);
         let mut made = body;
         made.set_updated_at(now());
         let id = made.id().to_owned();
@@ -543,6 +596,7 @@ impl<S: Spec> TeamDocs<S> {
                 id.clone(),
                 Held {
                     body: made.clone(),
+                    creator_sub,
                     rev: 0,
                     base: None,
                     waiting: false,
@@ -589,7 +643,7 @@ impl<S: Spec> TeamDocs<S> {
                 }
             }
         }
-        self.out(&id).ok_or_else(|| self.spec.missing())
+        self.out(&id)?.ok_or_else(|| self.spec.missing())
     }
 
     /// Commits exactly `body` at `base_rev` in the cloud (no copy here first), and keeps it here: the new rev.
@@ -618,8 +672,17 @@ impl<S: Spec> TeamDocs<S> {
         kept.set_updated_at(now());
         let mut state = self.state.lock();
         state.generation += 1;
+        let creator_sub = if base_rev == 0 {
+            app.store.signed.creator().map(|by| by.sub)
+        } else {
+            state
+                .docs
+                .get(&id)
+                .and_then(|held| held.creator_sub.clone())
+        };
         let held = Held {
             body: kept,
+            creator_sub,
             rev,
             base: None,
             waiting: false,
@@ -652,9 +715,20 @@ impl<S: Spec> TeamDocs<S> {
 
     // -----------------------------------------------------------------------------------------------------------
 
-    fn out(&self, id: &str) -> Option<(S::Doc, i64)> {
+    fn out(&self, id: &str) -> Result<Option<(S::Doc, i64)>, Failure> {
+        let who = self.app()?.store.signed.snapshot();
         let state = self.state.lock();
-        state.docs.get(id).map(|held| (held.body.clone(), held.rev))
+        Ok(state
+            .docs
+            .get(id)
+            .filter(|held| {
+                who.channel_allows(
+                    held.body.channel(),
+                    S::Doc::PROJECT_TYPE,
+                    held.creator_sub.as_deref(),
+                )
+            })
+            .map(|held| (held.body.clone(), held.rev)))
     }
 
     /// Says a read that failed (the copy here answered), at most once a minute.
@@ -745,10 +819,18 @@ impl<S: Spec> TeamDocs<S> {
             match (found, state.docs.get_mut(id)) {
                 (None, Some(held)) => gone = !held.waiting,
                 (None, None) => {}
-                (Some((body, rev)), None) => {
+                (
+                    Some(Fetched {
+                        body,
+                        rev,
+                        creator_sub,
+                    }),
+                    None,
+                ) => {
                     state.generation += 1;
                     let held = Held {
                         body,
+                        creator_sub,
                         rev,
                         base: None,
                         waiting: false,
@@ -766,8 +848,19 @@ impl<S: Spec> TeamDocs<S> {
                     save(dir.as_deref(), &held);
                     state.docs.insert(id.to_owned(), held);
                 }
-                (Some((body, rev)), Some(held)) => {
+                (
+                    Some(Fetched {
+                        body,
+                        rev,
+                        creator_sub,
+                    }),
+                    Some(held),
+                ) => {
                     held.synced_at = now();
+                    if rev >= held.rev && creator_sub != held.creator_sub {
+                        held.creator_sub = creator_sub;
+                        save(dir.as_deref(), held);
+                    }
                     if held.waiting {
                         // Newer there while changes wait here: they're made again on it as they go up.
                         push = rev > held.rev;
@@ -1013,7 +1106,12 @@ impl<S: Spec> TeamDocs<S> {
                 return false;
             }
         };
-        let Some((theirs, their_rev)) = theirs else {
+        let Some(Fetched {
+            body: theirs,
+            rev: their_rev,
+            creator_sub,
+        }) = theirs
+        else {
             diag::warn(
                 S::KIND,
                 &format!("{id}: deleted in the cloud, so what was made here on it is let go"),
@@ -1033,6 +1131,7 @@ impl<S: Spec> TeamDocs<S> {
             else {
                 return false;
             };
+            held.creator_sub = creator_sub;
             let mut body = theirs.clone();
             if held.replayable {
                 let mut kept = Vec::new();
@@ -1239,6 +1338,7 @@ fn save<T: Doc>(dir: Option<&Path>, held: &Held<T>) {
     let Some(dir) = dir else { return };
     let kept = serde_json::json!({
         "body": held.body,
+        "creatorSub": held.creator_sub,
         "rev": held.rev,
         "base": held.base,
         "waiting": held.waiting,
@@ -1262,6 +1362,7 @@ fn load_file<T: Doc>(state: &mut State<T>, path: &Path) -> Option<Held<T>> {
     state.generation += 1;
     Some(Held {
         body: kept.body,
+        creator_sub: kept.creator_sub,
         rev: kept.rev,
         base: kept.base,
         waiting: kept.waiting,

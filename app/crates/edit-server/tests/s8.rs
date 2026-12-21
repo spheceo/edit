@@ -42,6 +42,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 struct Row {
     rev: i64,
     body: Value,
+    created_by: Value,
     summary: Value,
     workspace: Option<String>,
     by: String,
@@ -92,7 +93,7 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
         "get" => world
             .docs
             .get(&key)
-            .map_or(Value::Null, |row| json!({ "rev": row.rev, "body": row.body })),
+            .map_or(Value::Null, |row| json!({ "rev": row.rev, "body": row.body, "createdBy": row.created_by })),
         "list" => Value::Array(
             world
                 .docs
@@ -100,7 +101,7 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
                 .filter(|((each, _), _)| each == table)
                 .map(|((_, id), row)| {
                     json!({ id_key: id, "rev": row.rev, "summary": row.summary, "workspace": row.workspace,
-                            "updatedAt": row.body["updatedAt"], "updatedBy": row.by })
+                            "updatedAt": row.body["updatedAt"], "updatedBy": row.by, "createdBy": row.created_by })
                 })
                 .collect(),
         ),
@@ -127,6 +128,7 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
                 Row {
                     rev: current + 1,
                     body: args["body"].clone(),
+                    created_by: Value::Null,
                     summary: args["summary"].clone(),
                     workspace: args["workspace"].as_str().map(str::to_owned),
                     by: args["by"].as_str().unwrap_or_default().to_owned(),
@@ -865,6 +867,77 @@ async fn an_ideas_frames_forwarder_needs_no_api_token_but_its_own() {
 }
 
 // ── Thumbnails ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_ideas_and_thumbnails_use_the_account_not_the_name_in_the_body() {
+    use edit_server::{ideas::types as ideas, thumbnails::types as thumbs};
+    let home = Home::new();
+    let (relay, world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let app = &edit.app;
+    for (id, sub) in [("mine", "person-test"), ("peer", "another-person")] {
+        let idea = ideas::fresh(
+            id.into(),
+            "Test Person",
+            ideas::Fresh {
+                workspace: "bodycam".into(),
+                channel: Some("ted".into()),
+                sources: vec![],
+                steer: String::new(),
+                wants_summary: false,
+                images: vec![],
+                footage: vec![],
+            },
+        );
+        let mut thumbnail = thumbs::fresh(id, "Test Person", "Title", "Brief");
+        thumbnail.channel = Some("ted".into());
+        for (table, body) in [("ideas", json!(idea)), ("thumbnails", json!(thumbnail))] {
+            world.lock().unwrap().docs.insert(
+                (table.into(), id.into()),
+                Row {
+                    rev: 1,
+                    body,
+                    summary: json!({"channel": "ted"}),
+                    workspace: Some("bodycam".into()),
+                    by: "Test Person".into(),
+                    created_by: json!({"sub": sub, "name": "Test Person"}),
+                },
+            );
+        }
+        assert!(app.ideas.docs.get(id).await.unwrap().is_some());
+        assert!(app.thumbnails.docs.get(id).await.unwrap().is_some());
+    }
+    assert_eq!(app.ideas.docs.list().await.unwrap().len(), 2);
+    assert_eq!(app.thumbnails.docs.list().await.unwrap().len(), 2);
+    for (limit, only_ideas) in [("own.ted.idea", true), ("own.ted.thumbnail", false)] {
+        app.accounts
+            .signed_in_for_tests(&["use", "channel.ted.label", limit], false);
+        assert!(app.ideas.docs.get("mine").await.unwrap().is_some());
+        assert!(app.thumbnails.docs.get("mine").await.unwrap().is_some());
+        assert_eq!(
+            app.ideas.docs.get("peer").await.unwrap().is_none(),
+            only_ideas
+        );
+        assert_eq!(
+            app.thumbnails.docs.get("peer").await.unwrap().is_none(),
+            !only_ideas
+        );
+        assert_eq!(
+            app.ideas.docs.list().await.unwrap().len(),
+            if only_ideas { 1 } else { 2 }
+        );
+        assert_eq!(
+            app.thumbnails.docs.list().await.unwrap().len(),
+            if only_ideas { 2 } else { 1 }
+        );
+    }
+    assert!(app
+        .thumbnails
+        .docs
+        .change("peer", "Test Person", Arc::new(|_| Ok(true)), None)
+        .await
+        .is_err());
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn thumbnails_are_made_listed_changed_commented_and_removed() {

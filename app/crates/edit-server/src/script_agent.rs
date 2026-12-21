@@ -199,7 +199,7 @@ pub fn start_build(app: &Arc<App>, id: &str, asked: &Message) -> Result<Value, N
     let (_, dir, script) = script_of(app, id).map_err(NotStarted::Refused)?;
     let note = asked.text.as_str();
     if let Some(kind) = &asked.kind {
-        can::require_kind(&script, kind, app.store.signed.granted().as_deref())
+        can::require_kind(&script, kind, &app.store.signed.snapshot())
             .map_err(NotStarted::Refused)?;
     }
     if store::text(&script, "status") != "ready" {

@@ -350,6 +350,11 @@ pub struct Idea {
 }
 
 impl crate::team_docs::Doc for Idea {
+    const PROJECT_TYPE: &'static str = "idea";
+    fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

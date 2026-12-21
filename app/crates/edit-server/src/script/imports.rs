@@ -491,7 +491,8 @@ fn first_build(body: &Value) -> Result<Option<Value>, String> {
 /// Makes `script` (its first build, channel, card and kind set as routes.ts `start` sets them), saves it, and starts
 /// its import, or queues it behind the three running. The script as made, `queued` when it waits its turn.
 async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> ApiResult<Value> {
-    let given = app.store.signed.granted();
+    let who = app.store.signed.snapshot();
+    let given = &who.granted;
     {
         let fields = store::object(&mut script);
         if let Some(note) = first_build(body).map_err(bad)? {
@@ -519,7 +520,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
             ));
         }
         store::object(&mut script).insert("kind".to_owned(), json!("courtroom"));
-        can::require_kind(&script, "courtroom", given.as_deref()).map_err(bad)?;
+        can::require_kind(&script, "courtroom", &who).map_err(bad)?;
     } else {
         let kind = match body.get("kind").and_then(Value::as_str) {
             Some(kind) => kind.to_owned(),
@@ -530,7 +531,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
                 .map_err(bad)?
                 .to_owned(),
         };
-        can::require_kind(&script, &kind, given.as_deref()).map_err(bad)?;
+        can::require_kind(&script, &kind, &who).map_err(bad)?;
         store::object(&mut script).insert("kind".to_owned(), json!(kind));
     }
     let id = store::text(&script, "id").to_owned();

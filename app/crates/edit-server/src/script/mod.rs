@@ -289,13 +289,14 @@ impl ScriptMode {
                     "sourceKind": script.get("sourceKind").cloned().unwrap_or(Value::Null),
                     "compilation": script.get("compilation").cloned().unwrap_or(Value::Null),
                     "kind": script.get("kind").cloned().unwrap_or(Value::Null),
-                    "channel": script.get("channel").cloned().unwrap_or(Value::Null),
+                    "channel": script.get("channel"),
+                    "createdBy": script.get("createdBy"),
                 });
                 self.seen.lock().insert(dir, (stamp, fields.clone()));
                 fields
             }
         };
-        can::require_script(&fields, app.store.signed.granted().as_deref()).map_err(|message| {
+        can::require_script(&fields, &app.store.signed.snapshot()).map_err(|message| {
             crate::http::error::ApiError::new(axum::http::StatusCode::FORBIDDEN, message)
         })
     }
@@ -312,7 +313,7 @@ impl ScriptMode {
             return Err(not_found("That script is missing."));
         }
         let script = store::read(&dir)?;
-        can::require_script(&script, app.store.signed.granted().as_deref()).map_err(|message| {
+        can::require_script(&script, &app.store.signed.snapshot()).map_err(|message| {
             crate::http::error::ApiError::new(axum::http::StatusCode::FORBIDDEN, message)
         })?;
         Ok(script)

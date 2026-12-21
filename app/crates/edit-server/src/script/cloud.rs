@@ -2419,14 +2419,20 @@ async fn script_changes(app: &App, since: Option<f64>) -> Result<Option<Value>, 
 /// last pull.
 pub(crate) async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, Problem> {
     let sync = &app.script.sync;
+    // Changing visibility also invalidates unchanged scripts in the incremental list.
+    let who = app.store.signed.snapshot();
+    let mut perms = who
+        .granted
+        .as_ref()
+        .map(|given| given.iter().collect::<Vec<_>>());
+    if let Some(perms) = &mut perms {
+        perms.sort_unstable();
+    }
     let whose = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{perms:?}",
         data.display(),
         app.relay.url(),
-        app.accounts
-            .creator()
-            .map(|creator| creator.sub)
-            .unwrap_or_default()
+        who.creator.map(|creator| creator.sub).unwrap_or_default()
     );
     let now = now_ms();
     let unknown_until = sync.listing.lock().changes_unknown_until;

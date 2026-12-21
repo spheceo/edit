@@ -66,19 +66,19 @@ impl Spec for IdeasSpec {
     type Doc = Idea;
     const KIND: &'static str = "ideas";
 
-    async fn fetch(&self, app: &Arc<App>, id: &str) -> Result<Option<(Idea, i64)>, Failure> {
+    async fn fetch(
+        &self,
+        app: &Arc<App>,
+        id: &str,
+    ) -> Result<Option<crate::team_docs::Fetched<Idea>>, Failure> {
         let found = convex(app, "query", "ideas:get", json!({ "ideaId": id })).await?;
         if found.is_null() {
             return Ok(None);
         }
-        let rev = found
-            .get("rev")
-            .and_then(crate::team_docs::number)
-            .unwrap_or(0);
         let body = found.get("body").cloned().unwrap_or(Value::Null);
         let idea: Idea = serde_json::from_value(body)
             .map_err(|error| Failure::Said(format!("the cloud's idea {id}: {error}")))?;
-        Ok(Some((idea, rev)))
+        Ok(Some(crate::team_docs::Fetched::new(idea, &found)))
     }
 
     async fn list(&self, app: &Arc<App>) -> Result<Vec<Value>, Failure> {

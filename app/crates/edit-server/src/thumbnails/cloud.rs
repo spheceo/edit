@@ -43,19 +43,22 @@ impl Spec for ThumbnailsSpec {
     type Doc = Thumbnail;
     const KIND: &'static str = "thumbnails";
 
-    async fn fetch(&self, app: &Arc<App>, id: &str) -> Result<Option<(Thumbnail, i64)>, Failure> {
+    async fn fetch(
+        &self,
+        app: &Arc<App>,
+        id: &str,
+    ) -> Result<Option<crate::team_docs::Fetched<Thumbnail>>, Failure> {
         let found = call(app, "query", "thumbnails:get", json!({ "thumbId": id })).await?;
         if found.is_null() {
             return Ok(None);
         }
-        let rev = found
-            .get("rev")
-            .and_then(crate::team_docs::number)
-            .unwrap_or(0);
         let body = found.get("body").cloned().unwrap_or(Value::Null);
         let thumb: Thumbnail = serde_json::from_value(body)
             .map_err(|error| Failure::Said(format!("the cloud's thumbnail {id}: {error}")))?;
-        Ok(Some((with_stops(thumb), rev)))
+        Ok(Some(crate::team_docs::Fetched::new(
+            with_stops(thumb),
+            &found,
+        )))
     }
 
     async fn list(&self, app: &Arc<App>) -> Result<Vec<Value>, Failure> {

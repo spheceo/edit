@@ -87,7 +87,9 @@ pub fn project_for(app: &App, id: &str) -> Option<String> {
     imports(app.store.home())
         .get(id)
         .and_then(Value::as_str)
-        .filter(|project| app.store.get(project).is_some())
+        .filter(|project| {
+            app.store.get(project).is_some() && app.store.unavailable(project).is_none()
+        })
         .map(str::to_owned)
 }
 
@@ -451,7 +453,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
                 "compilation": summary.get("compilation") == Some(&Value::Bool(true)),
                 "runFailed": summary.get("runFailed").filter(|failed| failed.get("at").is_some_and(Value::is_number)),
                 "handoff": handoff,
-                "project": made.get(id).and_then(Value::as_str).filter(|project| app.store.get(project).is_some()),
+                "project": made.get(id).and_then(Value::as_str).filter(|project| app.store.get(project).is_some() && app.store.unavailable(project).is_none()),
             });
             if let Some(fields) = entry.as_object_mut() {
                 if let Some(built_at) = built_at {
@@ -487,6 +489,14 @@ pub async fn fetch_script(app: &App, id: &str) -> Result<Value, String> {
     if let Ok(dir) = store::script_dir(&data, id) {
         if dir.join("script.json").is_file() {
             if let Ok(script) = store::read(&dir) {
+                let who = app.store.signed.snapshot();
+                if !who.channel_allows(
+                    script.get("channel").and_then(Value::as_str),
+                    "script",
+                    script.pointer("/createdBy/sub").and_then(Value::as_str),
+                ) {
+                    return Err(crate::kinds::UNAVAILABLE.to_owned());
+                }
                 return Ok(script);
             }
         }

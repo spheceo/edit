@@ -5,9 +5,8 @@
  * any key under `edit/`. Now:
  *
  * - only the `edit:` functions Edit calls, each as its kind;
- * - a project outside the person's kinds of video is neither read nor
- *   changed (the same rule as Edit's own, apps/server/src/kinds.ts, so a
- *   token alone can't get round it), judged by the summary its commits keep;
+ * - reads and writes respect the channel, kind and any creator restriction
+ *   (db/access.ts), judged against the saved summary and creator;
  * - a project is deleted only by who started it, or an admin;
  * - keys are written only where Edit writes them, deleted and listed beyond
  *   the analysis only by an admin, and a project's own keys (its reviews and
@@ -16,73 +15,15 @@
  * Footage keys are named by their content (a Drive file, a hash), shared by
  * every project that uses them, so they can't be tied to one project.
  */
-import type { Style } from "@edit/types";
-
 import type { Caller } from "./auth";
 
-/** What the kinds rule needs of a project. */
-export interface Shape {
-  style: string;
-  subtitles: boolean;
-  footageOnly: boolean;
-  /** The channel it's for (Edit V2), when it is one's. */
-  channel?: string | null;
-}
-
-/** The capabilities a caller has; null for everything (an admin). A token with none has none: `use` alone opens nothing (Oct 29: the fallback for tokens from before the kinds went, so `use` can't give Script mode's work too). */
-export function grantedTo(found: Caller): Set<string> | null {
-  if (found.kind !== "person" || found.admin) return null;
-  return new Set(found.perms);
-}
-
 export const isAdmin = (found: Caller) => found.kind === "person" && found.admin;
-
-/** Edit's styles (@edit/types `Style`): any other (one Edit no longer has) reads as bodycam, as Edit reads it. Nov 5: only interrogation and courtroom were read, so a Shorts project counted as bodycam: hidden from someone given only its kind, open to a bodycam editor. */
-const STYLES = new Set<string>(["bodycam", "interrogation", "courtroom", "shorts"] satisfies Style[]);
-
-/** A project's shape from its Convex summary (none: an edit in the default style), as Edit's `cloudShape`. */
-export function shapeOf(summary: unknown): Shape {
-  const field = (name: string) => (typeof summary === "object" && summary !== null ? (summary as Record<string, unknown>)[name] : undefined);
-  const style = field("style");
-  return {
-    style: typeof style === "string" && STYLES.has(style) ? style : "bodycam",
-    subtitles: field("subtitles") === true,
-    footageOnly: field("footageOnly") === true,
-    channel: typeof field("channel") === "string" ? (field("channel") as string) : null,
-  };
-}
-
-/** Whether work names a channel (Edit V2's); null, undefined and "" are no channel's (V1), as Edit's kinds.ts `onChannel`. */
-export const onChannel = (channel: unknown): channel is string => typeof channel === "string" && channel !== "";
-
-/** Whether `perms` hold this channel, in full or by its label (kinds.ts `mayChannel`, channels.ts in mamagi). */
-export const holdsChannel = (perms: Iterable<string>, channel: string): boolean => {
-  for (const perm of perms) if (perm === `channel.${channel}` || perm === `channel.${channel}.label`) return true;
-  return false;
-};
 
 /** Whether `perms` hold any channel, in full or by its label: each is work of its own, whatever kinds they hold (kinds.ts `anyChannel`). */
 export const holdsAnyChannel = (perms: Iterable<string>): boolean => {
   for (const perm of perms) if (perm.startsWith("channel.")) return true;
   return false;
 };
-
-/**
- * Whether someone with `given` may see and change a project of this shape
- * (kinds.ts `mayWork`). A channel's is the channel's alone (Sphe, Nov 21: "a
- * channel I've given a person access to should be all they need"), in full or
- * by its label, a subtitled one too: it had needed `edit.<style>` beside the
- * channel, so Edit let someone holding only the channel make its edit and this
- * refused every save of it. Work of no channel keeps the kinds rule exactly.
- */
-export function mayWork(shape: Shape, given: Set<string> | null): boolean {
-  if (given === null) return true;
-  if (onChannel(shape.channel)) return holdsChannel(given, shape.channel);
-  if (!shape.subtitles && given.has(`edit.${shape.style}`)) return true;
-  return given.has("video.subtitles") && (shape.subtitles || shape.footageOnly);
-}
-
-export const UNAVAILABLE = "This project isn't available to your account: ask an admin at accounts.spheceo.com.";
 
 /** The `edit:` functions Edit calls, each as its kind. */
 export const EDIT_CALLS = new Map<string, string>([
@@ -143,7 +84,7 @@ export const THUMBNAILS = "edit/thumbnails/";
  * channel given to them, whose ideas and thumbnails are theirs with it (Sphe,
  * Nov 21; Edit's ideas/routes.ts `mayIdeas`). A picture's key names its idea
  * or thumbnail, not a channel or a workspace, so it's judged as `ideas.*`
- * always was: by working on ideas at all, not by whose idea it is.
+ * always was. The individual row check follows in cloud.ts.
  */
 export function ideaRefused(found: Caller, key: string): string | null {
   if ((!key.startsWith(IDEAS) && !key.startsWith(THUMBNAILS)) || found.kind !== "person" || found.admin || found.perms.some((perm) => perm.startsWith("ideas.")) || holdsAnyChannel(found.perms)) return null;
@@ -237,6 +178,7 @@ export function projectOfKey(key: string): string | null {
     // Home's old card covers: Edit no longer writes them, but those still in R2 stay its project's.
     /^edit\/covers\/([^/]+)\.jpg$/,
     /^edit\/chats\/([^/]+)\.json$/,
+    /^edit\/drafts\/([^/]+)\.json$/,
     /^edit\/chat-pictures\/([^/]+)\//,
     /^edit\/exports\/playback\/([^/]+)\//,
     /^edit\/exports\/(?!playback\/)([^/]+)\//,

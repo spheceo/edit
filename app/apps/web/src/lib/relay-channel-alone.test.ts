@@ -9,7 +9,9 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { mayVoice, readCutOffsWith, useKeys, type Caller } from "../../../relay/src/auth";
-import { channelRefused, ideaRefused, mayWork, shapeOf } from "../../../relay/src/authz";
+import { channelRefused, ideaRefused } from "../../../relay/src/authz";
+import { PROJECT_TYPES } from "../../../relay/src/db/channel-grants";
+import { mayIdeaOf, mayReadScript, mayWork, shapeOf } from "../../../relay/src/db/access";
 import { forgetProjects } from "../../../relay/src/cloud";
 import { bodyKey } from "../../../relay/src/db/bodies";
 import { stringify } from "../../../relay/src/db/cjson";
@@ -19,7 +21,7 @@ import { local, type Local } from "../../../relay/src/db/local";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 import { mayIdeas } from "../../../relay/src/ideas";
 import relay, { type Env } from "../../../relay/src/index";
-import { forgetScripts, mayReadScript } from "../../../relay/src/script_cloud";
+import { forgetScripts } from "../../../relay/src/script_cloud";
 import { SCRIPT_KEYS, SCRIPTS_TABLE } from "../../../relay/src/script_names";
 
 const X = "inspectorted1";
@@ -27,6 +29,8 @@ const Y = "drinsanity";
 const tokens: Record<string, string> = {};
 /** Who's asking: only channel x, only its label, only a kind (each of edits, scripts, ideas), both, an admin. */
 const PEOPLE: Record<string, { perms: string[]; admin?: boolean }> = {
+  mixed: { perms: ["use", `channel.${X}.label`, `channel.${Y}`, `own.${X}.edit`, `own.${X}.thumbnail`, `own.${Y}.script`, `own.${Y}.idea`] },
+  limited: { perms: ["use", `channel.${X}`, ...PROJECT_TYPES.map((type) => `own.${X}.${type}`)] },
   channel: { perms: ["use", `channel.${X}`] },
   label: { perms: ["use", `channel.${X}.label`] },
   editor: { perms: ["use", "edit.bodycam"] },
@@ -74,6 +78,7 @@ const envOf = (): Env => ({
   R2_SECRET_ACCESS_KEY: "SECRET",
   R2_BUCKET: "bucket",
   DB: d1.db,
+  STAMP_CREATOR: "1",
 }) as Env;
 
 async function put(db: D1, table: string, fields: Record<string, unknown>): Promise<string> {
@@ -91,6 +96,10 @@ async function seedD1(rows: { projects?: Record<string, Record<string, unknown>>
     d1.db.prepare('DELETE FROM "editProjects"'),
     d1.db.prepare(`DELETE FROM "${SCRIPTS_TABLE}"`),
     d1.db.prepare('DELETE FROM "ideas"'),
+    d1.db.prepare('DELETE FROM "thumbnails"'),
+    d1.db.prepare('DELETE FROM "editLocks"'),
+    d1.db.prepare('DELETE FROM "editLater"'),
+    d1.db.prepare('DELETE FROM "reviews"'),
   ]);
   for (const p of Object.values(rows.projects ?? {})) {
     const body = await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: `u-${String(p.projectId)}` });
@@ -114,7 +123,157 @@ const get = (path: string, who: string) => relay.fetch(new Request(`https://rela
 const edit = (path: string, args: Record<string, unknown>, who: string) => post("/v1/cloud/convex", { kind: path === "edit:commitProject" ? "mutation" : "query", path, args }, who);
 const scriptCall = (route: string, body: unknown, who: string) => post(`/v1/cloud/scripts/${route}`, body, who);
 const ideas = (path: string, kind: string, args: Record<string, unknown>, who: string) => post("/v1/ideas/convex", { kind, path, args }, who);
-const person = (perms: string[], admin = false): Caller => ({ kind: "person", sub: "s", perms, admin });
+const person = (perms: string[], admin = false): Extract<Caller, { kind: "person" }> => ({ kind: "person", sub: "s", perms, admin });
+
+describe("a channel's visibility by creator", () => {
+  it("supports all 16 combinations, even alongside older permissions, and matches the creator's account", () => {
+    const summary = { channel: X, style: "bodycam", kind: "interrogation", createdBy: { sub: "s" } };
+    const base = ["use", "edit.bodycam", "ideas.interrogation", "scripts.interrogation"];
+    const sees = (caller: ReturnType<typeof person>, by: unknown) => ({
+      idea: mayIdeaOf(caller, "interrogation", summary, "idea", by),
+      thumbnail: mayIdeaOf(caller, "interrogation", summary, "thumbnail", by),
+      script: mayReadScript(caller, summary, by),
+      edit: mayWork(caller, shapeOf(summary), by),
+    });
+    for (let mask = 0; mask < 16; mask++) {
+      const limited = PROJECT_TYPES.filter((_, i) => mask & (1 << i));
+      const perms = [...base, ...limited.map((type) => `own.${X}.${type}`)];
+      const expected = Object.fromEntries(PROJECT_TYPES.map((type) => [type, !limited.includes(type)]));
+      expect(Object.values(sees(person(perms), { sub: "s" }))).not.toContain(true);
+      for (const suffix of ["", ".label"]) {
+        const caller = person([...perms, `channel.${X}${suffix}`]);
+        expect(sees(caller, { sub: "teammate", name: "s" })).toEqual(expected);
+        expect(sees(caller, undefined)).toEqual(expected);
+        expect(Object.values(sees(caller, { sub: "s", name: "New name" }))).not.toContain(false);
+        expect(Object.values(sees(person(caller.perms, true), null))).not.toContain(false);
+      }
+    }
+  });
+
+  const mutate = (path: string, args: object, who = "mixed") => post("/v1/cloud/convex", { kind: "mutation", path, args }, who);
+  const scripts = (path: string, args: object, who = "mixed", kind = "query") => scriptCall("convex", { kind, path, args }, who);
+  const url = (key: string, method = "GET") => post("/v1/cloud/r2/url", { key, method }, "mixed");
+  const value = async <T = Record<string, string>[]>(response: Promise<Response>) => {
+    const result = await (await response).json() as { status: string; value: T };
+    expect(result).toMatchObject({ status: "success" });
+    return result.value;
+  };
+  const other = { sub: "person-channel", name: "mixed" };
+  const mine = { sub: "person-mixed", name: "Original name" };
+  const summary = (channel: string) => ({ channel, style: "bodycam", kind: "interrogation" });
+  const row = (channel: string, createdBy?: typeof mine) => ({ summary: summary(channel), ...(createdBy ? { createdBy } : {}) });
+  const seed = async () => {
+    await seedD1({
+      projects: {
+        self: { projectId: "mine", ...row(X, mine) },
+        peer: { projectId: "peer", ...row(X, other) },
+        old: { projectId: "unknown", ...row(X) },
+        other: { projectId: "shared", ...row(Y, other) },
+      },
+      scripts: {
+        self: { scriptId: "mine", ...row(Y, mine), changedAt: Date.now() },
+        peer: { scriptId: "peer", ...row(Y, other), changedAt: Date.now() },
+        other: { scriptId: "shared", ...row(X, other), changedAt: Date.now() },
+      },
+      ideas: {
+        self: { ideaId: "mine", workspace: "bodycam", ...row(Y, mine) },
+        peer: { ideaId: "peer", workspace: "bodycam", ...row(Y, other) },
+        other: { ideaId: "shared", workspace: "bodycam", ...row(X, other) },
+      },
+    });
+    for (const [thumbId, saved] of [["mine", row(X, mine)], ["peer", row(X, other)], ["shared", row(Y, other)]] as const) {
+      await put(d1.db, "thumbnails", { thumbId, rev: 1, body: {}, updatedAt: 1, updatedBy: "mixed", ...saved });
+    }
+  };
+
+  it("allows every script but only own edits on X, and the reverse on Y, including handoff and files", async () => {
+    await seed();
+    const visible = ["mine", "shared"];
+    expect((await value(edit("edit:listProjects", {}, "mixed"))).map((r) => r.projectId).sort()).toEqual(visible);
+    expect((await value(scripts("scripts:listScripts", {}))).map((r) => r.scriptId).sort()).toEqual(visible);
+    expect((await value(ideas("ideas:list", "query", {}, "mixed"))).map((r) => r.ideaId).sort()).toEqual(visible);
+    expect((await value(ideas("thumbnails:list", "query", {}, "mixed"))).map((r) => r.thumbId).sort()).toEqual(visible);
+    const delta = await value<{ gone: string[]; scripts: { scriptId: string }[] }>(edit("scripts:scriptChanges", { since: Date.now() - 10_000 }, "mixed"));
+    expect(delta.scripts.map((r) => r.scriptId).sort()).toEqual(visible);
+    expect(delta.gone).toEqual(["peer"]);
+    for (const id of ["mine", "shared", "peer"]) {
+      const status = id === "peer" ? 403 : 200;
+      expect((await edit("edit:getProject", { projectId: id }, "mixed")).status).toBe(status);
+      expect((await scripts("scripts:getScript", { scriptId: id })).status).toBe(status);
+      expect((await edit("scripts:getScript", { scriptId: id }, "mixed")).status).toBe(status);
+      expect((await ideas("ideas:get", "query", { ideaId: id }, "mixed")).status).toBe(status);
+      expect((await ideas("thumbnails:get", "query", { thumbId: id }, "mixed")).status).toBe(status);
+      for (const key of [`edit/reviews/${id}/v1/video.mp4`, `edit/chats/${id}.json`, `edit/drafts/${id}.json`, `edit/ideas/${id}/a.png`, `edit/thumbnails/${id}/a.png`]) {
+        expect((await url(key)).status, key).toBe(status);
+        expect((await url(key, "PUT")).status, key).toBe(status);
+      }
+      expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/${id}/body/1-ff.json` }, "mixed")).status).toBe(status);
+    }
+    expect((await url("edit/thumbnails/assets/arrow.png")).status).toBe(200);
+    expect((await edit("edit:getProject", { projectId: "unknown" }, "mixed")).status).toBe(403);
+    expect((await edit("edit:getProject", { projectId: "peer" }, "channel")).status).toBe(200);
+  });
+
+  it("protects changes, moves, forced locks, reviews and Later under the same rules", async () => {
+    await seed();
+    for (const projectId of ["peer", "writer-peer"]) {
+      expect((await mutate("edit:acquireLock", { projectId, holder: "Mac", force: true })).status).toBe(403);
+    }
+    await value(mutate("edit:acquireLock", { projectId: "writer-mine", holder: "Mac" }));
+    expect((await mutate("edit:commitProject", { projectId: "peer", summary: summary(Y), actor: mine })).status).toBe(403);
+    expect((await mutate("edit:commitProject", { projectId: "shared", summary: summary(X), actor: mine })).status).toBe(403);
+    expect((await scripts("scripts:deleteScript", { scriptId: "peer", holder: "Mac" }, "mixed", "mutation")).status).toBe(403);
+    expect((await scripts("scripts:clearRestore", { scriptId: "peer" }, "mixed", "mutation")).status).toBe(403);
+    expect((await ideas("ideas:remove", "mutation", { ideaId: "peer" }, "mixed")).status).toBe(403);
+    expect((await ideas("thumbnails:commit", "mutation", { thumbId: "peer", summary: summary(Y), body: {}, baseRev: 1, actor: mine }, "mixed")).status).toBe(403);
+    for (const sourceId of ["peer", "mine"]) {
+      await value(mutate("reviews:publish", { sourceId, title: "Cut", kind: "video", key: `edit/reviews/${sourceId}/v1/video.mp4`, meta: {} }, "admin"));
+      for (const kind of ["edit", "script", "idea"]) await value(mutate("edit:setLater", { key: `${kind}:${sourceId}` }, "admin"));
+    }
+    expect((await edit("reviews:get", { sourceId: "peer" }, "mixed")).status).toBe(403);
+    expect((await value(edit("reviews:open", {}, "mixed"))).map((r) => r.sourceId)).toEqual(["mine"]);
+    expect((await mutate("edit:setLater", { key: "edit:peer" })).status).toBe(403);
+    expect((await value(edit("edit:listLater", {}, "mixed"))).map((r) => r.key).sort()).toEqual(["edit:mine", "idea:mine", "script:mine"]);
+  });
+
+  it("replaces a stale list once when Edit grants change, even when no script changed", async () => {
+    await seed();
+    await d1.db.prepare(`UPDATE "${SCRIPTS_TABLE}" SET "changedAt" = 1`).run();
+    const at = Date.now() - 60_000;
+    readCutOffsWith(async () => Response.json({ revoked: [{ sub: "person-mixed", at, aud: "edit" }] }));
+    try {
+      for (const ask of [
+        (since: number) => edit("scripts:scriptChanges", { since }, "mixed"),
+        (since: number) => scripts("scripts:scriptChanges", { since }),
+      ]) {
+        const fresh = await value<{ cursor: number; full: boolean; scripts: { scriptId: string }[] }>(ask(at - 1));
+        expect(fresh.full).toBe(true);
+        expect(fresh.scripts.map((row) => row.scriptId).sort()).toEqual(["mine", "shared"]);
+        expect(await value(ask(fresh.cursor))).toMatchObject({ full: false, scripts: [] });
+      }
+    } finally {
+      readCutOffsWith(async () => Response.json({ revoked: [] }));
+    }
+  });
+
+  it("creates all four under All using the signed account and never transfers ownership on a teammate's save", async () => {
+    await seedD1({});
+    const args = { summary: summary(X), actor: other, baseRev: 0 };
+    const upload = await value<string>(mutate("edit:uploadUrl", {}, "limited"));
+    const response = await relay.fetch(new Request(upload, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), envOf());
+    const { storageId } = await response.json() as { storageId: string };
+    await value(mutate("edit:commitProject", { ...args, projectId: "new1", name: "New", storageId, holder: "Mac" }, "limited"));
+    await value(scripts("scripts:commitScript", { ...args, scriptId: "new1", title: "New", bodyKey: `${SCRIPT_KEYS}scripts/new1/body/1.json`, bodySize: 2, files: [], holder: "Mac" }, "limited", "mutation"));
+    await value(ideas("ideas:commit", "mutation", { ...args, ideaId: "new1", body: {}, workspace: "bodycam" }, "limited"));
+    await value(ideas("thumbnails:commit", "mutation", { ...args, thumbId: "new1", body: {} }, "limited"));
+    await value(ideas("thumbnails:commit", "mutation", { ...args, thumbId: "new1", body: {}, baseRev: 1 }, "channel"));
+    const owner = { createdBy: { sub: "person-limited" } };
+    expect(await value(edit("edit:getProject", { projectId: "new1" }, "limited"))).toMatchObject(owner);
+    expect(await value(scripts("scripts:getScript", { scriptId: "new1" }, "limited"))).toMatchObject(owner);
+    expect(await value(ideas("ideas:get", "query", { ideaId: "new1" }, "limited"))).toMatchObject(owner);
+    expect(await value(ideas("thumbnails:get", "query", { thumbId: "new1" }, "limited"))).toMatchObject({ ...owner, rev: 2 });
+  });
+});
 
 describe("a channel's projects: the channel alone (Nov 21)", () => {
   it("the kinds rule: a channel's by the channel (in full or by its label), any other by its kind, an admin all", () => {
@@ -123,12 +282,12 @@ describe("a channel's projects: the channel alone (Nov 21)", () => {
     const onY = shapeOf({ style: "bodycam", channel: Y });
     const none = shapeOf({ style: "bodycam" });
     const footage = shapeOf({ style: "bodycam", footageOnly: true });
-    const given = (name: string) => new Set(PEOPLE[name]!.perms);
-    expect([onX, subtitledOnX, onY, none, footage].map((shape) => mayWork(shape, given("channel")))).toEqual([true, true, false, false, false]);
-    expect([onX, subtitledOnX, onY, none, footage].map((shape) => mayWork(shape, given("label")))).toEqual([true, true, false, false, false]);
-    expect([onX, subtitledOnX, onY, none, footage].map((shape) => mayWork(shape, given("editor")))).toEqual([false, false, false, true, true]);
-    expect([onX, onY, none].map((shape) => mayWork(shape, new Set(["use", "edit.bodycam", `channel.${X}`])))).toEqual([true, false, true]);
-    expect([onX, subtitledOnX, onY, none, footage].every((shape) => mayWork(shape, null))).toBe(true);
+    const given = (name: string) => person(PEOPLE[name]!.perms, PEOPLE[name]!.admin);
+    expect([onX, subtitledOnX, onY, none, footage].map((shape) => mayWork(given("channel"), shape, null))).toEqual([true, true, false, false, false]);
+    expect([onX, subtitledOnX, onY, none, footage].map((shape) => mayWork(given("label"), shape, null))).toEqual([true, true, false, false, false]);
+    expect([onX, subtitledOnX, onY, none, footage].map((shape) => mayWork(given("editor"), shape, null))).toEqual([false, false, false, true, true]);
+    expect([onX, onY, none].map((shape) => mayWork(person(["use", "edit.bodycam", `channel.${X}`]), shape, null))).toEqual([true, false, true]);
+    expect([onX, subtitledOnX, onY, none, footage].every((shape) => mayWork(given("admin"), shape, null))).toBe(true);
   });
 
   it("saved, opened and listed on the relay by the same rule", async () => {
@@ -223,8 +382,8 @@ describe("a channel's scripts: the channel alone (Nov 21)", () => {
     const listed = (await (await scriptCall("convex", { kind: "query", path: "scripts:listScripts" }, "scripter")).json()) as { value: { scriptId: string }[] };
     expect(listed.value.map((row) => row.scriptId)).toEqual(["sn"]);
     // An editor of the style sees no channel's script either (Edit's list offers it only to who holds the channel).
-    expect(mayReadScript(scripts.sx.summary, person(["use", "edit.interrogation"]))).toBe(false);
-    expect(mayReadScript(scripts.sn.summary, person(["use", "edit.interrogation"]))).toBe(true);
+    expect(mayReadScript(person(["use", "edit.interrogation"]), scripts.sx.summary, null)).toBe(false);
+    expect(mayReadScript(person(["use", "edit.interrogation"]), scripts.sn.summary, null)).toBe(true);
     for (const id of ["sx", "sy", "sn", "cx"]) expect((await scriptCall("r2/url", { key: `${SCRIPT_KEYS}scripts/${id}/body/1-ff.json` }, "admin")).status).toBe(200);
     expect((await commit("sy", { kind: "interrogation", channel: Y }, "admin")).status).toBe(200);
   });

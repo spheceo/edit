@@ -1,4 +1,5 @@
-import { forbidden, mayWork, PROJECT_UNAVAILABLE, shapeOf, type PortCaller } from "../access";
+import { forbidden, mayWork, mayWriteScript, PROJECT_UNAVAILABLE, SCRIPT_UNAVAILABLE, shapeOf, type PortCaller } from "../access";
+import { SCRIPTS_TABLE, SCRIPT_LOCK_PREFIX } from "../../script_names";
 import { attach, ORPHAN_MS, ownedElsewhere, sweepPage, SWEEP_PAGE, uploadRefusal, type StoredBody } from "../bodies";
 import { stringify } from "../cjson";
 import { creatorArg, keptCreator, shownCreator, type Creator } from "../creator";
@@ -73,18 +74,28 @@ const LOCK_SEEN = `SELECT "_id" || '/' || "token" || '/' || "until" FROM "editLo
 const json = <T>(text: string | null): T | undefined => (text === null ? undefined : (JSON.parse(text) as T));
 
 /** A project and its lease (and `also`'s rows) as one consistent read, with what the write's guard compares. */
-async function read(db: D1, projectId: string, also: D1Statement[] = []): Promise<{ row: ProjectRow | null; lock: LockRow | null; guard: [string, ...unknown[]][]; also: Record<string, unknown>[][] }> {
+async function read(db: D1, projectId: string, caller?: PortCaller, also: D1Statement[] = []): Promise<{ row: ProjectRow | null; lock: LockRow | null; guard: [string, ...unknown[]][]; also: Record<string, unknown>[][] }> {
+  // Scripts use the same leases as edits. A forced lock must check its script even though no edit has that id.
+  const scriptId = caller && !caller.admin && projectId.startsWith(SCRIPT_LOCK_PREFIX) ? projectId.slice(SCRIPT_LOCK_PREFIX.length) : null;
+  const script = `SELECT "summary", "createdBy", "_id" || '/' || "rev" AS version FROM "${SCRIPTS_TABLE}" WHERE "scriptId" = ? LIMIT 1`;
   const [project, lock, seen, ...rest] = await db.batch([
     db.prepare(PROJECT).bind(projectId),
     db.prepare(LOCK).bind(projectId),
     db.prepare(`SELECT (${PROJECT_SEEN}) AS "project", (${LOCK_SEEN}) AS "lock"`).bind(projectId, projectId),
     ...also,
+    ...(scriptId ? [db.prepare(script).bind(scriptId)] : []),
   ]);
   const fingerprint = (seen?.results[0] ?? { project: null, lock: null }) as { project: string | null; lock: string | null };
+  const guard = [still(PROJECT_SEEN, [projectId], fingerprint.project), still(LOCK_SEEN, [projectId], fingerprint.lock)];
+  if (scriptId && caller) {
+    const row = rest.pop()?.results[0] as { summary: string | null; createdBy: string | null; version: string } | undefined;
+    if (row && !mayWriteScript(caller, json(row.summary) ?? {}, json(row.createdBy))) throw forbidden(SCRIPT_UNAVAILABLE);
+    guard.push(still(`SELECT version FROM (${script})`, [scriptId], row?.version ?? null));
+  }
   return {
     row: (project?.results[0] as ProjectRow | undefined) ?? null,
     lock: (lock?.results[0] as LockRow | undefined) ?? null,
-    guard: [still(PROJECT_SEEN, [projectId], fingerprint.project), still(LOCK_SEEN, [projectId], fingerprint.lock)],
+    guard,
     also: rest.map((result) => result.results),
   };
 }
@@ -121,7 +132,7 @@ function label(value: string, what: string): string {
 
 /** Convex's `needProject` on the row as read: a project outside the caller's kinds is refused; one not in the cloud is anyone's. */
 function needRow(caller: PortCaller | undefined, row: ProjectRow | null): void {
-  if (caller && !caller.admin && row !== null && !mayWork(caller, shapeOf(JSON.parse(row.summary)))) throw forbidden(PROJECT_UNAVAILABLE);
+  if (caller && !caller.admin && row !== null && !mayWork(caller, shapeOf(JSON.parse(row.summary)), json(row.createdBy))) throw forbidden(PROJECT_UNAVAILABLE);
 }
 
 /** Convex's `newToken`: 24 random bytes as hex. */
@@ -154,7 +165,7 @@ export async function projectCards(db: D1, caller?: PortCaller): Promise<Record<
       else row[name] = value;
     }
     const project = row as ProjectRow;
-    if (caller && !mayWork(caller, shapeOf(JSON.parse(project.summary)))) continue;
+    if (caller && !mayWork(caller, shapeOf(JSON.parse(project.summary)), json(project.createdBy))) continue;
     cards.push(card(project, lock._id === null ? null : (lock as LockRow)));
   }
   return cards;
@@ -175,9 +186,9 @@ const getProject: Port = {
     only(args, ["projectId", "caller"]);
     const projectId = arg(args, "projectId", "string");
     const caller = callerOf(args);
-    const { row, lock, also } = await read(ctx.db, projectId, [ctx.db.prepare(`SELECT "key" FROM "_storage" WHERE "_id" = (${PROJECT.replace("*", '"body"')})`).bind(projectId)]);
+    const { row, lock, also } = await read(ctx.db, projectId, caller, [ctx.db.prepare(`SELECT "key" FROM "_storage" WHERE "_id" = (${PROJECT.replace("*", '"body"')})`).bind(projectId)]);
     if (!row) return null;
-    if (caller && !mayWork(caller, shapeOf(JSON.parse(row.summary)))) throw forbidden(PROJECT_UNAVAILABLE);
+    needRow(caller, row);
     const body = (also[0]?.[0] as { key: string } | undefined) ?? null;
     return { ...card(row, lock), bodyUrl: body === null || ctx.bodies === undefined ? null : await ctx.bodies.url(body.key) };
   },
@@ -195,7 +206,7 @@ const acquireLock: Port = {
     const holder = label(given.holder, "holder");
     return optimistic(async () => {
       const now = ctx.now();
-      const { row, lock, guard } = await read(ctx.db, projectId);
+      const { row, lock, guard } = await read(ctx.db, projectId, caller);
       needRow(caller, row);
       // Opened (or worked on) here: what the footage sweep counts as touched, held by someone else or not.
       const opened = row ? [ctx.db.prepare('UPDATE "editProjects" SET "openedAt" = ? WHERE "_id" = ?').bind(now, row._id)] : [];
@@ -222,7 +233,7 @@ const renewLock: Port = {
     const lockToken = arg(args, "lockToken", "string");
     const caller = callerOf(args);
     return optimistic(async () => {
-      const { row, lock, guard } = await read(ctx.db, projectId);
+      const { row, lock, guard } = await read(ctx.db, projectId, caller);
       needRow(caller, row);
       if (!lock || lock.token !== lockToken) return { renewed: false as const, heldBy: lock?.holder ?? null, until: lock?.until ?? null };
       const until = ctx.now() + LEASE_MS;
@@ -240,7 +251,7 @@ const releaseLock: Port = {
     const lockToken = arg(args, "lockToken", "string");
     const caller = callerOf(args);
     return optimistic(async () => {
-      const { row, lock, guard } = await read(ctx.db, projectId);
+      const { row, lock, guard } = await read(ctx.db, projectId, caller);
       needRow(caller, row);
       if (!lock || lock.token !== lockToken) return { released: false };
       await ctx.db.batch([unless(ctx.db, guard), ctx.db.prepare('DELETE FROM "editLocks" WHERE "_id" = ?').bind(lock._id)]);
@@ -275,7 +286,7 @@ const commitProject: Port = {
     const holder = label(given.holder, "holder");
     return optimistic(async () => {
       const now = ctx.now();
-      const { row, lock, guard, also } = await read(ctx.db, projectId, [
+      const { row, lock, guard, also } = await read(ctx.db, projectId, caller, [
         ctx.db.prepare('SELECT "_id", "_creationTime", "sha256", "size", "contentType", "key", "uploadedBy", "projectId" FROM "_storage" WHERE "_id" = ?').bind(given.storageId),
         ctx.db.prepare(`SELECT (${BODY_SEEN}) AS "body", (${OWNER_SEEN}) AS "owner"`).bind(given.storageId, given.storageId),
       ]);
@@ -283,7 +294,7 @@ const commitProject: Port = {
       const { body: bodySeen, owner } = (also[1]?.[0] ?? { body: null, owner: null }) as { body: string | null; owner: string | null };
       // Neither over another kind's project, nor as one of a kind not the caller's.
       needRow(caller, row);
-      if (caller && !mayWork(caller, shapeOf(given.summary))) throw forbidden(PROJECT_UNAVAILABLE);
+      if (caller && !mayWork(caller, shapeOf(given.summary), row ? json(row.createdBy) : given.actor)) throw forbidden(PROJECT_UNAVAILABLE);
       if (JSON.stringify(given.summary ?? null).length > SUMMARY_LIMIT) throw fail("invalid", "The summary is too large.");
       const refused = uploadRefusal(body, { projectId, sub: caller?.sub ?? "", now });
       if (refused !== null) throw refused;
@@ -324,10 +335,10 @@ const deleteProject: Port = {
     const caller = callerOf(args);
     return optimistic(async () => {
       const now = ctx.now();
-      const { row, lock, guard } = await read(ctx.db, projectId);
+      const { row, lock, guard } = await read(ctx.db, projectId, caller);
       // Only who started it, or an admin, deletes a project of the caller's kinds.
       if (caller && row && !caller.admin) {
-        if (!mayWork(caller, shapeOf(JSON.parse(row.summary)))) throw forbidden(PROJECT_UNAVAILABLE);
+        needRow(caller, row);
         if (json<Creator>(row.createdBy)?.sub !== caller.sub) throw forbidden("Only who started this project, or an admin, can delete it.");
       }
       if (live(lock, now) && lock.token !== lockToken) throw fail("locked", `${lock.holder} is editing this project.`, { heldBy: lock.holder, until: lock.until });
@@ -350,7 +361,7 @@ const clearRestore: Port = {
     const projectId = arg(args, "projectId", "string");
     const caller = callerOf(args);
     return optimistic(async () => {
-      const { row, guard } = await read(ctx.db, projectId);
+      const { row, guard } = await read(ctx.db, projectId, caller);
       needRow(caller, row);
       if (!row) return { cleared: false };
       const cleared = json<{ targets: string[] }>(row.footageCleared);

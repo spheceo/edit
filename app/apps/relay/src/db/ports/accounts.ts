@@ -1,3 +1,4 @@
+import { channelChoices, channelGrant, oneGrantPerChannel } from "../channel-grants";
 import { ArgsError, fail as failWith, normalizeId, type Port, type PortCtx } from "../port-kit";
 import { lineOf } from "../rows";
 import { mutation, query, type Doc, type Reader, type Tx } from "../guarded";
@@ -224,40 +225,14 @@ async function appPerms(tx: Reader, person: Person, app: string) {
 // ---------------------------------------------------------------- Edit's channels
 
 const CHANNEL_APP = "edit";
-const CHANNEL_GRANT = /^channel\.([a-z0-9][a-z0-9-]{0,39})(\.label)?$/;
-
-/** A channel grant's channel and whether it's label only, or null for anything else. */
-export function channelGrant(feature: string) {
-  const match = CHANNEL_GRANT.exec(feature);
-  return match ? { key: match[1]!, label: match[2] !== undefined } : null;
-}
+export { channelGrant };
 
 const channelRow = async (tx: Reader, key: string) => (await tx.first("channels", { index: ["key"], eq: { key } })) as Channel | null;
 
 async function channelGrants(tx: Reader, features: string[]) {
-  const labelOnly = new Map<string, boolean>();
-  for (const feature of features) {
-    const grant = channelGrant(feature);
-    if (grant) labelOnly.set(grant.key, (labelOnly.get(grant.key) ?? false) || grant.label);
-  }
-  // Each channel's row at once (Convex asks one after another, in one call; here each is a round trip to D1).
-  const keys = [...labelOnly];
-  const rows = await Promise.all(keys.map(([key]) => channelRow(tx, key)));
-  return keys.flatMap(([key, label], i) => (rows[i] ? [`channel.${key}${label ? ".label" : ""}`] : [])).sort();
-}
-
-function oneGrantPerChannel(perms: string[]) {
-  const prefix = `${CHANNEL_APP}:`;
-  const labelOnly = new Set(
-    perms.flatMap((perm) => {
-      const grant = perm.startsWith(prefix) ? channelGrant(perm.slice(prefix.length)) : null;
-      return grant?.label ? [grant.key] : [];
-    }),
-  );
-  return perms.filter((perm) => {
-    const grant = perm.startsWith(prefix) ? channelGrant(perm.slice(prefix.length)) : null;
-    return !grant || grant.label || !labelOnly.has(grant.key);
-  });
+  const choices = channelChoices(features);
+  const rows = await Promise.all(choices.map(({ key }) => channelRow(tx, key)));
+  return choices.flatMap(({ features }, i) => (rows[i] ? features : [])).sort();
 }
 
 async function channelTitles(tx: Reader, perms: string[]) {

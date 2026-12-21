@@ -5,7 +5,8 @@ import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet, type JWK } from
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { allow, budgetKey, caller, CHECK_MS, forgetKeys, readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { cloud } from "../../../relay/src/cloud";
-import { mayWork, reportRefused, shapeOf, WRITABLE } from "../../../relay/src/authz";
+import { reportRefused, WRITABLE } from "../../../relay/src/authz";
+import { mayWork, shapeOf } from "../../../relay/src/db/access";
 import relay, { type Env } from "../../../relay/src/index";
 import { DOC_KIND_PROPERTY, DOC_SCRIPT_PROPERTY, DOCS_FOLDER } from "../../../relay/src/script_names";
 
@@ -51,11 +52,12 @@ describe("a channel's projects in the cloud (Sphe, Nov 15)", () => {
   it("are only for who's been given the channel, in full or by its label", () => {
     const shape = shapeOf({ style: "bodycam", channel: "inspectorted1" });
     expect(shape.channel).toBe("inspectorted1");
-    expect(mayWork(shape, new Set(["use", "edit.bodycam"]))).toBe(false);
-    expect(mayWork(shape, new Set(["use", "edit.bodycam", "channel.inspectorted1.label"]))).toBe(true);
-    expect(mayWork(shape, new Set(["use", "edit.bodycam", "channel.inspectorted1"]))).toBe(true);
-    expect(mayWork(shapeOf({ style: "bodycam" }), new Set(["use", "edit.bodycam"]))).toBe(true);
-    expect(mayWork(shape, null)).toBe(true);
+    const caller = (...perms: string[]) => ({ admin: false, sub: "a", perms: ["use", "edit.bodycam", ...perms] });
+    expect(mayWork(caller(), shape, null)).toBe(false);
+    expect(mayWork(caller("channel.inspectorted1.label"), shape, null)).toBe(true);
+    expect(mayWork(caller("channel.inspectorted1"), shape, null)).toBe(true);
+    expect(mayWork(caller(), shapeOf({ style: "bodycam" }), null)).toBe(true);
+    expect(mayWork({ ...caller(), admin: true }, shape, null)).toBe(true);
   });
 });
 

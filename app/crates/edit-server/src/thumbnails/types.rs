@@ -348,6 +348,11 @@ pub struct Thumbnail {
 }
 
 impl Doc for Thumbnail {
+    const PROJECT_TYPE: &'static str = "thumbnail";
+    fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

@@ -475,13 +475,17 @@ impl Store {
     /// The projects the signed-in person may work on (kinds.rs): what Home and the agent are shown.
     pub fn visible(&self) -> Vec<ProjectSummary> {
         let all = self.list();
-        let Some(given) = self.signed.granted() else {
+        let who = self.signed.snapshot();
+        if who.granted.is_none() {
             return all;
-        };
+        }
         all.into_iter()
             .filter(|summary| {
                 summary.problem.is_some()
-                    || crate::kinds::may_work(&summary_shape(summary), Some(&given))
+                    || who.sees_edit(
+                        &summary_shape(summary),
+                        summary.created_by.as_ref().map(|by| by.sub.as_str()),
+                    )
             })
             .collect()
     }
@@ -490,15 +494,22 @@ impl Store {
     pub fn unavailable(&self, id: &str) -> Option<String> {
         let live = self.get(id)?;
         let shape = shape_of(&live.project);
-        let given = self.signed.granted();
-        (!crate::kinds::may_work(&shape, given.as_deref()))
+        let sub = live.project.created_by.as_ref().map(|by| by.sub.as_str());
+        (!self.signed.snapshot().sees_edit(&shape, sub))
             .then(|| crate::kinds::UNAVAILABLE.to_owned())
     }
 
     /// A change the signed-in person may not make to a project (kinds.rs `refusal_of`).
     fn refusal(&self, before: &Project, after: &Project) -> Option<String> {
-        let given = self.signed.granted()?;
-        crate::kinds::refusal_of(&shape_of(before), &shape_of(after), Some(&given))
+        let who = self.signed.snapshot();
+        let given = who.granted.as_deref()?;
+        let sub = before.created_by.as_ref().map(|by| by.sub.as_str());
+        if !who.channel_allows(before.channel.as_deref(), "edit", sub)
+            || !who.channel_allows(after.channel.as_deref(), "edit", sub)
+        {
+            return Some(crate::kinds::UNAVAILABLE.to_owned());
+        }
+        crate::kinds::refusal_of(&shape_of(before), &shape_of(after), Some(given))
     }
 
     /// A new project of `style`; `test`: one a person didn't start (`origin: "dev"`).
@@ -630,6 +641,8 @@ impl Store {
             }
         }
         id.clone_into(&mut project.id);
+        // A whole-project save cannot transfer authorship or claim an older project.
+        project.created_by.clone_from(&current.project.created_by);
         // Whether it's a test project, and shown, is the server's: a whole project's save can't change it.
         keep_test_mark(&current.project, &mut project);
         // The house rules (house_rules.rs); a reserved name is read before Edit lays its own, and said after a bad save's own problem.
@@ -674,6 +687,7 @@ impl Store {
         let mut project = (*current.project).clone();
         let value = edit(&mut project)?;
         id.clone_into(&mut project.id);
+        project.created_by.clone_from(&current.project.created_by);
         if let Some(reserved) =
             crate::house_rules::reserved_refusal(Some(&current.project), &project, origin)
         {
@@ -1129,6 +1143,49 @@ fn overlap_hint(before: &Project, after: &Project, why: &str) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visibility_applies_to_cached_edits_and_survives_another_person_saving() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        let person = |sub: &str| Creator {
+            sub: sub.into(),
+            name: "Same name".into(),
+            picture: None,
+        };
+        for id in ["mine", "other", "old"] {
+            let mut project = Project::new(id.into(), "Cut".into(), Settings::default());
+            project.channel = Some("ted".into());
+            project.created_by = (id != "old").then(|| person(id));
+            store.put(project, "test").unwrap();
+        }
+        let mut saved = (*store.get("other").unwrap().project).clone();
+        saved.created_by = Some(person("mine"));
+        store.replace("other", None, saved, "test").unwrap();
+        drop(store);
+
+        let store = Store::open(home.path()).unwrap();
+        let perms = ["channel.ted", "own.ted.edit"].map(String::from);
+        store.signed.set(Some(perms.into()), Some(person("mine")));
+        assert_eq!(
+            store
+                .visible()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mine"]
+        );
+        assert!(store.unavailable("mine").is_none());
+        for hidden in ["other", "old"] {
+            assert!(store.unavailable(hidden).is_some());
+            assert!(store.update(hidden, "test", |_| Ok(())).is_err());
+        }
+        store.signed.set(
+            Some(["channel.ted".to_owned()].into()),
+            Some(person("mine")),
+        );
+        assert_eq!(store.visible().len(), 3);
+    }
 
     #[test]
     fn failed_delete_keeps_the_open_project_chat_and_renders() {

@@ -974,7 +974,7 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
             job.stage("Continuing the interrupted build");
             remember(&dir, &asked);
             let script = read(&dir)?;
-            super::can::require_script(&script, doing.store.signed.granted().as_deref())?;
+            super::can::require_script(&script, &doing.store.signed.snapshot())?;
             if doing.relay.cloud_enabled()
                 && !super::locks::may_push(&doing, &which, &super::cloud::lock_holder(&doing)).await
             {

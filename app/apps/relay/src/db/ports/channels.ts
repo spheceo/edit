@@ -1,4 +1,5 @@
 import { forbidden } from "../access";
+import { channelGrant } from "../channel-grants";
 import { PortError, type Port, type PortCaller, type PortCtx } from "../port-kit";
 import { read, transact, type Doc, type Tx } from "../tx";
 import { callerArg, creatorFields, keptCreator, parse, shownCreator, v, type Caller, type Creator } from "../validate";
@@ -89,15 +90,23 @@ export function accessOf(caller: Caller, key: string): "full" | "label" | null {
 // accounts.ts: a person's channel grants, and the one their adding a channel gives them.
 const ADMIN = "accounts:admin";
 const CHANNEL_APP = "edit";
-const CHANNEL_GRANT = /^channel\.([a-z0-9][a-z0-9-]{0,39})(\.label)?$/;
 const isAdmin = (person: Doc) => (person.perms as string[]).includes(ADMIN);
+
+/** Keep per-type restrictions with the channel on a rekey or bulk remap. */
+function remapGrant(perm: string, moved: (key: string) => string | undefined) {
+  const grant = perm.startsWith("edit:") && channelGrant(perm.slice(5));
+  if (!grant) return perm;
+  const key = moved(grant.key);
+  if (key === undefined) return perm;
+  return grant.own ? `edit:own.${key}.${grant.own}` : `edit:channel.${key}${grant.label ? ".label" : ""}`;
+}
 
 /** accounts.ts `heldChannelGrants`: the channel grants someone holds now, none for an admin. */
 async function heldChannelGrants(tx: Tx, sub: string): Promise<string[]> {
   const person = await tx.get("accountPeople", sub);
   if (person === null || isAdmin(person)) return [];
   const prefix = `${CHANNEL_APP}:`;
-  return (person.perms as string[]).filter((perm) => perm.startsWith(prefix) && CHANNEL_GRANT.test(perm.slice(prefix.length))).map((perm) => perm.slice(prefix.length));
+  return (person.perms as string[]).filter((perm) => perm.startsWith(prefix) && channelGrant(perm.slice(prefix.length))?.own === null).map((perm) => perm.slice(prefix.length));
 }
 
 /** accounts.ts `grantAdder`: whoever adds a channel given it in full, kept and logged as an admin's grant is. */
@@ -493,7 +502,7 @@ const rekey: Port = {
         }
       for (const person of await tx.query("accountPeople", { take: 10_000 })) {
         const had = person.perms as string[];
-        const perms = had.map((perm) => (perm === `edit:channel.${args.from}` ? `edit:channel.${to}` : perm === `edit:channel.${args.from}.label` ? `edit:channel.${to}.label` : perm));
+        const perms = had.map((perm) => remapGrant(perm, (key) => key === args.from ? to : undefined));
         if (perms.some((perm, at) => perm !== had[at])) {
           await tx.patch("accountPeople", person._id, { perms });
           counts.grants++;
@@ -565,14 +574,9 @@ const remapKeys: Port = {
           if (write) await tx.patch(SCRIPTS_TABLE, script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
           counts.scripts++;
         }
-      const grant = /^edit:channel\.([a-z0-9-]+)(\.label)?$/;
       for (const person of await tx.query("accountPeople", { take: 10_000 })) {
         const had = person.perms as string[];
-        const perms = had.map((perm) => {
-          const found = grant.exec(perm);
-          const to = found === null ? undefined : map.get(found[1]!);
-          return to === undefined ? perm : `edit:channel.${to}${found![2] ?? ""}`;
-        });
+        const perms = had.map((perm) => remapGrant(perm, (key) => map.get(key)));
         if (perms.some((perm, at) => perm !== had[at])) {
           if (write) await tx.patch("accountPeople", person._id, { perms });
           counts.grants++;

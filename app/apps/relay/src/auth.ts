@@ -199,10 +199,14 @@ export async function cutOff(env: AuthEnv, sub: string, issuedAt: number, audien
     readingSince = now;
     await readCutOffs(env);
   }
-  // Cut off from every app, or from this one (another app's access taken away isn't this one's).
-  const apps = cutOffs?.at.get(sub);
-  const at = Math.max(apps?.get("*") ?? 0, apps?.get(audience) ?? 0);
+  const at = lastCutOff(sub, audience);
   return at > 0 && issuedAt * 1000 <= at;
+}
+
+/** Last time this app's grants were invalidated, as read during token verification. */
+export function lastCutOff(sub: string, audience: string): number {
+  const apps = cutOffs?.at.get(sub);
+  return Math.max(apps?.get("*") ?? 0, apps?.get(audience) ?? 0);
 }
 
 /** What `authorization` says about the caller: a person, or nothing usable (null). */

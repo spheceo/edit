@@ -42,7 +42,7 @@
 // machines_line.ts.
 
 import { allow, burstKey, caller, KeysUnread, type AuthEnv, type Caller } from "./auth";
-import { grantedTo, mayWork, shapeOf } from "./authz";
+import { mayWork, shapeOf } from "./db/access";
 import { type Area, type BackendEnv, type Kind, type Session, type SessionAuth } from "./backend";
 import type { D1 } from "./db/d1";
 import type { SqlAnswer, SqlCall } from "./db/machines/remote";
@@ -124,7 +124,7 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
     if (env.MACHINES === undefined || env.DB === undefined) return json(503, { error: "The machines' line isn't set up on this relay yet." });
     try {
       const row = await projectCard(env.DB, asked.project);
-      if (row === null || !mayWork(shapeOf(row.summary), grantedTo(found))) return json(403, { error: "That project isn't available to this account." });
+      if (row === null || !mayWork(found, shapeOf(row.summary), row.createdBy)) return json(403, { error: "That project isn't available to this account." });
     } catch {
       return json(502, { error: "The relay couldn't check access to the project." });
     }

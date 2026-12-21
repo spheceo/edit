@@ -51,7 +51,7 @@ function idOf(value: string, what: string): string {
 }
 
 /** What tells an idea from a thumbnail: its table, its public id, its words, and whether its workspace is its own or defaults. */
-type Kind = { table: "ideas" | "thumbnails"; id: "ideaId" | "thumbId"; noun: string; unavailable: string; ownWorkspace: boolean };
+type Kind = { table: "ideas" | "thumbnails"; id: "ideaId" | "thumbId"; noun: "idea" | "thumbnail"; unavailable: string; ownWorkspace: boolean };
 const IDEA: Kind = { table: "ideas", id: "ideaId", noun: "idea", unavailable: NOT_THIS_WORKSPACE, ownWorkspace: true };
 const THUMB: Kind = { table: "thumbnails", id: "thumbId", noun: "thumbnail", unavailable: THUMBNAIL_UNAVAILABLE, ownWorkspace: false };
 
@@ -77,7 +77,7 @@ const list = (kind: Kind): Port => ({
     needIdeas(caller);
     const docs = await docsOf(ctx, kind.table, `SELECT "_id", "_creationTime", "${kind.id}", "workspace", "rev", "summary", "updatedAt", "updatedBy", "deletedAt", "createdBy" FROM "${kind.table}" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT ?`, LIST_LIMIT);
     // A channel's for who's been given that channel, whatever workspaces they hold; the rest by workspace.
-    return docs.filter((doc) => !doc.deletedAt && (!caller || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary))).map((doc) => rowOf(kind, doc));
+    return docs.filter((doc) => !doc.deletedAt && (!caller || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy))).map((doc) => rowOf(kind, doc));
   },
 });
 
@@ -89,7 +89,7 @@ const get = (kind: Kind): Port => ({
     needIdeas(caller);
     const doc = await uniqueBy(ctx, kind.table, kind.id, args[kind.id]);
     if (!doc || doc.deletedAt) return null;
-    if (caller && !mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary)) throw forbidden(kind.unavailable);
+    if (caller && !mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy)) throw forbidden(kind.unavailable);
     return { ...rowOf(kind, doc), body: doc.body };
   },
 });
@@ -122,7 +122,7 @@ const commit = (kind: Kind): Port => ({
       // A thumbnail without one stays where it is (a new one: Interrogation).
       const workspace = kind.ownWorkspace ? given : (given ?? (doc?.workspace as string | undefined));
       // As what it says it is, and never over one that isn't the caller's.
-      if (caller && !(mayIdeaOf(caller, workspace, args.summary) && (!doc || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary)))) throw forbidden(kind.unavailable);
+      if (caller && !(mayIdeaOf(caller, workspace, args.summary, kind.noun, doc ? doc.createdBy : args.actor) && (!doc || mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy)))) throw forbidden(kind.unavailable);
       if (doc?.deletedAt) throw fail("missing", `This ${kind.noun} was deleted.`);
       const rev = (doc?.rev as number | undefined) ?? 0;
       if (baseRev !== rev) throw fail("conflict", `This ${kind.noun} was changed elsewhere since rev ${baseRev}; it is now at rev ${rev}.`, { rev });
@@ -152,7 +152,7 @@ const remove = (kind: Kind): Port => ({
     return retried(async () => {
       const doc = await uniqueBy(ctx, kind.table, kind.id, args[kind.id]);
       if (!doc || doc.deletedAt) return { deleted: false };
-      if (caller && !mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary)) throw forbidden(kind.unavailable);
+      if (caller && !mayIdeaOf(caller, workspaceOf(kind, doc), doc.summary, kind.noun, doc.createdBy)) throw forbidden(kind.unavailable);
       const now = ctx.now();
       const { set, values } = patchOf(kind.table, { deletedAt: now, updatedAt: now, updatedBy: by, rev: (doc.rev as number) + 1 });
       if (!changed(await ctx.db.prepare(`UPDATE "${kind.table}" SET ${set} WHERE "_id" = ? AND "rev" = ?`).bind(...values, doc._id, doc.rev).run())) return AGAIN;

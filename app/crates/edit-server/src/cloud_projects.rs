@@ -1707,9 +1707,8 @@ async fn remote_download(app: &App, url: &str) -> Result<(Project, String), Stri
 }
 
 fn with_creator(mut project: Project, meta: &Meta) -> Project {
-    if project.created_by.is_none() {
-        project.created_by.clone_from(&meta.created_by);
-    }
+    // A downloaded body's author is not authoritative. The relay stamps the first commit.
+    project.created_by.clone_from(&meta.created_by);
     project
 }
 
@@ -2768,8 +2767,8 @@ async fn download(app: &Arc<App>, id: &str) -> Result<(), Refused> {
             return Ok(None);
         };
         let shape = cloud_shape(&meta.summary);
-        let granted = app.store.signed.granted();
-        if !crate::kinds::may_work(&shape, granted.as_deref()) {
+        let sub = meta.created_by.as_ref().map(|by| by.sub.as_str());
+        if !app.store.signed.snapshot().sees_edit(&shape, sub) {
             return Err(Refused::new(403, crate::kinds::UNAVAILABLE));
         }
         let (project, _) = remote_download(app, &meta.body_url)
@@ -3000,15 +2999,14 @@ pub async fn list(app: &Arc<App>) -> Value {
         }
     };
     let statuses = projects.statuses();
-    let granted = app.store.signed.granted();
+    let who = app.store.signed.snapshot();
     let rows: Vec<Value> = items
         .iter()
         .filter(|item| {
-            granted.is_none()
-                || crate::kinds::may_work(
-                    &cloud_shape(item.get("summary").unwrap_or(&Value::Null)),
-                    granted.as_deref(),
-                )
+            who.sees_edit(
+                &cloud_shape(item.get("summary").unwrap_or(&Value::Null)),
+                item.pointer("/createdBy/sub").and_then(Value::as_str),
+            )
         })
         .map(|item| {
             let id = field_str(item, "projectId").unwrap_or_default();

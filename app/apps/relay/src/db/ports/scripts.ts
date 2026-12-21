@@ -1,4 +1,4 @@
-import { forbidden, mayClearRestore, mayDoScriptWork, mayReadScript, mayWriteScript, SCRIPT_UNAVAILABLE } from "../access";
+import { forbidden, mayClearRestore, mayDoScriptWork, mayReadScript, mayWriteScript, scriptSummary, SCRIPT_UNAVAILABLE } from "../access";
 import { CREATOR, keptCreator, shownCreator, type Creator } from "../creator";
 import { AGAIN, CALLER, callerOf, changed, checkArgs, docsOf, fail, newRowId, retried, uniqueBy, v, type Doc, type Port, type PortCtx } from "../port-kit";
 import { insertUnlessOf, patchOf } from "../rows";
@@ -69,9 +69,6 @@ function filesOf(scriptId: string, given: unknown): File[] {
 
 const scriptOf = (ctx: PortCtx, scriptId: unknown) => uniqueBy(ctx, SCRIPTS_TABLE, "scriptId", scriptId);
 
-/** A script's summary as the relay reads it for one script: `undefined` when it isn't in the cloud or was deleted. */
-const summaryOf = (row: Doc | null): unknown => (row === null || row.deletedAt !== undefined ? undefined : (row.summary ?? {}));
-
 const card = (row: Doc) => ({
   scriptId: row.scriptId,
   title: row.title,
@@ -97,7 +94,7 @@ const listScripts: Port = {
   async run(ctx, args) {
     checkArgs(args, { caller: CALLER });
     const caller = callerOf(args);
-    return (await newestFirst(ctx)).filter((row) => !caller || mayReadScript(caller, row.summary ?? {})).map(card);
+    return (await newestFirst(ctx)).filter((row) => !caller || mayReadScript(caller, row.summary ?? {}, row.createdBy)).map(card);
   },
 };
 
@@ -108,7 +105,7 @@ const scriptChanges: Port = {
     checkArgs(args, { since: v.optional(v.number), caller: CALLER });
     const cursor = ctx.now();
     const caller = callerOf(args);
-    const seen = (row: Doc) => !caller || mayReadScript(caller, row.summary ?? {});
+    const seen = (row: Doc) => !caller || mayReadScript(caller, row.summary ?? {}, row.createdBy);
     if (args.since !== undefined) {
       const from = (args.since as number) - CHANGES_OVERLAP_MS;
       const rows = await docsOf(ctx, SCRIPTS_TABLE, `SELECT * FROM "${SCRIPTS_TABLE}" WHERE "changedAt" > ? ORDER BY "changedAt", "_creationTime", "_id" LIMIT ?`, from, CHANGES_LIMIT + 1);
@@ -125,7 +122,7 @@ const getScript: Port = {
     checkArgs(args, { scriptId: v.string, caller: CALLER });
     const caller = callerOf(args);
     const row = await scriptOf(ctx, args.scriptId);
-    if (row && caller && !mayReadScript(caller, row.summary ?? {})) throw forbidden(SCRIPT_UNAVAILABLE);
+    if (row && caller && !mayReadScript(caller, row.summary ?? {}, row.createdBy)) throw forbidden(SCRIPT_UNAVAILABLE);
     return row ? card(row) : null;
   },
 };
@@ -142,7 +139,7 @@ const commitScript: Port = {
     return retried(async () => {
       const row = await scriptOf(ctx, scriptId);
       // Saved as the caller's own kind of script, and never over another kind's.
-      if (caller && !(mayDoScriptWork(caller, args.summary) && mayWriteScript(caller, summaryOf(row)))) throw forbidden(CANT_CHANGE);
+      if (caller && !(mayDoScriptWork(caller, args.summary, row ? row.createdBy : args.actor) && mayWriteScript(caller, scriptSummary(row), row?.createdBy))) throw forbidden(CANT_CHANGE);
       if (JSON.stringify(args.summary ?? null).length > SUMMARY_LIMIT) throw fail("invalid", "The summary is too large.");
       const bodyKey = ownKey(scriptId, args.bodyKey);
       const listed = filesOf(scriptId, args.files);
@@ -174,7 +171,7 @@ const deleteScript: Port = {
     const holder = label(args.holder as string, "holder");
     return retried(async () => {
       const row = await scriptOf(ctx, args.scriptId);
-      if (caller && !mayDoScriptWork(caller, row ? row.summary : undefined)) throw forbidden(CANT_CHANGE);
+      if (caller && !mayDoScriptWork(caller, row?.summary, row?.createdBy)) throw forbidden(CANT_CHANGE);
       if (!row || row.deletedAt) return { deleted: false, keys: [] as string[] };
       const now = ctx.now();
       const { set, values } = patchOf(SCRIPTS_TABLE, { deletedAt: now, updatedAt: now, updatedBy: holder, rev: (row.rev as number) + 1, files: [], handoff: undefined, changedAt: now });
@@ -215,7 +212,7 @@ const clearRestore: Port = {
     const caller = callerOf(args);
     const row = await scriptOf(ctx, args.scriptId);
     // Who writes scripts, or holds this script's channel.
-    if (caller && !mayClearRestore(caller, row?.summary)) throw forbidden("Your account can't write scripts. Ask an admin at accounts.spheceo.com.");
+    if (caller && !mayClearRestore(caller, row?.summary, row?.createdBy)) throw forbidden("Your account can't write scripts. Ask an admin at accounts.spheceo.com.");
     if (!row) return { cleared: false };
     const swept = (row.archived as { by?: unknown } | null | undefined)?.by === ARCHIVED_BY;
     const keep = swept && args.back !== true;

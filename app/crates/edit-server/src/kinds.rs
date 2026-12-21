@@ -10,7 +10,9 @@
 //! `edit.<style>`; one with only footage (or nothing) yet is open to
 //! subtitlers too. Work on a channel (Edit V2) is the channel's alone: given
 //! the channel, its edits are theirs whatever kinds they hold. Work of no
-//! channel keeps the kinds rule exactly.
+//! channel keeps the kinds rule exactly. For a channel with `own.<key>.<type>`,
+//! the signed account must also match that project's original creator. This
+//! applies to local copies even before the next cloud refresh.
 //!
 //! Nobody signed in (tests, a local relay with `EDIT_RELAY_TOKEN`) or an
 //! admin may work on everything: `Signed::granted` is `None` then.
@@ -47,7 +49,39 @@ pub struct SignedIn {
     pub creator: Option<Creator>,
 }
 
+impl SignedIn {
+    /// A channel grant may be narrowed independently for each type. A display
+    /// name, a last editor or an older project without a creator never matches.
+    pub fn channel_allows(&self, channel: Option<&str>, kind: &str, sub: Option<&str>) -> bool {
+        let Some(channel) = channel.filter(|key| !key.is_empty()) else {
+            return true;
+        };
+        let Some(given) = &self.granted else {
+            return true;
+        };
+        may_channel(Some(channel), Some(given))
+            && (!given.contains(&format!("own.{channel}.{kind}"))
+                || self
+                    .creator
+                    .as_ref()
+                    .is_some_and(|who| !who.sub.is_empty() && Some(who.sub.as_str()) == sub))
+    }
+
+    pub fn sees_edit(&self, shape: &Shape, sub: Option<&str>) -> bool {
+        if on_channel(shape.channel.as_deref()) {
+            self.channel_allows(shape.channel.as_deref(), "edit", sub)
+        } else {
+            may_work(shape, self.granted.as_deref())
+        }
+    }
+}
+
 impl Signed {
+    /// Keep the grants and account from the same sign-in for the whole check.
+    pub fn snapshot(&self) -> SignedIn {
+        self.0.read().clone()
+    }
+
     /// What the signed-in person may work on (`None`: everything).
     pub fn granted(&self) -> Option<Arc<HashSet<String>>> {
         self.0.read().granted.clone()
@@ -256,6 +290,49 @@ mod tests {
         assert!(starting_on("ted", || may_work(&empty, Some(&given))));
         assert!(!starting_on("sam", || may_work(&empty, Some(&given))));
         assert!(!may_work(&empty, Some(&given)));
+    }
+
+    #[test]
+    fn a_cached_project_needs_its_original_creator_only_on_the_selected_channel_and_type() {
+        let signed = Signed::default();
+        let grants = perms(&[
+            "channel.ted.label",
+            "channel.sam",
+            "own.ted.edit",
+            "own.sam.script",
+            "own.sam.thumbnail",
+            "own.ted.idea",
+        ]);
+        let ted = shape(Style::Bodycam, Some("ted"));
+        let sam = shape(Style::Bodycam, Some("sam"));
+        for sub in ["a", "b"] {
+            signed.set(
+                Some(grants.clone()),
+                Some(Creator {
+                    sub: sub.to_owned(),
+                    ..Creator::default()
+                }),
+            );
+            let who = signed.snapshot();
+            assert_eq!(who.sees_edit(&ted, Some("a")), sub == "a");
+            assert!(!who.sees_edit(&ted, None));
+            assert!(who.sees_edit(&sam, Some("other")));
+            assert!(who.channel_allows(Some("ted"), "script", None));
+            assert_eq!(
+                who.channel_allows(Some("sam"), "script", Some("b")),
+                sub == "b"
+            );
+            assert!(!who.channel_allows(Some("sam"), "thumbnail", None));
+            assert_eq!(
+                who.channel_allows(Some("ted"), "idea", Some("a")),
+                sub == "a"
+            );
+            assert!(!who.channel_allows(Some("other"), "idea", Some(sub)));
+        }
+        signed.set(Some(grants), None);
+        assert!(!signed.snapshot().sees_edit(&ted, None));
+        signed.set(None, None);
+        assert!(signed.snapshot().sees_edit(&ted, None));
     }
 
     #[test]

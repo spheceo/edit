@@ -86,7 +86,7 @@ fn all(app: &App, tests: bool) -> Vec<Other> {
         })
         .collect();
     let data = crate::script::data_of(app);
-    let given = app.store.signed.granted();
+    let who = app.store.signed.snapshot();
     for id in store::ids(&data) {
         let Ok(dir) = store::script_dir(&data, &id) else {
             continue;
@@ -98,7 +98,7 @@ fn all(app: &App, tests: bool) -> Vec<Other> {
         let Ok(script) = store::read(&dir) else {
             continue;
         };
-        if can::sees(&script, given.as_deref()) {
+        if can::sees(&script, &who) {
             out.push(Other {
                 kind: "script",
                 title: store::text(&script, "title").to_owned(),
@@ -436,7 +436,7 @@ fn read(app: &App, one: &Other, asker: Asker, room: Room) -> Result<String, Stri
     let data = crate::script::data_of(app);
     let dir = store::script_dir(&data, &one.id).map_err(|error| error.message)?;
     let script = store::read(&dir).map_err(|error| error.message)?;
-    can::require_script(&script, app.store.signed.granted().as_deref())?;
+    can::require_script(&script, &app.store.signed.snapshot())?;
     Ok(format!(
         "{head}\n\n{}\n\n{}",
         chat_text(&script_chat(&dir), room.chat),

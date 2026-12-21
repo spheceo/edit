@@ -31,9 +31,10 @@ import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { actorOf, portCtx, type CloudEnv } from "./cloud";
 import { isObject, Upstream } from "./http";
 import { r2Config, r2Fetch } from "./r2";
-import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
+import { holdsAnyChannel } from "./authz";
 import { channelsLive } from "./live_channels";
 import { answerOf, livePortCtx, portResponse, portValue } from "./db/ports";
+import { mayUsePicture, mayIdeaOf } from "./db/access";
 import { tellChanged } from "./changes";
 
 export interface IdeasEnv extends CloudEnv {
@@ -217,8 +218,8 @@ export async function ideasRoute(request: Request, url: URL, env: IdeasEnv, foun
     const board = await boardOf(body.workspace, body.channel, env, found, request);
     if (route === "trello/duplicates") return json(200, await duplicates(body.ids, env, board));
     if (route === "trello/where") return json(200, await where(body.cards, env, await labelled(env, board)));
-    if (route === "trello/send") return json(200, await send(body, env, board));
-    if (route === "trello/update") return json(200, await update(body, env, await labelled(env, board)));
+    if (route === "trello/send") return json(200, await send(body, env, board, found));
+    if (route === "trello/update") return json(200, await update(body, env, await labelled(env, board), found));
     return json(404, { error: "not found" });
   } catch (error) {
     if (error instanceof Refused) return json(error.status, { error: error.message });
@@ -249,7 +250,7 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
   // A channel's idea is the channel's alone (Nov 21, `mayIdea`): saved onto a channel the caller holds, whatever workspace it says.
   if (!isAdmin(found) && (path === "ideas:commit" || path === "ideas:remove")) {
     if (typeof args.ideaId !== "string") return json(400, { error: "args.ideaId must be a string." });
-    if (path === "ideas:commit" && !mayIdea(found, { workspace: args.workspace, summary: args.summary })) return json(403, { error: NOT_THIS_WORKSPACE });
+    if (path === "ideas:commit" && !mayIdea(found, { workspace: args.workspace, summary: args.summary, createdBy: found })) return json(403, { error: NOT_THIS_WORKSPACE });
     const existing = await convexValue(env, "ideas:get", { ideaId: args.ideaId });
     if (existing === undefined) return json(502, { error: "Convex couldn't say whose idea that is; Edit asks again." });
     if (existing !== null && !mayIdea(found, existing)) return json(403, { error: NOT_THIS_WORKSPACE });
@@ -285,25 +286,9 @@ const isAdmin = (found: Caller) => found.kind === "person" && found.admin;
 
 export const NOT_THIS_WORKSPACE = "This idea isn't available to your account: ask an admin at accounts.spheceo.com.";
 
-/** Whether the caller works on ideas in `workspace` (none named: Interrogation, as Edit reads an idea without one). */
-function mayWorkspace(found: Caller, workspace: unknown): boolean {
-  if (found.kind !== "person") return false;
-  if (found.admin) return true;
-  const named = workspace === undefined || workspace === null || workspace === "" ? "interrogation" : workspace;
-  return typeof named === "string" && Object.hasOwn(BOARDS, named) && found.perms.includes(`ideas.${named}`);
-}
-
-/**
- * Whether the caller may work on this idea (a list row, a get's value, or a
- * commit's args): a channel's by the channel alone, in full or by its label
- * (Sphe, Nov 21; Edit's ideas/routes.ts `mayIdea`), any other by its
- * workspace. Its channel is its summary's.
- */
+/** The same policy as the D1 port, including the original creator on existing rows. */
 function mayIdea(found: Caller, row: unknown): boolean {
-  if (found.kind !== "person") return false;
-  if (found.admin) return true;
-  const channel = isObject(row) && isObject(row.summary) ? row.summary.channel : undefined;
-  return onChannel(channel) ? holdsChannel(found.perms, channel) : mayWorkspace(found, workspaceOfIdea(row));
+  return found.kind === "person" && isObject(row) && mayIdeaOf(found, workspaceOfIdea(row), row.summary, "idea", row.createdBy);
 }
 
 /** The workspace an idea's row or body says it's in (a list row's own, else its body's). */
@@ -784,11 +769,19 @@ async function cover(cardId: string, attachment: Attachment | undefined, env: Id
   }
 }
 
-async function send(body: Record<string, unknown>, env: IdeasEnv, board: Board) {
+async function permittedImages(body: Record<string, unknown>, env: IdeasEnv, found: Caller) {
+  const images = imagesOf(body.images);
+  for (const image of images) {
+    if (image.key && (found.kind !== "person" || !(await mayUsePicture(env.DB, found, image.key)))) throw new Refused(403, NOT_THIS_WORKSPACE);
+  }
+  return images;
+}
+
+async function send(body: Record<string, unknown>, env: IdeasEnv, board: Board, found: Caller) {
   const lane = await laneList(body.lane, env, board);
   const name = text(body.name, "name", 300).trim();
   const markdown = text(body.desc, "desc", 16_000, 0);
-  const images = imagesOf(body.images);
+  const images = await permittedImages(body, env, found);
   // A send tried again (Edit restarted, the connection dropped) finishes the card it began, never a second one.
   let card: Card | null = null;
   if (typeof body.cardId === "string" && /^[a-f0-9]{24}$/.test(body.cardId)) {
@@ -810,11 +803,11 @@ async function send(body: Record<string, unknown>, env: IdeasEnv, board: Board) 
   return { cardId: card.id, url: card.shortUrl || card.url, created, lane: lane.key, list: lane.name };
 }
 
-async function update(body: Record<string, unknown>, env: IdeasEnv, board: Board) {
+async function update(body: Record<string, unknown>, env: IdeasEnv, board: Board, found: Caller) {
   if (typeof body.cardId !== "string" || !/^[a-f0-9]{24}$/.test(body.cardId)) throw new Refused(400, "cardId must be a Trello card id.");
   const name = text(body.name, "name", 300).trim();
   const markdown = text(body.desc, "desc", 16_000, 0);
-  const images = imagesOf(body.images);
+  const images = await permittedImages(body, env, found);
   const card = await trello<Card>(env, "GET", `cards/${body.cardId}`, { fields: "id,name,url,shortUrl,idList,idBoard,idLabels,closed" });
   if (card.idBoard !== (await boardId(env, board))) throw new Refused(403, `That card isn't on ${onBoard(board)}.`);
   // A card in a lane, or one waiting on changes anywhere on the board: never another of the board's cards.

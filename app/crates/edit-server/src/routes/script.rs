@@ -217,14 +217,14 @@ fn plain<T>(result: Result<T, String>) -> ApiResult<T> {
 async fn list(State(app): State<Arc<App>>) -> Response {
     reply(
         run(&app, |app, data| {
-            let given = app.store.signed.granted();
+            let who = app.store.signed.snapshot();
             let rows = app
                 .script
                 .lists
                 .list(data, &|id| archive::state(app, data, id));
             let rows: Vec<Value> = rows
                 .into_iter()
-                .filter(|row| can::sees(row, given.as_deref()))
+                .filter(|row| can::sees(row, &who))
                 .map(|mut row| {
                     let id = store::text(&row, "id").to_owned();
                     let building = app.script.jobs.running(&id);
@@ -920,10 +920,12 @@ async fn claude(State(_app): State<Arc<App>>) -> Response {
 
 /// The scripts already made, lowercased, so a Trello card with one is marked.
 fn titles(app: &App, data: &std::path::Path) -> Vec<String> {
+    let who = app.store.signed.snapshot();
     app.script
         .lists
         .list(data, &|_| None)
         .iter()
+        .filter(|row| can::sees(row, &who))
         .map(|row| store::text(row, "title").trim().to_lowercase())
         .collect()
 }

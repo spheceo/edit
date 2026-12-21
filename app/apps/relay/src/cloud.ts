@@ -30,10 +30,10 @@
  * The dev relay reads footage its bucket hasn't got from the live relay's, read only (live_footage.ts).
  */
 import { allow, burstKey, forbiddenOf, withCaller, type AuthEnv, type Caller, type Permission } from "./auth";
-import { bodyRefused, channelRefused, EDIT_CALLS, grantedTo, ideaRefused, isAdmin, LISTABLE, maxExpires, mayWork, PROJECT_BODIES, PROJECT_WRITES, projectOfKey, reportRefused, shapeOf, UNAVAILABLE, WRITABLE } from "./authz";
+import { bodyRefused, channelRefused, EDIT_CALLS, ideaRefused, isAdmin, LISTABLE, maxExpires, PROJECT_BODIES, PROJECT_WRITES, projectOfKey, reportRefused, WRITABLE } from "./authz";
 import { mayUseDrive, NO_DRIVE } from "./google";
 import { cancelJob, driveJob, jobStatus, type JobsEnv } from "./jobs";
-import { readable as scriptReadable, scriptCloud, scriptKeyRefused } from "./script_cloud";
+import { readable as scriptReadable, scriptArgs, scriptCloud, scriptKeyRefused } from "./script_cloud";
 import { OLD_SCRIPT_ROUTE, renamedCall, SCRIPT_KEYS } from "./script_names";
 import { mediaUrl, type MediaEnv } from "./media";
 import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from "./live_channels";
@@ -41,6 +41,7 @@ import { liveHead, listsThrough, liveList, liveUrl, wroteHere, type LiveFootageE
 import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
 import { backendNow, backendReading, StoreUnreachable } from "./backend";
 import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
+import { mayUsePicture, mayWork, restricted, shapeOf, PROJECT_UNAVAILABLE as UNAVAILABLE } from "./db/access";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type FileStore, type PortCtx } from "./db/port-kit";
 import { answerOf, portResponse } from "./db/ports";
@@ -241,12 +242,13 @@ async function mayTouch(access: Access, op: "read" | "write", key: string): Prom
   if (op === "write" && !isAdmin(access.found) && !WRITABLE.some((prefix) => key.startsWith(prefix))) throw new Forbidden("Edit doesn't write there.");
   const refused = bodyRefused(key) ?? (op === "read" ? reportRefused(access.found, key) : null) ?? ideaRefused(access.found, key) ?? channelRefused(access.found, op, key);
   if (refused !== null) throw new Forbidden(refused);
+  if (access.found.kind === "person" && !(await mayUsePicture(access.env.DB, access.found, key))) throw new Forbidden(UNAVAILABLE);
   const project = projectOfKey(key);
   if (project !== null) await mayOpen(access, project);
 }
 
 /** Projects' summaries as the cloud last said, briefly: a project's files (its chat, covers, research) are presigned many times a minute. */
-const projectSummaries = new Map<string, { summary: unknown; at: number }>();
+const projectSummaries = new Map<string, { summary: unknown; createdBy: unknown; at: number }>();
 const PROJECT_SUMMARY_MS = 120_000;
 
 /** Tests: forget the summaries kept. */
@@ -256,17 +258,18 @@ export function forgetProjects(): void {
 
 /** Refuses a project outside the caller's kinds (a project not in the cloud yet is anyone's to start). */
 async function mayOpen(access: Access, projectId: string): Promise<void> {
-  const given = grantedTo(access.found);
-  if (given === null) return;
+  const found = access.found;
+  if (found.kind !== "person" || found.admin) return;
   const id = projectId;
-  let kept = projectSummaries.get(id);
+  let kept = restricted(found, "edit") ? undefined : projectSummaries.get(id);
   if (kept === undefined || Date.now() - kept.at >= PROJECT_SUMMARY_MS) {
     const row = await projectRow(access.env, projectId);
-    kept = { summary: row === null ? null : (row.summary ?? {}), at: Date.now() };
+    if (!row) return;
+    kept = { summary: row.summary ?? {}, createdBy: row.createdBy, at: Date.now() };
     if (projectSummaries.size > 5000) projectSummaries.clear();
     projectSummaries.set(id, kept);
   }
-  if (kept.summary !== null && !mayWork(shapeOf(kept.summary), given)) throw new Forbidden(UNAVAILABLE);
+  if (!mayWork(found, shapeOf(kept.summary), kept.createdBy)) throw new Forbidden(UNAVAILABLE);
 }
 
 /** Multipart uploads and HEADs (r2.ts), each key checked here; a write's key is dev's from now on (live_footage.ts). */
@@ -477,16 +480,16 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   if (PROJECT_WRITES.has(body.path)) {
     const args = (body.args ?? {}) as Record<string, unknown>;
     if (typeof args.projectId !== "string") return json(400, { error: "args.projectId must be a string." });
-    const given = grantedTo(found);
+    if (found.kind !== "person") return json(403, { error: UNAVAILABLE });
     let row: Record<string, unknown> | null;
     try {
-      row = given === null && (body.path !== "edit:deleteProject" || isAdmin(found)) ? null : await projectRow(env, args.projectId);
+      row = found.admin ? null : await projectRow(env, args.projectId);
     } catch (error) {
       return json(502, { error: error instanceof Error ? error.message : String(error) });
     }
-    if (row !== null && !mayWork(shapeOf(row.summary), given)) return json(403, { error: UNAVAILABLE });
-    if (body.path === "edit:commitProject" && !mayWork(shapeOf(args.summary), given)) return json(403, { error: UNAVAILABLE });
-    if (body.path === "edit:deleteProject" && row !== null && !isAdmin(found) && creatorOf(row) !== (found.kind === "person" ? found.sub : null)) {
+    if (row !== null && !mayWork(found, shapeOf(row.summary), row.createdBy)) return json(403, { error: UNAVAILABLE });
+    if (body.path === "edit:commitProject" && !mayWork(found, shapeOf(args.summary), row ? row.createdBy : found)) return json(403, { error: UNAVAILABLE });
+    if (body.path === "edit:deleteProject" && row !== null && !isAdmin(found) && creatorOf(row) !== found.sub) {
       return json(403, { error: "Only who started this project, or an admin, can delete it." });
     }
   }
@@ -505,7 +508,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   // Who started a project comes from the token, never the caller.
   if (body.path === "edit:commitProject") {
     const { actor: _sent, ...args } = (body.args ?? {}) as Record<string, unknown>;
-    const actor = env.STAMP_CREATOR === "1" ? actorOf(found) : null;
+    const actor = env.STAMP_CREATOR === "1" || (found.kind === "person" && restricted(found, "edit")) ? actorOf(found) : null;
     body.args = actor === null ? args : { ...args, actor };
   }
   // Who set something aside on Home or left a note on an edit comes from the token too.
@@ -515,7 +518,9 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     body.args = actor === null ? args : { ...args, actor };
   }
   const ctx = portCtx(env.DB, origin, r2Config(env));
-  const answer = await portResponse(body.path, kind, ctx, callerless(body.path, withCaller(found, (body.args ?? {}) as Record<string, unknown>)));
+  const args = (body.args ?? {}) as Record<string, unknown>;
+  const signed = SCRIPT_READS.has(body.path) ? callerless(body.path, scriptArgs(body.path, found, args)) : withCaller(found, args);
+  const answer = await portResponse(body.path, kind, ctx, signed);
   if (answer.status !== 200) return answer;
   await tellChanged(env, ctx.notices);
   const text = await answer.text();
@@ -526,11 +531,9 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     parsed = undefined;
   }
   if (isObject(parsed) && parsed.status === "success") {
-    // Reads leave out what isn't the caller's kind of video.
-    const given = grantedTo(found);
+    // The D1 project ports already checked the row before returning a card or signing its body.
     let value: unknown = parsed.value ?? null;
-    if (given !== null && body.path === "edit:listProjects" && Array.isArray(value)) value = value.filter((card) => mayWork(shapeOf(isObject(card) ? card.summary : null), given));
-    if (given !== null && body.path === "edit:getProject" && isObject(value) && !mayWork(shapeOf(value.summary), given)) return json(403, { error: UNAVAILABLE });
+    if ((body.path === "edit:commitProject" || body.path === "edit:deleteProject") && isObject(body.args)) projectSummaries.delete(String(body.args.projectId));
     // Script mode's scripts (the handoff's reads): only those the caller may see.
     if (SCRIPT_READS.has(body.path)) {
       const left = await scriptReadable(body.path, value, env, found);

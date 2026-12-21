@@ -22,8 +22,9 @@
  * presigned URLs, multipart and head, never delete or list). Problem reports
  * under `REPORTS` are put by anyone, read only by an admin.
  */
-import { forbiddenOf, withCaller, type Caller } from "./auth";
-import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
+import { forbiddenOf, lastCutOff, withCaller, type Caller } from "./auth";
+import { holdsAnyChannel } from "./authz";
+import { mayClearRestore, mayDoScriptWork, mayReadScript, mayWriteScript, restricted, scriptSummary, SCRIPT_UNAVAILABLE } from "./db/access";
 import { type CloudEnv } from "./cloud";
 import { BadRequest, isObject, Upstream, json } from "./http";
 import { fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, wellFormedKey, type R2 } from "./r2";
@@ -90,87 +91,7 @@ const anyWork = (grants: Grants) => grants.admin || [...grants.perms].some((perm
 /** Writes scripts at all: a `scripts.*` capability, or a channel given to them, whose scripts are theirs with it (Sphe, Nov 21). */
 const writesAtAll = (grants: Grants) => anyWork(grants) || holdsAnyChannel(grants.perms);
 
-/**
- * The channel a script's summary names, when it's a channel's (Edit V2's):
- * it is the channel's alone (Sphe, Nov 21: "a channel
- * I've given a person access to should be all they need"; Edit's script/can.ts
- * `isChannelScript`, `sees`). Who was given the channel, in full or by its
- * label, sees and writes it, whatever kinds of script they write; nobody else
- * does, whatever kinds they write (it had been judged by its kind alone here,
- * with the channel left to mamagi). Null: no channel's, the kinds rule.
- */
-export function channelOfScript(summary: unknown): string | null {
-  return isObject(summary) && onChannel(summary.channel) ? summary.channel : null;
-}
-
-/**
- * Whether the caller may commit or delete a script that says it is `summary`.
- * `undefined` (a commit that says nothing of what it is) needs a kind of
- * script, as before: a channel given never makes a script of no channel.
- */
-export function mayDoScriptWork(summary: unknown, grants: Grants): boolean {
-  if (grants.admin) return true;
-  if (summary === undefined) return anyWork(grants);
-  const channel = channelOfScript(summary);
-  if (channel !== null) return holdsChannel(grants.perms, channel);
-  const work = workOf(summary);
-  return work ? has(grants, work) : anyWork(grants);
-}
-
-/** The work a script is, from its summary, as Script mode's can.ts reads it. */
-export function workOf(summary: unknown): string | null {
-  if (!isObject(summary)) return null;
-  const kind = typeof summary.kind === "string" ? summary.kind : "interrogation";
-  if (summary.compilation === true) return kind === "courtroom" ? "scripts.courtroom-compilation" : kind === "foia" ? "scripts.foia-compilation" : "scripts.interrogation-compilation";
-  return ["interrogation", "foia", "courtroom"].includes(kind) ? `scripts.${kind}` : null;
-}
-
 const refuse = (what: string) => json(403, { error: `Your account can't ${what}. Ask an admin at accounts.spheceo.com.` });
-
-export const SCRIPT_UNAVAILABLE = "This script isn't available to your account: ask an admin at accounts.spheceo.com.";
-
-/** The work a script is, exactly as Script mode's can.ts reads it (no kind, or one it doesn't know: an interrogation). */
-export function scriptWork(summary: unknown): string {
-  const given = isObject(summary) ? summary : {};
-  const kind = typeof given.kind === "string" ? given.kind : "interrogation";
-  if (given.compilation === true) return kind === "courtroom" ? "scripts.courtroom-compilation" : kind === "foia" ? "scripts.foia-compilation" : "scripts.interrogation-compilation";
-  return kind === "foia" ? "scripts.foia" : kind === "courtroom" ? "scripts.courtroom" : "scripts.interrogation";
-}
-
-/** The Edit style a script is made into, as Edit's script list reads it (script_handoff.rs); null before it has a kind. */
-export function scriptEditStyle(summary: unknown): string | null {
-  const given = isObject(summary) ? summary : {};
-  if (typeof given.kind !== "string" || given.kind === "") return null;
-  return given.kind === "courtroom" ? "courtroom" : given.kind === "foia" ? "bodycam" : "interrogation";
-}
-
-const editsAny = (grants: Grants) => [...grants.perms].some((perm) => perm.startsWith("edit."));
-
-/**
- * Whether the caller may see a script with this summary: who writes its kind,
- * or who edits its style (Edit's list offers it to them to start the edit).
- * `undefined`: a script the cloud doesn't list yet (its first upload), seen by
- * anyone who writes or edits at all.
- */
-export function mayReadScript(summary: unknown, found: Caller): boolean {
-  const grants = grantsOf(found);
-  if (found.kind !== "person") return false;
-  if (grants.admin) return true;
-  if (summary === undefined) return writesAtAll(grants) || editsAny(grants);
-  const channel = channelOfScript(summary);
-  if (channel !== null) return holdsChannel(grants.perms, channel);
-  if (grants.perms.has(scriptWork(summary))) return true;
-  const style = scriptEditStyle(summary);
-  return style === null ? editsAny(grants) : grants.perms.has(`edit.${style}`);
-}
-
-/** Whether the caller may change a script with this summary (`undefined`: not in the cloud yet, anyone who writes scripts, a channel's included). */
-export function mayWriteScript(summary: unknown, grants: Grants): boolean {
-  if (grants.admin) return true;
-  if (summary === undefined) return writesAtAll(grants);
-  const channel = channelOfScript(summary);
-  return channel !== null ? holdsChannel(grants.perms, channel) : grants.perms.has(scriptWork(summary));
-}
 
 /** The script a key belongs to: its body and files, or its review's. Null for Script mode's shared keys (the lessons, reports). */
 export function scriptOfKey(key: string): string | null {
@@ -179,20 +100,21 @@ export function scriptOfKey(key: string): string | null {
 }
 
 /** Scripts' summaries as the cloud last said, briefly: Script mode presigns a script's files many times a minute. */
-const scriptRows = new Map<string, { summary: unknown; at: number }>();
+type ScriptAccess = { summary: unknown; createdBy: unknown; at: number };
+const scriptRows = new Map<string, ScriptAccess>();
 const SCRIPT_ROW_MS = 120_000;
 
-/** A script's summary in the cloud (`undefined`: no such script yet), or null when the cloud couldn't say (refused, never guessed). */
-export async function scriptSummary(env: CloudEnv, scriptId: string): Promise<{ summary: unknown } | null> {
-  const id = scriptId;
-  const kept = scriptRows.get(id);
-  if (kept !== undefined && Date.now() - kept.at < SCRIPT_ROW_MS) return { summary: kept.summary };
+/** Cache only existing rows. Check the current channel for a person limited to their own scripts. */
+async function scriptAccess(env: CloudEnv, scriptId: string, found: Extract<Caller, { kind: "person" }>): Promise<ScriptAccess | null> {
+  const kept = scriptRows.get(scriptId);
+  if (kept && Date.now() - kept.at < SCRIPT_ROW_MS && !restricted(found, "script")) return kept;
   const row = await convexValue(env, "query", "scripts:getScript", { scriptId });
-  if (row === undefined) return null;
-  const summary = row === null || (isObject(row) && row.deletedAt !== undefined && row.deletedAt !== null) ? undefined : isObject(row) ? (row.summary ?? {}) : undefined;
+  if (row === null) return { summary: undefined, createdBy: undefined, at: Date.now() };
+  if (!isObject(row)) return null;
+  const access = { summary: scriptSummary(row), createdBy: row.createdBy, at: Date.now() };
   if (scriptRows.size > 5000) scriptRows.clear();
-  scriptRows.set(id, { summary, at: Date.now() });
-  return { summary };
+  scriptRows.set(scriptId, access);
+  return access;
 }
 
 /** Tests: forget the summaries kept. */
@@ -204,11 +126,11 @@ export function forgetScripts(): void {
 export async function scriptKeyRefused(env: CloudEnv, found: Caller, key: string, write: boolean): Promise<Response | null> {
   const scriptId = scriptOfKey(key);
   if (scriptId === null) return null;
-  const grants = grantsOf(found);
-  if (grants.admin) return null;
-  const known = await scriptSummary(env, scriptId);
+  if (found.kind !== "person") return json(403, { error: SCRIPT_UNAVAILABLE });
+  if (found.admin) return null;
+  const known = await scriptAccess(env, scriptId, found);
   if (known === null) return json(502, { error: "Convex couldn't say whose script that is; Edit asks again." });
-  const allowed = write ? mayWriteScript(known.summary, grants) : mayReadScript(known.summary, found);
+  const allowed = write ? mayWriteScript(found, known.summary, known.createdBy) : mayReadScript(found, known.summary, known.createdBy);
   return allowed ? null : json(403, { error: SCRIPT_UNAVAILABLE });
 }
 
@@ -333,43 +255,45 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   if (typeof body.path !== "string" || !Object.hasOwn(SCRIPT_FUNCTIONS, body.path)) return json(403, { error: "That function isn't one Script mode calls." });
   if (body.args !== undefined && !isObject(body.args)) return json(400, { error: "args must be an object." });
   if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+  if (found.kind !== "person") return json(403, { error: SCRIPT_UNAVAILABLE });
   const needs = SCRIPT_FUNCTIONS[body.path]!;
   const args = { ...((body.args as Record<string, unknown> | undefined) ?? {}) };
   // Footage (putMedia) is for who writes scripts at all, a channel's included (Nov 21); clearing a script's restore is
   // for who writes scripts of any kind, or that script's channel.
   if (needs === "any" && !grants.admin && body.path === "scripts:clearRestore" && !anyWork(grants)) {
     if (typeof args.scriptId !== "string") return json(400, { error: "args.scriptId must be a string." });
-    const known = await scriptSummary(env, args.scriptId);
+    const known = await scriptAccess(env, args.scriptId, found);
     if (known === null) return json(502, { error: "Convex: couldn't look the script up." });
-    const channel = channelOfScript(known.summary);
-    if (channel === null || !holdsChannel(grants.perms, channel)) return refuse("write scripts");
+    if (!mayClearRestore(found, known.summary, known.createdBy)) return refuse("write scripts");
   } else if (needs === "any" && !writesAtAll(grants)) return refuse("write scripts");
   if (needs === "admin" && !grants.admin) return refuse("do that: it's for admins");
   if (needs.includes(".") && !has(grants, needs)) return refuse("do that");
   if (needs === "script" && !grants.admin) {
     // A commit says what it is; a delete is checked against what the script is in the cloud.
     let summary: unknown = args.summary;
+    let creator: unknown = found;
     if (body.path === "scripts:deleteScript") {
       const row = await convexValue(env, "query", "scripts:getScript", { scriptId: args.scriptId });
       if (row === undefined) return json(502, { error: "Convex: couldn't look the script up." });
       summary = row === null ? undefined : isObject(row) ? row.summary : null;
+      creator = isObject(row) ? row.createdBy : undefined;
     }
     // A delete of a script the cloud doesn't have has nothing to judge, and deletes nothing: anyone who writes scripts at all.
-    const allowed = summary === undefined && body.path === "scripts:deleteScript" ? writesAtAll(grants) : mayDoScriptWork(summary, grants);
+    const allowed = summary === undefined && body.path === "scripts:deleteScript" ? writesAtAll(grants) : mayDoScriptWork(found, summary, creator);
     if (!allowed) return refuse(summary === undefined ? "write scripts" : "change scripts of that kind");
     // A commit over a script already in the cloud: only one of the committer's own kind (never another kind's, retitled as theirs).
     if (body.path === "scripts:commitScript") {
       if (typeof args.scriptId !== "string") return json(400, { error: "args.scriptId must be a string." });
-      const known = await scriptSummary(env, args.scriptId);
+      const known = await scriptAccess(env, args.scriptId, found);
       if (known === null) return json(502, { error: "Convex: couldn't look the script up." });
-      if (!mayWriteScript(known.summary, grants)) return refuse("change scripts of that kind");
+      if (!mayWriteScript(found, known.summary, known.createdBy)) return refuse("change scripts of that kind");
     }
   }
   // A script's review, by its script: seen by who may see the script, shared and fixed by who writes it.
   if (body.path.startsWith("reviews:") && !grants.admin && typeof args.sourceId === "string") {
-    const known = await scriptSummary(env, args.sourceId);
+    const known = await scriptAccess(env, args.sourceId, found);
     if (known === null) return json(502, { error: "Convex: couldn't look the script up." });
-    const allowed = needs === "read" ? mayReadScript(known.summary, found) : mayWriteScript(known.summary, grants);
+    const allowed = needs === "read" ? mayReadScript(found, known.summary, known.createdBy) : mayWriteScript(found, known.summary, known.createdBy);
     if (!allowed) return json(403, { error: SCRIPT_UNAVAILABLE });
   }
   if (body.path === "scripts:getScript" && typeof args.scriptId !== "string") return json(400, { error: "args.scriptId must be a string." });
@@ -378,11 +302,11 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   // Who started a script comes from the verified sign-in, never from the caller (commitScript keeps it on create only).
   if (body.path === "scripts:commitScript") {
     delete args.actor;
-    const actor = env.STAMP_CREATOR === "1" ? actorOf(found) : null;
+    const actor = env.STAMP_CREATOR === "1" || restricted(found, "script") ? actorOf(found) : null;
     if (actor !== null) args.actor = actor;
   }
   const ctx = livePortCtx(env.DB, origin);
-  const answer = await portResponse(body.path, kind, ctx, withCaller(found, args));
+  const answer = await portResponse(body.path, kind, ctx, scriptArgs(body.path, found, args));
   if (answer.status !== 200) return answer;
   await tellChanged(env, ctx.notices);
   const text = await answer.text();
@@ -393,6 +317,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     parsed = undefined;
   }
   if (isObject(parsed) && parsed.status === "success") {
+    if (body.path === "scripts:commitScript" || body.path === "scripts:deleteScript") scriptRows.delete(String(args.scriptId));
     const value = await readable(body.path, parsed.value ?? null, env, found);
     return value instanceof Response ? value : json(200, { status: "success", value });
   }
@@ -403,6 +328,17 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   return json(answer.ok ? 502 : answer.status, { error: `D1: ${message}` });
 }
 
+/** A grant change doesn't touch the scripts themselves. Replace any list from before
+ * it, including on installed builds, then resume changes at the new cursor. */
+export function scriptArgs(path: string, found: Caller, args: Record<string, unknown>) {
+  const signed = withCaller(found, args);
+  if (path === "scripts:scriptChanges" && found.kind === "person" && typeof signed.since === "number") {
+    const changed = lastCutOff(found.sub, "edit");
+    if (changed > 0 && signed.since < changed) delete signed.since;
+  }
+  return signed;
+}
+
 /**
  * What a read gives back, left to what the caller may see: the scripts list
  * (and what changed of it) without other kinds' scripts, a script of another kind refused, and the
@@ -411,18 +347,19 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
  * (cloud.ts: the handoff's script reads).
  */
 export async function readable(path: string, value: unknown, _env: CloudEnv, found: Caller): Promise<unknown> {
-  if (grantsOf(found).admin) return value;
-  if (path === "scripts:listScripts") return Array.isArray(value) ? value.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) : value;
+  if (found.kind !== "person") return json(403, { error: SCRIPT_UNAVAILABLE });
+  if (found.admin) return value;
+  if (path === "scripts:listScripts") return Array.isArray(value) ? value.filter((row) => isObject(row) && mayReadScript(found, row.summary ?? {}, row.createdBy)) : value;
   if (path === "scripts:scriptChanges") {
     if (!isObject(value) || !Array.isArray(value.scripts)) return value;
-    const seen = (row: unknown) => isObject(row) && mayReadScript(row.summary ?? {}, found);
+    const seen = (row: unknown) => isObject(row) && mayReadScript(found, row.summary ?? {}, row.createdBy);
     // A changed script the caller may no longer see (moved to a channel they weren't given): its id alone, so a list
     // kept from changes drops it (the handoff's). Only where it was asked as the relay itself (Edit's route); the
     // whole list needs none.
     const gone = value.full === true ? [] : value.scripts.flatMap((row) => (!seen(row) && isObject(row) && typeof row.scriptId === "string" ? [row.scriptId] : []));
     return { ...value, scripts: value.scripts.filter(seen), ...(gone.length > 0 ? { gone } : {}) };
   }
-  if (path === "scripts:getScript") return isObject(value) && !mayReadScript(value.summary ?? {}, found) ? json(403, { error: SCRIPT_UNAVAILABLE }) : value;
+  if (path === "scripts:getScript") return isObject(value) && !mayReadScript(found, value.summary ?? {}, value.createdBy) ? json(403, { error: SCRIPT_UNAVAILABLE }) : value;
   return value;
 }
 

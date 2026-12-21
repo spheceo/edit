@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::kinds::{may_channel, on_channel};
+use crate::kinds::{on_channel, SignedIn};
 
 pub const INTERROGATION: &str = "scripts.interrogation";
 pub const INTERROGATION_COMPILATION: &str = "scripts.interrogation-compilation";
@@ -52,11 +52,15 @@ pub fn is_channel_script(script: &Value) -> bool {
 }
 
 /// May see and write this script.
-pub fn sees(script: &Value, given: Option<&HashSet<String>>) -> bool {
+pub fn sees(script: &Value, who: &SignedIn) -> bool {
     if is_channel_script(script) {
-        may_channel(text(script, "channel"), given)
+        who.channel_allows(
+            text(script, "channel"),
+            "script",
+            script.pointer("/createdBy/sub").and_then(Value::as_str),
+        )
     } else {
-        has(work_of(script), given)
+        has(work_of(script), who.granted.as_deref())
     }
 }
 
@@ -84,8 +88,8 @@ pub fn require(id: &str, given: Option<&HashSet<String>>) -> Result<(), String> 
     }
 }
 
-pub fn require_script(script: &Value, given: Option<&HashSet<String>>) -> Result<(), String> {
-    if sees(script, given) {
+pub fn require_script(script: &Value, who: &SignedIn) -> Result<(), String> {
+    if sees(script, who) {
         Ok(())
     } else {
         Err(NOT_AVAILABLE.to_owned())
@@ -94,19 +98,15 @@ pub fn require_script(script: &Value, given: Option<&HashSet<String>>) -> Result
 
 /// Building as `kind`: refused when the person can't write that kind; a channel's script has no kind of theirs to
 /// ask for.
-pub fn require_kind(
-    script: &Value,
-    kind: &str,
-    given: Option<&HashSet<String>>,
-) -> Result<(), String> {
+pub fn require_kind(script: &Value, kind: &str, who: &SignedIn) -> Result<(), String> {
     let mut asked = script.clone();
     if let Some(fields) = asked.as_object_mut() {
         fields.insert("kind".to_owned(), Value::String(kind.to_owned()));
     }
     if is_channel_script(script) {
-        return require_script(&asked, given);
+        return require_script(&asked, who);
     }
-    require(work_of(&asked), given)
+    require(work_of(&asked), who.granted.as_deref())
 }
 
 /// The one-case formats this person may write, in the editor's order.
@@ -164,8 +164,15 @@ mod tests {
             FOIA_COMPILATION
         );
         let given: HashSet<String> = ["channel.v2".to_owned()].into_iter().collect();
-        assert!(sees(&json!({"channel": "v2"}), Some(&given)));
-        assert!(!sees(&json!({"sourceKind": "youtube"}), Some(&given)));
-        assert!(sees(&json!({"sourceKind": "youtube"}), None));
+        let who = SignedIn {
+            granted: Some(given.into()),
+            creator: None,
+        };
+        assert!(sees(&json!({"channel": "v2"}), &who));
+        assert!(!sees(&json!({"sourceKind": "youtube"}), &who));
+        assert!(sees(
+            &json!({"sourceKind": "youtube"}),
+            &SignedIn::default()
+        ));
     }
 }

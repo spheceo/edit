@@ -278,11 +278,7 @@ fn launch(app: &Arc<App>, id: &str, script: &Value, saved: Kept) -> Result<Value
                 | Task::Style { asked, .. } = &saved.task
                 {
                     if let Some(kind) = &asked.kind {
-                        super::can::require_kind(
-                            &current,
-                            kind,
-                            doing.store.signed.granted().as_deref(),
-                        )?;
+                        super::can::require_kind(&current, kind, &doing.store.signed.snapshot())?;
                     }
                 }
             }

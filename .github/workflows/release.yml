@@ -11,8 +11,8 @@ name: Release
 # a nightly whose Linux leg fails still ships the Mac's (`upload`), and Linux
 # installs stay on the nightly before (update.ts).
 #
-# Run it by hand (Actions → Release → Run workflow) for a test build: the
-# archives land as workflow artifacts and nothing is released.
+# A manual release or nightly is a test build only. The relay option deploys
+# the checked main commit without making a tag, desktop build or release.
 
 on:
   push:
@@ -20,9 +20,9 @@ on:
   workflow_dispatch:
     inputs:
       as:
-        description: "A test build as a nightly makes it or as a release (Linux's tests too)"
+        description: "Test a release or nightly build, or deploy only the live relay from main"
         type: choice
-        options: [release, nightly]
+        options: [release, nightly, relay]
         default: release
 
 # Read-only by default: only the jobs that make and publish the release get
@@ -53,7 +53,7 @@ jobs:
   # no override: fix Check, then tag again. A test build (run by hand) isn't
   # gated.
   checked:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || inputs.as == 'relay'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:
@@ -63,6 +63,11 @@ jobs:
       run:
         working-directory: .
     steps:
+      - name: Require main for a relay-only deployment
+        if: inputs.as == 'relay' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::The live relay can only be deployed on its own from main."
+          exit 1
       - name: Check passed for ${{ github.sha }} on the Mac and Linux
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -183,6 +188,7 @@ jobs:
           gh release create "$TAG" --draft --prerelease --title "Edit $TAG" --notes-file notes.md
 
   build:
+    if: inputs.as != 'relay'
     # The Mac's and Linux's, for a nightly as for a release (Nov 30; from Nov 11
     # until then nightlies were the Mac's alone). Linux on 22.04: glibc 2.35, so
     # the server runs on 22.04 and newer; its window is Chrome's (`edit app`).
@@ -397,10 +403,13 @@ jobs:
   # that fails stops the deploy. Edit stopped using Modal on Nov 3: nothing
   # is deployed there.
   cloud:
-    needs: publish
+    needs: [checked, publish]
     # Explicit, or a job skipped further up (linux-check, on a nightly) skips this too: the live relay went out with
     # no nightly before nightly-77 (each was skipped since the job's start).
-    if: github.event_name == 'push' && !cancelled() && needs.publish.result == 'success'
+    if: >-
+      !cancelled() && needs.checked.result == 'success'
+      && ((github.event_name == 'push' && needs.publish.result == 'success')
+          || (github.event_name == 'workflow_dispatch' && inputs.as == 'relay' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -409,13 +418,26 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.0
+      - name: Confirm main still points to the checked commit
+        if: inputs.as == 'relay'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]; then
+            echo "::error::Main moved. Deploy the relay from the latest checked commit."
+            exit 1
+          fi
       - name: Deploy the live relay
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-            echo "::warning::No CLOUDFLARE_API_TOKEN repo secret yet: the live relay was NOT deployed with $TAG (deploy it from this tag by hand, or add the secret)"
+            if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+              echo "::error::The live relay needs the CLOUDFLARE_API_TOKEN repository secret."
+              exit 1
+            fi
+            echo "::warning::No CLOUDFLARE_API_TOKEN repo secret yet: the live relay was NOT deployed with $TAG"
             exit 0
           fi
           bun install --frozen-lockfile

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { shapeOf, unlinkedCases } from "./several";
+import { shapeOf } from "./several";
 
 const both = { single: true, compilation: true };
 
@@ -42,38 +42,5 @@ describe("what several videos in New project make", () => {
     expect(shapeOf({ kind: undefined, reused: false, title: "When cops", picked: null, may, channel: { compilation: false } }).shape).toBe("case");
     expect(shapeOf({ kind: undefined, reused: false, title: "A case", picked: "case", may, channel: { compilation: true } }).shape).toBe("compilation");
     expect(shapeOf({ kind: undefined, reused: true, title: "A case", picked: null, may, channel: { compilation: false } }).shape).toBe("compilation");
-  });
-});
-
-describe("the cases a paste names without a link", () => {
-  const A = "https://youtu.be/aaaaaaaaaaa";
-  const B = "https://youtu.be/bbbbbbbbbbb";
-  it("a case's link is on its line or below it, up to the next case", () => {
-    expect(unlinkedCases(["Case 1: The arrest", A, "Case 2: The park", "Notes on it", B])).toEqual([]);
-    expect(unlinkedCases([`Case 1: The arrest ${A}`, "Case 2: The park", `Case 3: The diner ${B}`])).toEqual(["Case 2: The park"]);
-    expect(unlinkedCases(["Case 1: The arrest", A, "Case 2: The park"])).toEqual(["Case 2: The park"]);
-    expect(unlinkedCases(["Case 1: The arrest", `Case 2: The park ${A}`])).toEqual(["Case 1: The arrest"]);
-    expect(unlinkedCases(["Case 1: The arrest", A, "Case 2: The park", "Reuse this one"])).toEqual([]);
-  });
-  it("a case listed first and linked further down is linked", () => {
-    expect(unlinkedCases(["Case 1", "Case 2", "Case 1: The arrest", A, "Case 2: The park", B])).toEqual([]);
-  });
-  it("links outside the cases are any of theirs: only as many as they fall short are missing", () => {
-    const listed = ["Case 1: The arrest", "Case 2: The park", "Case 3: The diner"];
-    const which = "of Case 1: The arrest, Case 2: The park and Case 3: The diner";
-    expect(unlinkedCases([...listed, A, B])).toEqual([`One ${which}`]);
-    expect(unlinkedCases([...listed, A])).toEqual([`One ${which}`, `Another ${which}`]);
-    expect(unlinkedCases([A, ...listed])).toEqual([`One ${which}`, `Another ${which}`]);
-    // "Reuse" in a note, or beside links, is no link of its own.
-    expect(unlinkedCases([...listed, "Notes: we reuse the B-roll", A, B])).toEqual([`One ${which}`]);
-    expect(unlinkedCases(["We reuse the B-roll", ...listed, A, B])).toEqual([`One ${which}`]);
-    expect(unlinkedCases([...listed, A, `REUSE ${B} https://trello.com/c/AbCdEf12`])).toEqual([`One ${which}`]);
-    expect(unlinkedCases([...listed, `${A} ${B}`, "https://youtu.be/ccccccccccc"])).toEqual([]);
-    expect(unlinkedCases(["Case 1: The arrest", "Case 2: The park", A, B])).toEqual([]);
-    expect(unlinkedCases([A, B, "Case 1: The arrest"])).toEqual([]);
-    expect(unlinkedCases([A, B])).toEqual([]);
-  });
-  it("cases with no links at all are all missing theirs", () => {
-    expect(unlinkedCases(["Case 4: The diner"])).toEqual(["Case 4: The diner"]);
   });
 });

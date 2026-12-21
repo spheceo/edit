@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   directory: vi.fn(),
   toast: vi.fn(),
   checkVideos: vi.fn(),
+  unlinkedCases: vi.fn(),
   importYoutube: vi.fn(),
   importDrive: vi.fn(),
   importCompilation: vi.fn(),
@@ -49,6 +50,7 @@ vi.mock("../lib/api", async () => {
 
 vi.mock("../script/api", () => ({
   checkVideos: (...args: unknown[]) => mocks.checkVideos(...args),
+  unlinkedCases: (...args: unknown[]) => mocks.unlinkedCases(...args),
   importYoutube: (...args: unknown[]) => mocks.importYoutube(...args),
   importDrive: (...args: unknown[]) => mocks.importDrive(...args),
   importCompilation: (...args: unknown[]) => mocks.importCompilation(...args),
@@ -521,6 +523,7 @@ describe("NewProject auto-start after import", () => {
   });
 
   it("sends the cases a paste names without a link, so the script knows they're missing", async () => {
+    mocks.unlinkedCases.mockResolvedValue(["Case 4: The diner"]);
     mocks.trelloCard.mockResolvedValue({ name: "Cops Thought No One Was Watching", lines: ["https://youtu.be/vid1", "https://youtu.be/vid2"], unlinked: ["Case 3: The park"], channel: "ch-test" });
     mocks.checkVideos.mockImplementation((lines: string[]) => Promise.resolve(lines.map((url) => ({ url, title: url.slice(-4), durationMs: 600_000, reuse: false, problem: null, warning: null }))));
     await renderDialog({ work: "script" });
@@ -544,6 +547,7 @@ describe("NewProject auto-start after import", () => {
     ["a heading over its link isn't missing it", "Case 1: The arrest\nhttps://youtu.be/vid1\nCase 2: The park\nhttps://youtu.be/vid2", []],
     ["one video under its heading is its own case", "Case 1: The arrest\nhttps://youtu.be/vid1", null],
   ])("%s", async (_, paste, unlinked) => {
+    mocks.unlinkedCases.mockResolvedValue(unlinked ?? []);
     mocks.checkVideos.mockImplementation((lines: string[]) => Promise.resolve(lines.map((url) => ({ url, title: url.slice(-4), durationMs: 600_000, reuse: false, problem: null, warning: null }))));
     mocks.importCompilation.mockClear();
     mocks.importYoutube.mockClear();
@@ -564,6 +568,7 @@ describe("NewProject auto-start after import", () => {
       findButton("Write the script").click();
     });
     await flush();
+    expect(mocks.unlinkedCases).toHaveBeenLastCalledWith(paste.split("\n"), null);
     expect(mocks.importCompilation.mock.calls.at(-1)?.at(-1) ?? null).toEqual(unlinked);
     expect(mocks.importYoutube).toHaveBeenCalledTimes(unlinked === null ? 1 : 0);
   });

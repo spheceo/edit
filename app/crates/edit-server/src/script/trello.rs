@@ -804,8 +804,7 @@ fn card_sections(description: &str, more: &[String]) -> Vec<(Option<u32>, String
 
 /// The cases a card numbers and gives no link for, as it titles them ("Case 3: the park"), so a compilation missing one
 /// is known before its footage comes in (ready.rs). Links outside the cases, or after the whole list of them, are for
-/// the cases without their own, whichever: only as many as they fall short are missing (a paste's are read the same
-/// way, several.ts `unlinkedCases`).
+/// the cases without their own, whichever: only as many as they fall short are missing.
 pub fn unlinked_cases(description: &str, more: &[String]) -> Vec<String> {
     let sections = card_sections(description, more);
     let mut loose = 0;
@@ -863,6 +862,16 @@ pub fn unlinked_cases(description: &str, more: &[String]) -> Vec<String> {
     (0..short)
         .map(|at| format!("{} of {which}", if at == 0 { "One" } else { "Another" }))
         .collect()
+}
+
+/// `unlinked_cases` of a paste, every link of which is imported wherever it stands.
+pub fn unlinked_in(lines: &[String]) -> Vec<String> {
+    let outside: Vec<String> = lines
+        .iter()
+        .filter(|line| !case_line(line))
+        .cloned()
+        .collect();
+    unlinked_cases(&lines.join("\n"), &outside)
 }
 
 pub fn card_links(description: &str, more: &[String]) -> Vec<Link> {
@@ -1299,6 +1308,70 @@ mod tests {
         // The last one's own line has its link: it's the others that have none.
         let own = "Case 1: The arrest\nCase 2: The park https://youtu.be/aaaaaaaaaaa";
         assert_eq!(unlinked_cases(own, &[]), ["Case 1: The arrest"]);
+    }
+
+    #[test]
+    fn the_cases_a_paste_names_without_a_link() {
+        const A: &str = "https://youtu.be/aaaaaaaaaaa";
+        const B: &str = "https://youtu.be/bbbbbbbbbbb";
+        const C: &str = "https://youtu.be/ccccccccccc";
+        let read = |rows: &[&str]| {
+            unlinked_in(&rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>())
+        };
+        let none: [&str; 0] = [];
+        let (one, two, three) = (
+            "Case 1: The arrest",
+            "Case 2: The park",
+            "Case 3: The diner",
+        );
+        let which = |how: &str| format!("{how} of {one}, {two} and {three}");
+        // A case's link is on its line or below it, up to the next case.
+        assert_eq!(read(&[one, A, two, "Notes on it", B]), none);
+        assert_eq!(
+            read(&[&format!("{one} {A}"), two, &format!("{three} {B}")]),
+            [two]
+        );
+        assert_eq!(read(&[one, A, two]), [two]);
+        assert_eq!(read(&[one, &format!("{two} {A}")]), [one]);
+        assert_eq!(read(&["Case 1", "Case 2", one, A, two, B]), none);
+        assert_eq!(read(&["Case 4: The diner"]), ["Case 4: The diner"]);
+        assert_eq!(read(&[A, B]), none);
+        // Links outside the cases are any of theirs: only as many as they fall short are missing.
+        assert_eq!(read(&[one, two, A, B]), none);
+        assert_eq!(read(&[A, B, one]), none);
+        assert_eq!(read(&[one, two, three, A, B]), [which("One")]);
+        assert_eq!(
+            read(&[one, two, three, A]),
+            [which("One"), which("Another")]
+        );
+        assert_eq!(
+            read(&[A, one, two, three]),
+            [which("One"), which("Another")]
+        );
+        assert_eq!(read(&[one, two, three, &format!("{A} {B}"), C]), none);
+        // A reused case needs no link, nor does one with its earlier script's Doc; the word in a note is only a word.
+        assert_eq!(read(&[one, A, two, "Reuse this one"]), none);
+        assert_eq!(
+            read(&[
+                &format!("{one} {A}"),
+                &format!(
+                    "{two} https://docs.google.com/document/d/abcdefghijklmnopqrstuvwxyz/edit"
+                )
+            ]),
+            none
+        );
+        assert_eq!(
+            read(&[one, two, "Case 3 - Reuse: The diner", A, B]),
+            [one, two]
+        );
+        assert_eq!(
+            read(&[one, two, three, "Notes: we reuse the B-roll", A, B]),
+            [which("One")]
+        );
+        assert_eq!(
+            read(&["We reuse the B-roll", one, two, three, A, B]),
+            [which("One")]
+        );
     }
 
     #[test]

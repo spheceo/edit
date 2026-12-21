@@ -226,8 +226,15 @@ pub async fn start_script(
     if let Some(card) = &card {
         common.set("trello", card.get("url").clone());
     }
+    // The cases the card numbers without a link, kept so the script knows it's missing them: one link beside them is a
+    // compilation still.
+    let unlinked: Vec<J> = card
+        .as_ref()
+        .filter(|_| !options.one_case)
+        .map(|card| card.get("unlinked").arr().to_vec())
+        .unwrap_or_default();
     let script = match usable.as_slice() {
-        [url] if !url.starts_with("REUSE ") => {
+        [url] if !url.starts_with("REUSE ") && unlinked.is_empty() => {
             let kind = if drive_link(url) { "drive" } else { "youtube" };
             client
                 .api(
@@ -260,7 +267,7 @@ pub async fn start_script(
                     })
                     .map_or_else(|| "Compilation".to_owned(), |one| one.get("title").cell());
             }
-            let body = common.spread(&obj! { "title" => title.as_str(), "urls" => J::Arr(usable.iter().map(J::from).collect()), "case" => options.one_case });
+            let body = common.spread(&obj! { "title" => title.as_str(), "urls" => J::Arr(usable.iter().map(J::from).collect()), "case" => options.one_case, "unlinked" => J::Arr(unlinked) });
             client
                 .api("POST", "/api/script/scripts/compilation", Some(&body))
                 .await?

@@ -25,7 +25,7 @@ import { makesIdeas } from "../lib/ideas";
 import { creeping, elapsed, STEPS, stepOf, stillLine } from "../script/import-steps";
 import { prefetchScript } from "../script/opened";
 import { useGrants } from "../script/can";
-import { SHAPES, type Shape, shapeOf, unlinkedCases } from "../script/several";
+import { SHAPES, type Shape, shapeOf } from "../script/several";
 import type { Choice, Decision, ShareFailed, Sharing } from "../script/types";
 import { nowWords, stoppedWords } from "../script/share-steps";
 import { useKept } from "../lib/kept";
@@ -2236,7 +2236,10 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
             pasted.push(line);
           }
         }
-        unlinked.current = [...named, ...unlinkedCases(pasted)];
+        // Read as a card's are, by the server; one from before this reads none.
+        if (pasted.some((line) => /\bcase\b/i.test(line))) named.push(...(await scriptApi.unlinkedCases(pasted, machine).catch(() => [])));
+        if (!alive) return;
+        unlinked.current = named;
         // The links at once; what each is (YouTube takes a few seconds a video) as it comes. A line already checked in this
         // dialog keeps its answer, so taking a link out (or adding one) checks only what's new (Nov 8, Marius: "it would be
         // good if it doesn't have to recheck all just because you remove one link").

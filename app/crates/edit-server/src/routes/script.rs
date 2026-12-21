@@ -22,7 +22,7 @@
 //!   POST   /api/script/scripts/{id}/share · share/cancel · GET review · DELETE review · POST review/compress
 //!   PUT    /api/script/scripts/{id}/review/approval · POST review/notes · DELETE review/notes/{note}
 //!   POST   /api/script/scripts/{id}/review/notes/{note}/replies · review/notes/{note}/check
-//!   POST   /api/script/videos/check · window-sources
+//!   POST   /api/script/videos/check · unlinked · window-sources
 //!   GET    /api/script/progress · claude · trello/{list} · POST trello/card · move · remember
 //!   POST   /api/scripts/preview                        {url}: a Doc's (or card's) script as it would import
 
@@ -93,6 +93,7 @@ pub fn routes() -> Router<Arc<App>> {
             post(review_check),
         )
         .route("/api/script/videos/check", post(videos_check))
+        .route("/api/script/unlinked", post(unlinked))
         .route("/api/script/window-sources", post(window_sources))
         .route("/api/script/scripts/{id}", get(read).delete(remove))
         .route("/api/script/scripts/{id}/prepare", post(prepare))
@@ -1449,18 +1450,28 @@ async fn videos_check(State(app): State<Arc<App>>, headers: HeaderMap, bytes: By
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let lines: Vec<String> = body
-        .get("lines")
+    script::imports::check_videos(&app, &lines_of(&body))
+        .await
+        .map_or_else(said, |checks| ok(json!(checks)))
+}
+
+fn lines_of(body: &Value) -> Vec<String> {
+    body.get("lines")
         .and_then(Value::as_array)
         .map(|all| {
             all.iter()
                 .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
                 .collect()
         })
-        .unwrap_or_default();
-    script::imports::check_videos(&app, &lines)
-        .await
-        .map_or_else(said, |checks| ok(json!(checks)))
+        .unwrap_or_default()
+}
+
+/// `{lines}`: the cases a paste numbers and gives no link for.
+async fn unlinked(headers: HeaderMap, bytes: Bytes) -> Response {
+    match given(&headers, &bytes) {
+        Ok(body) => ok(json!(trello::unlinked_in(&lines_of(&body)))),
+        Err(response) => *response,
+    }
 }
 
 /// `{srcs}`: what Edit.app's window player reads the page's recordings from (only scripts this person may see).

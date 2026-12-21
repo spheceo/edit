@@ -188,6 +188,10 @@ export const researchAgain = (id: string) =>
 export const importCompilation = (title: string, urls: string[], kase = false, kind?: Kind, build?: string, channel?: string, machine?: Machine, unlinked: string[] = []) =>
   http<Script>("/api/script/scripts/compilation", json({ title, urls, ...(unlinked.length > 0 ? { unlinked } : {}), case: kase, kind, build, ...(channel ? { channel } : {}), ...byPerson() }), machine);
 
+/** The cases a paste numbers and gives no link for, as a Trello card's are read. */
+export const unlinkedCases = (lines: string[], machine?: Machine) =>
+  http<string[]>("/api/script/unlinked", json({ lines }), machine);
+
 /** A compilation's lines checked before anything downloads, as Repack checks its videos. */
 export const checkVideos = (lines: string[], machine?: Machine) =>
   http<VideoCheck[]>("/api/script/videos/check", json({ lines }), machine);

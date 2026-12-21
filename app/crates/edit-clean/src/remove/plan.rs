@@ -6,7 +6,7 @@ use std::fmt;
 use std::str::FromStr;
 
 /// Bump together with the removal-code pin when rendered pixels can change.
-pub const CHUNK_VERSION: u32 = 17;
+pub const CHUNK_VERSION: u32 = 18;
 
 use serde::{Deserialize, Serialize};
 
@@ -704,6 +704,31 @@ impl RemovePlan {
         }
         best.map(|(_, m)| m)
             .unwrap_or_else(|| self.base_method(idx))
+    }
+
+    /// The methods detection `idx` gets over `start..end`, in order: one stretch, or more where a
+    /// timed override begins or ends inside it.
+    pub fn methods_over(
+        &self,
+        idx: usize,
+        d: &Detection,
+        start: f64,
+        end: f64,
+    ) -> Vec<(f64, f64, Method)> {
+        let mut edges = vec![start];
+        edges.extend(
+            self.ranges
+                .iter()
+                .flat_map(|r| [r.start, r.end])
+                .filter(|t| *t > start && *t < end),
+        );
+        edges.push(end);
+        edges.sort_by(f64::total_cmp);
+        edges.dedup();
+        edges
+            .windows(2)
+            .map(|w| (w[0], w[1], self.method_at(idx, d, w[0].midpoint(w[1]))))
+            .collect()
     }
 
     pub(crate) fn has_fill(&self, index: usize, d: &Detection, start: f64, end: f64) -> bool {

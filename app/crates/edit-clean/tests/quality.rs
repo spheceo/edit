@@ -386,7 +386,7 @@ fn run(opts: &RemoveOptions, samples: &[Frame], frames: &[Frame]) -> (Vec<Frame>
         &tracked,
         opts.smooth,
     );
-    let mut window = plan.window(15.);
+    let mut window = plan.window(15., 0.);
     let mut out = vec![];
     for f in frames {
         window.push(f.clone()).unwrap();
@@ -494,6 +494,65 @@ fn auto_on_a_hand_drawn_box_undoes_a_see_through_mark_and_fills_an_opaque_one() 
                 .all(|(a, b)| a.y == b.y && a.uv == b.uv));
         }
     }
+}
+
+/// A black censor bar burned into the bottom of the source is not an overlay. A hand box that
+/// follows it leaves the picture alone; one that only runs across it fills what's beside it.
+#[test]
+fn a_hand_box_never_paints_over_a_censor_bar() {
+    let (w, h) = (384, 216);
+    let bar = |f: &Frame| -> Vec<u8> {
+        (198..216)
+            .flat_map(|y| f.y[y * w + 84..y * w + 250].to_vec())
+            .chain((99..108).flat_map(|y| f.uv[y * w + 84..y * w + 250].to_vec()))
+            .collect()
+    };
+    let frames: Vec<Frame> = (0..6)
+        .map(|k| {
+            let mut f = moving_scene(w, h, k as f64 / 10.0);
+            for y in 198..216 {
+                f.y[y * w + 84..y * w + 250].fill(16);
+            }
+            for y in 99..108 {
+                f.uv[y * w + 84..y * w + 250].fill(128);
+            }
+            f
+        })
+        .collect();
+    for (bbox, follows) in [
+        ([70., 180., 290., 216.], true),
+        ([146., 180., 320., 216.], false),
+    ] {
+        for method in [Method::Smooth, Method::Texture, Method::Auto] {
+            let opts = RemoveOptions {
+                custom_regions: vec![manual(bbox, 0., 1., Some(method))],
+                ..RemoveOptions::default()
+            };
+            let (out, stats) = run(&opts, &frames, &frames);
+            for (a, b) in out.iter().zip(&frames) {
+                assert!(bar(a) == bar(b), "{method:?} {bbox:?}");
+                assert_eq!(a.y == b.y, follows, "{method:?} {bbox:?}");
+            }
+            assert_eq!(stats.kept, if follows { 6 } else { 0 }, "{stats:?}");
+        }
+    }
+    // A black band right across the frame is a matte: nothing sticks out of it to protect.
+    let mut matted = frames;
+    for f in &mut matted {
+        f.y[198 * w..].fill(16);
+        f.uv[99 * w..].fill(128);
+    }
+    let opts = RemoveOptions {
+        custom_regions: vec![manual(
+            [70., 180., 290., 216.],
+            0.,
+            1.,
+            Some(Method::Smooth),
+        )],
+        ..RemoveOptions::default()
+    };
+    let (out, _) = run(&opts, &matted, &matted);
+    assert!(out.iter().zip(&matted).all(|(a, b)| a.y != b.y));
 }
 
 /// A mark `m` (`mw` wide) moved so its top-left is at (x, y), as a frame-sized mask.

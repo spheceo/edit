@@ -234,7 +234,7 @@ impl Camera {
             // A manually drawn fill can target the upper left. Guard the
             // camera clock and ID even if the box's feather overlaps them.
             if repair.has_explicit() {
-                repair.explicit(f);
+                repair.explicit(f)?;
                 let left = (f.w / 2) & !1;
                 for (plane, saved) in [
                     (&mut f.y[..2 * n], &self.header[..2 * n]),

@@ -171,7 +171,7 @@ pub fn check(binary: Option<PathBuf>) -> Value {
 /// The generated config for one project's OpenCode runs. Only Edit's MCP server is configured (Code Mode off, so
 /// its tools are listed directly), shell/web/subagents/skills and access outside the effects folder are denied,
 /// and the `edit` agent replaces OpenCode's own system prompt with Edit's.
-pub fn config(system: &str, mcp_url: &str, token: Option<&str>, steps: u32) -> Value {
+pub fn config(system: &str, mcp_url: &str, token: Option<&str>) -> Value {
     let mut mcp = json!({
         "type": "remote",
         "url": mcp_url,
@@ -208,7 +208,6 @@ pub fn config(system: &str, mcp_url: &str, token: Option<&str>, steps: u32) -> V
                 "description": "Edit's built-in video editing agent",
                 "mode": "primary",
                 "system": system,
-                "steps": steps,
                 "permissions": permissions,
             }
         },
@@ -305,11 +304,6 @@ pub struct Session {
 }
 
 impl Session {
-    /// What the turn has cost so far at API prices (its finished steps').
-    pub fn spent(&self) -> f64 {
-        self.translator.lock().cost
-    }
-
     /// Starts OpenCode with `options`; its prompt is sent once through `send`.
     pub fn start(options: &Options) -> std::io::Result<Arc<Self>> {
         let _ = std::fs::create_dir_all(&options.cwd);
@@ -951,7 +945,6 @@ mod tests {
             "SYSTEM",
             "http://127.0.0.1:7700/mcp?project=p&by=edit",
             Some("secret"),
-            1500,
         );
         assert_eq!(config["agents"]["edit"]["system"], "SYSTEM");
         assert_eq!(config["default_agent"], "edit");

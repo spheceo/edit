@@ -5,7 +5,7 @@
 //!   GET  /api/agent/models?refresh=                  Claude Code's models, as the model menu lists them
 //!   GET  /api/models · PUT                           the person's pick: {revision, effort, edit_effort} or {project, model}
 //!   GET  /api/projects/{id}/agent?chat=              the chat (the project's own, or a sub-agent's)
-//!   POST /api/projects/{id}/agent                    {text, attachments?, budget_usd?, effort?, model?, playhead?, send_id?}
+//!   POST /api/projects/{id}/agent                    {text, attachments?, effort?, model?, playhead?, send_id?}
 //!   GET  /api/projects/{id}/chat-pictures/{name}     a picture in the chat, kept by content (a year's cache)
 //!   POST /api/projects/{id}/agent/stop?chat=         {ok, dropped}: the turn stopped, its queue dropped
 //!   POST /api/projects/{id}/agent/pause · resume     {ok, paused}
@@ -186,7 +186,6 @@ async fn send(
     let body = Body::read(request).await?;
     let text = body.required_string("text")?;
     let attachments = body.string("attachments")?;
-    let budget_given = body.string("budget_usd")?;
     let effort = body.string("effort")?;
     let model = body.string("model")?;
     let playhead = body.string("playhead")?;
@@ -194,17 +193,6 @@ async fn send(
     let said = text.trim().to_owned();
     if said.is_empty() {
         return Err(bad("say something"));
-    }
-    // `edit do --budget`: this message's turn stops once it has spent that many US dollars. It rides the message, so
-    // one refused or sent again leaves no budget behind for another turn.
-    let budget = budget_given.map(|given| given.trim().parse::<f64>().unwrap_or(f64::NAN));
-    if let Some(budget) = budget {
-        if budget > 1000.0 {
-            return Err(bad("budget_usd is a number of US dollars, at most 1000"));
-        }
-        if let Some(problem) = agent::budget_problem(budget) {
-            return Err(bad(format!("budget_usd is {problem}")));
-        }
     }
     // A model or effort named (`edit do --model --effort`) is one Claude Code takes here: refused now, never once the
     // turn starts.
@@ -217,7 +205,6 @@ async fn send(
         effort,
         model,
         playhead,
-        budget,
     };
     let Some(send_id) = send_id else {
         return take_message(&app, &id, given, None)
@@ -263,7 +250,6 @@ struct Given {
     effort: Option<String>,
     model: Option<String>,
     playhead: Option<String>,
-    budget: Option<f64>,
 }
 
 fn taken_json(queued: Option<Value>) -> Value {
@@ -304,7 +290,6 @@ async fn take_message(
         attached,
         playhead,
         send_id,
-        given.budget,
     )
     .await
     .map_err(failed)?;

@@ -24,7 +24,6 @@ pub const VALUED: &[&str] = &[
     "--id",
     "--title",
     "--move",
-    "--budget",
     "--model",
     "--effort",
     "--kinds",
@@ -192,24 +191,24 @@ mod tests {
     fn reads_as_the_typescript_command_does() {
         let given = Flags::parse(&args(&[
             "p1",
-            "--budget",
-            "7",
+            "--model",
+            "opus",
             "--wait",
             "do",
             "it",
-            "--model=opus",
+            "--effort=low",
             "-",
         ]));
         assert_eq!(given.rest, args(&["p1", "do", "it", "-"]));
-        assert_eq!(given.get("budget").as_deref(), Some("7"));
         assert_eq!(given.get("model").as_deref(), Some("opus"));
+        assert_eq!(given.get("effort").as_deref(), Some("low"));
         assert!(given.has("wait"));
         assert_eq!(given.get("wait"), None);
         assert!(!given.json);
-        assert!(given.check(&["budget", "wait", "model"], "usage").is_ok());
+        assert!(given.check(&["effort", "wait", "model"], "usage").is_ok());
         assert_eq!(
-            given.check(&["budget"], "usage: x").unwrap_err(),
-            "unknown flag --wait, --model\nusage: x"
+            given.check(&["model"], "usage: x").unwrap_err(),
+            "unknown flag --wait, --effort\nusage: x"
         );
     }
 

@@ -213,7 +213,6 @@ pub fn host_agents(app: &App) -> Value {
                 "name": name_of(&project),
                 "since": since,
                 "line": working_line(since, last.as_deref(), waiting, now),
-                "budget": app.agent.budget_of(&project).map(super::chat::js_number),
                 "turn": turn,
             })
         })

@@ -81,18 +81,13 @@ pub fn cancel_words(done: &J) -> String {
     }
 }
 
-/// "opus · high · $0.84 of $5": a turn's model, effort and spend against its budget.
+/// "opus · high · $0.84": a turn's model, effort and spend.
 pub fn turn_words(turn: &J) -> String {
-    let budget = turn.get("budget_usd").num();
-    let spent = turn.get("spent_usd").num();
-    let money = match (spent, budget) {
-        (Some(spent), Some(budget)) => {
-            format!("${} of ${}", to_fixed(spent, 2), J::number_text(budget))
-        }
-        (Some(spent), None) => format!("${}", to_fixed(spent, 2)),
-        (None, Some(budget)) => format!("budget ${}", J::number_text(budget)),
-        (None, None) => String::new(),
-    };
+    let money = turn
+        .get("spent_usd")
+        .num()
+        .map(|spent| format!("${}", to_fixed(spent, 2)))
+        .unwrap_or_default();
     [
         turn.get("model").text().to_owned(),
         turn.get("effort").text().to_owned(),
@@ -345,7 +340,7 @@ mod tests {
 
     #[test]
     fn says_a_turn() {
-        let turn = crate::obj! { "model" => "opus", "effort" => "high", "budget_usd" => 5.0, "spent_usd" => 0.84 };
-        assert_eq!(turn_words(&turn), "opus · high · $0.84 of $5");
+        let turn = crate::obj! { "model" => "opus", "effort" => "high", "spent_usd" => 0.84 };
+        assert_eq!(turn_words(&turn), "opus · high · $0.84");
     }
 }

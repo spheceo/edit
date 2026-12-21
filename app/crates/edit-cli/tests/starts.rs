@@ -1,6 +1,6 @@
 //! Which commands may start Edit (cli.ts `startsServer`): the ones that ask it to do something, never the ones that
 //! only read (Dec 1, #21: `edit whoami` started prod, signed out). A read with no Edit running says so, exits 2 and
-//! starts nothing; `--budget` is refused before Edit is even looked for.
+//! starts nothing.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,7 +11,6 @@
 mod common;
 
 use common::{edit, free_port};
-use edit_cli::commands::act::budget_of;
 use edit_cli::dispatch::starts_server;
 
 fn words(text: &[&str]) -> Vec<String> {
@@ -166,42 +165,5 @@ fn a_read_with_no_edit_running_says_so_and_starts_nothing() {
     assert!(
         !home.path().join("logs").join("serve.log").exists(),
         "a read started a server"
-    );
-}
-
-#[test]
-fn a_budget_too_small_is_refused_before_edit_is_looked_for() {
-    assert_eq!(budget_of("7.50").unwrap(), 7.5);
-    assert_eq!(budget_of("$12").unwrap(), 12.0);
-    assert_eq!(budget_of("5").unwrap(), 5.0);
-    for refused in ["4.99", "0", "-3", "abc", "", "$"] {
-        assert!(budget_of(refused).is_err(), "--budget {refused} was taken");
-    }
-    assert!(budget_of("2")
-        .unwrap_err()
-        .message
-        .starts_with("--budget: at least $5"));
-    assert!(budget_of("abc").unwrap_err().message.contains("US dollars"));
-    // With nothing on the port, a budget checked late would say Edit isn't running (or try to start it).
-    let home = tempfile::tempdir().unwrap();
-    let ran = edit(
-        home.path(),
-        free_port(),
-        &["do", "p1", "cut", "the", "intro", "--budget", "2"],
-    );
-    assert_eq!(ran.code, 2);
-    assert!(
-        ran.stderr.starts_with("edit: --budget: at least $5"),
-        "{}",
-        ran.stderr
-    );
-    assert!(
-        !ran.stderr.contains("Edit isn't running") && !ran.stderr.contains("starting Edit"),
-        "{}",
-        ran.stderr
-    );
-    assert!(
-        !home.path().join("logs").exists(),
-        "--budget started a server"
     );
 }

@@ -127,7 +127,7 @@ USAGE
   edit export <id> [--review [--into <review>]] [--wait[=review|full]] [--json]
                           Export (or make a review link) on this machine; --wait follows it
                           (a review through its full-quality upload with --wait=full, or =review to stop at the link)
-  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--wait] [--hold-narration]
+  edit do <id> "<instruction>" [--model <name>] [--effort <level>] [--wait] [--hold-narration]
                           An agent turn on the project, on this machine (edit models: the names and
                           efforts it takes; an unknown one is refused at once)
   edit footage where|pull|evict <id>

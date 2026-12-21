@@ -1202,7 +1202,7 @@ async fn edit_do_wait_behind_a_running_turn_ends_with_its_own_turn() {
         home.path().to_string_lossy().into_owned(),
     );
     let words: Vec<String> = [
-        "do", &id, "second", "thing", "--budget", "$7.50", "--wait", "--port", &port, "--home", &at,
+        "do", &id, "second", "thing", "--wait", "--port", &port, "--home", &at,
     ]
     .iter()
     .map(|one| (*one).to_owned())

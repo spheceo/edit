@@ -294,17 +294,12 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
                 }
             ),
         };
-        let budget = agent
-            .get("budget")
-            .num()
-            .map(|budget| format!(" (budget ${})", J::number_text(budget)))
-            .unwrap_or_default();
         let waiting = if queued > 0.0 {
             format!(" · {}", queued_words(queued))
         } else {
             String::new()
         };
-        said(format!("Agent: {working}{budget}{waiting}"));
+        said(format!("Agent: {working}{waiting}"));
     } else if !agent.get("first").is_null() {
         said(format!(
             "Agent: its first message waits ({})",

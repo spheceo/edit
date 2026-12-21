@@ -383,14 +383,13 @@ pub fn check_turn(
 
 // ------------------------------------------------------------------------------------- what each turn ran on
 
-/// A turn's model, effort, budget and spend: the latest of each chat.
+/// A turn's model, effort and spend: the latest of each chat.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct TurnUse {
     pub chat: String,
     pub project: String,
     pub model: String,
     pub effort: Option<String>,
-    pub budget_usd: Option<f64>,
     pub spent_usd: Option<f64>,
     pub started: u64,
     pub ended: Option<u64>,
@@ -425,7 +424,6 @@ impl Used {
                         .to_owned(),
                     model: row.get("model")?.as_str()?.to_owned(),
                     effort: row.get("effort").and_then(Value::as_str).map(str::to_owned),
-                    budget_usd: row.get("budget_usd").and_then(Value::as_f64),
                     spent_usd: row.get("spent_usd").and_then(Value::as_f64),
                     started: row.get("started").and_then(Value::as_u64).unwrap_or(0),
                     ended: row.get("ended").and_then(Value::as_u64),
@@ -446,12 +444,11 @@ impl Used {
             .iter()
             .map(|row| {
                 format!(
-                    "{{\"chat\":{},\"project\":{},\"model\":{},\"effort\":{},\"budget_usd\":{},\"spent_usd\":{},\"started\":{},\"ended\":{}}}",
+                    "{{\"chat\":{},\"project\":{},\"model\":{},\"effort\":{},\"spent_usd\":{},\"started\":{},\"ended\":{}}}",
                     json!(row.chat),
                     json!(row.project),
                     json!(row.model),
                     json!(row.effort),
-                    number(row.budget_usd),
                     number(row.spent_usd),
                     row.started,
                     json!(row.ended)
@@ -509,10 +506,8 @@ impl Used {
 pub fn use_json(row: &TurnUse) -> Value {
     let mut value = serde_json::to_value(row).unwrap_or(Value::Null);
     if let Some(fields) = value.as_object_mut() {
-        for key in ["budget_usd", "spent_usd"] {
-            if let Some(number) = fields.get(key).and_then(Value::as_f64) {
-                fields.insert(key.to_owned(), super::chat::js_number(number));
-            }
+        if let Some(number) = fields.get("spent_usd").and_then(Value::as_f64) {
+            fields.insert("spent_usd".to_owned(), super::chat::js_number(number));
         }
     }
     value
@@ -614,7 +609,6 @@ mod tests {
             project: "p".into(),
             model: model.into(),
             effort: None,
-            budget_usd: Some(12.0),
             spent_usd: None,
             started: at,
             ended: None,
@@ -630,6 +624,5 @@ mod tests {
         assert_eq!(used.turn_of("p").unwrap().spent_usd, None);
         let back = Used::read(&used.text());
         assert_eq!(back.rows, used.rows);
-        assert!(used.text().contains("\"budget_usd\":12,"));
     }
 }

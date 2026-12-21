@@ -232,13 +232,6 @@ pub struct Queued {
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_id: Option<String>,
-    /// `edit do --budget`: its turn stops once it has spent this many US dollars.
-    #[serde(
-        rename = "budget_usd",
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "number_or_null"
-    )]
-    pub budget: Option<f64>,
 }
 
 /// A saved chat's queue: what can't be read is left out (it never refuses the chat).
@@ -272,10 +265,6 @@ fn read_queue(value: Option<&Value>) -> Vec<Queued> {
                     .get("send_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                budget: given
-                    .get("budget_usd")
-                    .and_then(Value::as_f64)
-                    .filter(|one| one.is_finite() && *one > 0.0),
             })
         })
         .collect()
@@ -450,8 +439,6 @@ pub struct Chat {
     pub dropped: bool,
     pub tools: Option<ToolSchema>,
     pub queue: Vec<Queued>,
-    /// The running turn's budget in US dollars, `None`: the usual limits.
-    pub budget: Option<f64>,
 }
 
 impl Default for Chat {
@@ -471,7 +458,6 @@ impl Default for Chat {
             dropped: false,
             tools: None,
             queue: Vec::new(),
-            budget: None,
         }
     }
 }
@@ -918,13 +904,12 @@ mod tests {
             text: "next".into(),
             at: 7,
             playhead: Some(12.0),
-            budget: Some(12.5),
             ..Queued::default()
         });
         let text = chat.snapshot(99);
         assert_eq!(
             text,
-            r#"{"provider":"claude","thread":"t1","model":null,"effort":null,"queue":[{"id":"q1","text":"next","at":7,"playhead":12,"budget_usd":12.5}],"entries":[{"id":"user-1","kind":"user","text":"hello","send_id":"s1","at":5,"updated":6}],"savedAt":99}"#
+            r#"{"provider":"claude","thread":"t1","model":null,"effort":null,"queue":[{"id":"q1","text":"next","at":7,"playhead":12}],"entries":[{"id":"user-1","kind":"user","text":"hello","send_id":"s1","at":5,"updated":6}],"savedAt":99}"#
         );
         let back = read_chat(&text).unwrap();
         assert_eq!(back.entries, chat.entries);

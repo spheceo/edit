@@ -1,7 +1,7 @@
 //! The commands that ask Edit to make something of a project (cli.ts):
 //!
 //!   edit export <id> [--review [--into <review>]] [--wait[=review|full]] [--json]
-//!   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--wait] [--hold-narration]
+//!   edit do <id> "<instruction>" [--model <name>] [--effort <level>] [--wait] [--hold-narration]
 //!   edit render <id|link> [--effect <name>] [--force] [--wait] [--timeout 2h] [--notify] [--json]
 
 use crate::client::Client;
@@ -9,35 +9,7 @@ use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::encode;
 use crate::wait::{self, timeout_of, wait_and_say, Notify, Say};
-use crate::words::js_number;
 use crate::{err, obj, out, say, Fail, Res};
-
-/// The smallest budget an agent turn may be given (turn_budget.ts, #145): below this the first model calls and the
-/// edit's context spend nearly all of it, so Claude Code stops before any work lands.
-pub const MIN_TURN_BUDGET_USD: f64 = 5.0;
-
-/// What's wrong with a turn's budget, or None.
-pub fn budget_problem(budget: f64) -> Option<String> {
-    if !budget.is_finite() || budget <= 0.0 {
-        return Some("US dollars (5, 12.50)".to_owned());
-    }
-    if budget < MIN_TURN_BUDGET_USD {
-        return Some(format!(
-            "at least ${}: less pays for the turn's start and stops before work lands",
-            J::number_text(MIN_TURN_BUDGET_USD)
-        ));
-    }
-    None
-}
-
-/// `--budget` as dollars ("$7.50" too), refused in the command's words when it can't pay for a turn.
-pub fn budget_of(text: &str) -> Res<f64> {
-    let amount = js_number(text.strip_prefix('$').unwrap_or(text));
-    match budget_problem(amount) {
-        Some(problem) => Err(Fail::new(format!("--budget: {problem}"))),
-        None => Ok(amount),
-    }
-}
 
 /// Follows what was started to its end, as `edit wait` does (its exit code as the command's).
 async fn follow(client: &Client, what: &str, id: &str, json: bool) -> Res<()> {
@@ -113,19 +85,16 @@ fn stdin_text() -> Res<String> {
 pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
     if given.want_help() {
-        out("usage: edit do <project> <instruction> [--budget <usd>] [--model <name>] [--effort <level>] [--wait] [--json]");
+        out("usage: edit do <project> <instruction> [--model <name>] [--effort <level>] [--wait] [--json]");
         return Ok(());
     }
     let id = given.rest.first();
     let said = given.rest.get(1..).unwrap_or(&[]).join(" ");
     let Some(id) = id.filter(|_| !said.is_empty()) else {
-        return Err(Fail::new("Usage: edit do <project> <instruction> [--budget <usd>] [--model <name>] [--effort <level>] [--wait]"));
+        return Err(Fail::new(
+            "Usage: edit do <project> <instruction> [--model <name>] [--effort <level>] [--wait]",
+        ));
     };
-    // Refused before anything is asked of Edit: a turn too poor to start never holds the narration or starts a server.
-    let budget = given
-        .get("budget")
-        .map(|text| budget_of(&text))
-        .transpose()?;
     let found = client.resolve_project(id).await?;
     let prompt = if said == "-" {
         stdin_text()?
@@ -148,11 +117,8 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
     // Its own id (#195): `--wait` follows this message's turn, never the one already running when it was sent (a
     // queued message's wait used to end on that earlier turn, or say no turn had started).
     let send_id = crate::commands::agents::random_uuid();
-    // The route's fields are strings (routes/agent.rs `send`: `text`, `budget_usd` as dollars written out).
+    // The route's fields are strings (routes/agent.rs `send`).
     let mut turn = obj! { "text" => prompt, "send_id" => send_id.as_str() };
-    if let Some(amount) = budget {
-        turn.set("budget_usd", J::from(J::number_text(amount)));
-    }
     if let Some(model) = given.get("model") {
         turn.set("model", J::from(model));
     }
@@ -379,24 +345,6 @@ mod tests {
         assert_eq!(
             started_words("Six Cases", "kx7jh", &queued),
             "Queued for Six Cases's agent (kx7jh): it starts once the turn running now ends."
-        );
-    }
-
-    #[test]
-    fn a_budget_under_five_dollars_is_refused() {
-        assert_eq!(budget_of("$7.50").unwrap(), 7.5);
-        assert_eq!(budget_of("5").unwrap(), 5.0);
-        assert_eq!(
-            budget_of("3").unwrap_err().message,
-            "--budget: at least $5: less pays for the turn's start and stops before work lands"
-        );
-        assert_eq!(
-            budget_of("lots").unwrap_err().message,
-            "--budget: US dollars (5, 12.50)"
-        );
-        assert_eq!(
-            budget_of("0").unwrap_err().message,
-            "--budget: US dollars (5, 12.50)"
         );
     }
 }

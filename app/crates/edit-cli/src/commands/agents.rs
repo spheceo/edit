@@ -1,8 +1,7 @@
 //! The in-app agent from the shell: `edit agents` (cli_agents.ts, #40), `edit models` (cli_models.ts, #47), and
 //! `edit steer|queue|pause|resume` (cli_agent_control.ts, #134, #143).
 //!
-//!   edit agents            each turn running here (project, how long, its model, effort and spend against its
-//!                          budget), the most this machine runs at once, and the first messages waiting
+//!   edit agents            each turn running here (project, how long, its model, effort and spend), the most this machine runs at once, and the first messages waiting
 //!   edit models [--refresh]  Claude Code's models (alias, id, name, efforts), Edit's default, the latest turns
 //!   edit steer <id> "…"    the words queued, then steered into the running turn
 //!   edit queue <id> [--drop <n|all>]   the chat's queued messages, or some taken out
@@ -28,7 +27,7 @@ const QUEUE_USAGE: &str = "usage: edit queue <project> [--drop <n|all>] [--json]
 /// The most recent turns `edit models` lists.
 const USED_MOST: usize = 15;
 
-/// A turn's model, effort and spend against its budget ("opus · high · $0.84 of $5"); "" with none.
+/// A turn's model, effort and spend ("opus · high · $0.84"); "" with none.
 fn turn_of(one: &J) -> String {
     let turn = one.get("turn");
     if turn.is_null() {
@@ -75,17 +74,16 @@ pub fn agents_text(here: &J, room: usize) -> String {
                     Some(line) => line.to_owned(),
                     None => ago_of(one.get("since")),
                 };
-                let budget = one.get("budget").num().map(|budget| format!("${}", J::number_text(budget))).unwrap_or_default();
-                obj! { "id" => one.get("short").clone(), "project" => one.get("name").clone(), "working" => working, "budget" => budget, "turn" => turn_of(one) }
+                obj! { "id" => one.get("short").clone(), "project" => one.get("name").clone(), "working" => working, "turn" => turn_of(one) }
             })
             .collect();
         lines.push(table_fit(
             &rows,
-            &["id", "project", "working", "turn", "budget"],
+            &["id", "project", "working", "turn"],
             Fit {
                 fit: &["working", "project", "turn"],
                 room,
-                drop: &["budget", "turn"],
+                drop: &["turn"],
                 middle: &[],
             },
         ));
@@ -433,7 +431,7 @@ mod tests {
     fn agents_fit_80_columns_and_queues_read() {
         let here = obj! {
             "cap" => 2,
-            "running" => J::Arr(vec![obj! { "project" => "p1-1", "short" => "abcde", "name" => "A long project name about a long bodycam video", "since" => J::Null, "line" => "editing the second act · 12 min so far, then the captions", "budget" => 5, "turn" => obj! { "model" => "opus", "effort" => "high", "budget_usd" => 5, "spent_usd" => 0.84 } }]),
+            "running" => J::Arr(vec![obj! { "project" => "p1-1", "short" => "abcde", "name" => "A long project name about a long bodycam video", "since" => J::Null, "line" => "editing the second act · 12 min so far, then the captions", "turn" => obj! { "model" => "opus", "effort" => "high", "spent_usd" => 0.84 } }]),
             "waiting" => J::Arr(Vec::new()),
         };
         let text = agents_text(&here, 80);

@@ -83,29 +83,12 @@ const RESUMED: &str = "(Edit, automatically) Edit restarted while you were worki
 
 /// How many times in a row a turn cut off by a busy model is restarted.
 pub const MAX_RETRIES: u32 = 3;
-/// The most model calls an agent turn may take: a stop for a runaway.
-pub const MAX_TURNS: u32 = 1500;
 /// Times a turn is started again when Edit's own tools didn't connect.
 const EDIT_TOOLS_RETRIES: u32 = 2;
 /// How many times one message is held for the plan's reset before it's left to the person.
 const MAX_PLAN_HOLDS: u32 = 3;
-/// The smallest budget a turn may be given (turn_budget.ts).
-pub const MIN_TURN_BUDGET_USD: f64 = 5.0;
 /// The built-in file tools, held to the effects folder (effects.ts `FILE_TOOLS`).
 pub const FILE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "Glob", "Grep"];
-
-/// Why a turn's budget won't do, or `None` (turn_budget.ts `budgetProblem`).
-pub fn budget_problem(budget: f64) -> Option<String> {
-    if !budget.is_finite() || budget <= 0.0 {
-        return Some("US dollars (5, 12.50)".to_owned());
-    }
-    if budget < MIN_TURN_BUDGET_USD {
-        return Some(
-            "at least $5: less pays for the turn's start and stops before work lands".to_owned(),
-        );
-    }
-    None
-}
 
 /// The longest any agent turn runs (`Timing::longest`), and how long what follows one (a review's fix) follows it.
 pub const TURN_LONGEST_MS: u64 = 12 * 3_600_000;
@@ -587,17 +570,6 @@ impl Agents {
         })
     }
 
-    /// The budget (US dollars) of `project`'s turn running now, else of its next queued message.
-    pub fn budget_of(&self, project: &str) -> Option<f64> {
-        let state = self.state.lock();
-        let chat = state.chats.get(project)?;
-        if chat.running {
-            chat.budget
-        } else {
-            chat.queue.first().and_then(|one| one.budget)
-        }
-    }
-
     /// Whether a project's agent work is paused (#134).
     pub fn paused(&self, project: &str) -> bool {
         self.state.lock().paused.contains(project)
@@ -618,7 +590,7 @@ impl Agents {
             .to_owned()
     }
 
-    /// What `chat`'s latest turn ran on, its budget and spend.
+    /// What `chat`'s latest turn ran on, and its spend.
     pub fn turn_use(&self, chat: &str) -> Option<TurnUse> {
         self.state.lock().used.turn_of(chat).cloned()
     }
@@ -1584,7 +1556,6 @@ pub async fn message(
     attached: Vec<Attached>,
     playhead: Option<f64>,
     send_id: Option<String>,
-    budget: Option<f64>,
 ) -> Result<Option<Queued>, String> {
     let item = Queued {
         id: new_id("queued"),
@@ -1595,7 +1566,6 @@ pub async fn message(
         model: model.clone(),
         effort: effort.clone(),
         send_id,
-        budget,
     };
     send_turn(
         app,
@@ -1708,7 +1678,6 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
             // Edit picks the model: a caller naming one gets it, and Edit's own retries stay on it.
             chat.model.clone_from(&turn.model);
             chat.effort.clone_from(&turn.effort);
-            chat.budget = turn.queue.as_ref().and_then(|(_, item)| item.budget);
         }
         let chat = chat_mut(&mut state, app, key);
         chat.running = true;
@@ -1887,7 +1856,7 @@ async fn claude_turn(
         .ok_or_else(|| "Claude Code isn't installed. Choose Set up Claude.".to_owned())?;
     let code = workshop(app, &project).await;
     let choice = app.agent.choice();
-    let (model, effort, thread, old_tools, budget, entries) = {
+    let (model, effort, thread, old_tools, entries) = {
         let mut state = app.agent.state.lock();
         let chat = chat_mut(&mut state, app, key);
         if turn.model.is_some() {
@@ -1901,7 +1870,6 @@ async fn claude_turn(
             chat.effort.clone().unwrap_or(choice.edit_effort.clone()),
             chat.thread.clone(),
             chat.tools.clone(),
-            chat.budget,
             chat.entries.clone(),
         )
     };
@@ -1934,9 +1902,6 @@ async fn claude_turn(
     tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
     options.system_prompt = Some(instructions::agent_instructions(app, &live.project));
     options.include_partial_messages = true;
-    let (max_turns, cap) = app.mcp.review_guard.limits(&project, budget);
-    options.max_turns = Some(max_turns);
-    options.max_budget_usd = cap;
     // Compact at Claude Code's 400k window, and non-core MCP schemas deferred behind ToolSearch.
     options.set_env(
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
@@ -1954,7 +1919,6 @@ async fn claude_turn(
                 project: project.clone(),
                 model: model.clone(),
                 effort: options.effort.clone(),
-                budget_usd: cap,
                 spent_usd: None,
                 started: now_ms(),
                 ended: None,
@@ -2015,10 +1979,6 @@ async fn claude_turn(
             prompt =
                 format!("(Edit, automatically) Where the edit stands now:\n{brief}\n\n{prompt}");
         }
-    }
-    // A capped turn is told its cap (#145).
-    if let Some(budget) = budget.and(cap) {
-        prompt.push_str(&format!("\n\n(Edit, automatically) This turn may spend at most ${}. Plan for that. Before you reach it, end with a final report whose \"Left undone\" list names every requested change, review note or lesson not applied (or says nothing is left).", claude::number_text(budget)));
     }
     let pictures: Vec<(String, String)> = given
         .iter()
@@ -2364,18 +2324,6 @@ async fn follow_claude(app: Arc<App>, run: Follow, session: Arc<claude::Session>
             }
         }
     }
-    if let Some(said) = error.clone() {
-        let budget = result
-            .as_ref()
-            .and_then(|result| result.get("subtype"))
-            .and_then(Value::as_str)
-            == Some("error_max_budget_usd")
-            || said.to_lowercase().contains("maximum budget")
-            || said.to_lowercase().contains("max_budget_usd");
-        if budget {
-            error = Some("Reached maximum budget before the turn finished. Left undone: not known — the budget stopped the turn before its report. Check the request's review notes and lessons before sending it again.".to_owned());
-        }
-    }
     turn_ended(&app, key, error);
 }
 
@@ -2397,7 +2345,7 @@ async fn opencode_turn(
         .get(&project)
         .ok_or_else(|| "no such project".to_owned())?;
     let choice = app.agent.choice();
-    let (effort, thread, old_tools, budget, entries) = {
+    let (effort, thread, old_tools, entries) = {
         let mut state = app.agent.state.lock();
         let chat = chat_mut(&mut state, app, key);
         if chat.provider.as_deref() != Some("opencode") {
@@ -2417,7 +2365,6 @@ async fn opencode_turn(
                 .unwrap_or_else(|| choice.edit_effort.clone()),
             chat.thread.clone(),
             chat.tools.clone(),
-            chat.budget,
             chat.entries.clone(),
         )
     };
@@ -2431,11 +2378,9 @@ async fn opencode_turn(
         .await
         .ok_or_else(|| opencode::NOT_INSTALLED.to_owned())?;
     let code = workshop(app, &project).await;
-    let (max_turns, cap) = app.mcp.review_guard.limits(&project, budget);
     tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
     let system = instructions::agent_instructions_for(app, &live.project, "opencode");
-    let (config_path, config_dir) =
-        write_opencode_config(app, &project, &system, max_turns).await?;
+    let (config_path, config_dir) = write_opencode_config(app, &project, &system).await?;
     let selector = opencode::selector(&model, &effort);
     let mut options = opencode::Options::base(&found, &code, &config_path, &config_dir, &selector);
     options.resume = thread.clone();
@@ -2479,7 +2424,6 @@ async fn opencode_turn(
                 project: project.clone(),
                 model: model.clone(),
                 effort: Some(effort.clone()),
-                budget_usd: cap,
                 spent_usd: None,
                 started: now_ms(),
                 ended: None,
@@ -2521,7 +2465,7 @@ async fn opencode_turn(
         }
     }
     run_opencode(
-        app, key, generation, prompt, options, scratch, model, effort, cap,
+        app, key, generation, prompt, options, scratch, model, effort,
     )
 }
 
@@ -2530,7 +2474,6 @@ async fn write_opencode_config(
     app: &Arc<App>,
     project: &str,
     system: &str,
-    steps: u32,
 ) -> Result<(PathBuf, PathBuf), String> {
     let root = app.agent.dir().join("opencode").join(project);
     let config_dir = root.join("config");
@@ -2539,13 +2482,9 @@ async fn write_opencode_config(
         "http://127.0.0.1:{}/mcp?project={project}&by=edit",
         app.port()
     );
-    let text = serde_json::to_string_pretty(&opencode::config(
-        system,
-        &url,
-        app.api_token.as_deref(),
-        steps,
-    ))
-    .map_err(|error| format!("OpenCode's config: {error}"))?;
+    let text =
+        serde_json::to_string_pretty(&opencode::config(system, &url, app.api_token.as_deref()))
+            .map_err(|error| format!("OpenCode's config: {error}"))?;
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&config_dir)
             .map_err(|error| format!("OpenCode's config folder: {error}"))?;
@@ -2566,7 +2505,6 @@ struct OpencodeFollow {
     scratch: Option<crate::effects::Scratch>,
     model: String,
     effort: String,
-    cap: Option<f64>,
 }
 
 /// Starts an OpenCode turn, sends its prompt and follows it in the background.
@@ -2580,7 +2518,6 @@ fn run_opencode(
     scratch: Option<crate::effects::Scratch>,
     model: String,
     effort: String,
-    cap: Option<f64>,
 ) -> Result<(), String> {
     let session = opencode::Session::start(&options)
         .map_err(|error| format!("OpenCode couldn't start: {error}"))?;
@@ -2607,7 +2544,6 @@ fn run_opencode(
         scratch,
         model,
         effort,
-        cap,
     };
     tokio::spawn(follow_opencode(
         Arc::clone(app),
@@ -2628,23 +2564,7 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
     let key = run.key.clone();
     let mut turn = ClaudeTurn::new(now_ms());
     let mut result: Option<Value> = None;
-    // OpenCode holds its step limit itself; the dollar budget is held here, between steps.
-    let mut over: Option<String> = None;
     while let Some(message) = session.next().await {
-        if let Some(cap) = run
-            .cap
-            .filter(|cap| over.is_none() && session.spent() >= *cap)
-        {
-            over = Some(limit_reached(&format!("its ${cap:.2} budget")));
-            diag::warn(
-                "agent",
-                &format!("{key}: OpenCode reached its ${cap:.2} budget; stopping the turn"),
-            );
-            let (session, grace) = (Arc::clone(&session), app.agent.timing().stop_grace);
-            tokio::spawn(async move {
-                let _ = session.interrupt(grace).await;
-            });
-        }
         if message.get("type").and_then(Value::as_str) == Some("result") {
             result = Some(message.clone());
         }
@@ -2755,9 +2675,6 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
             );
         }
     }
-    if over.is_some() {
-        error = over;
-    }
     let (on, halted, steering) = {
         let mut state = app.agent.state.lock();
         let steering = state.steering.contains(&key);
@@ -2820,7 +2737,6 @@ async fn follow_opencode(app: Arc<App>, mut run: OpencodeFollow, session: Arc<op
                     run.scratch.take(),
                     run.model.clone(),
                     run.effort.clone(),
-                    run.cap,
                 ) {
                     Ok(()) => return,
                     Err(failed) => error = Some(failed),
@@ -2851,7 +2767,7 @@ async fn codex_turn(
         .store
         .get(&project)
         .ok_or_else(|| "no such project".to_owned())?;
-    let (thread, old_tools, budget, entries) = {
+    let (thread, old_tools, entries) = {
         let mut state = app.agent.state.lock();
         let chat = chat_mut(&mut state, app, key);
         if chat.provider.as_deref() != Some("codex") {
@@ -2865,7 +2781,6 @@ async fn codex_turn(
         (
             chat.thread.clone(),
             chat.tools.clone(),
-            chat.budget,
             chat.entries.clone(),
         )
     };
@@ -2879,11 +2794,6 @@ async fn codex_turn(
         .await
         .ok_or_else(|| codex::NOT_INSTALLED.to_owned())?;
     let code = workshop(app, &project).await;
-    let (max_turns, cap) = app.mcp.review_guard.limits(&project, budget);
-    // Codex reports no spending, so it can't hold a dollar limit: refuse rather than run unbounded.
-    if let Some(cap) = cap {
-        return Err(format!("Codex can't keep this turn within ${cap:.2}: it reports no spending. Pick a Claude or OpenCode model for it."));
-    }
     tokio::join!(crate::skills::refresh(app), crate::channels::refresh(app));
     let system = instructions::agent_instructions_for(app, &live.project, "codex");
     let mcp_url = format!(
@@ -2939,7 +2849,6 @@ async fn codex_turn(
                 project: project.clone(),
                 model: model.clone(),
                 effort: Some(codex::EFFORT.to_owned()),
-                budget_usd: cap,
                 spent_usd: None,
                 started: now_ms(),
                 ended: None,
@@ -2980,14 +2889,7 @@ async fn codex_turn(
                 format!("(Edit, automatically) Where the edit stands now:\n{brief}\n\n{prompt}");
         }
     }
-    run_codex(
-        app, key, generation, prompt, options, scratch, model, max_turns,
-    )
-}
-
-/// Why a turn was stopped at one of its limits.
-fn limit_reached(what: &str) -> String {
-    format!("Stopped at {what}. Send a message to continue.")
+    run_codex(app, key, generation, prompt, options, scratch, model)
 }
 
 /// What a Codex turn's follower needs to start it again.
@@ -2998,8 +2900,6 @@ struct CodexFollow {
     options: codex::Options,
     scratch: Option<crate::effects::Scratch>,
     model: String,
-    /// The most model calls the turn may make.
-    max_turns: u32,
 }
 
 /// Starts a Codex turn, sends its prompt and follows it in the background.
@@ -3012,7 +2912,6 @@ fn run_codex(
     options: codex::Options,
     scratch: Option<crate::effects::Scratch>,
     model: String,
-    max_turns: u32,
 ) -> Result<(), String> {
     let session = codex::Session::start(&options)
         .map_err(|error| format!("Codex couldn't start: {error}"))?;
@@ -3039,7 +2938,6 @@ fn run_codex(
         options,
         scratch,
         model,
-        max_turns,
     };
     tokio::spawn(follow_codex(Arc::clone(app), follow, Arc::clone(&session)));
     if !still_on(app, key, generation) {
@@ -3056,23 +2954,7 @@ async fn follow_codex(app: Arc<App>, mut run: CodexFollow, session: Arc<codex::S
     let key = run.key.clone();
     let mut turn = ClaudeTurn::new(now_ms());
     let mut result: Option<Value> = None;
-    // Codex has no turn limit of its own: count its model calls here.
-    let mut over: Option<String> = None;
     while let Some(message) = session.next().await {
-        if over.is_none() && turn.calls > u64::from(run.max_turns) {
-            over = Some(limit_reached(&format!("{} model calls", run.max_turns)));
-            diag::warn(
-                "agent",
-                &format!(
-                    "{key}: Codex reached {} model calls; stopping the turn",
-                    run.max_turns
-                ),
-            );
-            let (session, grace) = (Arc::clone(&session), app.agent.timing().stop_grace);
-            tokio::spawn(async move {
-                let _ = session.interrupt(grace).await;
-            });
-        }
         if message.get("type").and_then(Value::as_str) == Some("result") {
             result = Some(message.clone());
         }
@@ -3185,9 +3067,6 @@ async fn follow_codex(app: Arc<App>, mut run: CodexFollow, session: Arc<codex::S
                 Some("Codex stopped before the turn finished; send your message again.".to_owned());
         }
     }
-    if over.is_some() {
-        error = over;
-    }
     let (on, halted, steering) = {
         let mut state = app.agent.state.lock();
         let steering = state.steering.contains(&key);
@@ -3256,7 +3135,6 @@ async fn follow_codex(app: Arc<App>, mut run: CodexFollow, session: Arc<codex::S
                     options,
                     run.scratch.take(),
                     run.model.clone(),
-                    run.max_turns,
                 ) {
                     Ok(()) => return,
                     Err(failed) => error = Some(failed),

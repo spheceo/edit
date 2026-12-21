@@ -487,7 +487,6 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
             "since": since,
             "line": line,
             "queued": queued,
-            "budget": app.agent.budget_of(id),
             "first": first,
         },
         "lock": lock_of(id, holders),

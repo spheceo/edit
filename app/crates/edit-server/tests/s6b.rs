@@ -1112,10 +1112,6 @@ async fn models_status_and_what_a_message_may_ask_for() {
     let path = format!("/api/projects/{id}/agent");
     for (body, error) in [
         (json!({ "text": "   " }), "say something"),
-        (
-            json!({ "text": "go", "budget_usd": "5000" }),
-            "budget_usd is a number of US dollars, at most 1000",
-        ),
         (json!({ "text": "go", "model": "gpt-9" }), ""),
     ] {
         let (status, said) = live
@@ -1128,21 +1124,6 @@ async fn models_status_and_what_a_message_may_ask_for() {
             assert!(said["error"].as_str().unwrap().contains("opus"), "{said}");
         }
     }
-    let (status, said) = live
-        .send(
-            reqwest::Method::POST,
-            &path,
-            Some(json!({ "text": "go", "budget_usd": "1" })),
-        )
-        .await;
-    assert_eq!(status, 400);
-    assert!(
-        said["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("budget_usd is "),
-        "{said}"
-    );
     let (status, _) = live
         .send(
             reqwest::Method::POST,
@@ -1156,7 +1137,8 @@ async fn models_status_and_what_a_message_may_ask_for() {
         .await;
     assert_eq!(status, 404);
 
-    // A budget rides its message into Claude Code's flags, and the model asked for.
+    // The model asked for rides its message into Claude Code's flags; a turn has no dollar or turn limit (an
+    // older client's budget is ignored).
     live.post(
         &path,
         json!({ "text": "capped", "budget_usd": "7.5", "model": "sonnet", "effort": "low" }),
@@ -1166,7 +1148,8 @@ async fn models_status_and_what_a_message_may_ask_for() {
         .await;
     live.idle(&id).await;
     let argv = starts(&live.log()).remove(0);
-    assert_eq!(flag(&argv, "--max-budget-usd"), Some("7.5"));
+    assert_eq!(flag(&argv, "--max-budget-usd"), None);
+    assert_eq!(flag(&argv, "--max-turns"), None);
     assert_eq!(flag(&argv, "--model"), Some("sonnet"));
     assert_eq!(flag(&argv, "--effort"), Some("low"));
     let models = live.get("/api/agent/models").await;

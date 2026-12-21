@@ -303,7 +303,7 @@ fn export_wait_starts_the_export_and_follows_it_to_its_end() {
 }
 
 #[test]
-fn do_sends_the_turn_with_its_budget_and_model() {
+fn do_sends_the_turn_with_its_model() {
     let server = mock(|req| match (req.method.as_str(), req.route()) {
         ("GET", "/api/host/projects") => Some(json(projects())),
         ("POST", "/api/projects/proj-0001-alpha/agent") => {
@@ -321,8 +321,6 @@ fn do_sends_the_turn_with_its_budget_and_model() {
             "cut",
             "the",
             "intro",
-            "--budget",
-            "$7.50",
             "--model",
             "opus",
             "--effort",
@@ -346,7 +344,7 @@ fn do_sends_the_turn_with_its_budget_and_model() {
     assert_eq!(send_id.len(), 36, "{body}");
     assert_eq!(
         body,
-        j!({ "text": "cut the intro", "send_id": send_id.as_str(), "budget_usd": "7.5", "model": "opus", "effort": "high" })
+        j!({ "text": "cut the intro", "send_id": send_id.as_str(), "model": "opus", "effort": "high" })
     );
     assert_eq!(sent.header("content-type"), Some("application/json"));
     assert_eq!(sent.header("x-edit-token"), Some(TOKEN));

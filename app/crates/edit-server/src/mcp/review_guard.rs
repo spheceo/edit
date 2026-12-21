@@ -4,10 +4,6 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-/// Review fixes run unattended and stop earlier than an ordinary edit.
-const REVIEW_MAX_TURNS: u32 = 250;
-const REVIEW_MAX_USD: f64 = 75.0;
-
 #[derive(Clone, Default)]
 struct Turn {
     restricted: bool,
@@ -95,17 +91,6 @@ impl Guard {
 
     pub fn restricted(&self, project: &str) -> bool {
         self.0.lock().get(project).is_some_and(|one| one.restricted)
-    }
-
-    pub fn limits(&self, project: &str, budget: Option<f64>) -> (u32, Option<f64>) {
-        if self.restricted(project) {
-            (
-                REVIEW_MAX_TURNS,
-                Some(REVIEW_MAX_USD.min(budget.unwrap_or(REVIEW_MAX_USD))),
-            )
-        } else {
-            (crate::agent::MAX_TURNS, budget)
-        }
     }
 
     pub fn restrict(&self, project: &str) {
@@ -222,20 +207,6 @@ fn same_channel(store: &crate::store::Store, own: &str, target: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
-    #[test]
-    fn review_limits_never_raise_a_smaller_budget() {
-        let guard = Guard::default();
-        assert_eq!(guard.limits("p", None), (1500, None));
-        assert_eq!(guard.limits("p", Some(100.0)), (1500, Some(100.0)));
-        guard.start("p", crate::feedback::UNTRUSTED_OPEN);
-        guard.start("p", "(Edit, automatically) Continue");
-        assert_eq!(guard.limits("p", None), (250, Some(75.0)));
-        assert_eq!(guard.limits("p", Some(100.0)), (250, Some(75.0)));
-        assert_eq!(guard.limits("p", Some(5.0)), (250, Some(5.0)));
-        guard.start("p", "New request");
-        assert_eq!(guard.limits("p", None), (1500, None));
-    }
-
     #[test]
     fn a_restart_keeps_notes_restricted_until_the_next_team_message() {
         use crate::agent::chat::Entry;

@@ -253,7 +253,7 @@ jobs:
 
   build-server:
     if: inputs.parts != 'linux'
-    name: check (macos-latest, server-build)
+    name: check (${{ matrix.os }}, server-build)
     runs-on: macos-latest
     timeout-minutes: 75
     strategy:

@@ -1062,7 +1062,8 @@ mod tests {
     // by the local editor, and only its window should be able to post notices.
     #[test]
     fn remote_notifications_are_allowed_from_the_local_window() {
-        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        // Keep the real permissions without embedding a second Info.plist on macOS.
+        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!(test = true);
         let authority = context.runtime_authority_mut();
         let allowed = |window, address| {
             let origin = tauri::ipc::Origin::Remote {

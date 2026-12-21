@@ -353,6 +353,18 @@ impl Live {
         .await
     }
 
+    /// Turns can start or end before the agent's background writer has saved the pause state.
+    async fn saved_pauses(&self) -> Value {
+        let app = Arc::clone(&self.app);
+        tokio::task::spawn_blocking(move || {
+            app.agent.flush();
+            let saved = std::fs::read(app.store.home().join("paused.json")).unwrap();
+            serde_json::from_slice(&saved).unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
     async fn socket(
         &self,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
@@ -797,10 +809,7 @@ async fn pause_resume_cancel_and_stop() {
     assert_eq!(paused, json!({ "ok": true, "paused": true }));
     live.idle(&id).await;
     assert!(live.log().iter().any(|line| line["interrupt"] == true));
-    let kept: Value =
-        serde_json::from_str(&std::fs::read_to_string(home.path().join("paused.json")).unwrap())
-            .unwrap();
-    assert_eq!(kept, json!([id]));
+    assert_eq!(live.saved_pauses().await, json!([id]));
 
     // Resume: a new turn on the same conversation, told what it was doing.
     let resumed = live
@@ -823,10 +832,7 @@ async fn pause_resume_cancel_and_stop() {
         .find_map(|line| line["session"].as_str())
         .unwrap();
     assert_eq!(flag(&starts(&log)[1], "--resume"), Some(first));
-    let kept: Value =
-        serde_json::from_str(&std::fs::read_to_string(home.path().join("paused.json")).unwrap())
-            .unwrap();
-    assert_eq!(kept, json!([]));
+    assert_eq!(live.saved_pauses().await, json!([]));
 
     // Stop: the turn ends now, its queue dropped.
     live.until_chat(&id, "the resumed turn to run", running)
